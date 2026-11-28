@@ -214,6 +214,56 @@ pub(super) async fn sightings(
             });
         }
     }
+    // A plain pass is in its observation's pass set, not a row (cairn/7717):
+    // the same rows, asked for the held tests they plainly passed.
+    let candidates = db
+        .query_all(
+            format!(
+                "SELECT o.id, CAST(o.number AS TEXT), o.executor_id, o.commit_sha, o.ran_at
+                   FROM check_result_observations o
+                  WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
+                    AND o.id != ?4 AND o.complete = 1 AND o.failure_kind IS NULL
+                    AND {PER_TEST_WHOLE_SUITE}
+                    AND (o.commit_sha = ?5 OR (o.cadence = 'main' AND o.ran_at > ?6))
+                    AND EXISTS (SELECT 1 FROM check_observation_passes p
+                                 WHERE p.observation_id = o.id)"
+            ),
+            fixed,
+            |r| {
+                Ok((
+                    r.text(0)?,
+                    (r.text(1)?, r.opt_text(2)?, r.text(3)?, r.i64(4)?),
+                ))
+            },
+        )
+        .await?;
+    if candidates.is_empty() {
+        return Ok(found);
+    }
+    let candidates: HashMap<String, (String, Option<String>, String, i64)> =
+        candidates.into_iter().collect();
+    let passes = plain_passes_among(
+        db,
+        project,
+        check,
+        candidates.keys().cloned().collect(),
+        tests.iter().map(|test| (*test).to_string()).collect(),
+    )
+    .await?;
+    for (observation, test) in passes {
+        let (handle, executor_id, commit, ran_at_ms) = candidates[&observation].clone();
+        found.entry(test).or_default().push(Sighting {
+            reference: format!("cairn://p/{key}/check-observations/{handle}"),
+            host: executor_id
+                .as_deref()
+                .map(names)
+                .unwrap_or_else(|| "unknown".into()),
+            executor_id,
+            commit,
+            ran_at_ms,
+            passed: true,
+        });
+    }
     Ok(found)
 }
 

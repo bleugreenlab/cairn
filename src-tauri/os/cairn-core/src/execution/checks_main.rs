@@ -3992,7 +3992,7 @@ async fn load_row(
                 .collect(),
         }),
     };
-    let tests = db
+    let mut tests: BTreeMap<String, TestOutcome> = db
         .query_all(
             "SELECT test_id, status, failure_excerpt, started_offset_ms, duration_ms
                FROM check_test_results WHERE observation_id = ?1",
@@ -4020,6 +4020,23 @@ async fn load_row(
             (test, outcome)
         })
         .collect();
+    // The tests that plainly passed are the observation's pass set, not rows
+    // (cairn/7717): the diff needs every test the row ran, passes included.
+    let passes = {
+        let id = id.clone();
+        db.read(move |conn| {
+            Box::pin(
+                async move { cairn_db::storage::check_passes::plain_passes_of(conn, &id).await },
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    tests.extend(
+        passes
+            .into_iter()
+            .map(|pass| (pass.test_id, TestOutcome::Passed)),
+    );
     Ok(CadenceRow {
         reference: format!("cairn://p/{project_key}/check-observations/{handle}"),
         id,
@@ -4373,8 +4390,9 @@ pub(crate) struct TestRate {
 /// A row qualifies as [`latest_complete_row`] admits one and is a verdict as
 /// [`classify_row`] reads one: a green row ran a passing test, a red row ran a
 /// failing one. Both are checked in the query rather than by loading each row's
-/// every test, and only `tests` are read from the rows chosen. A test absent
-/// from the answer was run by no row in the window.
+/// every test, and only `tests` are read from the rows chosen, from their rows
+/// and their pass sets ([`plain_passes_among`]). A test absent from the answer
+/// was run by no row in the window.
 pub(crate) async fn rates_on_chain(
     db: &LocalDb,
     project_id: &str,
@@ -4396,11 +4414,14 @@ pub(crate) async fn rates_on_chain(
                 "SELECT o.id, o.commit_sha FROM check_result_observations o
                   WHERE o.project_id = ?1 AND o.check_name = ?2 AND o.verdict_platform = ?3
                     AND o.complete = 1 AND o.failure_kind IS NULL AND {PER_TEST_WHOLE_SUITE}
-                    AND EXISTS (
+                    AND (EXISTS (
                         SELECT 1 FROM check_test_results t
                          WHERE t.observation_id = o.id
                            AND t.status = CASE WHEN o.verdict = 'passed'
                                                THEN 'passed' ELSE 'failed' END)
+                      OR (o.verdict = 'passed' AND EXISTS (
+                        SELECT 1 FROM check_observation_passes p
+                         WHERE p.observation_id = o.id AND p.passed > 0)))
                   ORDER BY o.ran_at DESC LIMIT ?4"
             ),
             (
@@ -4455,8 +4476,42 @@ pub(crate) async fn rates_on_chain(
                 rate.red += 1;
             }
         }
+        let passes = plain_passes_among(db, project_id, check, window.clone(), chunk.to_vec())
+            .await
+            .map_err(|error| error.to_string())?;
+        for (_, test) in passes {
+            rates.entry(test).or_default().ran += 1;
+        }
     }
     Ok(rates)
+}
+
+/// Which of `tests` plainly passed in each of `observations`, all runs of
+/// `check` in `project_id`, as `(observation, test)` pairs. A plain pass is in
+/// its observation's pass set, never a `check_test_results` row (cairn/7717),
+/// so a reader asking which rows ran a test asks both.
+pub(crate) async fn plain_passes_among(
+    db: &LocalDb,
+    project_id: &str,
+    check: &str,
+    observations: Vec<String>,
+    tests: Vec<String>,
+) -> crate::storage::DbResult<HashSet<(String, String)>> {
+    let (project_id, check) = (project_id.to_string(), check.to_string());
+    db.read(move |conn| {
+        Box::pin(async move {
+            let tests: Vec<&str> = tests.iter().map(String::as_str).collect();
+            cairn_db::storage::check_passes::plain_passes_among(
+                conn,
+                &project_id,
+                &check,
+                &observations,
+                &tests,
+            )
+            .await
+        })
+    })
+    .await
 }
 
 /// What a cadence attempt is measured against. Two hosts of one platform
@@ -10419,6 +10474,194 @@ mod tests {
 
         assert_eq!(rates.get("a"), Some(&TestRate { red: 3, ran: 10 }));
         assert_eq!(rates.get("never-ran"), None);
+    }
+
+    /// cairn/7717: the lane's history of plain-pass rows folds into pass sets,
+    /// and no reader of its rows answers differently for it: each row's tests
+    /// and counts (all `row_diff` reads), main's rate on the base's chain, and
+    /// corroboration's sightings. The fixture carries a pass, a failure, a
+    /// skip, a flaky pass, a test born at the tip, and another host's row on
+    /// the tip's commit.
+    #[tokio::test]
+    async fn every_reader_answers_the_same_once_plain_passes_leave_the_rows() {
+        type Answers = (
+            Vec<(BTreeMap<String, TestOutcome>, usize, usize)>,
+            Vec<(String, TestRate)>,
+            Vec<(String, Vec<corroboration::Sighting>)>,
+        );
+        async fn answers(db: &LocalDb) -> Answers {
+            let names = |executor: &str| format!("{executor}-host");
+            let mut rows = Vec::new();
+            for id in ["r1", "r2", "r3", "r3p"] {
+                let row = load_row(db, "cairn", id, &names).await.unwrap();
+                rows.push((row.tests.clone(), row.passed(), row.ran()));
+            }
+            let chain = MainChain::from_log("c3\nc2\nc1\n");
+            let tests: Vec<String> = ["a", "b", "c", "d", "f", "never-ran"]
+                .map(String::from)
+                .to_vec();
+            let mut rates: Vec<(String, TestRate)> =
+                rates_on_chain(db, "p", "rust-tests", "linux", &chain, &tests)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+            rates.sort_by(|a, b| a.0.cmp(&b.0));
+            let first = load_row(db, "cairn", "r1", &names).await.unwrap();
+            let held = ["a", "b", "c", "d", "f"];
+            let mut sightings: Vec<(String, Vec<corroboration::Sighting>)> =
+                corroboration::sightings(
+                    db,
+                    "p",
+                    "cairn",
+                    "rust-tests",
+                    "linux",
+                    &first,
+                    &held,
+                    &names,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(test, mut seen)| {
+                    seen.sort_by(|a, b| a.reference.cmp(&b.reference));
+                    (test, seen)
+                })
+                .collect();
+            sightings.sort_by(|a, b| a.0.cmp(&b.0));
+            (rows, rates, sightings)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = cadence_db(&temp).await;
+        type Run<'a> = (&'a str, &'a str, &'a str, i64, &'a [(&'a str, &'a str)]);
+        let runs: [Run; 4] = [
+            (
+                "r1",
+                "bbs",
+                "c1",
+                10,
+                &[
+                    ("a", "passed"),
+                    ("b", "failed"),
+                    ("c", "passed"),
+                    ("f", "passed"),
+                ],
+            ),
+            (
+                "r2",
+                "fedora",
+                "c2",
+                20,
+                &[
+                    ("a", "passed"),
+                    ("b", "passed"),
+                    ("c", "skipped"),
+                    ("f", "flaky"),
+                ],
+            ),
+            (
+                "r3",
+                "bbs",
+                "c3",
+                30,
+                &[
+                    ("a", "failed"),
+                    ("b", "passed"),
+                    ("c", "skipped"),
+                    ("d", "passed"),
+                    ("f", "passed"),
+                ],
+            ),
+            (
+                "r3p",
+                "fedora",
+                "c3",
+                31,
+                &[
+                    ("a", "passed"),
+                    ("b", "passed"),
+                    ("d", "failed"),
+                    ("f", "passed"),
+                ],
+            ),
+        ];
+        let mut script = String::new();
+        for (id, executor, commit, ran_at, tests) in runs {
+            let (exit_code, verdict) = if tests.iter().any(|(_, status)| *status == "failed") {
+                (100, "failed")
+            } else {
+                (0, "passed")
+            };
+            script.push_str(&format!(
+                "INSERT INTO check_result_observations
+                   (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                    environment_fingerprint, exit_code, verdict, complete, reusable,
+                    parser_version, result_schema_version, ran_at, duration_ms, job_id,
+                    cadence, output_tail, executor_id, verdict_platform, public_handle, selection)
+                 VALUES('{id}','p','{commit}','t','rust-tests','i-{id}','env',{exit_code},
+                        '{verdict}',1,0,1,1,{ran_at},5,'main:p','main','','{executor}','linux',
+                        'h-{id}','full');"
+            ));
+            for (test, status) in tests {
+                // A row as the writer stored every test before cairn/7717.
+                let (status, attempts, flaky, excerpt) = match *status {
+                    "failed" => ("failed", 1, 0, "'boom'"),
+                    "flaky" => ("passed", 2, 1, "NULL"),
+                    other => (other, 1, 0, "NULL"),
+                };
+                script.push_str(&format!(
+                    "INSERT INTO check_test_results
+                       (observation_id, test_id, status, duration_ms, attempt_count, flaky, failure_excerpt)
+                     VALUES('{id}','{test}','{status}',12,{attempts},{flaky},{excerpt});"
+                ));
+            }
+        }
+        db.execute_script(script).await.unwrap();
+
+        let before = answers(&db).await;
+        assert_eq!(
+            before.1,
+            vec![
+                ("a".to_string(), TestRate { red: 1, ran: 4 }),
+                ("b".to_string(), TestRate { red: 1, ran: 4 }),
+                ("c".to_string(), TestRate { red: 0, ran: 1 }),
+                ("d".to_string(), TestRate { red: 1, ran: 2 }),
+                ("f".to_string(), TestRate { red: 0, ran: 4 }),
+            ],
+            "the fixture reaches every reader"
+        );
+
+        use cairn_db::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
+        let unbounded = EvictorBudget {
+            pass_time: Duration::from_secs(600),
+            pass_rows: usize::MAX,
+            fold_at_log_bytes: u64::MAX,
+            fold_work_target: None,
+            folds_per_pass: 0,
+            slow_write: Duration::MAX,
+        };
+        let report = run_rules(
+            &db,
+            0,
+            unbounded,
+            &mut EvictorState::default(),
+            &[Eviction::PlainPassTestResults],
+        )
+        .await;
+        assert!(report.rules[0].error.is_none(), "{report}");
+        assert_eq!(report.rows(), 11, "every plain pass folded: {report}");
+        let left = db
+            .query_one(
+                "SELECT COUNT(*) FROM check_test_results WHERE status = 'passed' AND flaky = 0",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "only the flaky pass stays a passed row");
+
+        assert_eq!(answers(&db).await, before);
     }
 
     #[test]

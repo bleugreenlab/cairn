@@ -937,7 +937,11 @@ fn render_observation_page(
         // The start beside the duration is what dates a test against a host
         // event: `(663979 ms, started 52 m 10 s into the lane)`.
         let timing: Vec<String> = [
-            test.duration_ms.map(|duration| format!("{duration} ms")),
+            test.duration_ms.map(|duration| {
+                // A plain pass's duration is kept as a bucket about 10% wide.
+                let about = if test.duration_approximate { "~" } else { "" };
+                format!("{about}{duration} ms")
+            }),
             test.started_offset_ms.map(|offset| {
                 format!(
                     "started {} into the lane",
@@ -1642,6 +1646,7 @@ mod tests {
                     declaration_source: None,
                     flaky: false,
                     started_offset_ms: Some(1_500),
+                    duration_approximate: false,
                 },
                 crate::execution::cache::CheckTestResultRow {
                     test_id: "crate::fails".into(),
@@ -1653,6 +1658,7 @@ mod tests {
                     declaration_source: None,
                     flaky: true,
                     started_offset_ms: None,
+                    duration_approximate: false,
                 },
             ],
             selection: Some("full".into()),

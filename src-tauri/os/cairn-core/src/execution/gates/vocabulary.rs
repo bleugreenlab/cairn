@@ -2540,6 +2540,7 @@ mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         }];
         observation
     }

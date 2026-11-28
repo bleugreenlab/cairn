@@ -1,5 +1,6 @@
 mod blocking;
 pub mod camps;
+pub mod check_passes;
 mod commit_watch;
 mod context_tokens;
 mod error;

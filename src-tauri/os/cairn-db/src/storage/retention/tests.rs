@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tempfile::{tempdir, TempDir};
 
@@ -253,6 +253,7 @@ async fn every_selection_and_delete_seeks() {
     for walk in [RUN_QUEUE_WALK, RESOLUTION_CLEANUP_WALK, PIN_MOVE_WALK] {
         assert_seeks(&db, walk, 3, ROWID).await;
     }
+    assert_seeks(&db, &plain_pass_walk_sql(), 2, ROWID).await;
     for walk in [CHECK_REQUEST_WALK, WRITE_WAVE_WALK] {
         assert_seeks(&db, walk, 2, ROWID).await;
     }
@@ -275,6 +276,7 @@ async fn every_selection_and_delete_seeks() {
         "run_queue",
         "resolution_cleanups",
         "inference_pin_moves",
+        "check_test_results",
         "check_requests",
         "write_check_waves",
     ] {
@@ -2257,4 +2259,183 @@ async fn a_closed_incarnation_marker_goes_only_once_its_rows_are_gone() {
     run_rules(&db, later, UNBOUNDED, &mut state, &rules).await;
     assert_eq!(queue_entries(&db).await, vec!["running"]);
     assert_eq!(markers(&db).await, Vec::<String>::new());
+}
+
+async fn insert_observation(db: &LocalDb, id: &str) {
+    db.execute(
+        "INSERT INTO check_result_observations (id, project_id, commit_sha, tree_hash, check_name,
+             input_hash, environment_fingerprint, exit_code, verdict, complete, reusable,
+             parser_version, result_schema_version, ran_at, duration_ms, cadence, output_tail)
+         VALUES (?1, 'p', 'c', 't', 'rust-tests', 'i', 'env', 0, 'passed', 1, 1, 1, 1, 1, 1, 'main', '')",
+        (id.to_string(),),
+    )
+    .await
+    .unwrap();
+}
+
+/// Every test of `observation` with whether it has a row and whether it is in
+/// the observation's plain passes.
+async fn where_tests_are(
+    db: &LocalDb,
+    observation: &'static str,
+) -> BTreeMap<String, (bool, bool)> {
+    let mut placed: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let rows = db
+        .query_all(
+            "SELECT test_id FROM check_test_results WHERE observation_id = ?1",
+            (observation,),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    for test in rows {
+        placed.entry(test).or_default().0 = true;
+    }
+    let passes = db
+        .read(move |conn| {
+            Box::pin(async move { check_passes::plain_passes_of(conn, observation).await })
+        })
+        .await
+        .unwrap();
+    for pass in passes {
+        placed.entry(pass.test_id).or_default().1 = true;
+    }
+    placed
+}
+
+/// The historical plain-pass rows fold into their observations' pass sets a
+/// page at a time: a pass stops at its row budget, the next resumes, and at
+/// every step each test is in exactly one place. Rows that are not plain passes
+/// stay, and folded durations read back to within a bucket.
+#[tokio::test]
+async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_observation(&db, "obs-a").await;
+    insert_observation(&db, "obs-b").await;
+    let plain_a = 2 * PAGE_ROWS + 7;
+    let plain_b = 5;
+    db.write(move |conn| {
+        Box::pin(async move {
+            for (observation, count) in [("obs-a", plain_a), ("obs-b", plain_b)] {
+                for index in 0..count {
+                    conn.execute(
+                        "INSERT INTO check_test_results
+                             (observation_id, test_id, status, duration_ms, attempt_count, flaky)
+                         VALUES (?1, ?2, 'passed', ?3, 1, 0)",
+                        (observation, format!("t{index:04}"), index as i64 * 10),
+                    )
+                    .await?;
+                }
+            }
+            conn.execute(
+                "INSERT INTO check_test_results
+                     (observation_id, test_id, status, attempt_count, flaky, failure_excerpt, skip_reason)
+                 VALUES ('obs-a', 'z-failed', 'failed', 1, 0, 'boom', NULL),
+                        ('obs-a', 'z-flaky', 'passed', 2, 1, NULL, NULL),
+                        ('obs-a', 'z-retried', 'passed', 2, 0, NULL, NULL),
+                        ('obs-a', 'z-skipped', 'skipped', NULL, 0, NULL, 'jj-unavailable')",
+                (),
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    let tests_before = where_tests_are(&db, "obs-a").await;
+    assert_eq!(tests_before.len(), plain_a + 4);
+
+    let budget = EvictorBudget {
+        pass_rows: PAGE_ROWS,
+        ..UNBOUNDED
+    };
+    let rule = [Eviction::PlainPassTestResults];
+    let mut state = EvictorState::default();
+    let plain_left = || {
+        count(
+            &db,
+            "SELECT COUNT(*) FROM check_test_results
+              WHERE status = 'passed' AND flaky = 0 AND attempt_count = 1",
+        )
+    };
+    let mut folded = Vec::new();
+    for pass in 0..3 {
+        let report = run_rules(&db, NOW, budget, &mut state, &rule).await;
+        assert!(report.rules[0].error.is_none(), "{report}");
+        assert!(report.rules[0].max_page_rows <= PAGE_ROWS, "{report}");
+        let expected_end = if pass < 2 {
+            PassEnd::RowBudget
+        } else {
+            PassEnd::Complete
+        };
+        assert_eq!(report.end, expected_end, "pass {pass}: {report}");
+        folded.push(report.rows());
+        let placed = where_tests_are(&db, "obs-a").await;
+        assert_eq!(
+            placed.keys().collect::<Vec<_>>(),
+            tests_before.keys().collect::<Vec<_>>(),
+            "pass {pass}: no test is lost"
+        );
+        assert!(
+            placed.values().all(|(row, pass)| row != pass),
+            "pass {pass}: every test is a row or a plain pass, never both"
+        );
+    }
+    assert_eq!(
+        folded,
+        vec![PAGE_ROWS, PAGE_ROWS, plain_a + plain_b - 2 * PAGE_ROWS]
+    );
+    assert_eq!(plain_left().await, 0);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT test_id FROM check_test_results ORDER BY test_id"
+        )
+        .await,
+        vec!["z-failed", "z-flaky", "z-retried", "z-skipped"]
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT passed FROM check_observation_passes WHERE observation_id = 'obs-a'"
+        )
+        .await,
+        plain_a as i64
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT passed FROM check_observation_passes WHERE observation_id = 'obs-b'"
+        )
+        .await,
+        plain_b as i64
+    );
+    // The two runs share one roster: obs-b's tests are numbered once.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM check_test_roster").await,
+        plain_a as i64
+    );
+    let passes = db
+        .read(|conn| Box::pin(async move { check_passes::plain_passes_of(conn, "obs-a").await }))
+        .await
+        .unwrap();
+    for pass in &passes {
+        let index: i64 = pass.test_id[1..].parse().unwrap();
+        let back = pass.duration_ms.unwrap() as f64;
+        let recorded = (index * 10) as f64;
+        assert!(
+            (back - recorded).abs() <= 0.06 * (1.0 + recorded),
+            "{}: {recorded} ms read back as {back}",
+            pass.test_id
+        );
+    }
+
+    // Nothing left to fold: the next pass reads past the kept rows and ends.
+    let report = run_rules(&db, NOW, budget, &mut state, &rule).await;
+    assert_eq!(
+        (report.end, report.rows()),
+        (PassEnd::Complete, 0),
+        "{report}"
+    );
 }

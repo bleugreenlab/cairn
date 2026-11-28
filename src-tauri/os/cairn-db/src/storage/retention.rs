@@ -48,6 +48,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::check_passes;
 use super::local_db::Site;
 use crate::storage::{
     Caller, CheckpointReport, DbResult, DrainBudget, LocalDb, MaintenanceRead, RowExt,
@@ -433,7 +434,14 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // transport and the table reached 10.7 GB in 42 hours.
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
     evict("write_check_waves", Eviction::SettledCheckRequests).budget(32),
-    owned("check_test_results", "check_result_observations").budget(1_100),
+    // A row that is not a plain pass goes with its observation by cascade; the
+    // plain passes rows recorded before cairn/7717 are folded into
+    // `check_observation_passes` and deleted by the evictor.
+    evict("check_test_results", Eviction::PlainPassTestResults).budget(1_100),
+    // One row per observation: a bitmap over the roster and a byte per pass.
+    owned("check_observation_passes", "check_result_observations"),
+    // One short row per distinct test id a check has ever reported.
+    owned("check_test_roster", "projects"),
     owned("check_deferred_tests", "check_result_observations"),
     owned("check_audit_findings", "check_result_observations"),
     owned("check_result_commit_aliases", "check_result_observations"),
@@ -1157,6 +1165,14 @@ pub enum Eviction {
     /// `inference_pin_moves` re-verifies that ended more than a week ago and
     /// whose candidate profile is gone. One still verifying is never deleted.
     EndedPinMoves,
+    /// `check_test_results` rows that are plain passes
+    /// ([`check_passes::PLAIN_PASS_ROW`]), which runs before cairn/7717 stored
+    /// one per passing test. Each page folds its rows into their observation's
+    /// `check_observation_passes` and deletes them in the same write, so a test
+    /// never leaves both or neither. Every other row is kept. New runs write no
+    /// such rows, so once the history is folded a pass only reads past the kept
+    /// rows.
+    PlainPassTestResults,
     /// Settled `check_requests` (`recorded`, `failed`, `cancelled`, `lost`):
     /// a write-cadence request a day after it settles once no wave of its job
     /// is undelivered, any other a week after it settles. Delivered
@@ -1169,7 +1185,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 14] = [
+    pub const ALL: [Eviction; 15] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1183,6 +1199,7 @@ impl Eviction {
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
+        Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
     ];
 
@@ -1201,6 +1218,7 @@ impl Eviction {
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
+            Eviction::PlainPassTestResults => "plain_pass_test_results",
             Eviction::SettledCheckRequests => "settled_check_requests",
         }
     }
@@ -1225,6 +1243,7 @@ impl Eviction {
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
+            Eviction::PlainPassTestResults => &["check_test_results"],
             Eviction::SettledCheckRequests => &["check_requests", "write_check_waves"],
         }
     }
@@ -1269,6 +1288,7 @@ impl Eviction {
                 let cutoff = (now - ENDED_PIN_MOVE_AGE_S) * 1_000;
                 select_flagged(db, "inference_pin_moves", PIN_MOVE_WALK, cutoff, cursor).await?
             }
+            Eviction::PlainPassTestResults => select_plain_passes(db, cursor).await?,
             Eviction::SettledCheckRequests => {
                 select_settled_check_requests(db, now, cursor).await?
             }
@@ -1278,6 +1298,30 @@ impl Eviction {
         let started = Instant::now();
         if rows > 0 && !selection.unlink_parents.is_empty() {
             delete_versions(db, &selection.unlink_parents, &selection.deletes).await?;
+        } else if rows > 0 && !selection.folds.is_empty() {
+            let folds = selection.folds.clone();
+            let deletes = selection.deletes.clone();
+            db.write(move |conn| {
+                let folds = folds.clone();
+                let deletes = deletes.clone();
+                Box::pin(async move {
+                    for fold in &folds {
+                        check_passes::record_plain_passes(
+                            conn,
+                            &fold.observation_id,
+                            &fold.project_id,
+                            &fold.check_name,
+                            &fold.passes,
+                        )
+                        .await?;
+                    }
+                    for (table, rowids) in deletes {
+                        delete_rowids(conn, table, &rowids).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
         } else if rows > 0 {
             let deletes = selection.deletes.clone();
             db.write(move |conn| {
@@ -1345,6 +1389,18 @@ struct Selection {
     /// Stored bytes of the selected rows, where the rule measures them
     /// ([`Eviction::measures_bytes`]).
     bytes: u64,
+    /// Plain passes the page's write records before it deletes their rows.
+    folds: Vec<PassFold>,
+}
+
+/// One observation's plain-pass rows a page folds.
+#[derive(Debug, Clone)]
+struct PassFold {
+    observation_id: String,
+    project_id: String,
+    check_name: String,
+    /// Each test with the duration its row recorded.
+    passes: Vec<(String, Option<i64>)>,
 }
 
 impl Selection {
@@ -1486,6 +1542,7 @@ fn journal_page(
         unlink_parents: Vec::new(),
         done,
         bytes: 0,
+        folds: Vec::new(),
     }
 }
 
@@ -1551,6 +1608,70 @@ async fn select_flagged(
                 .filter_map(|(rowid, flagged)| flagged.then_some(rowid))
                 .collect(),
         )],
+        ..Selection::default()
+    })
+}
+
+/// The plain-pass rows after the cursor's rowid, binding the cursor and the
+/// page size, each with its observation's project and check. A rowid range on
+/// the table filtered by the predicate, so a page reads past the rows it keeps
+/// without returning them.
+pub(crate) fn plain_pass_walk_sql() -> String {
+    format!(
+        "SELECT t.rowid, t.observation_id, t.test_id, t.duration_ms, o.project_id, o.check_name
+           FROM check_test_results t
+           JOIN check_result_observations o ON o.id = t.observation_id
+          WHERE t.rowid > ?1 AND {}
+          ORDER BY t.rowid LIMIT ?2",
+        check_passes::PLAIN_PASS_ROW
+    )
+}
+
+async fn select_plain_passes(db: &LocalDb, cursor: &mut Cursor) -> DbResult<Selection> {
+    let walked = db
+        .query_all(
+            plain_pass_walk_sql(),
+            (cursor.rowid, PAGE_ROWS as i64),
+            |row| {
+                Ok((
+                    row.i64(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.opt_i64(3)?,
+                    row.text(4)?,
+                    row.text(5)?,
+                ))
+            },
+        )
+        .await?;
+    if let Some((last, ..)) = walked.last() {
+        cursor.rowid = *last;
+    }
+    let done = walked.len() < PAGE_ROWS;
+    let mut rowids = Vec::with_capacity(walked.len());
+    let mut folds: Vec<PassFold> = Vec::new();
+    for (rowid, observation_id, test_id, duration_ms, project_id, check_name) in walked {
+        rowids.push(rowid);
+        match folds.last_mut() {
+            Some(fold) if fold.observation_id == observation_id => {
+                fold.passes.push((test_id, duration_ms));
+            }
+            _ => folds.push(PassFold {
+                observation_id,
+                project_id,
+                check_name,
+                passes: vec![(test_id, duration_ms)],
+            }),
+        }
+    }
+    Ok(Selection {
+        deletes: if rowids.is_empty() {
+            Vec::new()
+        } else {
+            vec![("check_test_results", rowids)]
+        },
+        folds,
+        done,
         ..Selection::default()
     })
 }
@@ -1693,6 +1814,7 @@ async fn select_terminal_streams(
                         unlink_parents: Vec::new(),
                         done,
                         bytes: 0,
+                        folds: Vec::new(),
                     },
                     next,
                 ))
@@ -1766,6 +1888,7 @@ async fn select_invalidated_codemaps(
                         unlink_parents: Vec::new(),
                         done,
                         bytes: 0,
+                        folds: Vec::new(),
                     },
                     next,
                 ))
@@ -1858,6 +1981,7 @@ async fn select_superseded_arcs(db: &LocalDb, cursor: &mut Cursor) -> DbResult<S
         unlink_parents: ids,
         done: false,
         bytes: 0,
+        folds: Vec::new(),
     })
 }
 
@@ -1940,6 +2064,7 @@ async fn select_settled_waits(db: &LocalDb, now: i64, cursor: &mut Cursor) -> Db
         unlink_parents: Vec::new(),
         done,
         bytes: 0,
+        folds: Vec::new(),
     })
 }
 
@@ -2057,6 +2182,7 @@ async fn select_settled_regenerations(
         },
         unlink_parents: Vec::new(),
         bytes: 0,
+        folds: Vec::new(),
     })
 }
 
@@ -2181,6 +2307,7 @@ async fn select_settled_check_requests(
         unlink_parents: Vec::new(),
         done: false,
         bytes: bytes as u64,
+        folds: Vec::new(),
     })
 }
 
@@ -2240,6 +2367,7 @@ async fn select_delivered_waves(
         unlink_parents: Vec::new(),
         done: over,
         bytes: bytes as u64,
+        folds: Vec::new(),
     })
 }
 
@@ -2380,6 +2508,7 @@ async fn select_settled_queue_entries(
         unlink_parents: Vec::new(),
         done,
         bytes: bytes.max(0) as u64,
+        folds: Vec::new(),
     })
 }
 

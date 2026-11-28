@@ -2476,6 +2476,8 @@ pub const TABLE_SCOPES: &[(&str, TableScope)] = &[
     ("write_check_waves", TableScope::ProjectScoped),
     ("check_observation_relabels", TableScope::ProjectScoped),
     ("check_test_results", TableScope::ProjectScoped),
+    ("check_observation_passes", TableScope::ProjectScoped),
+    ("check_test_roster", TableScope::ProjectScoped),
     ("check_deferred_tests", TableScope::ProjectScoped),
     ("check_audit_findings", TableScope::ProjectScoped),
     ("compile_facts", TableScope::ProjectScoped),
@@ -3440,6 +3442,14 @@ pub const PROJECT_REKEY_MANIFEST: &[RekeyTableManifest] = &[
     RekeyTableManifest {
         table: "check_deferred_tests",
         id_columns: &["observation_id"],
+    },
+    RekeyTableManifest {
+        table: "check_observation_passes",
+        id_columns: &["observation_id"],
+    },
+    RekeyTableManifest {
+        table: "check_test_roster",
+        id_columns: &["project_id"],
     },
     RekeyTableManifest {
         table: "check_audit_findings",

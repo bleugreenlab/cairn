@@ -1991,6 +1991,55 @@ pub(crate) struct CheckTestResultRow {
     /// (the one `phases.origin` names). `None` for a test that never started,
     /// a deferral, and a runner that does not stamp starts.
     pub started_offset_ms: Option<i64>,
+    /// `duration_ms` is a plain pass's duration read back from its bucket,
+    /// within about 10% (`cairn_db::storage::check_passes`).
+    pub duration_approximate: bool,
+}
+
+impl CheckTestResultRow {
+    /// Whether this outcome is a plain pass, which the store keeps as its
+    /// observation's pass set rather than as a row.
+    pub(crate) fn is_plain_pass(&self) -> bool {
+        cairn_db::storage::check_passes::is_plain_pass(
+            &self.status,
+            self.attempt_count,
+            self.flaky,
+            self.failure_excerpt.as_deref(),
+            self.skip_reason.as_deref(),
+            self.declaration_source.as_deref(),
+        )
+    }
+
+    /// A plain pass as a reader gets it back: its id, passed, and its
+    /// approximate duration; no start, no attempt count.
+    pub(crate) fn plain_pass(test_id: String, duration_ms: Option<i64>) -> Self {
+        Self {
+            test_id,
+            status: "passed".to_string(),
+            duration_approximate: duration_ms.is_some(),
+            duration_ms,
+            attempt_count: None,
+            failure_excerpt: None,
+            skip_reason: None,
+            declaration_source: None,
+            flaky: false,
+            started_offset_ms: None,
+        }
+    }
+
+    /// This outcome as the store reads it back: a plain pass reduced to
+    /// [`Self::plain_pass`] with its duration bucketed, anything else whole.
+    fn as_stored(&self) -> Self {
+        use cairn_db::storage::check_passes::{bucket_duration_ms, duration_bucket};
+        if self.is_plain_pass() {
+            Self::plain_pass(
+                self.test_id.clone(),
+                bucket_duration_ms(duration_bucket(self.duration_ms)),
+            )
+        } else {
+            self.clone()
+        }
+    }
 }
 
 impl From<&crate::execution::check_parsers::CheckTestResult> for CheckTestResultRow {
@@ -2007,6 +2056,7 @@ impl From<&crate::execution::check_parsers::CheckTestResult> for CheckTestResult
             started_offset_ms: test
                 .started_offset_ms
                 .and_then(|offset| i64::try_from(offset).ok()),
+            duration_approximate: false,
         }
     }
 }
@@ -2454,10 +2504,10 @@ fn observation_phases(row: &cairn_db::turso::Row, at: usize) -> DbResult<Observa
 /// in the order [`observation_test_row`] decodes them.
 const OBSERVATION_TEST_COLUMNS: &str = "test_id,status,duration_ms,attempt_count,failure_excerpt,skip_reason,declaration_source,flaky,started_offset_ms";
 
-/// One observation's per-test outcomes, its id bound as `?1`: the result rows
-/// united with the deferred tests as `status = 'deferred'`. Every per-test
-/// reader selects from this, never from either table alone, so a deferred test
-/// is visible as itself and no reader can count one as passed.
+/// One observation's stored per-test rows, its id bound as `?1`: the result
+/// rows united with the deferred tests as `status = 'deferred'`, so a deferred
+/// test is visible as itself and no reader can count one as passed. Its plain
+/// passes are not rows; [`observation_outcomes`] adds them.
 ///
 /// The id filter sits inside each arm because Turso pushes no predicate into a
 /// compound select. Filtered from outside, the union first materializes every
@@ -2472,14 +2522,56 @@ const OBSERVATION_TEST_OUTCOMES: &str =
       SELECT test_id,'deferred',duration_ms,attempt_count,NULL,NULL,NULL,0,NULL
         FROM check_deferred_tests WHERE observation_id=?1) outcomes";
 
-/// The per-test filter of a paged read: `?2` an exact status and `?3` a test-id
-/// substring, each ignored when NULL.
-const OBSERVATION_TEST_FILTER: &str =
-    "(?2 IS NULL OR status=?2) AND (?3 IS NULL OR instr(test_id,?3)>0)";
-
-/// An observation's whole test manifest, in test order.
+/// An observation's stored per-test rows, in test order.
 fn observation_tests_sql() -> String {
     format!("SELECT {OBSERVATION_TEST_COLUMNS} FROM {OBSERVATION_TEST_OUTCOMES} ORDER BY test_id")
+}
+
+/// An observation's whole test manifest, in test order: its stored rows and its
+/// plain passes. The two never name one test.
+async fn observation_outcomes(
+    conn: &crate::storage::TrackedConnection,
+    id: &str,
+) -> DbResult<Vec<CheckTestResultRow>> {
+    let mut rows = conn.query(observation_tests_sql(), params![id]).await?;
+    let mut tests = Vec::new();
+    while let Some(row) = rows.next().await? {
+        tests.push(observation_test_row(&row)?);
+    }
+    drop(rows);
+    let passes = cairn_db::storage::check_passes::plain_passes_of(conn, id).await?;
+    if !passes.is_empty() {
+        tests.extend(
+            passes
+                .into_iter()
+                .map(|pass| CheckTestResultRow::plain_pass(pass.test_id, pass.duration_ms)),
+        );
+        tests.sort_by(|a, b| a.test_id.cmp(&b.test_id));
+    }
+    Ok(tests)
+}
+
+/// One page of an observation's manifest after the page's filters (an exact
+/// status, a test-id substring), and how many tests passed the filters.
+async fn observation_test_page(
+    conn: &crate::storage::TrackedConnection,
+    id: &str,
+    status: Option<&str>,
+    name: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> DbResult<(Vec<CheckTestResultRow>, usize)> {
+    let matching: Vec<CheckTestResultRow> = observation_outcomes(conn, id)
+        .await?
+        .into_iter()
+        .filter(|test| status.is_none_or(|status| test.status == status))
+        .filter(|test| name.is_none_or(|name| test.test_id.contains(name)))
+        .collect();
+    let total = matching.len();
+    Ok((
+        matching.into_iter().skip(offset).take(limit).collect(),
+        total,
+    ))
 }
 
 /// Status counts over the whole observation, before any page/name/status filter.
@@ -2551,20 +2643,9 @@ async fn observation_test_totals(
             _ => {}
         }
     }
+    drop(rows);
+    counts.passed += cairn_db::storage::check_passes::plain_pass_count(conn, id).await?;
     Ok(counts)
-}
-
-fn observation_test_count_sql() -> String {
-    format!("SELECT COUNT(*) FROM {OBSERVATION_TEST_OUTCOMES} WHERE {OBSERVATION_TEST_FILTER}")
-}
-
-/// One page of the filtered manifest: `?4` rows from offset `?5`.
-fn observation_test_page_sql() -> String {
-    format!(
-        "SELECT {OBSERVATION_TEST_COLUMNS} FROM {OBSERVATION_TEST_OUTCOMES}
-          WHERE {OBSERVATION_TEST_FILTER}
-          ORDER BY test_id ASC LIMIT ?4 OFFSET ?5"
-    )
 }
 
 /// One per-test row selected as [`OBSERVATION_TEST_COLUMNS`].
@@ -2579,6 +2660,7 @@ fn observation_test_row(row: &cairn_db::turso::Row) -> DbResult<CheckTestResultR
         declaration_source: row.opt_text(6)?,
         flaky: row.i64(7)? != 0,
         started_offset_ms: row.opt_i64(8)?,
+        duration_approximate: false,
     })
 }
 
@@ -2860,16 +2942,14 @@ pub(crate) fn record_fresh_check_observation(
                             observation.id
                         )));
                     }
-                    let mut tests = conn.query(
-                        observation_tests_sql(),
-                        params![observation.id.as_str()],
-                    ).await?;
-                    let mut stored = Vec::new();
-                    while let Some(row) = tests.next().await? {
-                        stored.push(observation_test_row(&row)?);
-                    }
-                    let mut expected: Vec<CheckTestResultRow> =
-                        observation.stored_rows().into_iter().cloned().collect();
+                    // Both sides in the shape the store reads back, so an
+                    // observation recorded before plain passes left the rows
+                    // compares equal to its own re-recording.
+                    let stored: Vec<CheckTestResultRow> =
+                        observation_outcomes(conn, &observation.id).await?
+                            .iter().map(CheckTestResultRow::as_stored).collect();
+                    let mut expected: Vec<CheckTestResultRow> = observation
+                        .stored_rows().into_iter().map(CheckTestResultRow::as_stored).collect();
                     expected.sort_by(|a, b| a.test_id.cmp(&b.test_id));
                     if stored != expected {
                         return Err(crate::storage::DbError::internal(format!(
@@ -2951,7 +3031,26 @@ pub(crate) fn record_fresh_check_observation(
                         trailing_provenance.into()
                     ]),
                 ).await?;
-                for test in &observation.tests {
+                // A plain pass is not a row: it joins the observation's pass
+                // set, one row for the whole run (cairn/7717). The schema's
+                // one-outcome-per-test triggers cannot see the set, so the
+                // write holds the rule for it.
+                let deferred: std::collections::HashSet<&str> = observation.tests.iter()
+                    .filter(|test| test.status == "deferred")
+                    .map(|test| test.test_id.as_str())
+                    .collect();
+                let mut plain_passes = Vec::new();
+                for test in observation.stored_rows() {
+                    if test.is_plain_pass() {
+                        if deferred.contains(test.test_id.as_str()) {
+                            return Err(crate::storage::DbError::internal(format!(
+                                "observation {}: a deferred test cannot also have a result row: {}",
+                                observation.id, test.test_id
+                            )));
+                        }
+                        plain_passes.push((test.test_id.clone(), test.duration_ms));
+                        continue;
+                    }
                     // `check_test_results.status` cannot hold `deferred`, and must
                     // not: a deferral is not a test result. It has its own table.
                     if test.status == "deferred" {
@@ -2978,6 +3077,10 @@ pub(crate) fn record_fresh_check_observation(
                             i64::from(test.flaky), test.started_offset_ms],
                     ).await?;
                 }
+                cairn_db::storage::check_passes::record_plain_passes(
+                    conn, &observation.id, &observation.project_id, &observation.check_name,
+                    &plain_passes,
+                ).await?;
                 for finding in &observation.audit_findings {
                     conn.execute(
                         "INSERT INTO check_audit_findings (
@@ -3435,18 +3538,12 @@ pub(crate) fn get_check_result_observation(
                     audit_findings, audit_reported,
                     test_total: 0, test_offset: offset,
                 };
-                let mut totals = conn.query(
-                    observation_test_count_sql(),
-                    params![observation_id.as_str(), keys.4.as_deref(), keys.5.as_deref()]
+                drop(rows);
+                let (tests, total) = observation_test_page(
+                    conn, &observation_id, keys.4.as_deref(), keys.5.as_deref(), limit, offset,
                 ).await?;
-                projection.test_total = totals.next().await?.expect("COUNT always returns a row").i64(0)? as usize;
-                let mut tests = conn.query(
-                    observation_test_page_sql(),
-                    params![observation_id.as_str(), keys.4.as_deref(), keys.5.as_deref(), limit as i64, offset as i64]
-                ).await?;
-                while let Some(test) = tests.next().await? {
-                    projection.tests.push(observation_test_row(&test)?);
-                }
+                projection.tests = tests;
+                projection.test_total = total;
                 Ok(Some(projection))
             })
         }).await.map_err(|e| format!("Failed to load check observation: {e}"))
@@ -3584,12 +3681,8 @@ fn load_observation_row(
                     test_total: 0,
                     test_offset: 0,
                 };
-                let mut tests = conn
-                    .query(observation_tests_sql(), params![id.as_str()])
-                    .await?;
-                while let Some(test) = tests.next().await? {
-                    projection.tests.push(observation_test_row(&test)?);
-                }
+                drop(rows);
+                projection.tests = observation_outcomes(conn, &id).await?;
                 projection.test_total = projection.tests.len();
                 Ok(Some(projection))
             })
@@ -4003,8 +4096,6 @@ pub(crate) mod tests {
         for (label, sql, binds) in [
             ("manifest", observation_tests_sql(), 1),
             ("global counts", observation_test_totals_sql(), 1),
-            ("test count", observation_test_count_sql(), 3),
-            ("test page", observation_test_page_sql(), 5),
         ] {
             let plan = query_plan(&db, sql, binds).await;
             for table in ["check_test_results", "check_deferred_tests"] {
@@ -4184,6 +4275,7 @@ pub(crate) mod tests {
                 declaration_source: None,
                 flaky: false,
                 started_offset_ms: None,
+                duration_approximate: false,
             }],
         };
         observation.sealed_coordinate = SealedCheckCoordinate::new(
@@ -4599,6 +4691,132 @@ pub(crate) mod tests {
         assert_eq!(findings, Some(1));
     }
 
+    /// A run's plain passes are its pass set, one row, and every other outcome
+    /// is a row (cairn/7717): N plain passes and M other outcomes write M rows,
+    /// and the observation reads back with every test and the same counts.
+    #[tokio::test]
+    async fn a_recorded_run_stores_rows_only_for_what_did_not_plainly_pass() {
+        let db = cache_db().await;
+        let mut write = observation("obs-split", "commit-split", "env-split");
+        let row = |id: &str, status: &str| CheckTestResultRow {
+            test_id: id.to_string(),
+            status: status.to_string(),
+            duration_ms: Some(400),
+            attempt_count: Some(1),
+            failure_excerpt: None,
+            skip_reason: None,
+            declaration_source: None,
+            flaky: false,
+            started_offset_ms: Some(7),
+            duration_approximate: false,
+        };
+        let plain = 40;
+        write.tests = (0..plain)
+            .map(|n| row(&format!("crate::pass_{n:02}"), "passed"))
+            .collect();
+        let kept = [
+            CheckTestResultRow {
+                failure_excerpt: Some("boom".into()),
+                ..row("crate::z_fails", "failed")
+            },
+            CheckTestResultRow {
+                skip_reason: Some("jj-unavailable".into()),
+                duration_ms: None,
+                started_offset_ms: None,
+                ..row("crate::z_skips", "skipped")
+            },
+            CheckTestResultRow {
+                flaky: true,
+                attempt_count: Some(2),
+                ..row("crate::z_flaky", "passed")
+            },
+        ];
+        write.tests.extend(kept.iter().cloned());
+        record_fresh_check_observation(db.clone(), write.clone()).unwrap();
+
+        let rows = db
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM check_test_results WHERE observation_id='obs-split'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            Some(kept.len() as i64),
+            "M rows, none for a plain pass"
+        );
+        let set = db
+            .query_opt_i64(
+                "SELECT passed FROM check_observation_passes WHERE observation_id='obs-split'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set, Some(plain as i64), "one row holds the N plain passes");
+
+        let loaded =
+            get_check_result_observation_by_handle(db.clone(), "project-a", &write.public_handle)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            loaded.persisted_counts,
+            ObservationTestCounts {
+                passed: plain + 1,
+                failed: 1,
+                skipped: 1,
+                deferred: 0,
+                self_skipped: 1
+            }
+        );
+        assert_eq!(loaded.tests.len(), plain + kept.len());
+        for test in &loaded.tests {
+            match kept.iter().find(|kept| kept.test_id == test.test_id) {
+                // Whole, start offset and attempt count included.
+                Some(kept) => assert_eq!(test, kept),
+                None => {
+                    assert_eq!(test.status, "passed");
+                    assert!(test.duration_approximate);
+                    let duration = test.duration_ms.unwrap();
+                    assert!((380..=420).contains(&duration), "{duration} ms");
+                }
+            }
+        }
+        let passed_page = get_check_result_observation(
+            db.clone(),
+            "project-a",
+            "commit-split",
+            &write.check_name,
+            "env-split",
+            write.result_schema_version,
+            Some("passed"),
+            Some("pass_1"),
+            5,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(passed_page.test_total, 10, "pass_10 to pass_19");
+        let names: Vec<&str> = passed_page
+            .tests
+            .iter()
+            .map(|t| t.test_id.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "crate::pass_12",
+                "crate::pass_13",
+                "crate::pass_14",
+                "crate::pass_15",
+                "crate::pass_16"
+            ]
+        );
+
+        // Re-recording the identical run is idempotent against the stored shape.
+        record_fresh_check_observation(db.clone(), write).unwrap();
+    }
+
     /// A fast-tier observation persists its deferrals beside, never inside,
     /// `check_test_results`: no query over that table can count one as passed,
     /// every reader sees it through `check_test_outcomes`, and the observation
@@ -4619,6 +4837,7 @@ pub(crate) mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         });
         record_fresh_check_observation(db.clone(), write.clone()).unwrap();
         // Re-recording the identical observation is idempotent: the manifest
@@ -4635,12 +4854,12 @@ pub(crate) mod tests {
         assert_eq!(in_results, Some(0), "a deferral is not a test result");
         let passed = db
             .query_opt_i64(
-                "SELECT COUNT(*) FROM check_test_results WHERE observation_id='obs-fast' AND status='passed'",
+                "SELECT passed FROM check_observation_passes WHERE observation_id='obs-fast'",
                 (),
             )
             .await
             .unwrap();
-        assert_eq!(passed, Some(1));
+        assert_eq!(passed, Some(1), "the plain pass is in the pass set");
 
         let by_handle =
             get_check_result_observation_by_handle(db.clone(), "project-a", &write.public_handle)
@@ -4846,6 +5065,7 @@ pub(crate) mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         };
         let mut whole = observation("obs-accounted", "commit-accounted", "env-accounted");
         whole.selection = Some("full".to_string());
@@ -4958,25 +5178,18 @@ pub(crate) mod tests {
             write.tests = parsed.tests.iter().map(CheckTestResultRow::from).collect();
             record_fresh_check_observation(db.clone(), write.clone()).unwrap();
 
-            let stored = db
-                .query_all(
-                    format!(
-                        "SELECT test_id FROM check_test_results WHERE observation_id='{}' ORDER BY test_id",
-                        write.id
-                    ),
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            let mut expected: Vec<String> = parsed.tests.iter().map(|t| t.id.clone()).collect();
-            expected.sort();
-            assert_eq!(stored, expected, "{name}: every row reads back");
-
             let projection =
                 get_check_result_observation_by_handle(db.clone(), "arb", &write.public_handle)
                     .unwrap()
                     .unwrap();
+            let stored: Vec<&str> = projection
+                .tests
+                .iter()
+                .map(|t| t.test_id.as_str())
+                .collect();
+            let mut expected: Vec<&str> = parsed.tests.iter().map(|t| t.id.as_str()).collect();
+            expected.sort();
+            assert_eq!(stored, expected, "{name}: every test reads back");
             let evidence = reconcile_evidence(EvidenceInputs {
                 parsed: projection.verdict_result.as_ref(),
                 failure_kind: projection.failure_kind.as_deref(),
@@ -5016,6 +5229,7 @@ pub(crate) mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         };
         let title = "seed guards > rejects unsafe configuration";
         let mut collided = observation("obs-collided", "commit-collided", "env-collided");
@@ -7032,13 +7246,15 @@ pub(crate) mod tests {
         let mut stored: Vec<_> = loaded
             .tests
             .iter()
-            .map(|row| (&row.test_id, &row.status, row.duration_ms))
+            .map(|row| (row.test_id.clone(), row.status.clone(), row.duration_ms))
             .collect();
         stored.sort();
+        // A plain pass's duration reads back at its bucket's centre.
         let mut expected: Vec<_> = parsed
             .tests
             .iter()
-            .map(|row| (&row.id, &row.status, row.duration_ms.map(|ms| ms as i64)))
+            .map(|row| CheckTestResultRow::from(row).as_stored())
+            .map(|row| (row.test_id, row.status, row.duration_ms))
             .collect();
         expected.sort();
         assert_eq!(stored, expected);
@@ -7105,6 +7321,7 @@ pub(crate) mod tests {
                 declaration_source: None,
                 flaky: false,
                 started_offset_ms: None,
+                duration_approximate: false,
             })
             .collect();
         record_fresh_check_observation(db.clone(), write).unwrap();
@@ -8045,6 +8262,7 @@ pub(crate) mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         });
         assert!(record_fresh_check_observation(db.clone(), conflicting).is_err());
 
@@ -8134,6 +8352,7 @@ pub(crate) mod tests {
             declaration_source: None,
             flaky: false,
             started_offset_ms: None,
+            duration_approximate: false,
         }];
         record_fresh_check_observation(db.clone(), red).unwrap();
         let mut green = observation("obs-green", "commit-1", "env-a");
