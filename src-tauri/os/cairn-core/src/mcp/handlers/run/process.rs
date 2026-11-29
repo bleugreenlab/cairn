@@ -308,6 +308,7 @@ pub(crate) async fn run_one(
             project,
             args,
             timeout,
+            background: _,
         } => {
             let explicit_project_id = if let Some(project) = project.as_deref() {
                 orch.db
@@ -646,7 +647,7 @@ pub(crate) async fn run_one(
 /// Execute a proxied MCP `tools/call` through the host gateway. A missing
 /// gateway or a down/erroring server fails this item only — never the batch.
 ///
-/// The item runs to its bound ([`super::mcp_item_bound`]) unless `interrupt`
+/// The item runs to its bound ([`super::response_item_bound`]) unless `interrupt`
 /// ends it first: a stopped run, an abandoned call, or a window above it that
 /// closed. Ending early in any way drops the gateway call, which cancels the
 /// request at the server.
@@ -666,6 +667,7 @@ async fn run_mcp_call(
         tool,
         args,
         timeout,
+        background: _,
         route,
     } = spec;
     let Some(gateway) = orch.mcp_gateway() else {
@@ -705,7 +707,7 @@ async fn run_mcp_call(
     // say what set it. The gateway is handed the same bound, but this timer
     // starts first (it also covers connecting) and is polled first, so it is
     // the one that fires.
-    let bound = super::mcp_item_bound(timeout);
+    let bound = super::response_item_bound(timeout);
     let limit_ms = u32::try_from(bound.limit.as_millis()).unwrap_or(u32::MAX);
     let brokered = match config.brokered(&credential_key, "mcp tool call") {
         Ok(config) => config,
@@ -850,8 +852,9 @@ struct MachineServiceCall {
 /// batch routed it to.
 ///
 /// It is an MCP-tool item in every way a caller sees: the same bound
-/// ([`super::mcp_item_bound`]), the same interruption, and the same batch that
-/// parks past the window and delivers this result when it lands. What it
+/// ([`super::response_item_bound`]), the same interruption, and the same batch
+/// that parks or goes to the background past the window and delivers this
+/// result when it lands. What it
 /// cannot do is suspend for follow-up input: a durable continuation resumes on
 /// a pooled gateway session, and a placed facade has none.
 async fn run_machine_service_call(
@@ -896,7 +899,7 @@ async fn run_machine_service_call(
     let Some(facade) = instance.facade.clone() else {
         return ItemOutcome::failed(header, format!("{key} on `{machine}` is starting"));
     };
-    let bound = super::mcp_item_bound(timeout);
+    let bound = super::response_item_bound(timeout);
     let limit_ms = u32::try_from(bound.limit.as_millis()).unwrap_or(u32::MAX);
     let in_flight = InFlightPlacedCall::enter(facade.key(), &tool);
     let call = gateway.call_placed_tool_once(facade, &tool, args, Some(limit_ms));

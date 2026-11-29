@@ -67,9 +67,14 @@ pub struct RunItem {
     /// is absent — a direct argv/stdin exec, no shell, no temp file.
     #[serde(default)]
     pub(crate) code: Option<String>,
-    /// Fire-and-forget flag for a workflow run target (CAIRN-2487): `true`
-    /// returns the workflow URI immediately and wakes the caller on completion
-    /// instead of suspending it inline. Ignored for non-workflow items.
+    /// Whether the call waits for this item. Honoured by workflow, MCP-tool and
+    /// response targets and ignored for any other item. For a workflow target
+    /// (CAIRN-2487), `true` returns the workflow URI immediately and wakes the
+    /// caller on completion. For an MCP-tool or response item, `true` answers
+    /// the call at once with its batch's handle and the result arrives as a
+    /// notice, and `false` waits (suspending past the window). An MCP-tool item
+    /// that sets neither this nor `timeout` waits through the window and then
+    /// goes to the background.
     #[serde(default)]
     pub(crate) background: Option<bool>,
     /// Language for an inline `code` item: `typescript`/`ts`, `javascript`/`js`
@@ -208,6 +213,8 @@ pub(crate) enum RunSpec {
         project: Option<String>,
         args: serde_json::Value,
         timeout: Option<u32>,
+        /// The item's `background` ([`RunItem::background`]).
+        background: Option<bool>,
     },
     /// A cairn-models verb called with a named model through its door
     /// (`cairn://models/<verb>`), executed on the host. `args` is the item's
@@ -240,6 +247,8 @@ pub(crate) struct McpCallSpec {
     pub(super) tool: String,
     pub(super) args: serde_json::Value,
     pub(super) timeout: Option<u32>,
+    /// The item's `background` ([`RunItem::background`]).
+    pub(super) background: Option<bool>,
     /// How the call reaches its server.
     pub(super) route: McpRoute,
 }

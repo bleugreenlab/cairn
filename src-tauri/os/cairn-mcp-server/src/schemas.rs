@@ -370,10 +370,13 @@ pub struct RunItemInput {
     /// item runs to this bound, or to its definition's own timeout when it is
     /// omitted, up to the same ceiling, because its batch suspends. An MCP-tool
     /// item runs to this bound up to the same ceiling and suspends the same way;
-    /// omitting it keeps the MCP gateway's 30-second default. A response or
-    /// MCP-tool item called from @cairn/sdk inside a shell or script item cannot
-    /// suspend and ends at 120 seconds. A REPL or decide item executes on the
-    /// host and is capped at the 120-second synchronous window.
+    /// omitting it sets no kill bound below the ceiling: the item runs inline
+    /// through the 120-second window and then goes to the background (see
+    /// `background`). A response or MCP-tool item called from @cairn/sdk inside a
+    /// shell or script item cannot suspend: with this set it ends at 120
+    /// seconds, and one that goes to the background answers with its handle
+    /// there. A REPL or decide item executes on the host and is capped at the
+    /// 120-second synchronous window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
     /// A `cairn://skills/<id>/scripts/<name>` target. Mutually exclusive with `command` and `code`.
@@ -399,9 +402,16 @@ pub struct RunItemInput {
     /// first with a `write` to `cairn:~/repl/<slug>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<String>,
-    /// For a `cairn://workflows/...` target only: `true` returns the workflow
-    /// URI at once and wakes the caller when it completes, instead of
-    /// suspending the call until the workflow finishes.
+    /// Whether the call waits for this item. Honoured by workflow
+    /// (`cairn://workflows/...`), MCP-tool (`cairn://mcp/...`) and response
+    /// (`cairn://responses/...`) targets; shell, code and skill-script items
+    /// ignore it. `true` answers at once: a workflow with its URI, waking the
+    /// caller when it completes; an MCP-tool or response item with its batch's
+    /// `cairn:~/batches/<id>` handle, the result arriving as a notice (one such
+    /// item takes its whole batch). `false` waits, suspending past the
+    /// 120-second window up to `timeout` or the 6-hour ceiling. An MCP-tool item
+    /// that sets neither this nor `timeout` waits through the window, then goes
+    /// to the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
     /// Suspend this turn without polling until a duration elapses, a terminal
@@ -704,8 +714,8 @@ mod tests {
         assert!(error.ends_with("Nothing ran."), "{error}");
     }
 
-    /// `background` is a documented workflow-target key: it reaches the
-    /// backend instead of being dropped.
+    /// `background` is a documented key (workflow, MCP-tool and response
+    /// targets): it reaches the backend instead of being dropped.
     #[test]
     fn background_is_forwarded() {
         let input = run_input(serde_json::json!({

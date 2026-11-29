@@ -6502,8 +6502,8 @@ pub(crate) fn clamp_run_item_timeout_ms(requested: Option<u32>) -> u32 {
 /// an ordinary item timeout with a real result block.
 ///
 /// Response and MCP-tool items are host items too, but their batch suspends
-/// ([`run_suspendable_host_batch`]), so they take the run-item ceiling instead
-/// ([`response_item_bound`], [`mcp_item_bound`]).
+/// ([`run_suspendable_host_batch`]) or goes to the background ([`Background`]),
+/// so they take the run-item ceiling instead ([`response_item_bound`]).
 pub(crate) const MAX_HOST_ITEM_TIMEOUT_MS: u32 =
     cairn_common::run_contract::RUN_GRACE_WINDOW_MS as u32;
 
@@ -6548,10 +6548,12 @@ pub(crate) fn host_item_bound(requested: Option<u32>) -> crate::responses::Invoc
 /// Why a response or MCP-tool item cannot outlive the run-item ceiling.
 pub(crate) const RUN_ITEM_CEILING_WHY: &str = "A response or MCP-tool item suspends with its batch and runs to its own bound, up to the 6-hour ceiling on a single `run` batch, which no item outlives.";
 
-/// The bound a response item runs under: its own ask up to the run-item
-/// ceiling, and the ceiling when it asked for nothing, so that the definition's
-/// own timeout governs each provider request. A response item can reach the
-/// ceiling because its batch suspends ([`run_suspendable_host_batch`]).
+/// The bound a response or MCP-tool item runs under: its own ask up to the
+/// run-item ceiling, and the ceiling when it asked for nothing (a response
+/// definition's own timeout still governs each provider request). Either can
+/// reach the ceiling because its batch suspends ([`run_suspendable_host_batch`])
+/// or goes to the background ([`Background`]), so no call is killed for want
+/// of a declared bound.
 pub(crate) fn response_item_bound(requested: Option<u32>) -> crate::responses::InvocationBound {
     let limit = clamp_run_item_timeout_ms(requested);
     let duration = |ms: u32| std::time::Duration::from_millis(u64::from(ms));
@@ -6562,28 +6564,6 @@ pub(crate) fn response_item_bound(requested: Option<u32>) -> crate::responses::I
             requested: requested.map(duration),
             why: RUN_ITEM_CEILING_WHY,
         }),
-    }
-}
-
-/// Why an MCP-tool item that declared no `timeout` is held to the gateway's
-/// default rather than left to run to completion.
-pub(crate) const MCP_GATEWAY_DEFAULT_WHY: &str = "An external server is arbitrary code, so a call that declares no bound is held to the gateway's default; declare `timeout` on the item, up to the 6-hour run-item ceiling, for a call you know runs long.";
-
-/// The bound an MCP-tool item runs under: its own ask up to the run-item
-/// ceiling, and the gateway's default when it asked for nothing. An undeclared
-/// call to arbitrary code never rides the six-hour horizon. It can reach the
-/// ceiling because its batch suspends ([`run_suspendable_host_batch`]).
-pub(crate) fn mcp_item_bound(requested: Option<u32>) -> crate::responses::InvocationBound {
-    match requested {
-        Some(_) => response_item_bound(requested),
-        None => crate::responses::InvocationBound {
-            limit: crate::mcp::gateway::DEFAULT_MCP_TIMEOUT,
-            cap: Some(crate::responses::BoundCap {
-                name: "MCP gateway default",
-                requested: None,
-                why: MCP_GATEWAY_DEFAULT_WHY,
-            }),
-        },
     }
 }
 
@@ -6697,8 +6677,8 @@ fn room_wait_horizon_unix_ms(
 ///
 /// Response, decide, and MCP-tool items keep the caller's ask instead: when one
 /// times out, its failure has to say what was asked as well as what was
-/// enforced, and [`response_item_bound`], [`host_item_bound`], and
-/// [`mcp_item_bound`] derive both where the item runs.
+/// enforced, and [`response_item_bound`] and [`host_item_bound`] derive both
+/// where the item runs.
 fn apply_run_item_timeouts(resolved: &mut [(String, Result<RunSpec, String>)]) {
     for (_, spec) in resolved {
         if let Ok(RunSpec::Shell { timeout, .. } | RunSpec::Script { timeout, .. }) = spec {
@@ -7148,6 +7128,7 @@ async fn capture_current_for_batch(
         host: false,
         may_park: true,
         verdict_only: false,
+        background: Background::Never,
     });
     control.begin_placement("preparing its captured base".into());
     record_detached(orch, request, control, detached::INLINE_CAPTURE).await?;
@@ -7961,7 +7942,60 @@ impl HostBatch {
             _ => false,
         })
     }
+
+    /// When this batch's call stops waiting for it and answers with its
+    /// handle. The handle is the batch's, so one item that goes to the
+    /// background takes the whole batch with it: its other items keep running
+    /// in it and their results arrive with its notice.
+    fn background(&self) -> Background {
+        let mut background = Background::Never;
+        for (_, spec) in &self.resolved {
+            let (asked, timeout, unasked_goes) = match spec {
+                Ok(RunSpec::McpCall(call)) => (call.background, call.timeout, true),
+                // Every response definition declares a timeout of its own, so a
+                // response item never goes to the background unasked.
+                Ok(RunSpec::ResponseCall {
+                    background,
+                    timeout,
+                    ..
+                }) => (*background, *timeout, false),
+                _ => continue,
+            };
+            match asked {
+                Some(true) => return Background::Now,
+                None if unasked_goes && timeout.is_none() => {
+                    background = Background::PastWindow;
+                }
+                _ => {}
+            }
+        }
+        background
+    }
 }
+
+/// When a host batch's call answers with the batch's handle instead of its
+/// result ([`CallAnswer::detach`]). The batch keeps running, and its result
+/// reaches the job as a notice. Nothing failed, so that answer is not an error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Background {
+    /// The call waits: inline, then held or parked past the window.
+    #[default]
+    Never,
+    /// An MCP-tool item declared neither `timeout` nor `background`. The call
+    /// waits through the window and then answers with the handle: an agent
+    /// that named no bound has not said it needs the answer before it goes on,
+    /// and killing the call at a guessed bound would discard its work.
+    PastWindow,
+    /// An MCP-tool or response item asked for `background: true`: the call
+    /// answers at once.
+    Now,
+}
+
+/// Why a batch with an item that asked for `background: true` detached.
+const BACKGROUND_REQUESTED: &str = "an item in it asked for `background: true`";
+
+/// Why a batch with an MCP-tool item that declared no `timeout` detached.
+const UNDECLARED_PAST_WINDOW: &str = "an MCP-tool call in it declared no `timeout` and was still running when this call's 120-second window closed";
 
 /// Run a host batch's items: in order with fail-fast, or each on its own task.
 /// `interrupt` reaches every response and MCP-tool item, and once it fires a
@@ -8122,11 +8156,12 @@ fn joined_host_outcomes(
 ///
 /// A response or MCP-tool item may legitimately take minutes, so such a batch
 /// may park like a routed one ([`answer_call`] decides), marked as holding no
-/// tree. Its items are reachable through the batch control's interrupter:
-/// the call caps them at grace when it cannot park, a stop ends them while
-/// parked, and a dropped call cancels them. Decide and REPL items are capped
-/// at the window and never need to park (`suspendable` is false for a batch of
-/// only those).
+/// tree, or go to the background ([`HostBatch::background`]). Its items are
+/// reachable through the batch control's interrupter: the call caps them at
+/// grace when it cannot park, a stop ends them while parked, a cancel through
+/// its handle ends them in the background, and a dropped call cancels them.
+/// Decide and REPL items are capped at the window and never need to park
+/// (`suspendable` is false for a batch of only those).
 async fn run_host_batch(
     orch: &Orchestrator,
     settlement: RunBatchSettlement,
@@ -8135,12 +8170,17 @@ async fn run_host_batch(
     deadlines: CallDeadlines,
     suspendable: bool,
 ) -> String {
+    let background = batch.background();
     control.set_facts(BatchFacts {
         store_lock: settlement.store_lock.clone(),
         host: true,
         may_park: suspendable,
         verdict_only: settlement.verdict_only,
+        background,
     });
+    if background == Background::Now {
+        control.backgrounded.notify_one();
+    }
     control.phase_done("prepare");
     let (interrupter, interrupt) = crate::responses::interruption();
     control.set_interrupter(interrupter);
@@ -8170,7 +8210,15 @@ async fn run_host_batch(
         settled.text.push_str(&format!("\n\nNote: {note}."));
     }
     control.phase_done("settle");
-    control.set_verdict(settled.verdict.clone());
+    // A principal's cancel ends a host batch by interrupting its items, which
+    // then fail. Its verdict names the cancel, as a routed batch's cancelled
+    // outcome does, so neither the canceller's report nor the batch's notice
+    // reads it as a failure of the batch's own.
+    let verdict = match control.cancelled() {
+        Some(_) if settled.verdict != detached::SUCCEEDED_VERDICT => "it was cancelled".to_string(),
+        _ => settled.verdict.clone(),
+    };
+    control.set_verdict(verdict);
     settled_envelope(settled)
 }
 
@@ -8206,7 +8254,11 @@ async fn run_host_batch_declaring(
     let control = BatchControl::new(settlement.commit_msg.is_some());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (task_orch, task_control) = (orch.clone(), control.clone());
+    // Live for as long as its task runs, as a `run` call's batch is, so a
+    // cancel through its handle reaches it.
+    let live = detached::LiveBatch::claim(&control);
     cairn_common::task::spawn(async move {
+        let _live = live;
         let envelope = run_host_batch(
             &task_orch,
             settlement,
@@ -9542,6 +9594,7 @@ async fn run_routed_batch(
         host: false,
         may_park: true,
         verdict_only: settlement.verdict_only,
+        background: Background::Never,
     });
     control.set_persisted(settlement.persist(placement.residence));
     if let Err(error) = control.persist_recorded_settlement(&orch.fleet).await {
@@ -10200,6 +10253,8 @@ struct BatchFacts {
     /// The batch runs against a pinned revision in a checkout of its own
     /// (`branch:`), so the branch moving never disturbs it.
     verdict_only: bool,
+    /// When the call answers with the batch's handle instead of its result.
+    background: Background,
 }
 
 /// Where a batch stands on its way to a machine, as its detached row says.
@@ -10275,6 +10330,10 @@ struct BatchControl {
     arrived_ms: i64,
     /// The request's durable lifecycle row ([`ledger`]).
     ledger: ledger::Ledger,
+    /// Fired once preparation finds an item that asked for `background:
+    /// true`, so the call answers with the handle at once rather than at its
+    /// window ([`Background::Now`]).
+    backgrounded: tokio::sync::Notify,
 }
 
 /// What a batch's items are doing, as its own task and its machine report.
@@ -10317,6 +10376,7 @@ impl BatchControl {
                 host: false,
                 may_park: true,
                 verdict_only: false,
+                background: Background::Never,
             }),
             verdict: std::sync::Mutex::new(None),
             snapshot_attribution: Default::default(),
@@ -10341,6 +10401,7 @@ impl BatchControl {
             attempt: std::sync::Mutex::new(None),
             arrived_ms: chrono::Utc::now().timestamp_millis(),
             ledger: ledger::Ledger::default(),
+            backgrounded: tokio::sync::Notify::new(),
         })
     }
 
@@ -11880,6 +11941,11 @@ impl CallAnswer {
     /// one, or, when it cannot park, detach the batch and still answer in time.
     async fn park(&mut self, request: &McpCallbackRequest) -> String {
         let started = std::time::Instant::now();
+        match self.control.facts().background {
+            Background::Never => {}
+            Background::PastWindow => return self.detach(UNDECLARED_PAST_WINDOW).await,
+            Background::Now => return self.detach(BACKGROUND_REQUESTED).await,
+        }
         if !self.control.facts().may_park {
             return self
                 .cannot_park("its batch runs on the host and cannot suspend")
@@ -11963,10 +12029,11 @@ impl CallAnswer {
     /// its work. The call answers with the batch's handle, and the result
     /// reaches the job as a notice when it settles.
     ///
-    /// A host batch is not detached: it holds no tree and cannot commit, and
-    /// its response and MCP-tool items are capped at the grace window instead,
-    /// so it answers inline with the cap's reason (what the `run` description
-    /// promises an SDK call nested in a shell item).
+    /// A host batch is not detached here: it holds no tree and cannot commit,
+    /// and its response and MCP-tool items are capped at the grace window
+    /// instead, so it answers inline with the cap's reason (what the `run`
+    /// description promises an SDK call nested in a shell item). One that goes
+    /// to the background has already detached ([`Self::park`]).
     async fn cannot_park(&mut self, reason: &str) -> String {
         let facts = self.control.facts();
         if !facts.may_park || facts.host {
@@ -12015,7 +12082,15 @@ impl CallAnswer {
         {
             log::warn!("could not record run batch transport handoff: {error}");
         }
+        let backgrounded = self.control.facts().background != Background::Never;
         let text = match self.control.unplaced() {
+            _ if backgrounded => {
+                log::info!(
+                    "run batch {} goes to the background ({reason})",
+                    self.control.request_id
+                );
+                detached::background_answer_text(&self.control.handle(), reason)
+            }
             Some(waiting) => {
                 log::info!(
                     "run batch {} cannot be parked ({reason}); it is detached unplaced, {waiting}",
@@ -12172,8 +12247,17 @@ async fn answer_call(
     } else {
         deadlines.work
     };
-    if let Some(answer) = call.wait_until(first).await {
-        return call.answer(answer).await;
+    // `None` once an item asked for the background: the call answers with the
+    // batch's handle now instead of waiting for its window.
+    let control = call.control.clone();
+    let waited = tokio::select! {
+        answer = call.wait_until(first) => Some(answer),
+        () = control.backgrounded.notified() => None,
+    };
+    match waited {
+        Some(Some(answer)) => return call.answer(answer).await,
+        Some(None) => {}
+        None => return call.detach(BACKGROUND_REQUESTED).await,
     }
     call.never_parks = cannot_resume_in_place(orch, request).await;
     if deadlines.holds_past_grace() && call.control.facts().may_park && call.never_parks {
@@ -14292,6 +14376,7 @@ mod tests {
                 project: None,
                 args: serde_json::json!({}),
                 timeout: Some(310_000),
+                background: None,
             }),
         )];
         apply_run_item_timeouts(&mut resolved);
@@ -15471,6 +15556,7 @@ pub(crate) mod host_batch_tests {
                 tool: tool.into(),
                 args: json!({}),
                 timeout,
+                background: None,
                 route: super::types::McpRoute::Gateway {
                     credential_key: "fake".into(),
                     config: Box::new(serde_json::from_value(json!({})).unwrap()),
@@ -15825,6 +15911,7 @@ pub(crate) mod host_batch_tests {
             tool: tool.into(),
             args: json!({}),
             timeout,
+            background: None,
             route: super::types::McpRoute::MachineService {
                 key,
                 machine: Some(machine.into()),
@@ -15832,50 +15919,71 @@ pub(crate) mod host_batch_tests {
         }))
     }
 
-    /// An omitted `timeout` is not "run to completion": an external server is
-    /// arbitrary code, so the call keeps the gateway's 30 s default, and its
-    /// failure names that bound and how to raise it. Time is paused so the
-    /// thirty seconds pass at once.
+    /// A declared `timeout` kills the call at that bound, and the failure names
+    /// it. An omitted one is handed the run-item ceiling, so a slow server is
+    /// never cut off at a guessed bound and its work is never thrown away.
+    /// Time is paused so the minutes pass at once.
     #[tokio::test]
-    async fn an_mcp_call_with_no_timeout_fails_at_the_gateway_default_and_says_so() {
-        let orch = env().await;
-        let (abandoned, sent) = slow_tool(&orch, Duration::from_secs(600));
-        let (_, mut batch) = batch_of(&orch, mcp_item(None), true).await;
-        // No run context: the item touches no database, so paused time can
-        // advance freely.
-        batch.run_context = None;
+    async fn an_mcp_call_runs_to_its_declared_bound_or_else_to_the_ceiling() {
+        for timeout in [Some(45_000), None] {
+            let orch = env().await;
+            let (abandoned, sent) = slow_tool(&orch, Duration::from_secs(600));
+            let (_, mut batch) = batch_of(&orch, mcp_item(timeout), true).await;
+            // No run context: the item touches no database, so paused time
+            // can advance freely.
+            batch.run_context = None;
 
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        let outcomes = run_host_items(&orch, batch, None, None).await;
-        // Paused time advances to the timer wheel's next tick, a hair past.
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(31),
-            "{elapsed:?}"
-        );
-        assert_eq!(outcomes.len(), 1);
-        assert!(!outcomes[0].succeeded);
-        assert_eq!(
-            outcomes[0].body,
-            format!(
-                "MCP call 'fake/slow' timed out at the 30 s MCP gateway default (no timeout was requested). {MCP_GATEWAY_DEFAULT_WHY}"
-            )
-        );
-        assert!(MCP_GATEWAY_DEFAULT_WHY.contains("declare `timeout` on the item"));
-        assert_eq!(sent(), Some(Some(30_000)));
-        assert!(
-            was(&abandoned),
-            "the timed-out call was dropped, so cancelled"
-        );
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let outcomes = run_host_items(&orch, batch, None, None).await;
+            // Paused time advances to the timer wheel's next tick, a hair past.
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            assert_eq!(outcomes.len(), 1);
+            let body = &outcomes[0].body;
+            match timeout {
+                Some(_) => {
+                    assert!(
+                        elapsed >= Duration::from_secs(45) && elapsed < Duration::from_secs(46),
+                        "{elapsed:?}"
+                    );
+                    assert!(!outcomes[0].succeeded);
+                    assert!(
+                        body.contains("timed out at the 45 s bound its caller requested."),
+                        "{body}"
+                    );
+                    assert_eq!(sent(), Some(Some(45_000)));
+                    assert!(
+                        was(&abandoned),
+                        "the timed-out call was dropped, so cancelled"
+                    );
+                }
+                None => {
+                    assert!(
+                        elapsed >= Duration::from_secs(600) && elapsed < Duration::from_secs(601),
+                        "{elapsed:?}"
+                    );
+                    assert!(outcomes[0].succeeded, "{body}");
+                    assert_eq!(sent(), Some(Some(MAX_RUN_ITEM_TIMEOUT_MS)));
+                    assert!(!was(&abandoned));
+                }
+            }
+        }
     }
 
-    /// A stop cancels the suspension row and nothing else. The batch's task
-    /// notices, interrupts the MCP item, and the gateway call is dropped,
+    /// Past its window, an MCP call that declared a `timeout` suspends with its
+    /// batch. A stop cancels the suspension row and nothing else: the batch's
+    /// task notices, interrupts the MCP item, and the gateway call is dropped,
     /// which cancels the request at the server. The stop already answered the
     /// call, so nothing resumes.
+    ///
+    /// One that declared no `timeout` is never killed for it. Its call answers
+    /// with the batch's handle, which is not an error, and the result reaches
+    /// the job as a notice. One that asked for `background: true` answers at
+    /// once, and a cancel through its handle drops the call at the server.
     #[tokio::test(flavor = "multi_thread")]
-    async fn stopping_the_run_cancels_a_suspended_mcp_call() {
+    async fn an_mcp_call_past_its_window_suspends_when_declared_and_goes_to_the_background_otherwise(
+    ) {
         let orch = env().await;
         let (abandoned, _) = slow_tool(&orch, Duration::from_secs(30));
         let (settlement, batch) = batch_of(&orch, mcp_item(Some(60_000)), true).await;
@@ -15904,6 +16012,107 @@ pub(crate) mod host_batch_tests {
             stopped.elapsed()
         );
         assert!(tool_result_containing(&orch, "tool-1").await.is_none());
+
+        let only_row = |orch: Orchestrator| async move {
+            orch.db
+                .local
+                .query_text("SELECT request_id FROM run_batch_detached", ())
+                .await
+                .unwrap()
+                .expect("the batch has its detached row")
+        };
+        let settled = |orch: Orchestrator, request_id: String| async move {
+            eventually(Duration::from_secs(10), || async {
+                (detached_state(&orch, &request_id).await.as_deref() != Some("running"))
+                    .then_some(())
+            })
+            .await
+            .expect("the background batch settles");
+        };
+
+        // Undeclared: inline through the window, then the handle.
+        let orch = env().await;
+        let (abandoned, sent) = slow_tool(&orch, Duration::from_millis(1_500));
+        let (settlement, batch) = batch_of(&orch, mcp_item(None), true).await;
+        let envelope =
+            run_suspendable_host_batch(&orch, settlement, batch, Duration::from_millis(100)).await;
+        let answer: cairn_common::read::RunBatchEnvelope = serde_json::from_str(&envelope).unwrap();
+        assert!(!answer.is_error(), "{}", answer.text);
+        for said in [
+            "still running in the background",
+            UNDECLARED_PAST_WINDOW,
+            "Nothing was cancelled",
+            "as a notice",
+            "Do not call the tool again",
+            "payload:{action:\"cancel\"}",
+        ] {
+            assert!(answer.text.contains(said), "{said}: {}", answer.text);
+        }
+        assert!(!was(&abandoned), "going to the background cancels nothing");
+        let request_id = only_row(orch.clone()).await;
+        assert!(
+            answer
+                .text
+                .contains(&format!("`cairn:~/batches/{request_id}`")),
+            "{}",
+            answer.text
+        );
+        settled(orch.clone(), request_id.clone()).await;
+        assert_eq!(
+            detached_state(&orch, &request_id).await.as_deref(),
+            Some("settled")
+        );
+        assert_eq!(
+            run_batch_notices(&orch).await,
+            1,
+            "its result reaches the job"
+        );
+        assert!(!was(&abandoned), "the call ran to its own answer");
+        assert_eq!(sent(), Some(Some(MAX_RUN_ITEM_TIMEOUT_MS)));
+
+        // Asked for the background: the handle at once, even with a declared
+        // bound, and a cancel through it ends the call at the server.
+        let orch = env().await;
+        let (abandoned, _) = slow_tool(&orch, Duration::from_secs(30));
+        let (header, mut spec) = mcp_item(Some(60_000));
+        if let RunSpec::McpCall(call) = &mut spec {
+            call.background = Some(true);
+        }
+        let (settlement, batch) = batch_of(&orch, (header, spec), true).await;
+        let started = Instant::now();
+        let text = envelope_text(
+            &run_suspendable_host_batch(&orch, settlement, batch, Duration::from_secs(5)).await,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "answered after {:?}",
+            started.elapsed()
+        );
+        assert!(text.contains(BACKGROUND_REQUESTED), "{text}");
+        let request_id = only_row(orch.clone()).await;
+        let report = cancel::cancel_batch(
+            &orch,
+            &orch.db.local,
+            &request_id,
+            "operator",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            matches!(report, cancel::CancelReport::Stopped { .. }),
+            "{report:?}"
+        );
+        eventually(Duration::from_secs(5), || async {
+            was(&abandoned).then_some(())
+        })
+        .await
+        .expect("the cancel drops the call at the server");
+        settled(orch.clone(), request_id).await;
+        assert_eq!(
+            run_batch_notices(&orch).await,
+            1,
+            "the cancel reaches the job"
+        );
     }
 
     /// A host item cancelled by a principal names them in its own body, and
@@ -16104,30 +16313,83 @@ pub(crate) mod host_batch_tests {
             project: None,
             args: json!({}),
             timeout: None,
+            background: None,
         })
         .may_outlive_grace());
         assert!(host(mcp_item(None).1).may_outlive_grace());
     }
 
-    /// MCP-tool items take the run-item ceiling when they declare a bound and
-    /// the gateway's default when they declare none; never the host-item cap.
+    /// A call goes to the background at once when an MCP-tool or response item
+    /// asks for it, past its window when an MCP-tool item declared neither
+    /// `timeout` nor `background`, and otherwise never. One item decides it for
+    /// the whole batch, whose handle it shares.
     #[test]
-    fn an_mcp_item_is_bounded_by_its_ask_or_the_gateway_default() {
-        let ceiling = Duration::from_millis(u64::from(MAX_RUN_ITEM_TIMEOUT_MS));
-        let asked = mcp_item_bound(Some(240_000));
-        assert_eq!(asked.limit, Duration::from_secs(240));
+    fn a_host_batch_goes_to_the_background_when_asked_or_when_an_mcp_call_declared_no_bound() {
+        let host = |specs: Vec<RunSpec>| {
+            HostBatch {
+                request: McpCallbackRequest {
+                    answer_bound_ms: None,
+                    thread_id: None,
+                    cwd: String::new(),
+                    run_id: None,
+                    tool: "run".into(),
+                    tool_use_id: None,
+                    payload: json!({}),
+                    origin: None,
+                },
+                cwd: String::new(),
+                tool_use_id: String::new(),
+                run_context: None,
+                resolved: specs
+                    .into_iter()
+                    .map(|spec| (String::new(), Ok(spec)))
+                    .collect(),
+                sequential: false,
+                stop_on_error: true,
+            }
+            .background()
+        };
+        let mcp = |timeout: Option<u32>, background: Option<bool>| {
+            let (_, mut spec) = mcp_item(timeout);
+            if let RunSpec::McpCall(call) = &mut spec {
+                call.background = background;
+            }
+            spec
+        };
+        let response = |timeout: Option<u32>, background: Option<bool>| RunSpec::ResponseCall {
+            response_id: "slow".into(),
+            project: None,
+            args: json!({}),
+            timeout,
+            background,
+        };
+        assert_eq!(host(vec![mcp(None, None)]), Background::PastWindow);
+        assert_eq!(host(vec![mcp(Some(60_000), None)]), Background::Never);
+        assert_eq!(host(vec![mcp(None, Some(false))]), Background::Never);
+        assert_eq!(host(vec![mcp(Some(60_000), Some(true))]), Background::Now);
         assert_eq!(
-            asked.describe(None),
-            "timed out at the 240 s bound its caller requested."
+            host(vec![response(None, None)]),
+            Background::Never,
+            "a response definition always declares its own timeout"
         );
-        assert_eq!(mcp_item_bound(Some(u32::MAX)).limit, ceiling);
-        let unasked = mcp_item_bound(None);
-        assert_eq!(unasked.limit, crate::mcp::gateway::DEFAULT_MCP_TIMEOUT);
-        assert_eq!(unasked.limit, Duration::from_secs(30));
-        assert!(MCP_GATEWAY_DEFAULT_WHY.contains(&format!(
-            "{}-hour",
-            cairn_common::run_contract::RUN_BATCH_CEILING_HOURS
-        )));
+        assert_eq!(host(vec![response(None, Some(true))]), Background::Now);
+        assert_eq!(
+            host(vec![mcp(Some(60_000), None), mcp(None, None)]),
+            Background::PastWindow,
+            "one undeclared call takes its declared sibling with it"
+        );
+        assert_eq!(
+            host(vec![mcp(None, None), response(Some(1_000), Some(true))]),
+            Background::Now
+        );
+        assert_eq!(
+            host(vec![RunSpec::ModelDoor {
+                door: cairn_common::run_contract::ModelDoor::Complete,
+                args: json!({}),
+                timeout: None,
+            }]),
+            Background::Never
+        );
     }
 
     fn ms(millis: u64) -> Duration {
@@ -16333,6 +16595,7 @@ pub(crate) mod host_batch_tests {
             host: false,
             may_park: true,
             verdict_only: false,
+            background: Background::Never,
         });
         let _held = orch
             .hold_jj_store_lock_on_another_task(
@@ -18046,6 +18309,7 @@ pub(crate) mod host_batch_tests {
             host: false,
             may_park: true,
             verdict_only: false,
+            background: Background::Never,
         });
         let _held = orch
             .acquire_jj_store_lock_with_timeout(
@@ -18222,6 +18486,7 @@ pub(crate) mod host_batch_tests {
             host: false,
             may_park: true,
             verdict_only: false,
+            background: Background::Never,
         });
         let held = orch
             .acquire_jj_store_lock_with_timeout(

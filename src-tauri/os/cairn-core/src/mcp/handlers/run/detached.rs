@@ -1054,6 +1054,23 @@ pub(crate) fn detach_answer_text(handle: &str, reason: &str) -> String {
     )
 }
 
+/// What a call whose host batch went to the background answers with: an
+/// item asked for it, or an MCP-tool call that declared no `timeout` outlived
+/// the window. Nothing failed, so this is not an error. It names the handle and
+/// the notice, shows how to cancel, and warns that calling the tool again only
+/// starts the same work a second time.
+pub(crate) fn background_answer_text(handle: &str, reason: &str) -> String {
+    format!(
+        "This batch is still running in the background ({reason}), so the call answers now and your turn continues. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not call the tool again: a second call starts the same work over beside this one. To stop it, write {{target:\"{handle}\", mode:\"patch\", payload:{{action:\"cancel\"}}}}. To have a call wait for an MCP-tool or response item's answer instead, give the item `background: false` or a `timeout`."
+    )
+}
+
+/// Why a running row that never left this Cairn process can no longer report:
+/// no settlement names a machine and the execution queue never saw it. That is
+/// a host batch (the MCP-tool, response and model calls Cairn makes itself), or
+/// a routed batch stopped before it was queued.
+const RAN_INSIDE_CAIRN: &str = "it was running inside Cairn itself rather than on a machine, and Cairn restarted before it answered, which ended it";
+
 /// What a call that detached a batch no machine has yet answers with.
 pub(crate) fn detach_answer_parked_text(handle: &str, reason: &str, waiting: &str) -> String {
     format!(
@@ -1400,6 +1417,10 @@ pub(crate) async fn sweep_unreported(orch: &Orchestrator) -> usize {
                         "its batch ended in this runner without its result reaching Cairn",
                     )
                     .await
+                } else if batch.settlement.is_none() && never_queued(orch, id).await {
+                    // No machine's report can ever decide it, so waiting for
+                    // one would leave it running forever.
+                    mark_lost(orch, &db, id, RAN_INSIDE_CAIRN).await
                 } else if placed_on.is_some_and(super::PlacedOn::colocated) {
                     mark_lost(
                         orch,
@@ -1469,6 +1490,28 @@ pub(crate) async fn sweep_unreported(orch: &Orchestrator) -> usize {
         }
     }
     settled
+}
+
+/// Whether the execution queue journal has never seen `request_id`, so no
+/// machine was ever offered it. A journal that cannot be read answers `false`:
+/// the row then waits for a machine's report as before rather than being
+/// written lost on no evidence.
+async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
+    match orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT request_id FROM execution_queue INDEXED BY idx_execution_queue_request WHERE request_id=?1 LIMIT 1",
+            (request_id.to_string(),),
+        )
+        .await
+    {
+        Ok(found) => found.is_none(),
+        Err(error) => {
+            log::warn!("could not read whether run batch {request_id} was ever queued: {error}");
+            false
+        }
+    }
 }
 
 /// Jobs with a run-batch result notice still queued.
@@ -2625,6 +2668,9 @@ mod tests {
         ] {
             journal(&db, "req-journal", "runner-old", sequence, state, executor).await;
         }
+        // A host batch (an MCP-tool call Cairn made itself) has no settlement
+        // and never reached the queue: no machine's report can ever settle it.
+        insert(&db, &running("req-host")).await.unwrap();
         insert(&db, &running("req-unclaimed")).await.unwrap();
         journal(&db, "req-unclaimed", "runner-old", 1, "queued", None).await;
         journal(
@@ -2659,7 +2705,11 @@ mod tests {
         orch.fleet
             .declare_enrolled_remote("bgsrv-ub2", "bgsrv-ub2", "linux", "x86_64");
 
-        assert_eq!(sweep_unreported(&orch).await, 3);
+        assert_eq!(sweep_unreported(&orch).await, 4);
+        let host = load(&db, "req-host").await.unwrap().unwrap();
+        assert_eq!(host.state, DetachedState::Lost);
+        assert_eq!(host.lost_evidence.as_deref(), Some(RAN_INSIDE_CAIRN));
+        assert!(notice_sentence(&host).contains("Cairn restarted before it answered"));
         for id in ["req-recorded", "req-journal"] {
             let row = load(&db, id).await.unwrap().unwrap();
             assert_eq!(row.state, DetachedState::Lost, "{id}");

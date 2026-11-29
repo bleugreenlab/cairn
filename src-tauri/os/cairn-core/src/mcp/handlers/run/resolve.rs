@@ -116,6 +116,7 @@ pub(super) async fn resolve_run_item(
                             .and_then(|payload| payload.args_json.clone())
                             .unwrap_or_else(|| serde_json::json!({})),
                         timeout: item.timeout,
+                        background: item.background,
                     }),
                 ),
                 Some(CairnResource::ProjectResponse { project, response_id }) => (
@@ -129,6 +130,7 @@ pub(super) async fn resolve_run_item(
                             .and_then(|payload| payload.args_json.clone())
                             .unwrap_or_else(|| serde_json::json!({})),
                         timeout: item.timeout,
+                        background: item.background,
                     }),
                 ),
                 _ => {
@@ -447,6 +449,7 @@ async fn resolve_mcp_call(
         tool,
         args,
         timeout: item.timeout,
+        background: item.background,
         route,
     })))
 }

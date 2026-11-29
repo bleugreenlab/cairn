@@ -582,6 +582,7 @@ mod tests {
                 tool: tool.into(),
                 args: serde_json::json!({}),
                 timeout: None,
+                background: None,
                 route: McpRoute::MachineService {
                     key: key(),
                     machine: None,
@@ -663,6 +664,7 @@ mod tests {
                 tool: "search".into(),
                 args: serde_json::json!({}),
                 timeout: None,
+                background: None,
                 route: McpRoute::Gateway {
                     credential_key: "github".into(),
                     config: Box::new(serde_json::from_value(serde_json::json!({})).unwrap()),
