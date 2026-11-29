@@ -68,6 +68,57 @@ pub async fn evict_all(db: &LocalDb) {
     db.set_history_source_override(None);
 }
 
+/// Give the fixture execution an issue, resolved at `completed_at`. A
+/// [`publish_for_test`] pack is catalogued as resolved at 1, so resolving at 1
+/// or earlier is what lets the evictor archive it.
+pub async fn resolve_fixture_issue(db: &LocalDb, completed_at: i64) {
+    db.execute(
+        "INSERT INTO issues(id, project_id, number, title, status, completed_at, created_at, updated_at)
+         VALUES ('issue-1', 'p', 1, 'T', 'merged', ?1, 1, 1)",
+        params![completed_at],
+    )
+    .await
+    .unwrap();
+    db.execute_script(
+        "UPDATE executions SET issue_id = 'issue-1' WHERE id = 'exec-1';
+         UPDATE jobs SET issue_id = 'issue-1' WHERE execution_id = 'exec-1';",
+    )
+    .await
+    .unwrap();
+}
+
+/// When [`archive_for_test`] archives: far past any pack's `resolved_at`.
+pub const ARCHIVE_NOW: i64 = 1_000_000_000;
+
+/// Run the evictor's packed-history rule as production does, over two passes:
+/// one that proves and marks, and one past the drain grace that drains.
+/// Returns each pass's tally.
+pub async fn archive_for_test(db: &LocalDb) -> Vec<super::evict::ArchiveTally> {
+    archive_at(db, ARCHIVE_NOW, 30 * 86_400).await
+}
+
+/// [`archive_for_test`] at `now`, with the history window `window_secs`.
+pub async fn archive_at(
+    db: &LocalDb,
+    now: i64,
+    window_secs: i64,
+) -> Vec<super::evict::ArchiveTally> {
+    let mut tallies = Vec::new();
+    for at in [now, now + super::evict::DRAIN_GRACE_SECS + 1] {
+        let mut walk = super::evict::PackedWalk::default();
+        loop {
+            let page = super::evict::page(db, at, at - window_secs, &mut walk)
+                .await
+                .unwrap();
+            if page.done {
+                break;
+            }
+        }
+        tallies.push(walk.tally);
+    }
+    tallies
+}
+
 /// Every field of a row, for comparing a hot read with a pack read. `Event` has
 /// no `PartialEq`, and its `Debug` covers the fields serialization skips.
 pub fn fingerprint(rows: &[HistoryRow]) -> Vec<String> {

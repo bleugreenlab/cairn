@@ -338,13 +338,59 @@ pub(super) async fn load_session_optional(
     .map_err(|e| db_error("Failed to load session", e))
 }
 
+/// Whether this database keeps a history catalog. [`archived_run_sql`] is
+/// constant false exactly where it does not: a team replica, where nothing is
+/// ever archived.
+///
+/// [`archived_run_sql`]: crate::storage::events::history::archived_run_sql
+fn has_history_catalog(db: &LocalDb) -> bool {
+    crate::storage::events::history::archived_run_sql(db, "r.id") != "0"
+}
+
+/// The session's archived runs, newest event first: each run's newest event
+/// time as its catalog mapping recorded it when the run was archived, and the
+/// run's launch account. Seeks `runs` by session, then each run's mapping and
+/// catalog row by primary key.
+const ARCHIVED_SESSION_RUNS_SQL: &str = "SELECT m.last_event_at, r.account_id FROM runs r
+       JOIN history_tier_runs m ON m.run_id = r.id
+       JOIN history_tier h ON h.scope_id = m.scope_id
+      WHERE r.session_id = ?1 AND h.evicted_at IS NOT NULL AND m.last_event_at IS NOT NULL
+      ORDER BY m.last_event_at DESC LIMIT 1";
+
+/// The newest archived run of a session, as [`ARCHIVED_SESSION_RUNS_SQL`] reads
+/// it, or `None` when the database has no catalog or the session no archived
+/// run.
+async fn newest_archived_session_run(
+    conn: &crate::storage::TrackedConnection,
+    catalog: bool,
+    session_id: &str,
+) -> DbResult<Option<(i64, Option<String>)>> {
+    if !catalog {
+        return Ok(None);
+    }
+    let mut rows = conn
+        .query(ARCHIVED_SESSION_RUNS_SQL, params![session_id])
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some((row.i64(0)?, row.opt_text(1)?))),
+        None => Ok(None),
+    }
+}
+
 /// Latest event `created_at` for a session, or `None` when the session has no
 /// events yet. Backs the cold-resume staleness gate (CAIRN-2534) — the single
 /// notion of a session's last activity, reused rather than duplicated.
+///
+/// Reachable for an archived session: a node of a resolved issue can be
+/// resumed in its current session without the issue reopening, and archiving
+/// does not stop that. The session's archived runs have no hot events, so their
+/// newest event time comes from the catalog, and an archived session reads as
+/// idle since its last real activity rather than as one that never had any.
 pub(super) async fn load_last_event_time_for_session(
     db: Arc<LocalDb>,
     session_id: String,
 ) -> Result<Option<i64>, String> {
+    let catalog = has_history_catalog(&db);
     db.read(|conn| {
         let session_id = session_id.clone();
         Box::pin(async move {
@@ -354,10 +400,15 @@ pub(super) async fn load_last_event_time_for_session(
                     params![session_id.as_str()],
                 )
                 .await?;
-            match rows.next().await? {
-                Some(row) => Ok(row.opt_i64(0)?),
-                None => Ok(None),
-            }
+            let hot = match rows.next().await? {
+                Some(row) => row.opt_i64(0)?,
+                None => None,
+            };
+            drop(rows);
+            let archived = newest_archived_session_run(conn, catalog, &session_id)
+                .await?
+                .map(|(at, _)| at);
+            Ok(hot.max(archived))
         })
     })
     .await
@@ -387,10 +438,19 @@ pub(super) async fn load_last_event_time_for_session(
 /// The account is the launch account of the run that made the request. The
 /// session pin is deliberately not consulted: a failover is exactly what moves
 /// it, so it would name the account the request did not run on.
+///
+/// An archived run of the session has no hot events to read the token columns
+/// from, and the catalog keeps only its newest event of any kind, so that time
+/// stands in for its last request. It can only be later than the request, never
+/// earlier, and it is far past any provider's cache horizon: a run is archived
+/// only after its issue has been resolved for at least the history window. So
+/// an archived session reads as cold, as it is, rather than as one that never
+/// talked to its provider.
 pub(super) async fn load_last_provider_request_for_session(
     db: Arc<LocalDb>,
     session_id: String,
 ) -> Result<Option<LastProviderRequest>, String> {
+    let catalog = has_history_catalog(&db);
     db.read(|conn| {
         let session_id = session_id.clone();
         Box::pin(async move {
@@ -408,13 +468,22 @@ pub(super) async fn load_last_provider_request_for_session(
                     params![session_id.as_str()],
                 )
                 .await?;
-            match rows.next().await? {
-                Some(row) => Ok(Some(LastProviderRequest {
+            let hot = match rows.next().await? {
+                Some(row) => Some(LastProviderRequest {
                     at: row.i64(0)?,
                     account_id: row.opt_text(1)?,
-                })),
-                None => Ok(None),
-            }
+                }),
+                None => None,
+            };
+            drop(rows);
+            let archived = newest_archived_session_run(conn, catalog, &session_id)
+                .await?
+                .map(|(at, account_id)| LastProviderRequest { at, account_id });
+            Ok(match (hot, archived) {
+                (Some(hot), Some(archived)) if archived.at > hot.at => Some(archived),
+                (Some(hot), _) => Some(hot),
+                (None, archived) => archived,
+            })
         })
     })
     .await
@@ -1737,5 +1806,78 @@ mod child_agent_snapshot_tests {
                 "a refused child leaves no row behind"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod archived_clock_tests {
+    use super::*;
+    use crate::storage::history_pack::testing::{
+        archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+    };
+    use crate::storage::migrated_test_db;
+
+    /// A resolved node can be resumed in its current session after its history
+    /// is archived. Its idle clock must still measure from its last event, and
+    /// its cache clock must still say it talked to its provider, on the same
+    /// account, no earlier than it did.
+    #[tokio::test]
+    async fn an_archived_session_keeps_its_clocks() {
+        let db = Arc::new(migrated_test_db("archived-session-clocks").await);
+        seed_fixture_execution(&db, "archived-session-clocks").await;
+        resolve_fixture_issue(&db, 1).await;
+        db.execute(
+            "UPDATE runs SET account_id = 'acct-a' WHERE id = 'run-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        publish_for_test(&db, "exec-1").await;
+        let clocks = || async {
+            let mut out = Vec::new();
+            for session in ["sess-1", "sess-2"] {
+                out.push((
+                    load_last_event_time_for_session(db.clone(), session.into())
+                        .await
+                        .unwrap(),
+                    load_last_provider_request_for_session(db.clone(), session.into())
+                        .await
+                        .unwrap(),
+                ));
+            }
+            out
+        };
+
+        let hot = clocks().await;
+        assert_eq!(hot[0].0, Some(13));
+        assert_eq!(hot[1].0, Some(20));
+        let request = LastProviderRequest {
+            at: 10,
+            account_id: Some("acct-a".into()),
+        };
+        assert_eq!(hot[0].1, Some(request.clone()), "the restored row's tokens");
+        assert_eq!(hot[1].1, None, "run-2 never reported usage");
+
+        archive_for_test(&db).await;
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "the real evictor drained both sessions"
+        );
+        let archived = clocks().await;
+        assert_eq!(archived[0].0, hot[0].0);
+        assert_eq!(archived[1].0, hot[1].0);
+        let stood_in = archived[0].1.clone().expect("an archived request is kept");
+        assert_eq!(stood_in.account_id, request.account_id);
+        assert!(
+            stood_in.at >= request.at,
+            "the catalog's newest event bounds the request from above"
+        );
+        assert!(
+            archived[1].1.is_some(),
+            "the archived run's newest event stands in for its request"
+        );
     }
 }

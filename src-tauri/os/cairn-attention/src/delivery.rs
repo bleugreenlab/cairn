@@ -765,9 +765,10 @@ async fn job_id_for_node_coordinates(
 /// read cursor.
 async fn count_job_chat_turns(db: &LocalDb, job_id: &str) -> i64 {
     let job_id = job_id.to_string();
+    let archive = db.has_evicted_history();
     db.read(|conn| {
         let job_id = job_id.clone();
-        Box::pin(async move { super::push::count_job_chat_turns(conn, &job_id).await })
+        Box::pin(async move { super::push::count_job_chat_turns(conn, &job_id, archive).await })
     })
     .await
     .unwrap_or(0)
@@ -1031,17 +1032,21 @@ const CATCHUP_SCAN_TURNS: i64 = 8;
 /// decodes empty, so a handful is plenty.
 const CATCHUP_TURN_CANDIDATES: i64 = 4;
 
-/// A job's newest `?2` turns the chat renders, newest first: the same turns
-/// [`count_job_chat_turns`] counts, so the window walked is the window counted.
-/// `idx_turns_job_id` holds a job's turns in insertion order, so this walks the
-/// index backwards with no sort over the job's history.
+/// A job's newest `?2` turns the chat renders, newest first, each with whether
+/// it is archived: the same turns [`count_job_chat_turns`] counts, so the window
+/// walked is the window counted. `idx_turns_job_id` holds a job's turns in
+/// insertion order, so this walks the index backwards with no sort over the
+/// job's history.
 ///
 /// [`count_job_chat_turns`]: super::push::count_job_chat_turns
-pub(crate) const WINDOW_TURNS_SQL: &str = concat!(
-    "SELECT id, run_id, created_at FROM turns WHERE ",
-    super::push::job_chat_turns_where!(),
-    " ORDER BY rowid DESC LIMIT ?2"
-);
+pub(crate) fn window_turns_sql(archive: bool) -> String {
+    format!(
+        "SELECT id, run_id, created_at, {archived} FROM turns WHERE {window}
+         ORDER BY rowid DESC LIMIT ?2",
+        archived = super::push::archived_turn_sql(archive),
+        window = super::push::job_chat_turns_where(archive),
+    )
+}
 
 /// One turn's newest top-level-assistant prose candidates as keys: run `?1`,
 /// from the turn's start `?2`, turn `?3`, at most `?4`. Through the prose index
@@ -1082,16 +1087,18 @@ async fn catchup_chat_line(db: &LocalDb, content_ref: &str, child_job_id: &str) 
         _ => return None,
     };
     let job_id = child_job_id.to_string();
+    let archive = db.has_evicted_history();
     let (new_turns, candidates) = db
         .read(|conn| {
             let job_id = job_id.clone();
             Box::pin(async move {
-                let new_turns = super::push::count_job_chat_turns(conn, &job_id).await? - offset;
+                let new_turns =
+                    super::push::count_job_chat_turns(conn, &job_id, archive).await? - offset;
                 if new_turns <= 0 {
                     return Ok::<_, crate::storage::DbError>((new_turns, Vec::new()));
                 }
                 let scan = new_turns.min(CATCHUP_SCAN_TURNS);
-                let candidates = newest_assistant_prose(conn, &job_id, scan).await?;
+                let candidates = newest_assistant_prose(conn, &job_id, scan, archive).await?;
                 Ok((new_turns, candidates))
             })
         })
@@ -1101,10 +1108,7 @@ async fn catchup_chat_line(db: &LocalDb, content_ref: &str, child_job_id: &str) 
     if new_turns <= 0 {
         return None;
     }
-    let text = cairn_db::storage::events::reconstruct_events(db, candidates)
-        .await
-        .into_iter()
-        .find_map(|event| assistant_text(&event.data));
+    let text = window_prose(db, candidates).await;
     let noun = if new_turns == 1 { "turn" } else { "turns" };
     Some(match text {
         Some(text) => format!(
@@ -1115,34 +1119,62 @@ async fn catchup_chat_line(db: &LocalDb, content_ref: &str, child_job_id: &str) 
     })
 }
 
-/// The newest top-level assistant prose in a job's newest `scan` turns, as stored
-/// rows for [`reconstruct_events`] to decode, newest first.
+/// One place a catch-up window's prose may be, newest first.
+enum ProseCandidate {
+    /// A stored hot row, for [`reconstruct_events`] to decode.
+    ///
+    /// [`reconstruct_events`]: cairn_db::storage::events::reconstruct_events
+    Stored(crate::models::Event),
+    /// A turn whose events are in its history pack.
+    Archived {
+        turn_id: String,
+        run_id: Option<String>,
+        started: i64,
+    },
+}
+
+/// The newest top-level assistant prose in a job's newest `scan` turns, newest
+/// first: stored rows, and archived turns to read through the history seam.
 ///
 /// Every step is bounded by the window, never by the job's history. The turns
 /// come off `idx_turns_job_id` newest first, which needs no sort because that
-/// index holds a job's turns in insertion order. Each turn's candidates are a
-/// range of the prose index from the turn's own start, read as keys alone. A
+/// index holds a job's turns in insertion order. Each hot turn's candidates are
+/// a range of the prose index from the turn's own start, read as keys alone. A
 /// row's body is read only for a candidate. The walk stops at the first plain
 /// (`full`) row, which the index predicate guarantees holds text; archived rows
-/// met before it are kept for the decoder to settle.
-///
-/// [`reconstruct_events`]: cairn_db::storage::events::reconstruct_events
+/// and archived turns met before it are kept for [`window_prose`] to settle.
 async fn newest_assistant_prose(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     scan: i64,
-) -> crate::storage::DbResult<Vec<crate::models::Event>> {
+    archive: bool,
+) -> crate::storage::DbResult<Vec<ProseCandidate>> {
     use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMNS};
     let mut turns = Vec::new();
-    let mut rows = conn.query(WINDOW_TURNS_SQL, params![job_id, scan]).await?;
+    let mut rows = conn
+        .query(&window_turns_sql(archive), params![job_id, scan])
+        .await?;
     while let Some(row) = rows.next().await? {
-        turns.push((row.text(0)?, row.opt_text(1)?, row.i64(2)?));
+        turns.push((
+            row.text(0)?,
+            row.opt_text(1)?,
+            row.i64(2)?,
+            row.i64(3)? != 0,
+        ));
     }
     drop(rows);
     let candidates_sql = prose_candidates_sql(prose_walk_index(conn).await?);
     let row_sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
     let mut found = Vec::new();
-    for (turn_id, run_id, started) in turns {
+    for (turn_id, run_id, started, archived) in turns {
+        if archived {
+            found.push(ProseCandidate::Archived {
+                turn_id,
+                run_id,
+                started,
+            });
+            continue;
+        }
         // A run-less turn holds only a session boundary: one of the window's
         // turns, but never assistant prose.
         let Some(run_id) = run_id else {
@@ -1177,13 +1209,99 @@ async fn newest_assistant_prose(
                 continue;
             }
             let plain = matches!(event.storage_mode.as_deref(), None | Some("full"));
-            found.push(event);
+            found.push(ProseCandidate::Stored(event));
             if plain {
                 return Ok(found);
             }
         }
     }
     Ok(found)
+}
+
+/// The first assistant text among `candidates`, in their newest-first order.
+/// Stored rows are decoded in batches; an archived turn is read from its pack.
+/// A pack that cannot be read (an offline archive) costs only that turn's
+/// excerpt, and says so in the log: the line still names its turns.
+async fn window_prose(db: &LocalDb, candidates: Vec<ProseCandidate>) -> Option<String> {
+    use cairn_db::storage::events::history::{HistoryReader, HistoryRow};
+    async fn stored(db: &LocalDb, events: Vec<crate::models::Event>) -> Option<String> {
+        if events.is_empty() {
+            return None;
+        }
+        cairn_db::storage::events::reconstruct_events(db, events)
+            .await
+            .into_iter()
+            .find_map(|event| assistant_text(&event.data))
+    }
+    let mut reader = HistoryReader::new(db);
+    let mut runs: std::collections::HashMap<String, Vec<HistoryRow>> =
+        std::collections::HashMap::new();
+    let mut pending = Vec::new();
+    for candidate in candidates {
+        let (turn_id, run_id, started) = match candidate {
+            ProseCandidate::Stored(event) => {
+                pending.push(event);
+                continue;
+            }
+            ProseCandidate::Archived {
+                turn_id,
+                run_id,
+                started,
+            } => (turn_id, run_id, started),
+        };
+        if let Some(text) = stored(db, std::mem::take(&mut pending)).await {
+            return Some(text);
+        }
+        match archived_turn_prose(&mut reader, &mut runs, &turn_id, run_id, started).await {
+            Ok(Some(text)) => return Some(text),
+            Ok(None) => {}
+            Err(error) => log::warn!("catch-up excerpt of archived turn {turn_id}: {error}"),
+        }
+    }
+    stored(db, pending).await
+}
+
+/// An archived turn's newest top-level assistant text, chosen as the hot walk
+/// chooses: from the turn's start, newest by `(created_at, rowid)`. A run's
+/// assistant events are read from its pack once per window and shared by its
+/// turns; a run-less turn is read on its own.
+async fn archived_turn_prose(
+    reader: &mut cairn_db::storage::events::history::HistoryReader<'_>,
+    runs: &mut std::collections::HashMap<
+        String,
+        Vec<cairn_db::storage::events::history::HistoryRow>,
+    >,
+    turn_id: &str,
+    run_id: Option<String>,
+    started: i64,
+) -> Result<Option<String>, cairn_db::storage::events::history::HistoryError> {
+    use cairn_db::storage::events::history::EventFilter;
+    let turn_rows = match run_id {
+        Some(run_id) => {
+            if !runs.contains_key(&run_id) {
+                let page = reader
+                    .run_events(&run_id, EventFilter::types(&["assistant"]))
+                    .await?;
+                runs.insert(run_id.clone(), page.rows);
+            }
+            runs[&run_id]
+                .iter()
+                .filter(|row| row.event.turn_id.as_deref() == Some(turn_id))
+                .cloned()
+                .collect()
+        }
+        None => reader.turn_events(turn_id).await?.rows,
+    };
+    let mut rows: Vec<_> = turn_rows
+        .into_iter()
+        .filter(|row| {
+            row.event.event_type == "assistant"
+                && row.event.parent_tool_use_id.is_none()
+                && row.event.created_at >= started
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse((row.event.created_at, row.rowid)));
+    Ok(rows.iter().find_map(|row| assistant_text(&row.event.data)))
 }
 
 /// The index a turn's prose candidates are read through. `idx_events_home_prose`

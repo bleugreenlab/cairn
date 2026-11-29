@@ -2367,6 +2367,16 @@ const CHILD_CHECKS_SQL: &str = "SELECT child.id, o.check_name, o.verdict
         AND child.status NOT IN ('merged', 'closed')
       ORDER BY o.ran_at ASC";
 
+/// The hot half of the child activity statements: run `r`'s last-written
+/// event's timestamp.
+macro_rules! child_run_newest_event {
+    () => {
+        "(SELECT e.timestamp FROM events e INDEXED BY idx_events_run_sequence
+              WHERE e.run_id = r.id
+              ORDER BY e.sequence DESC LIMIT 1)"
+    };
+}
+
 /// Each unresolved child run's last-written event, one row per run: one reverse
 /// seek of `idx_events_run_sequence`, which has to be named, because left to choose the
 /// planner takes `idx_events_run_id` and sorts the run's whole history. Events
@@ -2375,14 +2385,48 @@ const CHILD_CHECKS_SQL: &str = "SELECT child.id, o.check_name, o.verdict
 /// 11-03). The census renders this as an age, where that does not show.
 /// `MAX(e.timestamp)` read every event of every run instead: 13.9 s cold for the
 /// 1,223 runs under a 298-child thread on the 11-03 clone.
-const CHILD_ACTIVITY_SQL: &str = "SELECT child.id,
-            (SELECT e.timestamp FROM events e INDEXED BY idx_events_run_sequence
-              WHERE e.run_id = r.id
-              ORDER BY e.sequence DESC LIMIT 1)
+///
+/// A run whose execution was archived has no hot events (a child reopened after
+/// an earlier execution of it was archived still has those runs), so its time
+/// is its catalog mapping's `last_event_at`, two primary-key seeks, ahead of the
+/// hot seek. A team replica has no catalog and reads [`CHILD_ACTIVITY_HOT_SQL`].
+const CHILD_ACTIVITY_SQL: &str = concat!(
+    "SELECT child.id,
+            COALESCE(
+              (SELECT m.last_event_at FROM history_tier_runs m
+                 JOIN history_tier h ON h.scope_id = m.scope_id
+                WHERE m.run_id = r.id AND h.evicted_at IS NOT NULL),
+              ",
+    child_run_newest_event!(),
+    ")
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN runs r ON r.issue_id = child.id
       WHERE child.parent_thread_id = ?1
-        AND child.status NOT IN ('merged', 'closed')";
+        AND child.status NOT IN ('merged', 'closed')"
+);
+
+/// [`CHILD_ACTIVITY_SQL`] on a database with no history catalog.
+const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
+    "SELECT child.id, ",
+    child_run_newest_event!(),
+    "
+       FROM issues child INDEXED BY idx_issues_parent_thread_id
+       JOIN runs r ON r.issue_id = child.id
+      WHERE child.parent_thread_id = ?1
+        AND child.status NOT IN ('merged', 'closed')"
+);
+
+/// The child activity statement this database can run: a team replica has no
+/// history catalog, and [`archived_run_sql`] is constant false exactly there.
+///
+/// [`archived_run_sql`]: crate::storage::events::history::archived_run_sql
+fn child_activity_sql(db: &LocalDb) -> &'static str {
+    if crate::storage::events::history::archived_run_sql(db, "r.id") == "0" {
+        CHILD_ACTIVITY_HOT_SQL
+    } else {
+        CHILD_ACTIVITY_SQL
+    }
+}
 
 /// One census statement, bound to `thread_id`, on its own pooled read. `row`
 /// maps each row, `Ok(None)` skipping one the census has no use for. The
@@ -2930,7 +2974,7 @@ async fn load_children(
 
     // Last activity is the newest event under the child, not `issues.updated_at`:
     // patching an issue's labels is not the work moving.
-    let activity = thread_rows(db, CHILD_ACTIVITY_SQL, thread_id, |row| {
+    let activity = thread_rows(db, child_activity_sql(db), thread_id, |row| {
         Ok(match (row.text(0), row.opt_i64(1)) {
             (Ok(issue_id), Ok(Some(timestamp))) => Some((issue_id, timestamp)),
             _ => None,
@@ -6162,6 +6206,66 @@ mod tests {
     /// jobs, runs and events are where a census pays. The same rows come back the
     /// moment the child is live again, which is what makes the empty answer mean
     /// "skipped" rather than "the fixture has nothing to find".
+    /// A child reopened after an execution of it was archived: those runs have
+    /// no hot events, and their activity time comes from the catalog instead,
+    /// unchanged.
+    #[tokio::test]
+    async fn an_archived_child_run_keeps_its_activity_time() {
+        use crate::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+
+        let db = migrated_test_db("thread-seed-archived-activity.db").await;
+        seed_fixture_execution(&db, "thread-seed-archived-activity").await;
+        resolve_fixture_issue(&db, 1).await;
+        db.execute_script(
+            "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('th', 'p', 'general', 1, 1);
+             UPDATE issues SET parent_thread_id = 'th' WHERE id = 'issue-1';
+             UPDATE runs SET issue_id = 'issue-1';",
+        )
+        .await
+        .unwrap();
+        let reopened_activity = |status: &'static str| {
+            let db = &db;
+            async move {
+                db.execute(
+                    "UPDATE issues SET status = ?1 WHERE id = 'issue-1'",
+                    params![status],
+                )
+                .await
+                .unwrap();
+                let mut rows = thread_rows(db, child_activity_sql(db), "th", |row| {
+                    Ok(Some((row.text(0)?, row.opt_i64(1)?)))
+                })
+                .await
+                .unwrap();
+                rows.sort();
+                rows
+            }
+        };
+
+        let before = reopened_activity("active").await;
+        assert_eq!(
+            before,
+            vec![
+                ("issue-1".to_string(), Some(13)),
+                ("issue-1".to_string(), Some(20)),
+            ]
+        );
+        reopened_activity("merged").await;
+        publish_for_test(&db, "exec-1").await;
+        archive_for_test(&db).await;
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "the real evictor drained the child's events"
+        );
+        assert_eq!(reopened_activity("active").await, before);
+    }
+
     #[tokio::test]
     async fn no_facet_statement_reads_a_resolved_child() {
         let db = thread_fixture("thread-seed-resolved-facets.db").await;

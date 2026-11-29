@@ -121,7 +121,7 @@ pub use runtime_admission::{
     TeamOrdinaryAuthority, UnsettledCallAdmission, WithdrawnAdmission, CALL_ADMISSION_WORKSPACE,
     DEFAULT_URGENT_BURST,
 };
-pub use search_index::{SearchIndex, SearchIndexHit};
+pub use search_index::{SearchIndex, SearchIndexHit, JOB_EVENTS_OUTBOX_TABLE};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use content_store::InMemoryContentStore;

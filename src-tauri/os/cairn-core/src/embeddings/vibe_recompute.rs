@@ -91,7 +91,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
-use crate::storage::events::history::{EventFilter, HistoryReader, HotRow};
+use crate::storage::events::history::{archived_run_sql, EventFilter, HistoryReader, HotRow};
 
 use super::embedder::{Corpus, Embed, EmbedFailure, Purpose};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
@@ -591,14 +591,34 @@ async fn draw_sample(
     budget: Budget,
     rng: &mut StdRng,
 ) -> DbResult<Vec<SampleRow>> {
+    // An archived run's events are no longer hot, so `run_steps` would read it
+    // as empty and the sample would silently shrink by every run archived.
+    // Its colours are kept with it; the sample is drawn from the runs whose
+    // events can still be read.
+    // Qualified: inside the predicate a bare `run_id` names the mapping's own.
+    let archived = |run: &str| {
+        if db.has_evicted_history() {
+            archived_run_sql(db, run)
+        } else {
+            "0".to_string()
+        }
+    };
     let mut runs: Vec<String> = match since {
         None => {
-            db.query_all("SELECT id FROM runs", (), |row| row.text(0))
-                .await?
+            db.query_all(
+                format!("SELECT id FROM runs WHERE NOT {}", archived("runs.id")),
+                (),
+                |row| row.text(0),
+            )
+            .await?
         }
         Some(since) => {
             db.query_all(
-                "SELECT DISTINCT run_id FROM turns WHERE created_at >= ?1 AND run_id IS NOT NULL",
+                format!(
+                    "SELECT DISTINCT run_id FROM turns
+                      WHERE created_at >= ?1 AND run_id IS NOT NULL AND NOT {}",
+                    archived("turns.run_id")
+                ),
                 params![since],
                 |row| row.text(0),
             )
@@ -962,6 +982,41 @@ mod tests {
         .await
         .unwrap();
         db
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_sample_is_drawn_from_runs_that_were_not_archived() {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+            seed_hot_tail,
+        };
+        let db = crate::storage::migrated_test_db("vibe-sample-archived.db").await;
+        seed_fixture_execution(&db, "sample").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        archive_for_test(&db).await;
+        seed_hot_tail(&db, "sample").await;
+
+        // One run per draw: were the archived runs still listed, some seeds
+        // would spend the draw on a run with no hot events and come back empty.
+        let budget = Budget {
+            min_runs: 1,
+            max_runs: 1,
+            ..BUDGET
+        };
+        for since in [None, Some(0)] {
+            for seed in 0..16 {
+                let sample = draw_sample(&db, since, budget, &mut StdRng::seed_from_u64(seed))
+                    .await
+                    .unwrap();
+                let ids: Vec<&str> = sample.iter().map(|row| row.event_id.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    ["sample-tail", "sample-tail-runless"],
+                    "since {since:?}, seed {seed}"
+                );
+            }
+        }
     }
 
     /// Seed run `run_id` with one event per `(event_type, data)`, in order.

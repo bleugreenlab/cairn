@@ -5806,13 +5806,20 @@ fn empty_digest_refusal(event_rows_exist: Result<bool, String>) -> ComposeRefusa
 }
 
 /// Whether any of the job's runs carries an event row, read so a failure is an
-/// error rather than an empty answer.
+/// error rather than an empty answer. An archived run's rows are in its history
+/// pack, not the hot table, so it counts as having a transcript: an archived
+/// job is never read as an empty history.
 fn job_event_rows_exist(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
+    let archived = crate::storage::events::history::archived_run_sql(&db, "r.id");
     run_db(async move {
         db.query_opt_i64(
-            "SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id WHERE r.job_id = ?1 LIMIT 1",
+            format!(
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM events e JOIN runs r ON r.id = e.run_id
+                                         WHERE r.job_id = ?1)
+                         OR EXISTS (SELECT 1 FROM runs r WHERE r.job_id = ?1 AND {archived})"
+            ),
             (job_id,),
         )
         .await
@@ -7183,6 +7190,42 @@ mod tests {
             super::empty_digest_refusal(Err("database is locked".to_string())),
             super::ComposeRefusal::Failed(_)
         ));
+    }
+
+    /// Archiving drains a job's hot events into its history pack. The job still
+    /// has a transcript, so an empty digest of it must read as a failure to
+    /// render, never as an empty history that rotates without a seed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_archived_job_is_never_read_as_an_empty_history() {
+        use crate::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+
+        let db = Arc::new(crate::storage::migrated_test_db("digest-archived-history").await);
+        seed_fixture_execution(&db, "digest-archived-history").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        let exists = |job: &'static str| {
+            let db = db.clone();
+            async move {
+                tokio::task::spawn_blocking(move || super::job_event_rows_exist(&db, job))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(exists("job-1").await, Ok(true));
+        assert_eq!(exists("no-such-job").await, Ok(false));
+
+        archive_for_test(&db).await;
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "the real evictor drained the job's events"
+        );
+        assert_eq!(exists("job-1").await, Ok(true));
+        assert_eq!(exists("no-such-job").await, Ok(false));
     }
 
     /// Registers a process for each launch and serves its turn, so a cold

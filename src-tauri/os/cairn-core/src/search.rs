@@ -107,7 +107,7 @@ struct JobNav {
 }
 
 /// Where one transcript event sits in its conversation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EventLocation {
     session_id: Option<String>,
     /// `turns.sequence` — the number `chat/turn/{n}` addresses.
@@ -547,11 +547,10 @@ impl Enrichment {
             job_nav: load_job_nav(db, unique(all().map(|hit| hit.job_id.as_ref()))).await?,
             event_locations: load_event_locations(
                 db,
-                unique(
-                    all()
-                        .filter(|hit| hit.content_type == SearchContentType::Event)
-                        .map(|hit| Some(&hit.id)),
-                ),
+                all()
+                    .filter(|hit| hit.content_type == SearchContentType::Event)
+                    .map(|hit| (hit.id.clone(), hit.job_id.clone()))
+                    .collect(),
             )
             .await?,
         })
@@ -981,14 +980,19 @@ async fn load_job_nav(
     .await
 }
 
-/// Load each transcript hit's place in its conversation, in one query. The turn
-/// row is authoritative for the session: an event carries its own `session_id`,
-/// but the turn is what the `chat/turn/{n}` coordinate is keyed by.
+/// Load each transcript hit's place in its conversation. The turn row is
+/// authoritative for the session: an event carries its own `session_id`, but
+/// the turn is what the `chat/turn/{n}` coordinate is keyed by.
+///
+/// `hits` are `(event id, job id)`. A hit the hot table does not hold may have
+/// been archived into its execution's history pack, so it is looked for there:
+/// in the archived runs of its job, primed once for the page.
 async fn load_event_locations(
     db: &LocalDb,
-    event_ids: Vec<String>,
+    hits: Vec<(String, Option<String>)>,
 ) -> Result<HashMap<String, EventLocation>, String> {
-    load_by_ids(
+    let event_ids = unique(hits.iter().map(|(id, _)| Some(id)));
+    let mut locations = load_by_ids(
         db,
         &event_ids,
         |placeholders| {
@@ -1009,7 +1013,101 @@ async fn load_event_locations(
             ))
         },
     )
-    .await
+    .await?;
+    let missing: Vec<&(String, Option<String>)> = hits
+        .iter()
+        .filter(|(id, _)| !locations.contains_key(id))
+        .collect();
+    if missing.is_empty() {
+        return Ok(locations);
+    }
+    // An archived hit that cannot be placed degrades to its conversation, as a
+    // hit whose turn is gone does, rather than failing the search. Built off
+    // this frame: the pack read is rare and large, and every search awaits
+    // this function on the served tool path (`cairn_platform::stack`).
+    match cairn_platform::stack::off_frame(|| load_archived_event_locations(db, &missing)).await {
+        Ok(archived) => locations.extend(archived),
+        Err(error) => tracing::warn!(%error, "search: archived hit locations unavailable"),
+    }
+    Ok(locations)
+}
+
+/// [`load_event_locations`] for hits whose events left the hot table: each
+/// is read from the archived runs of its job, and its turn from the hot `turns`
+/// row the archive keeps.
+async fn load_archived_event_locations(
+    db: &LocalDb,
+    hits: &[&(String, Option<String>)],
+) -> Result<HashMap<String, EventLocation>, String> {
+    use crate::storage::events::history::{archived_run_sql, HistoryReader};
+
+    let job_ids = unique(hits.iter().map(|(_, job)| job.as_ref()));
+    let archived = archived_run_sql(db, "run.id");
+    let runs = load_by_ids(
+        db,
+        &job_ids,
+        |placeholders| {
+            format!(
+                "SELECT run.id, run.job_id FROM runs run
+                  WHERE run.job_id IN ({placeholders}) AND {archived}"
+            )
+        },
+        |row| Ok((row.text(0)?, row.text(1)?)),
+    )
+    .await?;
+    if runs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut reader = HistoryReader::new(db);
+    let run_ids: Vec<String> = runs.keys().cloned().collect();
+    reader
+        .prime_runs(&run_ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    // (session, turn) of each found event.
+    let mut placed: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for (run_id, job_id) in &runs {
+        let wanted: Vec<String> = hits
+            .iter()
+            .filter(|(id, job)| job.as_ref() == Some(job_id) && !placed.contains_key(id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let rows = reader
+            .run_events_by_id(run_id, &wanted)
+            .await
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            placed.insert(row.event.id, (row.event.session_id, row.event.turn_id));
+        }
+    }
+
+    let turns = load_by_ids(
+        db,
+        &unique(placed.values().map(|(_, turn)| turn.as_ref())),
+        |placeholders| {
+            format!("SELECT id, session_id, sequence FROM turns WHERE id IN ({placeholders})")
+        },
+        |row| Ok((row.text(0)?, (row.opt_text(1)?, row.opt_i64(2)?))),
+    )
+    .await?;
+    Ok(placed
+        .into_iter()
+        .map(|(event_id, (session_id, turn_id))| {
+            let turn = turn_id.and_then(|turn| turns.get(&turn).cloned());
+            let (turn_session, turn_seq) = turn.unwrap_or_default();
+            (
+                event_id,
+                EventLocation {
+                    session_id: turn_session.or(session_id),
+                    turn_seq: turn_seq.map(|seq| seq as i32),
+                },
+            )
+        })
+        .collect())
 }
 
 /// Where one turn sits in the project graph, for a semantic hit that starts
@@ -1224,6 +1322,41 @@ mod tests {
             build_uri("test", &SearchContentType::Event, Some(&task), None, None),
             "cairn://p/test/general/task/map-settings/chat"
         );
+    }
+
+    #[tokio::test]
+    async fn an_archived_hit_keeps_its_conversation_location() {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+        let dir = tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("search-archived.db"))
+            .await
+            .unwrap();
+        let events = seed_fixture_execution(&db, "search-located").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        let hits: Vec<(String, Option<String>)> = [&events.plain, &events.second_run]
+            .into_iter()
+            .map(|id| (id.clone(), Some("job-1".to_string())))
+            .collect();
+        let before = load_event_locations(&db, hits.clone()).await.unwrap();
+        assert_eq!(
+            before.get(&events.plain),
+            Some(&EventLocation {
+                session_id: Some("sess-1".to_string()),
+                turn_seq: Some(1),
+            })
+        );
+        assert_eq!(before.len(), 2);
+
+        archive_for_test(&db).await;
+        let hot: i64 = db
+            .query_one("SELECT COUNT(*) FROM events", (), |row| row.i64(0))
+            .await
+            .unwrap();
+        assert_eq!(hot, 0);
+        assert_eq!(load_event_locations(&db, hits).await.unwrap(), before);
     }
 
     #[test]

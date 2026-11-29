@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use crate::config::slugify_resource_segment;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::events::history::{HistoryReader, PackedVibe};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row, Value};
 
 #[derive(Debug, Clone)]
@@ -63,7 +64,8 @@ pub async fn upsert_resource_embedding_async(
 /// The caller supplies lineage ids from oldest to newest. Each parameterized
 /// query is bounded to one session, and concatenating its event-ordered rows
 /// preserves deterministic lineage event order without loading transient
-/// semantic vectors or broadening the single-session query's contract.
+/// semantic vectors or broadening the single-session query's contract. The
+/// lineage's sources are resolved once, up front.
 pub async fn get_event_vibes_for_session_lineage_async(
     db: &LocalDb,
     session_ids: &[String],
@@ -72,9 +74,11 @@ pub async fn get_event_vibes_for_session_lineage_async(
         return Ok(Vec::new());
     }
 
+    let mut reader = HistoryReader::new(db);
+    reader.prime_sessions_and_runs(session_ids, &[]).await?;
     let mut vibes = Vec::new();
     for session_id in session_ids {
-        let mut session_vibes = get_event_vibes_for_session_async(db, session_id).await?;
+        let mut session_vibes = session_vibes(db, &mut reader, session_id).await?;
         vibes.append(&mut session_vibes);
     }
     Ok(vibes)
@@ -329,10 +333,27 @@ pub(crate) async fn skyline_scope_for_event_async(
     .await
 }
 
+/// A session's vibes in its events' order.
+///
+/// A session archived out of the hot table has no hot `event_vibes` rows and
+/// no hot events to order them by, so it is answered from its pack, which
+/// carries both. The archive keeps its skyline counters unchanged, and this is
+/// what lets a skyline rebuilt after archive colour the same bars.
 pub async fn get_event_vibes_for_session_async(
     db: &LocalDb,
     session_id: &str,
 ) -> DbResult<Vec<EventVibeRecord>> {
+    session_vibes(db, &mut HistoryReader::new(db), session_id).await
+}
+
+async fn session_vibes(
+    db: &LocalDb,
+    reader: &mut HistoryReader<'_>,
+    session_id: &str,
+) -> DbResult<Vec<EventVibeRecord>> {
+    if let Some(packed) = reader.session_packed_vibes(session_id).await? {
+        return packed.iter().map(packed_vibe_record).collect();
+    }
     let session_id = session_id.to_string();
     db.query_all(
         "SELECT ev.event_id, ev.css_color, ev.phase, ev.friction, ev.model, ev.created_at, ev.revision
@@ -346,6 +367,8 @@ pub async fn get_event_vibes_for_session_async(
     .await
 }
 
+/// Vibes by event id, from the hot table only: an event id alone names no run
+/// or session, so it cannot locate an archived event's pack.
 pub async fn get_event_vibes_for_events_async(
     db: &LocalDb,
     event_ids: &[String],
@@ -507,6 +530,37 @@ fn resource_from_row(row: &Row) -> DbResult<ResourceEmbeddingRecord> {
         dims: row.i64(3)? as i32,
         created_at: row.i64(4)?,
         updated_at: row.i64(5)?,
+    })
+}
+
+/// A packed `event_vibes` row as the record a hot row reads as.
+fn packed_vibe_record(vibe: &PackedVibe) -> DbResult<EventVibeRecord> {
+    let row = &vibe.row;
+    let text = |column: &str| {
+        row.get(column)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| DbError::internal(format!("packed event_vibes row has no {column}")))
+    };
+    let real = |column: &str| {
+        row.get(column)
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| DbError::internal(format!("packed event_vibes row has no {column}")))
+    };
+    Ok(EventVibeRecord {
+        event_id: text("event_id")?,
+        css_color: text("css_color")?,
+        phase: real("phase")? as f32,
+        friction: real("friction")? as f32,
+        model: text("model")?,
+        created_at: row
+            .get("created_at")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default(),
+        revision: row
+            .get("revision")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default(),
     })
 }
 
@@ -761,6 +815,98 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A skyline rebuilt after archive (its cache dropped) is built from the
+    /// lineage's events and its vibe map, so both must read the same from the
+    /// pack as they did hot. A cached skyline is answered from the cache when
+    /// its watermarks are unchanged, and archiving moves none of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_archived_sessions_vibes_and_skyline_events_read_the_same_from_its_pack() {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+        let db = std::sync::Arc::new(crate::storage::migrated_test_db("vibes-archived.db").await);
+        let names = seed_fixture_execution(&db, "vibes").await;
+        // A second session's vibe, ordered after the first's in the lineage.
+        db.execute(
+            "INSERT INTO event_vibes(event_id, css_color, phase, friction, model, created_at,
+                                     session_id)
+             VALUES (?1, 'oklch(0.7 0.2 40)', 0.5, 0.125, 'm', 2, 'sess-2')",
+            params![names.second_run.as_str()],
+        )
+        .await
+        .unwrap();
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+
+        let lineage = vec!["sess-1".to_string(), "sess-2".to_string()];
+        let with_revision = |records: Vec<EventVibeRecord>| {
+            let revisions: Vec<i64> = records.iter().map(|record| record.revision).collect();
+            (as_tuples(&records), revisions)
+        };
+        let vibes = || async {
+            (
+                with_revision(
+                    get_event_vibes_for_session_lineage_async(&db, &lineage)
+                        .await
+                        .unwrap(),
+                ),
+                with_revision(
+                    get_event_vibes_for_session_async(&db, "sess-1")
+                        .await
+                        .unwrap(),
+                ),
+                with_revision(
+                    get_event_vibes_for_session_async(&db, "sess-2")
+                        .await
+                        .unwrap(),
+                ),
+            )
+        };
+        let skyline_events = || {
+            crate::runs::queries::list_skyline_events_after_count(db.clone(), "sess-2", 0)
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| format!("{event:?}"))
+                .collect::<Vec<_>>()
+        };
+        let watermarks = || async {
+            db.query_all(
+                "SELECT session_id, event_count, event_revision, vibe_count, vibe_revision
+                   FROM session_skyline_watermarks ORDER BY session_id",
+                (),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.i64(1)?,
+                        row.i64(2)?,
+                        row.i64(3)?,
+                        row.i64(4)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let before = (vibes().await, skyline_events(), watermarks().await);
+        assert_eq!(before.0 .0 .0.len(), 2, "both sessions' vibes, hot");
+        assert!(!before.1.is_empty());
+
+        archive_for_test(&db).await;
+        let hot_vibes = db
+            .query_one("SELECT COUNT(*) FROM event_vibes", (), |row| row.i64(0))
+            .await
+            .unwrap();
+        assert_eq!(
+            hot_vibes, 0,
+            "the vibes left the hot table with their events"
+        );
+        assert_eq!(
+            (vibes().await, skyline_events(), watermarks().await),
+            before
+        );
     }
 
     #[tokio::test]

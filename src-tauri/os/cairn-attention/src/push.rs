@@ -1386,19 +1386,70 @@ pub async fn read_cursor_updated_at(
     .await
 }
 
-/// The `turns` predicate selecting job `?1`'s turns that the chat renders: those
-/// with at least one event. A literal so the count and the catch-up window walk
-/// can each `concat!` it into a `const` statement and share one spelling.
-macro_rules! job_chat_turns_where {
-    () => {
-        "job_id = ?1 AND EXISTS (SELECT 1 FROM events e WHERE e.turn_id = turns.id)"
-    };
+/// Whether the `turns` row in scope reads from a history pack: its run's scope
+/// was archived ([`cairn_db::storage::history_pack::evict`]), or, for a run-less
+/// turn, its session's. The same resolution the read seam makes, and the same
+/// predicate as `cairn_db::storage::events::history::archived_run_sql` and
+/// `archived_session_sql`, spelled here because the cursor advance has only a
+/// connection to decide with. Each arm is a primary-key seek on its mapping and
+/// on `history_tier`.
+const ARCHIVED_TURN_SQL: &str = "CASE WHEN turns.run_id IS NOT NULL
+         THEN EXISTS (SELECT 1 FROM history_tier_runs archived_m
+                 JOIN history_tier archived_h ON archived_h.scope_id = archived_m.scope_id
+                 WHERE archived_m.run_id = turns.run_id AND archived_h.evicted_at IS NOT NULL)
+         ELSE EXISTS (SELECT 1 FROM history_tier_sessions archived_m
+                 JOIN history_tier archived_h ON archived_h.scope_id = archived_m.scope_id
+                 WHERE archived_m.session_id = turns.session_id AND archived_h.evicted_at IS NOT NULL)
+       END";
+
+/// [`ARCHIVED_TURN_SQL`] where a history catalog exists (`archive`), else the
+/// constant false a team replica, which has no catalog tables, must use.
+pub(crate) fn archived_turn_sql(archive: bool) -> &'static str {
+    if archive {
+        ARCHIVED_TURN_SQL
+    } else {
+        "0"
+    }
 }
-pub(crate) use job_chat_turns_where;
+
+/// The `turns` predicate selecting job `?1`'s turns that the chat renders: those
+/// with at least one event. An archived turn's events are in its pack and no
+/// longer hot, so with `archive` it counts as the chat still renders it. That
+/// arm is reached only for a turn with no hot event, and counts an archived turn
+/// that never recorded an event (a crash before its first) as one: the skeleton
+/// keeps no per-turn event fact, and the pack's list is a fetch away.
+pub(crate) fn job_chat_turns_where(archive: bool) -> String {
+    if !archive {
+        return "job_id = ?1 AND EXISTS (SELECT 1 FROM events e WHERE e.turn_id = turns.id)"
+            .to_string();
+    }
+    format!(
+        "job_id = ?1 AND (EXISTS (SELECT 1 FROM events e WHERE e.turn_id = turns.id)
+                          OR {ARCHIVED_TURN_SQL})"
+    )
+}
 
 /// The job chat tail: how many of job `?1`'s turns have at least one event.
-pub(crate) const JOB_CHAT_TURNS_SQL: &str =
-    concat!("SELECT COUNT(*) FROM turns WHERE ", job_chat_turns_where!());
+pub(crate) fn job_chat_turns_sql(archive: bool) -> String {
+    format!(
+        "SELECT COUNT(*) FROM turns WHERE {}",
+        job_chat_turns_where(archive)
+    )
+}
+
+/// Whether this database carries the history catalog, for a caller holding only
+/// a connection. A team replica has none.
+pub(crate) async fn has_history_catalog_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_tier_runs'",
+            (),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
 
 /// The job-scoped chat tail: the number of the job's turns that have at least
 /// one event, which is exactly the blocks `{node}/chat` pages with `?offset=`
@@ -1412,12 +1463,17 @@ pub(crate) const JOB_CHAT_TURNS_SQL: &str =
 /// `idx_events_turn_id` probe per turn and never opens an event row.
 ///
 /// Runs on a caller-supplied connection so the catch-up cursor advance can
-/// compute the delivery-time tail inside the stamp transaction.
+/// compute the delivery-time tail inside the stamp transaction. `archive` counts
+/// archived turns too ([`job_chat_turns_where`]); every caller that can see
+/// archived history passes it, so the tail stays monotonic across eviction.
 pub(crate) async fn count_job_chat_turns(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
+    archive: bool,
 ) -> DbResult<i64> {
-    let mut rows = conn.query(JOB_CHAT_TURNS_SQL, params![job_id]).await?;
+    let mut rows = conn
+        .query(&job_chat_turns_sql(archive), params![job_id])
+        .await?;
     match rows.next().await? {
         Some(row) => Ok(row.i64(0)?),
         None => Ok(0),
@@ -1446,6 +1502,7 @@ pub async fn advance_read_cursors_conn(
     push_ids: &[String],
 ) -> DbResult<()> {
     let now = now_ts();
+    let mut archive = None;
     for id in push_ids {
         let mut rows = conn
             .query(
@@ -1464,7 +1521,11 @@ pub async fn advance_read_cursors_conn(
         // The key carries the child job id whose `{node}/chat` the push renders.
         // Count exactly that job's turns so the cursor tracks the same transcript
         // (== the end of what the render just showed).
-        let tail = count_job_chat_turns(conn, child_job_id).await?;
+        let archive = match archive {
+            Some(archive) => archive,
+            None => *archive.insert(has_history_catalog_conn(conn).await?),
+        };
+        let tail = count_job_chat_turns(conn, child_job_id, archive).await?;
         let updated = conn
             .execute(
                 "UPDATE attention_read_cursors
@@ -2388,7 +2449,10 @@ mod tests {
 
         let db = migrated_db().await;
         let conn = db.connect().await.unwrap();
-        assert_eq!(count_job_chat_turns(&conn, "absent").await.unwrap(), 0);
+        assert_eq!(
+            count_job_chat_turns(&conn, "absent", false).await.unwrap(),
+            0
+        );
         let holders = db.overdue_holders(Duration::ZERO, Duration::ZERO);
         assert_eq!(holders.len(), 1);
         let statement = &holders[0].statement;
@@ -4945,7 +5009,7 @@ mod tests {
         let (tail, distinct_event_turns) = db
             .read(|conn| {
                 Box::pin(async move {
-                    let tail = count_job_chat_turns(conn, "child-job").await?;
+                    let tail = count_job_chat_turns(conn, "child-job", true).await?;
                     let mut rows = conn
                         .query(
                             "SELECT COUNT(DISTINCT e.turn_id) FROM events e

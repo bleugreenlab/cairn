@@ -102,9 +102,20 @@ fn parse_params(params: &[QueryParam]) -> Result<HomeQuery, String> {
     })
 }
 /// Select one bounded hot-candidate page, then hydrate transcript bodies through
-/// the history seam with no candidate read held open. Like project export, this
-/// still discovers candidates from hot rows: C2 must add catalog-backed thread
-/// enumeration before evicting thread/history rows.
+/// the history seam with no candidate read held open.
+///
+/// Candidates are discovered from hot rows only, and pagination reaches back
+/// over the project's whole history, so this is complete only because no
+/// candidate's rows are ever archived out of the hot table. Home walks a
+/// thread's session job alone, and that job never carries an issue: it is
+/// created with none, and the host execution it acquires has none either
+/// (`create_host_execution`). The history evictor archives only an execution
+/// that has an issue-owning job, all of whose issues are resolved
+/// (`cairn_db::storage::history_pack::evict`), and it does not archive thread
+/// ranges at all. `thread_session_prose_is_never_archived_out_of_home` holds
+/// that. A body whose run is mapped to a pack, evicted but not yet drained,
+/// hydrates from the pack. Archiving thread ranges needs catalog-backed
+/// enumeration here first.
 pub async fn query_project_home(
     db: &LocalDb,
     project_id: &str,
@@ -667,6 +678,67 @@ mod tests {
         assert_eq!(db.live_connections(), 0);
     }
 
+    /// The bound Home's hot-only enumeration rests on: a thread's session job
+    /// owns no issue and neither does its host execution, so the real evictor
+    /// leaves its prose hot even once that execution is packed and catalogued,
+    /// and every page reads as it did.
+    #[tokio::test]
+    async fn thread_session_prose_is_never_archived_out_of_home() {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, seed_fixture_execution,
+        };
+
+        let db = migrated_test_db("home-thread-never-archived").await;
+        seed_fixture_execution(&db, "home-thread-never-archived").await;
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES ('t','p','general',1,1);
+             UPDATE jobs SET thread_id='t',uri_segment='thread',issue_id=NULL WHERE id='job-1';
+             UPDATE executions SET issue_id=NULL WHERE id='exec-1';
+             UPDATE turns SET start_reason='initial';",
+        )
+        .await
+        .unwrap();
+        publish_for_test(&db, "exec-1").await;
+        let pages = || async {
+            let first = query_project_home(&db, "p", "proj", 2, None).await.unwrap();
+            let (at, id) = first.next_cursor.as_ref().unwrap().split_once(':').unwrap();
+            let rest = query_project_home(
+                &db,
+                "p",
+                "proj",
+                50,
+                Some((at.parse().unwrap(), id.to_owned())),
+            )
+            .await
+            .unwrap();
+            serde_json::to_value((first, rest)).unwrap()
+        };
+        let before = pages().await;
+        let events = || async {
+            db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+                .await
+                .unwrap()
+        };
+        let hot_events = events().await;
+
+        archive_for_test(&db).await;
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM history_tier WHERE evicted_at IS NOT NULL",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "a thread's host execution owns no issue, so it is never archived"
+        );
+        assert_eq!(events().await, hot_events);
+        assert_eq!(pages().await, before);
+    }
+
+    /// An evicted scope whose hot rows have not drained yet: the evictor marks
+    /// first and drains after a grace, so for that window the candidate walk
+    /// still finds the hot rows and hydration must answer from the pack.
     #[tokio::test]
     async fn evicted_home_candidates_use_pack_but_unmapped_candidates_keep_selected_hot_rows() {
         let (db, _) = packed_home_fixture("home-mixed-eviction").await;

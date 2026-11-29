@@ -3316,15 +3316,32 @@ impl Orchestrator {
         }
     }
 
+    /// The history window now: the configured hot window, narrowed toward a
+    /// week as the database's used pages approach `archive.dbBudgetGb`. The
+    /// pack pass and the packed-history eviction both follow it.
+    pub async fn history_window(&self) -> cairn_db::storage::history_pack::budget::HistoryWindow {
+        let settings = crate::config::settings::load_archive_settings(&self.config_dir);
+        cairn_db::storage::history_pack::budget::current_window(
+            &self.db.local,
+            settings.hot_window_secs(),
+            u64::try_from(settings.db_budget_bytes()).unwrap_or(0),
+        )
+        .await
+    }
+
     /// Run one history pack pass over the private database: write a verified
-    /// pack for each execution resolved longer ago than the hot window. Deletes
-    /// nothing.
+    /// pack for each execution resolved longer ago than the history window.
+    /// Deletes nothing.
     pub async fn run_history_pack(&self) {
         let settings = crate::config::settings::load_archive_settings(&self.config_dir);
+        let window = self.history_window().await;
+        if window.pressure {
+            log::info!("history pack: storage pressure, {window}");
+        }
         let report = crate::archival::pack::run_pack_pass(
             &self.db.local,
             crate::archival::pack::PackPolicy {
-                window_secs: settings.hot_window_secs(),
+                window_secs: window.window_secs,
                 bytes_per_row: settings.estimate_bytes_per_event_row,
             },
             crate::archival::pack::PackBudget::PRODUCTION,
@@ -3353,6 +3370,9 @@ impl Orchestrator {
         state: &mut cairn_db::storage::retention::EvictorState,
     ) {
         use cairn_db::storage::retention::{run_pass, EvictorBudget, PassEnd};
+        let window = self.history_window().await;
+        state.history_window = Some(window.window_secs);
+        log::info!("retention pass: history {window}");
         let report = run_pass(
             &self.db.local,
             chrono::Utc::now().timestamp(),

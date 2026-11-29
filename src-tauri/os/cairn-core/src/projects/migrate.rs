@@ -709,6 +709,7 @@ pub async fn move_project_to_team(
             MoveProjectGateFailure::NotQuiesced { blocking_jobs },
         ));
     }
+    refuse_archived_history(&dbs.local, project_id).await?;
 
     // The objects are copied before any pointer row reaches the replica, the
     // same put-before-pointer order archival keeps. Both copies run under the
@@ -874,6 +875,45 @@ async fn advancing_executions(db: &LocalDb, project_id: &str) -> Result<Vec<Bloc
         },
     )
     .await
+}
+
+/// Refuse to move a project any of whose executions has been archived out of
+/// the hot tables ([`crate::storage::history_pack::evict`]).
+///
+/// The move copies hot rows, and an archived execution's `events`,
+/// `event_vibes`, `event_read_tokens` and `tool_invocations` rows are only in
+/// its history pack. A team replica has no history catalog and reads history
+/// only from its own rows, so the team copy would hold that execution with no
+/// transcript, and the source sweep would then drop the catalog's claim to it.
+/// Until the move can re-hydrate packed rows into the replica, it says so
+/// instead of silently moving a project with its history missing.
+async fn refuse_archived_history(db: &LocalDb, project_id: &str) -> MoveProjectResult<()> {
+    if crate::storage::events::history::archived_run_sql(db, "r.id") == "0" {
+        return Ok(());
+    }
+    let archived = db
+        .query_one(
+            "SELECT COUNT(*) FROM history_tier
+             WHERE kind = 'execution' AND evicted_at IS NOT NULL
+               AND scope_id IN (SELECT id FROM executions
+                                WHERE project_id = ?1
+                                   OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))",
+            (project_id.to_string(),),
+            |row| row.i64(0),
+        )
+        .await?;
+    if archived == 0 {
+        return Ok(());
+    }
+    Err(MoveProjectError::Gate(
+        MoveProjectGateFailure::ArchiveUnavailable {
+            detail: format!(
+                "{archived} of its executions are archived in history packs on this machine, \
+                 and a team replica reads history only from its own rows, so the team copy \
+                 would have no transcript for them"
+            ),
+        },
+    ))
 }
 
 /// Copy the archived bytes the moving project's rows point at into the team
@@ -2445,6 +2485,42 @@ pub(super) mod tests {
             after.is_empty(),
             "a drained advance must not block, got {after:?}"
         );
+    }
+
+    /// A team replica reads history only from its own rows, so a project with
+    /// an archived execution cannot move without losing that transcript: the
+    /// gate refuses it by name. Packed but not archived, it still moves.
+    #[tokio::test]
+    async fn gate_refuses_a_project_with_archived_history() {
+        use crate::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+
+        let db = migrated_db("gate-archived-history.db", TURSO_MIGRATIONS.to_vec()).await;
+        seed_fixture_execution(&db, "gate-archived-history").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        refuse_archived_history(&db, "p")
+            .await
+            .expect("a packed, unarchived project moves");
+
+        archive_for_test(&db).await;
+        let refused = refuse_archived_history(&db, "p")
+            .await
+            .expect_err("an archived execution blocks the move");
+        let MoveProjectError::Gate(failure) = refused else {
+            panic!("not a gate failure: {refused:?}");
+        };
+        assert!(
+            matches!(failure, MoveProjectGateFailure::ArchiveUnavailable { .. }),
+            "{failure:?}"
+        );
+        let message = failure.to_string();
+        assert!(message.starts_with("ArchiveUnavailable:"), "{message}");
+        assert!(message.contains("1 of its executions"), "{message}");
+        refuse_archived_history(&db, "another-project")
+            .await
+            .expect("another project's archive does not block this one");
     }
 
     #[tokio::test]

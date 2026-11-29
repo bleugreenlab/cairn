@@ -592,33 +592,72 @@ struct NodeActivity {
     latest: Option<String>,
 }
 
+/// The job's archived runs (see `cairn_db::storage::history_pack::evict`): how
+/// many had events, how many events, the newest one's time, and those runs'
+/// turns. The counts and time are the run mappings' `event_rows` and
+/// `last_event_at`, written when the run was archived; turns come from the hot
+/// `turns` skeleton, which archiving keeps. Seeks `idx_runs_job_id`, then each
+/// run's mapping and catalog row by primary key.
+const ARCHIVED_ACTIVITY_SQL: &str = "
+    SELECT COUNT(CASE WHEN m.event_rows > 0 THEN 1 END), SUM(m.event_rows),
+           MAX(m.last_event_at),
+           SUM(CASE WHEN m.event_rows > 0
+                    THEN (SELECT COUNT(*) FROM turns t WHERE t.run_id = r.id) ELSE 0 END)
+    FROM runs r
+    JOIN history_tier_runs m ON m.run_id = r.id
+    JOIN history_tier h ON h.scope_id = m.scope_id
+    WHERE r.job_id = ?1 AND h.evicted_at IS NOT NULL
+    ";
+
 /// Read the node summary's activity: turn/run/event counts, the last-activity
 /// timestamp, and the latest assistant line. Returns `None` when the node has
 /// no events yet (nothing to summarize beyond the header), so a just-started
-/// node stays terse. Counts and timing come from one cheap aggregate that needs
-/// no event-body reconstruction.
+/// node stays terse. Counts and timing come from cheap aggregates that need no
+/// event-body reconstruction.
+///
+/// `archived` is [`archived_run_sql`] for `r.id`. An archived run's hot rows are
+/// gone, or going while it drains, so the hot aggregate leaves it out and
+/// [`ARCHIVED_ACTIVITY_SQL`] counts it from the catalog: an archived node keeps
+/// the same Activity section it had. The latest-assistant line is the
+/// exception, by design: it reads only hot rows, so an archived node shows its
+/// counts without one.
+///
+/// [`archived_run_sql`]: crate::storage::events::history::archived_run_sql
 async fn load_node_activity(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
+    archived: &str,
 ) -> Option<NodeActivity> {
     let mut rows = conn
         .query(
-            "
+            &format!(
+                "
             SELECT COUNT(DISTINCT e.run_id), COUNT(DISTINCT e.turn_id),
                    COUNT(*), MAX(e.created_at)
             FROM events e
             JOIN runs r ON e.run_id = r.id
-            WHERE r.job_id = ?1
-            ",
+            WHERE r.job_id = ?1 AND NOT {archived}
+            "
+            ),
             (job_id,),
         )
         .await
         .ok()?;
     let row = rows.next().await.ok().flatten()?;
-    let runs = row.opt_i64(0).ok().flatten().unwrap_or(0);
-    let turns = row.opt_i64(1).ok().flatten().unwrap_or(0);
-    let events = row.opt_i64(2).ok().flatten().unwrap_or(0);
-    let last_activity = row.opt_i64(3).ok().flatten();
+    let mut runs = row.opt_i64(0).ok().flatten().unwrap_or(0);
+    let mut turns = row.opt_i64(1).ok().flatten().unwrap_or(0);
+    let mut events = row.opt_i64(2).ok().flatten().unwrap_or(0);
+    let mut last_activity = row.opt_i64(3).ok().flatten();
+    drop(rows);
+    // Constant false: a database with no history catalog has nothing archived.
+    if archived != "0" {
+        let mut rows = conn.query(ARCHIVED_ACTIVITY_SQL, (job_id,)).await.ok()?;
+        let row = rows.next().await.ok().flatten()?;
+        runs += row.opt_i64(0).ok().flatten().unwrap_or(0);
+        events += row.opt_i64(1).ok().flatten().unwrap_or(0);
+        last_activity = last_activity.max(row.opt_i64(2).ok().flatten());
+        turns += row.opt_i64(3).ok().flatten().unwrap_or(0);
+    }
     if events == 0 {
         return None;
     }
@@ -2705,8 +2744,10 @@ pub(super) async fn read_node(
         Ok(observer) => observer,
         Err(error) => return format!("Failed to read node '{node_name}': {error}"),
     };
+    let archived = crate::storage::events::history::archived_run_sql(db, "r.id");
     let read = read_resource(db, move |conn| {
         let observer = observer.clone();
+        let archived = archived.clone();
         Box::pin(async move {
             let (_, issue_id) = resolve_issue_id(conn, &key, number).await?;
             // Find job by node name (looks up name in execution snapshot)
@@ -2719,7 +2760,7 @@ pub(super) async fn read_node(
                 );
             };
             let visible_node_segment = visible_job_node_segment(conn, &job).await;
-            let activity = load_node_activity(conn, &job.id).await;
+            let activity = load_node_activity(conn, &job.id, &archived).await;
             let named_artifacts = list_named_artifacts_for_job(conn, &job.id).await;
             let pr = load_node_pr_row(conn, &job.id).await;
             let failure_reason = if job.status == "failed" {
@@ -5451,6 +5492,59 @@ mod history_parity_tests {
         )
         .await
         .unwrap();
+    }
+
+    /// Archiving moves a node's events out of the hot table; its Activity
+    /// counts and last-active time must not move with them. The latest
+    /// assistant line is hot-only by design, so it is the one part that goes.
+    #[tokio::test]
+    async fn an_archived_node_keeps_its_activity_section() {
+        use crate::storage::history_pack::testing::{archive_for_test, resolve_fixture_issue};
+
+        let db = crate::storage::migrated_test_db("node-activity-archived").await;
+        seed_fixture_execution(&db, "node-activity-archived").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        let activity = || async {
+            let archived = crate::storage::events::history::archived_run_sql(&db, "r.id");
+            db.read(move |conn| {
+                let archived = archived.clone();
+                Box::pin(async move { Ok(load_node_activity(conn, "job-1", &archived).await) })
+            })
+            .await
+            .unwrap()
+        };
+        let counts = |activity: &NodeActivity| {
+            render_node_activity(&NodeActivity {
+                runs: activity.runs,
+                turns: activity.turns,
+                events: activity.events,
+                last_activity: activity.last_activity,
+                latest: None,
+            })
+        };
+
+        let before = activity().await.expect("a node with events has activity");
+        assert_eq!(
+            (before.runs, before.turns, before.events),
+            (2, 2, 8),
+            "the fixture's shape"
+        );
+        assert_eq!(before.latest.as_deref(), Some("second run"));
+
+        archive_for_test(&db).await;
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "the real evictor drained the node's events"
+        );
+        let after = activity()
+            .await
+            .expect("an archived node keeps its Activity section");
+        assert_eq!(counts(&after), counts(&before));
+        assert_eq!(after.latest, None, "the preview reads hot rows only");
     }
 
     #[tokio::test]

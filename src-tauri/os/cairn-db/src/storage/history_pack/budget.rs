@@ -1,203 +1,176 @@
-//! The order scopes leave the hot tier in.
+//! The database's storage budget, and the history window it sets.
 //!
-//! Pure: no database, no clock. The pack pass packs every resolved execution
-//! and every thread range past the hot window; eviction (C2) then removes hot
-//! rows in the order this function gives, which is the whole policy, applied
-//! to both kinds of scope together:
+//! Pure but for [`used_bytes`]: no clock. The budget is on used pages,
+//! `(page_count - freelist_count) * page_size`, which is exact and costs two
+//! pragmas. Free pages a deletion leaves are reused by later writes, so they
+//! are not counted; returning them to the disk is compaction's work, not this
+//! module's.
 //!
-//! 1. Everything resolved longer ago than the window, oldest first.
-//! 2. Then, while the estimated hot bytes left would still exceed the budget,
-//!    the oldest of what remains.
-//!
-//! A scope's resolution is its catalog row's `resolved_at`: an execution's
-//! issue resolution, or the closing of a thread range's last session. Ties go
-//! by `scope_id`, so the order is total.
-//!
-//! A held candidate ([`TierCandidate::hold`], from
-//! [`super::catalog::TierEntry::eviction_hold`]) is never ordered, in either
-//! phase, and its bytes are not counted as reclaimable.
+//! Below [`PRESSURE_AT_PERMILLE`] of the budget the history window is the
+//! configured hot window (`archive.hotWindowDays`). From there to the budget it
+//! narrows linearly to [`FLOOR_SECS`], and stays at the floor past it. The pack
+//! pass and the packed-history eviction both take the window from here, so
+//! under pressure a resolved execution is packed and then archived out of the
+//! database sooner, oldest first, by itself. Nothing refuses a write, and
+//! nothing asks a person: the window is the whole response.
 
-/// One scope eligible to leave the hot tier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TierCandidate {
-    pub scope_id: String,
-    /// When it stopped changing, epoch seconds.
-    pub resolved_at: i64,
-    /// Its catalog row's `hot_bytes_estimate`: what eviction frees.
-    pub hot_bytes_estimate: u64,
-    /// Why its pack cannot yet stand in for its hot rows, if it cannot.
-    pub hold: Option<String>,
-}
+use crate::storage::{DbResult, LocalDb};
 
-/// The window and budget eviction is held to.
+/// `archive.dbBudgetGb` is in decimal gigabytes.
+const GB: u64 = 1_000_000_000;
+const DAY_S: i64 = 86_400;
+
+/// The share of the budget, in thousandths, at which the window starts to
+/// narrow.
+pub const PRESSURE_AT_PERMILLE: u64 = 800;
+/// The narrowest the window gets: a week. A configured window shorter than
+/// this is never widened to it.
+pub const FLOOR_SECS: i64 = 7 * DAY_S;
+
+/// The window history is held to, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HotPolicy {
-    /// How long a resolved scope stays hot, in seconds.
+pub struct HistoryWindow {
+    /// How long a resolved scope stays in the database, in seconds.
     pub window_secs: i64,
-    /// The hot bytes the database should hold at most.
+    /// The used bytes the window was set from, if they could be read.
+    pub used_bytes: Option<u64>,
     pub budget_bytes: u64,
-    /// The estimated hot bytes the database holds now.
-    pub hot_total_bytes: u64,
+    /// Used bytes are at or past [`PRESSURE_AT_PERMILLE`] of the budget.
+    pub pressure: bool,
 }
 
-/// The scopes to evict, in eviction order.
-pub fn eviction_order(candidates: &[TierCandidate], now: i64, policy: &HotPolicy) -> Vec<String> {
-    let mut ordered: Vec<&TierCandidate> = candidates
-        .iter()
-        .filter(|candidate| candidate.hold.is_none())
-        .collect();
-    ordered.sort_by(|a, b| {
-        (a.resolved_at, a.scope_id.as_str()).cmp(&(b.resolved_at, b.scope_id.as_str()))
-    });
-    let cutoff = now.saturating_sub(policy.window_secs);
+impl std::fmt::Display for HistoryWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gb = |bytes: u64| bytes as f64 / GB as f64;
+        let days = self.window_secs as f64 / DAY_S as f64;
+        match self.used_bytes {
+            Some(used) => write!(
+                f,
+                "window {days:.1} d, {:.2} of {:.0} GB used{}",
+                gb(used),
+                gb(self.budget_bytes),
+                if self.pressure { " (pressure)" } else { "" }
+            ),
+            None => write!(f, "window {days:.1} d, used bytes unread"),
+        }
+    }
+}
 
-    let mut remaining = policy.hot_total_bytes;
-    let mut picked = Vec::new();
-    let mut rest = Vec::new();
-    for candidate in ordered {
-        if candidate.resolved_at < cutoff {
-            remaining = remaining.saturating_sub(candidate.hot_bytes_estimate);
-            picked.push(candidate.scope_id.clone());
-        } else {
-            rest.push(candidate);
-        }
+/// The window for a database holding `used` bytes against `budget_bytes`, when
+/// the configured hot window is `configured_secs`. An unread `used` leaves the
+/// configured window: pressure is only ever applied on a measurement.
+pub fn history_window(configured_secs: i64, used: Option<u64>, budget_bytes: u64) -> HistoryWindow {
+    let floor = FLOOR_SECS.min(configured_secs);
+    let unpressed = HistoryWindow {
+        window_secs: configured_secs,
+        used_bytes: used,
+        budget_bytes,
+        pressure: false,
+    };
+    let Some(used) = used else {
+        return unpressed;
+    };
+    let budget = u128::from(budget_bytes.max(1));
+    let start = budget * u128::from(PRESSURE_AT_PERMILLE) / 1000;
+    let used128 = u128::from(used);
+    if used128 < start {
+        return unpressed;
     }
-    for candidate in rest {
-        if remaining <= policy.budget_bytes {
-            break;
-        }
-        remaining = remaining.saturating_sub(candidate.hot_bytes_estimate);
-        picked.push(candidate.scope_id.clone());
+    let span = (budget - start).max(1);
+    let into = (used128 - start).min(span);
+    let narrowing = u128::try_from(configured_secs - floor).unwrap_or(0) * into / span;
+    HistoryWindow {
+        window_secs: configured_secs - i64::try_from(narrowing).unwrap_or(configured_secs - floor),
+        pressure: true,
+        ..unpressed
     }
-    picked
+}
+
+/// The database's used bytes: `(page_count - freelist_count) * page_size`.
+pub async fn used_bytes(db: &LocalDb) -> DbResult<u64> {
+    let pragma = |name: &'static str| async move {
+        db.query_opt_i64(format!("PRAGMA {name}"), ())
+            .await
+            .map(|value| value.unwrap_or(0).max(0) as u64)
+    };
+    let page_size = pragma("page_size").await?;
+    let page_count = pragma("page_count").await?;
+    let freelist = pragma("freelist_count").await?;
+    Ok(page_count
+        .saturating_sub(freelist)
+        .saturating_mul(page_size))
+}
+
+/// [`history_window`] for `db` now.
+pub async fn current_window(
+    db: &LocalDb,
+    configured_secs: i64,
+    budget_bytes: u64,
+) -> HistoryWindow {
+    let used = match used_bytes(db).await {
+        Ok(used) => Some(used),
+        Err(error) => {
+            log::warn!("storage budget: used bytes unread, window unpressed: {error}");
+            None
+        }
+    };
+    history_window(configured_secs, used, budget_bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const DAY: i64 = 86_400;
+    const MONTH: i64 = 30 * DAY_S;
+    const BUDGET: u64 = 30 * GB;
 
-    /// `rows` at 10 bytes a row, so the arithmetic reads as before.
-    fn candidate(id: &str, resolved_at: i64, rows: u64) -> TierCandidate {
-        TierCandidate {
-            scope_id: id.to_string(),
-            resolved_at,
-            hot_bytes_estimate: rows * 10,
-            hold: None,
+    fn window_at(used: u64) -> HistoryWindow {
+        history_window(MONTH, Some(used), BUDGET)
+    }
+
+    #[test]
+    fn under_eighty_percent_the_configured_window_holds() {
+        for used in [0, GB, 23 * GB, BUDGET * 8 / 10 - 1] {
+            let window = window_at(used);
+            assert_eq!(window.window_secs, MONTH, "{used}");
+            assert!(!window.pressure, "{used}");
         }
     }
 
-    fn held(id: &str, resolved_at: i64, rows: u64) -> TierCandidate {
-        TierCandidate {
-            hold: Some("1 reconstructions do not match their recorded sha".to_string()),
-            ..candidate(id, resolved_at, rows)
+    /// Pressure engages at 80% by itself and narrows the window toward the
+    /// floor, reaching it at the budget and never going under it past the
+    /// budget. The window is the only response: the type carries no notice,
+    /// alarm or refusal to raise.
+    #[test]
+    fn pressure_engages_at_eighty_percent_and_narrows_to_the_floor() {
+        let engaged = window_at(BUDGET * 8 / 10);
+        assert!(engaged.pressure);
+        assert_eq!(engaged.window_secs, MONTH);
+
+        let halfway = window_at(BUDGET * 9 / 10);
+        assert!(halfway.pressure);
+        assert_eq!(halfway.window_secs, (MONTH + FLOOR_SECS) / 2);
+
+        let mut last = MONTH;
+        for tenth in 0..=20 {
+            let used = BUDGET * 8 / 10 + BUDGET / 50 * tenth / 2;
+            let window = window_at(used);
+            assert!(window.window_secs <= last, "narrows monotonically");
+            assert!(window.window_secs >= FLOOR_SECS, "never under the floor");
+            last = window.window_secs;
         }
+        assert_eq!(window_at(BUDGET).window_secs, FLOOR_SECS);
+        assert_eq!(window_at(BUDGET * 3).window_secs, FLOOR_SECS);
     }
 
-    /// A held scope is never evicted, however old or however far over budget,
-    /// and its bytes do not count toward the budget: the next oldest unheld
-    /// scope is taken in its place.
     #[test]
-    fn a_held_candidate_is_never_ordered_for_eviction() {
-        let now = 100 * DAY;
-        let candidates = [
-            held("aged-held", now - 60 * DAY, 1_000),
-            candidate("aged", now - 50 * DAY, 1),
-            held("oldest-recent", now - 5 * DAY, 1_000),
-            candidate("recent", now - 3 * DAY, 1_000),
-            candidate("newest", now - DAY, 1_000),
-        ];
-        // 30,010 hot against a 20,000 budget: "aged" ages out, then the budget
-        // phase must skip "oldest-recent" and take "recent", which alone brings
-        // the total under.
+    fn an_unread_size_or_a_short_configured_window_is_never_narrowed_or_widened() {
+        assert_eq!(history_window(MONTH, None, BUDGET).window_secs, MONTH);
+        assert!(!history_window(MONTH, None, BUDGET).pressure);
+        let short = 3 * DAY_S;
         assert_eq!(
-            eviction_order(&candidates, now, &policy(30_010, 20_000)),
-            ["aged", "recent"]
-        );
-    }
-
-    fn policy(hot_total_bytes: u64, budget_bytes: u64) -> HotPolicy {
-        HotPolicy {
-            window_secs: 30 * DAY,
-            budget_bytes,
-            hot_total_bytes,
-        }
-    }
-
-    #[test]
-    fn nothing_to_order_is_nothing_evicted() {
-        assert!(eviction_order(&[], 100 * DAY, &policy(0, 0)).is_empty());
-    }
-
-    #[test]
-    fn inside_the_window_and_under_budget_evicts_nothing() {
-        let now = 100 * DAY;
-        let candidates = [
-            candidate("a", now - DAY, 5),
-            candidate("b", now - 2 * DAY, 5),
-        ];
-        assert!(eviction_order(&candidates, now, &policy(100, 1_000)).is_empty());
-    }
-
-    #[test]
-    fn over_budget_evicts_the_oldest_until_under() {
-        let now = 100 * DAY;
-        let candidates = [
-            candidate("newest", now - DAY, 10),
-            candidate("oldest", now - 5 * DAY, 10),
-            candidate("middle", now - 3 * DAY, 10),
-        ];
-        // 300 hot against a 150 budget: each eviction frees 100.
-        assert_eq!(
-            eviction_order(&candidates, now, &policy(300, 150)),
-            ["oldest", "middle"]
-        );
-    }
-
-    #[test]
-    fn ties_on_resolution_go_by_scope_id() {
-        let now = 100 * DAY;
-        let old = now - 40 * DAY;
-        let candidates = [
-            candidate("b", old, 1),
-            candidate("a", old, 1),
-            candidate("c", old, 1),
-        ];
-        assert_eq!(
-            eviction_order(&candidates, now, &policy(0, 0)),
-            ["a", "b", "c"]
-        );
-    }
-
-    #[test]
-    fn executions_and_thread_ranges_order_together() {
-        let now = 100 * DAY;
-        let candidates = [
-            candidate("exec-new", now - 2 * DAY, 10),
-            candidate("job-1/3-7", now - 4 * DAY, 10),
-            candidate("exec-old", now - 6 * DAY, 10),
-            candidate("job-1/8-9", now - DAY, 10),
-        ];
-        assert_eq!(
-            eviction_order(&candidates, now, &policy(400, 150)),
-            ["exec-old", "job-1/3-7", "exec-new"]
-        );
-    }
-
-    #[test]
-    fn the_window_phase_comes_before_the_budget_phase() {
-        let now = 100 * DAY;
-        let candidates = [
-            candidate("recent-big", now - 2 * DAY, 1_000),
-            candidate("aged-small", now - 60 * DAY, 1),
-            candidate("recent-older", now - 10 * DAY, 1_000),
-        ];
-        // Aged-out goes first however small; then the budget picks the oldest
-        // of the rest, once, which brings 20,010 down to 10,000.
-        assert_eq!(
-            eviction_order(&candidates, now, &policy(20_010, 10_000)),
-            ["aged-small", "recent-older"]
+            history_window(short, Some(BUDGET * 2), BUDGET).window_secs,
+            short
         );
     }
 }

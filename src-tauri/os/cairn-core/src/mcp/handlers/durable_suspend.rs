@@ -3017,6 +3017,14 @@ async fn claim_result_delivery(db: &LocalDb, id: &str) -> Result<bool, String> {
 /// cannot be written atomically together — the event insert is routed to the
 /// run's owning replica through its own transaction — so anything that must
 /// survive a restart asks the transcript, not the lock.
+///
+/// Reading the run hot is complete: this is asked only of a `pending` or
+/// `resolving` wait, and the history evictor never archives an execution with
+/// one open (`OPEN_WORK_SQL`, re-stated by `MARK_SQL`, in
+/// `cairn_db::storage::history_pack::evict`). The one move back from `resolved`
+/// ([`reclaim_from_inner_wait`]) needs a pending permission or question of the
+/// same run, which hold the scope hot too. [`stuck_resolutions`] relies on the
+/// same rule.
 async fn result_already_delivered(
     db: &LocalDb,
     run_id: &str,

@@ -146,6 +146,13 @@ where
 /// Whether the latest work turn saw the re-prompt: it is the turn the
 /// re-prompt's push was delivered into, or a later one. An undelivered push
 /// was never seen, whatever turns have ended since it was queued.
+///
+/// A delivery stamp whose event is gone was archived with its execution
+/// ([`cairn_db::storage::history_pack::evict`]): a stamp and its carrying event
+/// are one fact, and a reverted delivery clears the stamp with the event
+/// (`cairn_attention::push::revert_delivery`), so the evictor is what removes
+/// one alone. Its scope had no live run when archived, so the delivery precedes
+/// every turn that can end now, and it was seen.
 async fn reprompt_seen_by(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -158,9 +165,9 @@ async fn reprompt_seen_by(
         .query(
             "SELECT e.turn_id, t.created_at, t.sequence
              FROM attention_pushes ap
-             JOIN events e ON e.id = ap.delivered_event_id
+             LEFT JOIN events e ON e.id = ap.delivered_event_id
              LEFT JOIN turns t ON t.id = e.turn_id
-             WHERE ap.recipient = ?1 AND ap.key = ?2
+             WHERE ap.recipient = ?1 AND ap.key = ?2 AND ap.delivered_event_id IS NOT NULL
              LIMIT 1",
             params![job_id, key.as_str()],
         )
@@ -173,8 +180,9 @@ async fn reprompt_seen_by(
         (Some(_), Some(created_at), Some(sequence)) => {
             (created_at, sequence) < (latest.created_at, latest.sequence)
         }
-        // Delivered by an event that names no surviving turn: the delivery
-        // itself is the evidence, and it preceded the turn that just ended.
+        // Delivered by an event that names no surviving turn, or whose event
+        // was archived: the delivery itself is the evidence, and it preceded
+        // the turn that just ended.
         _ => true,
     })
 }
@@ -317,5 +325,57 @@ mod tests {
         assert!(!exists(&conn, sql, params!["absent"]).await.unwrap());
         assert!(exists(&*conn, sql, params!["present"]).await.unwrap());
         assert!(exists(&conn, "SELECT missing_column", ()).await.is_err());
+    }
+
+    /// A re-prompt delivered by an event since archived out of the hot table
+    /// was seen; one never delivered was not.
+    #[tokio::test]
+    async fn a_reprompt_whose_delivery_event_was_archived_was_seen() {
+        let db = crate::storage::migrated_test_db("return-reprompt-archived.db").await;
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'PRJ', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES ('task', 'p', 'blocked', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let conn = db.connect().await.unwrap();
+        let latest = WorkTurn {
+            id: "turn-now".into(),
+            state: "complete".into(),
+            user_stopped: false,
+            created_at: 100,
+            sequence: 9,
+            truncated: false,
+        };
+        assert!(!reprompt_seen_by(&conn, "task", &latest).await.unwrap());
+
+        let message_id = crate::messages::delivery::system_direct_once_message_id(
+            &reprompt_idempotency_key("task"),
+        );
+        let key = crate::orchestrator::attention_push::direct_push_key(&message_id, None);
+        conn.execute(
+            "INSERT INTO attention_pushes(id, recipient, content_ref, wake, boundary, key, created_at)
+             VALUES ('reprompt', 'task', 'r', 'wake', 'event', ?1, 1)",
+            params![key.as_str()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !reprompt_seen_by(&conn, "task", &latest).await.unwrap(),
+            "queued, never delivered"
+        );
+
+        conn.execute(
+            "UPDATE attention_pushes SET delivered_event_id = 'archived-delivery'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(
+            reprompt_seen_by(&conn, "task", &latest).await.unwrap(),
+            "delivered by an event no longer hot"
+        );
     }
 }

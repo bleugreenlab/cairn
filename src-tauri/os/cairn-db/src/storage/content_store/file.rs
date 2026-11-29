@@ -48,6 +48,8 @@ const TMP_DIR: &str = "tmp";
 /// call runs on the blocking pool.
 pub struct FileContentStore {
     root: PathBuf,
+    /// Opened with [`Self::open_read_only`]: every `put` is refused.
+    read_only: bool,
     /// Hashes whose object already failed its integrity check, so a corrupt
     /// object read in a loop logs once.
     warned: Mutex<HashSet<String>>,
@@ -78,6 +80,19 @@ impl FileContentStore {
         }
         Self {
             root,
+            read_only: false,
+            warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Open the store at `root` to read it beside the process that owns it, as
+    /// a rehearsal on a database clone reads the live archive. Never creates the
+    /// root, never touches `tmp/` (the owner may be mid-write there), and
+    /// refuses every `put`.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            read_only: true,
             warned: Mutex::new(HashSet::new()),
         }
     }
@@ -113,6 +128,12 @@ impl ContentStore for FileContentStore {
     }
 
     async fn put(&self, hash: &str, bytes: &[u8]) -> Result<(), ContentStoreError> {
+        if self.read_only {
+            return Err(ContentStoreError::Io(format!(
+                "archive {} is open read-only",
+                self.root.display()
+            )));
+        }
         let root = self.root.clone();
         let hash = hash.to_string();
         let bytes = bytes.to_vec();
@@ -448,5 +469,32 @@ mod tests {
         let reopened = store_in(&dir);
         assert!(!stray.exists());
         assert!(reopened.status().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_reads_and_never_writes_or_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = store_in(&dir);
+        let hash = content_hash(b"packed");
+        owner.put(&hash, b"packed").await.unwrap();
+        let in_flight = owner.root().join(TMP_DIR).join("owner-writing");
+        std::fs::write(&in_flight, b"half").unwrap();
+
+        let reader = FileContentStore::open_read_only(owner.root());
+        assert!(
+            in_flight.exists(),
+            "the owner's in-flight write is left alone"
+        );
+        assert_eq!(reader.get(&hash).await.unwrap().unwrap(), b"packed");
+        let other = content_hash(b"other");
+        assert!(matches!(
+            reader.put(&other, b"other").await,
+            Err(ContentStoreError::Io(_))
+        ));
+        assert_eq!(owner.get(&other).await.unwrap(), None);
+
+        let absent = FileContentStore::open_read_only(dir.path().join("none"));
+        assert!(absent.status().is_err());
+        assert!(!dir.path().join("none").exists());
     }
 }

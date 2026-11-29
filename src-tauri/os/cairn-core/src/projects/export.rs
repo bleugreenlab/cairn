@@ -54,6 +54,22 @@
 //! resolve is written anyway, marked `unresolved`, with its stored form beside
 //! it, and counted in the manifest; a withheld row carries no stored form.
 //!
+//! # Archived history
+//!
+//! A resolved execution archived out of the hot table
+//! ([`crate::storage::history_pack::evict`]) keeps its `events`,
+//! `event_vibes` and `event_read_tokens` rows only in its history pack (its
+//! `tool_invocations` stay hot). After a table's hot pages, every project run of it whose
+//! catalog mapping is evicted has its section rows read from its pack and
+//! written after the hot rows. A pack's `events` row was encoded by the same
+//! functions as an exported one, so it is written as it is, less its `rowid`,
+//! once the disclosure quarantine has gated it again. A row still hot (a scope
+//! evicted but not yet drained) was already written from its page and is not
+//! written twice. A pack that cannot be fetched, does not hash to its key, or
+//! does not decode fails the export: it never writes a project that is
+//! silently missing an execution's history. The catalog itself is not
+//! exported (`EXPORT_EXCLUDED`): its rows name objects in this machine's store.
+//!
 //! # Layout
 //!
 //! `tables/<table>.jsonl` holds one row per line, column names as keys, blob
@@ -80,9 +96,15 @@ use super::migrate::{
     CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
 use crate::models::Event;
+use crate::storage::content_store::content_hash;
 use crate::storage::events::columns::event_from_row;
-use crate::storage::history_pack::encode::{event_columns_object, finish_event_object, json_value};
+use crate::storage::events::history::archived_run_sql;
+use crate::storage::history_pack::encode::{
+    event_columns_object, finish_event_object, json_value, stored_value,
+};
 use crate::storage::history_pack::write::event_column_order;
+use crate::storage::history_pack::{decode_event_row, HistoryPack, Section};
+use crate::storage::quarantine::withhold_pack_rows_reporting;
 use crate::storage::{
     reconstruct_events_reporting, DbError, LocalDb, Reconstruction, RowExt, TrackedConnection,
     RECONSTRUCT_BATCH_BYTES, RECONSTRUCT_BATCH_ROWS,
@@ -242,15 +264,15 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "history_tier",
-        "this machine's archive catalog: it names pack objects in the local file store; history travels as event rows",
+        "this machine's archive catalog: it names pack objects in the local file store; history travels as event rows, an archived execution's read back from its pack",
     ),
     (
         "history_tier_runs",
-        "this machine's archive catalog, by run: it names pack objects in the local file store; history travels as event rows",
+        "this machine's archive catalog, by run: it names pack objects in the local file store; history travels as event rows, an archived execution's read back from its pack",
     ),
     (
         "history_tier_sessions",
-        "this machine's archive catalog, by session: it names pack objects in the local file store; history travels as event rows",
+        "this machine's archive catalog, by session: it names pack objects in the local file store; history travels as event rows, an archived execution's read back from its pack",
     ),
     (
         "search_outbox",
@@ -334,7 +356,8 @@ impl ExportReport {
     pub fn summary(&self, project_key: &str) -> String {
         let mut text = format!(
             "Exported project {project_key} to {}: {} tables, {} rows, {} bytes in {:.1}s. \
-             events: {} ({} plain, {} restored from archive, {} unresolved, {} withheld)",
+             events: {} ({} plain, {} restored from archive, {} unresolved, {} withheld; \
+             {} read from history packs)",
             self.path.display(),
             self.tables,
             self.rows,
@@ -345,6 +368,7 @@ impl ExportReport {
             self.events.restored,
             self.events.unresolved(),
             self.events.withheld,
+            self.events.packed,
         );
         text.push_str(&format!(
             ". Longest read transaction: {} ms",
@@ -381,6 +405,8 @@ pub struct EventTally {
     pub degraded: u64,
     pub undecodable: u64,
     pub withheld: u64,
+    /// Of `rows`, those read from an archived execution's history pack.
+    pub packed: u64,
 }
 
 impl EventTally {
@@ -412,6 +438,7 @@ impl EventTally {
             "undecodable": self.undecodable,
             "unresolved": self.unresolved(),
             "withheld": self.withheld,
+            "from_history_packs": self.packed,
         })
     }
 }
@@ -815,6 +842,7 @@ async fn export_project_paged(
         let membership = select_membership(db, planned.table, &queries)
             .await
             .map_err(|error| format!("selecting {}: {error}", planned.table))?;
+        let archived = archived_selection(db, planned, &project.id);
         log::info!(
             "project export {}: selected {} rows of {} in {} ms ({:.1}s elapsed)",
             project.key,
@@ -829,6 +857,7 @@ async fn export_project_paged(
             columns,
             queries,
             membership,
+            archived,
         });
     }
 
@@ -876,6 +905,7 @@ async fn export_project_paged(
             "database": table.label,
             "selected": table.membership.rows.len(),
             "rows": written.rows,
+            "from_history_packs": written.archived,
             "vanished": written.vanished,
             "pages": written.pages,
             "selected_at_ms": table.membership.selected_at_ms,
@@ -922,7 +952,7 @@ async fn export_project_paged(
             },
         ),
         "encoding": {
-            "rows": "one JSON object per line, column names as keys, in rowid order",
+            "rows": "one JSON object per line, column names as keys, in rowid order; an archived execution's rows follow, in its history pack's order (tables[].from_history_packs counts them)",
             "blob": "base64 (standard alphabet, padded)",
             "timestamps": "as stored; `tables[].timestamps` labels the unit each timestamp-named column's values imply by magnitude (s, ms, us, ns), `mixed` when more than one occurs",
             "events": "`data` is reconstructed plain content; `reconstruction` names the reader's outcome; an `unresolved` row also carries its stored form under `stored`; a withheld row carries none",
@@ -1052,6 +1082,211 @@ struct ResolvedTable<'p> {
     columns: Vec<Column>,
     queries: Vec<(String, Vec<Value>)>,
     membership: Membership,
+    /// Where the table's archived rows come from, for a packed table on a
+    /// database with a history catalog.
+    archived: Option<ArchivedSelection>,
+}
+
+/// A packed table's archived rows: the pack section they are in, and the
+/// `run_id IN (...)` term that names the project's runs of the table, with
+/// its parameters.
+struct ArchivedSelection {
+    section: Section,
+    runs_term: String,
+    params: Vec<Value>,
+}
+
+/// The [`ArchivedSelection`] of `planned`, or `None` for a table archiving
+/// keeps hot (`turn_embeddings` and `tool_invocations` are packed but stay) or
+/// a database with no history catalog, where nothing is archived.
+///
+/// The run set is the manifest's own: `events` and its two child tables select
+/// by the `events` predicate, which is what their `event_id IN (SELECT id FROM
+/// events ...)` predicates reach.
+fn archived_selection(
+    db: &LocalDb,
+    planned: &PlannedTable,
+    project_id: &str,
+) -> Option<ArchivedSelection> {
+    let section = [
+        Section::Events,
+        Section::EventVibes,
+        Section::EventReadTokens,
+    ]
+    .into_iter()
+    .find(|section| section.table() == planned.table)?;
+    if planned.lineage != TableLineage::Shared || archived_run_sql(db, "run_id") == "0" {
+        return None;
+    }
+    let spec = COPY_ORDER.iter().find(|spec| spec.table == "events")?;
+    Some(ArchivedSelection {
+        section,
+        runs_term: spec.local_where_sql(),
+        params: vec![Value::Text(project_id.to_string())],
+    })
+}
+
+/// The archived runs a `run_id IN (...)` term selects, with their scope and
+/// pack. Reads the catalog's run mappings, which hold one row per packed run,
+/// each probed against the term's run list.
+const ARCHIVED_RUNS_SQL: &str = "SELECT m.scope_id, h.content_hash, m.run_id
+     FROM history_tier_runs m JOIN history_tier h ON h.scope_id = m.scope_id
+     WHERE h.evicted_at IS NOT NULL AND ({term})
+     ORDER BY m.scope_id, m.run_id";
+
+/// Write a packed table's archived rows after its hot pages.
+///
+/// The archived runs are read after the hot pages on purpose: a run marked
+/// evicted after its rows' page was read still has those rows hot (the drain
+/// waits out a grace), so they are written once, from the page; a run marked
+/// before has every row in its pack. `hot_rowids` are the rowids the pages
+/// wrote, ascending, and a pack row with one of them is that same row. A
+/// pack row that was selected but gone by its page was drained into the pack,
+/// so it is written here and no longer counted as vanished. Returns the rows
+/// written, and how many of them had been counted vanished.
+#[allow(clippy::too_many_arguments)]
+async fn export_archived_rows(
+    db: &LocalDb,
+    archived: &ArchivedSelection,
+    columns: &[Column],
+    selected: &[(i64, usize)],
+    hot_rowids: &[i64],
+    sink: &mut JsonlSink,
+    tallies: &mut [Option<TimestampTally>],
+    events: &mut EventTally,
+) -> Result<(u64, u64), String> {
+    let sql = ARCHIVED_RUNS_SQL.replace("{term}", &archived.runs_term);
+    let params = archived.params.clone();
+    let (runs, _) = short_read(db, move |conn| {
+        Box::pin(async move {
+            let mut rows = conn.query(&sql, params).await.map_err(err)?;
+            let mut runs = Vec::new();
+            while let Some(row) = rows.next().await.map_err(err)? {
+                runs.push((
+                    row.text(0).map_err(err)?,
+                    row.text(1).map_err(err)?,
+                    row.text(2).map_err(err)?,
+                ));
+            }
+            Ok(runs)
+        })
+    })
+    .await?;
+    let mut scopes: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (scope_id, hash, run_id) in runs {
+        scopes.entry((scope_id, hash)).or_default().push(run_id);
+    }
+
+    let (mut written, mut recovered) = (0u64, 0u64);
+    for ((scope_id, hash), wanted) in scopes {
+        let pack = fetch_pack(db, &scope_id, &hash).await?;
+        let unreadable = |error: &dyn std::fmt::Display| {
+            format!(
+                "history pack {hash} of archived scope {scope_id} does not decode: {error}; \
+                 the export would be missing that execution's history"
+            )
+        };
+        for run_id in &wanted {
+            if !pack.manifest().runs.iter().any(|run| &run.id == run_id) {
+                return Err(unreadable(&format!("its manifest has no run {run_id}")));
+            }
+        }
+        // Manifest order, so a run's rows come out in the order they were packed.
+        let runs = pack
+            .manifest()
+            .runs
+            .iter()
+            .filter(|run| wanted.contains(&run.id));
+        for run in runs {
+            for row in pack.rows(archived.section, &run.id) {
+                let mut row = row.map_err(|error| unreadable(&error))?;
+                let rowid = row
+                    .get("rowid")
+                    .and_then(Json::as_i64)
+                    .ok_or_else(|| unreadable(&"a row without its rowid"))?;
+                if hot_rowids.binary_search(&rowid).is_ok() {
+                    continue;
+                }
+                let decoded = (archived.section == Section::Events)
+                    .then(|| decode_event_row(&row))
+                    .transpose()
+                    .map_err(|error| unreadable(&error))?;
+                // First, while it is the row's last key: an exported row has none.
+                row.remove("rowid");
+                if let Some(decoded) = decoded {
+                    events.record(gate_packed_event(&mut row, decoded));
+                    events.packed += 1;
+                }
+                for (column, tally) in columns.iter().zip(tallies.iter_mut()) {
+                    if let Some(tally) = tally {
+                        let value = row.get(&column.name).unwrap_or(&Json::Null);
+                        tally.observe(&stored_value(value, &column.declared));
+                    }
+                }
+                sink.push(&Json::Object(row)).await?;
+                written += 1;
+                if selected
+                    .binary_search_by_key(&rowid, |(selected, _)| *selected)
+                    .is_ok()
+                {
+                    recovered += 1;
+                }
+            }
+        }
+    }
+    Ok((written, recovered))
+}
+
+/// One archived scope's pack, fetched from this database's store, proven to be
+/// the object the catalog names, and opened. Every way it can fail is an error
+/// naming the scope and the pack.
+async fn fetch_pack(db: &LocalDb, scope_id: &str, hash: &str) -> Result<HistoryPack, String> {
+    let fail = |why: String| {
+        format!(
+            "history pack {hash} of archived scope {scope_id} cannot be read: {why}; \
+             the export would be missing that execution's history"
+        )
+    };
+    let store = db
+        .content_store()
+        .ok_or_else(|| fail("this database has no archive store".to_string()))?;
+    let bytes = store
+        .get(hash)
+        .await
+        .map_err(|error| fail(error.to_string()))?
+        .ok_or_else(|| {
+            fail(match store.local_root() {
+                Some(root) => format!("archive offline: {}", root.display()),
+                None => "missing from the archive".to_string(),
+            })
+        })?;
+    let stored = content_hash(&bytes);
+    if stored != hash {
+        return Err(fail(format!("its bytes hash to {stored}")));
+    }
+    HistoryPack::open(bytes).map_err(|error| fail(error.to_string()))
+}
+
+/// Gate one packed `events` row, `decoded` from it, through the disclosure
+/// quarantine as a pack read does, and return the outcome it is exported with.
+/// The row was reconstructed when it was packed, so only a quarantine installed
+/// since can change it: a withheld row becomes its notice and loses any stored
+/// form, exactly as [`finish_event_object`] writes a withheld hot row.
+fn gate_packed_event(
+    row: &mut Map<String, Json>,
+    decoded: crate::storage::events::history::HistoryRow,
+) -> Reconstruction {
+    let mut event = [decoded.event];
+    if withhold_pack_rows_reporting(&mut event)[0].is_none() {
+        return decoded.reconstruction;
+    }
+    let [event] = event;
+    // Trailing keys, removed last to first.
+    for key in ["stored", "unresolved", "verification"] {
+        row.remove(key);
+    }
+    finish_event_object(row, &event, event.data.clone(), Reconstruction::Withheld);
+    Reconstruction::Withheld
 }
 
 struct Paging<'h> {
@@ -1123,6 +1358,8 @@ async fn select_membership(
 
 struct TableWritten {
     rows: u64,
+    /// Of `rows`, those read from history packs.
+    archived: u64,
     vanished: u64,
     pages: u64,
     first_page_at_ms: Option<i64>,
@@ -1165,9 +1402,12 @@ async fn export_table(
         .collect();
     let mut writer = (name == "events").then(|| EventWriter::new(columns));
     let (select_list, rowid_index) = page_select(name, columns);
+    // The rowids the pages write, for a table whose archived rows follow them.
+    let mut hot_rowids: Vec<i64> = Vec::new();
 
     let mut written = TableWritten {
         rows: 0,
+        archived: 0,
         vanished: 0,
         pages: 0,
         first_page_at_ms: None,
@@ -1226,7 +1466,10 @@ async fn export_table(
         written.pages += 1;
         written.vanished += (page.len() - fetched.len()) as u64;
 
-        for item in fetched.into_values() {
+        for (rowid, item) in fetched {
+            if table.archived.is_some() {
+                hot_rowids.push(rowid);
+            }
             match (item, writer.as_mut()) {
                 (PageRow::Event(event), Some(writer)) => {
                     writer.push(*event);
@@ -1245,6 +1488,23 @@ async fn export_table(
             written.rows += writer.drain(owning_db, &mut sink, events).await?;
         }
         (paging.after_page)().await;
+    }
+
+    if let Some(archived) = &table.archived {
+        let (rows, recovered) = export_archived_rows(
+            db,
+            archived,
+            columns,
+            &table.membership.rows,
+            &hot_rowids,
+            &mut sink,
+            &mut tallies,
+            events,
+        )
+        .await?;
+        written.rows += rows;
+        written.archived = rows;
+        written.vanished -= recovered;
     }
 
     written.bytes = sink.finish().await?;
@@ -1513,6 +1773,7 @@ mod tests {
                 selected_at_ms: 0,
                 longest: Duration::ZERO,
             },
+            archived: None,
         };
         let out = tempfile::tempdir().unwrap();
         let mut hook = no_op_hook();
@@ -1569,6 +1830,159 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("export-incident"));
+    }
+
+    /// The tables an archived execution's rows leave the hot table from, by
+    /// file, each as its sorted lines.
+    fn packed_tables(dir: &Path) -> BTreeMap<&'static str, Vec<String>> {
+        [
+            "events",
+            "event_vibes",
+            "event_read_tokens",
+            "tool_invocations",
+        ]
+        .into_iter()
+        .map(|table| {
+            let text =
+                std::fs::read_to_string(dir.join("tables").join(format!("{table}.jsonl"))).unwrap();
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort();
+            (table, lines)
+        })
+        .collect()
+    }
+
+    async fn archived_fixture(name: &str) -> (Arc<LocalDb>, tempfile::TempDir) {
+        use crate::storage::history_pack::testing::{
+            publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        seed_fixture_execution(&db, name).await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        (db, tempfile::tempdir().unwrap())
+    }
+
+    /// An archived execution exports exactly what it exported while hot: the
+    /// packed tables' rows come back from its pack, byte for byte, and the
+    /// quarantine still gates them.
+    #[tokio::test]
+    async fn an_archived_execution_exports_the_rows_its_pack_holds() {
+        use crate::storage::history_pack::testing::archive_for_test;
+        use crate::storage::quarantine::{quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK};
+
+        let (db, out) = archived_fixture("export-archived").await;
+        let export = |dir: &'static str| {
+            let (db, destination) = (db.clone(), out.path().join(dir));
+            async move {
+                let report = export_project(db.clone(), db, "proj".into(), destination.clone())
+                    .await
+                    .unwrap();
+                let manifest: Json = serde_json::from_str(
+                    &std::fs::read_to_string(destination.join("manifest.json")).unwrap(),
+                )
+                .unwrap();
+                (report, manifest, packed_tables(&destination))
+            }
+        };
+
+        let (hot, _, hot_tables) = export("hot").await;
+        assert_eq!(hot.events.rows, 8);
+        assert_eq!(hot.events.packed, 0);
+        for (table, lines) in &hot_tables {
+            assert!(!lines.is_empty(), "the fixture has {table} rows");
+        }
+
+        archive_for_test(&db).await;
+        for table in hot_tables.keys() {
+            let left = db
+                .query_opt_i64(format!("SELECT COUNT(*) FROM {table}"), ())
+                .await
+                .unwrap();
+            if *table == "tool_invocations" {
+                assert_eq!(left, Some(1), "archiving keeps {table} hot");
+            } else {
+                assert_eq!(left, Some(0), "the real evictor drained {table}");
+            }
+        }
+        let (archived, manifest, archived_tables) = export("archived").await;
+        assert_eq!(archived_tables, hot_tables);
+        assert_eq!(archived.events.rows, hot.events.rows);
+        assert_eq!(archived.events.packed, 8);
+        assert_eq!(
+            (
+                archived.events.stored,
+                archived.events.restored,
+                archived.events.unresolved()
+            ),
+            (
+                hot.events.stored,
+                hot.events.restored,
+                hot.events.unresolved()
+            ),
+        );
+        assert!(archived.vanished.is_empty(), "{:?}", archived.vanished);
+        assert_eq!(manifest["events"]["from_history_packs"], 8);
+        let events = manifest["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| table["table"] == "events")
+            .unwrap();
+        assert_eq!(events["rows"], 8);
+        assert_eq!(events["from_history_packs"], 8);
+
+        // A quarantine installed after archiving still withholds a packed row.
+        struct ClearQuarantine(std::path::PathBuf);
+        impl Drop for ClearQuarantine {
+            fn drop(&mut self) {
+                quarantine().install_for(&self.0, QuarantineSet::default());
+            }
+        }
+        let guard = ClearQuarantine("export-archived-quarantine".into());
+        quarantine().install_for(
+            &guard.0,
+            QuarantineSet::from_entries([(
+                TRANSCRIPT_EVENT_SINK.to_string(),
+                "export-archived-restored".to_string(),
+                "export-archived-incident".to_string(),
+            )]),
+        );
+        let (gated, _, gated_tables) = export("gated").await;
+        assert_eq!(gated.events.withheld, 1);
+        let withheld: Json = gated_tables["events"]
+            .iter()
+            .map(|line| serde_json::from_str::<Json>(line).unwrap())
+            .find(|row| row["id"] == "export-archived-restored")
+            .unwrap();
+        assert_eq!(withheld["reconstruction"], "withheld");
+        assert!(withheld.get("stored").is_none());
+        let data = withheld["data"].as_str().unwrap();
+        assert!(data.contains("export-archived-incident"), "{data}");
+        assert!(!data.contains("the restored body"), "{data}");
+    }
+
+    /// A pack that cannot be read is an export failure, never a project
+    /// written with an execution's history silently missing.
+    #[tokio::test]
+    async fn an_unreadable_history_pack_fails_the_export() {
+        use crate::storage::history_pack::testing::archive_for_test;
+
+        let (db, out) = archived_fixture("export-unreadable-pack").await;
+        archive_for_test(&db).await;
+        db.execute(
+            "UPDATE history_tier SET content_hash = 'not-a-stored-pack'",
+            (),
+        )
+        .await
+        .unwrap();
+        let destination = out.path().join("export");
+        let error = export_project(db.clone(), db, "proj".into(), destination.clone())
+            .await
+            .expect_err("an unreadable pack fails the export");
+        assert!(error.contains("history pack not-a-stored-pack"), "{error}");
+        assert!(error.contains("exec-1"), "{error}");
+        assert!(!destination.join("manifest.json").exists());
     }
 
     /// Tenet 1260's acceptance for export, on a real project: every checkpoint
@@ -1713,6 +2127,7 @@ mod tests {
                 selected_at_ms: 0,
                 longest: Duration::ZERO,
             },
+            archived: None,
         };
         let out = tempfile::tempdir().unwrap();
         let mut hook = no_op_hook();

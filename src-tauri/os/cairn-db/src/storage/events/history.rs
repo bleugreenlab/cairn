@@ -37,38 +37,41 @@
 //!
 //! # Readers not moved here
 //!
-//! Derived readers keep their own statements over the hot table. Each of these
-//! needs a guard before C2 evicts, and this list is that checklist:
+//! Derived readers keep their own statements over the hot table. The packed
+//! history eviction ([`crate::storage::history_pack::evict`]) archives an
+//! execution's `events`, `event_vibes` and `event_read_tokens`; each reader
+//! below tells archived history from none with [`archived_run_sql`] or
+//! [`archived_session_sql`], or reads the pack, as stated. A new derived reader
+//! of those tables belongs in this table.
 //!
-//! | Reader | What it must do once rows can be evicted |
+//! | Reader | Once a run is archived |
 //! |---|---|
-//! | embedder `load_turn_events` (`embeddings/turns.rs`) | skip turns of tiered runs; their vectors are in the pack |
-//! | vibe recompute `run_steps`, `draw_sample` (`embeddings/vibe_recompute.rs`) | skip tiered runs; their colours are in the pack |
-//! | search rebuild `load_event_documents` (`search_index.rs`) | enumerate `history_tier` and index from pack `events` frames |
-//! | search `load_archived_event_document` (`search_index.rs`) | event-id lookup; the incremental path never sees evicted rows, since the trigger guard sits in cairn/5545 section 4 |
-//! | analytics `cost_events`, the token fold (`cairn-analytics/src/queries.rs`) | tiered runs are not re-foldable; their rollups are kept |
-//! | analytics `load_run_events` (`cairn-analytics/src/queries.rs`) | reconcile tool invocations from packed events, or skip tiered runs while retaining their completed reconciliation and watermarks |
-//! | attention catch-up `newest_assistant_prose` (`cairn-attention/src/delivery.rs`) | read the bounded turn window from packs too; missing hot prose must not silently drop its catch-up excerpt |
-//! | remediation `scan_transcript_events` | hot only; packs get their own scanner |
-//! | Home's indexed candidates (`resources/home.rs`) | enumerate packed prose before tiering thread ranges; body hydration already uses the seam |
-//! | legacy route facts without a job id (`routes/log.rs`) | preserve a durable run locator before evicting the hot row their metadata lookup needs |
-//! | search hit locations (`search.rs`) | resolve event coordinates from packs as well as hot events |
-//! | skyline/vibe scope and session reads (`embeddings/queries.rs`) | merge packed vibes and resolve ownership without an inner join requiring hot events |
-//! | node activity (`resources/node.rs`) | retain tier-aware counts and last-activity metadata; assistant preview is intentionally hot-only |
-//! | thread unread/read watermarks (`jobs/queries.rs`) | retain unread counts and cursor semantics across tiered ranges |
-//! | child activity, memory thresholds and empty-digest diagnostics | use tier-aware metadata instead of treating absent hot events as no history |
-//! | cold-resume/provider-cache clocks (`execution/jobs/persistence.rs`) | retain last event and provider-request metadata for tiered sessions |
-//! | remediation derived rebuild (`security/remediation/rebuild.rs`) | resolve affected turns from packed events |
-//! | channel follows (`channels/router.rs`) | make delayed catch-up history-aware before advancing cursors past evicted events; live-edge metadata must include tiered history |
-//! | project migrate/export membership | enumerate pack objects and archived rows; never copy host-local catalog pointers unchanged |
+//! | embedder sweep, counts and `turn_excerpts` (`embeddings/turns.rs`) | archived turns are passed over, never tombstoned or pending; excerpts read the pack |
+//! | vibe recompute `draw_sample` (`embeddings/vibe_recompute.rs`) | samples only runs not archived |
+//! | search incremental upsert (`search_index.rs`) | a missing row keeps its document; the drain strips the delete trigger's outbox rows |
+//! | search rebuild `load_event_documents` (`search_index.rs`) | indexes archived runs from their packs; an unreadable pack fails the rebuild before it deletes |
+//! | search hit locations (`search.rs`) | resolves an archived hit's session and turn from its pack |
+//! | analytics token fold and tool reconciliation (`cairn-analytics/src/queries.rs`) | archived runs are never re-folded or re-reconciled; their rollups stand |
+//! | analytics time composition (`cairn-analytics/src/queries.rs`) | reads `tool_invocations`, which stay hot for this reason |
+//! | attention catch-up count, window and prose (`cairn-attention`) | counts archived turns from the skeleton; prose reads the pack |
+//! | remediation scan and derived rebuild (`security/remediation/`) | packs are scanned on their own; a packed-only leak loses its turn vector, vibe and search document |
+//! | skyline/vibe session reads (`embeddings/queries.rs`) | answer an archived session's vibes from its pack; the skyline cache and watermarks are untouched |
+//! | node and child activity (`resources/node.rs`, `resources/thread_seed.rs`) | counts and clocks from `history_tier_runs.event_rows` / `last_event_at`; the assistant preview is hot-only by design |
+//! | empty-digest diagnostic (`execution/jobs/lifecycle.rs`) | an archived run is transcript, never "no history" |
+//! | cold-resume and provider-cache clocks (`execution/jobs/persistence.rs`) | fall back to the archived run's `last_event_at` |
+//! | Home candidates (`resources/home.rs`) | hot enumeration stays complete: only thread session jobs are walked, and thread ranges are not archived |
+//! | thread unread watermarks (`stored_status/threads.rs`) | thread ranges only; not archived |
+//! | project export (`projects/export.rs`) | writes archived rows from their packs, re-gated; an unreadable pack fails the export |
+//! | move to team (`projects/migrate.rs`) | refuses a project with archived history, which a replica could not read |
+//! | owner deletion (`jobs/cleanup.rs`) | queues a job-scoped search delete and drops the scope's catalog rows |
+//! | durable waits and delegation follow-ups | an execution with open waits, permissions, questions or batch publications is never archived; a delivery stamp whose event is archived counts as seen |
 //!
 //! Live transaction readers remain on their owning connections: sequence
 //! allocation, tool correlation, prompt/resume deduplication, change-preview
-//! application, stop reconciliation and stream finalization. Before eviction,
-//! exclude runs still referenced by unresolved delivery/recovery work (durable
-//! suspends and delegation follow-ups included), and preserve idempotent
-//! finalized-stream retries either through the archive or an enforced live-only
-//! horizon. They cannot silently treat an evicted record as never recorded.
+//! application, stop reconciliation and stream finalization. They never meet
+//! an archived run, because a scope is archived only when no run of it is live
+//! and none of its unresolved work is open, and both are re-checked in the
+//! write that marks it.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -84,6 +87,35 @@ use crate::models::Event;
 use crate::storage::history_pack::{decode_event_row, HistoryPack, PackError, ScopeKind, Section};
 use crate::storage::quarantine::withhold_pack_rows_reporting;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+
+/// An SQL predicate: the run named by the SQL expression `run` reads from its
+/// pack, because its scope was archived out of the hot table
+/// ([`crate::storage::history_pack::evict`]). A derived reader that walks hot
+/// rows uses it to tell "archived" from "never recorded". On a database with
+/// no history catalog (a team replica) it is constant false, since the
+/// catalog tables do not exist there.
+pub fn archived_run_sql(db: &LocalDb, run: &str) -> String {
+    if !db.has_history_catalog() {
+        return "0".to_string();
+    }
+    format!(
+        "EXISTS (SELECT 1 FROM history_tier_runs archived_m
+                 JOIN history_tier archived_h ON archived_h.scope_id = archived_m.scope_id
+                 WHERE archived_m.run_id = {run} AND archived_h.evicted_at IS NOT NULL)"
+    )
+}
+
+/// [`archived_run_sql`] for a session, through its own mapping.
+pub fn archived_session_sql(db: &LocalDb, session: &str) -> String {
+    if !db.has_history_catalog() {
+        return "0".to_string();
+    }
+    format!(
+        "EXISTS (SELECT 1 FROM history_tier_sessions archived_m
+                 JOIN history_tier archived_h ON archived_h.scope_id = archived_m.scope_id
+                 WHERE archived_m.session_id = {session} AND archived_h.evicted_at IS NOT NULL)"
+    )
+}
 
 /// The live `events` columns beyond [`EVENT_COLUMNS`] that a reader consumes.
 ///
@@ -368,6 +400,17 @@ pub struct ReadSegments {
     /// The asked-for runs answered from a pack. Their cache rows are frozen: a
     /// miss there is not a row to backfill.
     pub pack_runs: HashSet<String>,
+}
+
+/// One packed `event_vibes` row, with the order key of the event it colours.
+#[derive(Debug, Clone)]
+pub struct PackedVibe {
+    /// The row's columns as the pack stores them, `rowid` included.
+    pub row: serde_json::Map<String, Json>,
+    /// The event's `created_at`.
+    pub event_created_at: i64,
+    /// The event's `sequence`.
+    pub event_sequence: i64,
 }
 
 /// The statements the seam runs against the hot table. Named so their plans can
@@ -1684,6 +1727,25 @@ impl<'db> HistoryReader<'db> {
         Ok(found)
     }
 
+    /// A pack-sourced session's `event_vibes` rows, those whose `session_id`
+    /// names it, ordered by their events' `(created_at, sequence)`: what the
+    /// hot read of a session's vibes, joined to its events for order, returns.
+    /// `None` when the session reads hot, where its vibes are in the hot table.
+    ///
+    /// A vibe whose event is not in the pack is left out, as the hot join
+    /// leaves out a vibe whose event is gone. Every run's vibe frames are read
+    /// (they are small), and the events frames only of runs holding a match.
+    pub async fn session_packed_vibes(
+        &mut self,
+        session_id: &str,
+    ) -> Result<Option<Vec<PackedVibe>>, HistoryError> {
+        let Source::Pack(source) = self.source_of_session(session_id).await? else {
+            return Ok(None);
+        };
+        let pack = self.pack(&source.content_hash).await?;
+        Ok(Some(pack_session_vibes(&pack, session_id)?))
+    }
+
     /// Run one hot statement in its own short read and build its rows.
     ///
     /// An empty type set matches no row, so it is answered here without a
@@ -1967,6 +2029,54 @@ fn pack_session_rows(
     }
     rows.sort_by_key(|row| row.rowid);
     Ok(rows)
+}
+
+/// [`HistoryReader::session_packed_vibes`] over one opened pack.
+fn pack_session_vibes(pack: &HistoryPack, session_id: &str) -> Result<Vec<PackedVibe>, PackError> {
+    let text = |row: &serde_json::Map<String, Json>, column: &str| {
+        row.get(column).and_then(Json::as_str).map(str::to_string)
+    };
+    let mut vibes = Vec::new();
+    for run in &pack.manifest().runs {
+        let mut found = Vec::new();
+        for row in pack.rows(Section::EventVibes, &run.id) {
+            let row = row?;
+            if text(&row, "session_id").as_deref() == Some(session_id) {
+                found.push(row);
+            }
+        }
+        if found.is_empty() {
+            continue;
+        }
+        let wanted: HashSet<String> = found
+            .iter()
+            .filter_map(|row| text(row, "event_id"))
+            .collect();
+        let mut order: HashMap<String, (i64, i64)> = HashMap::new();
+        for row in pack.rows(Section::Events, &run.id) {
+            let row = row?;
+            let Some(id) = text(&row, "id").filter(|id| wanted.contains(id)) else {
+                continue;
+            };
+            let created_at = row.get("created_at").and_then(Json::as_i64);
+            let sequence = row.get("sequence").and_then(Json::as_i64);
+            if let (Some(created_at), Some(sequence)) = (created_at, sequence) {
+                order.insert(id, (created_at, sequence));
+            }
+        }
+        for row in found {
+            let key = text(&row, "event_id").and_then(|id| order.get(&id).copied());
+            if let Some((event_created_at, event_sequence)) = key {
+                vibes.push(PackedVibe {
+                    row,
+                    event_created_at,
+                    event_sequence,
+                });
+            }
+        }
+    }
+    vibes.sort_by_key(|vibe| (vibe.event_created_at, vibe.event_sequence));
+    Ok(vibes)
 }
 
 /// Finish rows decoded from a pack: apply the body projection, then the

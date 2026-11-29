@@ -638,11 +638,13 @@ fn the_projection_follows_kept_rows_not_inserted_ones() {
         .unwrap();
     assert_eq!(outbox.bytes_per_day, 0.0);
     assert_eq!(outbox.projected_bytes, 5_000_000);
+    // Packed history is archived by the evictor, so `events` grows under
+    // `evict` beside the static outbox.
     assert_eq!(
-        projection.by_rule["tiered"].bytes_per_day,
+        projection.by_rule["evict"].bytes_per_day,
         events.bytes_per_day
     );
-    assert_eq!(projection.by_rule["evict"].bytes_per_day, 0.0);
+    assert!(!projection.by_rule.contains_key("tiered"));
     // 100 KB a day against two billion tokens a day.
     assert!((projection.mb_per_billion_tokens.unwrap() - 0.05).abs() < 1e-9);
 }

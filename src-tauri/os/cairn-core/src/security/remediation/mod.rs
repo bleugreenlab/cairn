@@ -275,7 +275,7 @@ pub async fn respond_in(
     let purged = rebuild::purge_ephemeral(db, &inventory.records).await;
     // Rebuilt after quarantine, which is what makes the rebuild sanitized: the
     // sources it regenerates from now answer with a withholding notice.
-    let rebuilt = rebuild::rebuild_derived(db, &inventory.records).await;
+    let rebuilt = rebuild::rebuild_derived(db, &inventory).await;
 
     store::journal(
         db,

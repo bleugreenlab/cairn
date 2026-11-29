@@ -65,6 +65,7 @@ use super::embedder::{Corpus, Embed, EmbedFailure, Purpose, VectorKey};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::vector;
 use super::{extract_embeddable_text, truncate_chars, EMBED_TEXT_BUDGET};
+use crate::storage::events::history::{archived_run_sql, archived_session_sql, HistoryReader};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 
@@ -167,6 +168,27 @@ const VISIBILITY_GRACE_SECS: i64 = 60;
 /// and they are the same rows the embed worker has always declined to embed.
 /// `text` is the legacy spelling of an assistant message.
 const CONTENT_EVENT_TYPES: &[&str] = &["assistant", "user", "text"];
+
+/// An SQL predicate over `turns t`: the turn's history was archived out of the
+/// hot table into a pack, resolved as the history seam resolves a turn, through
+/// its run's mapping or, for a turn with no run, its session's.
+///
+/// Such a turn is not the sweep's to settle. Its events are no longer hot, so
+/// reading them here would find no prose and tombstone it, and its vector, if
+/// it had one when it was packed, is already kept. So the walks pass over it
+/// as they pass a settled turn, the deferred retry leaves its marker alone, and
+/// neither count calls it pending. Constant false until this database has
+/// archived anything, so an install with no archive pays nothing for it.
+fn archived_turn_sql(db: &LocalDb) -> String {
+    if !db.has_evicted_history() {
+        return "0".to_string();
+    }
+    format!(
+        "({} OR (t.run_id IS NULL AND {}))",
+        archived_run_sql(db, "t.run_id"),
+        archived_session_sql(db, "t.session_id")
+    )
+}
 
 /// A turn awaiting a vector, with the coordinates the stored row denormalizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,14 +639,22 @@ pub async fn embed_pending(
     };
     let (pending, walk, mut summary) = match scope {
         Scope::Deferred { since, after } => {
-            let pending = load_deferred_turns(db, since, after, limit)
+            let page = load_deferred_turns(db, since, after, limit)
                 .await
                 .map_err(loading)?;
+            // The cursor moves over the whole page, archived turns included,
+            // so a page of them still advances the retry.
             let summary = SweepSummary {
-                remaining: pending.len() == limit,
-                examined: pending.len(),
+                remaining: page.len() == limit,
+                examined: page.len(),
+                last_turn: page.last().map(|row| row.turn.turn_id.clone()),
                 ..SweepSummary::default()
             };
+            let pending = page
+                .into_iter()
+                .filter(|row| !row.archived)
+                .map(|row| row.turn)
+                .collect();
             (pending, None, summary)
         }
         Scope::Live { floor } | Scope::History { floor } => {
@@ -639,12 +669,12 @@ pub async fn embed_pending(
             let summary = SweepSummary {
                 remaining: plan.remaining,
                 examined: plan.examined,
+                last_turn: plan.pending.last().map(|turn| turn.turn_id.clone()),
                 ..SweepSummary::default()
             };
             (plan.pending, Some((plan.epoch, plan.next)), summary)
         }
     };
-    summary.last_turn = pending.last().map(|turn| turn.turn_id.clone());
 
     let mut settled = HashSet::new();
     let outcome = settle(
@@ -894,16 +924,20 @@ struct WalkRow {
     created_at: i64,
     /// Holds a row in the active space: a vector, a tombstone or a deferral.
     settled: bool,
+    /// Its history was archived; see [`archived_turn_sql`].
+    archived: bool,
 }
 
 /// The columns a walk reads, filtered and ordered by `filter`. Binds `?1`
 /// and `?2` for [`SETTLED`]; `filter` binds from `?3`.
-fn walk_sql(filter: &str) -> String {
+fn walk_sql(db: &LocalDb, filter: &str) -> String {
+    let archived = archived_turn_sql(db);
     format!(
         "SELECT t.rowid, t.id, t.session_id, COALESCE(t.job_id, r.job_id), r.project_id,
                 t.sequence, t.state IN ('pending', 'running'), t.created_at,
                 EXISTS (SELECT 1 FROM turn_embeddings te
-                         WHERE te.turn_id = t.id AND ({SETTLED}))
+                         WHERE te.turn_id = t.id AND ({SETTLED})),
+                {archived}
            FROM turns t
            LEFT JOIN runs r ON r.id = t.run_id
           {filter}"
@@ -929,6 +963,7 @@ fn walk_row(row: &cairn_db::turso::Row) -> DbResult<WalkRow> {
         in_flight: row.i64(6)? != 0,
         created_at: row.i64(7)?,
         settled: row.i64(8)? != 0,
+        archived: row.i64(9)? != 0,
     })
 }
 
@@ -1091,7 +1126,7 @@ async fn plan_walk(
         };
         let mut values = space_params(key);
         values.extend([Value::Integer(cursor), Value::Integer(WALK_WINDOW as i64)]);
-        let rows = db.query_all(walk_sql(filter), values, walk_row).await?;
+        let rows = db.query_all(walk_sql(db, filter), values, walk_row).await?;
         plan.examined += rows.len();
         let window_full = rows.len() == WALK_WINDOW;
 
@@ -1113,7 +1148,7 @@ async fn plan_walk(
                 }
                 Direction::Backward => plan.next.tail = Some(row.rowid),
             }
-            if row.settled || !in_scope(row.created_at) {
+            if row.settled || row.archived || !in_scope(row.created_at) {
                 continue;
             }
             if row.in_flight {
@@ -1143,7 +1178,7 @@ async fn plan_walk(
         values.extend(revisit.iter().map(|id| Value::Text(id.clone())));
         let rows = db
             .query_all(
-                walk_sql(&format!("WHERE t.id IN ({placeholders})")),
+                walk_sql(db, &format!("WHERE t.id IN ({placeholders})")),
                 values,
                 walk_row,
             )
@@ -1167,7 +1202,8 @@ async fn plan_walk(
             };
             // Out of scope, consent was lost since it was opened. Gaining it
             // again restarts the backward walk, which reaches it.
-            if row.settled || !in_scope(row.created_at) || chosen.contains(turn_id) {
+            if row.settled || row.archived || !in_scope(row.created_at) || chosen.contains(turn_id)
+            {
                 continue;
             }
             if row.in_flight {
@@ -1194,6 +1230,13 @@ async fn plan_walk(
     Ok(plan)
 }
 
+/// A deferred turn as the retry reads it.
+struct DeferredRow {
+    turn: PendingTurn,
+    /// Its history was archived; see [`archived_turn_sql`].
+    archived: bool,
+}
+
 /// Deferred turns from just past `after` in turn-id order, floored at
 /// `since`. Seeks `idx_turn_embeddings_deferred`, which holds only the
 /// markers, so a page costs its own rows rather than the index up to them.
@@ -1202,21 +1245,24 @@ async fn load_deferred_turns(
     since: Option<i64>,
     after: Option<String>,
     limit: usize,
-) -> DbResult<Vec<PendingTurn>> {
+) -> DbResult<Vec<DeferredRow>> {
     db.query_all(
-        deferred_sql(),
+        deferred_sql(db),
         params![
             since.unwrap_or(i64::MIN),
             after.unwrap_or_default(),
             limit as i64
         ],
         |row| {
-            Ok(PendingTurn {
-                turn_id: row.text(0)?,
-                session_id: row.text(1)?,
-                job_id: row.opt_text(2)?,
-                project_id: row.opt_text(3)?,
-                sequence: row.i64(4)? as i32,
+            Ok(DeferredRow {
+                turn: PendingTurn {
+                    turn_id: row.text(0)?,
+                    session_id: row.text(1)?,
+                    job_id: row.opt_text(2)?,
+                    project_id: row.opt_text(3)?,
+                    sequence: row.i64(4)? as i32,
+                },
+                archived: row.i64(5)? != 0,
             })
         },
     )
@@ -1226,9 +1272,11 @@ async fn load_deferred_turns(
 /// The deferred page's statement. The marker value is a literal, not a bound
 /// parameter, because a partial index is only chosen for a term that matches
 /// its predicate as written.
-fn deferred_sql() -> String {
+fn deferred_sql(db: &LocalDb) -> String {
+    let archived = archived_turn_sql(db);
     format!(
-        "SELECT t.id, t.session_id, COALESCE(t.job_id, r.job_id), r.project_id, t.sequence
+        "SELECT t.id, t.session_id, COALESCE(t.job_id, r.job_id), r.project_id, t.sequence,
+                {archived}
            FROM turn_embeddings te INDEXED BY idx_turn_embeddings_deferred
            JOIN turns t ON t.id = te.turn_id
            LEFT JOIN runs r ON r.id = t.run_id
@@ -1323,6 +1371,10 @@ pub struct TurnExcerpt {
 /// The turn's longest content event is its most representative one, and using
 /// it also gives the row the event id every other transcript result carries,
 /// so a semantic hit addresses its conversation exactly like a text hit does.
+///
+/// A turn whose history was archived keeps its vector, so it can still be
+/// retrieved; its events are read from its pack through the history seam,
+/// which reconstructs and gates them as a hot read does.
 pub async fn turn_excerpts(
     db: &LocalDb,
     turn_ids: &[String],
@@ -1334,18 +1386,48 @@ pub async fn turn_excerpts(
     // A failure here drops the affected hits from the lane, which degrades the
     // answer to full text. That is safe in a way the sweep's equivalent is not:
     // nothing is persisted, so the next search simply tries again.
-    let events = match load_turn_events(db, turn_ids).await {
-        Ok(events) => events,
+    let archived = match archived_turns(db, turn_ids).await {
+        Ok(archived) => archived,
         Err(error) => {
-            log::debug!("semantic search: loading turn excerpts failed: {error}");
+            log::debug!("semantic search: resolving archived turns failed: {error}");
             return HashMap::new();
         }
     };
-    let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
-    let events = crate::storage::reconstruct_events(db, events).await;
+    let hot: Vec<String> = turn_ids
+        .iter()
+        .filter(|turn| !archived.contains(*turn))
+        .cloned()
+        .collect();
+    let mut candidates: Vec<(String, crate::models::Event)> = Vec::new();
+    if !hot.is_empty() {
+        let events = match load_turn_events(db, &hot).await {
+            Ok(events) => events,
+            Err(error) => {
+                log::debug!("semantic search: loading turn excerpts failed: {error}");
+                return HashMap::new();
+            }
+        };
+        let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
+        let events = crate::storage::reconstruct_events(db, events).await;
+        candidates.extend(ids.into_iter().zip(events));
+    }
+    let mut reader = HistoryReader::new(db);
+    for turn_id in turn_ids.iter().filter(|turn| archived.contains(*turn)) {
+        match reader.turn_events(turn_id).await {
+            Ok(page) => candidates.extend(
+                page.into_events()
+                    .into_iter()
+                    .filter(|event| CONTENT_EVENT_TYPES.contains(&event.event_type.as_str()))
+                    .map(|event| (turn_id.clone(), event)),
+            ),
+            Err(error) => {
+                log::debug!("semantic search: reading archived turn {turn_id} failed: {error}")
+            }
+        }
+    }
 
     let mut best: HashMap<String, TurnExcerpt> = HashMap::new();
-    for (turn_id, event) in ids.into_iter().zip(events) {
+    for (turn_id, event) in candidates {
         let Some(text) = extract_embeddable_text(&event.data) else {
             continue;
         };
@@ -1368,6 +1450,32 @@ pub async fn turn_excerpts(
         }
     }
     best
+}
+
+/// Which of `turn_ids` had their history archived. One statement on the turns'
+/// primary key, and none on a database that has archived nothing.
+async fn archived_turns(db: &LocalDb, turn_ids: &[String]) -> DbResult<HashSet<String>> {
+    if turn_ids.is_empty() || !db.has_evicted_history() {
+        return Ok(HashSet::new());
+    }
+    let placeholders = (1..=turn_ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = db
+        .query_all(
+            format!(
+                "SELECT t.id FROM turns t WHERE t.id IN ({placeholders}) AND {}",
+                archived_turn_sql(db)
+            ),
+            turn_ids
+                .iter()
+                .map(|id| Value::Text(id.clone()))
+                .collect::<Vec<_>>(),
+            |row| row.text(0),
+        )
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Load the content events of each turn in sequence order, paired with the turn
@@ -1767,16 +1875,19 @@ impl SemanticSearch {
 }
 
 /// How many turns have never been considered in `key`'s space. Excludes
-/// turns already settled (a vector of that space or a tombstone) and turns
+/// turns already settled (a vector of that space or a tombstone), turns
 /// marked deferred, which are retried through [`Scope::Deferred`] rather than
-/// counted here. Not on any hot path.
+/// counted here, and archived turns, which the sweep never takes. Not on any
+/// hot path.
 pub async fn pending_count(db: &LocalDb, key: &VectorKey) -> DbResult<i64> {
+    let archived = archived_turn_sql(db);
     db.query_one(
         format!(
             "SELECT COUNT(*) FROM turns t
               WHERE t.state NOT IN ('pending', 'running')
                 AND NOT EXISTS (SELECT 1 FROM turn_embeddings te
-                                 WHERE te.turn_id = t.id AND ({SETTLED}))"
+                                 WHERE te.turn_id = t.id AND ({SETTLED}))
+                AND NOT {archived}"
         ),
         params![key.model.clone(), key.dims.map(i64::from)],
         |row| row.i64(0),
@@ -1804,11 +1915,16 @@ pub struct TurnProgress {
 /// vector rows (see the migration that adds it). A row exists only for a
 /// turn that had ended when it was swept, so the consented counts need no
 /// join; the scoped ones join from the `turns.created_at` range.
+///
+/// An archived turn not settled in this space is left out of the ended turns:
+/// the sweep will never settle it, so counting it would hold the corpus short
+/// of complete for good. One that is settled counts as its row says.
 pub async fn turn_progress(
     db: &LocalDb,
     key: &VectorKey,
     since: Option<i64>,
 ) -> DbResult<TurnProgress> {
+    let archived = archived_turn_sql(db);
     let rows = match since {
         None => "FROM turn_embeddings te INDEXED BY idx_turn_embeddings_space WHERE ?1 IS NOT NULL",
         Some(_) => {
@@ -1821,7 +1937,12 @@ pub async fn turn_progress(
         format!(
             "SELECT
                (SELECT COUNT(*) FROM turns t
-                 WHERE t.state NOT IN ('pending', 'running') AND t.created_at >= ?1),
+                 WHERE t.state NOT IN ('pending', 'running') AND t.created_at >= ?1
+                   AND (EXISTS (SELECT 1 FROM turn_embeddings ta
+                                 WHERE ta.turn_id = t.id
+                                   AND (ta.dims <= 0
+                                        OR (ta.model = ?2 AND (?3 IS NULL OR ta.dims = ?3))))
+                        OR NOT {archived})),
                (SELECT COUNT(*) {rows} AND te.dims = 0),
                (SELECT COUNT(*) {rows} AND te.dims = ?4),
                (SELECT COUNT(*) {rows} AND te.dims > 0 AND te.model = ?2
@@ -1976,7 +2097,11 @@ mod tests {
         limit: usize,
     ) -> DbResult<Vec<PendingTurn>> {
         match scope {
-            Scope::Deferred { since, after } => load_deferred_turns(db, since, after, limit).await,
+            Scope::Deferred { since, after } => Ok(load_deferred_turns(db, since, after, limit)
+                .await?
+                .into_iter()
+                .map(|row| row.turn)
+                .collect()),
             Scope::Live { floor } => {
                 Ok(
                     plan_walk(db, key, Direction::Forward, floor, limit, unix_now())
@@ -2472,6 +2597,124 @@ mod tests {
         assert_eq!(idle.examined, 0, "settled, it leaves the open set");
     }
 
+    /// The history-pack fixture execution, archived out of the hot table by the
+    /// real evictor, with a hot session of the same job seeded beside it after.
+    /// `turn-1` (holding a vector of model `m`) and `turn-2` are archived;
+    /// `turn-3` and the run-less `turn-runless` are hot.
+    async fn archived_fixture(name: &str) -> LocalDb {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+            seed_hot_tail,
+        };
+        let db = crate::storage::migrated_test_db(name).await;
+        seed_fixture_execution(&db, name).await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        archive_for_test(&db).await;
+        assert_eq!(
+            hot_events(&db).await,
+            0,
+            "the fixture's events left the table"
+        );
+        seed_hot_tail(&db, name).await;
+        db
+    }
+
+    async fn hot_events(db: &LocalDb) -> i64 {
+        db.query_one("SELECT COUNT(*) FROM events", (), |row| row.i64(0))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn archived_turns_are_neither_embedded_nor_tombstoned_nor_pending() {
+        let db = archived_fixture("turn-embeddings-archived.db").await;
+        let key = cohere_any();
+        assert_eq!(pending_count(&db, &key).await.unwrap(), 2);
+
+        let walked = pass(&db, &tokened_client(), ALL).await;
+        assert_eq!(
+            (walked.embedded, walked.tombstoned, walked.deferred),
+            (2, 0, 0)
+        );
+        let rows: HashMap<String, (String, i64)> = db
+            .query_all(
+                "SELECT turn_id, model, dims FROM turn_embeddings",
+                (),
+                |row| Ok((row.text(0)?, (row.text(1)?, row.i64(2)?))),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        // The archived turns are as the archive left them: turn-1's vector
+        // kept, turn-2 with no tombstone written over its missing prose.
+        assert_eq!(rows.get("turn-1"), Some(&("m".to_string(), 1)));
+        assert!(!rows.contains_key("turn-2"), "{rows:?}");
+        assert!(rows.contains_key("turn-3") && rows.contains_key("turn-runless"));
+        assert_eq!(pending_count(&db, &key).await.unwrap(), 0);
+        let progress = turn_progress(&db, &key, None).await.unwrap();
+        assert_eq!(
+            (progress.embedded, progress.eligible),
+            (2, 2),
+            "archived turns the sweep will never settle do not hold the corpus short"
+        );
+
+        // A deferral on an archived turn is left alone by the retry, which
+        // still moves its cursor past it.
+        let marked = PendingTurn {
+            turn_id: "turn-2".to_string(),
+            session_id: "sess-2".to_string(),
+            job_id: Some("job-1".to_string()),
+            project_id: Some("p".to_string()),
+            sequence: 1,
+        };
+        upsert_turn_vector(&db, &marked, &[], "cohere-embed-v4", DEFERRED_DIMS)
+            .await
+            .unwrap();
+        let retried = pass(
+            &db,
+            &tokened_client(),
+            Scope::Deferred {
+                since: None,
+                after: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            (retried.examined, retried.tombstoned, retried.embedded),
+            (1, 0, 0)
+        );
+        assert_eq!(retried.last_turn.as_deref(), Some("turn-2"));
+        let dims = db
+            .query_one(
+                "SELECT dims FROM turn_embeddings WHERE turn_id = 'turn-2'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dims, i64::from(DEFERRED_DIMS));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_archived_turn_keeps_its_excerpt() {
+        use cairn_db::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+        };
+        let db = crate::storage::migrated_test_db("turn-excerpts-archived.db").await;
+        seed_fixture_execution(&db, "excerpt").await;
+        resolve_fixture_issue(&db, 1).await;
+        publish_for_test(&db, "exec-1").await;
+        let turns = vec!["turn-1".to_string(), "turn-2".to_string()];
+        let hot = turn_excerpts(&db, &turns, 150).await;
+        assert_eq!(hot.len(), 2, "{hot:?}");
+
+        archive_for_test(&db).await;
+        assert_eq!(hot_events(&db).await, 0);
+        assert_eq!(turn_excerpts(&db, &turns, 150).await, hot);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_turns_excerpt_is_its_longest_content_event() {
         let db = migrated_db().await;
@@ -2629,7 +2872,7 @@ mod tests {
         for filter in [FORWARD, BACKWARD] {
             let mut values = space_params(&cohere_any());
             values.extend([Value::Integer(10), Value::Integer(WALK_WINDOW as i64)]);
-            let walk = plan(&db, &walk_sql(filter), values).await;
+            let walk = plan(&db, &walk_sql(&db, filter), values).await;
             assert!(
                 walk.contains("INTEGER PRIMARY KEY") && walk.contains("idx_turn_embeddings_space"),
                 "{walk}"
@@ -2637,7 +2880,7 @@ mod tests {
         }
         let deferred = plan(
             &db,
-            &deferred_sql(),
+            &deferred_sql(&db),
             vec![
                 Value::Integer(0),
                 Value::Text(String::new()),

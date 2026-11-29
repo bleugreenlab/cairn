@@ -2,10 +2,10 @@
 //! migrated schema: what each says when its referent resolves, and that every
 //! miss is today's pointer rather than an error.
 use crate::delivery::{
-    one_line_excerpt, prose_candidates_sql, render_push_resolved, CATCHUP_DIGEST_CHARS,
-    WINDOW_TURNS_SQL,
+    one_line_excerpt, prose_candidates_sql, render_push_resolved, window_turns_sql,
+    CATCHUP_DIGEST_CHARS,
 };
-use crate::push::{Boundary, Push, Wake, JOB_CHAT_TURNS_SQL};
+use crate::push::{job_chat_turns_sql, Boundary, Push, Wake};
 use crate::runtime::*;
 use crate::storage::*;
 use crate::wakes::conditions::{ConditionOutcome, WakeCondition};
@@ -513,12 +513,18 @@ async fn catchup_statements_stay_on_their_indexes() {
     let statements = [
         (
             "job chat turns",
-            JOB_CHAT_TURNS_SQL.to_string(),
+            job_chat_turns_sql(false),
+            "idx_turns_job_id",
+        ),
+        ("window turns", window_turns_sql(false), "idx_turns_job_id"),
+        (
+            "archived job chat turns",
+            job_chat_turns_sql(true),
             "idx_turns_job_id",
         ),
         (
-            "window turns",
-            WINDOW_TURNS_SQL.to_string(),
+            "archived window turns",
+            window_turns_sql(true),
             "idx_turns_job_id",
         ),
         (
@@ -1016,4 +1022,40 @@ async fn failed_resolution_inherited_branch_producer_is_not_a_delegated_task() {
         .is_none(),
         "the newer inherited-branch attempt supersedes the older failure"
     );
+}
+
+/// A child whose execution was archived out of the hot table still catches its
+/// watcher up exactly as it did before: the count includes its packed turns and
+/// the excerpt is read from its pack.
+#[tokio::test]
+async fn catchup_of_an_archived_child_reads_its_packed_turns() {
+    use cairn_db::storage::history_pack::testing::{archive_for_test, publish_for_test};
+    let (runtime, db) = fixture("delivery-catchup-archived.db").await;
+    said(&db, "t1", 1, 100, "already read").await;
+    said(&db, "t2", 2, 200, "Packed reply.").await;
+    let (uri, hot) = catchup(&runtime, 1).await;
+    assert_eq!(
+        hot,
+        format!(
+            "{}\n\nbuilder · 1 new turn · \"Packed reply.\" Read {uri}",
+            header(&uri)
+        )
+    );
+
+    db.execute_script(
+        "UPDATE issues SET status = 'merged', completed_at = 1 WHERE id = 'issue-1';
+         UPDATE runs SET status = 'exited';",
+    )
+    .await
+    .unwrap();
+    publish_for_test(&db, "exec-1").await;
+    archive_for_test(&db).await;
+    let hot_events = db
+        .query_one("SELECT COUNT(*) FROM events", (), |row| row.i64(0))
+        .await
+        .unwrap();
+    assert_eq!(hot_events, 0, "the child's events left the hot table");
+
+    let (_, archived) = catchup(&runtime, 1).await;
+    assert_eq!(archived, hot);
 }

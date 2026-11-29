@@ -77,6 +77,7 @@
 pub mod budget;
 pub mod catalog;
 pub mod encode;
+pub mod evict;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 #[cfg(test)]

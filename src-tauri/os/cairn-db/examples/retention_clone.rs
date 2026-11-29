@@ -62,6 +62,21 @@
 //!                              fold's work and the fit of work against pages as a
 //!                              fixed floor plus a per-page slope, per rule. No new
 //!                              window starts past `max_seconds`
+//!   archive <clone-dir> <archive> <now> <seconds> <report>
+//!                              rehearse packed-history archiving: apply pending
+//!                              migrations, install `<archive>` read-only (no
+//!                              `tmp/` sweep, no writes; the live app may be
+//!                              writing there), and run production passes of the
+//!                              `packed_history` rule at clock `now`, advancing
+//!                              past the drain grace each pass, until it has
+//!                              nothing left or `seconds` pass. Reports used
+//!                              pages before and after a final fold, rows per
+//!                              table, scopes archived and left hot with why,
+//!                              the longest write hold, the slowest pack proof,
+//!                              folds, and wall time, and what remains eligible.
+//!                              Admitted through scripts/db-census-window.ts
+//!                              `--kind retention-archive`, which passes the
+//!                              clone directory for `{clone}`
 //!   qosprobe                   the QoS class a plain `std::thread` gets when a
 //!                              user-initiated thread spawns it, which is how a
 //!                              production runtime worker spawns the checkpoint
@@ -90,10 +105,12 @@ type Res<T> = Result<T, String>;
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(path) = args
-        .get(1)
-        .filter(|_| args.first().map(String::as_str) != Some("synthetic"))
-    {
+    if let Some(path) = args.get(1).filter(|_| {
+        !matches!(
+            args.first().map(String::as_str),
+            Some("synthetic" | "archive")
+        )
+    }) {
         if let Err(error) = check_path(path) {
             eprintln!("retention_clone: {error}");
             std::process::exit(2);
@@ -112,6 +129,9 @@ async fn main() {
         ["catchup", db, now, rules] => catchup(db, now, rules).await,
         ["logdelta", db, sql] => logdelta(db, sql).await,
         ["loadfold", db, mib, threads, fsync] => loadfold(db, mib, threads, fsync).await,
+        ["archive", clone, archive_root, now, seconds, report] => {
+            archive(clone, archive_root, now, seconds, report).await
+        }
         ["qosprobe"] => Ok(qos_probe()),
         ["passes", db, now, n] => passes(db, now, n, None).await,
         ["passes", db, now, n, folds] => passes(db, now, n, Some(folds)).await,
@@ -347,6 +367,252 @@ async fn catchup(path: &str, now: &str, rules: &str) -> Res<Json> {
         "folds_failed": folds.iter().filter(|f| f["ok"] == json!(false)).count(),
         "rules": out,
     }))
+}
+
+/// Catalogued execution scopes not yet archived, those past `cutoff`, and the
+/// hot bytes the pack pass estimated for them. `history_tier` is one row per
+/// pack, a few thousand rows, so this reads it whole.
+const ARCHIVE_ELIGIBLE: &str = "SELECT COUNT(*),
+        COALESCE(SUM(resolved_at < ?1), 0),
+        COALESCE(SUM(CASE WHEN resolved_at < ?1 THEN hot_bytes_estimate END), 0)
+     FROM history_tier WHERE kind = 'execution' AND evicted_at IS NULL";
+/// Archived scopes, drained scopes, and the events the drained ones packed.
+const ARCHIVE_DONE: &str = "SELECT
+        (SELECT COUNT(*) FROM history_tier WHERE evicted_at IS NOT NULL),
+        (SELECT COUNT(*) FROM history_tier WHERE hot_drained_at IS NOT NULL),
+        (SELECT COALESCE(SUM(m.event_rows), 0) FROM history_tier_runs m
+           JOIN history_tier h ON h.scope_id = m.scope_id
+          WHERE h.hot_drained_at IS NOT NULL)";
+
+async fn archive(
+    clone: &str,
+    archive_root: &str,
+    now: &str,
+    seconds: &str,
+    out: &str,
+) -> Res<Json> {
+    use cairn_db::storage::history_pack::budget::used_bytes;
+    use cairn_db::storage::history_pack::evict::DRAIN_GRACE_SECS;
+    use cairn_db::storage::{ContentStore, FileContentStore, MigrationRunner, TURSO_MIGRATIONS};
+
+    let path = Path::new(clone).join("cairn.db");
+    let path_str = path.to_str().ok_or("clone path is not UTF-8")?.to_string();
+    check_path(&path_str)?;
+    let out = Path::new(out);
+    if !out.is_absolute() || out.starts_with(clone) {
+        return Err("the report must be an absolute path outside the clone".into());
+    }
+    let now: i64 = now.parse().map_err(|_| format!("bad clock {now}"))?;
+    let limit = Duration::from_secs(
+        seconds
+            .parse()
+            .map_err(|_| format!("bad seconds {seconds}"))?,
+    );
+    let store = FileContentStore::open_read_only(archive_root);
+    store
+        .status()
+        .map_err(|e| format!("archive {archive_root}: {e}"))?;
+
+    let (db, open_s) = open(&path_str).await?;
+    let migrated = Instant::now();
+    let applied = MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+        .run(&db)
+        .await
+        .map_err(|e| format!("migrations: {e}"))?;
+    let migrate_s = migrated.elapsed().as_secs_f64();
+    let store: Arc<dyn ContentStore> = Arc::new(store);
+    if db.set_private_content_store(store).is_err() {
+        return Err("a content store was already installed".into());
+    }
+    let inherited = quiet_fold(&db).await?;
+
+    let cutoff = now - EvictorState::default().history_window_secs();
+    let used_before = used_bytes(&db).await.map_err(|e| e.to_string())?;
+    let eligible_before = archive_eligible(&db, cutoff).await?;
+
+    let started = Instant::now();
+    let mut state = EvictorState::default();
+    let mut clock = now;
+    let (mut passes, mut pages, mut rows) = (0usize, 0usize, 0usize);
+    let (mut select_ms, mut write_ms) = (Vec::new(), Vec::new());
+    let mut tally = [0u64; 7];
+    let mut prove_max_ms = 0u64;
+    let mut stay_hot: Vec<String> = Vec::new();
+    let mut halted = None;
+    let mut folds = Vec::new();
+    let mut learned = Vec::new();
+    let mut log_peak = db.logical_log_bytes();
+    let ended = loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break "time";
+        }
+        let budget = EvictorBudget {
+            pass_time: left.min(EvictorBudget::PRODUCTION.pass_time),
+            ..EvictorBudget::PRODUCTION
+        };
+        passes += 1;
+        let report = run_rules(&db, clock, budget, &mut state, &[Eviction::PackedHistory]).await;
+        log_peak = log_peak.max(report.log_peak_bytes);
+        folds.extend(report.folds.iter().map(|fold| {
+            json!({
+                "pass": passes,
+                "before_mib": fold.log_bytes_before as f64 / 1048576.0,
+                "ms": fold.duration.as_millis() as u64,
+                "work_ms": fold.work().as_millis() as u64,
+                "ok": fold.succeeded(),
+            })
+        }));
+        learned.push(json!({
+            "pass": passes,
+            "fold_ms_per_page": state.fold_ms_per_page(Eviction::PackedHistory),
+            "pages_per_fold": state.pages_per_fold(
+                Eviction::PackedHistory,
+                EvictorBudget::PRODUCTION.fold_work_target.unwrap_or(Duration::from_millis(500)),
+            ),
+            "end": format!("{:?}", report.end),
+        }));
+        let Some(rule) = report.rules.first() else {
+            break "no rule ran";
+        };
+        pages += rule.pages;
+        rows += rule.rows;
+        select_ms.extend(&rule.select_ms);
+        write_ms.extend(&rule.write_ms);
+        let counts = rule
+            .notes
+            .first()
+            .map(|note| tally_of(note))
+            .unwrap_or_default();
+        for (total, count) in tally.iter_mut().zip(counts) {
+            *total += count;
+        }
+        prove_max_ms = prove_max_ms.max(counts[6]);
+        for note in rule.notes.iter().skip(1) {
+            if let Some(reason) = note.strip_prefix("halted: ") {
+                halted = Some(reason.to_string());
+            } else if stay_hot.len() < 50 && !note.ends_with("scopes stay hot") {
+                stay_hot.push(note.clone());
+            }
+        }
+        if let Some(error) = &rule.error {
+            return Err(format!("pass {passes}: {error}"));
+        }
+        if halted.is_some() {
+            break "halted";
+        }
+        // Marks wait out the drain grace; a pass that neither marked nor
+        // removed anything and ran out of scopes leaves nothing for the next.
+        if rule.finished && rule.rows == 0 && counts[0] == 0 {
+            break "done";
+        }
+        clock += DRAIN_GRACE_SECS + 1;
+    };
+    let wall_s = started.elapsed().as_secs_f64();
+    let final_fold = quiet_fold(&db).await?;
+    let used_after = used_bytes(&db).await.map_err(|e| e.to_string())?;
+    let done = db
+        .query_one(ARCHIVE_DONE, (), |row| {
+            Ok(json!({
+                "evicted_scopes": row.i64(0)?,
+                "drained_scopes": row.i64(1)?,
+                "drained_event_rows": row.i64(2)?,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let stats = |values: &[u64]| {
+        json!({
+            "p50": quantile(values, 0.5),
+            "p99": quantile(values, 0.99),
+            "max": values.iter().max().copied().unwrap_or(0),
+        })
+    };
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    let fold_ms: Vec<u64> = folds.iter().filter_map(|f| f["ms"].as_u64()).collect();
+    let doc = json!({
+        "open_s": open_s,
+        "migrations_applied": applied,
+        "migrate_s": migrate_s,
+        "inherited_fold": inherited,
+        "clock": now,
+        "window_cutoff": cutoff,
+        "ended": ended,
+        "halted": halted,
+        "wall_s": wall_s,
+        "passes": passes,
+        "pages": pages,
+        "rows": rows,
+        "rows_per_s": rows as f64 / wall_s.max(1e-9),
+        "scopes_marked": tally[0],
+        "scopes_drained": tally[1],
+        "rows_by_table": {
+            "events": tally[2],
+            "event_vibes": tally[3],
+            "event_read_tokens": tally[4],
+        },
+        "event_payload_gb": gb(tally[5]),
+        "slowest_proof_ms": prove_max_ms,
+        "select_ms": stats(&select_ms),
+        "write_ms": stats(&write_ms),
+        "writes_over_1s": write_ms.iter().filter(|ms| **ms > 1000).count(),
+        "fold_count": folds.len(),
+        "fold_ms": stats(&fold_ms),
+        "folds_over_5s": fold_ms.iter().filter(|ms| **ms > 5_000).count(),
+        "folds_over_20s": fold_ms.iter().filter(|ms| **ms > 20_000).count(),
+        "fold_ms_total": fold_ms.iter().sum::<u64>(),
+        "folds_failed": folds.iter().filter(|f| f["ok"] == json!(false)).count(),
+        "log_mib_peak": log_peak as f64 / 1048576.0,
+        "final_fold": final_fold,
+        "learned": learned,
+        "folds": folds,
+        "used_gb_before": gb(used_before),
+        "used_gb_after": gb(used_after),
+        "freed_gb": gb(used_before.saturating_sub(used_after)),
+        "eligible_before": eligible_before,
+        "eligible_after": archive_eligible(&db, cutoff).await?,
+        "catalog_after": done,
+        "stay_hot": stay_hot,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap())
+        .map_err(|e| format!("write {}: {e}", out.display()))?;
+    Ok(doc)
+}
+
+async fn archive_eligible(db: &LocalDb, cutoff: i64) -> Res<Json> {
+    db.query_one(ARCHIVE_ELIGIBLE, (cutoff,), |row| {
+        Ok(json!({
+            "unarchived_scopes": row.i64(0)?,
+            "past_window": row.i64(1)?,
+            "past_window_hot_bytes_estimate": row.i64(2)?,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The counts in a packed-history tally note, as `history_pack::evict`
+/// writes it: marked, drained, events, event_vibes, event_read_tokens, payload
+/// bytes, and the slowest proof in ms.
+fn tally_of(note: &str) -> [u64; 7] {
+    let words: Vec<&str> = note.split_whitespace().collect();
+    let after = |key: &str| {
+        words
+            .iter()
+            .position(|word| *word == key)
+            .and_then(|at| words.get(at + 1))
+            .and_then(|value| value.trim_end_matches(';').parse().ok())
+            .unwrap_or(0)
+    };
+    [
+        after("marked"),
+        after("drained"),
+        after("events"),
+        after("event_vibes"),
+        after("event_read_tokens"),
+        after("bytes"),
+        after("proof"),
+    ]
 }
 
 fn parse_rules(rules: &str) -> Res<Vec<Eviction>> {

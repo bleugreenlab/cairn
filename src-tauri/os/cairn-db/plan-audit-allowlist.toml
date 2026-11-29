@@ -31,12 +31,12 @@
 # (`scripts/lib/plan-audit.ts`), because a runner dependency it could not load
 # would cost the lane its verdict. The `plan-audit` lane parses it both ways.
 
-# SELECT e.run_id FROM events e LEFT JOIN token_rollup_runs w ON w.run_id = e.run_
+# SELECT g.run_id FROM ( SELECT e.run_id AS run_id FROM events e LEFT JOIN token_r
 [[allow]]
 file = "os/cairn-analytics/src/queries.rs"
 rule = "wide-scan"
 table = "events"
-statement = "1c743583be722f9c"
+statement = "796b54318a403336"
 kind = "debt"
 issue = "cairn://p/cairn/6130"
 reason = "The rollup's needing-fold read walks every event, inside its write transaction on the second run."

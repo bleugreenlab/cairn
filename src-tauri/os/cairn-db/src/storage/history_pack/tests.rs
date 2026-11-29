@@ -878,10 +878,15 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
     let db = LocalDb::open(temp.path().join("scopes.db")).await.unwrap();
     let before: Vec<_> = TURSO_MIGRATIONS
         .iter()
-        // The reconstruction columns are added to the table this rebuilds, so
-        // they follow it here as they do on every real database.
+        // The reconstruction and eviction columns are added to the table this
+        // rebuilds, so they follow it here as they do on every real database.
         .filter(|migration| {
-            !["history_tier_scopes", "history_tier_reconstruction"].contains(&migration.name())
+            ![
+                "history_tier_scopes",
+                "history_tier_reconstruction",
+                "history_eviction",
+            ]
+            .contains(&migration.name())
         })
         .copied()
         .collect();
@@ -975,7 +980,8 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
         [
             "idx_history_tier_owner",
             "idx_history_tier_runs_scope",
-            "idx_history_tier_sessions_scope"
+            "idx_history_tier_sessions_scope",
+            "idx_history_tier_undrained"
         ]
     );
     let refused = db

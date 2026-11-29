@@ -49,6 +49,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::check_passes;
+use super::history_pack;
 use super::local_db::Site;
 use crate::storage::{
     Caller, CheckpointReport, DbResult, DrainBudget, LocalDb, MaintenanceRead, RowExt,
@@ -223,8 +224,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("teams", "structural root"),
     keep("project_routes", "structural root: the project router"),
     keep("cairn_schema_migrations", "the migration ledger"),
-    // History that moves to the cold tier.
-    tiered("events").budget(8_000),
+    // History that moves to the content store: archived by the evictor once
+    // its pack is proven (`history_pack::evict`), and read from the pack after.
+    evict("events", Eviction::PackedHistory).budget(8_000),
+    // Packed with their execution but kept hot: time composition reads their
+    // spans over windows of any length (`history_pack::evict`).
     tiered("tool_invocations").budget(256),
     tiered("tool_invocation_runs"),
     tiered("turn_embeddings").budget(1_024),
@@ -243,8 +247,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "cairn-core archival::offload",
         "drains into the file archive; dropped once production reports it empty",
     ),
-    owned("event_read_tokens", "events"),
-    owned("event_vibes", "events"),
+    evict("event_read_tokens", Eviction::PackedHistory),
+    evict("event_vibes", Eviction::PackedHistory),
     // Evicted here.
     evict("effect_outbox", Eviction::DoneOutbox).budget(64),
     evict("search_outbox", Eviction::AppliedSearchOutbox).budget(32),
@@ -846,6 +850,9 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 const DAY_S: i64 = 86_400;
 
+/// The history window when the caller states none: `archive.hotWindowDays`'s
+/// default.
+pub const DEFAULT_HISTORY_WINDOW_S: i64 = 30 * DAY_S;
 /// Done outbox entries older than this are gone.
 const DONE_OUTBOX_AGE_S: i64 = DAY_S;
 /// Applied search-outbox entries older than this are gone.
@@ -1196,12 +1203,19 @@ pub enum Eviction {
     /// of the job is still pending. An open request and a pending wave are
     /// never deleted.
     SettledCheckRequests,
+    /// `events` of a resolved execution packed into the content store, with
+    /// their `event_vibes` and `event_read_tokens`, once every row is proven
+    /// present in the verified pack. Reads go to the pack
+    /// from then on. Past the history window ([`EvictorState::history_window`]),
+    /// oldest first; a scope with no proven copy stays. See
+    /// [`crate::storage::history_pack::evict`].
+    PackedHistory,
 }
 
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 16] = [
+    pub const ALL: [Eviction; 17] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1218,6 +1232,7 @@ impl Eviction {
         Eviction::EndedPinMoves,
         Eviction::PlainPassTestResults,
         Eviction::SettledCheckRequests,
+        Eviction::PackedHistory,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1238,6 +1253,7 @@ impl Eviction {
             Eviction::EndedPinMoves => "ended_pin_moves",
             Eviction::PlainPassTestResults => "plain_pass_test_results",
             Eviction::SettledCheckRequests => "settled_check_requests",
+            Eviction::PackedHistory => "packed_history",
         }
     }
 
@@ -1264,6 +1280,7 @@ impl Eviction {
             Eviction::EndedPinMoves => &["inference_pin_moves"],
             Eviction::PlainPassTestResults => &["check_test_results"],
             Eviction::SettledCheckRequests => &["check_requests", "write_check_waves"],
+            Eviction::PackedHistory => &["events", "event_vibes", "event_read_tokens"],
         }
     }
 
@@ -1276,6 +1293,17 @@ impl Eviction {
     }
 
     async fn page(self, db: &LocalDb, now: i64, cursor: &mut Cursor) -> DbResult<Page> {
+        if self == Eviction::PackedHistory {
+            let cutoff = now.saturating_sub(cursor.history_window_secs);
+            let page = history_pack::evict::page(db, now, cutoff, &mut cursor.packed).await?;
+            return Ok(Page {
+                rows: page.rows,
+                bytes: page.bytes,
+                select: page.select,
+                write: page.write,
+                done: page.done,
+            });
+        }
         let started = Instant::now();
         let selection = match self {
             Eviction::DoneOutbox => select_done_outbox(db, now, cursor).await?,
@@ -1312,6 +1340,7 @@ impl Eviction {
             Eviction::SettledCheckRequests => {
                 select_settled_check_requests(db, now, cursor).await?
             }
+            Eviction::PackedHistory => unreachable!("paged by history_pack::evict"),
         };
         let select = started.elapsed();
         let rows = selection.rows();
@@ -1382,6 +1411,9 @@ struct Cursor {
     /// Settled check requests: the request walk is finished and the wave walk
     /// is under way.
     check_waves: bool,
+    /// Packed history: the window the pass was given, and the walk.
+    history_window_secs: i64,
+    packed: history_pack::evict::PackedWalk,
 }
 
 /// Where the settled-queue walk stands: the incarnation and terminal state
@@ -2667,11 +2699,22 @@ pub struct EvictorState {
     recent_work_ms: VecDeque<u64>,
     /// Deleted pages no fold has covered yet, and the rule that wrote them.
     unfolded: Option<(Eviction, usize)>,
+    /// How long a resolved execution's history stays in the database before
+    /// [`Eviction::PackedHistory`] archives it, in seconds. The caller sets it
+    /// before each pass from the storage budget
+    /// ([`history_pack::budget::current_window`]); `None` is the default hot
+    /// window.
+    pub history_window: Option<i64>,
     /// The index in [`Eviction::ALL`] the next [`run_pass`] starts at.
     start: usize,
 }
 
 impl EvictorState {
+    /// [`Self::history_window`], or the default hot window when unset.
+    pub fn history_window_secs(&self) -> i64 {
+        self.history_window.unwrap_or(DEFAULT_HISTORY_WINDOW_S)
+    }
+
     /// The fold work per page learned for `eviction`, above the floor, in
     /// milliseconds, or `None` before its first measured fold.
     pub fn fold_ms_per_page(&self, eviction: Eviction) -> Option<f64> {
@@ -2780,6 +2823,9 @@ pub struct RuleReport {
     /// The rule ran out of work before the pass ended.
     pub finished: bool,
     pub error: Option<String>,
+    /// What the rule has to say beyond its counts: for packed history, the
+    /// rows archived per table and every scope that stays hot, with why.
+    pub notes: Vec<String>,
 }
 
 /// Why a pass ended.
@@ -2917,6 +2963,7 @@ impl PassReport {
                 "write_ms_max": rule.write_ms.iter().max().copied().unwrap_or(0),
                 "finished": rule.finished,
                 "error": rule.error,
+                "notes": (!rule.notes.is_empty()).then_some(&rule.notes),
             })).collect::<Vec<_>>(),
         })
     }
@@ -2987,6 +3034,9 @@ impl std::fmt::Display for PassReport {
                     None => String::new(),
                 }
             )?;
+            for note in &rule.notes {
+                write!(f, " [{note}]")?;
+            }
         }
         Ok(())
     }
@@ -3050,8 +3100,12 @@ pub async fn run_rules(
             write_ms: Vec::new(),
             finished: false,
             error: None,
+            notes: Vec::new(),
         };
-        let mut cursor = Cursor::default();
+        let mut cursor = Cursor {
+            history_window_secs: state.history_window_secs(),
+            ..Cursor::default()
+        };
         loop {
             if slow_write {
                 // The pass is over whichever way this goes, unless the fold it
@@ -3072,6 +3126,9 @@ pub async fn run_rules(
                 report.end = end;
             }
             if report.end != PassEnd::Complete {
+                if eviction == Eviction::PackedHistory {
+                    rule.notes = cursor.packed.tally.notes();
+                }
                 report.rules.push(rule);
                 break 'rules;
             }
@@ -3103,6 +3160,9 @@ pub async fn run_rules(
                 }
             }
             tokio::task::yield_now().await;
+        }
+        if eviction == Eviction::PackedHistory {
+            rule.notes = cursor.packed.tally.notes();
         }
         report.rules.push(rule);
     }

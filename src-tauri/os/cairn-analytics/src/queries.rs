@@ -18,6 +18,7 @@ use super::pricing::{Components, TieredUsage, ALIAS_GENERATIONS, LONG_PROMPT_TOK
 use super::tool_extract::{self, ToolInvocation};
 use super::types::{Bucket, Scope, TimeRange, ToolBackfillSummary, TopTargetRow};
 use cairn_db::models::Event;
+use cairn_db::storage::events::history::archived_run_sql;
 use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 // --- Tier A: token/cost rollup (incremental fold + read queries) ---
@@ -244,12 +245,26 @@ fn usage_at(row: &impl RowExt, at: usize) -> DbResult<TieredUsage> {
 /// Runs whose newest rollup-relevant event (a billable token event for either
 /// backend rule, or any event carrying a real `cost_usd`) is past the rollup
 /// watermark, or which have never been folded.
-const NEEDING_FOLD_SQL: &str = "SELECT e.run_id
-    FROM events e
-    LEFT JOIN token_rollup_runs w ON w.run_id = e.run_id
-    WHERE (e.event_type = 'assistant' OR e.event_type LIKE 'result%' OR e.cost_usd IS NOT NULL)
-    GROUP BY e.run_id
-    HAVING MAX(e.created_at) > COALESCE(MAX(w.processed_through), -1)";
+///
+/// An archived run is never a candidate. Its events leave the hot table after
+/// its scope is marked ([`cairn_db::storage::history_pack::evict`]), so a fold
+/// over what is left would replace its complete rollup with a partial one; its
+/// rollup is kept as it stood when archived. The archive test is applied per
+/// grouped run, a primary-key seek, never per event.
+fn needing_fold_sql(db: &LocalDb) -> String {
+    format!(
+        "SELECT g.run_id FROM (
+            SELECT e.run_id AS run_id
+            FROM events e
+            LEFT JOIN token_rollup_runs w ON w.run_id = e.run_id
+            WHERE (e.event_type = 'assistant' OR e.event_type LIKE 'result%' OR e.cost_usd IS NOT NULL)
+            GROUP BY e.run_id
+            HAVING MAX(e.created_at) > COALESCE(MAX(w.processed_through), -1)
+        ) g
+        WHERE NOT {archived}",
+        archived = archived_run_sql(db, "g.run_id")
+    )
+}
 
 /// Scope/range predicate over the `token_rollup` alias `tr`. Bound params are
 /// `?1` = project id, `?2` = start, `?3` = end; each NULL disables that filter.
@@ -363,15 +378,24 @@ fn rollup_insert_sql() -> String {
 }
 
 /// Whether one candidate run still needs a fold: it has a rollup-relevant event
-/// past its watermark (the [`NEEDING_FOLD_SQL`] predicate, keyed to `?1`). A
-/// fold chunk runs it inside its write transaction for each of its candidates,
-/// so the write never re-walks every run.
-const CANDIDATE_NEEDS_FOLD_SQL: &str = "SELECT 1 FROM events e
-    WHERE e.run_id = ?1
-      AND (e.event_type = 'assistant' OR e.event_type LIKE 'result%' OR e.cost_usd IS NOT NULL)
-      AND e.created_at > COALESCE(
-          (SELECT w.processed_through FROM token_rollup_runs w WHERE w.run_id = ?1), -1)
-    LIMIT 1";
+/// past its watermark (the [`needing_fold_sql`] predicate, keyed to `?1`), and
+/// is not archived. A fold chunk runs it inside its write transaction for each
+/// of its candidates, so the write never re-walks every run. Being in the write
+/// is what makes the archive test exact: the evictor marks a scope before it
+/// deletes any of its rows, so a run this finds unmarked still has every event
+/// hot, and one marked since the candidate read is skipped.
+fn candidate_needs_fold_sql(db: &LocalDb) -> String {
+    format!(
+        "SELECT 1 FROM events e
+        WHERE e.run_id = ?1
+          AND (e.event_type = 'assistant' OR e.event_type LIKE 'result%' OR e.cost_usd IS NOT NULL)
+          AND e.created_at > COALESCE(
+              (SELECT w.processed_through FROM token_rollup_runs w WHERE w.run_id = ?1), -1)
+          AND NOT {archived}
+        LIMIT 1",
+        archived = archived_run_sql(db, "?1")
+    )
+}
 
 /// The most candidate runs one fold write transaction takes.
 pub(crate) const FOLD_CHUNK_RUNS: usize = 50;
@@ -429,7 +453,7 @@ pub(crate) async fn fold_token_rollup(db: &LocalDb) -> DbResult<FoldProgress> {
 /// takes up the runs still past their watermark.
 ///
 /// Concurrency: folds may race (startup, tests). Each chunk re-checks every one
-/// of its candidates inside its write transaction ([`CANDIDATE_NEEDS_FOLD_SQL`]),
+/// of its candidates inside its write transaction ([`candidate_needs_fold_sql`]),
 /// so a run another fold already advanced is skipped, never double-folded. A
 /// run that turns dirty after the read is the next fold's.
 pub(crate) async fn fold_token_rollup_chunks(
@@ -437,14 +461,17 @@ pub(crate) async fn fold_token_rollup_chunks(
     max_chunks: Option<usize>,
 ) -> DbResult<FoldProgress> {
     let candidates: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-        db.query_all(NEEDING_FOLD_SQL, (), |row| row.text(0))
+        db.query_all(needing_fold_sql(db), (), |row| row.text(0))
             .await?,
     );
     let mut progress = FoldProgress {
         candidates: candidates.len(),
         ..FoldProgress::default()
     };
-    let insert_sql = std::sync::Arc::new(rollup_insert_sql());
+    let statements = std::sync::Arc::new(FoldStatements {
+        needs_fold: candidate_needs_fold_sql(db),
+        insert: rollup_insert_sql(),
+    });
     let mut next = 0;
     while next < candidates.len() {
         if max_chunks.is_some_and(|max| progress.chunks >= max) {
@@ -453,13 +480,21 @@ pub(crate) async fn fold_token_rollup_chunks(
         if progress.chunks > 0 {
             tokio::time::sleep(FOLD_CHUNK_PAUSE).await;
         }
-        let (taken, folded) = fold_chunk(db, candidates.clone(), next, insert_sql.clone()).await?;
+        let (taken, folded) = fold_chunk(db, candidates.clone(), next, statements.clone()).await?;
         next += taken;
         progress.folded += folded;
         progress.chunks += 1;
         progress.widest_chunk = progress.widest_chunk.max(folded);
     }
     Ok(progress)
+}
+
+/// The statements one fold reuses across its chunks.
+struct FoldStatements {
+    /// [`candidate_needs_fold_sql`].
+    needs_fold: String,
+    /// [`rollup_insert_sql`].
+    insert: String,
 }
 
 /// One fold write transaction over the candidates from `start`: re-check each,
@@ -470,11 +505,11 @@ async fn fold_chunk(
     db: &LocalDb,
     candidates: std::sync::Arc<Vec<String>>,
     start: usize,
-    insert_sql: std::sync::Arc<String>,
+    statements: std::sync::Arc<FoldStatements>,
 ) -> DbResult<(usize, usize)> {
     db.write(move |conn| {
         let candidates = candidates.clone();
-        let insert_sql = insert_sql.clone();
+        let statements = statements.clone();
         Box::pin(async move {
             let began = std::time::Instant::now();
             let now = chrono::Utc::now().timestamp();
@@ -485,7 +520,7 @@ async fn fold_chunk(
                 }
                 taken += 1;
                 let needs_fold = conn
-                    .query(CANDIDATE_NEEDS_FOLD_SQL, params![run_id.as_str()])
+                    .query(&statements.needs_fold, params![run_id.as_str()])
                     .await?
                     .next()
                     .await?
@@ -498,7 +533,7 @@ async fn fold_chunk(
                     params![run_id.as_str()],
                 )
                 .await?;
-                conn.execute(insert_sql.as_str(), params![run_id.as_str()])
+                conn.execute(&statements.insert, params![run_id.as_str()])
                     .await?;
                 conn.execute(
                     "INSERT INTO token_rollup_runs(run_id, processed_through, updated_at)
@@ -1777,7 +1812,7 @@ pub(crate) async fn reconcile_tool_invocation_results(
     backfill_tool_invocation_runs(db, runs_needing_result_reconcile(db).await?).await
 }
 
-async fn backfill_tool_invocation_runs(
+pub(crate) async fn backfill_tool_invocation_runs(
     db: &LocalDb,
     runs: Vec<String>,
 ) -> DbResult<ToolBackfillSummary> {
@@ -1787,7 +1822,11 @@ async fn backfill_tool_invocation_runs(
         let events = load_run_events(db, &run_id).await?;
         let processed_through = events.iter().map(|e| e.created_at).max().unwrap_or(-1);
         let rows = tool_extract::extract_run_invocations(&events);
-        rows_written += upsert_run_invocations(db, &run_id, &rows, processed_through).await? as i64;
+        let Some(written) = upsert_run_invocations(db, &run_id, &rows, processed_through).await?
+        else {
+            continue;
+        };
+        rows_written += written as i64;
         runs_processed += 1;
     }
     let total_indexed = db
@@ -1802,26 +1841,43 @@ async fn backfill_tool_invocation_runs(
 }
 
 /// Run ids whose newest assistant/tool_result event is past the rollup
-/// watermark (or which have never been processed).
+/// watermark (or which have never been processed). Archived runs are left out:
+/// their reconciliation is complete and kept, and what remains of their hot
+/// events mid-drain is not the run.
 async fn runs_needing_backfill(db: &LocalDb) -> DbResult<Vec<String>> {
     db.query_all(
-        "SELECT e.run_id
-         FROM events e
-         LEFT JOIN tool_invocation_runs w ON w.run_id = e.run_id
-         WHERE e.event_type IN ('assistant', 'tool_result')
-         GROUP BY e.run_id
-         HAVING MAX(e.created_at) > COALESCE(MAX(w.processed_through), -1)",
+        format!(
+            "SELECT g.run_id FROM (
+                SELECT e.run_id AS run_id
+                FROM events e
+                LEFT JOIN tool_invocation_runs w ON w.run_id = e.run_id
+                WHERE e.event_type IN ('assistant', 'tool_result')
+                GROUP BY e.run_id
+                HAVING MAX(e.created_at) > COALESCE(MAX(w.processed_through), -1)
+            ) g
+            WHERE NOT {archived}",
+            archived = archived_run_sql(db, "g.run_id")
+        ),
         (),
         |row| row.text(0),
     )
     .await
 }
 
+/// Runs with an invocation whose result was never linked, archived runs left
+/// out: the drain deletes a run's events before its invocations, so for a while
+/// an archived run has invocations and no events to link them from.
 async fn runs_needing_result_reconcile(db: &LocalDb) -> DbResult<Vec<String>> {
     db.query_all(
-        "SELECT DISTINCT run_id
-         FROM tool_invocations
-         WHERE result_ts IS NULL AND tool_use_id IS NOT NULL",
+        format!(
+            "SELECT g.run_id FROM (
+                SELECT DISTINCT run_id
+                FROM tool_invocations
+                WHERE result_ts IS NULL AND tool_use_id IS NOT NULL
+            ) g
+            WHERE NOT {archived}",
+            archived = archived_run_sql(db, "g.run_id")
+        ),
         (),
         |row| row.text(0),
     )
@@ -1843,18 +1899,38 @@ async fn load_run_events(db: &LocalDb, run_id: &str) -> DbResult<Vec<Event>> {
     Ok(cairn_db::storage::reconstruct_events(db, events).await)
 }
 
+/// Write one run's reconciled invocations and advance its watermark, or `None`
+/// when the run is archived and nothing is written.
+///
+/// The archive test is in the write because the candidate read is not: a run
+/// marked after it was chosen has had its events, and then its invocations,
+/// deleted, so `rows` would be a partial run. Writing them would put
+/// invocations back into a drained run (and `tool_analytics_hourly`'s insert
+/// trigger would count them a second time) and move the watermark back. The
+/// evictor marks before it deletes, so a run this finds unmarked was read whole.
 async fn upsert_run_invocations(
     db: &LocalDb,
     run_id: &str,
     rows: &[ToolInvocation],
     processed_through: i64,
-) -> DbResult<u64> {
+) -> DbResult<Option<u64>> {
     let rows = rows.to_vec();
     let run_id = run_id.to_string();
+    let archived_sql = format!("SELECT 1 WHERE {}", archived_run_sql(db, "?1"));
     db.write(move |conn| {
         let rows = rows.clone();
         let run_id = run_id.clone();
+        let archived_sql = archived_sql.clone();
         Box::pin(async move {
+            if conn
+                .query(&archived_sql, params![run_id.as_str()])
+                .await?
+                .next()
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
             let mut count = 0u64;
             for row in &rows {
                 conn.execute(
@@ -1893,7 +1969,7 @@ async fn upsert_run_invocations(
                 params![run_id.as_str(), processed_through, now],
             )
             .await?;
-            Ok(count)
+            Ok(Some(count))
         })
     })
     .await

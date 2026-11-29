@@ -474,6 +474,7 @@ fn the_next_pass_starts_where_this_one_was_cut_short() {
         write_ms: Vec::new(),
         finished: false,
         error: None,
+        notes: Vec::new(),
     };
     let report = |end, served: &[Eviction]| PassReport {
         rules: served.iter().map(|eviction| rule(*eviction)).collect(),
@@ -2648,6 +2649,17 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             )
             .await
             .unwrap();
+        }
+        Eviction::PackedHistory => {
+            use crate::storage::history_pack::{evict::DRAIN_GRACE_SECS, testing};
+            testing::seed_fixture_execution(db, "packed").await;
+            testing::resolve_fixture_issue(db, 1).await;
+            testing::publish_for_test(db, "exec-1").await;
+            // Archival takes two passes: this one proves and marks, and the
+            // caller's, past the drain grace, deletes.
+            let marked_at = NOW - DRAIN_GRACE_SECS - 1;
+            let rules = [Eviction::PackedHistory];
+            run_rules(db, marked_at, UNBOUNDED, &mut EvictorState::default(), &rules).await;
         }
         Eviction::SettledQueueEntries => {
             close_incarnation(db, "runner-1", "runner-2").await;

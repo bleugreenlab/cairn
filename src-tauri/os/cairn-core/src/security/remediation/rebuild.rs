@@ -22,9 +22,11 @@
 //! purge is targeted at the rows that matched, which is why ephemeral stores are
 //! scanned even though their handling is unconditional — see [`super::sink`].
 
+use std::collections::HashSet;
+
 use cairn_db::storage::LocalDb;
 
-use super::inventory::AffectedRecord;
+use super::inventory::{AffectedRecord, Inventory};
 use super::sink::{Gate, SinkKind};
 
 fn now() -> i64 {
@@ -86,12 +88,32 @@ pub async fn purge_ephemeral(db: &LocalDb, records: &[AffectedRecord]) -> usize 
 /// embedding table that could not be cleared is a far smaller problem than a
 /// quarantine that was rolled back because of it. Failures are logged and
 /// reported as an incomplete rebuild.
-pub async fn rebuild_derived(db: &LocalDb, records: &[AffectedRecord]) -> Rebuilt {
+///
+/// # Packed-only events
+///
+/// An event of an archived scope has no hot row, so it is found only in its
+/// pack, as a [`SinkKind::HistoryPack`] record with no transcript twin. Its
+/// turn is addressed through [`Inventory::packed_turns`], and that turn's hot
+/// vector is dropped: semantic search reads vectors hot, and this one was made
+/// from the credential. The sweep does not embed an archived turn again, so
+/// the turn simply leaves the semantic lane. The packed vector and vibe stay
+/// in the pack, which nothing serves search from.
+pub async fn rebuild_derived(db: &LocalDb, inventory: &Inventory) -> Rebuilt {
+    let records = &inventory.records;
     let event_ids: Vec<&str> = records
         .iter()
         .filter(|record| record.sink == SinkKind::TranscriptEvent)
         .map(|record| record.locator.as_str())
         .collect();
+    let hot: HashSet<&str> = event_ids.iter().copied().collect();
+    let mut packed_only: Vec<&str> = records
+        .iter()
+        .filter(|record| record.sink == SinkKind::HistoryPack)
+        .map(|record| record.locator.as_str())
+        .filter(|event_id| !hot.contains(event_id))
+        .collect();
+    packed_only.sort_unstable();
+    packed_only.dedup();
 
     let mut invalidated = 0;
     let mut sinks = Vec::new();
@@ -110,6 +132,21 @@ pub async fn rebuild_derived(db: &LocalDb, records: &[AffectedRecord]) -> Rebuil
         )
         .await;
     }
+    let mut packed_turns: Vec<&str> = packed_only
+        .iter()
+        .filter_map(|event_id| inventory.packed_turns.get(*event_id))
+        .map(String::as_str)
+        .collect();
+    packed_turns.sort_unstable();
+    packed_turns.dedup();
+    for turn_id in packed_turns {
+        embeddings_cleared += drop_rows(
+            db,
+            "DELETE FROM turn_embeddings WHERE turn_id = ?1",
+            turn_id,
+        )
+        .await;
+    }
     if embeddings_cleared > 0 {
         invalidated += embeddings_cleared;
         sinks.push(SinkKind::Embedding.as_str());
@@ -118,7 +155,7 @@ pub async fn rebuild_derived(db: &LocalDb, records: &[AffectedRecord]) -> Rebuil
     // The full-text index is fed by `search_outbox`; enqueueing an affected row
     // is how a reindex is asked for everywhere else in the tree, so this uses
     // the same door rather than reaching into Tantivy directly.
-    let reindexed = enqueue_search_repair(db, records).await;
+    let reindexed = enqueue_search_repair(db, records, &packed_only).await;
     if reindexed > 0 {
         invalidated += reindexed;
         sinks.push(SinkKind::SearchIndex.as_str());
@@ -181,7 +218,18 @@ async fn drop_vibe(db: &LocalDb, event_id: &str) -> usize {
 /// the record unfindable by search until an operator repairs the source and it
 /// is reindexed normally. Given the choice between a searchable credential and
 /// an unsearchable record, the record loses.
-async fn enqueue_search_repair(db: &LocalDb, records: &[AffectedRecord]) -> usize {
+///
+/// An event found only in a pack (`packed_only`) is deleted too, though its
+/// gate withholds. The incremental indexer reads an event's hot row, and an
+/// `upsert` for one with no hot row keeps the indexed document as it stands,
+/// credential included. A full rebuild indexes archived runs from their packs
+/// through the gate, so it reads the notice; until then the event is simply
+/// not findable.
+async fn enqueue_search_repair(
+    db: &LocalDb,
+    records: &[AffectedRecord],
+    packed_only: &[&str],
+) -> usize {
     let mut queued = 0;
     for record in records {
         // `content_type` is the index's own vocabulary, set by the triggers that
@@ -189,12 +237,16 @@ async fn enqueue_search_repair(db: &LocalDb, records: &[AffectedRecord]) -> usiz
         // row indistinguishable from a triggered one.
         let (source_table, content_type) = match record.sink {
             SinkKind::TranscriptEvent => ("events", "event"),
+            SinkKind::HistoryPack if packed_only.contains(&record.locator.as_str()) => {
+                ("events", "event")
+            }
             SinkKind::Message => ("messages", "message"),
             SinkKind::IssueBody => ("issues", "issue"),
             SinkKind::Artifact => ("artifacts", "artifact"),
             _ => continue,
         };
         let op = match record.sink.gate() {
+            Gate::Withholds if record.sink == SinkKind::HistoryPack => "delete",
             Gate::Withholds => "upsert",
             Gate::Reports(_) => "delete",
         };

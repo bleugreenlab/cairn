@@ -125,6 +125,36 @@ struct SearchRebuildSnapshot {
     pending_outbox_ids: Vec<String>,
 }
 
+impl SearchOutboxEntry {
+    /// A [`JOB_EVENTS_OUTBOX_TABLE`] row: delete every event document of the
+    /// job named by `source_id`.
+    fn deletes_job_events(&self) -> bool {
+        self.op == SearchOutboxOp::Delete
+            && self.source_table == JOB_EVENTS_OUTBOX_TABLE
+            && self.content_type == SearchContentType::Event
+    }
+}
+
+/// The outbox `source_table` of a job-scoped delete: a `delete` op of content
+/// type `event` whose `source_id` is a job id removes every event document of
+/// that job. Owner deletion queues it for runs whose events were archived into
+/// history packs, which no hot delete trigger can name one by one.
+pub const JOB_EVENTS_OUTBOX_TABLE: &str = "jobs";
+
+/// The event types the index holds.
+const INDEXED_EVENT_TYPES: [&str; 4] = ["assistant", "text", "tool_result", "user"];
+
+/// What the hot `events` table holds for an event an upsert names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotEvent {
+    /// No row: archived into a history pack, or deleted.
+    Missing,
+    /// A gitcoord/zstd stub that must reconstruct before it is indexed.
+    Stub,
+    /// The row's text is inline.
+    Inline,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchOutboxOp {
     Upsert,
@@ -360,10 +390,14 @@ impl SearchIndex {
     }
 
     fn indexed_source_project(&self, entry: &SearchOutboxEntry) -> DbResult<Option<String>> {
-        let query = self.exact_filter_query(
-            self.fields.source_key,
-            &source_key(&entry.content_type, &entry.source_id),
-        );
+        let query = if entry.deletes_job_events() {
+            self.job_events_query(&entry.source_id)
+        } else {
+            self.exact_filter_query(
+                self.fields.source_key,
+                &source_key(&entry.content_type, &entry.source_id),
+            )
+        };
         let searcher = self.reader.searcher();
         let docs = searcher.search(query.as_ref(), &TopDocs::with_limit(1).order_by_score())?;
         docs.first()
@@ -420,27 +454,42 @@ impl SearchIndex {
         let mut skipped_ids: Vec<String> = Vec::new();
         for entry in entries {
             let document = if entry.op == SearchOutboxOp::Upsert {
-                if matches!(entry.content_type, SearchContentType::Event)
-                    && self.event_is_archived(db, &entry.source_id).await?
-                {
-                    // An archived event's inline row is a gitcoord/zstd stub:
-                    // the SQL source query would read the stub and index
-                    // nothing, so the event reconstructs first (as in rebuild).
-                    // Reconstruction yields the original text, so re-adding
-                    // replaces an already-indexed document with identical
-                    // content — and indexes events whose pending upsert had not
-                    // yet applied when the row was archived (insert → teardown
-                    // or backfill archival → outbox drain).
-                    let document = load_archived_event_document(db, &entry.source_id).await?;
-                    if document.is_none() {
-                        // No reconstructable document: keep whatever the index
-                        // already holds rather than delete without re-adding.
+                let hot_event = match entry.content_type {
+                    SearchContentType::Event => Some(self.hot_event(db, &entry.source_id).await?),
+                    _ => None,
+                };
+                match hot_event {
+                    Some(HotEvent::Missing) => {
+                        // The row left the hot table without this upsert
+                        // applying: either history eviction archived it into
+                        // its pack (which keeps its document, and deletes the
+                        // trigger's delete op), or it was deleted, which
+                        // queued its own delete op after this one. Either way
+                        // the index is left alone here.
                         skipped_ids.push(entry.id);
                         continue;
                     }
-                    document
-                } else {
-                    self.load_document(db, &entry).await?
+                    Some(HotEvent::Stub) => {
+                        // An archived event's inline row is a gitcoord/zstd
+                        // stub: the SQL source query would read the stub and
+                        // index nothing, so the event reconstructs first (as
+                        // in rebuild). Reconstruction yields the original
+                        // text, so re-adding replaces an already-indexed
+                        // document with identical content — and indexes
+                        // events whose pending upsert had not yet applied
+                        // when the row was archived (insert → teardown or
+                        // backfill archival → outbox drain).
+                        let document = load_archived_event_document(db, &entry.source_id).await?;
+                        if document.is_none() {
+                            // No reconstructable document: keep whatever the
+                            // index already holds rather than delete without
+                            // re-adding.
+                            skipped_ids.push(entry.id);
+                            continue;
+                        }
+                        document
+                    }
+                    Some(HotEvent::Inline) | None => self.load_document(db, &entry).await?,
                 }
             } else {
                 None
@@ -473,6 +522,10 @@ impl SearchIndex {
             })?;
 
             for (entry, document) in prepared {
+                if entry.deletes_job_events() {
+                    writer.delete_query(self.job_events_query(&entry.source_id))?;
+                    continue;
+                }
                 let source_key = source_key(&entry.content_type, &entry.source_id);
                 writer.delete_term(Term::from_field_text(self.fields.source_key, &source_key));
 
@@ -798,10 +851,28 @@ impl SearchIndex {
         .await
     }
 
-    /// Whether an event row has been rewritten to a git coordinate / zstd stub.
-    /// Archived events must reconstruct before indexing — their inline `data`
-    /// holds no searchable text (see `apply_pending`).
-    async fn event_is_archived(&self, db: &LocalDb, event_id: &str) -> DbResult<bool> {
+    /// Every event document of one job.
+    fn job_events_query(&self, job_id: &str) -> Box<dyn Query> {
+        let term = |field, value: &str| -> Box<dyn Query> {
+            Box::new(TermQuery::new(
+                Term::from_field_text(field, value),
+                IndexRecordOption::Basic,
+            ))
+        };
+        Box::new(BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                term(
+                    self.fields.content_type,
+                    &SearchContentType::Event.to_string(),
+                ),
+            ),
+            (Occur::Must, term(self.fields.job_id, job_id)),
+        ]))
+    }
+
+    /// What the hot `events` table holds for an event id (see `apply_pending`).
+    async fn hot_event(&self, db: &LocalDb, event_id: &str) -> DbResult<HotEvent> {
         let event_id = event_id.to_string();
         db.read(|conn| {
             Box::pin(async move {
@@ -812,12 +883,12 @@ impl SearchIndex {
                     )
                     .await?;
                 let Some(row) = rows.next().await? else {
-                    return Ok(false);
+                    return Ok(HotEvent::Missing);
                 };
-                Ok(matches!(
-                    row.opt_text(0)?.as_deref(),
-                    Some("gitcoord") | Some("zstd")
-                ))
+                Ok(match row.opt_text(0)?.as_deref() {
+                    Some("gitcoord") | Some("zstd") => HotEvent::Stub,
+                    _ => HotEvent::Inline,
+                })
             })
         })
         .await
@@ -1055,6 +1126,12 @@ fn rebuild_source_queries() -> [&'static str; 6] {
 /// reconstructs in one pass, then keeps
 /// those whose reconstructed `data` carries a `content` string — mirroring the
 /// live `json_extract(data,'$.content') IS NOT NULL` filter.
+///
+/// A run whose execution was archived out of the hot table
+/// (`history_pack::evict`) is read from its pack instead, and only from there:
+/// its hot rows may still be draining. An unreadable pack fails the load, so a
+/// rebuild errors before it deletes anything rather than dropping the
+/// archive's documents.
 async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
     use crate::models::Event;
 
@@ -1062,9 +1139,12 @@ async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
     // joined `runs` row (both tables have an `id`), while preserving the exact
     // column order `event_from_row` expects.
     let columns = crate::storage::events::columns::EVENT_COLUMNS;
+    let archived = crate::storage::events::history::archived_run_sql(db, "events.run_id");
     let sql = format!(
         "SELECT e.*, r.project_id, r.issue_id, r.job_id
-         FROM (SELECT {columns} FROM events WHERE event_type IN ('assistant', 'text', 'tool_result', 'user')) e
+         FROM (SELECT {columns} FROM events
+               WHERE event_type IN ('assistant', 'text', 'tool_result', 'user')
+                 AND NOT {archived}) e
          JOIN runs r ON r.id = e.run_id"
     );
 
@@ -1105,6 +1185,73 @@ async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
     for (event, (project_id, issue_id, job_id)) in events.into_iter().zip(meta) {
         if let Some(document) = event_search_document(event, project_id, issue_id, job_id) {
             documents.push(document);
+        }
+    }
+    documents.extend(load_packed_event_documents(db).await?);
+    Ok(documents)
+}
+
+/// Search documents for the events of every archived run, read from their
+/// packs through the history seam (so a quarantined row is withheld here as on
+/// any read). The run's project, issue and job come from its hot `runs` row,
+/// as for a hot event.
+async fn load_packed_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
+    use crate::storage::events::history::{EventFilter, HistoryReader};
+
+    if !db.has_history_catalog() {
+        return Ok(Vec::new());
+    }
+    type ArchivedRun = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let runs: Vec<ArchivedRun> = db
+        .query_all(
+            "SELECT h.scope_id, m.run_id, r.project_id, r.issue_id, r.job_id
+             FROM history_tier h
+             JOIN history_tier_runs m ON m.scope_id = h.scope_id
+             JOIN runs r ON r.id = m.run_id
+             WHERE h.evicted_at IS NOT NULL
+             ORDER BY h.scope_id, m.run_id",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                    row.opt_text(4)?,
+                ))
+            },
+        )
+        .await?;
+
+    let mut documents = Vec::new();
+    for scope in runs.chunk_by(|a, b| a.0 == b.0) {
+        // One reader per scope, so the load holds one opened pack at a time.
+        let mut reader = HistoryReader::new(db);
+        let run_ids: Vec<String> = scope.iter().map(|run| run.1.clone()).collect();
+        reader.prime_runs(&run_ids).await?;
+        for (_, run_id, project_id, issue_id, job_id) in scope {
+            let page = reader
+                .run_events(run_id, EventFilter::types(&INDEXED_EVENT_TYPES))
+                .await?;
+            documents.extend(page.rows.into_iter().filter_map(|row| {
+                INDEXED_EVENT_TYPES
+                    .contains(&row.event.event_type.as_str())
+                    .then(|| {
+                        event_search_document(
+                            row.event,
+                            project_id.clone(),
+                            issue_id.clone(),
+                            job_id.clone(),
+                        )
+                    })
+                    .flatten()
+            }));
         }
     }
     Ok(documents)
@@ -1438,6 +1585,144 @@ mod tests {
             None,
         );
         assert!(event_search_document(event, Some("proj".to_string()), None, None).is_none());
+    }
+
+    /// Search through an execution archived out of the hot table.
+    mod archived_history {
+        use super::*;
+        use crate::storage::history_pack::testing::{
+            archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
+            FixtureEvents,
+        };
+
+        struct Fixture {
+            _dirs: (tempfile::TempDir, tempfile::TempDir),
+            db: LocalDb,
+            index: SearchIndex,
+            events: FixtureEvents,
+        }
+
+        /// The fixture execution, resolved, packed and indexed, still hot.
+        async fn packed(name: &str) -> Fixture {
+            let db_dir = tempfile::tempdir().unwrap();
+            let index_dir = tempfile::tempdir().unwrap();
+            let db = LocalDb::open_migrated_for_test(db_dir.path().join("search.db"))
+                .await
+                .unwrap();
+            let events = seed_fixture_execution(&db, name).await;
+            resolve_fixture_issue(&db, 1).await;
+            publish_for_test(&db, "exec-1").await;
+            let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+            index.rebuild(&db).await.unwrap();
+            Fixture {
+                _dirs: (db_dir, index_dir),
+                db,
+                index,
+                events,
+            }
+        }
+
+        /// The event ids each query finds, in query order.
+        fn found(index: &SearchIndex) -> Vec<Vec<String>> {
+            ["task", "restored", "second"]
+                .into_iter()
+                .map(|query| {
+                    let filters = SearchFilters {
+                        content_types: Some(vec!["event".to_string()]),
+                        ..Default::default()
+                    };
+                    let mut ids: Vec<String> = index
+                        .search(query, Some(filters))
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| hit.id)
+                        .collect();
+                    ids.sort();
+                    ids
+                })
+                .collect()
+        }
+
+        async fn hot_events(db: &LocalDb) -> i64 {
+            db.query_one("SELECT COUNT(*) FROM events", (), |row| row.i64(0))
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_upsert_for_an_archived_event_keeps_its_document() {
+            let fixture = packed("search-upsert").await;
+            let before = found(&fixture.index);
+            assert_eq!(before[0], vec![fixture.events.plain.clone()]);
+
+            archive_for_test(&fixture.db).await;
+            assert_eq!(hot_events(&fixture.db).await, 0);
+            // A pending upsert for the event, as the insert trigger queues one,
+            // now meets no hot row.
+            fixture
+                .db
+                .execute(
+                    "INSERT INTO search_outbox(id, source_table, source_id, content_type, op,
+                                               status, created_at)
+                     VALUES ('late-upsert', 'events', ?1, 'event', 'upsert', 'pending', 1)",
+                    (fixture.events.plain.clone(),),
+                )
+                .await
+                .unwrap();
+            assert!(fixture.index.apply_pending(&fixture.db).await.unwrap() >= 1);
+
+            assert_eq!(found(&fixture.index), before);
+        }
+
+        #[tokio::test]
+        async fn a_rebuild_indexes_archived_events_from_their_packs() {
+            let fixture = packed("search-rebuild").await;
+            let before = found(&fixture.index);
+            assert_eq!(
+                before,
+                vec![
+                    vec![fixture.events.plain.clone()],
+                    vec![fixture.events.restored.clone()],
+                    vec![fixture.events.second_run.clone()],
+                ]
+            );
+
+            // Marked but not yet drained: the hot rows are still there, and the
+            // pack alone answers for them, so nothing is indexed twice.
+            fixture
+                .db
+                .execute_script("UPDATE history_tier SET evicted_at = 5")
+                .await
+                .unwrap();
+            fixture.db.mark_history_evicted();
+            fixture.index.rebuild(&fixture.db).await.unwrap();
+            assert_eq!(found(&fixture.index), before);
+
+            archive_for_test(&fixture.db).await;
+            assert_eq!(hot_events(&fixture.db).await, 0);
+            fixture.index.rebuild(&fixture.db).await.unwrap();
+            assert_eq!(found(&fixture.index), before);
+        }
+
+        #[tokio::test]
+        async fn a_rebuild_that_cannot_read_a_pack_fails_before_deleting() {
+            let fixture = packed("search-offline").await;
+            archive_for_test(&fixture.db).await;
+            fixture.index.rebuild(&fixture.db).await.unwrap();
+            let before = found(&fixture.index);
+            assert_eq!(before[0], vec![fixture.events.plain.clone()]);
+
+            fixture
+                .db
+                .execute(
+                    "UPDATE history_tier SET content_hash = ?1",
+                    ("f".repeat(64),),
+                )
+                .await
+                .unwrap();
+            assert!(fixture.index.rebuild(&fixture.db).await.is_err());
+            assert_eq!(found(&fixture.index), before);
+        }
     }
 
     #[test]

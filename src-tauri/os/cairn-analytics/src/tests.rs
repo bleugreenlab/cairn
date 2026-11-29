@@ -4050,3 +4050,157 @@ fn point_cost(points: &[CostPoint], bucket_start: i64) -> &CostPoint {
         .find(|p| p.bucket_start == bucket_start)
         .unwrap_or_else(|| panic!("missing cost point @ {bucket_start}"))
 }
+
+// --- Archived history (cairn/7801) ---
+//
+// Once an execution is archived its events and tool invocations leave the hot
+// table, a page at a time after the scope is marked. The rollups are kept, so a
+// fold or a reconciliation must never re-derive an archived run from what is
+// left of it.
+
+use cairn_db::storage::history_pack::evict::{page, PackedWalk};
+use cairn_db::storage::history_pack::testing::{
+    archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution, ARCHIVE_NOW,
+};
+
+/// The history-pack fixture execution, resolved and packed, not yet archived.
+async fn packed_execution_db(name: &str) -> (tempfile::TempDir, LocalDb) {
+    let temp = tempdir().unwrap();
+    let db = LocalDb::open_migrated_for_test(temp.path().join(format!("{name}.db")))
+        .await
+        .unwrap();
+    seed_fixture_execution(&db, name).await;
+    resolve_fixture_issue(&db, 1).await;
+    publish_for_test(&db, "exec-1").await;
+    (temp, db)
+}
+
+/// The evictor's prove-and-mark pass alone: the scope is archived, its rows
+/// are all still hot, and the drain has not started.
+async fn mark_archived(db: &LocalDb) {
+    let mut walk = PackedWalk::default();
+    while !page(db, ARCHIVE_NOW, ARCHIVE_NOW - 30 * 86_400, &mut walk)
+        .await
+        .unwrap()
+        .done
+    {}
+    assert_eq!(walk.tally.marked, 1, "{:?}", walk.tally);
+}
+
+async fn texts(db: &LocalDb, sql: &str) -> Vec<String> {
+    db.query_all(sql, (), |row| row.text(0)).await.unwrap()
+}
+
+async fn token_rollup_rows(db: &LocalDb) -> Vec<String> {
+    texts(
+        db,
+        "SELECT id || '|' || input_tokens || '|' || output_tokens || '|' || billable_tokens
+                || '|' || token_event_count || '|' || exact_cost || '|' || exact_cost_count
+         FROM token_rollup ORDER BY id",
+    )
+    .await
+}
+
+async fn tool_hourly_rows(db: &LocalDb) -> Vec<String> {
+    texts(
+        db,
+        "SELECT bucket_start || '|' || verb || '|' || target_scheme || '|' || target_kind
+                || '|' || invocation_count || '|' || error_count
+                || '|' || duration_sum_s || '|' || duration_count
+         FROM tool_analytics_hourly ORDER BY 1",
+    )
+    .await
+}
+
+async fn tool_watermark(db: &LocalDb) -> Option<i64> {
+    db.query_opt_i64(
+        "SELECT processed_through FROM tool_invocation_runs WHERE run_id = 'run-1'",
+        (),
+    )
+    .await
+    .unwrap()
+}
+
+/// A run archived mid-drain keeps the rollup it had: a re-fold (a reopened
+/// historical backfill clears every watermark) neither re-derives it from the
+/// events the drain has not reached yet nor drops it once they are all gone.
+#[tokio::test]
+async fn an_archived_run_keeps_its_token_rollup_through_a_refold() {
+    let (_temp, db) = packed_execution_db("fold-archived").await;
+    queries::fold_token_rollup(&db).await.unwrap();
+    let before = token_rollup_rows(&db).await;
+    assert!(
+        before.iter().any(|row| row.contains("|7|11|")),
+        "the fixture's token event is folded: {before:?}"
+    );
+
+    mark_archived(&db).await;
+    // One drain page has taken the run's token-bearing event; the rest are hot.
+    db.execute("DELETE FROM events WHERE id = 'fold-archived-restored'", ())
+        .await
+        .unwrap();
+    refold(&db).await;
+    assert_eq!(token_rollup_rows(&db).await, before, "mid-drain re-fold");
+
+    archive_for_test(&db).await;
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM events", ())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    refold(&db).await;
+    assert_eq!(token_rollup_rows(&db).await, before, "drained re-fold");
+}
+
+/// Reconciliation leaves an archived run alone, whether the candidate read sees
+/// it as archived or the run is marked after being chosen: its watermark never
+/// moves back, no invocation is written into it, and `tool_analytics_hourly`,
+/// which has no delete trigger, is exactly what it was before the drain.
+#[tokio::test]
+async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
+    let (_temp, db) = packed_execution_db("tools-archived").await;
+    // The fixture's one invocation has no result linked, so it is a
+    // reconciliation candidate, and its run has already been processed.
+    db.execute(
+        "INSERT INTO tool_invocation_runs(run_id, processed_through, updated_at)
+         VALUES ('run-1', 13, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    let hourly = tool_hourly_rows(&db).await;
+    assert!(!hourly.is_empty(), "the invocation is counted hourly");
+
+    mark_archived(&db).await;
+    // The drain has taken the run's events; it keeps the invocations.
+    db.execute("DELETE FROM events WHERE run_id = 'run-1'", ())
+        .await
+        .unwrap();
+    let reconciled = queries::reconcile_tool_invocation_results(&db)
+        .await
+        .unwrap();
+    assert_eq!(reconciled.runs_processed, 0);
+    // Chosen before the mark: the write itself declines.
+    let raced = queries::backfill_tool_invocation_runs(&db, vec!["run-1".to_string()])
+        .await
+        .unwrap();
+    assert_eq!((raced.runs_processed, raced.rows_written), (0, 0));
+    assert_eq!(tool_watermark(&db).await, Some(13));
+    assert_eq!(tool_hourly_rows(&db).await, hourly);
+
+    archive_for_test(&db).await;
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM tool_invocations", ())
+            .await
+            .unwrap(),
+        Some(1),
+        "time composition still reads the archived run's tool spans"
+    );
+    queries::backfill_tool_invocations(&db).await.unwrap();
+    queries::reconcile_tool_invocation_results(&db)
+        .await
+        .unwrap();
+    assert_eq!(tool_watermark(&db).await, Some(13));
+    assert_eq!(tool_hourly_rows(&db).await, hourly);
+}

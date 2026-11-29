@@ -38,7 +38,7 @@
 //! cost to the inventory; rotation ends the ability to find what is left behind.
 //! The ordering is not a preference, it is forced.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,6 +70,11 @@ pub struct Inventory {
     /// handle it. Present even when nothing matched anywhere else: the point is
     /// that the operator learns what was *not* looked at.
     pub manual: Vec<(SinkKind, &'static str)>,
+    /// The turn of each affected packed event, by event id, read from the pack
+    /// while scanning it. Once a scope is archived its hot `events` row is
+    /// gone, and this is the only address left for the derived rows that hang
+    /// off the turn. An address like a locator, never content.
+    pub packed_turns: HashMap<String, String>,
 }
 
 impl Inventory {
@@ -192,7 +197,8 @@ pub async fn take_inventory_in(
     let (transcripts, segments) = scan_transcript_events(db, snapshot, secret).await?;
     records.extend(transcripts);
     records.extend(scan_archival_segments(db, snapshot, secret, segments).await?);
-    records.extend(scan_history_packs(db, snapshot, secret).await?);
+    let (packed, packed_turns) = scan_history_packs(db, snapshot, secret).await?;
+    records.extend(packed);
     for spec in SCANNED_TABLES {
         records.extend(scan_text_column(db, snapshot, secret, *spec).await?);
     }
@@ -207,7 +213,11 @@ pub async fn take_inventory_in(
         })
         .collect();
 
-    Ok(Inventory { records, manual })
+    Ok(Inventory {
+        records,
+        manual,
+        packed_turns,
+    })
 }
 
 /// A store that is one or more text columns of one table.
@@ -492,20 +502,22 @@ const PACK_PAGE_ROWS: i64 = 100;
 /// at a time, on the blocking pool. A pack the store cannot produce because it
 /// is offline or failing fails the inventory rather than reading as clean; a
 /// catalogued object the store no longer has is logged and passed over, since
-/// no reader can serve it either.
+/// no reader can serve it either. Also returns the turn of each affected event
+/// that has one; see [`Inventory::packed_turns`].
 async fn scan_history_packs(
     db: &LocalDb,
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
-) -> DbResult<Vec<AffectedRecord>> {
+) -> DbResult<(Vec<AffectedRecord>, HashMap<String, String>)> {
     // A team replica has no catalog of its own.
     if db.team_content_store().is_some() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let Some(store) = db.content_store().cloned() else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let mut out = Vec::new();
+    let mut turns = HashMap::new();
     let mut after = String::new();
     loop {
         let page: Vec<(String, String)> = db
@@ -547,20 +559,24 @@ async fn scan_history_packs(
                         "history pack {hash} of {scope_id} could not be scanned: {error}"
                     ))
                 })?;
+            let (found, found_turns) = found;
             out.extend(found);
+            turns.extend(found_turns);
         }
         after = last;
     }
-    Ok(out)
+    Ok((out, turns))
 }
 
 /// Every packed event carrying `secret`, counted over every string the row
-/// holds: the reconstructed `data`, and an unresolved row's stored form.
+/// holds: the reconstructed `data`, and an unresolved row's stored form. With
+/// each one's turn, by event id, when it has one.
 fn scan_pack(
     bytes: Vec<u8>,
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
-) -> Result<Vec<AffectedRecord>, cairn_db::storage::history_pack::PackError> {
+) -> Result<(Vec<AffectedRecord>, Vec<(String, String)>), cairn_db::storage::history_pack::PackError>
+{
     use cairn_db::storage::history_pack::{HistoryPack, Section};
     let pack = HistoryPack::open(bytes)?;
     let runs: Vec<String> = pack
@@ -570,6 +586,7 @@ fn scan_pack(
         .map(|run| run.id.clone())
         .collect();
     let mut out = Vec::new();
+    let mut turns = Vec::new();
     for run in runs {
         for row in pack.rows(Section::Events, &run) {
             let row = row?;
@@ -581,6 +598,9 @@ fn scan_pack(
                 continue;
             }
             if let Some(id) = row.get("id").and_then(serde_json::Value::as_str) {
+                if let Some(turn) = row.get("turn_id").and_then(serde_json::Value::as_str) {
+                    turns.push((id.to_string(), turn.to_string()));
+                }
                 out.push(AffectedRecord {
                     sink: SinkKind::HistoryPack,
                     locator: id.to_string(),
@@ -589,7 +609,7 @@ fn scan_pack(
             }
         }
     }
-    Ok(out)
+    Ok((out, turns))
 }
 
 fn count_in_json(
@@ -1006,6 +1026,80 @@ mod tests {
         quarantine().install_for(db.path(), QuarantineSet::from_entries(Vec::new()));
         assert!(!served.contains(VALUE), "withheld on a pack read");
         assert!(served.contains("incident-pack"), "{served}");
+    }
+
+    /// The search-outbox ops queued for `source_id`.
+    async fn outbox_ops(db: &LocalDb, source_id: &str) -> Vec<String> {
+        db.query_all(
+            "SELECT op FROM search_outbox WHERE source_id = ?1 ORDER BY created_at",
+            (source_id.to_string(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Once its scope is archived a leaked event lives only in its pack. The
+    /// inventory addresses its turn from the pack, and the rebuild drops that
+    /// turn's hot vector and has the index delete the event's document, since
+    /// an upsert with no hot row to re-read would keep it.
+    #[tokio::test]
+    async fn a_leak_found_only_in_a_pack_loses_its_turn_vector_and_search_document() {
+        use cairn_db::storage::history_pack::testing::{archive_for_test, resolve_fixture_issue};
+
+        let (registry, secret) = registry_with("packed-only-key", VALUE);
+        let snapshot = registry.snapshot();
+        let db = cairn_db::storage::migrated_test_db("remediation-packed-only.db").await;
+        let leaked = packed_leak(&db, "pko").await;
+        resolve_fixture_issue(&db, 1).await;
+        archive_for_test(&db).await;
+
+        let found = take_inventory_in(&db, &snapshot, &secret, &empty_roots())
+            .await
+            .unwrap();
+        let records: Vec<(SinkKind, &str)> = found
+            .records
+            .iter()
+            .map(|record| (record.sink, record.locator.as_str()))
+            .collect();
+        assert_eq!(records, [(SinkKind::HistoryPack, leaked.as_str())]);
+        assert_eq!(
+            found.packed_turns.get(&leaked).map(String::as_str),
+            Some("turn-1")
+        );
+
+        db.execute("DELETE FROM search_outbox", ()).await.unwrap();
+        let rebuilt = super::super::rebuild::rebuild_derived(&db, &found).await;
+        let vectors = db
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM turn_embeddings WHERE turn_id = 'turn-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vectors, Some(0), "the vector made from the credential");
+        assert_eq!(outbox_ops(&db, &leaked).await, ["delete"]);
+        assert_eq!(
+            rebuilt.sinks,
+            [SinkKind::Embedding.as_str(), SinkKind::SearchIndex.as_str()]
+        );
+    }
+
+    /// While the hot row remains, the hot record repairs the index by
+    /// re-reading it through the gate; its packed twin queues nothing more.
+    #[tokio::test]
+    async fn a_leak_still_hot_is_reindexed_not_deleted() {
+        let (registry, secret) = registry_with("packed-hot-key", VALUE);
+        let snapshot = registry.snapshot();
+        let db = cairn_db::storage::migrated_test_db("remediation-packed-hot.db").await;
+        let leaked = packed_leak(&db, "pkh").await;
+
+        let found = take_inventory_in(&db, &snapshot, &secret, &empty_roots())
+            .await
+            .unwrap();
+        db.execute("DELETE FROM search_outbox", ()).await.unwrap();
+        super::super::rebuild::rebuild_derived(&db, &found).await;
+        assert_eq!(outbox_ops(&db, &leaked).await, ["upsert"]);
     }
 
     #[tokio::test]
