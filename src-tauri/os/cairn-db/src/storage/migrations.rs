@@ -2870,14 +2870,10 @@ pub const TABLE_SCOPES: &[(&str, TableScope)] = &[
         TableScope::Private(PrivateReason::RunnerTransient),
     ),
     // The operator's trust in a checkout's library definitions on this
-    // install, and the authority they confirmed. One operator's decision about
-    // one machine's checkout, so never synced.
+    // install. One operator's decision about one machine's checkout, so never
+    // synced.
     (
         "project_library_trust",
-        TableScope::Private(PrivateReason::HostConfiguration),
-    ),
-    (
-        "project_library_confirmations",
         TableScope::Private(PrivateReason::HostConfiguration),
     ),
     // Work this runner granted to one of its own machines and has not yet seen

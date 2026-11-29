@@ -151,7 +151,7 @@ pub fn list_routes(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileRoute>>,
 }
 
 /// The project's own route definitions, each with its trust status: those in
-/// force and those skipped or awaiting the operator's confirmation.
+/// force and those skipped while the project is untrusted.
 pub fn list_project_routes(roots: &LibraryRoots) -> Result<Vec<Listed<FileRoute>>, String> {
     Ok(list_route_rows(roots)?
         .into_iter()

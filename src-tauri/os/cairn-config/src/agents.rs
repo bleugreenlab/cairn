@@ -558,7 +558,7 @@ mod tests {
             "shared",
             &agent_body("Workspace", "Read"),
         );
-        let project_file = write_item(
+        write_item(
             &project_root(&project_dir),
             LibraryKind::Agent,
             "shared",
@@ -570,29 +570,10 @@ mod tests {
             "workspace-only",
             &agent_body("Workspace Only", "Read"),
         );
-        let shared_tools = get_agent(
-            &LibraryRoots::workspace(&config_dir).with_project(project(
-                &project_dir,
-                "demo",
-                trusted(&[]),
-            )),
-            "shared",
-        )
-        .unwrap_err();
-        assert!(
-            shared_tools.contains("whose fence and tools the operator has not confirmed"),
-            "{shared_tools}"
-        );
-
-        let ConfigResult::Ok(defined) = load_agent_file(&project_file, Origin::Workspace) else {
-            panic!("the project agent parses");
-        };
-        let confirmed = defined.authority();
-        assert!(confirmed.contains_key("tools") && confirmed.contains_key("fence"));
         let roots = LibraryRoots::workspace(&config_dir).with_project(project(
             &project_dir,
             "demo",
-            trusted(&[(LibraryKind::Agent, "shared", confirmed)]),
+            crate::library::ProjectTrust::Trusted,
         ));
 
         let shared = get_agent(&roots, "shared").unwrap().unwrap();

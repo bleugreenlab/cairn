@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use crate::common::{
-    change_resource as change, config_dir, confirm_project_library, project_resource_fixture,
-    read_resource as read, register_project_library, resource_orchestrator_fixture,
-    trust_project_library, untrusted_refusal,
+    change_resource as change, config_dir, project_resource_fixture, read_resource as read,
+    register_project_library, resource_orchestrator_fixture, trust_project_library,
+    untrusted_refusal,
 };
 use serde_json::json;
 
@@ -249,7 +249,6 @@ async fn project_scoped_skill_create_read_patch_delete_roundtrip() {
     .await;
     assert!(created.contains("\"applied\""), "create: {created}");
     assert!(skill_md.exists(), "project skill file should exist");
-    confirm_project_library(&orch, "project-proj").await;
 
     // Read it back via the explicit project URI; the body is served inline and
     // package links must be project-scoped (no SKILL.md sub-resource).

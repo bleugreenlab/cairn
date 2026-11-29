@@ -1116,7 +1116,7 @@ mod tests {
             agent_markdown_with_prompt("Builder", "Builder-specific canon."),
         )
         .unwrap();
-        crate::config::trust_for_test(&test.orch.config_dir, &test.project_dir, "prj");
+        crate::config::trust_for_test(&test.project_dir, "prj");
         let memory = memory("role-memory", "project-1", "role memory");
         let target = ScopeTarget {
             scope: "role".to_string(),

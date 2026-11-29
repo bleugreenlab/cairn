@@ -762,9 +762,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // At most one row per job or thread, deleted with either by cascade.
     keep("placement_defaults", SMALL),
     keep("project_learned_requirements", SMALL),
-    // One row per trusted project, and one per confirmed definition in it.
+    // One row per trusted project.
     keep("project_library_trust", SMALL),
-    keep("project_library_confirmations", SMALL),
     keep("purpose_debts", SMALL),
     keep("ref_store_maintenance", SMALL),
     keep("resource_surfacings", SMALL),

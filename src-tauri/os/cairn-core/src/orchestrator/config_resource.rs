@@ -1477,7 +1477,7 @@ mod tests {
         dbs.insert_team_db_for_test(team_id, team.clone()).await;
         let services = Arc::new(TestServicesBuilder::new().build());
         let orch = OrchestratorBuilder::new(dbs, services, config_dir.clone()).build();
-        crate::config::trust_for_test(&config_dir, &project_dir, "TEAM");
+        crate::config::trust_for_test(&project_dir, "TEAM");
 
         // The resolver finds the workspace clone for the team project.
         assert_eq!(

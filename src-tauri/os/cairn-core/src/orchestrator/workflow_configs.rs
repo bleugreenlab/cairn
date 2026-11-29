@@ -481,7 +481,7 @@ mod tests {
         );
 
         let orch = orch_with_project(&config_dir, &project_dir).await;
-        crate::config::trust_for_test(&config_dir, &project_dir, "PROJ");
+        crate::config::trust_for_test(&project_dir, "PROJ");
 
         // Both scopes aggregate.
         let all = orch.list_workflow_configs(None, None).unwrap();

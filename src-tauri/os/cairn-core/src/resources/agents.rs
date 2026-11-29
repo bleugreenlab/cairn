@@ -4,7 +4,7 @@
 //! contextual collection lists every agent the resolver sees across the
 //! current project, the workspace and installed packs, each with the layer it
 //! resolves from and what it shadows; a project definition that is skipped
-//! (untrusted or unconfirmed) is listed with why. An explicit project
+//! (the project is untrusted) is listed with why. An explicit project
 //! collection is project-only.
 
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
@@ -89,7 +89,7 @@ pub(crate) async fn read_agent(
     ) {
         Ok(resolved) => resolved,
         Err(error) if error.is_not_found() => return not_found(agent_id, explicit_project),
-        // Untrusted, unconfirmed, colliding or unreadable: the refusal names
+        // Untrusted, colliding or unreadable: the refusal names
         // the definition and what the operator does about it.
         Err(error) => return format!("{error}\n"),
     };

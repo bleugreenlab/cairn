@@ -221,10 +221,6 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "the operator's trust in this checkout's library definitions on this install; a destination's operator decides for themselves, so an imported project starts untrusted",
     ),
     (
-        "project_library_confirmations",
-        "the authority this install's operator confirmed for the checkout's definitions; like the trust it belongs to, a decision the destination's operator makes again",
-    ),
-    (
         "page_calls",
         "an audit trail of what this install's viewers opened and what their open page frames read; it describes the viewers, not the project, and pages themselves export as artifacts",
     ),

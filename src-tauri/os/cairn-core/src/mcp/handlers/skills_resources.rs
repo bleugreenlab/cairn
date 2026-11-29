@@ -573,7 +573,7 @@ mod tests {
         std::fs::create_dir_all(config_dir.join("skills")).unwrap();
         write_skill(&config_dir.join("skills"), "shared", "Workspace Version");
         write_project_skill(&project_dir, "shared", "Project Version");
-        crate::config::trust_for_test(&config_dir, &project_dir, "cairn");
+        crate::config::trust_for_test(&project_dir, "cairn");
 
         let rendered = render(&config_dir, Some(&project_dir));
         // Project version wins and links project-scoped.

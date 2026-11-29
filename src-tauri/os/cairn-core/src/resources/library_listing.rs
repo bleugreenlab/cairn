@@ -127,7 +127,7 @@ pub(crate) fn render_collection<T>(
             out.push_str(&row_line(kind, row, project_key, links, &describe));
         }
         out.push_str(&format!(
-            "\nA project definition takes effect once the operator trusts the project and confirms its authority in {}. A name two packs define is refused until a local definition stands in front or one pack's item is removed.\n\n",
+            "\nA project definition takes effect once the operator trusts the project in {}. A name two packs define is refused until a local definition stands in front or one pack's item is removed.\n\n",
             library::TRUST_SETTINGS_PLACE
         ));
     }

@@ -1,6 +1,6 @@
 //! The authority projection of every library kind, field by field: a change to
-//! each field the projection takes changes the digest a confirmation binds,
-//! and a change to prose does not.
+//! each field the projection takes changes what the operator is shown the
+//! definition grants, and a change to prose does not.
 //!
 //! Which fields are taken is decided in each kind's `LibraryItem::authority`,
 //! which names every field of the definition type so that a new field does not
@@ -14,9 +14,13 @@ use super::project_definitions;
 
 type Files = Vec<(&'static str, String)>;
 
-/// The digest of `name`'s authority when the project holds `files` under its
+/// `name`'s authority projection when the project holds `files` under its
 /// `.cairn/`, or why it could not be read.
-fn digest(kind: LibraryKind, name: &str, files: &Files) -> Result<String, String> {
+fn authority(
+    kind: LibraryKind,
+    name: &str,
+    files: &Files,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -36,8 +40,8 @@ fn digest(kind: LibraryKind, name: &str, files: &Files) -> Result<String, String
         .find(|definition| definition.kind == kind && definition.name == name)
         .ok_or_else(|| format!("{kind} {name} is not listed"))?;
     definition
-        .digest
-        .ok_or_else(|| definition.error.unwrap_or_else(|| "no digest".into()))
+        .authority
+        .ok_or_else(|| definition.error.unwrap_or_else(|| "no authority".into()))
 }
 
 /// `base` with `path`'s text edited by replacing `from` with `to`.
@@ -70,32 +74,32 @@ struct Table {
 }
 
 fn check(table: Table) {
-    let base = digest(table.kind, table.name, &table.base)
+    let base = authority(table.kind, table.name, &table.base)
         .unwrap_or_else(|error| panic!("{} base does not load: {error}", table.kind));
     for (field, files) in &table.authority {
-        let changed = digest(table.kind, table.name, files).unwrap_or_else(|error| {
+        let changed = authority(table.kind, table.name, files).unwrap_or_else(|error| {
             panic!("{} {field} variant does not load: {error}", table.kind)
         });
         assert_ne!(
             changed, base,
-            "{} {field} is authority, so changing it must change the digest",
+            "{} {field} is authority, so changing it must change the projection",
             table.kind
         );
     }
     for (field, files) in &table.prose {
-        let changed = digest(table.kind, table.name, files).unwrap_or_else(|error| {
+        let changed = authority(table.kind, table.name, files).unwrap_or_else(|error| {
             panic!("{} {field} variant does not load: {error}", table.kind)
         });
         assert_eq!(
             changed, base,
-            "{} {field} is prose, so changing it must not change the digest",
+            "{} {field} is prose, so changing it must not change the projection",
             table.kind
         );
     }
 }
 
 #[test]
-fn agent_authority_fields_change_the_digest_and_prose_does_not() {
+fn agent_authority_fields_change_the_projection_and_prose_does_not() {
     const P: &str = "agents/helper.md";
     let base: Files = vec![(
         P,
@@ -125,7 +129,7 @@ fn agent_authority_fields_change_the_digest_and_prose_does_not() {
 }
 
 #[test]
-fn skill_authority_fields_change_the_digest_and_prose_does_not() {
+fn skill_authority_fields_change_the_projection_and_prose_does_not() {
     const P: &str = "skills/s/SKILL.md";
     let base: Files = vec![(P, "---\nname: s\ndescription: d\n---\n\nBody.\n".into())];
     check(Table {
@@ -163,7 +167,7 @@ fn skill_authority_fields_change_the_digest_and_prose_does_not() {
 }
 
 #[test]
-fn response_authority_fields_change_the_digest_and_prose_does_not() {
+fn response_authority_fields_change_the_projection_and_prose_does_not() {
     const P: &str = "responses/r.md";
     let base: Files = vec![(P, "---\nname: R\ndescription: d\n---\nSay hello.\n".into())];
     let add = |line: &str| {
@@ -195,7 +199,7 @@ fn response_authority_fields_change_the_digest_and_prose_does_not() {
 }
 
 #[test]
-fn route_authority_fields_change_the_digest_and_prose_does_not() {
+fn route_authority_fields_change_the_projection_and_prose_does_not() {
     const P: &str = "routes/r.yaml";
     let base: Files = vec![(
         P,
@@ -247,7 +251,7 @@ fn route_authority_fields_change_the_digest_and_prose_does_not() {
 }
 
 #[test]
-fn recipe_authority_fields_change_the_digest_and_prose_does_not() {
+fn recipe_authority_fields_change_the_projection_and_prose_does_not() {
     const P: &str = "recipes/r.yaml";
     let base: Files = vec![(
         P,
@@ -303,7 +307,7 @@ fn recipe_authority_fields_change_the_digest_and_prose_does_not() {
 }
 
 #[test]
-fn workflow_authority_fields_change_the_digest_and_prose_does_not() {
+fn workflow_authority_fields_change_the_projection_and_prose_does_not() {
     const M: &str = "workflows/w/workflow.yaml";
     const S: &str = "workflows/w/main.ts";
     let base: Files = vec![

@@ -356,7 +356,7 @@ pub(crate) use cairn_config::slugify_resource_segment;
 
 /// What every bare name of every library kind resolves to across `roots`:
 /// the origin in force, or the collision that refuses it. A project row that
-/// is skipped or unconfirmed is left out, since it is in force for nothing.
+/// is skipped as untrusted is left out, since it is in force for nothing.
 pub(crate) fn library_index(
     roots: &library::LibraryRoots,
 ) -> std::collections::BTreeMap<
@@ -396,30 +396,27 @@ pub(crate) fn library_index(
     index
 }
 
-/// One definition in a project's `.cairn/`, as the operator reviews it before
-/// trusting the project or confirming the definition's authority.
+/// One definition in a project's `.cairn/`, as the operator sees it beside the
+/// project's trust.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDefinition {
     pub kind: library::LibraryKind,
     pub name: String,
-    /// The definition's authority projection as it stands, or `None` when the
-    /// file does not parse (and so cannot be confirmed).
+    /// What the definition grants as it stands (tools, hooks, scripts, model
+    /// selection), or `None` when the file does not parse.
     pub authority: Option<serde_json::Map<String, serde_json::Value>>,
-    /// SHA-256 of `authority`'s canonical JSON: what a confirmation binds.
-    pub digest: Option<String>,
     /// Why the file did not parse.
     pub error: Option<String>,
-    /// Whether the definition is in force, skipped as untrusted, or waiting on
-    /// a confirmation of the named fields.
+    /// Whether the definition is in force, skipped as untrusted, or refused
+    /// for a pack collision.
     pub status: &'static str,
-    pub unconfirmed_fields: Vec<String>,
 }
 
 /// Every definition the project in `roots` holds, of every kind, whatever its
 /// trust: the list the operator reviews.
 pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefinition> {
-    use library::{LibraryItem, LibraryKind, ListedStatus};
+    use library::{LibraryItem, LibraryKind};
     fn rows<T: LibraryItem>(
         kind: LibraryKind,
         listed: Result<Vec<library::Listed<T>>, String>,
@@ -436,14 +433,9 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
                 ProjectDefinition {
                     kind,
                     name: row.name,
-                    digest: authority.as_ref().map(library::authority_digest),
                     authority,
                     error,
                     status: row.status.as_str(),
-                    unconfirmed_fields: match row.status {
-                        ListedStatus::Unconfirmed { fields } => fields,
-                        _ => Vec::new(),
-                    },
                 }
             })
             .collect()
@@ -464,33 +456,22 @@ pub fn project_definitions(roots: &library::LibraryRoots) -> Vec<ProjectDefiniti
     all
 }
 
-/// Roots for tests about layering rather than trust: the project trusted, and
-/// every definition it holds today confirmed exactly as it stands.
+/// Roots for tests about layering rather than trust: the project trusted.
 #[cfg(test)]
 pub(crate) fn trusted_roots(config_dir: &Path, project: &Path) -> library::LibraryRoots {
-    use library::ProjectTrust;
-    let layer = library::test_support::project(project, "demo", ProjectTrust::Untrusted);
-    let roots = library::LibraryRoots::workspace(config_dir).with_project(layer);
-    let confirmed = project_definitions(&roots)
-        .into_iter()
-        .filter_map(|definition| Some(((definition.kind, definition.name), definition.authority?)))
-        .collect();
     library::LibraryRoots::workspace(config_dir).with_project(library::test_support::project(
         project,
         "demo",
-        ProjectTrust::Trusted { confirmed },
+        library::ProjectTrust::Trusted,
     ))
 }
 
 /// Record in the runner's trust registry that the project checked out at
-/// `project` is trusted with every definition it holds now confirmed, for tests
-/// that exercise layering through the orchestrator rather than trust itself.
-/// Call it after writing the definitions.
+/// `project` is trusted, for tests that exercise layering through the
+/// orchestrator rather than trust itself.
 #[cfg(test)]
-pub(crate) fn trust_for_test(config_dir: &Path, project: &Path, key: &str) {
-    if let Some(layer) = trusted_roots(config_dir, project).project {
-        library::trust::set(project, key, layer.trust);
-    }
+pub(crate) fn trust_for_test(project: &Path, key: &str) {
+    library::trust::set(project, key, library::ProjectTrust::Trusted);
 }
 
 #[cfg(test)]

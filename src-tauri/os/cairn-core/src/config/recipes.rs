@@ -90,7 +90,7 @@ impl LibraryItem for FileRecipe {
         } = recipe;
 
         // Loading a recipe file mints fresh node ids, so nodes are named by
-        // their place in the file, which is what a confirmation can bind.
+        // their place in the file, which stays the same across loads.
         let label: std::collections::HashMap<&str, String> = nodes
             .iter()
             .enumerate()

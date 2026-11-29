@@ -118,7 +118,7 @@ pub(crate) async fn read_recipe(
     ) {
         Ok(resolved) => resolved,
         Err(error) if error.is_not_found() => return not_found(recipe_id, explicit_project),
-        // Untrusted, unconfirmed, colliding or unreadable: the refusal names
+        // Untrusted, colliding or unreadable: the refusal names
         // the definition and what the operator does about it.
         Err(error) => return format!("{error}\n"),
     };

@@ -87,21 +87,15 @@ impl Fixture {
     }
 }
 
-fn trusted_with(name: &str, tools: &str) -> ProjectTrust {
-    let mut projection = Map::new();
-    projection.insert("tools".into(), json!(tools));
-    trusted(&[(KIND, name, projection)])
-}
-
 #[test]
 fn the_nearest_layer_wins_and_names_what_it_shadows() {
     let f = Fixture::new();
     f.pack("core", "build", "pack|Read");
     write_item(&f.workspace, KIND, "build", "mine|Read");
     write_item(&project_root(&f.project), KIND, "build", "repo|Read");
-    let trust = trusted_with("build", "Read");
+    let trust = ProjectTrust::Trusted;
 
-    let resolved = f.resolve(trust.clone(), "build").unwrap();
+    let resolved = f.resolve(trust, "build").unwrap();
     assert_eq!(resolved.item.prose, "repo");
     assert_eq!(resolved.origin, Origin::Project { key: "demo".into() });
     assert_eq!(
@@ -110,7 +104,7 @@ fn the_nearest_layer_wins_and_names_what_it_shadows() {
     );
 
     std::fs::remove_file(project_root(&f.project).join("agents/build.md")).unwrap();
-    let resolved = f.resolve(trust.clone(), "build").unwrap();
+    let resolved = f.resolve(trust, "build").unwrap();
     assert_eq!(resolved.origin, Origin::Workspace);
     assert_eq!(resolved.shadows, vec![Origin::Pack { id: "core".into() }]);
 
@@ -137,7 +131,7 @@ fn an_untrusted_project_is_skipped_and_a_name_only_it_defines_is_named() {
     let error = f.resolve(ProjectTrust::Untrusted, "deploy").unwrap_err();
     assert_eq!(
         error.to_string(),
-        "agent `deploy` is defined only in project demo (.cairn/agents/deploy.md), which has not been trusted on this install. The operator trusts it in Settings → Project → Library definitions."
+        "agent `deploy` is defined only in project demo (.cairn/agents/deploy.md), which has not been trusted on this install. The operator trusts it in Settings → Project."
     );
 
     let listed = f
@@ -160,51 +154,32 @@ fn an_untrusted_project_is_skipped_and_a_name_only_it_defines_is_named() {
 }
 
 #[test]
-fn changed_authority_fails_closed_without_falling_back() {
+fn a_trusted_projects_definition_is_in_force_whatever_authority_it_carries() {
     let f = Fixture::new();
     f.pack("core", "review", "pack|Read");
     write_item(&f.workspace, KIND, "review", "mine|Read");
-    write_item(&project_root(&f.project), KIND, "review", "repo v2|Read");
+    write_item(&project_root(&f.project), KIND, "review", "repo|Read");
 
-    // Prose changed after confirmation: still in force.
-    let resolved = f.resolve(trusted_with("review", "Read"), "review").unwrap();
-    assert_eq!(resolved.item.prose, "repo v2");
+    let resolved = f.resolve(ProjectTrust::Trusted, "review").unwrap();
+    assert_eq!(resolved.item.prose, "repo");
 
-    // A tool grant changed: refused, and neither lower layer stands in.
+    // A later change to an authority field takes effect with nothing asked.
     write_item(&project_root(&f.project), KIND, "review", "repo v2|Bash");
-    let error = f
-        .resolve(trusted_with("review", "Read"), "review")
-        .unwrap_err();
-    assert!(
-        matches!(&error, ResolveError::Unconfirmed { fields, previously_confirmed: true, .. } if fields == &["tools".to_string()])
-    );
-    assert_eq!(
-        error.to_string(),
-        "agent `review` resolves to project demo's .cairn/agents/review.md, whose tools changed since the operator confirmed them. It is not used, and nothing is used in its place, until the operator confirms the change in Settings → Project → Library definitions."
-    );
+    let resolved = f.resolve(ProjectTrust::Trusted, "review").unwrap();
+    assert_eq!(resolved.item.tools, "Bash");
+    assert_eq!(resolved.origin, Origin::Project { key: "demo".into() });
+
+    // So does a new definition carrying authority.
+    write_item(&project_root(&f.project), KIND, "fresh", "p|Bash");
+    assert!(f.resolve(ProjectTrust::Trusted, "fresh").is_ok());
     let listed = f
-        .roots(trusted_with("review", "Read"))
+        .roots(ProjectTrust::Trusted)
         .list(KIND, enumerate)
         .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].origin_label(), "@, authority unconfirmed: tools");
-
-    // Confirming the new content puts it in force.
-    let resolved = f.resolve(trusted_with("review", "Bash"), "review").unwrap();
-    assert_eq!(resolved.item.tools, "Bash");
-
-    // A definition with no authority needs no confirmation at all.
-    write_item(&project_root(&f.project), KIND, "notes", "just prose");
-    assert!(f.resolve(trusted(&[]), "notes").is_ok());
-    // ...but a new one carrying authority does.
-    write_item(&project_root(&f.project), KIND, "fresh", "p|Bash");
-    assert!(matches!(
-        f.resolve(trusted(&[]), "fresh"),
-        Err(ResolveError::Unconfirmed {
-            previously_confirmed: false,
-            ..
-        })
-    ));
+    assert!(
+        listed.iter().all(|row| row.status.is_active()),
+        "{listed:?}"
+    );
 }
 
 #[test]
@@ -321,7 +296,7 @@ fn the_registry_supplies_trust_and_an_unknown_path_is_untrusted() {
     let unknown = LibraryRoots::at(&f.workspace, Some(&f.project));
     assert_eq!(unknown.project.unwrap().trust, ProjectTrust::Untrusted);
 
-    trust::set(&f.project, "demo", trusted(&[]));
+    trust::set(&f.project, "demo", ProjectTrust::Trusted);
     let known = LibraryRoots::at(&f.workspace, Some(&f.project));
     assert!(known.project.as_ref().unwrap().trust.is_trusted());
     assert_eq!(known.project.unwrap().key, "demo");

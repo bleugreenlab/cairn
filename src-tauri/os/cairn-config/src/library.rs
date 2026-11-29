@@ -4,8 +4,8 @@
 //! siblings) resolves through the one algorithm here, over three layers:
 //!
 //! 1. the project's `.cairn/<kind>/`, only once the operator has trusted the
-//!    project, and only for definitions whose authority-carrying fields the
-//!    operator has confirmed;
+//!    project; from then on every definition there is in force as it stands,
+//!    whatever authority it carries;
 //! 2. the workspace's `<config_dir>/<kind>/`;
 //! 3. installed packs, read where they are installed
 //!    (`<config_dir>/packs/<id>/<kind>/`).
@@ -207,57 +207,30 @@ pub fn pack_item_uri(pack: &str, kind: LibraryKind, name: &str) -> String {
 
 /// What a definition carries that grants authority: tools, permissions,
 /// hooks, executable scripts, model and account selection. Prose (prompts,
-/// descriptions, templates, references) is deliberately excluded, so a
-/// changed prompt in a trusted project applies with no prompt while a changed
-/// tool grant waits for the operator.
+/// descriptions, templates, references) is deliberately excluded. Nothing
+/// gates on it: it is what the operator is shown a project's definitions
+/// grant when deciding whether to trust the project.
 pub trait LibraryItem {
     /// The item's canonical id (the name a layer stores it under).
     fn library_id(&self) -> &str;
     /// Each authority-carrying field that is set, by its definition-file key.
-    /// Empty when the definition carries no authority, which needs no
-    /// confirmation.
+    /// Empty when the definition carries no authority.
     fn authority(&self) -> Map<String, Value>;
 }
 
-/// The SHA-256 of a projection's canonical JSON.
-pub fn authority_digest(projection: &Map<String, Value>) -> String {
-    let canonical = pack::canonical_json(Value::Object(projection.clone()));
-    pack::sha256_bytes(&serde_json::to_vec(&canonical).expect("JSON values always serialize"))
-}
-
-/// The fields whose values differ between what the operator confirmed and
-/// what the definition says now (absent counts as a value).
-pub fn changed_fields(
-    confirmed: Option<&Map<String, Value>>,
-    current: &Map<String, Value>,
-) -> Vec<String> {
-    let empty = Map::new();
-    let confirmed = confirmed.unwrap_or(&empty);
-    let keys: BTreeSet<&String> = confirmed.keys().chain(current.keys()).collect();
-    keys.into_iter()
-        .filter(|key| {
-            confirmed.get(*key).map(|v| pack::canonical_json(v.clone()))
-                != current.get(*key).map(|v| pack::canonical_json(v.clone()))
-        })
-        .cloned()
-        .collect()
-}
-
-/// Whether the operator has trusted a project, and which authority they have
-/// confirmed for its definitions.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// Whether the operator has trusted a project's library definitions. Trust is
+/// the only gate: a trusted project's definitions are in force as they stand,
+/// including later changes to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectTrust {
     #[default]
     Untrusted,
-    Trusted {
-        /// The authority projection the operator confirmed, per definition.
-        confirmed: BTreeMap<(LibraryKind, String), Map<String, Value>>,
-    },
+    Trusted,
 }
 
 impl ProjectTrust {
     pub fn is_trusted(&self) -> bool {
-        matches!(self, ProjectTrust::Trusted { .. })
+        matches!(self, ProjectTrust::Trusted)
     }
 }
 
@@ -303,9 +276,6 @@ pub enum ListedStatus {
     Active,
     /// A project definition skipped because the project is not trusted.
     Untrusted,
-    /// A trusted project's definition whose authority the operator has not
-    /// confirmed in its current form. The name resolves to nothing.
-    Unconfirmed { fields: Vec<String> },
     /// Defined by several installed packs and nowhere locally. The name
     /// resolves to nothing.
     Collision { packs: Vec<String> },
@@ -321,7 +291,6 @@ impl ListedStatus {
         match self {
             ListedStatus::Active => "active",
             ListedStatus::Untrusted => "untrusted",
-            ListedStatus::Unconfirmed { .. } => "unconfirmed",
             ListedStatus::Collision { .. } => "collision",
         }
     }
@@ -351,11 +320,6 @@ pub fn origin_label(origin: &Origin, shadows: &[Origin], status: &ListedStatus) 
                 .join(", ")
         ),
         ListedStatus::Untrusted => format!("{}, untrusted: skipped", origin.label()),
-        ListedStatus::Unconfirmed { fields } => format!(
-            "{}, authority unconfirmed: {}",
-            origin.label(),
-            fields.join(", ")
-        ),
         ListedStatus::Collision { packs } => format!(
             "refused: defined by {}",
             packs
@@ -420,15 +384,6 @@ pub enum ResolveError {
         project: String,
         path: String,
     },
-    Unconfirmed {
-        kind: LibraryKind,
-        name: String,
-        project: String,
-        path: String,
-        fields: Vec<String>,
-        /// Whether the operator ever confirmed this definition.
-        previously_confirmed: bool,
-    },
     Removed {
         kind: LibraryKind,
         pack: String,
@@ -467,8 +422,9 @@ fn count_word(n: usize) -> String {
     }
 }
 
-/// Where the operator grants and confirms project trust.
-pub const TRUST_SETTINGS_PLACE: &str = "Settings → Project → Library definitions";
+/// Where the operator trusts a project's library: the top of that project's
+/// own settings page.
+pub const TRUST_SETTINGS_PLACE: &str = "Settings → Project";
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -501,27 +457,6 @@ impl fmt::Display for ResolveError {
                 f,
                 "{kind} `{name}` is defined only in project {project} ({path}), which has not been trusted on this install. The operator trusts it in {TRUST_SETTINGS_PLACE}."
             ),
-            ResolveError::Unconfirmed {
-                kind,
-                name,
-                project,
-                path,
-                fields,
-                previously_confirmed,
-            } => {
-                let what = if *previously_confirmed {
-                    format!(
-                        "whose {} changed since the operator confirmed them",
-                        and_list(fields)
-                    )
-                } else {
-                    format!("whose {} the operator has not confirmed", and_list(fields))
-                };
-                write!(
-                    f,
-                    "{kind} `{name}` resolves to project {project}'s {path}, {what}. It is not used, and nothing is used in its place, until the operator confirms the change in {TRUST_SETTINGS_PLACE}."
-                )
-            }
             ResolveError::Removed { kind, pack, name } => write!(
                 f,
                 "{} was removed from pack {pack}; restore it from the Library.",
@@ -655,37 +590,9 @@ impl LibraryRoots {
             .replace('\\', "/")
     }
 
-    /// Check a trusted project's definition against what the operator
-    /// confirmed: the fields in question, and whether it was ever confirmed.
-    fn unconfirmed_fields<T: LibraryItem>(
-        &self,
-        kind: LibraryKind,
-        item: &T,
-    ) -> Option<(Vec<String>, bool)> {
-        let ProjectTrust::Trusted { confirmed } = &self.project.as_ref()?.trust else {
-            return None;
-        };
-        let current = item.authority();
-        if current.is_empty() {
-            return None;
-        }
-        let recorded = confirmed.get(&(kind, item.library_id().to_string()));
-        let fields = changed_fields(recorded, &current);
-        (!fields.is_empty()).then_some((fields, recorded.is_some()))
-    }
-
     /// The project's trust gate for one of its definitions: refused by name
-    /// while the project is untrusted, and while a trusted project's
-    /// definition carries authority the operator has not confirmed as it
-    /// stands. `item` is `None` for a definition that does not parse, which
-    /// only the trust half applies to. `path` is the definition's file.
-    fn project_gate<T: LibraryItem>(
-        &self,
-        kind: LibraryKind,
-        name: &str,
-        path: &Path,
-        item: Option<&T>,
-    ) -> Result<(), ResolveError> {
+    /// while the project is untrusted. `path` is the definition's file.
+    fn project_gate(&self, kind: LibraryKind, name: &str, path: &Path) -> Result<(), ResolveError> {
         let Some(project) = &self.project else {
             return Ok(());
         };
@@ -696,18 +603,6 @@ impl LibraryRoots {
                 project: project.key.clone(),
                 path: self.project_relative(path),
             });
-        }
-        if let Some(item) = item {
-            if let Some((fields, previously_confirmed)) = self.unconfirmed_fields(kind, item) {
-                return Err(ResolveError::Unconfirmed {
-                    kind,
-                    name: item.library_id().to_string(),
-                    project: project.key.clone(),
-                    path: self.project_relative(path),
-                    fields,
-                    previously_confirmed,
-                });
-            }
         }
         Ok(())
     }
@@ -723,12 +618,12 @@ impl LibraryRoots {
     ) -> Option<ResolveError> {
         let root = self.project.as_ref()?.path.join(PROJECT_CONFIG_DIR);
         let name = item.library_id();
-        self.project_gate(kind, name, &root.join(kind.item_rel_path(name)), Some(item))
+        self.project_gate(kind, name, &root.join(kind.item_rel_path(name)))
             .err()
     }
 
     /// Resolve `name` in one layer only: the project (behind its trust gate,
-    /// so an untrusted or unconfirmed definition is refused by name), the
+    /// so an untrusted project's definition is refused by name), the
     /// workspace, or one pack. For a caller that asserted where the item
     /// lives, such as `cairn://p/<key>/agents/<name>`.
     pub fn resolve_in<T: LibraryItem>(
@@ -801,7 +696,7 @@ impl LibraryRoots {
                 let entry = load(&dir, name, &origin).ok_or_else(not_found)?;
                 if gated {
                     let path = entry_path(&entry, &dir, kind, name);
-                    self.project_gate(kind, name, &path, entry_item(&entry))?;
+                    self.project_gate(kind, name, &path)?;
                 }
                 into(origin, entry)
             }
@@ -864,7 +759,7 @@ impl LibraryRoots {
         if let (Some(dir), Some(origin)) = (self.project_dir(kind), self.project_origin()) {
             if let Some(entry) = load(&dir, name, &origin) {
                 let path = entry_path(&entry, &dir, kind, name);
-                match self.project_gate(kind, name, &path, entry_item(&entry)) {
+                match self.project_gate(kind, name, &path) {
                     Ok(()) => found = Some((origin, entry)),
                     // An untrusted project is skipped: a nearer-first miss
                     // falls through to the workspace and packs, and is
@@ -997,20 +892,6 @@ impl LibraryRoots {
                         status: ListedStatus::Untrusted,
                     });
                 } else {
-                    let unconfirmed = match &entry {
-                        ConfigResult::Ok(item) => self.unconfirmed_fields(kind, item),
-                        ConfigResult::Err { .. } => None,
-                    };
-                    if let Some((fields, _)) = unconfirmed {
-                        rows.push(Listed {
-                            name: name.clone(),
-                            entry,
-                            origin: origin.clone(),
-                            shadows: Vec::new(),
-                            status: ListedStatus::Unconfirmed { fields },
-                        });
-                        continue;
-                    }
                     in_force = Some((origin.clone(), entry));
                 }
             }
@@ -1058,13 +939,6 @@ impl LibraryRoots {
     }
 }
 
-fn entry_item<T>(entry: &ConfigResult<T>) -> Option<&T> {
-    match entry {
-        ConfigResult::Ok(item) => Some(item),
-        ConfigResult::Err { .. } => None,
-    }
-}
-
 /// The file an entry was loaded from, for messages.
 fn entry_path<T>(entry: &ConfigResult<T>, dir: &Path, kind: LibraryKind, name: &str) -> PathBuf {
     match entry {
@@ -1100,8 +974,8 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
 /// The operator's trust decisions, keyed by project checkout path.
 ///
 /// cairn-core is the only writer: it loads every project's record at startup
-/// and rewrites a project's entry in the same call that grants, confirms or
-/// revokes trust, or that creates, repoints or deletes the project, so a
+/// and rewrites a project's entry in the same call that grants or revokes
+/// trust, or that creates, repoints or deletes the project, so a
 /// revocation is in force at the next resolution. A path with no entry
 /// resolves as untrusted.
 pub mod trust {
@@ -1251,16 +1125,6 @@ pub mod test_support {
             .collect();
         pack::lock::write_lock(&cairn_platform::services::RealFileSystem, workspace, &lock)
             .unwrap();
-    }
-
-    /// Trust with exactly these confirmations.
-    pub fn trusted(confirmed: &[(LibraryKind, &str, Map<String, Value>)]) -> ProjectTrust {
-        ProjectTrust::Trusted {
-            confirmed: confirmed
-                .iter()
-                .map(|(kind, name, projection)| ((*kind, name.to_string()), projection.clone()))
-                .collect(),
-        }
     }
 
     pub fn project(path: &Path, key: &str, trust: ProjectTrust) -> ProjectLayer {

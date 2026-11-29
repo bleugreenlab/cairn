@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::agents::resolve_agent;
+use crate::config::library::LibraryKind;
 use crate::config::library::{test_support, ResolveError};
+use crate::config::recipes::resolve_recipe;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -89,62 +91,34 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn a_definition_takes_effect_only_once_trusted_and_confirmed_and_asks_again_after_an_authority_edit(
-) {
+async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too() {
     let fx = fixture().await;
     fx.write_agent("Read", "Help.");
     refresh(&fx.dbs, None).await.unwrap();
 
     // An agent-created or freshly cloned project is untrusted.
     assert!(matches!(fx.resolve(), Err(ResolveError::Untrusted { .. })));
-    assert!(!fx.status().await.trusted);
+    let untrusted = fx.status().await;
+    assert!(!untrusted.trusted);
+    assert_eq!(untrusted.definitions[0].status, "untrusted");
 
-    // Trusted, but a definition carrying authority waits for confirmation.
+    // One act: the definition, tool grant and all, is in force.
     let trusted = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
         .unwrap();
     assert!(trusted.trusted);
-    assert!(matches!(
-        fx.resolve(),
-        Err(ResolveError::Unconfirmed { .. })
-    ));
-    let definition = &trusted.definitions[0];
-    assert_eq!(definition.status, "unconfirmed");
-
-    // Confirmed as shown, it resolves from the project.
-    let confirmed = confirm(
-        &fx.dbs,
-        &fx.workspace,
-        PROJECT,
-        &[Confirmation {
-            kind: LibraryKind::Agent,
-            name: "helper".to_string(),
-            digest: definition.digest.clone().unwrap(),
-        }],
-        &operator(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(confirmed.definitions[0].status, "active");
+    assert_eq!(trusted.definitions[0].status, "active");
+    assert!(trusted.definitions[0]
+        .authority
+        .as_ref()
+        .is_some_and(|authority| authority.contains_key("tools")));
     assert!(fx.resolve().unwrap().origin.is_project());
 
-    // Prose changes apply with no new confirmation.
-    fx.write_agent("Read", "Help, more kindly.");
-    assert!(fx.resolve().unwrap().origin.is_project());
-
-    // A widened tool grant asks again, naming the field.
+    // A widened tool grant takes effect without asking.
     fx.write_agent("Read, Bash", "Help, more kindly.");
-    match fx.resolve() {
-        Err(ResolveError::Unconfirmed {
-            fields,
-            previously_confirmed,
-            ..
-        }) => {
-            assert_eq!(fields, vec!["tools".to_string()]);
-            assert!(previously_confirmed);
-        }
-        other => panic!("expected an unconfirmed refusal, got {other:?}"),
-    }
+    let resolved = fx.resolve().unwrap();
+    assert!(resolved.origin.is_project());
+    assert!(resolved.item.prompt.contains("more kindly"));
 
     // Revocation takes effect at the next resolution.
     revoke(&fx.dbs, &fx.workspace, PROJECT, &operator())
@@ -154,72 +128,64 @@ async fn a_definition_takes_effect_only_once_trusted_and_confirmed_and_asks_agai
 
     let journal = fx.journal().await;
     let mutations: Vec<&str> = journal.iter().map(|(m, _, _)| m.as_str()).collect();
-    assert_eq!(mutations, ["create", "update", "delete"]);
+    assert_eq!(mutations, ["create", "delete"]);
     assert!(journal
         .iter()
         .all(|(_, _, actor)| actor.as_deref().is_some_and(|a| a.contains("desk-1"))));
-    assert!(
-        journal[1].1.contains("agent helper (") && journal[1].1.contains("tools; sha256 "),
-        "{journal:?}"
+}
+
+/// The shape rs/autoresearch hit: a project recipe that pins `models` on its
+/// agent node, written while the project was untrusted.
+#[tokio::test]
+async fn a_recipe_pinning_models_resolves_once_its_project_is_trusted() {
+    let fx = fixture().await;
+    test_support::write_item(
+        &test_support::project_root(&fx.repo),
+        LibraryKind::Recipe,
+        "autoresearch",
+        "cairnVersion: 1\nname: Autoresearch\ndescription: One experiment.\ntrigger: manual\nnodes:\n- id: trigger-1\n  type: trigger\n  name: Trigger\n  position: 240@90\n  config:\n    triggerType: manual\n    scope: issue\n- id: builder-1\n  type: agent\n  name: Builder\n  position: 240@260\n  config:\n    agent: build\n    models: [claude/sonnet]\nedges:\n- from: trigger-1@control-out\n  to: builder-1@control-in\n  type: control\n",
     );
+    refresh(&fx.dbs, None).await.unwrap();
+    let roots = || LibraryRoots::at(&fx.workspace, Some(&fx.repo));
+
+    let refusal = resolve_recipe(&roots(), "autoresearch").unwrap_err();
+    assert!(
+        matches!(refusal, ResolveError::Untrusted { .. }),
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.to_string().contains(library::TRUST_SETTINGS_PLACE),
+        "{refusal}"
+    );
+
+    let trusted = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+        .await
+        .unwrap();
+    let listed = trusted
+        .definitions
+        .iter()
+        .find(|definition| definition.name == "autoresearch")
+        .unwrap();
+    assert_eq!(listed.status, "active");
+    assert!(
+        serde_json::to_string(&listed.authority)
+            .unwrap()
+            .contains("claude/sonnet"),
+        "the models pin is shown among what the recipe grants: {listed:?}"
+    );
+
+    let resolved = resolve_recipe(&roots(), "autoresearch").unwrap();
+    assert!(resolved.origin.is_project());
+    assert_eq!(resolved.item.recipe.name, "Autoresearch");
 }
 
 #[tokio::test]
-async fn a_confirmation_of_a_projection_that_has_since_changed_is_refused() {
+async fn repointing_a_project_clears_its_trust_and_journals_both_paths() {
     let fx = fixture().await;
     fx.write_agent("Read", "Help.");
-    let reviewed = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
+    trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
-        .unwrap()
-        .definitions[0]
-        .digest
-        .clone()
         .unwrap();
-    fx.write_agent("Read, Bash", "Help.");
-    let error = confirm(
-        &fx.dbs,
-        &fx.workspace,
-        PROJECT,
-        &[Confirmation {
-            kind: LibraryKind::Agent,
-            name: "helper".to_string(),
-            digest: reviewed,
-        }],
-        &operator(),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("changed since it was reviewed"), "{error}");
-    assert!(matches!(
-        fx.resolve(),
-        Err(ResolveError::Unconfirmed { .. })
-    ));
-}
-
-#[tokio::test]
-async fn repointing_a_project_clears_its_trust_and_every_confirmation_and_journals_both_paths() {
-    let fx = fixture().await;
-    fx.write_agent("Read", "Help.");
-    let digest = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
-        .await
-        .unwrap()
-        .definitions[0]
-        .digest
-        .clone()
-        .unwrap();
-    confirm(
-        &fx.dbs,
-        &fx.workspace,
-        PROJECT,
-        &[Confirmation {
-            kind: LibraryKind::Agent,
-            name: "helper".to_string(),
-            digest,
-        }],
-        &operator(),
-    )
-    .await
-    .unwrap();
     assert!(fx.resolve().is_ok());
 
     // The same definitions at a new checkout are not the checkout the

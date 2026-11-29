@@ -3,17 +3,16 @@
 //! A project's `.cairn/` can define agents, recipes, skills, responses, routes
 //! and workflows that shadow the workspace's and the packs'. Those files arrive
 //! with a clone or a merge, so the resolver skips them until the operator trusts
-//! the project (`cairn_config::library`), and even then takes a definition only
-//! once the operator has confirmed the authority it carries: its authority
-//! projection (tool grants, hooks, scripts, model selection), bound by digest.
-//! Prose is not part of the projection, so a reworded prompt applies at once
-//! while a widened tool grant waits.
+//! the project (`cairn_config::library`). Trust is the only gate: once the
+//! project is trusted, every definition in its `.cairn/` takes effect as it
+//! stands, and later changes to them, tool grants, hooks, skill scripts and
+//! model selection included, take effect without asking.
 //!
 //! Trust is recorded here, in the private database, for one checkout: the path
 //! the project had when it was trusted. When the project's checkout moves, the
-//! trust and every confirmation are cleared and the clear is journaled with both
-//! paths. Every act is the operator's (the runner commands check the caller's
-//! credentials) and is journaled in `authorization_events`.
+//! trust is cleared and the clear is journaled with both paths. Every act is
+//! the operator's (the runner commands check the caller's credentials) and is
+//! journaled in `authorization_events`.
 //!
 //! The resolver reads trust synchronously from the in-memory registry in
 //! `cairn_config::library::trust`; [`refresh`] rebuilds that registry from the
@@ -25,10 +24,9 @@ use std::path::{Path, PathBuf};
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::identity::PrincipalRef;
 use cairn_common::ids;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::Serialize;
 
-use crate::config::library::{self, LibraryKind, LibraryRoots, ProjectLayer, ProjectTrust};
+use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
 use crate::config::{project_definitions, ProjectDefinition};
 use crate::db::DbState;
 use crate::storage::{LocalDb, RowExt};
@@ -41,19 +39,6 @@ pub struct TrustRecord {
     /// The checkout that was trusted.
     pub project_path: String,
     pub trusted_at_ms: i64,
-    /// The authority projection confirmed per definition. A stored row whose
-    /// digest does not match its projection is left out, so it confirms nothing.
-    pub confirmed: BTreeMap<(LibraryKind, String), Map<String, Value>>,
-}
-
-/// A definition the operator confirms, by the digest of the projection they
-/// were shown.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Confirmation {
-    pub kind: LibraryKind,
-    pub name: String,
-    pub digest: String,
 }
 
 /// What the trust panel shows for one project.
@@ -88,67 +73,23 @@ fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
-/// Every stored trust record, with its confirmations.
+/// Every stored trust record.
 pub async fn load_all(db: &LocalDb) -> Result<Vec<TrustRecord>, String> {
-    let trusts = db
-        .query_all(
-            "SELECT project_id, project_key, project_path, trusted_at_ms
-               FROM project_library_trust",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?)),
-        )
-        .await
-        .map_err(|error| format!("load project library trust: {error}"))?;
-    let confirmations = db
-        .query_all(
-            "SELECT project_id, kind, name, authority_json, authority_digest
-               FROM project_library_confirmations",
-            (),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    row.text(1)?,
-                    row.text(2)?,
-                    row.text(3)?,
-                    row.text(4)?,
-                ))
-            },
-        )
-        .await
-        .map_err(|error| format!("load project library confirmations: {error}"))?;
-    let mut records: BTreeMap<String, TrustRecord> = trusts
-        .into_iter()
-        .map(|(project_id, project_key, project_path, trusted_at_ms)| {
-            (
-                project_id.clone(),
-                TrustRecord {
-                    project_id,
-                    project_key,
-                    project_path,
-                    trusted_at_ms,
-                    confirmed: BTreeMap::new(),
-                },
-            )
-        })
-        .collect();
-    for (project_id, kind, name, authority_json, digest) in confirmations {
-        let (Some(record), Some(kind)) = (records.get_mut(&project_id), LibraryKind::parse(&kind))
-        else {
-            continue;
-        };
-        let Ok(Value::Object(authority)) = serde_json::from_str::<Value>(&authority_json) else {
-            continue;
-        };
-        if library::authority_digest(&authority) != digest {
-            log::warn!(
-                "ignoring the confirmation of {kind} {name} in {}: its stored digest does not match its projection",
-                record.project_key
-            );
-            continue;
-        }
-        record.confirmed.insert((kind, name), authority);
-    }
-    Ok(records.into_values().collect())
+    db.query_all(
+        "SELECT project_id, project_key, project_path, trusted_at_ms
+           FROM project_library_trust",
+        (),
+        |row| {
+            Ok(TrustRecord {
+                project_id: row.text(0)?,
+                project_key: row.text(1)?,
+                project_path: row.text(2)?,
+                trusted_at_ms: row.i64(3)?,
+            })
+        },
+    )
+    .await
+    .map_err(|error| format!("load project library trust: {error}"))
 }
 
 async fn load(db: &LocalDb, project_id: &str) -> Result<Option<TrustRecord>, String> {
@@ -159,12 +100,6 @@ async fn load(db: &LocalDb, project_id: &str) -> Result<Option<TrustRecord>, Str
 }
 
 async fn delete_rows(db: &LocalDb, project_id: &str) -> Result<(), String> {
-    db.execute(
-        "DELETE FROM project_library_confirmations WHERE project_id = ?1",
-        (project_id,),
-    )
-    .await
-    .map_err(|error| format!("clear project library confirmations: {error}"))?;
     db.execute(
         "DELETE FROM project_library_trust WHERE project_id = ?1",
         (project_id,),
@@ -239,16 +174,14 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
                 delete_rows(db, &record.project_id).await?;
                 let summary = match &moved {
                     Some(path) => format!(
-                        "cleared the library trust of {} and its {} confirmation(s): its checkout moved from {} to {}",
+                        "cleared the library trust of {}: its checkout moved from {} to {}",
                         record.project_key,
-                        record.confirmed.len(),
                         record.project_path,
                         path
                     ),
                     None => format!(
-                        "cleared the library trust of {} and its {} confirmation(s): the project no longer has a checkout here (it was at {})",
+                        "cleared the library trust of {}: the project no longer has a checkout here (it was at {})",
                         record.project_key,
-                        record.confirmed.len(),
                         record.project_path
                     ),
                 };
@@ -277,12 +210,7 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
     for record in trusted {
         entries.insert(
             PathBuf::from(&record.project_path),
-            (
-                record.project_key,
-                ProjectTrust::Trusted {
-                    confirmed: record.confirmed,
-                },
-            ),
+            (record.project_key, ProjectTrust::Trusted),
         );
     }
     let source = format!("{:p}", std::sync::Arc::as_ptr(&dbs.local));
@@ -313,9 +241,7 @@ fn roots_for(
     record: Option<&TrustRecord>,
 ) -> LibraryRoots {
     let trust = match record {
-        Some(record) if same_path(&record.project_path, path) => ProjectTrust::Trusted {
-            confirmed: record.confirmed.clone(),
-        },
+        Some(record) if same_path(&record.project_path, path) => ProjectTrust::Trusted,
         _ => ProjectTrust::Untrusted,
     };
     LibraryRoots::workspace(config_dir).with_project(ProjectLayer {
@@ -354,8 +280,8 @@ pub async fn status(
     })
 }
 
-/// The operator trusts the project's checkout. Its definitions that carry no
-/// authority take effect at once; the rest wait for [`confirm`]. Trusting an
+/// The operator trusts the project's checkout. Every definition in it takes
+/// effect at once, and so does every later change to them. Trusting an
 /// already-trusted project changes nothing.
 pub async fn trust(
     dbs: &DbState,
@@ -401,116 +327,8 @@ pub async fn trust(
     status(dbs, config_dir, project_id).await
 }
 
-/// The operator confirms the authority of the named definitions, each as the
-/// digest they were shown. A definition whose projection has changed since is
-/// refused, so a confirmation never covers authority the operator did not see.
-/// All or nothing: one refusal confirms none.
-pub async fn confirm(
-    dbs: &DbState,
-    config_dir: &Path,
-    project_id: &str,
-    items: &[Confirmation],
-    operator: &PrincipalRef,
-) -> Result<ProjectLibraryStatus, String> {
-    let current = status(dbs, config_dir, project_id).await?;
-    if !current.trusted {
-        return Err(format!(
-            "{} is not trusted; trust the project before confirming its definitions",
-            current.project_key
-        ));
-    }
-    let mut accepted = Vec::new();
-    for item in items {
-        let definition = current
-            .definitions
-            .iter()
-            .find(|definition| definition.kind == item.kind && definition.name == item.name)
-            .ok_or_else(|| {
-                format!(
-                    "{} has no {} definition named {}",
-                    current.project_key, item.kind, item.name
-                )
-            })?;
-        let (Some(authority), Some(digest)) = (&definition.authority, &definition.digest) else {
-            return Err(format!(
-                "{} {} does not parse, so its authority cannot be confirmed: {}",
-                item.kind,
-                item.name,
-                definition.error.as_deref().unwrap_or("unreadable")
-            ));
-        };
-        if *digest != item.digest {
-            return Err(format!(
-                "{} {} changed since it was reviewed; review its authority again before confirming",
-                item.kind, item.name
-            ));
-        }
-        accepted.push((item, authority.clone(), digest.clone()));
-    }
-    let by = principal_json(operator)?;
-    let at = now_ms();
-    for (item, authority, digest) in &accepted {
-        let authority_json = serde_json::to_string(&crate::config::pack::canonical_json(
-            Value::Object(authority.clone()),
-        ))
-        .map_err(|error| error.to_string())?;
-        dbs.local
-            .execute(
-                "INSERT INTO project_library_confirmations
-                      (project_id, kind, name, authority_json, authority_digest,
-                       confirmed_by_json, confirmed_at_ms)
-                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(project_id, kind, name) DO UPDATE SET
-                      authority_json = excluded.authority_json,
-                      authority_digest = excluded.authority_digest,
-                      confirmed_by_json = excluded.confirmed_by_json,
-                      confirmed_at_ms = excluded.confirmed_at_ms",
-                (
-                    project_id,
-                    item.kind.as_str(),
-                    item.name.as_str(),
-                    authority_json.as_str(),
-                    digest.as_str(),
-                    by.as_str(),
-                    at,
-                ),
-            )
-            .await
-            .map_err(|error| format!("record a confirmation: {error}"))?;
-    }
-    if !accepted.is_empty() {
-        let listed: Vec<String> = accepted
-            .iter()
-            .map(|(item, authority, digest)| {
-                let fields: Vec<&str> = authority.keys().map(String::as_str).collect();
-                format!(
-                    "{} {} ({}; sha256 {})",
-                    item.kind,
-                    item.name,
-                    fields.join(", "),
-                    &digest[..digest.len().min(12)]
-                )
-            })
-            .collect();
-        crate::authorization::journal_project_library_act(
-            &dbs.local,
-            project_id,
-            AuthorityMutation::Update,
-            format!(
-                "confirmed the authority of {} in {}",
-                listed.join(", "),
-                current.project_key
-            ),
-            Some(operator.clone()),
-        )
-        .await;
-    }
-    refresh(dbs, Some(operator)).await?;
-    status(dbs, config_dir, project_id).await
-}
-
-/// The operator withdraws trust from the project, and with it every
-/// confirmation. Takes effect at the next resolution.
+/// The operator withdraws trust from the project. Takes effect at the next
+/// resolution.
 pub async fn revoke(
     dbs: &DbState,
     config_dir: &Path,
@@ -524,10 +342,8 @@ pub async fn revoke(
             project_id,
             AuthorityMutation::Delete,
             format!(
-                "revoked the library trust of {} at {} and its {} confirmation(s)",
-                record.project_key,
-                record.project_path,
-                record.confirmed.len()
+                "revoked the library trust of {} at {}",
+                record.project_key, record.project_path
             ),
             Some(operator.clone()),
         )

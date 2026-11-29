@@ -186,7 +186,7 @@ fn package_code_hash(dir: &Path) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     let files = match cairn_platform::services::guarded_tree_files(dir) {
         Ok(files) => files,
-        // An unreadable package never matches a confirmation.
+        // An unreadable package is shown as such rather than as no code.
         Err(error) => return format!("unreadable: {error}"),
     };
     for file in files {
@@ -484,10 +484,10 @@ fn load_workflow_dir(dir_path: &Path, origin: Origin) -> ConfigResult<FileWorkfl
         .script
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_SCRIPT.to_string());
-    // The entry must be a file of this package. The confirmed authority of a
-    // workflow is the hash of its package directory, and execution uploads the
-    // entry's directory, so an entry outside the package (an absolute path, a
-    // `..` escape, or a symlink out) would run bytes no confirmation covered.
+    // The entry must be a file of this package. Execution uploads the entry's
+    // directory, so an entry outside the package (an absolute path, a `..`
+    // escape, or a symlink out) would run bytes that are not the definition
+    // at all.
     if script.contains('/') || script.contains('\\') || script.contains("..") {
         return ConfigResult::Err {
             path: manifest_path,
@@ -540,8 +540,8 @@ mod tests {
     use cairn_config::library::{LibraryRoots, Origin};
     use tempfile::tempdir;
 
-    /// An entry outside the package would run bytes the confirmed package hash
-    /// never covered, so the loader refuses it however it is spelled.
+    /// An entry outside the package would run bytes that are not the package's,
+    /// so the loader refuses it however it is spelled.
     #[test]
     fn a_script_entry_outside_the_package_is_refused() {
         let temp = tempdir().unwrap();

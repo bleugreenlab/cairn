@@ -104,13 +104,9 @@ pub(super) const CHANNEL_KEY_ADDRESSED: &[KeyAddressedSpec] = &[
         table: "discord_surface",
         sweep_where_sql: "project_key = ?1",
     },
-    // The operator's trust in the project's library definitions, confirmations
-    // first. Trust is per checkout on this install, so a deleted or moved
-    // project carries none of it along.
-    KeyAddressedSpec {
-        table: "project_library_confirmations",
-        sweep_where_sql: "project_id IN (SELECT project_id FROM project_library_trust WHERE lower(project_key) = ?1)",
-    },
+    // The operator's trust in the project's library definitions. Trust is per
+    // checkout on this install, so a deleted or moved project carries none of
+    // it along.
     KeyAddressedSpec {
         table: "project_library_trust",
         sweep_where_sql: "lower(project_key) = ?1",

@@ -1595,43 +1595,13 @@ pub async fn register_project_library(orch: &Orchestrator) {
         .unwrap();
 }
 
-/// The operator trusts the project's library definitions, as Settings →
-/// Project → Library definitions does. Definitions carrying authority still
-/// wait on [`confirm_project_library`].
+/// The operator trusts the project's library definitions, as the trust control
+/// at the top of Settings → Project does. Every definition takes effect at once.
 pub async fn trust_project_library(orch: &Orchestrator, project_id: &str) {
     cairn_core::projects::library_trust::trust(
         &orch.db,
         &orch.config_dir,
         project_id,
-        &library_operator(),
-    )
-    .await
-    .unwrap();
-}
-
-/// The operator confirms the authority of every definition the trusted
-/// project holds, as each stands now.
-pub async fn confirm_project_library(orch: &Orchestrator, project_id: &str) {
-    use cairn_core::projects::library_trust::{confirm, status, Confirmation};
-    let current = status(&orch.db, &orch.config_dir, project_id)
-        .await
-        .unwrap();
-    let items: Vec<Confirmation> = current
-        .definitions
-        .into_iter()
-        .filter_map(|definition| {
-            Some(Confirmation {
-                kind: definition.kind,
-                name: definition.name,
-                digest: definition.digest?,
-            })
-        })
-        .collect();
-    confirm(
-        &orch.db,
-        &orch.config_dir,
-        project_id,
-        &items,
         &library_operator(),
     )
     .await

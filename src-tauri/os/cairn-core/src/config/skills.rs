@@ -132,7 +132,7 @@ impl LibraryItem for FileSkill {
             let hash = match cairn_packs::hash_tree(&scripts) {
                 Ok(cairn_packs::ContentHash::Present(hash)) => hash,
                 Ok(cairn_packs::ContentHash::Missing) => String::new(),
-                // An unreadable tree never matches a confirmation.
+                // An unreadable tree is shown as such rather than as no scripts.
                 Err(error) => format!("unreadable: {error}"),
             };
             fields.insert("scripts".into(), json!(hash));
@@ -1124,12 +1124,11 @@ mod tests {
         commit_all(&project, "seed legacy skill");
 
         // Resolving the skill migrates legacy.md -> legacy/SKILL.md and commits it.
-        // It carries no authority, so trusting the project is enough.
         let roots = LibraryRoots::workspace(&config_dir).with_project(
             cairn_config::library::test_support::project(
                 &project,
                 "demo",
-                cairn_config::library::test_support::trusted(&[]),
+                cairn_config::library::ProjectTrust::Trusted,
             ),
         );
         let skill = get_skill(&roots, "legacy").unwrap().unwrap();

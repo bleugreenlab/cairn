@@ -229,7 +229,11 @@ mod tests {
     const VALID: &str = "---\nname: Workspace\ndescription: valid\n---\nPrompt";
 
     fn trusted_roots(config: &Path, project_dir: &Path) -> LibraryRoots {
-        LibraryRoots::workspace(config).with_project(project(project_dir, "demo", trusted(&[])))
+        LibraryRoots::workspace(config).with_project(project(
+            project_dir,
+            "demo",
+            cairn_config::library::ProjectTrust::Trusted,
+        ))
     }
 
     #[test]

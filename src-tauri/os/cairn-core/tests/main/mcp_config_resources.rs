@@ -10,9 +10,9 @@ use crate::common;
 use std::sync::Arc;
 
 use crate::common::{
-    change_resource as change, config_dir, confirm_project_library, orchestrator,
-    project_resource_fixture, read_resource as read, register_project_library,
-    resource_orchestrator_fixture, trust_project_library, untrusted_refusal,
+    change_resource as change, config_dir, orchestrator, project_resource_fixture,
+    read_resource as read, register_project_library, resource_orchestrator_fixture,
+    trust_project_library, untrusted_refusal,
 };
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -112,7 +112,6 @@ async fn recipe_project_scope_roundtrip_and_guard() {
     assert!(created.contains("\"applied\""), "create: {created}");
     let file = repo.join(".cairn/recipes/deploy-flow.yaml");
     assert!(file.exists(), "project recipe file should exist");
-    confirm_project_library(&orch, "project-proj").await;
 
     let item = read(&orch, "cairn://p/proj/recipes/deploy-flow").await;
     assert!(item.contains("Origin: @"), "read: {item}");
@@ -324,20 +323,14 @@ async fn agent_project_scope_create_read_roundtrip() {
         repo.join(".cairn/agents/builder-helper.md").exists(),
         "project agent file"
     );
-    // Tools are authority: in a trusted project the new agent still waits on
-    // the operator's confirmation, and the create says so.
-    assert!(
-        created.contains("Not in force: ")
-            && created.contains("whose tools the operator has not confirmed"),
-        "create: {created}"
-    );
-    confirm_project_library(&orch, "project-proj").await;
+    // In a trusted project a new agent is in force at once, tool grant and all.
+    assert!(!created.contains("Not in force"), "create: {created}");
 
     let item = read(&orch, "cairn://p/proj/agents/builder-helper").await;
     assert!(item.contains("Origin: @"), "read: {item}");
     assert!(item.contains("- tools: Read"), "read: {item}");
 
-    // Rewording is not authority: the agent stays in force with no note.
+    // Rewording keeps it in force with no note.
     let reworded = change(
         &orch,
         json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "prompt": "p, carefully" } }]),
@@ -346,20 +339,16 @@ async fn agent_project_scope_create_read_roundtrip() {
     assert!(reworded.contains("\"applied\""), "reword: {reworded}");
     assert!(!reworded.contains("Not in force"), "reword: {reworded}");
 
-    // Widening a confirmed grant writes, and says the change needs the
-    // operator's re-confirmation before it is used.
+    // Widening the grant in a trusted project takes effect without asking.
     let widened = change(
         &orch,
         json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "tools": ["Read", "Bash"] } }]),
     )
     .await;
     assert!(widened.contains("\"applied\""), "widen: {widened}");
-    assert!(
-        widened.contains("Not in force: ")
-            && widened.contains("whose tools changed since the operator confirmed them")
-            && widened.contains(cairn_core::config::library::TRUST_SETTINGS_PLACE),
-        "widen: {widened}"
-    );
+    assert!(!widened.contains("Not in force"), "widen: {widened}");
+    let item = read(&orch, "cairn://p/proj/agents/builder-helper").await;
+    assert!(item.contains("Bash"), "read: {item}");
 }
 
 #[tokio::test]
