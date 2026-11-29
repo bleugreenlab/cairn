@@ -29,60 +29,22 @@ use serde_json::{Map, Value};
 use crate::pack::{self, PackItemKind};
 use crate::ConfigResult;
 
-/// The library kinds that resolve by bare name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LibraryKind {
-    Agent,
-    Recipe,
-    Skill,
-    Response,
-    Route,
-    Workflow,
+/// The library kinds that resolve by bare name. The vocabulary is the
+/// cairn:// grammar's, since a kind's plural is the `<kind>` segment of a pack
+/// item address; what a kind means on disk is added here.
+pub use cairn_uri::LibraryKind;
+
+/// What a library kind means to the layers and to packs.
+pub trait LibraryKindLayout {
+    /// The pack manifest's word for this kind.
+    fn pack_kind(self) -> PackItemKind;
+    /// Where a definition named `name` lives inside a layer, for messages that
+    /// tell someone which file to write.
+    fn item_rel_path(self, name: &str) -> String;
 }
 
-impl LibraryKind {
-    pub const ALL: [LibraryKind; 6] = [
-        LibraryKind::Agent,
-        LibraryKind::Recipe,
-        LibraryKind::Skill,
-        LibraryKind::Response,
-        LibraryKind::Route,
-        LibraryKind::Workflow,
-    ];
-
-    /// The directory a layer keeps this kind in, which is also the plural
-    /// segment of its URIs.
-    pub fn dir(self) -> &'static str {
-        match self {
-            LibraryKind::Agent => "agents",
-            LibraryKind::Recipe => "recipes",
-            LibraryKind::Skill => "skills",
-            LibraryKind::Response => "responses",
-            LibraryKind::Route => "routes",
-            LibraryKind::Workflow => "workflows",
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LibraryKind::Agent => "agent",
-            LibraryKind::Recipe => "recipe",
-            LibraryKind::Skill => "skill",
-            LibraryKind::Response => "response",
-            LibraryKind::Route => "route",
-            LibraryKind::Workflow => "workflow",
-        }
-    }
-
-    /// A kind by its singular (`agent`) or plural (`agents`) name.
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == value || kind.dir() == value)
-    }
-
-    pub fn pack_kind(self) -> PackItemKind {
+impl LibraryKindLayout for LibraryKind {
+    fn pack_kind(self) -> PackItemKind {
         match self {
             LibraryKind::Agent => PackItemKind::Agent,
             LibraryKind::Recipe => PackItemKind::Recipe,
@@ -93,13 +55,7 @@ impl LibraryKind {
         }
     }
 
-    pub fn from_pack_kind(kind: PackItemKind) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.pack_kind() == kind)
-    }
-
-    /// Where a definition named `name` lives inside a layer, for messages that
-    /// tell someone which file to write.
-    pub fn item_rel_path(self, name: &str) -> String {
+    fn item_rel_path(self, name: &str) -> String {
         match self {
             LibraryKind::Agent | LibraryKind::Response => format!("{}/{name}.md", self.dir()),
             LibraryKind::Recipe | LibraryKind::Route => format!("{}/{name}.yaml", self.dir()),
@@ -109,10 +65,10 @@ impl LibraryKind {
     }
 }
 
-impl fmt::Display for LibraryKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+/// The library kind a pack manifest kind is, when it is one (an MCP server,
+/// service, provider or credential is not).
+pub fn library_kind_of(kind: PackItemKind) -> Option<LibraryKind> {
+    LibraryKind::ALL.into_iter().find(|k| k.pack_kind() == kind)
 }
 
 /// Which layer a definition was read from.
@@ -207,30 +163,32 @@ const PACK_ADDRESS_PREFIX: &str = "cairn://packs/";
 
 impl LibraryRef {
     /// Read a reference to a `kind` item: a bare name, or
-    /// `cairn://packs/<pack>/<kind>/<name>`. A pack address naming another
-    /// kind is refused, since it can only be a mistake.
+    /// `cairn://packs/<pack>/<kind>/<name>`, read by the cairn:// grammar. A
+    /// pack address naming another kind is refused, since it can only be a
+    /// mistake.
     pub fn parse(kind: LibraryKind, value: &str) -> Result<Self, String> {
-        let Some(rest) = value.strip_prefix(PACK_ADDRESS_PREFIX) else {
+        if !value.starts_with(PACK_ADDRESS_PREFIX) {
             return Ok(LibraryRef::Bare(value.to_string()));
-        };
-        let shape = || {
-            format!(
-                "`{value}` is not a pack item address; the form is cairn://packs/<pack>/{}/<name>",
-                kind.dir()
-            )
-        };
-        match rest.split('/').collect::<Vec<_>>().as_slice() {
-            [pack, plural, name] if !pack.is_empty() && !name.is_empty() => {
-                match LibraryKind::ALL.into_iter().find(|k| k.dir() == *plural) {
-                    Some(named) if named == kind => Ok(LibraryRef::Pack {
-                        pack: pack.to_string(),
-                        name: name.to_string(),
-                    }),
-                    Some(named) => Err(format!("`{value}` names a {named}, not a {kind}")),
-                    None => Err(shape()),
+        }
+        match cairn_uri::parse_uri(value) {
+            Some(cairn_uri::CairnResource::PackItem {
+                pack_id,
+                item_kind,
+                name,
+            }) => {
+                if item_kind == kind {
+                    Ok(LibraryRef::Pack {
+                        pack: pack_id,
+                        name,
+                    })
+                } else {
+                    Err(format!("`{value}` names a {item_kind}, not a {kind}"))
                 }
             }
-            _ => Err(shape()),
+            _ => Err(format!(
+                "`{value}` is not a pack item address; the form is cairn://packs/<pack>/{}/<name>",
+                kind.dir()
+            )),
         }
     }
 
@@ -244,7 +202,7 @@ impl LibraryRef {
 
 /// `cairn://packs/<pack>/<kind>/<name>`: one pack's own version of an item.
 pub fn pack_item_uri(pack: &str, kind: LibraryKind, name: &str) -> String {
-    format!("{PACK_ADDRESS_PREFIX}{pack}/{}/{name}", kind.dir())
+    cairn_uri::build_pack_item_uri(pack, kind, name)
 }
 
 /// What a definition carries that grants authority: tools, permissions,
@@ -1132,9 +1090,7 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
             removed: lock
                 .removed
                 .iter()
-                .filter_map(|item| {
-                    LibraryKind::from_pack_kind(item.kind).map(|kind| (kind, item.id.clone()))
-                })
+                .filter_map(|item| library_kind_of(item.kind).map(|kind| (kind, item.id.clone())))
                 .collect(),
             id: lock.id,
         })

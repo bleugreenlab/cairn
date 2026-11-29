@@ -8,6 +8,8 @@
 //!
 //! - `types`: the `CairnResource` enum, the scheme constants, and `kind()`.
 //! - `kind`: [`ResourceKind`], the data-free discriminant, and its slug.
+//! - `library_kind`: [`LibraryKind`], the library kinds a pack item address
+//!   (`cairn://packs/<pack>/<kind>/<name>`) names.
 //! - `accessors`: the field projections (`project`, `issue_number`, `node_id`,
 //!   `project_key`).
 //! - `label`: [`CairnResource::label`], the condensed text an address renders
@@ -35,6 +37,7 @@ mod build;
 mod executor_name;
 mod kind;
 mod label;
+mod library_kind;
 mod parse;
 pub mod percent;
 mod refusal;
@@ -50,6 +53,7 @@ pub use build::*;
 pub use executor_name::normalize_executor_name;
 pub use kind::ResourceKind;
 pub use label::LabelContext;
+pub use library_kind::LibraryKind;
 pub use parse::*;
 pub use refusal::{classify_uri, MalformedUri, UnknownSegment, UriGrammar, UriRefusal};
 pub use relative::*;

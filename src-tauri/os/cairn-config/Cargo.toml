@@ -9,7 +9,8 @@ license = "BUSL-1.1"
 cairn-models-types = { path = "../cairn-models-types" }
 cairn-domain = { path = "../cairn-domain" }
 cairn-common = { path = "../cairn-common" }
-cairn-uri = { path = "../cairn-uri" }
+# `serde` for `LibraryKind`, which config files and DTOs serialize.
+cairn-uri = { path = "../cairn-uri", features = ["serde"] }
 cairn-platform = { path = "../cairn-platform" }
 cairn-packs = { path = "../cairn-packs" }
 cairn-symbols = { path = "../cairn-symbols" }

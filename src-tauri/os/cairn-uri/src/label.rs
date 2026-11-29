@@ -173,6 +173,15 @@ fn workspace(word: &str, id: Option<&str>) -> String {
     }
 }
 
+/// `agent` → `Agent`, for a workspace label led by a kind's own word.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn with_path(label: String, path: &[String]) -> String {
     if path.is_empty() {
         label
@@ -204,6 +213,14 @@ impl CairnResource {
             Self::Projects => "Projects".to_string(),
             Self::Packs => "Packs".to_string(),
             Self::Pack { pack_id } => workspace("Pack", Some(pack_id)),
+            Self::PackItem {
+                pack_id,
+                item_kind,
+                name,
+            } => format!(
+                "{} (pack {pack_id})",
+                workspace(&capitalized(item_kind.as_str()), Some(name))
+            ),
             Self::Skills => "Skills".to_string(),
             Self::Skill { skill_id, path } => with_path(workspace("Skill", Some(skill_id)), path),
             Self::Labels => "Labels".to_string(),

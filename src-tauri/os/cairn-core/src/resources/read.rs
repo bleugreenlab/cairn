@@ -3858,6 +3858,17 @@ async fn render_resource_body(
                 )
             }
         }
+        CairnResource::PackItem {
+            pack_id,
+            item_kind,
+            name,
+        } => {
+            if let Some(error) = reject_query_params("pack item", &params) {
+                error
+            } else {
+                super::pack_items::read_pack_item(orch, request, &pack_id, item_kind, &name).await
+            }
+        }
         CairnResource::Labels => {
             if let Some(error) = reject_query_params("labels", &params) {
                 error

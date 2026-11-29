@@ -1115,7 +1115,7 @@ fn item_resolution(
     mcp_entries: &BTreeMap<String, WorkspaceMcpEntry>,
     resolved: &ResolvedIndex,
 ) -> ItemResolution {
-    use cairn_config::library::{LibraryKind, ListedStatus, Origin};
+    use cairn_config::library::{ListedStatus, Origin};
     let in_use = ItemResolution {
         state: PackItemState::InUse,
         shadowed_by: None,
@@ -1135,7 +1135,7 @@ fn item_resolution(
             in_use
         };
     }
-    let Some(kind) = LibraryKind::from_pack_kind(item.kind) else {
+    let Some(kind) = cairn_config::library::library_kind_of(item.kind) else {
         return in_use;
     };
     match resolved.get(&(kind, item.id.clone())) {
@@ -2101,6 +2101,13 @@ mod tests {
                 "- skill `matlab` — shadowed by ~; the pack's: cairn://packs/matlab/skills/matlab"
             ),
             "{page}"
+        );
+        assert!(
+            matches!(
+                cairn_uri::parse_uri("cairn://packs/matlab/skills/matlab"),
+                Some(cairn_uri::CairnResource::PackItem { .. })
+            ),
+            "the shadowed item's pack address must open"
         );
         assert_eq!(
             shadowed_line(&entry()).as_deref(),

@@ -13,7 +13,7 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Listed};
 use std::path::{Path, PathBuf};
 
-use crate::resources::library_listing::{render_collection, Links};
+use crate::resources::library_listing::{links, render_collection};
 
 use crate::config::skills::FileSkill;
 use crate::config::{skills as config_skills, ConfigResult};
@@ -174,26 +174,13 @@ pub(crate) async fn resolve_skill_script_path(
     resolve_safe_path(&skill.dir_path, &path)
 }
 
-fn scope_label(skill: &FileSkill) -> &'static str {
-    if skill.is_project_scoped() {
-        "project"
-    } else {
-        "workspace"
+fn scope_label(skill: &FileSkill) -> String {
+    match &skill.origin {
+        cairn_config::library::Origin::Project { .. } => "project".to_string(),
+        cairn_config::library::Origin::Workspace => "workspace".to_string(),
+        cairn_config::library::Origin::Pack { id } => format!("pack {id}"),
     }
 }
-
-fn skill_root_uri(id: &str) -> String {
-    build_skill_uri(id, &[])
-}
-
-fn project_skill_root_uri(project: &str, id: &str) -> String {
-    build_project_skill_uri(project, id, &[])
-}
-
-const LINKS: Links = Links {
-    bare: skill_root_uri,
-    project: project_skill_root_uri,
-};
 
 /// The rows a project's contextual-package policy selects, rendered the way
 /// every library collection is: the rows in force with their layer and what
@@ -222,7 +209,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &LINKS,
+        &links(LibraryKind::Skill),
         |skill: &FileSkill| skill.description.clone(),
     )
 }
@@ -360,7 +347,7 @@ pub(crate) async fn read_skill(
     };
 
     if path.is_empty() {
-        return render_skill(&skill, &scope);
+        return render_skill(&skill, Some(&scope));
     }
 
     // SKILL.md content is served at the skill root, not as a sub-resource.
@@ -377,7 +364,11 @@ pub(crate) async fn read_skill(
 /// Render a skill at its root URI: the SKILL.md instruction body inline, plus
 /// provenance, links to supporting package directories, and actions. SKILL.md
 /// content lives here — there is no separate `.../SKILL.md` sub-resource.
-fn render_skill(skill: &FileSkill, scope: &SkillScopeUri) -> String {
+///
+/// `scope` is `None` for a pack's own version that a nearer definition
+/// shadows: its root is the pack item address, its package files have no
+/// address of their own, and it is never edited.
+pub(crate) fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String {
     let mut out = format!("# Skill: {} (`{}`)\n\n", skill.name, skill.id);
     out.push_str(&format!("[{}]\n\n", scope_label(skill)));
     out.push_str(&format!("{}\n\n", skill.description));
@@ -405,33 +396,38 @@ fn render_skill(skill: &FileSkill, scope: &SkillScopeUri) -> String {
     }
 
     // Supporting package directories (SKILL.md itself is served at this URI).
-    let mut package: Vec<(&str, String)> = Vec::new();
-    if skill.has_references {
-        package.push((
-            "references",
-            scope.skill_uri(&skill.id, &["references".to_string()]),
-        ));
-    }
-    if skill.has_scripts {
-        package.push((
-            "scripts",
-            scope.skill_uri(&skill.id, &["scripts".to_string()]),
-        ));
-    }
-    if skill.has_assets {
-        package.push((
-            "assets",
-            scope.skill_uri(&skill.id, &["assets".to_string()]),
-        ));
-    }
+    let package: Vec<&str> = [
+        (skill.has_references, "references"),
+        (skill.has_scripts, "scripts"),
+        (skill.has_assets, "assets"),
+    ]
+    .into_iter()
+    .filter_map(|(present, dir)| present.then_some(dir))
+    .collect();
     if !package.is_empty() {
         out.push_str("## package\n");
-        for (label, uri) in package {
-            out.push_str(&format!("- [{label}]({uri})\n"));
+        for dir in &package {
+            match scope {
+                Some(scope) => out.push_str(&format!(
+                    "- [{dir}]({})\n",
+                    scope.skill_uri(&skill.id, &[dir.to_string()])
+                )),
+                None => out.push_str(&format!("- {dir}/\n")),
+            }
+        }
+        if scope.is_none() {
+            out.push_str(
+                "\nThese are the pack's own files. While a nearer definition shadows this skill \
+                 they have no address of their own: the skill's package address reads the \
+                 nearer definition's files.\n",
+            );
         }
         out.push('\n');
     }
 
+    let Some(scope) = scope else {
+        return out;
+    };
     let skill_uri = scope.skill_uri(&skill.id, &[]);
     out.push_str("## actions\n");
     out.push_str(&format!(
@@ -624,7 +620,7 @@ mod tests {
         let skills = temp.path().join("skills");
         std::fs::create_dir_all(&skills).unwrap();
         let skill = write_skill(&skills, "ui", "UI work");
-        let rendered = render_skill(&skill, &SkillScopeUri::Contextual);
+        let rendered = render_skill(&skill, Some(&SkillScopeUri::Contextual));
         // The SKILL.md body is served inline; there is no SKILL.md sub-resource link.
         assert!(rendered.contains("Body for ui."));
         assert!(!rendered.contains("cairn://skills/ui/SKILL.md"));
@@ -633,7 +629,7 @@ mod tests {
         // Add a references dir and reload.
         std::fs::create_dir_all(skills.join("ui/references")).unwrap();
         let skill = write_skill(&skills, "ui", "UI work");
-        let rendered = render_skill(&skill, &SkillScopeUri::Project("cairn".to_string()));
+        let rendered = render_skill(&skill, Some(&SkillScopeUri::Project("cairn".to_string())));
         assert!(rendered.contains("cairn://p/cairn/skills/ui/references"));
         assert!(!rendered.contains("cairn://p/cairn/skills/ui/SKILL.md"));
         assert!(rendered.contains("Body for ui."));

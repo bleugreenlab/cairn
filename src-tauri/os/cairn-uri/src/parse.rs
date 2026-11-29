@@ -248,6 +248,11 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["packs", pack_id] => Some(CairnResource::Pack {
             pack_id: pack_id.to_string(),
         }),
+        ["packs", pack_id, kind, name] => Some(CairnResource::PackItem {
+            pack_id: (*pack_id).to_string(),
+            item_kind: crate::LibraryKind::from_dir(kind)?,
+            name: (*name).to_string(),
+        }),
         ["skills"] => Some(CairnResource::Skills),
         ["skills", skill_id, rest @ ..] => Some(CairnResource::Skill {
             skill_id: (*skill_id).to_string(),

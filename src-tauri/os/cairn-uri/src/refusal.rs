@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use crate::percent::decode_component;
-use crate::samples::every_resource_variant;
+use crate::samples::{every_resource_variant, vocabulary_instances};
 use crate::{parse_uri, CairnResource};
 
 const SCHEME: &str = "cairn://";
@@ -174,11 +174,15 @@ impl UriGrammar {
             retired,
         };
         let mut shapes: Vec<Vec<Part>> = Vec::new();
-        for sample in every_resource_variant() {
-            if !grammar.admits(&sample.resource) {
+        let instances = every_resource_variant()
+            .into_iter()
+            .map(|sample| sample.resource)
+            .chain(vocabulary_instances());
+        for resource in instances {
+            if !grammar.admits(&resource) {
                 continue;
             }
-            let uri = sample.resource.to_uri();
+            let uri = resource.to_uri();
             let Some(kind) = grammar.parses(&uri).map(|resource| resource.kind()) else {
                 continue;
             };

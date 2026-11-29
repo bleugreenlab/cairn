@@ -10,17 +10,11 @@
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
 use std::path::PathBuf;
 
-use super::library_listing::{origin_lines, render_collection, Links};
+use super::library_listing::{links, origin_lines, render_collection};
 use crate::config::agents::{self as config_agents, FileAgent};
 use crate::mcp::handlers::skills_resources::{current_run_project, project_path_by_key};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use cairn_uri::{build_agent_uri, build_project_agent_uri};
-
-const LINKS: Links = Links {
-    bare: build_agent_uri,
-    project: build_project_agent_uri,
-};
 
 /// Resolve the project key + repo path for the requested scope. Mirrors recipes.
 async fn resolve_scope(
@@ -72,7 +66,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &LINKS,
+        &links(LibraryKind::Agent),
         |agent: &FileAgent| agent.name.clone(),
     )
 }
@@ -108,7 +102,7 @@ pub(crate) async fn read_agent(
     render_agent(&resolved)
 }
 
-fn render_agent(resolved: &library::Resolved<FileAgent>) -> String {
+pub(crate) fn render_agent(resolved: &library::Resolved<FileAgent>) -> String {
     let agent = &resolved.item;
     let mut out = format!("# Agent `{}` — {}\n\n", agent.id, agent.name);
     out.push_str(&origin_lines(

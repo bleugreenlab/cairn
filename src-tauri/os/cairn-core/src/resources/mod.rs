@@ -37,6 +37,7 @@ pub(crate) mod node;
 #[cfg(test)]
 mod notice_tests;
 pub(crate) mod operator;
+mod pack_items;
 pub mod packs;
 pub(crate) mod paging;
 pub(crate) mod posts;

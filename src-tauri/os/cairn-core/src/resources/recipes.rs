@@ -10,18 +10,12 @@
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Listed};
 use std::path::PathBuf;
 
-use super::library_listing::{origin_lines, render_collection, Links};
+use super::library_listing::{links, origin_lines, render_collection};
 use crate::config::recipes::{self as config_recipes, FileRecipe};
 use crate::config::ConfigResult;
 use crate::mcp::handlers::skills_resources::{current_run_project, project_path_by_key};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use cairn_uri::{build_project_recipe_uri, build_recipe_uri};
-
-const LINKS: Links = Links {
-    bare: build_recipe_uri,
-    project: build_project_recipe_uri,
-};
 
 /// The rows a project's contextual-package policy selects, rendered.
 fn render_rows(
@@ -48,7 +42,7 @@ fn render_rows(
         rows,
         project_key,
         project_only,
-        &LINKS,
+        &links(LibraryKind::Recipe),
         |recipe: &FileRecipe| recipe.recipe.name.clone(),
     )
 }
@@ -171,7 +165,7 @@ pub(crate) async fn read_recipe(
 /// DB-backed `Orchestrator`. The source is shown exactly as it lives on disk
 /// so a targeted `patch` (`old_string`/`new_string`) can match against what
 /// the reader sees.
-fn render_recipe_full_source(
+pub(crate) fn render_recipe_full_source(
     resolved: &library::Resolved<FileRecipe>,
     source: &str,
     diagnostics: &[crate::orchestrator::DecisionDiagnostic],

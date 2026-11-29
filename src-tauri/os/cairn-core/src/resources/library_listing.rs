@@ -15,6 +15,37 @@ pub(crate) struct Links {
     pub project: fn(&str, &str) -> String,
 }
 
+/// A kind's item addresses in the workspace-contextual and project layers.
+pub(crate) fn links(kind: LibraryKind) -> Links {
+    use cairn_uri::*;
+    match kind {
+        LibraryKind::Agent => Links {
+            bare: build_agent_uri,
+            project: build_project_agent_uri,
+        },
+        LibraryKind::Recipe => Links {
+            bare: build_recipe_uri,
+            project: build_project_recipe_uri,
+        },
+        LibraryKind::Skill => Links {
+            bare: |id| build_skill_uri(id, &[]),
+            project: |project, id| build_project_skill_uri(project, id, &[]),
+        },
+        LibraryKind::Response => Links {
+            bare: build_response_uri,
+            project: build_project_response_uri,
+        },
+        LibraryKind::Route => Links {
+            bare: build_route_uri,
+            project: build_project_route_uri,
+        },
+        LibraryKind::Workflow => Links {
+            bare: build_workflow_uri,
+            project: build_project_workflow_uri,
+        },
+    }
+}
+
 /// An item's address in the layer it came from: the project's address for a
 /// project definition, the pack-pinned address for a pack's, the bare address
 /// otherwise.

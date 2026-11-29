@@ -814,6 +814,14 @@ pub enum CairnResource {
     Pack {
         pack_id: String,
     },
+    /// One pack's own version of a library item, whether or not a nearer
+    /// layer shadows it: `cairn://packs/{pack_id}/{kind dir}/{name}`. The
+    /// field is `item_kind` because `kind` is the serde tag of this enum.
+    PackItem {
+        pack_id: String,
+        item_kind: crate::LibraryKind,
+        name: String,
+    },
     /// Contextual skills collection (workspace + current project).
     Skills,
     /// Contextual skill package (resolves project-first, then workspace).
@@ -1504,6 +1512,7 @@ impl CairnResource {
             Self::Mcp { .. } => ResourceKind::Mcp,
             Self::Packs => ResourceKind::Packs,
             Self::Pack { .. } => ResourceKind::Pack,
+            Self::PackItem { .. } => ResourceKind::PackItem,
             Self::Skills => ResourceKind::Skills,
             Self::Skill { .. } => ResourceKind::Skill,
             Self::ProjectSkills { .. } => ResourceKind::ProjectSkills,

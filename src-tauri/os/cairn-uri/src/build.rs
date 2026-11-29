@@ -987,6 +987,11 @@ pub fn build_pack_uri(pack_id: &str) -> String {
     format!("cairn://packs/{pack_id}")
 }
 
+/// `cairn://packs/<pack>/<kind>/<name>`: one pack's own version of an item.
+pub fn build_pack_item_uri(pack_id: &str, kind: crate::LibraryKind, name: &str) -> String {
+    format!("{}/{}/{name}", build_pack_uri(pack_id), kind.dir())
+}
+
 pub fn build_skills_uri() -> String {
     "cairn://skills".to_string()
 }
@@ -1914,6 +1919,11 @@ impl CairnResource {
             }
             Self::Packs => build_packs_uri(),
             Self::Pack { pack_id } => build_pack_uri(pack_id),
+            Self::PackItem {
+                pack_id,
+                item_kind,
+                name,
+            } => build_pack_item_uri(pack_id, *item_kind, name),
             Self::Skills => build_skills_uri(),
             Self::Skill { skill_id, path } => build_skill_uri(skill_id, path),
             Self::ProjectSkills { project } => build_project_skills_uri(project),

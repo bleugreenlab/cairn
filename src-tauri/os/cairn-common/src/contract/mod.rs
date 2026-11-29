@@ -247,6 +247,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     workspace::REPORTER_CONTRACT,
     workspace::PACKS_CONTRACT,
     workspace::PACK_CONTRACT,
+    workspace::PACK_ITEM_CONTRACT,
     workspace::SKILLS_CONTRACT,
     workspace::SKILL_CONTRACT,
     workspace::PROJECT_SKILLS_CONTRACT,

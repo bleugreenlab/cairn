@@ -295,6 +295,7 @@ impl CairnResource {
             | Self::WorkspaceEvent { .. }
             | Self::Packs
             | Self::Pack { .. }
+            | Self::PackItem { .. }
             | Self::Skills
             | Self::Skill { .. }
             | Self::Labels
@@ -482,6 +483,7 @@ impl CairnResource {
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::Packs
             | Self::Pack { .. }
+            | Self::PackItem { .. }
             | Self::Skills
             | Self::Skill { .. }
             | Self::ProjectSkills { .. }

@@ -10,6 +10,32 @@ fn uri_identity_canonicalization_preserves_non_project_segments() {
     assert_eq!(canonicalize_uri_identity("direct:ABC"), "direct:ABC");
 }
 
+/// `cairn://packs/<pack>/<kind>/<name>` names one pack's own version of a
+/// library item. The `<kind>` segment is a library kind's plural directory and
+/// nothing else, so an MCP server or a singular kind word names nothing.
+#[test]
+fn pack_item_addresses_parse_for_every_library_kind() {
+    for kind in crate::LibraryKind::ALL {
+        let uri = format!("cairn://packs/core/{}/build", kind.dir());
+        let resource = CairnResource::PackItem {
+            pack_id: "core".to_string(),
+            item_kind: kind,
+            name: "build".to_string(),
+        };
+        assert_eq!(parse_uri(&uri), Some(resource.clone()), "{uri}");
+        assert_eq!(resource.to_uri(), uri);
+        assert_eq!(resource.kind(), ResourceKind::PackItem);
+    }
+    assert_eq!(parse_uri("cairn://packs/core/mcp/axon"), None);
+    assert_eq!(parse_uri("cairn://packs/core/agent/build"), None);
+    assert_eq!(parse_uri("cairn://packs/core/agents/build/extra"), None);
+    assert_eq!(parse_uri("cairn://packs/core/agents"), None);
+    assert!(matches!(
+        parse_uri("cairn://packs/core"),
+        Some(CairnResource::Pack { .. })
+    ));
+}
+
 #[test]
 fn parses_and_roundtrips_the_channels_tree() {
     let channels = CairnResource::Channels;

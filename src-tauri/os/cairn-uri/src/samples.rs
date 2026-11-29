@@ -72,6 +72,21 @@ macro_rules! resource_samples {
     };
 }
 
+/// Further instances of variants whose fixed words are a closed vocabulary,
+/// one per word, so a reader that learns the grammar from samples (the
+/// refusal) knows every word at that place and not only the sample's. A pack
+/// item's `<kind>` segment is one of the [`crate::LibraryKind`] plurals.
+pub fn vocabulary_instances() -> Vec<CairnResource> {
+    crate::LibraryKind::ALL
+        .into_iter()
+        .map(|item_kind| CairnResource::PackItem {
+            pack_id: "core".to_string(),
+            item_kind,
+            name: "build".to_string(),
+        })
+        .collect()
+}
+
 fn project() -> String {
     "cairn".to_string()
 }
@@ -398,6 +413,11 @@ resource_samples! {
     // ---- Contextual registries ----
     Packs {} => Parser,
     Pack { pack_id: "starter".to_string() } => Parser,
+    PackItem {
+        pack_id: "core".to_string(),
+        item_kind: crate::LibraryKind::Recipe,
+        name: "build".to_string(),
+    } => Parser,
     Skills {} => Parser,
     Skill { skill_id: "testing".to_string(), path: vec!["SKILL.md".to_string()] } => Parser,
     ProjectSkills { project: project() } => Parser,

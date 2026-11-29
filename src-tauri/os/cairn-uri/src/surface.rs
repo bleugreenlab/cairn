@@ -201,6 +201,7 @@ impl CairnResource {
             Self::Logs => Surface::Logs,
             Self::Db => Surface::Database,
             Self::Projects
+            | Self::PackItem { .. }
             | Self::Skills
             | Self::Skill { .. }
             | Self::Labels

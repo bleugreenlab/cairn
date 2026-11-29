@@ -272,6 +272,33 @@ fn the_pack_address_pins_the_packs_version_and_a_removed_item_is_named() {
     assert!(LibraryRef::parse(KIND, "cairn://packs/core").is_err());
 }
 
+/// The address `pack_item_uri` prints for every kind is one the cairn://
+/// grammar reads back as that item, and `LibraryRef::parse` pins it.
+#[test]
+fn every_library_kind_round_trips_through_the_cairn_uri_grammar() {
+    for kind in LibraryKind::ALL {
+        let uri = pack_item_uri("core", kind, "build");
+        assert_eq!(
+            cairn_uri::parse_uri(&uri),
+            Some(cairn_uri::CairnResource::PackItem {
+                pack_id: "core".into(),
+                item_kind: kind,
+                name: "build".into(),
+            }),
+            "{uri}"
+        );
+        assert_eq!(
+            LibraryRef::parse(kind, &uri),
+            Ok(LibraryRef::Pack {
+                pack: "core".into(),
+                name: "build".into(),
+            })
+        );
+        assert_eq!(LibraryKind::parse(kind.dir()), Some(kind));
+        assert_eq!(LibraryKind::parse(kind.as_str()), Some(kind));
+    }
+}
+
 #[test]
 fn origin_marks_round_trip() {
     for origin in [
