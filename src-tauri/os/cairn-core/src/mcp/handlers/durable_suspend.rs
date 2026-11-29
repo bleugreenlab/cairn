@@ -6108,6 +6108,7 @@ mod tests {
             request_state: Option<String>,
             _: Option<u32>,
             operation_id: Option<&str>,
+            _: Option<crate::mcp::gateway::McpProgressSink>,
         ) -> Result<McpCallOutcome, String> {
             self.calls.lock().unwrap().push((
                 input,

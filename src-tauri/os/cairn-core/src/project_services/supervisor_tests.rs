@@ -3698,6 +3698,7 @@ impl crate::mcp::gateway::McpGateway for PlacedCalls {
         tool: &str,
         _: Value,
         timeout_ms: Option<u32>,
+        _: Option<crate::mcp::gateway::McpProgressSink>,
     ) -> Result<crate::mcp::gateway::McpCallOutcome, String> {
         let key = facade.key().to_string();
         self.calls
@@ -3758,6 +3759,7 @@ impl crate::mcp::gateway::McpGateway for PlacedCalls {
         _: Option<String>,
         _: Option<u32>,
         _: Option<&str>,
+        _: Option<crate::mcp::gateway::McpProgressSink>,
     ) -> Result<crate::mcp::gateway::McpCallOutcome, String> {
         Err("a machine-service call never reaches a configured server".to_string())
     }

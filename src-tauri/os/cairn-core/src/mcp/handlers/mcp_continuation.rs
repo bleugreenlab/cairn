@@ -59,6 +59,7 @@ async fn dispatch_pending_operation(
                     request_state,
                     state.timeout_ms,
                     Some(&operation_id),
+                    None,
                 )
                 .await?;
             apply_call_outcome(db, wait_id, state, outcome)?;

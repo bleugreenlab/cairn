@@ -32,6 +32,115 @@ use crate::security::BrokeredMcpConfig;
 /// this never ends one.
 pub const DEFAULT_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The longest progress message held. Longer than what is shown so that the
+/// credential scrub sees a credential whole before the display cut can split it.
+const MAX_PROGRESS_MESSAGE_CHARS: usize = 1024;
+
+/// The longest progress message shown anywhere. A progress line is a glance at
+/// a running call, not a channel for content.
+const MAX_PROGRESS_LINE_CHARS: usize = 200;
+
+/// The latest `notifications/progress` a server sent for one in-flight
+/// `tools/call`.
+///
+/// Display only: it never enters the tool result, and it changes no timeout or
+/// error flag. Every field is server-authored, so the only way to build one is
+/// [`McpProgress::from_server`], which bounds it for display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpProgress {
+    progress: f64,
+    total: Option<f64>,
+    message: Option<String>,
+}
+
+impl McpProgress {
+    /// Adapt a server's progress for display: a number that is not finite or
+    /// is negative is dropped, and the message has every control or
+    /// bidirectional-format character replaced by a space, its whitespace
+    /// collapsed, and its length capped.
+    pub fn from_server(progress: f64, total: Option<f64>, message: Option<&str>) -> Self {
+        let shown = |value: f64| (value.is_finite() && value >= 0.0).then_some(value);
+        let message = message
+            .map(|raw| {
+                let cleaned: String = raw
+                    .chars()
+                    .map(|c| if is_unshowable(c) { ' ' } else { c })
+                    .collect();
+                let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                capped(line, MAX_PROGRESS_MESSAGE_CHARS)
+            })
+            .filter(|line| !line.is_empty());
+        Self {
+            progress: shown(progress).unwrap_or(0.0),
+            total: total.and_then(shown).filter(|total| *total > 0.0),
+            message,
+        }
+    }
+
+    /// The whole held message, as bounded by [`Self::from_server`]: for a layer
+    /// that rewrites it, not for display ([`Self::line`] is).
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// Replace the message, re-bounding it. For a layer that rewrites it (the
+    /// credential scrub), so a rewrite cannot reintroduce what was stripped.
+    pub fn with_message(self, message: Option<&str>) -> Self {
+        Self::from_server(self.progress, self.total, message)
+    }
+
+    /// One line for a person: `message (3/10)`, `message`, `3/10`, or `None`
+    /// when the server said nothing but a bare count with no total, which
+    /// says nothing a running clock does not. The message is cut to the
+    /// display length.
+    pub fn line(&self) -> Option<String> {
+        let fraction = self
+            .total
+            .map(|total| format!("{}/{}", count(self.progress), count(total)));
+        let message = self
+            .message
+            .clone()
+            .map(|message| capped(message, MAX_PROGRESS_LINE_CHARS));
+        match (message.as_deref(), fraction) {
+            (Some(message), Some(fraction)) => Some(format!("{message} ({fraction})")),
+            (Some(message), None) => Some(message.to_string()),
+            (None, Some(fraction)) => Some(fraction),
+            (None, None) => None,
+        }
+    }
+}
+
+/// A character a progress line must not carry: a control character (which can
+/// break a line or drive a terminal) or a bidirectional-format character (which
+/// can make the line read as something it is not).
+fn is_unshowable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `text` cut to `max` characters, marked with an ellipsis when cut.
+fn capped(text: String, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text;
+    }
+    let mut kept: String = text.chars().take(max).collect();
+    kept.push('…');
+    kept
+}
+
+/// A progress number as a person writes it: `3`, not `3.0`; `2.5` stays.
+fn count(value: f64) -> String {
+    if value.fract() == 0.0 && value < 1e15 {
+        format!("{}", value as u64)
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+/// Where a gateway hands each progress report for one call as it arrives. The
+/// caller keeps only the latest.
+pub type McpProgressSink = Arc<dyn Fn(McpProgress) + Send + Sync>;
+
 /// A bidirectional byte stream suitable for an MCP client transport.
 pub trait DuplexIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
@@ -343,12 +452,15 @@ pub trait McpGateway: Send + Sync {
     }
 
     /// Execute one tool-call round through a machine-scoped placed facade.
+    /// `progress` receives the server's progress reports, as for
+    /// [`Self::call_tool_once`].
     async fn call_placed_tool_once(
         &self,
         _facade: Arc<dyn PlacedFacade>,
         _tool: &str,
         _args: serde_json::Value,
         _timeout_ms: Option<u32>,
+        _progress: Option<McpProgressSink>,
     ) -> Result<McpCallOutcome, String> {
         Err("this host cannot reach placed MCP facades".to_string())
     }
@@ -406,6 +518,10 @@ pub trait McpGateway: Send + Sync {
 
     /// Execute exactly one `tools/call` protocol round. The caller, rather than
     /// the transport, owns MRTR's persisted round bound and task lifecycle.
+    ///
+    /// The request carries a `progressToken`, and each `notifications/progress`
+    /// the server sends for it goes to `progress` while the round is in
+    /// flight. Progress is never part of the outcome.
     async fn call_tool_once(
         &self,
         session_key: &str,
@@ -417,8 +533,9 @@ pub trait McpGateway: Send + Sync {
         request_state: Option<String>,
         timeout_ms: Option<u32>,
         operation_id: Option<&str>,
+        progress: Option<McpProgressSink>,
     ) -> Result<McpCallOutcome, String> {
-        let _ = operation_id;
+        let _ = (operation_id, progress);
         if input_responses.is_some() || request_state.is_some() {
             return Err("this MCP host does not support continuation rounds".to_string());
         }
@@ -447,6 +564,7 @@ pub trait McpGateway: Send + Sync {
                 None,
                 None,
                 timeout_ms,
+                None,
                 None,
             )
             .await?

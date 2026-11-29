@@ -4822,6 +4822,7 @@ mod tests {
             total: 5,
             header: "cargo nextest run -p cairn-core".into(),
             since_ms: started,
+            note: None,
         });
         assert!(
             batch

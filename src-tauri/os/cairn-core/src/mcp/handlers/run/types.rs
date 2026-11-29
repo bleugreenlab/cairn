@@ -401,7 +401,13 @@ pub struct RunOutputPayload {
     pub(crate) run_id: String,
     pub(crate) tool_use_id: String,
     pub(crate) chunk: String,
-    pub(crate) stream: String, // "stdout" or "stderr"
+    /// `"stdout"` or `"stderr"`, whose chunks append; or `"progress"`, an
+    /// MCP-tool item's live line, whose chunk replaces the last
+    /// (`mcp_progress`).
+    pub(crate) stream: String,
+    /// When the item started (Unix milliseconds); set on `"progress"` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) started_ms: Option<i64>,
 }
 
 /// Event payload for run command completion.

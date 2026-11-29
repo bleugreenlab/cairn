@@ -443,6 +443,7 @@ pub(crate) async fn run_one(
                 run_context,
                 batch_request_id,
                 cwd,
+                tool_use_id,
                 header,
                 *spec,
                 interrupt,
@@ -651,6 +652,9 @@ pub(crate) async fn run_one(
 /// ends it first: a stopped run, an abandoned call, or a window above it that
 /// closed. Ending early in any way drops the gateway call, which cancels the
 /// request at the server.
+///
+/// While it runs, its live line (`stream_id`'s progress snapshot) shows how
+/// long it has run and the latest progress its server reported.
 #[allow(clippy::too_many_arguments)]
 async fn run_mcp_call(
     orch: &Orchestrator,
@@ -658,6 +662,7 @@ async fn run_mcp_call(
     run_context: Option<&RunContext>,
     batch_request_id: Option<&str>,
     cwd: &str,
+    stream_id: &str,
     header: String,
     spec: McpCallSpec,
     interrupt: Option<&crate::responses::InvocationInterrupt>,
@@ -673,6 +678,8 @@ async fn run_mcp_call(
     let Some(gateway) = orch.mcp_gateway() else {
         return ItemOutcome::failed(header, "MCP gateway is not available in this host");
     };
+    let progress =
+        super::mcp_progress::McpProgressRelay::new(orch, run_context, stream_id, batch_request_id);
     let (credential_key, config) = match route {
         McpRoute::Gateway {
             credential_key,
@@ -692,6 +699,7 @@ async fn run_mcp_call(
                     machine,
                 },
                 interrupt,
+                &progress,
             )
             .await
         }
@@ -713,7 +721,7 @@ async fn run_mcp_call(
         Ok(config) => config,
         Err(error) => return ItemOutcome::failed(header, error),
     };
-    let call = gateway.call_tool_once(
+    let call = progress.alongside(gateway.call_tool_once(
         &session_key,
         &credential_key,
         &brokered,
@@ -723,7 +731,8 @@ async fn run_mcp_call(
         None,
         Some(limit_ms),
         None,
-    );
+        Some(progress.sink()),
+    ));
     let mut interrupt = interrupt.cloned();
     let outcome = tokio::select! {
         biased;
@@ -863,6 +872,7 @@ async fn run_machine_service_call(
     header: String,
     call: MachineServiceCall,
     interrupt: Option<&crate::responses::InvocationInterrupt>,
+    progress: &super::mcp_progress::McpProgressRelay,
 ) -> ItemOutcome {
     let MachineServiceCall {
         server,
@@ -902,7 +912,13 @@ async fn run_machine_service_call(
     let bound = super::response_item_bound(timeout);
     let limit_ms = u32::try_from(bound.limit.as_millis()).unwrap_or(u32::MAX);
     let in_flight = InFlightPlacedCall::enter(facade.key(), &tool);
-    let call = gateway.call_placed_tool_once(facade, &tool, args, Some(limit_ms));
+    let call = progress.alongside(gateway.call_placed_tool_once(
+        facade,
+        &tool,
+        args,
+        Some(limit_ms),
+        Some(progress.sink()),
+    ));
     let mut interrupt = interrupt.cloned();
     let outcome = tokio::select! {
         biased;
@@ -1991,6 +2007,7 @@ fn drain_host_pipe<R: std::io::Read + Send + 'static>(
                         tool_use_id: sinks.tool_use_id.clone(),
                         chunk: text,
                         stream: stream.to_string(),
+                        started_ms: None,
                     })
                     .unwrap_or_default(),
                 );

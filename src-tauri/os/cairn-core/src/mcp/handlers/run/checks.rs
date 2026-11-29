@@ -5,6 +5,12 @@ use cairn_common::executor_protocol::CellExecutionMeta;
 pub(crate) fn run_item_stream_id(tool_use_id: &str, index: usize) -> String {
     format!("{tool_use_id}:{index}")
 }
+
+/// The item index a [`run_item_stream_id`] names; `None` for any other stream
+/// (a check lane's `:check-{index}`, a bare tool-use id).
+pub(crate) fn run_item_index(stream_id: &str) -> Option<usize> {
+    stream_id.rsplit_once(':')?.1.parse().ok()
+}
 /// Outcome of running one project check to completion. `exit_code` is `None`
 /// when the process produced no code (a signal kill OR a timeout); `timed_out`
 /// disambiguates the two so the runner can record a budget kill AS a timeout

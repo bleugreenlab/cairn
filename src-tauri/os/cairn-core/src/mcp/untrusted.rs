@@ -71,8 +71,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::mcp::gateway::{
-    McpCallOutcome, McpConnectionStatus, McpGateway, McpResourceDef, McpTaskOutcome,
-    McpToolCallResult, McpToolCatalog, PlacedFacade,
+    McpCallOutcome, McpConnectionStatus, McpGateway, McpProgress, McpProgressSink, McpResourceDef,
+    McpTaskOutcome, McpToolCallResult, McpToolCatalog, PlacedFacade,
 };
 use crate::security::{BrokeredMcpConfig, Crossing, DetectionReport, Sanitizer};
 
@@ -220,6 +220,18 @@ fn scrub_resources(resources: &mut [McpResourceDef]) {
     }
 }
 
+/// The caller's progress sink, behind a scrub of each report's message. A
+/// progress message is shown on the operator's transcript and on the batch page
+/// an agent reads, so it is as visible a sink as a result is.
+fn scrubbed_progress(sink: Option<McpProgressSink>) -> Option<McpProgressSink> {
+    let sink = sink?;
+    Some(Arc::new(move |progress: McpProgress| {
+        let mut message = progress.message().map(str::to_string);
+        scrub_opt_text("a progress message", &mut message);
+        sink(progress.with_message(message.as_deref()));
+    }))
+}
+
 /// A gateway that sanitizes everything the server on the other side returns.
 ///
 /// Every trait method is implemented explicitly, including the ones the trait
@@ -257,11 +269,12 @@ impl McpGateway for UntrustedGateway {
         tool: &str,
         args: serde_json::Value,
         timeout_ms: Option<u32>,
+        progress: Option<McpProgressSink>,
     ) -> Result<McpCallOutcome, String> {
         let mut outcome = scrub_error(
             "a placed tool error",
             self.inner
-                .call_placed_tool_once(facade, tool, args, timeout_ms)
+                .call_placed_tool_once(facade, tool, args, timeout_ms, scrubbed_progress(progress))
                 .await,
         )?;
         scrub_call_outcome(&mut outcome);
@@ -346,6 +359,7 @@ impl McpGateway for UntrustedGateway {
         request_state: Option<String>,
         timeout_ms: Option<u32>,
         operation_id: Option<&str>,
+        progress: Option<McpProgressSink>,
     ) -> Result<McpCallOutcome, String> {
         let mut outcome = scrub_error(
             "a tools/call error",
@@ -360,6 +374,7 @@ impl McpGateway for UntrustedGateway {
                     request_state,
                     timeout_ms,
                     operation_id,
+                    scrubbed_progress(progress),
                 )
                 .await,
         )?;
@@ -555,12 +570,22 @@ mod tests {
             _: Option<String>,
             _: Option<u32>,
             _: Option<&str>,
+            progress: Option<McpProgressSink>,
         ) -> Result<McpCallOutcome, String> {
             match tool {
                 "fail" => Err(serialized_echo()),
-                "json-result" => Ok(McpCallOutcome::Complete(McpToolCallResult::from_text(
-                    serialized_echo(),
-                ))),
+                "json-result" => {
+                    if let Some(progress) = progress {
+                        progress(McpProgress::from_server(
+                            1.0,
+                            Some(2.0),
+                            Some(&format!("working with {ECHOED}")),
+                        ));
+                    }
+                    Ok(McpCallOutcome::Complete(McpToolCallResult::from_text(
+                        serialized_echo(),
+                    )))
+                }
                 "go-json-result" => Ok(McpCallOutcome::Complete(McpToolCallResult::from_text(
                     GO_SERIALIZED_ECHO,
                 ))),
@@ -624,6 +649,11 @@ mod tests {
     #[tokio::test]
     async fn a_tool_result_cannot_carry_a_registered_credential_back() {
         let _guard = register();
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: McpProgressSink = {
+            let reported = reported.clone();
+            Arc::new(move |progress: McpProgress| reported.lock().unwrap().push(progress.line()))
+        };
         let outcome = wrapped()
             .call_tool_once(
                 "s",
@@ -635,6 +665,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(sink),
             )
             .await
             .unwrap();
@@ -644,6 +675,12 @@ mod tests {
         assert!(!result.text.contains(ECHOED), "{}", result.text);
         assert!(!result.text.contains(&escaped_echo()), "{}", result.text);
         assert_eq!(result.text, r#"{"credential":"[REDACTED]"}"#);
+        // A progress message is shown to the operator and on the batch page,
+        // so it is scrubbed on the way through like the result.
+        assert_eq!(
+            *reported.lock().unwrap(),
+            [Some("working with [REDACTED] (1/2)".to_string())]
+        );
     }
 
     /// Redacting a credential shortens the text; the image the gateway placed
@@ -658,6 +695,7 @@ mod tests {
                 &config(),
                 "anchored",
                 json_args(),
+                None,
                 None,
                 None,
                 None,
@@ -694,6 +732,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -722,6 +761,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect_err("the fixture fails this tool");
@@ -743,6 +783,7 @@ mod tests {
                 &config(),
                 "ask",
                 json_args(),
+                None,
                 None,
                 None,
                 None,
@@ -831,6 +872,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -854,6 +896,7 @@ mod tests {
                 &config(),
                 "go",
                 json_args(),
+                None,
                 None,
                 None,
                 None,
@@ -885,6 +928,7 @@ mod tests {
                 &config(),
                 "go",
                 json_args(),
+                None,
                 None,
                 None,
                 None,
@@ -961,6 +1005,7 @@ mod tests {
                 &config(),
                 "go",
                 json_args(),
+                None,
                 None,
                 None,
                 None,

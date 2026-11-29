@@ -18,6 +18,7 @@ pub(crate) mod held;
 mod hygiene;
 pub(crate) mod ledger;
 mod machine_route;
+mod mcp_progress;
 mod media;
 pub(crate) mod occupancy;
 mod output;
@@ -8254,8 +8255,16 @@ async fn run_host_batch_declaring(
     let control = BatchControl::new(settlement.commit_msg.is_some());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (task_orch, task_control) = (orch.clone(), control.clone());
-    // Live for as long as its task runs, as a `run` call's batch is, so a
-    // cancel through its handle reaches it.
+    // Live, and naming its items, for as long as its task runs, as a `run`
+    // call's batch is, so a cancel through its handle reaches it and its page
+    // can say what it is running.
+    control.set_items(
+        batch
+            .resolved
+            .iter()
+            .map(|(header, _)| header.clone())
+            .collect(),
+    );
     let live = detached::LiveBatch::claim(&control);
     cairn_common::task::spawn(async move {
         let _live = live;
@@ -10345,6 +10354,8 @@ struct ItemProgress {
     /// Items reported finished. Once every item has, the batch's commands are
     /// over and only its result publication remains.
     finished: std::collections::BTreeSet<usize>,
+    /// The latest progress line each running MCP-tool item's server reported.
+    notes: std::collections::BTreeMap<usize, String>,
     /// A sequential batch that stops at its first failure: a failed item is
     /// its last command, and the skipped items never report. A parallel batch
     /// runs every item whatever fails, so it waits for all of them.
@@ -10451,6 +10462,14 @@ impl BatchControl {
         }
     }
 
+    fn item_progress(&self, index: usize, line: String) {
+        self.items
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notes
+            .insert(index, line);
+    }
+
     fn set_stops_at_first_failure(&self, stops: bool) {
         self.items
             .lock()
@@ -10470,6 +10489,7 @@ impl BatchControl {
             let mut items = self.items.lock().unwrap_or_else(|p| p.into_inner());
             items.running.clear();
             items.finished.clear();
+            items.notes.clear();
         }
         self.late_cancel
             .lock()
@@ -10483,6 +10503,7 @@ impl BatchControl {
             let mut items = self.items.lock().unwrap_or_else(|p| p.into_inner());
             items.running.retain(|(running, _)| *running != index);
             items.finished.insert(index);
+            items.notes.remove(&index);
             !items.headers.is_empty()
                 && items.running.is_empty()
                 && ((items.stops_at_first_failure && !succeeded)
@@ -10613,6 +10634,7 @@ impl BatchControl {
                         total: items.headers.len().max(index + 1),
                         header: items.headers.get(*index).cloned().unwrap_or_default(),
                         since_ms: *since_ms,
+                        note: items.notes.get(index).cloned(),
                     }
                 }
                 many => {
@@ -10620,6 +10642,12 @@ impl BatchControl {
                         running: many.len(),
                         total: items.headers.len().max(many.len()),
                         since_ms: many.iter().map(|(_, since)| *since).min().unwrap_or(0),
+                        note: many
+                            .iter()
+                            .filter_map(|(index, _)| {
+                                items.notes.get(index).map(|note| (*index, note.clone()))
+                            })
+                            .min_by_key(|(index, _)| *index),
                     }
                 }
             }
@@ -15252,14 +15280,27 @@ pub(crate) mod host_batch_tests {
     /// One live run in a turn that can park, and a workspace response `slow`
     /// declaring 300 s.
     async fn env() -> Orchestrator {
+        env_capturing().await.0
+    }
+
+    /// [`env`], and everything it emits to the frontend.
+    async fn env_capturing() -> (
+        Orchestrator,
+        Arc<crate::services::testing::CapturingEmitter>,
+    ) {
         let root = tempfile::tempdir().unwrap().keep();
         let local = LocalDb::open_migrated_for_test(root.join("test.db"))
             .await
             .unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
+        let emitted = Arc::new(crate::services::testing::CapturingEmitter::new());
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(Arc::new(local), search)),
-            Arc::new(TestServicesBuilder::new().build()),
+            Arc::new(
+                TestServicesBuilder::new()
+                    .with_emitter(emitted.clone())
+                    .build(),
+            ),
             root.join("config"),
         )
         .build();
@@ -15271,7 +15312,7 @@ pub(crate) mod host_batch_tests {
             "---\nname: Slow\ndescription: a reasoning call\nmodels: [openrouter/test-model]\ntimeout: 300s\n---\nLabel this.",
         )
         .unwrap();
-        orch
+        (orch, emitted)
     }
 
     /// The live run `run-1` in a turn that can park, seeded into any test
@@ -15398,16 +15439,37 @@ pub(crate) mod host_batch_tests {
     const TOOL_FINISHED: &str = "the tool finished with its input";
     const TASK_FINISHED: &str = "the task finished its work";
 
+    /// The message of the latest progress every scripted tool reports, as a
+    /// careless or hostile server might send it: control and bidirectional
+    /// characters, and far more than a progress line shows.
+    fn slow_tool_progress() -> String {
+        format!("thinking\u{7}\n hard\u{202E} {}", "x".repeat(300))
+    }
+
+    /// That report as the operator and the batch page see it: cleaned, cut to
+    /// the display length, with its fraction.
+    fn slow_tool_progress_line() -> String {
+        let shown: String = format!("thinking hard {}", "x".repeat(300))
+            .chars()
+            .take(200)
+            .collect();
+        format!("{shown}\u{2026} (2/5)")
+    }
+
     /// A stand-in external server. A tool named in `scripts` answers its first
     /// call after that delay with that answer; any other tool answers after
-    /// `delay` with "the tool answered". It records the bound the gateway was
-    /// handed, whether a call was abandoned (its future dropped unanswered,
+    /// `delay` with "the tool answered". Before it waits, a first call reports
+    /// progress twice, the second ([`slow_tool_progress`]) the latest, so every
+    /// test that checks an answer also checks progress stayed out of it. It
+    /// records the bound the gateway was handed, whether the call asked for
+    /// progress, whether a call was abandoned (its future dropped unanswered,
     /// which is what cancels the request at a real server), every continuation
     /// round it was sent, and every task poll.
     struct SlowTool {
         delay: Duration,
         scripts: std::collections::HashMap<String, (Duration, FirstAnswer)>,
         sent: Mutex<Option<Option<u32>>>,
+        asked_progress: std::sync::atomic::AtomicBool,
         abandoned: Arc<std::sync::atomic::AtomicBool>,
         rounds: Mutex<Vec<(serde_json::Value, Option<String>)>>,
         polls: Mutex<Vec<String>>,
@@ -15461,8 +15523,9 @@ pub(crate) mod host_batch_tests {
             request_state: Option<String>,
             timeout_ms: Option<u32>,
             _: Option<&str>,
+            progress: Option<crate::mcp::gateway::McpProgressSink>,
         ) -> Result<crate::mcp::gateway::McpCallOutcome, String> {
-            use crate::mcp::gateway::{McpCallOutcome, McpToolCallResult};
+            use crate::mcp::gateway::{McpCallOutcome, McpProgress, McpToolCallResult};
             if let Some(input) = input_responses {
                 self.rounds.lock().unwrap().push((input, request_state));
                 return Ok(McpCallOutcome::Complete(McpToolCallResult::from_text(
@@ -15470,6 +15533,16 @@ pub(crate) mod host_batch_tests {
                 )));
             }
             *self.sent.lock().unwrap() = Some(timeout_ms);
+            if let Some(progress) = progress {
+                self.asked_progress
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                progress(McpProgress::from_server(1.0, Some(5.0), Some("starting")));
+                progress(McpProgress::from_server(
+                    2.0,
+                    Some(5.0),
+                    Some(&slow_tool_progress()),
+                ));
+            }
             let (delay, first) = self
                 .scripts
                 .get(tool)
@@ -15524,6 +15597,7 @@ pub(crate) mod host_batch_tests {
                 .map(|(name, delay, first)| (name.to_string(), (delay, first)))
                 .collect(),
             sent: Mutex::new(None),
+            asked_progress: std::sync::atomic::AtomicBool::new(false),
             abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rounds: Mutex::new(Vec::new()),
             polls: Mutex::new(Vec::new()),
@@ -15972,25 +16046,50 @@ pub(crate) mod host_batch_tests {
     }
 
     /// Past its window, an MCP call that declared a `timeout` suspends with its
-    /// batch. A stop cancels the suspension row and nothing else: the batch's
+    /// batch. While it runs, its row's live stream and its batch's page both
+    /// show the latest progress its server reported, cleaned and cut for
+    /// display. A stop cancels the suspension row and nothing else: the batch's
     /// task notices, interrupts the MCP item, and the gateway call is dropped,
-    /// which cancels the request at the server. The stop already answered the
-    /// call, so nothing resumes.
+    /// which cancels the request at the server and ends the row's live stream.
+    /// The stop already answered the call, so nothing resumes.
     ///
     /// One that declared no `timeout` is never killed for it. Its call answers
-    /// with the batch's handle, which is not an error, and the result reaches
-    /// the job as a notice. One that asked for `background: true` answers at
-    /// once, and a cancel through its handle drops the call at the server.
+    /// with the batch's handle, which is not an error, its page shows its
+    /// latest progress while it runs, and the result reaches the job as a
+    /// notice. One that asked for `background: true` answers at once, and a
+    /// cancel through its handle drops the call at the server.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_mcp_call_past_its_window_suspends_when_declared_and_goes_to_the_background_otherwise(
     ) {
-        let orch = env().await;
-        let (abandoned, _) = slow_tool(&orch, Duration::from_secs(30));
+        let (orch, emitted) = env_capturing().await;
+        let tool = scripted_tool(&orch, Duration::from_secs(30), []);
+        let abandoned = tool.abandoned.clone();
         let (settlement, batch) = batch_of(&orch, mcp_item(Some(60_000)), true).await;
 
         let text =
             run_suspendable_host_batch(&orch, settlement, batch, Duration::from_millis(100)).await;
         assert!(text.contains(RUN_BATCH_SUSPENDED_MARKER), "{text}");
+        assert!(was(&tool.asked_progress), "the call asked for progress");
+        let line = slow_tool_progress_line();
+        let progress: Vec<serde_json::Value> = emitted
+            .events_named("run-output")
+            .into_iter()
+            .filter(|event| event["stream"] == "progress" && event["toolUseId"] == "tool-1:0")
+            .collect();
+        let latest = progress.last().expect("the row's stream carries progress");
+        assert_eq!(latest["chunk"], line.as_str(), "{progress:?}");
+        assert!(latest["startedMs"].is_i64(), "{latest}");
+        let (_, condition) = wait_row(&orch).await;
+        let condition: serde_json::Value = serde_json::from_str(&condition).unwrap();
+        let request_id = condition["request_id"].as_str().expect("a run batch wait");
+        let page = detached::live_progress(&orch, request_id)
+            .expect("the parked batch is live")
+            .describe(chrono::Utc::now().timestamp_millis());
+        assert!(
+            page.starts_with("now running item 1 of 1 (`cairn://mcp/fake/slow`) for ")
+                && page.ends_with(&format!("; its server last reported \"{line}\"")),
+            "{page}"
+        );
         orch.db
             .local
             .execute(
@@ -16012,6 +16111,15 @@ pub(crate) mod host_batch_tests {
             stopped.elapsed()
         );
         assert!(tool_result_containing(&orch, "tool-1").await.is_none());
+        eventually(Duration::from_secs(5), || async {
+            emitted
+                .events_named("run-complete")
+                .iter()
+                .any(|event| event["toolUseId"] == "tool-1:0")
+                .then_some(())
+        })
+        .await
+        .expect("the row's live stream ends with the call");
 
         let only_row = |orch: Orchestrator| async move {
             orch.db
@@ -16050,6 +16158,16 @@ pub(crate) mod host_batch_tests {
         }
         assert!(!was(&abandoned), "going to the background cancels nothing");
         let request_id = only_row(orch.clone()).await;
+        let page = detached::live_progress(&orch, &request_id)
+            .expect("the background batch is live")
+            .describe(chrono::Utc::now().timestamp_millis());
+        assert!(
+            page.ends_with(&format!(
+                "; its server last reported \"{}\"",
+                slow_tool_progress_line()
+            )),
+            "{page}"
+        );
         assert!(
             answer
                 .text

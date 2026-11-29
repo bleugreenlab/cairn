@@ -505,6 +505,15 @@ pub(crate) fn note_item_finished(request_id: &str, index: usize, succeeded: bool
     }
 }
 
+/// Item `index` of a live batch reported progress: `line` is the latest thing
+/// its MCP server said, already bounded and scrubbed for display. Display
+/// only; it changes nothing about how the batch settles.
+pub(crate) fn note_item_progress(request_id: &str, index: usize, line: String) {
+    if let Some(control) = live_control(request_id) {
+        control.item_progress(index, line);
+    }
+}
+
 /// The longest item header a progress line quotes; a shell item's header is
 /// its whole command line.
 const PROGRESS_HEADER_CHARS: usize = 80;
@@ -515,19 +524,23 @@ pub(crate) enum BatchProgress {
     /// No machine has it: `waiting` is what it waits for.
     Queued { waiting: String },
     /// One item is running: item `index` (0-based) of `total`, since
-    /// `since_ms` (Unix milliseconds).
+    /// `since_ms` (Unix milliseconds). `note` is the latest progress its MCP
+    /// server reported, if it is an MCP-tool item that reported any.
     Running {
         index: usize,
         total: usize,
         header: String,
         since_ms: i64,
+        note: Option<String>,
     },
     /// Several items of a parallel batch are running, the earliest since
-    /// `since_ms`.
+    /// `since_ms`. `note` is the lowest-indexed running item's latest reported
+    /// progress, with its index.
     Parallel {
         running: usize,
         total: usize,
         since_ms: i64,
+        note: Option<(usize, String)>,
     },
     /// A machine has it, but it has not reported per-item progress.
     Placed { on: String },
@@ -583,13 +596,18 @@ impl BatchProgress {
                 total,
                 header,
                 since_ms,
+                note,
             } => {
                 let mut quoted: String = header.chars().take(PROGRESS_HEADER_CHARS).collect();
                 if header.chars().count() > PROGRESS_HEADER_CHARS {
                     quoted.push('…');
                 }
+                let reported = note
+                    .as_ref()
+                    .map(|note| format!("; its server last reported \"{note}\""))
+                    .unwrap_or_default();
                 format!(
-                    "now running item {} of {total} (`{quoted}`) for {}",
+                    "now running item {} of {total} (`{quoted}`) for {}{reported}",
                     index + 1,
                     elapsed(*since_ms)
                 )
@@ -598,10 +616,17 @@ impl BatchProgress {
                 running,
                 total,
                 since_ms,
-            } => format!(
-                "now running {running} of its {total} items in parallel, the first for {}",
-                elapsed(*since_ms)
-            ),
+                note,
+            } => {
+                let reported = note
+                    .as_ref()
+                    .map(|(index, note)| format!("; item {} last reported \"{note}\"", index + 1))
+                    .unwrap_or_default();
+                format!(
+                    "now running {running} of its {total} items in parallel, the first for {}{reported}",
+                    elapsed(*since_ms)
+                )
+            }
             Self::Placed { on } => {
                 format!("placed on `{on}`; it has not reported per-item progress")
             }
