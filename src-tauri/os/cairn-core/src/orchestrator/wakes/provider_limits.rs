@@ -482,8 +482,8 @@ async fn owns_held_job(orch: &Orchestrator, db: &LocalDb, job_id: &str) -> Resul
 /// What a queue hold records as its reason.
 pub const QUEUED: &str = "Queued";
 
-/// Why the run queue does not seat `job_id`'s work now (`Queued · 2nd in
-/// line`), or `None` when it does. Every launch of an issue execution's work
+/// Why the run queue does not seat `job_id`'s work now (`Queued 2`), or
+/// `None` when it does. Every launch of an issue execution's work
 /// asks this, whatever woke it, so no turn starts that the queue would not
 /// seat. Only an issue execution's work is queued: a job outside one (a
 /// thread's own session) is never refused here. A launch carrying the
@@ -513,15 +513,11 @@ pub async fn queue_job_refusal(
     if operator_message {
         return Ok(None);
     }
-    use crate::execution::queue::QueueItem;
-    let state = crate::execution::queue::admit(orch, &execution).await?;
+    let state = crate::execution::queue::read(orch).await?;
     // An execution the list does not hold (superseded, resolved, another
     // runner's) is not the queue's to refuse: the ownership and supersession
     // fences later in the same launch answer it.
-    Ok(state
-        .item(&execution)
-        .filter(|item| !item.runs)
-        .map(QueueItem::queued_label))
+    Ok(state.held_label(&execution))
 }
 
 /// Hold `job_id` while the run queue gives its execution no seat. A queue hold

@@ -8321,6 +8321,102 @@ mod tests {
         );
     }
 
+    /// cairn/7804: with the one seat taken, moving another entry above the
+    /// line seats it and displaces the running entry it pushes below. The
+    /// displaced turn's batch in flight completes and keeps its result, the
+    /// turn then stops on `Queued`, and once the seat frees (the entry above
+    /// it resolves) the displaced entry resumes on its warm session with no
+    /// one acting on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_above_the_full_line_displaces_the_lowest_and_it_resumes_unaided() {
+        use crate::orchestrator::lifecycle::park_queue_boundary;
+        let (orch, db) = standing_node("queue-move-displacement").await;
+        orch.update_settings(crate::models::UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',1,'I','active',1,1), ('i2','p',2,'Moved','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('ex','recipe-default','i','p','running',1,1),
+                     ('moved','recipe-default','i2','p','running',2,1);
+             INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
+               VALUES('j-moved','moved','i2','p','complete',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('t','s1','r1','j',1,'running','initial',1,1,1);
+             UPDATE jobs SET issue_id='i',execution_id='ex',status='running',current_turn_id='t' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        crate::execution::queue::tests::seed_stored_status(&db).await;
+        assert!(orch.process_state.begin_turn("r1", "t"));
+        let call = serde_json::json!({
+            "eventType": "assistant", "isError": false,
+            "toolUses": [{"id":"call","name":"mcp__cairn__run","input":{"commands":[{"command":"build"}]}}]
+        });
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('call-event','r1','s1','t',1,1,'assistant',?1,1)", (call.to_string(),),
+        ).await.unwrap();
+        let before = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(before.runs("ex") && !before.runs("moved"));
+
+        let after = crate::execution::queue::move_to(&orch, "moved", 1)
+            .await
+            .unwrap();
+        assert!(after.runs("moved"), "the moved entry takes the seat");
+        assert!(!after.runs("ex"), "the entry it pushes below is displaced");
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT job_id FROM provider_limit_holds
+                  WHERE state='active' AND kind='yield' AND boundary_source='queue'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("j")
+        );
+        // The batch already started runs to completion first.
+        assert_eq!(park_queue_boundary(&orch, "r1", "j").unwrap(), Some(false));
+        let result = serde_json::json!({
+            "eventType":"tool_result", "isError":false, "toolUseId":"call", "toolResult":"build succeeded"
+        });
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+             VALUES('result-event','r1','s1','t',2,2,'tool_result',?1,2)", (result.to_string(),),
+        ).await.unwrap();
+        assert_eq!(park_queue_boundary(&orch, "r1", "j").unwrap(), Some(true));
+        assert_eq!(
+            db.query_opt_text("SELECT state FROM turns WHERE id='t'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("yielded")
+        );
+        let held = crate::execution::queue::settle(&orch).await.unwrap();
+        assert_eq!(held.item("ex").unwrap().queued_label(), "Queued 1");
+
+        // The entry above it resolves: its seat frees, and the displaced entry
+        // resumes by itself on the next settle.
+        db.execute_script("UPDATE issues SET merged_at=3 WHERE id='i2';")
+            .await
+            .unwrap();
+        let freed = crate::execution::queue::settle(&orch).await.unwrap();
+        assert!(freed.runs("ex"));
+        let successor = orch
+            .process_state
+            .get_current_turn_id("r1")
+            .expect("the queue resumed the warm run");
+        assert_ne!(successor, "t");
+        assert_eq!(
+            orch.process_state.get_occupancy("r1"),
+            Some(RunOccupancy::ServingTurn(successor))
+        );
+    }
+
     /// A node with exactly one provider request on record, at `t = 0`. Later
     /// events are added by each test to say what does and does not refresh the
     /// prompt-cache horizon measured from it.

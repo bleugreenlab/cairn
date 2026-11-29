@@ -7,49 +7,45 @@
 //! superseded, withdrawn, or its issue merged or closed. Starting to run, and
 //! finishing its recipe, do not remove it.
 //!
-//! Seats are given over that one list ([`cairn_workflow::queue::selection`])
-//! by what each entry is doing: the greatest activity among its jobs, a fixed
-//! `CASE` over facts each job row stores
-//! ([`cairn_db::stored_status::jobs::QUEUE_ACTIVITY_SQL`]). Each fact is an
-//! explicit value its acting site writes in its own transaction, and the
-//! queue reads only active and wanting jobs, through a partial index on that
-//! predicate, so a pass costs the work in flight rather than the number of
-//! live executions:
+//! Seats go by position alone ([`cairn_workflow::queue::selection`]): the
+//! first entries of the list, as many as the global cap and each thread's cap
+//! allow, hold the seats, and that is the running line. Whatever an entry above
+//! the line is doing, it keeps its seat: a turn in flight, its checks, a batch,
+//! a timer, a provider limit, a question, a plan awaiting confirmation, an open
+//! pull request. A seat frees only when an entry leaves the list (its issue
+//! resolved) or is parked, or a cap rises. No timer and no age enter it.
 //!
-//! - **Active**: agent work is in flight. A turn is running or due, or the
-//!   execution waits on something Cairn is doing now (its own check lanes or
-//!   check requests, a run batch, a terminal, a tool call, a timer, a provider
-//!   limit with a known reset). It holds a seat, through the wait, wherever it
-//!   is in the list, so it never has to win one back and is never cut. A
-//!   parent parked on blocking tasks is due from the moment its last task
-//!   settles: the claimed `dependency_unblock` marker heading its job, with no
-//!   run and no `end_reason`, is its resume owed. A resume that cannot launch
-//!   stamps the marker's `end_reason`, so a stalled marker pins no seat.
-//! - **Wanting**: work is due and the queue holds it (a queue hold). It takes
-//!   a free seat by its place in the list.
-//! - **Dormant**: nothing it waits on is moving: a person (a review, a
-//!   question, a permission, an approval, an operator request), or nothing at
-//!   all. It holds no seat and keeps its place. When a person acts on it its
-//!   launch asks [`admit`], and it competes for the next free seat as wanting.
+//! What an entry is doing (its [`Activity`], the greatest among its jobs, a
+//! fixed `CASE` over facts each job row stores:
+//! [`cairn_db::stored_status::jobs::QUEUE_ACTIVITY_SQL`]) decides only what
+//! the queue does about a seat, never who has one. Above the line, the held
+//! work of a seated entry is resumed. Below it (or parked), an entry whose work
+//! is active is displaced: every running job of the execution, its sub-agent
+//! tasks included, stops at its next tool boundary, resumably, through
+//! [`crate::orchestrator::lifecycle::displace_execution`]. A batch it already
+//! started runs to completion and keeps its result. A displaced entry keeps
+//! its place and resumes by itself once the line reaches it again. A wanting
+//! entry below the line reads as queued.
 //!
-//! No timer and no age enter the decision. The two caps bound the seats
-//! globally and per thread; active work counts against them even past them,
-//! and only wanting work waits for room.
+//! So anything that changes the order or the caps can displace: a move, a
+//! higher entry that wants its seat, a lowered cap. A new filing joins at the
+//! end and so displaces no one. A launch asks [`read`], the same decision, so
+//! no turn starts that its next boundary would cut. The operator's own message
+//! runs the addressed agent wherever it is, and that turn is not displaced.
 //!
-//! What a reader sees is never the stored rank, which counts entries that take
-//! no room: a seated entry shows its place against the limit that binds it
-//! (`running 4/25`), held work its place in line under the limit holding it
-//! (`queued 3`),
-//! and dormant work only what it waits on ([`QueueItem::state`]).
+//! What a reader sees is never the stored rank: a seated entry shows its seat
+//! against the limit with less room left, whatever it waits on
+//! (`running 4/25`, `waiting on review 2/4`), a wanting entry below the line
+//! its place in the one line (`queued 3`), and any other entry below the line
+//! only what it waits on ([`QueueItem::state`]).
 //!
 //! Park is the only way out short of resolution: a parked row stays stored
-//! (so nothing re-adds it) but takes no rank, and parking stops its
-//! running work at the next tool boundary. Unpark returns it to the end.
+//! (so nothing re-adds it) but takes no rank, and its running work is
+//! displaced like any entry without a seat. Unpark returns it to the end.
 //!
 //! Every change to the list ends in [`settle`], which reads the list, decides,
-//! and resumes the held work of every seated execution. The same pass runs at
-//! startup and on the gate sweep's cadence, so a restart reproduces the seats
-//! from the stored list and the stored facts alone.
+//! and acts. The same pass runs at startup and on the gate sweep's cadence, so
+//! a restart reproduces the seats from the stored list alone.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -101,8 +97,8 @@ pub struct QueueItem {
     pub runs: bool,
     pub parked: bool,
     pub activity: Activity,
-    /// Its place against the limit that binds it; `None` when it takes no
-    /// room (dormant or parked).
+    /// Its seat against the limit that binds it, or its place in line below
+    /// the line; `None` when parked, or below the line with no work due.
     pub place: Option<QueuePlace>,
 }
 
@@ -112,7 +108,7 @@ pub struct QueueItem {
 pub enum QueuePlace {
     /// Seated: `place` of the binding limit's `of` seats.
     Seat { place: usize, of: usize },
-    /// Held for room: `place` in line under the limit holding it.
+    /// Below the line and wanting a seat: `place` in the one line.
     Line { place: usize },
 }
 
@@ -184,6 +180,29 @@ impl QueueState {
             .iter()
             .find(|item| item.execution_id == execution_id)
     }
+
+    /// What a launch of `execution_id` is told when the list gives it no
+    /// seat: `Queued 2`, its place in the one line counting itself as wanting,
+    /// which it is from the moment it asks. `None` when it is seated or not
+    /// listed.
+    pub fn held_label(&self, execution_id: &str) -> Option<String> {
+        let at = self
+            .items
+            .iter()
+            .position(|item| item.execution_id == execution_id)?;
+        let item = &self.items[at];
+        if item.runs {
+            return None;
+        }
+        if item.parked {
+            return Some(item.queued_label());
+        }
+        let ahead = self.items[..at]
+            .iter()
+            .filter(|other| other.in_line().is_some())
+            .count();
+        Some(format!("Queued {}", ahead + 1))
+    }
 }
 
 /// The list after membership is brought up to date: rows to keep in order,
@@ -254,24 +273,17 @@ pub fn plan_membership(
 }
 
 /// Decide the list: a parked row takes no position, and a row whose execution
-/// no open database knows cannot run here, so it is never seated. `asking` is
-/// an execution whose launch is asking for a seat: it competes as wanting
-/// even before anything is held for it.
+/// no open database knows cannot run here, so it is never seated and takes no
+/// seat from the rows below it.
 pub fn decide(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
     caps: QueueCaps,
-    asking: Option<&str>,
 ) -> QueueState {
     let activity = |id: &str| {
-        let stored = facts
+        facts
             .get(id)
-            .map_or(Activity::Dormant, |fact| fact.activity);
-        if asking == Some(id) && stored == Activity::Dormant {
-            Activity::Wanting
-        } else {
-            stored
-        }
+            .map_or(Activity::Dormant, |fact| fact.activity)
     };
     let listed: Vec<&StoredRow> = rows.iter().filter(|row| !row.parked).collect();
     let entries: Vec<QueueEntry> = listed
@@ -319,9 +331,7 @@ pub fn decide(
             rank: None,
             runs: false,
             parked: true,
-            activity: facts
-                .get(&row.execution_id)
-                .map_or(Activity::Dormant, |fact| fact.activity),
+            activity: activity(&row.execution_id),
             place: None,
         }
     }));
@@ -610,12 +620,13 @@ async fn execution_facts(
 }
 
 /// The queue state an issue's status projection reads from its execution:
-/// `queued` while its due work waits for a seat, `parked` when parked, none
-/// when it is seated or dormant (a dormant entry reads as what it waits on).
+/// `queued` while it is below the line with work due or being displaced,
+/// `parked` when parked, none when it is seated or has nothing due (it then
+/// reads as what it waits on).
 fn recorded_state(item: &QueueItem) -> Option<&'static str> {
     match (item.parked, item.runs, item.activity) {
         (true, _, _) => Some("parked"),
-        (false, false, Activity::Wanting) => Some("queued"),
+        (false, false, Activity::Wanting | Activity::Active) => Some("queued"),
         _ => None,
     }
 }
@@ -681,6 +692,8 @@ pub struct SettleTimings {
     pub act_resumes: usize,
     /// The part of `act_ms` spent resuming them.
     pub act_resume_ms: u64,
+    /// Unseated executions with active work the act displaced.
+    pub act_displacements: usize,
 }
 
 fn elapsed_ms(since: std::time::Instant) -> u64 {
@@ -695,13 +708,12 @@ struct Pass {
 }
 
 /// Read the list, bring its membership up to date, apply `change` to it, store
-/// it, and decide it, `asking` competing as wanting. `change` returns false
-/// when its subject is not in the list, which fails the call without writing.
-/// `caller` names the pass in its DEBUG timing line.
+/// it, and decide it. `change` returns false when its subject is not in the
+/// list, which fails the call without writing. `caller` names the pass in its
+/// DEBUG timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
-    asking: Option<&str>,
     change: impl FnOnce(&mut Vec<StoredRow>) -> Result<(), String>,
 ) -> Result<Pass, String> {
     let waited = std::time::Instant::now();
@@ -725,7 +737,7 @@ async fn under_lock(
             .await
             .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    let state = decide(&rows, &facts, caps(orch), asking);
+    let state = decide(&rows, &facts, caps(orch));
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
@@ -743,31 +755,28 @@ async fn under_lock(
     })
 }
 
-/// The list as it stands, membership brought up to date.
+/// The list as it stands, membership brought up to date. This is also the
+/// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`]):
+/// the same one the settle that displaces work reads, and since it does not
+/// depend on what any execution is doing, no settle between a launch's answer
+/// and its first turn can read the seat differently.
 pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
-    Ok(under_lock(orch, "read", None, |_| Ok(())).await?.state)
-}
-
-/// The decision a launch of `execution_id`'s work gets: seated already, or
-/// given a free seat by its place as wanting work. Every path that would start
-/// or continue an issue execution's work asks this, and nothing else.
-pub async fn admit(orch: &Orchestrator, execution_id: &str) -> Result<QueueState, String> {
-    Ok(under_lock(orch, "admit", Some(execution_id), |_| Ok(()))
-        .await?
-        .state)
+    Ok(under_lock(orch, "read", |_| Ok(())).await?.state)
 }
 
 fn missing(execution_id: &str) -> String {
     format!("Execution {execution_id} is not in this runner's queue.")
 }
 
-/// Move an entry to one-based `position`, then act on what that changes.
+/// Move an entry to one-based `position`, then act on what that changes: an
+/// entry moved above the line starts, and whatever that pushes below it is
+/// displaced.
 pub async fn move_to(
     orch: &Orchestrator,
     execution_id: &str,
     position: usize,
 ) -> Result<QueueState, String> {
-    let Pass { state, located, .. } = under_lock(orch, "move", None, |rows| {
+    let Pass { state, located, .. } = under_lock(orch, "move", |rows| {
         if rows
             .iter()
             .any(|row| row.execution_id == execution_id && row.parked)
@@ -785,28 +794,21 @@ pub async fn move_to(
     Ok(state)
 }
 
-/// Park (`true`) or unpark an entry, then act on what that changes. Parking
-/// stops the execution's running work at its next tool boundary, resumably;
-/// it is the one change that stops work the queue already seated.
+/// Park (`true`) or unpark an entry, then act on what that changes. A parked
+/// entry has no seat, so its running work is displaced like any other entry
+/// without one, and the entry below the line it frees a seat for starts.
 pub async fn set_parked(
     orch: &Orchestrator,
     execution_id: &str,
     parked: bool,
 ) -> Result<QueueState, String> {
-    let Pass { state, located, .. } = under_lock(orch, "park", None, |rows| {
+    let Pass { state, located, .. } = under_lock(orch, "park", |rows| {
         plan_park(rows, execution_id, parked)
             .then_some(())
             .ok_or_else(|| missing(execution_id))
     })
     .await?;
     act(orch, &state, &located).await;
-    if parked {
-        if let Err(error) =
-            crate::orchestrator::lifecycle::displace_execution(orch, execution_id).await
-        {
-            log::warn!("run queue could not stop parked execution {execution_id}: {error}");
-        }
-    }
     Ok(state)
 }
 
@@ -822,23 +824,31 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
         state,
         located,
         mut timings,
-    } = under_lock(orch, "settle", None, |_| Ok(())).await?;
+    } = under_lock(orch, "settle", |_| Ok(())).await?;
     let acted = std::time::Instant::now();
-    let (records, resumes, resume_ms) = act(orch, &state, &located).await;
+    let acts = act(orch, &state, &located).await;
     timings.act_ms = elapsed_ms(acted);
-    timings.act_records = records;
-    timings.act_resumes = resumes;
-    timings.act_resume_ms = resume_ms;
+    timings.act_records = acts.records;
+    timings.act_resumes = acts.resumes;
+    timings.act_resume_ms = acts.resume_ms;
+    timings.act_displacements = acts.displacements;
     Ok((state, timings))
 }
 
-/// Make the issues' statuses match the decision and resume the held work of
-/// every seated execution. Nothing seated is ever stopped here: active work
-/// holds its seat, and an unseated entry has no work running. Idempotent: a
-/// seated execution with nothing held and an unchanged state are no-ops.
-/// Returns the states recorded, the executions resumed, and the time resuming
-/// took.
-async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> (usize, usize, u64) {
+/// What one act did.
+struct Acts {
+    records: usize,
+    resumes: usize,
+    resume_ms: u64,
+    displacements: usize,
+}
+
+/// Make the issues' statuses match the decision, resume the held work of
+/// every seated execution, and displace the active work of every unseated
+/// one (below the line or parked). Idempotent: a seated execution with
+/// nothing held, an unchanged state, and an unseated job already holding its
+/// displacement are no-ops, so a repeated settle stops nothing twice.
+async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts {
     let records = record_states(state, located).await;
     let resuming = std::time::Instant::now();
     let mut resumes = 0;
@@ -853,7 +863,30 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> (usi
             );
         }
     }
-    (records, resumes, elapsed_ms(resuming))
+    let resume_ms = elapsed_ms(resuming);
+    let mut displacements = 0;
+    for item in state
+        .items
+        .iter()
+        .filter(|item| !item.runs && item.activity == Activity::Active)
+        .filter(|item| located.contains_key(&item.execution_id))
+    {
+        displacements += 1;
+        if let Err(error) =
+            crate::orchestrator::lifecycle::displace_execution(orch, &item.execution_id).await
+        {
+            log::warn!(
+                "run queue could not displace execution {}: {error}",
+                item.execution_id
+            );
+        }
+    }
+    Acts {
+        records,
+        resumes,
+        resume_ms,
+        displacements,
+    }
 }
 
 #[cfg(test)]

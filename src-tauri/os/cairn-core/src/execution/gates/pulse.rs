@@ -337,7 +337,7 @@ pub fn pass_line(trigger: Trigger, report: &SweepReport, duration: Duration) -> 
     format!(
         "execution gate sweep pass trigger={} duration_ms={} evaluated={} candidates={} \
          released={} foreclosed={} clauses={} settle_wait_ms={} settle_lock_ms={} facts_ms={} \
-         act_ms={} act_records={} act_resumes={} act_resume_ms={}",
+         act_ms={} act_records={} act_resumes={} act_resume_ms={} act_displacements={}",
         trigger.as_str(),
         duration_ms(duration),
         report.evaluated,
@@ -352,6 +352,7 @@ pub fn pass_line(trigger: Trigger, report: &SweepReport, duration: Duration) -> 
         report.queue.act_records,
         report.queue.act_resumes,
         report.queue.act_resume_ms,
+        report.queue.act_displacements,
     )
 }
 
@@ -569,7 +570,7 @@ mod tests {
              released=1 foreclosed=1 \
              clauses=issue_resolution:no_evidence=3,satisfied=1;pr_state:foreclosed=1 \
              settle_wait_ms=0 settle_lock_ms=0 facts_ms=0 act_ms=0 act_records=0 act_resumes=0 \
-             act_resume_ms=0"
+             act_resume_ms=0 act_displacements=0"
         );
         let timed = SweepReport {
             queue: crate::execution::queue::SettleTimings {
@@ -580,6 +581,7 @@ mod tests {
                 act_records: 2,
                 act_resumes: 3,
                 act_resume_ms: 25,
+                act_displacements: 1,
             },
             ..SweepReport::default()
         };
@@ -587,7 +589,7 @@ mod tests {
             pass_line(Trigger::Tick, &timed, Duration::ZERO),
             "execution gate sweep pass trigger=tick duration_ms=0 evaluated=0 candidates=0 \
              released=0 foreclosed=0 clauses=- settle_wait_ms=1 settle_lock_ms=9 facts_ms=8 \
-             act_ms=30 act_records=2 act_resumes=3 act_resume_ms=25"
+             act_ms=30 act_records=2 act_resumes=3 act_resume_ms=25 act_displacements=1"
         );
     }
 

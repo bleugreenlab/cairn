@@ -12,20 +12,41 @@ use tokio::sync::broadcast;
 use super::common::*;
 use super::unanswered_calls::{settle_unanswered_calls, InterruptCause};
 
-/// Stop every running job of `execution_id` at its next tool boundary,
-/// resumably, because the operator parked it. A turn the operator's own
-/// message started is spared: `queue_job_refusal` admits that job.
+/// A running job's turn `t` of job `j` that the queue may displace: no wait
+/// of its own parked it, no hold owns it yet, and it does not serve the
+/// operator. A turn serves the operator when an operator message to the job
+/// is still undelivered, or was delivered to this turn: claimed by its launch
+/// (after its predecessor ended) or steered into it since.
+const DISPLACEABLE_TURN_SQL: &str = "t.state='running'
+   AND NOT EXISTS (SELECT 1 FROM agent_waits w WHERE w.job_id=j.id AND w.state IN ('pending','resolving') AND COALESCE(w.hold,'parked')<>'inline')
+   AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h WHERE h.job_id=j.id AND h.state='active')
+   AND NOT EXISTS (SELECT 1 FROM queued_messages q WHERE q.job_id=j.id AND q.kind='operator'
+         AND (q.delivered_at IS NULL OR q.delivered_at >= COALESCE(
+               (SELECT COALESCE(p.ended_at, p.updated_at) FROM turns p WHERE p.id=t.predecessor_id),
+               t.created_at)))";
+
+/// Stop every running job of `execution_id` (its sub-agent tasks included,
+/// which share its execution) at its next tool boundary, resumably, because
+/// the run queue gives it no seat: it is below the line or parked. A batch a
+/// job already started runs to completion first. A turn serving the
+/// operator's own message is spared (see [`DISPLACEABLE_TURN_SQL`]). The one
+/// caller is the queue's act, after every settle; a job already holding its
+/// displacement is not selected again, so a repeat costs one read.
 pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
-    let jobs = db.query_all(
-        "SELECT j.id FROM jobs j JOIN turns t ON t.id=j.current_turn_id
-         WHERE j.execution_id=?1 AND t.state='running'
-           AND NOT EXISTS (SELECT 1 FROM agent_waits w WHERE w.job_id=j.id AND w.state IN ('pending','resolving') AND COALESCE(w.hold,'parked')<>'inline')
-           AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h WHERE h.job_id=j.id AND h.state='active')",
-        (execution_id.to_string(),), |row| row.text(0),
-    ).await.map_err(|error| error.to_string())?;
+    let jobs = db
+        .query_all(
+            format!(
+                "SELECT j.id FROM jobs j JOIN turns t ON t.id=j.current_turn_id
+                  WHERE j.execution_id=?1 AND {DISPLACEABLE_TURN_SQL}"
+            ),
+            (execution_id.to_string(),),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     for job_id in jobs {
         let lock = orch.job_launch_lock(&job_id);
         // The guard never crosses an await: admission and head capture are one
@@ -37,16 +58,20 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
             run_db_blocking(|| async {
                 // Selection may have raced a self-suspension or a provider
                 // hold. Revalidate under launch authority before arming intent.
-                let eligible = db.query_opt_text(
-                    "SELECT j.id FROM jobs j JOIN turns t ON t.id=j.current_turn_id
-                     WHERE j.id=?1 AND t.state='running'
-                       AND NOT EXISTS (SELECT 1 FROM agent_waits w WHERE w.job_id=j.id AND w.state IN ('pending','resolving') AND COALESCE(w.hold,'parked')<>'inline')
-                       AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h WHERE h.job_id=j.id AND h.state='active')",
-                    (job_id.clone(),),
-                ).await.map_err(|error| error.to_string())?;
+                let eligible = db
+                    .query_opt_text(
+                        format!(
+                            "SELECT j.id FROM jobs j JOIN turns t ON t.id=j.current_turn_id
+                              WHERE j.id=?1 AND {DISPLACEABLE_TURN_SQL}"
+                        ),
+                        (job_id.clone(),),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if eligible.is_none() {
                     return Ok(());
                 }
+                // The seat may have come back since the settle that chose it.
                 if crate::orchestrator::wakes::queue_job_refusal(&orch, &db, &job_id)
                     .await?
                     .is_none()
@@ -76,26 +101,37 @@ pub(crate) const PARKED_LINE: &str = "Parked";
 /// A model-facing tool return is the displacement boundary. Persisted holds
 /// are the intent; no in-memory notification is needed to survive a restart.
 /// Let the response reach the provider transcript before interrupting it.
-/// True when this boundary parks the turn, so the result can say so.
+/// When this boundary stops the turn, the one line its result ends on:
+/// [`PARKED_LINE`] when its execution is parked, `Queued` when it was
+/// displaced below the running line.
 pub(crate) async fn displace_at_tool_boundary(
     orch: &Orchestrator,
     run_id: &str,
     job_id: &str,
-) -> bool {
+) -> Option<&'static str> {
     let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
-        return false;
+        return None;
     };
-    if !db
+    let Ok(Some(execution_id)) = db
         .query_opt_text(
-            "SELECT id FROM provider_limit_holds WHERE job_id=?1 AND run_id=?2
-         AND state='active' AND kind='yield' AND boundary_source='queue'",
+            "SELECT COALESCE(j.execution_id, '') FROM provider_limit_holds h JOIN jobs j ON j.id=h.job_id
+              WHERE h.job_id=?1 AND h.run_id=?2
+                AND h.state='active' AND h.kind='yield' AND h.boundary_source='queue'",
             (job_id.to_string(), run_id.to_string()),
         )
         .await
-        .is_ok_and(|hold| hold.is_some())
-    {
-        return false;
-    }
+    else {
+        return None;
+    };
+    let parked = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT 1 FROM run_queue WHERE execution_id=?1 AND parked_at IS NOT NULL",
+            (execution_id,),
+        )
+        .await
+        .is_ok_and(|row| row.is_some());
     let orch = orch.clone();
     let run_id = run_id.to_string();
     let job_id = job_id.to_string();
@@ -128,7 +164,11 @@ pub(crate) async fn displace_at_tool_boundary(
             }
         }
     });
-    true
+    Some(if parked {
+        PARKED_LINE
+    } else {
+        crate::orchestrator::wakes::QUEUED
+    })
 }
 
 pub(crate) fn park_queue_boundary(

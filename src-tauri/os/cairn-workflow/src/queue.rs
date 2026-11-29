@@ -1,8 +1,9 @@
-//! Pure admission over the stored queue order and what each entry is doing.
+//! Pure admission over the stored queue order.
 
 use std::collections::HashMap;
 
-/// What an entry is doing, as its jobs' stored activity says.
+/// What an entry is doing, as its jobs' stored activity says. It numbers the
+/// line of entries waiting for a seat; it never decides a seat.
 pub use cairn_db::stored_status::jobs::Activity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,22 +27,22 @@ pub enum Place {
     /// the one with less room left after this entry: its thread's, or the
     /// fleet's.
     Seat { place: usize, of: usize },
-    /// Wanting and given no seat: its place among the entries ahead of it
-    /// held by the same limit (its thread's when the thread is full, else the
-    /// fleet's), counting itself.
+    /// Below the line and wanting a seat: its place among all such entries,
+    /// in list order, which is the order they are seated in as seats free.
     Line { place: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueDecision {
-    /// Holds a seat: active, or wanting and given a free one.
+    /// Holds a seat: above the running line.
     pub admitted: bool,
-    /// `None` for a dormant entry: it takes no room under either limit.
+    /// `None` for an entry below the line that wants no seat: it takes no
+    /// room until its work is due again.
     pub place: Option<Place>,
 }
 
 impl QueueDecision {
-    /// Its place among those waiting for a seat under the limit holding it.
+    /// Its place among those waiting for a seat, when it is one of them.
     pub fn in_line(&self) -> Option<usize> {
         match self.place {
             Some(Place::Line { place }) => Some(place),
@@ -50,105 +51,73 @@ impl QueueDecision {
     }
 }
 
-/// Seat the list. Every active entry holds a seat and counts against both
-/// caps, even past them: running work is never cut to make room. The seats
-/// left, globally and in each thread, go to wanting entries in list order. A
-/// dormant entry takes none. Zero caps honestly seat no wanting entry.
+/// Seat the list by position alone. Walking it in order, an entry takes a
+/// seat while the global cap and its thread's cap both have room; one whose
+/// thread is full is passed over, so a later entry of another thread can
+/// still be seated. Whatever an entry is doing (running, waiting on checks,
+/// a batch, a provider limit, a person, or nothing) it holds its seat while
+/// it is above the line, and anything below the line holds none. So a higher
+/// entry, a move, or a lowered cap pushes the lowest seated entry out, and a
+/// seat frees only when an entry leaves the list (resolved or parked) or a
+/// cap rises. Zero caps honestly seat nothing.
+///
+/// Every seated entry carries its seat against the binding limit; the wanting
+/// entries below the line share one line, numbered in list order.
 ///
 /// Returns one decision per input entry in the same order, in expected linear
 /// time and space bounded by the number of entries and distinct threads.
 pub fn selection(entries: &[QueueEntry], caps: QueueCaps) -> Vec<QueueDecision> {
     let mut per_thread = HashMap::<&str, usize>::new();
     let mut global = 0;
-    for entry in entries
+    let mut in_line = 0;
+    entries
         .iter()
-        .filter(|entry| entry.activity == Activity::Active)
-    {
-        global += 1;
-        if let Some(thread) = entry.thread_id.as_deref() {
-            *per_thread.entry(thread).or_default() += 1;
-        }
-    }
-    let mut fleet_line = 0;
-    let mut thread_line = HashMap::<&str, usize>::new();
-    let mut decisions: Vec<QueueDecision> = entries
-        .iter()
-        .map(|entry| match entry.activity {
-            Activity::Active => QueueDecision {
-                admitted: true,
-                place: None,
-            },
-            Activity::Dormant => QueueDecision {
-                admitted: false,
-                place: None,
-            },
-            Activity::Wanting => {
-                let thread_room = entry.thread_id.as_deref().is_none_or(|thread| {
-                    per_thread.get(thread).copied().unwrap_or(0) < caps.per_thread
+        .map(|entry| {
+            let thread_room = entry.thread_id.as_deref().is_none_or(|thread| {
+                per_thread.get(thread).copied().unwrap_or(0) < caps.per_thread
+            });
+            if thread_room && global < caps.global {
+                global += 1;
+                let fleet = (global, caps.global);
+                let (place, of) = match entry.thread_id.as_deref() {
+                    Some(thread) => {
+                        let seat = per_thread.entry(thread).or_default();
+                        *seat += 1;
+                        let own = (*seat, caps.per_thread);
+                        let room = |(place, of): (usize, usize)| of - place;
+                        if room(own) < room(fleet) {
+                            own
+                        } else {
+                            fleet
+                        }
+                    }
+                    None => fleet,
+                };
+                QueueDecision {
+                    admitted: true,
+                    place: Some(Place::Seat { place, of }),
+                }
+            } else {
+                let place = (entry.activity == Activity::Wanting).then(|| {
+                    in_line += 1;
+                    Place::Line { place: in_line }
                 });
-                if thread_room && global < caps.global {
-                    global += 1;
-                    if let Some(thread) = entry.thread_id.as_deref() {
-                        *per_thread.entry(thread).or_default() += 1;
-                    }
-                    QueueDecision {
-                        admitted: true,
-                        place: None,
-                    }
-                } else {
-                    let place = match entry.thread_id.as_deref() {
-                        Some(thread) if !thread_room => {
-                            let line = thread_line.entry(thread).or_default();
-                            *line += 1;
-                            *line
-                        }
-                        _ => {
-                            fleet_line += 1;
-                            fleet_line
-                        }
-                    };
-                    QueueDecision {
-                        admitted: false,
-                        place: Some(Place::Line { place }),
-                    }
+                QueueDecision {
+                    admitted: false,
+                    place,
                 }
             }
         })
-        .collect();
-    // Seated places, in list order, once every seat is known.
-    let mut fleet_seat = 0;
-    let mut thread_seat = HashMap::<&str, usize>::new();
-    for (entry, decision) in entries.iter().zip(decisions.iter_mut()) {
-        if !decision.admitted {
-            continue;
-        }
-        fleet_seat += 1;
-        let fleet = (fleet_seat, caps.global);
-        let (place, of) = match entry.thread_id.as_deref() {
-            Some(thread) => {
-                let seat = thread_seat.entry(thread).or_default();
-                *seat += 1;
-                let room = |(place, of): (usize, usize)| of as i64 - place as i64;
-                let own = (*seat, caps.per_thread);
-                if room(own) < room(fleet) {
-                    own
-                } else {
-                    fleet
-                }
-            }
-            None => fleet,
-        };
-        decision.place = Some(Place::Seat { place, of });
-    }
-    decisions
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use Activity::{Active, Dormant, Wanting};
 
-    fn entries(spec: &[(&str, Option<&str>, Activity)]) -> Vec<QueueEntry> {
+    fn doing(spec: &[(&str, Option<&str>, Activity)]) -> Vec<QueueEntry> {
         spec.iter()
             .map(|(id, thread, activity)| QueueEntry {
                 execution_id: (*id).into(),
@@ -156,6 +125,15 @@ mod tests {
                 activity: *activity,
             })
             .collect()
+    }
+
+    /// Entries that all want a seat.
+    fn entries(spec: &[(&str, Option<&str>)]) -> Vec<QueueEntry> {
+        let wanting: Vec<_> = spec
+            .iter()
+            .map(|(id, thread)| (*id, *thread, Wanting))
+            .collect();
+        doing(&wanting)
     }
 
     fn admitted(entries: &[QueueEntry], caps: QueueCaps) -> Vec<&str> {
@@ -173,158 +151,119 @@ mod tests {
     };
 
     #[test]
-    fn a_dormant_entry_holds_no_seat_and_keeps_its_place() {
-        let queue = entries(&[
-            ("old-review", None, Dormant),
-            ("old-check", None, Dormant),
-            ("a", Some("A"), Wanting),
-            ("b", Some("B"), Wanting),
-            ("c", Some("C"), Wanting),
-        ]);
+    fn the_first_entries_by_position_hold_the_seats() {
+        let queue = entries(&[("a", None), ("b", None), ("c", None)]);
         assert_eq!(admitted(&queue, CAPS), ["a", "b"]);
-        let decisions = selection(&queue, CAPS);
-        assert_eq!(decisions[0].place, None, "a dormant entry takes no room");
-        assert_eq!(decisions[4].in_line(), Some(1));
+        assert_eq!(selection(&queue, CAPS)[2].in_line(), Some(1));
     }
 
     #[test]
-    fn a_held_place_counts_only_work_held_by_the_same_limit() {
+    fn a_full_thread_is_passed_over_and_the_next_thread_seated() {
         let caps = QueueCaps {
             global: 3,
-            per_thread: 2,
+            per_thread: 1,
         };
         let queue = entries(&[
-            ("review-1", Some("A"), Dormant),
-            ("run-1", Some("A"), Active),
-            ("review-2", None, Dormant),
-            ("run-2", Some("B"), Active),
-            ("run-3", None, Active),
-            ("first", Some("C"), Wanting),
-            ("review-3", Some("D"), Dormant),
-            ("second", None, Wanting),
-            ("third", Some("D"), Wanting),
+            ("a1", Some("A")),
+            ("a2", Some("A")),
+            ("b1", Some("B")),
+            ("u", None),
         ]);
-        let decisions = selection(&queue, caps);
-        let line: Vec<_> = decisions.iter().map(QueueDecision::in_line).collect();
-        assert_eq!(
-            line,
-            [
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(1),
-                None,
-                Some(2),
-                Some(3)
-            ],
-            "the fleet is full: the third held entry is third, whatever sorts above it"
-        );
-        // A full thread holds its own line, apart from the fleet's.
-        let thread_full = entries(&[
-            ("a-runs", Some("A"), Active),
-            ("a-runs-too", Some("A"), Active),
-            ("a-held", Some("A"), Wanting),
-            ("u-held", None, Wanting),
-        ]);
-        let decisions = selection(
-            &thread_full,
-            QueueCaps {
-                global: 2,
-                per_thread: 2,
-            },
-        );
-        assert_eq!(decisions[2].in_line(), Some(1));
-        assert_eq!(decisions[3].in_line(), Some(1));
+        assert_eq!(admitted(&queue, caps), ["a1", "b1", "u"]);
+        assert_eq!(selection(&queue, caps)[1].in_line(), Some(1));
     }
 
     #[test]
-    fn a_seat_reads_against_the_limit_with_less_room() {
+    fn an_entry_placed_higher_pushes_out_exactly_the_lowest_seated_one() {
+        // Under the global cap: `new` above both seated entries unseats `b`.
+        let queue = entries(&[("new", None), ("a", None), ("b", None)]);
+        assert_eq!(admitted(&queue, CAPS), ["new", "a"]);
+        // Under the thread cap: only the thread-mate goes; the fleet has room.
+        let caps = QueueCaps {
+            global: 3,
+            per_thread: 1,
+        };
+        let queue = entries(&[("a-new", Some("A")), ("b", Some("B")), ("a-old", Some("A"))]);
+        assert_eq!(admitted(&queue, caps), ["a-new", "b"]);
+    }
+
+    #[test]
+    fn lowering_a_cap_unseats_from_the_bottom() {
+        let queue = entries(&[("a", None), ("b", None), ("c", None)]);
+        let three = QueueCaps {
+            global: 3,
+            per_thread: 3,
+        };
+        assert_eq!(admitted(&queue, three), ["a", "b", "c"]);
+        let one = QueueCaps {
+            global: 1,
+            per_thread: 3,
+        };
+        assert_eq!(admitted(&queue, one), ["a"]);
+        let lines: Vec<_> = selection(&queue, one)
+            .iter()
+            .map(QueueDecision::in_line)
+            .collect();
+        assert_eq!(lines, [None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn a_seat_reads_against_the_limit_with_less_room_whatever_it_waits_on() {
         let caps = QueueCaps {
             global: 25,
             per_thread: 4,
         };
-        let queue = entries(&[
+        let queue = doing(&[
             ("review", Some("A"), Dormant),
             ("a1", Some("A"), Active),
             ("u1", None, Active),
             ("a2", Some("A"), Wanting),
-            ("u2", None, Wanting),
+            ("u2", None, Dormant),
         ]);
         let places: Vec<_> = selection(&queue, caps).iter().map(|d| d.place).collect();
         assert_eq!(
             places,
             [
-                None,
                 Some(Place::Seat { place: 1, of: 4 }),
-                Some(Place::Seat { place: 2, of: 25 }),
                 Some(Place::Seat { place: 2, of: 4 }),
-                Some(Place::Seat { place: 4, of: 25 }),
+                Some(Place::Seat { place: 3, of: 25 }),
+                Some(Place::Seat { place: 3, of: 4 }),
+                Some(Place::Seat { place: 5, of: 25 }),
             ]
         );
     }
 
     #[test]
-    fn an_active_entry_keeps_its_seat_and_is_never_cut_for_one_above_it() {
-        // `waiting` was dormant and a person just acted on it: it wants a
-        // seat, sits above both active entries, and still waits for a free one.
-        let queue = entries(&[
-            ("waiting", None, Wanting),
-            ("on-its-check", None, Active),
-            ("working", None, Active),
+    fn the_wanting_entries_below_the_line_share_one_line() {
+        let queue = doing(&[
+            ("a1", Some("A"), Dormant),
+            ("u1", None, Active),
+            ("a2", Some("A"), Wanting),
+            ("review", None, Dormant),
+            ("u2", None, Wanting),
+            ("b1", Some("B"), Wanting),
         ]);
-        assert_eq!(admitted(&queue, CAPS), ["on-its-check", "working"]);
-        assert_eq!(selection(&queue, CAPS)[0].in_line(), Some(1));
-        // Active work past a lowered cap keeps running; nothing new starts.
-        let lowered = QueueCaps {
-            global: 1,
-            per_thread: 1,
-        };
-        assert_eq!(admitted(&queue, lowered), ["on-its-check", "working"]);
+        let line: Vec<_> = selection(&queue, CAPS)
+            .iter()
+            .map(QueueDecision::in_line)
+            .collect();
+        assert_eq!(
+            line,
+            [None, None, Some(1), None, Some(2), Some(3)],
+            "one line across threads; below the line, work not due takes no place"
+        );
     }
 
     #[test]
-    fn a_woken_entry_takes_the_next_free_seat_by_its_place() {
-        let queue = entries(&[
-            ("resumed", None, Wanting),
-            ("running", None, Active),
-            ("filed-later", None, Wanting),
-        ]);
-        assert_eq!(admitted(&queue, CAPS), ["resumed", "running"]);
-        assert_eq!(selection(&queue, CAPS)[2].in_line(), Some(1));
-    }
-
-    #[test]
-    fn active_entries_fill_their_thread_before_a_wanting_one_is_seated() {
-        let caps = QueueCaps {
-            global: 3,
-            per_thread: 1,
-        };
-        let queue = entries(&[
-            ("a-wants", Some("A"), Wanting),
-            ("a-runs", Some("A"), Active),
-            ("b-wants", Some("B"), Wanting),
-            ("u", None, Wanting),
-        ]);
-        assert_eq!(admitted(&queue, caps), ["a-runs", "b-wants", "u"]);
-        assert_eq!(selection(&queue, caps)[0].in_line(), Some(1));
-    }
-
-    #[test]
-    fn the_same_list_and_activity_decide_the_same_seats() {
-        let stored = entries(&[
-            ("a", Some("A"), Wanting),
-            ("b", Some("A"), Active),
-            ("u", None, Dormant),
-        ]);
+    fn the_same_list_decides_the_same_seats() {
+        let stored = entries(&[("a", Some("A")), ("b", Some("A")), ("u", None)]);
         assert_eq!(selection(&stored, CAPS), selection(&stored.clone(), CAPS));
         assert!(selection(&[], CAPS).is_empty());
     }
 
     #[test]
-    fn zero_caps_seat_no_wanting_entry() {
-        let queue = entries(&[("a", Some("A"), Wanting), ("u", None, Wanting)]);
+    fn zero_caps_seat_nothing() {
+        let queue = entries(&[("a", Some("A")), ("u", None)]);
         let none = QueueCaps {
             global: 0,
             per_thread: 1,

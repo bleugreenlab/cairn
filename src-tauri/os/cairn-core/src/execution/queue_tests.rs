@@ -1,9 +1,12 @@
-//! The run queue's authority, as cairn/7646 states its acceptance: an active
-//! entry holds its seat wherever it is and is never cut; a dormant entry holds
-//! none and keeps its place; work that wants a seat takes the next free one
-//! by its place; a launch with no seat is held, not started; park removes an
-//! entry and unpark restores it; the same stored list and facts always decide
-//! the same seats.
+//! The run queue's authority, as cairn/7804 states its acceptance: the first
+//! entries by position hold the seats whatever each is doing; an active wait
+//! keeps its seat and is displaced only when the order puts it below the
+//! line; a move above a full line seats the moved entry and displaces exactly
+//! the lowest seated one under the binding cap; a lowered cap displaces from
+//! the bottom; a displaced entry resumes unaided when a seat frees; a launch
+//! with no seat is held, not started; an operator-message turn is never
+//! displaced; park removes an entry and unpark restores it; the same stored
+//! list always decides the same seats.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,15 +51,15 @@ fn joined(facts: &HashMap<String, ExecutionFact>) -> Vec<StoredRow> {
 }
 
 fn seated(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>) -> Vec<String> {
-    seated_asking(rows, facts, None)
+    seated_under(rows, facts, CAPS)
 }
 
-fn seated_asking(
+fn seated_under(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
-    asking: Option<&str>,
+    caps: QueueCaps,
 ) -> Vec<String> {
-    decide(rows, facts, CAPS, asking)
+    decide(rows, facts, caps)
         .items
         .into_iter()
         .filter(|item| item.runs)
@@ -74,27 +77,36 @@ fn order(rows: &[StoredRow]) -> Vec<&str> {
 use Activity::{Active, Dormant, Wanting};
 
 #[test]
-fn dormant_entries_ahead_hold_no_seat_and_held_work_behind_them_runs() {
-    // Tonight's shape: old entries waiting on a review, a person or a
-    // finished check fill the top of the list; work that is due sits below.
+fn every_entry_above_the_line_holds_its_seat_whatever_it_waits_on() {
+    // A review at the top keeps its seat while it waits on a person: a seat
+    // frees only when the issue resolves or the entry is parked.
     let facts = facts(&[
-        ("july-review", None, Dormant),
-        ("july-check", None, Dormant),
+        ("review", None, Dormant),
         ("question", Some("R"), Dormant),
         ("cairn-a", Some("C"), Wanting),
-        ("cairn-b", None, Wanting),
-        ("cairn-c", None, Wanting),
+        ("cairn-b", None, Active),
     ]);
     let rows = joined(&facts);
-    assert_eq!(seated(&rows, &facts), ["cairn-a", "cairn-b"]);
-    let state = decide(&rows, &facts, CAPS, None);
-    assert_eq!(state.item("july-review").unwrap().rank, Some(1));
-    assert_eq!(state.item("july-review").unwrap().place, None);
-    assert_eq!(state.item("cairn-c").unwrap().queued_label(), "Queued 1");
+    assert_eq!(seated(&rows, &facts), ["review", "question"]);
+    let state = decide(&rows, &facts, CAPS);
+    let held = state.item("cairn-a").unwrap();
+    assert_eq!(held.queued_label(), "Queued 1");
+    assert_eq!(recorded_state(held), Some("queued"));
+    // Below the line and active: displaced, and recorded as queued meanwhile.
+    // It takes a place in line once its work is held.
+    let displaced = state.item("cairn-b").unwrap();
+    assert!(!displaced.runs);
+    assert_eq!(displaced.in_line(), None);
+    assert_eq!(recorded_state(displaced), Some("queued"));
+    // A seated entry waiting on a person reads as what it waits on, and keeps
+    // its seat number.
+    let review = state.item("review").unwrap();
+    assert_eq!(recorded_state(review), None);
+    assert_eq!(review.state(Some("review")), "waiting on review 1/2");
 }
 
 #[test]
-fn an_entry_waiting_on_its_running_check_keeps_its_seat() {
+fn an_active_wait_keeps_its_seat_and_is_displaced_only_below_the_line() {
     let mut facts = facts(&[
         ("checking", None, Active),
         ("other", None, Active),
@@ -102,114 +114,111 @@ fn an_entry_waiting_on_its_running_check_keeps_its_seat() {
     ]);
     let rows = joined(&facts);
     assert_eq!(seated(&rows, &facts), ["checking", "other"]);
-    // Its verdict lands and wakes it: its launch asks while it still reads
-    // active (the attempt is live until the woken turn exists), so it is
-    // seated and never held behind `due`.
-    assert_eq!(
-        seated_asking(&rows, &facts, Some("checking")),
-        ["checking", "other"]
-    );
-    // Once it hands off and nothing it waits on moves, its seat is freed.
+    // Its checks finish and it waits on review: it keeps its seat, so the
+    // wake that follows is not an arrival and costs nobody theirs.
     facts.get_mut("checking").unwrap().activity = Dormant;
-    assert_eq!(seated(&rows, &facts), ["other", "due"]);
+    assert_eq!(seated(&rows, &facts), ["checking", "other"]);
+    facts.get_mut("checking").unwrap().activity = Active;
+    assert_eq!(seated(&rows, &facts), ["checking", "other"]);
+    // Only the order puts it below the line.
+    let mut moved = rows.clone();
+    assert!(plan_move(&mut moved, "checking", 3));
+    assert_eq!(seated(&moved, &facts), ["other", "due"]);
 }
 
 #[test]
-fn a_woken_dormant_entry_takes_the_next_free_seat_by_its_place() {
-    let facts = facts(&[
-        ("old", None, Dormant),
-        ("running", None, Active),
-        ("filed-later", None, Wanting),
-    ]);
-    let rows = joined(&facts);
-    assert_eq!(seated(&rows, &facts), ["running", "filed-later"]);
-    // A person replies to `old`: its launch asks for a seat. Its resumed work
-    // outranks the later filing, which has not started, so it takes the seat.
-    let asked = decide(&rows, &facts, CAPS, Some("old"));
-    assert!(asked.item("old").unwrap().runs);
-    assert_eq!(asked.item("filed-later").unwrap().in_line(), Some(1));
-    // Once the later filing is running, nothing running is cut for `old`: it
-    // is held as first in line for the next free seat.
-    let mut started = facts.clone();
-    started.get_mut("filed-later").unwrap().activity = Active;
-    let held = decide(&rows, &started, CAPS, Some("old"));
-    let old = held.item("old").unwrap();
-    assert!(!old.runs);
-    assert_eq!(old.queued_label(), "Queued 1");
-}
-
-#[test]
-fn a_move_to_the_top_waits_for_a_free_seat_and_cuts_nothing() {
-    let facts = facts(&[
+fn a_move_above_the_full_line_seats_it_and_unseats_exactly_the_lowest_seated_one() {
+    // The fleet cap binds: the lowest seated entry overall goes.
+    let facts_global = facts(&[
         ("a1", Some("A"), Active),
         ("b1", Some("B"), Active),
         ("c1", Some("C"), Wanting),
     ]);
-    let mut rows = joined(&facts);
+    let mut rows = joined(&facts_global);
+    assert_eq!(seated(&rows, &facts_global), ["a1", "b1"]);
     assert!(plan_move(&mut rows, "c1", 1));
     assert_eq!(order(&rows), ["c1", "a1", "b1"]);
-    assert_eq!(seated(&rows, &facts), ["a1", "b1"]);
-    assert_eq!(
-        decide(&rows, &facts, CAPS, None)
-            .item("c1")
-            .unwrap()
-            .in_line(),
-        Some(1)
-    );
+    assert_eq!(seated(&rows, &facts_global), ["c1", "a1"]);
+    // The thread cap binds: only the moved entry's thread-mate goes, though a
+    // lower entry of another thread sits below it.
+    let caps = QueueCaps {
+        global: 3,
+        per_thread: 1,
+    };
+    let facts_thread = facts(&[
+        ("a-old", Some("A"), Active),
+        ("b1", Some("B"), Active),
+        ("a-new", Some("A"), Wanting),
+    ]);
+    let mut rows = joined(&facts_thread);
+    assert_eq!(seated_under(&rows, &facts_thread, caps), ["a-old", "b1"]);
+    assert!(plan_move(&mut rows, "a-new", 1));
+    assert_eq!(seated_under(&rows, &facts_thread, caps), ["a-new", "b1"]);
 }
 
-/// The specimen: work that starts at once was told it stood 52nd. What any
-/// surface says comes from [`QueueItem::state`], and only work that takes
-/// room carries a number.
 #[test]
-fn the_state_shown_counts_only_work_that_takes_room() {
-    let mut spec: Vec<(String, Option<&str>, Activity)> = (0..40)
-        .map(|n| (format!("review-{n}"), Some("T"), Dormant))
-        .collect();
-    spec.push(("filed".into(), Some("T"), Dormant));
-    let borrowed: Vec<(&str, Option<&str>, Activity)> = spec
-        .iter()
-        .map(|(id, thread, activity)| (id.as_str(), *thread, *activity))
-        .collect();
-    let filed_facts = facts(&borrowed);
+fn lowering_the_cap_unseats_from_the_bottom() {
+    let facts = facts(&[
+        ("a", None, Active),
+        ("b", None, Active),
+        ("c", None, Active),
+    ]);
+    let rows = joined(&facts);
+    let wide = QueueCaps {
+        global: 3,
+        per_thread: 3,
+    };
+    assert_eq!(seated_under(&rows, &facts, wide), ["a", "b", "c"]);
+    let narrow = QueueCaps {
+        global: 1,
+        per_thread: 3,
+    };
+    assert_eq!(seated_under(&rows, &facts, narrow), ["a"]);
+}
+
+/// What any surface says comes from [`QueueItem::state`]: every seated entry,
+/// whatever it waits on, carries its seat against the limit with less room
+/// left, and the wanting entries below the line share one line.
+#[test]
+fn the_state_shown_numbers_every_seat_and_one_line() {
     let caps = QueueCaps {
         global: 25,
         per_thread: 4,
     };
-    // Filed and asking with room free: it starts, and is never in line.
-    let started = decide(&joined(&filed_facts), &filed_facts, caps, Some("filed"));
+    let filed_facts = facts(&[
+        ("review-0", Some("T"), Dormant),
+        ("review-1", Some("T"), Dormant),
+        ("filed", Some("T"), Wanting),
+    ]);
+    let started = decide(&joined(&filed_facts), &filed_facts, caps);
     let filed = started.item("filed").unwrap();
-    assert_eq!(filed.rank, Some(41));
+    assert_eq!(filed.rank, Some(3));
     assert_eq!(filed.in_line(), None);
-    assert_eq!(filed.state(None), "running 1/4");
-    // A waiting-on-review entry has no number.
-    let review = started.item("review-0").unwrap();
-    assert_eq!(review.place, None);
-    assert_eq!(review.state(Some("review")), "waiting on review");
+    assert_eq!(filed.state(None), "running 3/4");
+    assert_eq!(
+        started.item("review-0").unwrap().state(Some("review")),
+        "waiting on review 1/4"
+    );
 
-    // The fleet is full: the third held entry is third, whatever sorts above.
     let full = facts(&[
         ("r1", None, Dormant),
         ("a1", Some("A"), Active),
-        ("b1", Some("B"), Active),
         ("h1", None, Wanting),
         ("r2", Some("C"), Dormant),
-        ("h2", Some("C"), Wanting),
+        ("h2", Some("A"), Wanting),
         ("h3", Some("D"), Wanting),
     ]);
-    let held = decide(&joined(&full), &full, CAPS, None);
-    let h3 = held.item("h3").unwrap();
-    assert_eq!(h3.in_line(), Some(3));
-    assert_eq!(h3.state(None), "queued 3");
-    assert_eq!(
-        held.item("a1").unwrap().state(Some("check")),
-        "waiting on check 1/1"
-    );
-    // A seated entry waiting on its thread keeps its seat number.
-    assert_eq!(
-        held.item("a1").unwrap().state(Some("alpha")),
-        "waiting on alpha 1/1"
-    );
+    let held = decide(&joined(&full), &full, CAPS);
+    let state = |id: &str, waiting| held.item(id).unwrap().state(waiting);
+    assert_eq!(state("r1", Some("review")), "waiting on review 1/2");
+    assert_eq!(state("a1", Some("check")), "waiting on check 2/2");
+    assert_eq!(state("h1", None), "queued 1");
+    // Below the line with nothing due: no number.
+    assert_eq!(held.item("r2").unwrap().place, None);
+    assert_eq!(state("r2", Some("review")), "waiting on review");
+    // One line across threads, whatever sorts between.
+    assert_eq!(state("h2", None), "queued 2");
+    assert_eq!(state("h3", None), "queued 3");
 }
 
 #[test]
@@ -220,10 +229,11 @@ fn park_removes_an_entry_and_unpark_returns_it_to_the_end() {
         ("c1", Some("C"), Wanting),
     ]);
     let mut rows = joined(&facts);
+    assert_eq!(seated(&rows, &facts), ["a1", "b1"]);
     assert!(plan_park(&mut rows, "a1", true));
     assert_eq!(order(&rows), ["b1", "c1"]);
-    assert_eq!(seated(&rows, &facts), ["b1", "c1"]);
-    let state = decide(&rows, &facts, CAPS, Some("a1"));
+    assert_eq!(seated(&rows, &facts), ["b1", "c1"], "its seat goes to c1");
+    let state = decide(&rows, &facts, CAPS);
     let a1 = state.item("a1").unwrap();
     assert!(a1.parked && a1.rank.is_none() && a1.place.is_none() && !a1.runs);
     // A parked execution is never added back by membership.
@@ -257,7 +267,7 @@ fn membership_follows_liveness_and_an_unknown_row_keeps_its_place() {
     let offline = plan_membership(rows, &facts, &known(&facts));
     assert!(offline.dropped.is_empty());
     assert_eq!(order(&offline.rows), ["a1", "b1"]);
-    assert_eq!(seated_asking(&offline.rows, &facts, Some("b1")), ["a1"]);
+    assert_eq!(seated(&offline.rows, &facts), ["a1"]);
 }
 
 #[test]
@@ -290,7 +300,7 @@ fn the_stored_list_and_facts_alone_reproduce_the_seats() {
     let reread = plan_membership(rows.clone(), &facts, &known(&facts));
     assert!(!reread.changed, "a reread writes nothing");
     assert_eq!(seated(&reread.rows, &facts), before);
-    assert_eq!(before, ["u", "a2"]);
+    assert_eq!(before, ["u", "a1"]);
 }
 
 #[test]
@@ -1136,8 +1146,8 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
 
 /// A parent that an earlier build held behind the queue the moment its last
 /// task settled (a queue resume hold resting on its `dependency_unblock`
-/// marker) is seated by the next settle, ahead of wanting work and past a full
-/// cap, and so has its held resume released; it never reads as queued.
+/// marker) keeps the seat its place gives it, so the next settle releases its
+/// held resume ahead of wanting work below it; it never reads as queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     let orch = crate::resources::references::test_orchestrator(
@@ -1150,11 +1160,10 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     .unwrap();
     let db = orch.db.local.clone();
     seed_project(&db).await;
-    // `busy` fills the one seat; `due` wants one and is ahead of `parent`.
+    // `parent` holds the one seat by its place; `due` wants one below it.
     for (n, id, job_status, turn_state) in [
-        (1, "busy", "running", "running"),
+        (1, "parent", "running", "yielded"),
         (2, "due", "pending", "complete"),
-        (3, "parent", "running", "yielded"),
     ] {
         db.execute_script(format!(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
@@ -1247,7 +1256,7 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
             .await
             .unwrap(),
         None,
-        "active work keeps its seat"
+        "the first entry holds the seat"
     );
     db.execute_script(
         "INSERT INTO queued_messages(id,job_id,content,delivery,created_at,kind)
@@ -1262,6 +1271,101 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
         None,
         "the operator's own message runs the addressed agent"
     );
+}
+
+/// The executions' jobs that hold the queue's displacement intent (an active
+/// queue yield), sorted.
+async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
+    let mut jobs = db
+        .query_all(
+            "SELECT job_id FROM provider_limit_holds
+              WHERE state='active' AND kind='yield' AND boundary_source='queue'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    jobs.sort();
+    jobs
+}
+
+/// A lowered cap displaces from the bottom: every running job of each
+/// execution pushed below the line (a sub-agent task, which shares its
+/// parent's execution, included) gets its boundary displacement intent, while
+/// a turn serving the operator's own message, delivered before it started, is
+/// spared even below the line. A settle repeated after that arms nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn() {
+    let orch = crate::resources::references::test_orchestrator(
+        crate::storage::migrated_test_db("run-queue-lowered-cap.db").await,
+    );
+    orch.update_settings(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(3),
+        ..Default::default()
+    })
+    .unwrap();
+    let db = orch.db.local.clone();
+    seed_project(&db).await;
+    for (n, id) in [(1, "top"), (2, "addressed"), (3, "bottom")] {
+        db.execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i-{id}','p',{n},'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('{id}','recipe-default','i-{id}','p','running',{n},1);
+             INSERT INTO jobs(id,execution_id,project_id,status,created_at,updated_at)
+               VALUES('j-{id}','{id}','p','running',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('s-{id}','j-{id}','claude','native-{id}','open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r-{id}','j-{id}','s-{id}','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,ended_at,updated_at)
+               VALUES('t0-{id}','s-{id}','r-{id}','j-{id}',1,'complete','initial',1,5,5);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at)
+               VALUES('t-{id}','s-{id}','r-{id}','j-{id}',2,'t0-{id}','running','follow_up',7,7);
+             UPDATE jobs SET current_turn_id='t-{id}' WHERE id='j-{id}';"
+        ))
+        .await
+        .unwrap();
+    }
+    // `bottom` has a sub-agent task running under the same execution.
+    db.execute_script(
+        "INSERT INTO jobs(id,execution_id,parent_job_id,project_id,status,created_at,updated_at)
+           VALUES('j-task','bottom','j-bottom','p','running',1,1);
+         INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+           VALUES('s-task','j-task','claude','native-task','open',1,1,1);
+         INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+           VALUES('r-task','j-task','s-task','live',1,1);
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+           VALUES('t-task','s-task','r-task','j-task',1,'running','initial',7,7);
+         UPDATE jobs SET current_turn_id='t-task' WHERE id='j-task';
+         INSERT INTO queued_messages(id,job_id,content,delivery,created_at,delivered_at,kind)
+           VALUES('m','j-addressed','?','queue',6,6,'operator');",
+    )
+    .await
+    .unwrap();
+    seed_stored_status(&db).await;
+
+    let wide = settle(&orch).await.unwrap();
+    assert!(["top", "addressed", "bottom"]
+        .iter()
+        .all(|id| wide.runs(id)));
+    assert!(displaced_jobs(&db).await.is_empty());
+
+    orch.update_settings(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let narrow = settle(&orch).await.unwrap();
+    assert!(narrow.runs("top"));
+    assert!(!narrow.runs("addressed") && !narrow.runs("bottom"));
+    assert_eq!(
+        displaced_jobs(&db).await,
+        ["j-bottom", "j-task"],
+        "the bottom execution and its task stop; the operator's turn runs on"
+    );
+    settle(&orch).await.unwrap();
+    assert_eq!(displaced_jobs(&db).await, ["j-bottom", "j-task"]);
 }
 
 /// The facts read as it stood before cairn/7718: every live execution on the
@@ -1453,8 +1557,8 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
             "run-released"
         ]
     );
-    let state = decide(&ours.rows, &facts, CAPS, None);
-    assert_eq!(state, decide(&theirs.rows, &old_facts, CAPS, None));
+    let state = decide(&ours.rows, &facts, CAPS);
+    assert_eq!(state, decide(&theirs.rows, &old_facts, CAPS));
     for item in &state.items {
         assert_eq!(
             located

@@ -34,16 +34,17 @@ use crate::turso::params;
 
 use super::StatusWritten;
 
-/// What a run-queue entry is doing.
+/// What a run-queue entry is doing. Position alone decides seats; this decides
+/// what the queue does about an entry's seat or its lack of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
     /// Agent work is in flight: a turn running or due, or a wait on something
-    /// Cairn is doing now. It holds its seat however far down the list it is.
+    /// Cairn is doing now. Below the line, it is displaced.
     Active,
-    /// Work is due but not started: it takes a free seat by its place.
+    /// Work is due and the queue holds it: above the line, it is resumed.
     Wanting,
-    /// Nothing it waits on is moving. It keeps its place and holds no seat.
+    /// Nothing it waits on is moving: nothing to resume or displace.
     Dormant,
 }
 

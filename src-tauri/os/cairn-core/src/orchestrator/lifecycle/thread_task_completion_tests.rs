@@ -391,19 +391,20 @@ async fn thread_task_completion_resumes_parked_thread_once() {
     );
 }
 
-/// A parent parked on blocking tasks keeps its execution's run-queue seat from
-/// parking through its resume: with the one seat taken by other running work
-/// and another execution wanting it, the last task's completion is admitted
-/// rather than held behind the queue, so no queue hold is armed. The parent
-/// has no current session, so its resume then fails for a reason that is not
-/// the queue; its marker records the refused launch and stops holding a seat.
+/// A parent parked on blocking tasks keeps the run-queue seat its place gives
+/// it from parking through its resume: holding the one seat, with running
+/// work and another execution wanting a seat below it, the last task's
+/// completion is admitted rather than held behind the queue, so no queue hold
+/// is armed. The parent has no current session, so its resume then fails for
+/// a reason that is not the queue; its marker records the refused launch and
+/// it reads as having nothing in flight.
 ///
 /// The resume is not necessarily this thread's: the task's recompute also
 /// dispatches it on a detached thread, and whichever claims the anchor first
 /// launches and releases. Under load the detached one wins and the warm
 /// transition returns before the marker is released, so the release is awaited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parked_parent_is_admitted_past_a_full_queue_when_its_task_completes() {
+async fn parked_parent_keeps_its_seat_through_its_resume_when_its_task_completes() {
     let db = test_db().await;
     let task = Task {
         last_turn: LastTurn::Running,
@@ -416,8 +417,8 @@ async fn parked_parent_is_admitted_past_a_full_queue_when_its_task_completes() {
                  ('i-due','p',3,'I','active',1,1);
          UPDATE executions SET issue_id = 'i-host' WHERE id = 'e-host';
          INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-           VALUES('e-busy','recipe-default','i-busy','p','running',0,1),
-                 ('e-due','recipe-default','i-due','p','running',0,2);
+           VALUES('e-busy','recipe-default','i-busy','p','running',2,1),
+                 ('e-due','recipe-default','i-due','p','running',3,2);
          INSERT INTO jobs(id,execution_id,project_id,status,created_at,updated_at)
            VALUES('j-busy','e-busy','p','running',1,1),('j-due','e-due','p','pending',1,1);
          INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
@@ -481,7 +482,7 @@ async fn parked_parent_is_admitted_past_a_full_queue_when_its_task_completes() {
     assert_eq!(
         host.activity,
         crate::execution::queue::Activity::Dormant,
-        "a stalled marker pins no seat"
+        "a stalled marker reads as nothing in flight"
     );
     assert_eq!(
         text(

@@ -1147,7 +1147,7 @@ pub(crate) const SETTINGS_MAX_OPEN_TRIAGE_ISSUES: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_MAX_CONCURRENT_EXECUTIONS: KeySpec = KeySpec::new(
     "maxConcurrentExecutions",
     KeyType::Int,
-    "seats in this runner's ordered queue (minimum 1): work in flight, or waiting on something Cairn is doing, holds one; work waiting on a person or on nothing moving holds none and keeps its place",
+    "seats in this runner's ordered queue (minimum 1): the first entries by position hold them, whatever each is waiting on; lowering it stops the lowest-placed running work at its next tool boundary, resumably",
 );
 pub(crate) const SETTINGS_MAX_OPEN_CHILDREN_PER_THREAD: KeySpec = KeySpec::new(
     "maxOpenChildrenPerThread",
