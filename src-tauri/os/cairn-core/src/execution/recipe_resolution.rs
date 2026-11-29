@@ -155,6 +155,54 @@ impl RecipeResolution {
     }
 }
 
+/// The filing reply's line under the recipe line: what the recipe hands off
+/// when it ends, read from its nodes, and where this project defines a recipe
+/// of another shape. A creator who wanted no PR learns here that one is coming,
+/// before it is published.
+///
+/// An end is a node nothing leaves: a `pr` node, or an artifact some step
+/// writes through its `context-out` (a living doc or a literal input is not a
+/// handoff).
+pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_key: &str) -> String {
+    use crate::models::{RecipeNodeType, CONTEXT_OUT_HANDLE};
+    let mut ends: Vec<String> = Vec::new();
+    for node in &recipe.nodes {
+        if recipe
+            .edges
+            .iter()
+            .any(|edge| edge.source_node_id == node.id)
+        {
+            continue;
+        }
+        let end = match node.node_type {
+            RecipeNodeType::Pr => Some("publishes a PR".to_string()),
+            RecipeNodeType::Artifact => node
+                .artifact_config
+                .as_ref()
+                .filter(|_| {
+                    recipe.edges.iter().any(|edge| {
+                        edge.target_node_id == node.id && edge.source_handle == CONTEXT_OUT_HANDLE
+                    })
+                })
+                .map(|config| format!("ends in the {} artifact", config.name)),
+            _ => None,
+        };
+        if let Some(end) = end.filter(|end| !ends.contains(end)) {
+            ends.push(end);
+        }
+    }
+    let ends = if ends.is_empty() {
+        "ends with no PR and no artifact handoff".to_string()
+    } else {
+        ends.join(" or ")
+    };
+    let recipes = cairn_uri::CairnResource::ProjectRecipes {
+        project: cairn_uri::canonical_project(project_key),
+    }
+    .to_uri();
+    format!("{ends} · for a different handoff, define a project recipe at {recipes}")
+}
+
 /// The sha256 of the candidates as stored, so the hash addresses exactly the
 /// option set a resolution chose among.
 pub fn candidates_hash(candidates: &[RecipeCandidate]) -> String {
@@ -958,22 +1006,29 @@ mod tests {
             env.db.query_opt_text(sql, ()).await.unwrap().unwrap()
         }
 
-        /// The reply's resolution block: a recipe line, one line per agent
-        /// step, then the fix line.
+        /// The reply's resolution block: a recipe line, the line saying what
+        /// the recipe ends in (memory-triage ends in a `pr` node), one line
+        /// per agent step, then the fix line.
         fn assert_resolution(reply: &str, recipe_line: &str) {
             let lines: Vec<&str> = reply.lines().collect();
             let at = lines
                 .iter()
                 .position(|line| *line == recipe_line)
                 .unwrap_or_else(|| panic!("no `{recipe_line}` in:\n{reply}"));
+            assert_eq!(
+                lines[at + 1],
+                "publishes a PR · for a different handoff, define a project recipe at \
+                 cairn://p/prj/recipes",
+                "no end line in:\n{reply}"
+            );
             assert!(
-                lines[at + 1].starts_with("Integrator "),
+                lines[at + 2].starts_with("Integrator "),
                 "no step line in:\n{reply}"
             );
             assert!(
-                lines[at + 2].starts_with("change a step: patch cairn://p/prj/")
-                    && lines[at + 2].contains("{agent:\"integrator\",snapshot:{models:[...]}}")
-                    && lines[at + 2].contains("re-run: append {recipe:\"memory-triage\""),
+                lines[at + 3].starts_with("change a step: patch cairn://p/prj/")
+                    && lines[at + 3].contains("{agent:\"integrator\",snapshot:{models:[...]}}")
+                    && lines[at + 3].contains("re-run: append {recipe:\"memory-triage\""),
                 "no fix line in:\n{reply}"
             );
         }
@@ -1027,6 +1082,7 @@ mod tests {
             let steps = preview().await;
             let reply = crate::mcp::handlers::executions::resolution_lines(
                 &filing,
+                None,
                 &steps,
                 "cairn://p/prj/4",
                 1,

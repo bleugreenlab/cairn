@@ -335,6 +335,16 @@ async fn load_snapshot_and_jobs(
     Ok((snapshot, by_node))
 }
 
+/// A stored execution's recipe, as its snapshot froze it.
+pub(crate) async fn execution_recipe(
+    db: &LocalDb,
+    execution_id: &str,
+) -> Result<RecipeSnapshot, String> {
+    load_snapshot_and_jobs(db, execution_id)
+        .await
+        .map(|(snapshot, _)| snapshot.recipe)
+}
+
 /// Preview every agent step of a stored execution, held or started, the way
 /// each step's own launch will read its snapshot: its node's allotment, else
 /// its agent's, else the workspace default; its job's pin; and the choices

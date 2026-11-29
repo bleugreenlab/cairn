@@ -252,8 +252,9 @@ async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
     }
 }
 
-/// The reply's resolution block: the recipe and why, one line per agent step,
-/// and the ways to change it.
+/// The reply's resolution block: the recipe and why, what it ends in (`ends`,
+/// from [`recipe_end_line`](crate::execution::recipe_resolution::recipe_end_line)),
+/// one line per agent step, and the ways to change it.
 ///
 /// The fix hint is keyed to each step's state, so following it changes what
 /// runs. A step that has not launched and is not pinned selects within its
@@ -263,12 +264,14 @@ async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
 /// next turn.
 pub(crate) fn resolution_lines(
     filing: &ExecutionFiling,
+    ends: Option<String>,
     steps: &Result<Vec<crate::execution::launch_preview::StepPreview>, String>,
     issue_uri: &str,
     seq: i32,
 ) -> String {
     use crate::execution::launch_preview::StepPick;
     let mut lines = vec![filing.resolution.line()];
+    lines.extend(ends);
     match steps {
         Ok(steps) => lines.extend(steps.iter().map(|step| step.line())),
         Err(error) => lines.push(format!("preview unavailable: {error}")),
@@ -438,7 +441,20 @@ pub(crate) async fn start_execution_from_collection(
             execution.id
         );
     }
-    let mut resolved = resolution_lines(&filing, &steps, &issue_uri, seq);
+    let ends =
+        match crate::execution::launch_preview::execution_recipe(&owning_db, &execution.id).await {
+            Ok(recipe) => Some(crate::execution::recipe_resolution::recipe_end_line(
+                &recipe, &key,
+            )),
+            Err(error) => {
+                log::warn!(
+                    "execution {} filed without its end line: {error}",
+                    execution.id
+                );
+                None
+            }
+        };
+    let mut resolved = resolution_lines(&filing, ends, &steps, &issue_uri, seq);
     for replaced in &launched.superseded_execution_ids {
         let replaced_seq = owning_db
             .query_opt_i64(
