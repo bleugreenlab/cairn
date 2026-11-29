@@ -664,9 +664,11 @@ pub struct RunBatchEnvelope {
     pub over_ceiling: Option<OverCeiling>,
     /// Each item's status in input order, an item a sequential batch stopped
     /// before included; empty when the call ran no items (a refusal, a
-    /// `waitFor`). The MCP edge carries it as `structuredContent.items` and the
-    /// SDKs as their run result's `items`, so a caller reads an item's exit code
-    /// instead of parsing `text`.
+    /// `waitFor`). The SDKs carry it as their run result's `items`, so code
+    /// reads an item's exit code instead of parsing `text`. The MCP edge sends
+    /// only `text` (a client shows the model `structuredContent` in place of
+    /// the text), so an agent learns a failed item from `isError` and the
+    /// text's first-line summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<RunItemStatus>,
     /// The batch's own status when it ended as a whole without its items'
@@ -699,20 +701,6 @@ impl RunBatchEnvelope {
         self.invalid_input
             || self.items.iter().any(|item| !item.succeeded)
             || self.batch.as_ref().is_some_and(|batch| !batch.succeeded)
-    }
-
-    /// The typed statuses as an MCP `structuredContent` object, `None` when
-    /// there are none.
-    pub fn structured_content(&self) -> Option<serde_json::Value> {
-        if self.items.is_empty() && self.batch.is_none() {
-            return None;
-        }
-        let mut object = serde_json::Map::new();
-        object.insert("items".into(), serde_json::json!(self.items));
-        if let Some(batch) = &self.batch {
-            object.insert("batch".into(), serde_json::json!(batch));
-        }
-        Some(serde_json::Value::Object(object))
     }
 }
 
