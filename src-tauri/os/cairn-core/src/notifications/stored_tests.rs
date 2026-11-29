@@ -916,14 +916,65 @@ async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
          INSERT INTO tenets (id, project_id, number, proposing_thread_id, statement, status, origin,
                              proposer_principal_json, created_at, updated_at)
            VALUES ('tn-1', 'p', 1, 't-design', 'Proposed.', 'proposed', 'standing', '{{}}', {n}, {n});
+         INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+           VALUES ('j-pr', 'e', 'i', 'p', 'Shipper', 'running', 1, 1, 'shipper');
          INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
-           VALUES ('a1', 'j', 'plan', '{{}}', 1, 'plan', 0, {n}, {n});",
+           VALUES ('a1', 'j', 'plan', '{{}}', 1, 'plan', 0, {n}, {n}),
+                  ('a-pr', 'j-pr', 'pr', '{{}}', 1, 'create-pr', 0, {n}, {n});
+         INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                                     status, merge_method, checks_status, github_mergeable, opened_at, updated_at)
+           VALUES ('mr', 'j-pr', 'p', 'i', 'Ship it', 'feature', 'main', 'open', 'rebase', 'passed',
+                   'MERGEABLE', {n}, {n});",
         n = now
     ))
     .await
     .unwrap();
+    let pr_migration = rest
+        .iter()
+        .copied()
+        .find(|migration| migration.name() == "pr_ready_detail")
+        .expect("the registry names pr_ready_detail");
     MigrationRunner::new(rest).run(&db).await.unwrap();
     assert_stored_is_derived(&db, "backfill").await;
+
+    // A backfilled PR row holds the detail the live writer stores for the same
+    // merge request, and replaying the repair changes nothing.
+    async fn details(db: &LocalDb) -> Vec<(String, String)> {
+        db.query_all(
+            "SELECT kind || ':' || source_id, detail_json FROM operator_notifications ORDER BY 1",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+    }
+    async fn pr_detail(db: &LocalDb) -> String {
+        db.query_one(
+            "SELECT detail_json FROM operator_notifications WHERE kind = 'pr_ready' AND source_id = 'mr'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+    let backfilled = details(&db).await;
+    db.execute_script(pr_migration.sql()).await.unwrap();
+    assert_eq!(details(&db).await, backfilled, "a second run");
+    let stored_json = pr_detail(&db).await;
+    db.execute(
+        "DELETE FROM operator_notifications WHERE kind = 'pr_ready'",
+        (),
+    )
+    .await
+    .unwrap();
+    db.write(|conn| Box::pin(async move { stored::pr_row_opened(conn, "mr").await.map(|_| ()) }))
+        .await
+        .unwrap();
+    let live_json = pr_detail(&db).await;
+    let parse = |json: &str| serde_json::from_str::<stored::PrDetail>(json).unwrap();
+    assert_eq!(parse(&stored_json), parse(&live_json));
+    assert_eq!(stored_json, live_json);
+    assert_eq!(parse(&stored_json).title, "Ship it");
 }
 
 // ---------------------------------------------------------------------------

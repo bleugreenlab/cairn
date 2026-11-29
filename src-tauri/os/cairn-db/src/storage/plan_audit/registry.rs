@@ -141,7 +141,7 @@ const fn trigger(
 
 const SEARCH_OUTBOX: &str = "queues one search_outbox row for the written row; reads no table";
 const IMMUTABLE: &str = "refuses the write with RAISE; reads no table";
-const ADDRESS_NUMBER: &str = "upserts its (kind, scope) address_counters row by primary key, then stamps the inserted row by its primary key (cairn/7650)";
+const ADDRESS_NUMBER: &str = "creates its (kind, scope) address_counters row if absent and bumps it, both by primary key, then stamps the inserted row by its primary key (cairn/7650, cairn/7793)";
 const ROW_CHECK: &str = "checks the written row's own columns with RAISE; reads no table";
 const DISJOINT: &str =
     "probes the sibling table by its (observation_id, test_id) key, which a unique index serves";

@@ -255,6 +255,92 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     );
     assert!(!redirect.contains("batch output"), "{redirect}");
 
+    // Every batch of a job takes its own number at receipt (the ledger's
+    // `INSERT OR IGNORE` once left later ones repeating the first's), whether
+    // its call answered inline or it detached; the collection, the page and
+    // the cancel all name it by that one number.
+    const INLINE: &str = "0d1a4f61-0000-4000-8000-000000000002";
+    const DETACHED: &str = "0d1a4f61-0000-4000-8000-000000000003";
+    seed::seed(&db, INLINE, "toolu_inline", "job", "run", "p", 3_000_000).await;
+    seed::seed_end(&db, INLINE, End::Answered, None, 3_000_100).await;
+    seed::seed(
+        &db,
+        DETACHED,
+        "toolu_detached",
+        "job",
+        "run",
+        "p",
+        3_100_000,
+    )
+    .await;
+    db.execute(
+        "INSERT INTO run_batch_detached (request_id, job_id, run_id, label, commits, holds_branch, state, reason, created_ms)
+         VALUES (?1, 'job', 'run', 'rebuild uri-wasm', 0, 0, 'running', 'call could not suspend', 3100000)",
+        (DETACHED,),
+    )
+    .await
+    .unwrap();
+    let home = "cairn://p/prj/builder";
+    let collection =
+        super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None).await;
+    assert!(
+        collection.contains(&format!("`{home}/batches/3` 'rebuild uri-wasm'")),
+        "{collection}"
+    );
+    for (segment, request) in [("1", REQUEST), ("2", INLINE), ("3", DETACHED)] {
+        let page = super::super::node::read_node_batches(
+            &orch,
+            &db,
+            "prj",
+            0,
+            0,
+            "builder",
+            None,
+            Some(segment),
+        )
+        .await;
+        assert!(
+            page.starts_with(&format!("# Request `{request}`")),
+            "batches/{segment}: {page}"
+        );
+        let cancellable = segment == "3";
+        assert_eq!(
+            page.contains(&super::super::node::cancel_line(home, segment)),
+            cancellable,
+            "batches/{segment}: {page}"
+        );
+    }
+    let cancel = |segment: &str| {
+        let item = crate::mcp::types::ChangeItem {
+            target: format!("{home}/batches/{segment}"),
+            mode: crate::mcp::types::ChangeMode::Patch,
+            payload: Some(serde_json::json!({"action": "cancel"})),
+        };
+        let orch = orch.clone();
+        async move {
+            let request = crate::mcp::types::McpCallbackRequest {
+                tool: "write".into(),
+                ..Default::default()
+            };
+            crate::resources::mutations::dispatch_resource_change(&orch, &request, 0, &item, true)
+                .await
+                .map(|applied| applied.summary)
+                .map_err(|failure| failure.error)
+        }
+    };
+    let detached = cancel("3")
+        .await
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+    assert!(
+        detached.starts_with("Would cancel run batch 3"),
+        "{detached}"
+    );
+    let inline = cancel("2").await.unwrap_err();
+    assert!(
+        inline.contains("no run batch 2 is in flight"),
+        "the inline batch has ended: {inline}"
+    );
+
     db.execute(
         "UPDATE run_batch_detached SET state='running', output=NULL WHERE request_id=?1",
         (REQUEST,),

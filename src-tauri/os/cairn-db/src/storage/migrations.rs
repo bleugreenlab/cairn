@@ -6281,6 +6281,79 @@ mod tests {
             .execute("UPDATE requests SET updated_at = 9 WHERE id = 'q2'", ())
             .await
             .is_err());
+
+        // cairn/7793: under the first triggers a writer's `INSERT OR IGNORE`
+        // swallowed the counter's bump, so its row repeated the number before
+        // it. The repair keeps the earliest holder and renumbers the rest past
+        // their scope's highest number, and the new triggers keep counting.
+        db.execute_script(
+            "
+            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+              VALUES('r5','j','run','p',5);
+            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+              VALUES('r4','j','run','p',4);
+            INSERT OR IGNORE INTO messages(id, channel_type, sender_name, content, created_at)
+              VALUES('m4','project','a','fourth',4);
+            ",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            query_text(
+                &db,
+                "SELECT group_concat(request_id || ':' || number, ' ') FROM (SELECT * FROM run_batch_requests WHERE job_id = 'j' ORDER BY request_id)"
+            )
+            .await
+            .unwrap(),
+            "r1:1 r2:2 r4:2 r5:2",
+            "the first triggers repeat a number under OR IGNORE"
+        );
+        let repair = TURSO_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.name().ends_with("address_numbers_policy_safe"))
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(repair.len(), 2);
+        assert_eq!(
+            TEAM_MIGRATIONS
+                .iter()
+                .filter(|migration| migration.name().ends_with("address_numbers_policy_safe"))
+                .count(),
+            1
+        );
+        MigrationRunner::new(repair).run(&db).await.unwrap();
+        db.execute_script(
+            "
+            INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+              VALUES('r6','j','run','p',6);
+            INSERT OR IGNORE INTO messages(id, channel_type, sender_name, content, created_at)
+              VALUES('m5','project','a','fifth',5);
+            INSERT OR IGNORE INTO operator_messages(id, project_id, sender_home, sender_job_id, via, content, created_at)
+              VALUES('om4','p','h','j','app','fourth',4);
+            ",
+        )
+        .await
+        .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT group_concat(request_id || ':' || number, ' ') FROM (SELECT * FROM run_batch_requests WHERE job_id = 'j' ORDER BY request_id)",
+                "r1:1 r2:2 r4:3 r5:4 r6:5",
+            ),
+            (
+                "SELECT group_concat(id || ':' || number, ' ') FROM (SELECT * FROM messages WHERE id IN ('m3','m4','m5') ORDER BY id)",
+                "m3:3 m4:4 m5:5",
+            ),
+            (
+                "SELECT group_concat(id || ':' || number, ' ') FROM (SELECT * FROM operator_messages WHERE id IN ('om3','om4') ORDER BY id)",
+                "om3:3 om4:4",
+            ),
+            (
+                "SELECT group_concat(kind || ':' || last, ' ') FROM (SELECT * FROM address_counters WHERE scope IN ('j', '') AND kind IN ('run_batch','message') ORDER BY kind)",
+                "message:5 run_batch:5",
+            ),
+        ] {
+            assert_eq!(query_text(&db, sql).await.unwrap(), expected, "{sql}");
+        }
     }
 
     #[tokio::test]

@@ -96,9 +96,15 @@ fn scope_clause(kind: Numbered) -> String {
         .unwrap_or_default()
 }
 
-/// The storage id of the row a number names within `scope`. Two runners on
-/// one team replica can mint the same number before a pull, so the earliest
-/// row wins a tie.
+/// The most storage ids an ambiguity refusal names.
+const AMBIGUOUS_SHOWN: usize = 5;
+
+/// The storage id of the row a number names within `scope`.
+///
+/// Two runners on one team replica can mint the same number before a pull.
+/// A number that names more than one row is refused, naming each row's
+/// storage id (which still addresses it), so an address never silently opens
+/// a row other than the one its reply was about.
 pub async fn id_for_number(
     db: &LocalDb,
     kind: Numbered,
@@ -106,18 +112,38 @@ pub async fn id_for_number(
     number: u64,
 ) -> Result<Option<String>, String> {
     let sql = format!(
-        "SELECT {} FROM {} WHERE number = ?1{} ORDER BY rowid LIMIT 1",
+        "SELECT {} FROM {} WHERE number = ?1{} ORDER BY rowid LIMIT {}",
         kind.id_column(),
         kind.table(),
-        scope_clause(kind)
+        scope_clause(kind),
+        AMBIGUOUS_SHOWN + 1
     );
-    let number = i64::try_from(number).map_err(|error| error.to_string())?;
+    let wide = i64::try_from(number).map_err(|error| error.to_string())?;
+    let map = |row: &turso::Row| row.text(0);
     let result = match (kind.scope_column(), scope) {
-        (Some(_), Some(scope)) => db.query_opt_text(sql, (number, scope.to_string())).await,
+        (Some(_), Some(scope)) => db.query_all(sql, (wide, scope.to_string()), map).await,
         (Some(_), None) => return Ok(None),
-        (None, _) => db.query_opt_text(sql, (number,)).await,
+        (None, _) => db.query_all(sql, (wide,), map).await,
     };
-    result.map_err(|error| format!("look up {} {number}: {error}", kind.noun()))
+    let mut ids = result.map_err(|error| format!("look up {} {number}: {error}", kind.noun()))?;
+    if ids.len() <= 1 {
+        return Ok(ids.pop());
+    }
+    let more = if ids.len() > AMBIGUOUS_SHOWN {
+        ids.truncate(AMBIGUOUS_SHOWN);
+        ", and more"
+    } else {
+        ""
+    };
+    let listed = ids
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "{} {number} is ambiguous: more than one row took that number ({listed}{more}). Address the one you mean by its storage id.",
+        kind.noun()
+    ))
 }
 
 /// The number a stored row took, or `None` when no row has that id (in
@@ -314,5 +340,54 @@ mod tests {
             )
         );
         assert_eq!(body.matches("Adjusted:").count(), 1);
+
+        // The run ledger writes with `INSERT OR IGNORE`, and an outer conflict
+        // policy overrides every one inside a trigger: the counter must still
+        // move, so each batch of a job takes its own number, and a repeated
+        // insert of one batch takes none.
+        for id in ["b1", "b2", "b1", "b3"] {
+            db.execute(
+                "INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+                 VALUES(?1, 'job', 'run', 'p', 1)",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap();
+        }
+        for (id, number) in [("b1", 1), ("b2", 2), ("b3", 3)] {
+            assert_eq!(
+                number_of(&db, Numbered::RunBatch, Some("job"), id)
+                    .await
+                    .unwrap(),
+                Some(number),
+                "{id}"
+            );
+        }
+
+        // A number two rows share (a team replica's race) is refused, naming
+        // both, never resolved to either; each still opens by its storage id.
+        db.execute(
+            "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+             VALUES('twin', 'job', 'run', 'p', 2, 2)",
+            (),
+        )
+        .await
+        .unwrap();
+        let refusal = resolve(&db, Numbered::RunBatch, Some("job"), "2")
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.starts_with("run batch 2 is ambiguous")
+                && refusal.contains("`b2`")
+                && refusal.contains("`twin`"),
+            "{refusal}"
+        );
+        assert_eq!(
+            resolve(&db, Numbered::RunBatch, Some("job"), "twin")
+                .await
+                .unwrap()
+                .map(|r| (r.id, r.number)),
+            Some(("twin".to_string(), 2))
+        );
     }
 }
