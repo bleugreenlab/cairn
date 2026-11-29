@@ -1864,7 +1864,9 @@ pub(crate) fn answerer_label(
         AppearanceTransport::NonOperatorInvoke => {
             "a signed-in user without operator rights".to_string()
         }
-        AppearanceTransport::LocalInvoke => "an unauthenticated local call".to_string(),
+        // A loopback caller with neither credential: a script, the CLI, an
+        // agent shell. It may say who it is; nothing verified it.
+        AppearanceTransport::LocalInvoke => "an unverified local caller".to_string(),
         AppearanceTransport::Ingress | AppearanceTransport::ServedApi => {
             "an unrecognized answerer".to_string()
         }
@@ -5252,6 +5254,14 @@ pub(crate) mod tests {
                 Some("telegram")
             ),
             "a reply on telegram"
+        );
+        assert_eq!(
+            answerer_label(AppearanceTransport::AuthenticatedDesktop, None, None),
+            "the operator"
+        );
+        assert_eq!(
+            answerer_label(AppearanceTransport::LocalInvoke, None, None),
+            "an unverified local caller"
         );
     }
 
