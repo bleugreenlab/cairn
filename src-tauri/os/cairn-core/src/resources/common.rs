@@ -34,6 +34,8 @@ pub(super) struct ResourceArtifact {
     pub(super) data: String,
     output_name: Option<String>,
     artifact_type: String,
+    /// When this version was last written, in epoch seconds.
+    pub(super) updated_at: i64,
 }
 
 impl ResourceArtifact {
@@ -72,7 +74,7 @@ pub(super) const JOB_COLUMNS: &str = "
     parent_tool_use_id IS NOT NULL
 ";
 
-const ARTIFACT_COLUMNS: &str = "data, output_name, artifact_type";
+const ARTIFACT_COLUMNS: &str = "data, output_name, artifact_type, updated_at";
 
 pub(super) fn storage_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
@@ -278,6 +280,7 @@ fn resource_artifact_from_row(row: &cairn_db::turso::Row) -> DbResult<ResourceAr
         data: row.text(0)?,
         output_name: row.opt_text(1)?,
         artifact_type: row.text(2)?,
+        updated_at: row.i64(3)?,
     })
 }
 

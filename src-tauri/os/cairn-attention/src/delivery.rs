@@ -1216,8 +1216,9 @@ fn assistant_text(data: &str) -> Option<String> {
 }
 
 /// What a review push asks the reader to look at: the artifact's preview from
-/// the references resolver, which reads its own `title` and optional `summary`
-/// as bounded lines and never the body, then the address. The resolver reads a
+/// the references resolver, which reads its own `title` and its `summary` (or,
+/// lacking one, the body's first prose line) as bounded lines and never more of
+/// the body, then the address. The resolver reads a
 /// node's generic `.../artifact` alias as its PR, not as "the newest artifact of
 /// any name", which could be a later working document such as a `plan`
 /// (CAIRN-1953). `None` for an address that is not a node or task artifact, or

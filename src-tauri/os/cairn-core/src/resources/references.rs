@@ -282,13 +282,77 @@ impl NodeRef {
     }
 }
 
-/// The first line of `text` that is prose rather than a markdown heading, rule,
-/// or blank, collapsed to one bounded line.
+/// The first line of markdown `text` that is prose, collapsed to one bounded
+/// line. Blank lines, headings, horizontal rules and fenced code are passed
+/// over, and the list, task or quote markers opening a line are stripped, so a
+/// document whose substance starts in a bullet under a heading still says what
+/// it is about.
 fn first_prose_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("---"))
-        .map(cairn_attention::delivery::one_line_excerpt)
+    let mut fence: Option<&str> = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(marker) = fence {
+            if line.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| line.starts_with(m)) {
+            fence = Some(marker);
+            continue;
+        }
+        if line.starts_with('#') || is_rule(line) {
+            continue;
+        }
+        let prose = without_block_markers(line);
+        if !prose.is_empty() {
+            return Some(cairn_attention::delivery::one_line_excerpt(prose));
+        }
+    }
+    None
+}
+
+/// A markdown thematic break: three or more of one of `-`, `*` or `_`, spaces
+/// allowed between them.
+fn is_rule(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = marks.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && {
+        let rest: Vec<char> = marks.collect();
+        rest.len() >= 2 && rest.iter().all(|c| *c == first)
+    }
+}
+
+/// `line` without the quote, list-item and task-box markers that open it.
+fn without_block_markers(mut line: &str) -> &str {
+    loop {
+        let rest = line
+            .strip_prefix('>')
+            .or_else(|| {
+                ["- ", "* ", "+ ", "[ ] ", "[x] ", "[X] "]
+                    .into_iter()
+                    .find_map(|marker| line.strip_prefix(marker))
+            })
+            .or_else(|| {
+                let digits =
+                    line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let after = &line[digits..];
+                (digits > 0)
+                    .then(|| {
+                        after
+                            .strip_prefix(". ")
+                            .or_else(|| after.strip_prefix(") "))
+                    })
+                    .flatten()
+            });
+        match rest {
+            Some(rest) => line = rest.trim_start(),
+            // An empty item, its marker's trailing space trimmed away.
+            None if matches!(line, "-" | "*" | "+") => return "",
+            None => return line,
+        }
+    }
 }
 
 async fn issue_preview(
@@ -432,9 +496,12 @@ async fn node_preview(orch: &Orchestrator, cite: &Cite, node: &NodeRef) -> Optio
     })
 }
 
-/// A node's work product named by its artifact's own `title` and `summary`;
-/// the body is never inlined. `None` for an artifact that does not resolve,
-/// does not parse, or has no title.
+/// A node's work product named by its artifact's own `title`, described by its
+/// `summary` or, lacking one, the first prose line of its markdown `body` or
+/// `content` (a board or a plan rarely carries a summary), and dated by when
+/// its newest version was last written. Nothing past that one line of the body
+/// is inlined. `None` for an artifact that does not resolve, does not parse, or
+/// has no title.
 async fn artifact_preview(
     orch: &Orchestrator,
     cite: &Cite,
@@ -445,36 +512,36 @@ async fn artifact_preview(
     let name = name.unwrap_or(ALIAS_ARTIFACT).to_string();
     let artifact_name = name.clone();
     let key = node.clone();
-    let data = read_resource(&db, move |conn| {
+    let artifact = read_resource(&db, move |conn| {
         Box::pin(async move {
             let node = key;
             let job_id = node.job_id(conn).await?;
-            Ok::<_, String>(
-                get_named_artifact_for_job(conn, &job_id, &artifact_name)
-                    .await
-                    .map(|artifact| artifact.data),
-            )
+            Ok::<_, String>(get_named_artifact_for_job(conn, &job_id, &artifact_name).await)
         })
     })
     .await
     .map_err(|error| unresolved(&cite.uri, &error))
     .ok()
     .flatten()?;
-    let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&artifact.data).ok()?;
+    let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
     let field = |key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_str)
+        text(key)
             .filter(|text| !text.trim().is_empty())
             .map(cairn_attention::delivery::one_line_excerpt)
     };
+    let line = field("summary").or_else(|| {
+        ["body", "content"]
+            .into_iter()
+            .find_map(|key| text(key).and_then(first_prose_line))
+    });
     Some(ReferenceEntry::Preview {
         uri: cite.uri.clone(),
         resource: cite.resource.clone(),
         title: field("title")?,
         status: None,
-        line: field("summary"),
-        at: None,
+        line,
+        at: Some(artifact.updated_at),
     })
 }
 

@@ -341,11 +341,66 @@ async fn artifact(orch: &Orchestrator, name: &str, version: i64, data: &str, at:
         .unwrap();
 }
 
+#[test]
+fn the_prose_line_passes_over_headings_rules_and_fenced_code() {
+    let board = "# Test cull mission\n\n## Mission\n\n---\n```text\nnot prose\n```\n\n- Apply the plan fully.\n- Then report.";
+    assert_eq!(
+        first_prose_line(board).as_deref(),
+        Some("Apply the plan fully.")
+    );
+    assert_eq!(
+        first_prose_line("~~~\n# inside a fence\n~~~\n> 1. [x] Quoted step").as_deref(),
+        Some("Quoted step")
+    );
+    assert_eq!(
+        first_prose_line("* * *\n***Bold*** start").as_deref(),
+        Some("***Bold*** start")
+    );
+    assert_eq!(
+        first_prose_line("1.5 GB freed").as_deref(),
+        Some("1.5 GB freed")
+    );
+    assert_eq!(first_prose_line(""), None);
+    assert_eq!(first_prose_line("## Only\n\n```\ncode\n```\n- \n>"), None);
+}
+
+/// A board or plan with no `summary` is described by its body's opening prose
+/// and dated by when its newest version was last written, in epoch seconds.
+#[tokio::test]
+async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
+    let orch = fixture("references-board.db", &[]).await;
+    artifact(
+        &orch,
+        "board",
+        1,
+        r###"{"title":"Test cull mission","content":"## Mission\n\n- Apply the plan fully.\n\nMore."}"###,
+        40,
+    )
+    .await;
+    orch.db
+        .local
+        .execute("UPDATE artifacts SET updated_at=45 WHERE id='board-v1'", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve_reference(&orch, &format!("{NODE}/board")).await,
+        Some(ReferenceEntry::Preview {
+            uri: format!("{NODE}/board"),
+            resource: "node-artifact".into(),
+            title: "Test cull mission".into(),
+            status: None,
+            line: Some("Apply the plan fully.".into()),
+            at: Some(45),
+        })
+    );
+}
+
 /// A review push's line is the resolver's artifact preview: the newest version
 /// of the named artifact, the `/artifact` alias read as the PR rather than the
-/// newest artifact of any name, and never the body.
+/// newest artifact of any name, its summary when it has one, and otherwise the
+/// body's opening line and nothing after it.
 #[tokio::test]
-async fn a_review_push_names_the_artifact_title_and_summary_not_its_body() {
+async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
     use crate::orchestrator::attention_delivery::render_push_resolved;
     let orch = fixture("references-review.db", &[]).await;
     artifact(
@@ -360,7 +415,7 @@ async fn a_review_push_names_the_artifact_title_and_summary_not_its_body() {
         &orch,
         "create-pr",
         2,
-        r#"{"title":"Rebase onto main","body":"BODY sentinel"}"#,
+        r###"{"title":"Rebase onto main","body":"## Summary\n\nRebases cleanly.\n\nBODY sentinel"}"###,
         20,
     )
     .await;
@@ -390,6 +445,7 @@ async fn a_review_push_names_the_artifact_title_and_summary_not_its_body() {
             rendered,
             format!(
                 "{}\n\nWork product ready for review: Rebase onto main\n\
+                 Rebases cleanly.\n\
                  Read {uri} for the current content.",
                 header(&uri)
             )
