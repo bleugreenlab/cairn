@@ -1032,9 +1032,8 @@ async fn settle_publication(
         LandingEvidence::Landed { commit, .. } => {
             // The source stays reserved, and the store's objects leased, from
             // before the first metadata read until the pin is released: in
-            // that order, then the store lock for the re-point. A store whose
-            // maintenance holds it, or whose bookmark cannot be read, defers
-            // the whole recovery with nothing moved.
+            // that order, then the store lock for the re-point. A bookmark
+            // that cannot be read defers the whole recovery with nothing moved.
             let (_reservation, context, store) =
                 reserve_landed_source(orch, db, &pending.job_id).await?;
             let _lease = if crate::jj::is_jj_dir(&store) {

@@ -580,9 +580,6 @@ pub(crate) enum BusyReason {
     /// Another operation reserves the branch (or, for a store-wide
     /// mutation, a branch of the store).
     Reservation(String),
-    /// Store maintenance (reclamation, garbage collection) holds the objects
-    /// a capture needs.
-    StoreMaintenance(String),
     /// An install's acceptance is not settled: the branch's head is not
     /// exactly what the journal row can prove. No writer may move the branch
     /// until it is (a repair when `status` is `unknown`).
@@ -801,9 +798,6 @@ impl std::fmt::Display for PreparationRefusal {
                 "an earlier install of this branch is not settled (acceptance {acceptance_id} is \
                  {status}); nothing moves the branch until it is"
             ),
-            Self::Busy(BusyReason::StoreMaintenance(reason)) => {
-                write!(f, "the project store is under maintenance: {reason}")
-            }
             Self::Busy(BusyReason::ReservationRequired) => {
                 write!(f, "the branch must be reserved before it is prepared")
             }
@@ -3052,11 +3046,6 @@ impl Context<'_> {
                     "the declared plan or carry no longer matches the captured head and base"
                         .to_string(),
                 ));
-            }
-            Err(crate::jj::AdvanceComputeError::Busy) => {
-                return Err(PreparationRefusal::Busy(BusyReason::StoreMaintenance(
-                    "store maintenance holds the objects the replay needs".to_string(),
-                )));
             }
             // Evidence the engine could not account for refuses; it is never
             // read as an answer.
@@ -6117,9 +6106,6 @@ async fn set_item_outcome(
 
 fn capture_refusal(error: crate::jj::AdvanceCaptureError, store: &Path) -> PreparationRefusal {
     match error {
-        crate::jj::AdvanceCaptureError::Busy(reason) => {
-            PreparationRefusal::Busy(BusyReason::StoreMaintenance(reason))
-        }
         crate::jj::AdvanceCaptureError::UnsettledOperations { heads } => {
             PreparationRefusal::Unresolved {
                 coordinate: store.display().to_string(),

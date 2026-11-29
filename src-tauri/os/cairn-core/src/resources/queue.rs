@@ -1,4 +1,6 @@
 //! Presentation of the runner's single ordered queue.
+#[cfg(test)]
+use crate::execution::queue::QueuePlace;
 use crate::execution::queue::{self, Activity, QueueItem};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -32,7 +34,7 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     let mut items = Vec::with_capacity(state.items.len());
     for item in state.items {
         let mut row = QueueRow {
-            state: plain_state(&item, None),
+            state: item.state(None),
             item,
             project_id: None,
             project_key: None,
@@ -91,8 +93,8 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                             }
                             if state.as_deref() == Some("yielded") {
                                 if let Some(reason) = wait.opt_text(1)? {
-                                    if let Some(reason) = wait_label(&reason) {
-                                        reasons.push(reason);
+                                    if let Some(label) = wait_label(&reason) {
+                                        reasons.push((label, answered_by_thread(&reason)));
                                     }
                                 }
                             }
@@ -112,20 +114,20 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                                 [id.as_str()],
                             ).await?;
                             if supply.next().await?.is_some() {
-                                waiting = Some("provider limit");
+                                waiting = Some(("provider limit", false));
                             }
                         }
                         if !active && waiting.is_none() {
                             let scope = crate::execution::approvals::ApprovalScope::Issues(vec![issue_id.clone()]);
                             if !crate::execution::approvals::pending_approvals_conn(conn, &scope).await?.is_empty() {
-                                waiting = Some("review");
+                                waiting = Some(("review", true));
                             } else {
                                 let mut prs = conn.query(
                                     "SELECT checks_status FROM merge_requests WHERE issue_id = ?1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
                                     [issue_id.as_str()],
                                 ).await?;
                                 if prs.next().await?.is_some() {
-                                    waiting = Some("review");
+                                    waiting = Some(("review", true));
                                 }
                             }
                         }
@@ -139,9 +141,13 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
                 row.project_key = Some(key);
                 row.issue_number = Some(number);
                 row.issue_title = Some(title);
+                let waiting = waiting.map(|(label, by_thread)| match (&thread, by_thread) {
+                    (Some(thread), true) => thread.clone(),
+                    _ => label.to_string(),
+                });
                 row.thread_name = thread;
                 row.seq = Some(seq);
-                row.state = plain_state(&row.item, waiting);
+                row.state = row.item.state(waiting.as_deref());
                 break;
             }
         }
@@ -154,18 +160,10 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     })
 }
 
-/// One plain state per row, from what the queue decided and what the entry
-/// waits on: seated work runs or waits on something in flight, held work is
-/// queued with its place in line, and dormant work says what it waits on.
-fn plain_state(item: &QueueItem, waiting: Option<&str>) -> String {
-    match (item.parked, item.runs, item.activity, waiting) {
-        (true, ..) => "parked".into(),
-        (false, true, Activity::Active, Some(waiting)) => format!("waiting on {waiting}"),
-        (false, true, _, _) => "running".into(),
-        (false, false, Activity::Wanting, _) => item.queued_label().to_lowercase(),
-        (false, false, _, Some(waiting)) => format!("waiting on {waiting}"),
-        (false, false, _, None) => "idle".into(),
-    }
+/// A thread child's question, plan or open pull request is answered by its
+/// thread, so it waits on the thread by name rather than on a person.
+fn answered_by_thread(reason: &str) -> bool {
+    matches!(reason, "user_input" | "review" | "artifact")
 }
 
 fn wait_label(reason: &str) -> Option<&'static str> {
@@ -197,32 +195,36 @@ pub(super) fn render(view: &QueueView) -> String {
         .filter(|row| !row.item.runs && !row.item.parked && row.item.activity == Activity::Wanting)
         .count();
     let mut out = format!(
-        "# Queue\n\nRunning {running} of {}; per thread {}; {queued} queued\n\n",
+        "# Queue\n\nRunning {running} of {}; per thread {}; {queued} queued\n",
         view.global_cap, view.thread_cap
     );
-    for (index, row) in view
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| !row.item.parked)
-    {
-        out.push_str(&format!(
-            "{}. {} · {} · {} · execution {}\n",
-            row.item.position.unwrap_or(index + 1),
-            issue_label(row),
-            row.thread_name.as_deref().unwrap_or("no thread"),
-            row.state,
-            row.item.execution_id
-        ));
-    }
-    out.push_str("\n## Parked\n\n");
-    for row in view.items.iter().filter(|row| row.item.parked) {
-        out.push_str(&format!(
-            "- {} · {} · parked · execution {}\n",
-            issue_label(row),
-            row.thread_name.as_deref().unwrap_or("no thread"),
-            row.item.execution_id
-        ));
+    // Each group keeps the authority's order; only a row's state carries a
+    // number, and only when the row takes room.
+    let groups: [(&str, fn(&QueueItem) -> bool); 4] = [
+        ("Running", |item| item.runs),
+        ("Queued", |item| {
+            !item.runs && !item.parked && item.activity == Activity::Wanting
+        }),
+        ("Waiting", |item| {
+            !item.runs && !item.parked && item.activity != Activity::Wanting
+        }),
+        ("Parked", |item| item.parked),
+    ];
+    for (heading, member) in groups {
+        let rows: Vec<&QueueRow> = view.items.iter().filter(|row| member(&row.item)).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {heading}\n\n"));
+        for row in rows {
+            out.push_str(&format!(
+                "- {} · {} · {} · execution {}\n",
+                issue_label(row),
+                row.thread_name.as_deref().unwrap_or("no thread"),
+                row.state,
+                row.item.execution_id
+            ));
+        }
     }
     out
 }
@@ -244,19 +246,24 @@ fn issue_label(row: &QueueRow) -> String {
 mod tests {
     use super::*;
 
-    fn row(id: &str, position: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
+    fn row(id: &str, rank: Option<usize>, runs: bool, activity: Activity) -> QueueRow {
+        let place = match (runs, activity) {
+            (true, _) => Some(QueuePlace::Seat { place: 1, of: 25 }),
+            (false, Activity::Wanting) => Some(QueuePlace::Line { place: 1 }),
+            _ => None,
+        };
         let item = QueueItem {
             execution_id: id.into(),
             issue_id: format!("issue-{id}"),
             thread_id: Some("t".into()),
-            position,
+            rank,
             runs,
-            parked: position.is_none(),
+            parked: rank.is_none(),
             activity,
-            in_line: (!runs && activity == Activity::Wanting).then_some(1),
+            place: place.filter(|_| rank.is_some()),
         };
         QueueRow {
-            state: plain_state(&item, (activity == Activity::Dormant).then_some("review")),
+            state: item.state((activity == Activity::Dormant).then_some("review")),
             item,
             project_id: Some("p".into()),
             project_key: Some("prj".into()),
@@ -297,11 +304,18 @@ mod tests {
         };
         let text = render(&view);
         assert!(text.contains("Running 2 of 2; per thread 1; 1 queued"));
-        assert!(text.contains("1. [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review"));
-        assert!(text.contains("queued · 1st in line · execution b"));
-        assert!(text.contains("running · execution c"));
-        assert!(text.find("execution a").unwrap() < text.find("execution b").unwrap());
-        assert!(text.find("## Parked").unwrap() < text.find("execution e").unwrap());
+        assert!(text.contains(
+            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · execution a"
+        ));
+        assert!(
+            text.contains("- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · execution b")
+        );
+        assert!(text.contains("running 1/25 · execution c"));
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("## Running") < at("execution c") && at("execution c") < at("execution d"));
+        assert!(at("## Queued") < at("execution b") && at("execution b") < at("## Waiting"));
+        assert!(at("## Waiting") < at("execution a"));
+        assert!(at("## Parked") < at("execution e"));
         for old in [
             "running line",
             "focus slot",
@@ -311,5 +325,29 @@ mod tests {
         ] {
             assert!(!text.contains(old));
         }
+    }
+
+    /// A thread whose work is all running or waiting on a person reads with no
+    /// list numbers and no rank: 52 while four run and none is queued was
+    /// the defect.
+    #[test]
+    fn running_and_waiting_work_reads_with_no_rank() {
+        let view = QueueView {
+            items: vec![
+                row("review", Some(42), false, Activity::Dormant),
+                row("run", Some(50), true, Activity::Active),
+            ],
+            global_cap: 25,
+            thread_cap: 4,
+        };
+        let text = render(&view);
+        assert!(text.contains("0 queued"));
+        assert!(!text.contains("## Queued"));
+        for rank in ["42", "50"] {
+            assert!(!text.contains(rank), "{rank} leaked into:\n{text}");
+        }
+        assert!(text
+            .lines()
+            .all(|line| !line.starts_with(|c: char| c.is_ascii_digit())));
     }
 }

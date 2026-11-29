@@ -2258,15 +2258,6 @@ mod tests {
         };
         let state = |branch: &str| crate::jj::read_local_branch_state(&store, branch).unwrap();
 
-        {
-            let _maintenance = crate::jj::testing::hold_store_reclamation(&store).unwrap();
-            retire(landed, TeardownReason::Merged).await;
-        }
-        assert!(
-            state(landed).bookmark.is_some(),
-            "busy maintenance keeps it"
-        );
-
         let main = crate::jj::bookmark_commit(&jj, &store, "main").unwrap();
         update_ref(landed, &main);
         retire(landed, TeardownReason::Merged).await;

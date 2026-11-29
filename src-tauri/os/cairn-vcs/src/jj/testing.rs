@@ -76,18 +76,6 @@ impl Drop for ReplayBudget {
     }
 }
 
-/// Hold the real maintenance exclusion while an application fixture tries to
-/// read store metadata. Dropping this guard releases maintenance admission.
-pub struct StoreReclamationGuard {
-    _guard: super::object_lease::Reclamation,
-}
-
-pub fn hold_store_reclamation(store: &Path) -> Result<StoreReclamationGuard, String> {
-    Ok(StoreReclamationGuard {
-        _guard: super::object_lease::Reclamation::for_store(store)?,
-    })
-}
-
 /// Hold every publication to `store` after its store transaction lands and
 /// before its export leg runs, until [`PublicationPause::release`] or drop.
 ///

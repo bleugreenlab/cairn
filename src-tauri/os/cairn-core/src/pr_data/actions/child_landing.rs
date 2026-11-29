@@ -106,8 +106,8 @@ pub(super) async fn land_on_integration(
         // landing pin is what recovery keeps after an unknown outcome.
         let _objects = crate::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
             format!(
-                "Refusing to merge `{source}` into `{target}`: the store's objects could not be \
-                 protected from maintenance ({error}). Nothing changed; merge again."
+                "Refusing to merge `{source}` into `{target}`: the store's Git repository could \
+                 not be resolved ({error}). Nothing changed."
             )
         })?;
         let prospect = {

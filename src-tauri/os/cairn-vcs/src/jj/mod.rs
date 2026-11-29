@@ -68,7 +68,7 @@ pub use leased_push::{
 };
 pub use maintenance::*;
 pub use merge::*;
-pub use object_lease::StoreObjectLease;
+pub use object_lease::{StoreObjectLease, RECLAMATION_DEFERRED};
 pub use packed_refs::{
     take_packed_refs_waited, with_packed_refs_patience, with_packed_refs_patience_async, PackedRefs,
 };

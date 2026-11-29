@@ -916,6 +916,17 @@ impl Orchestrator {
         )
     }
 
+    /// Whether anyone is queued on `store_dir`'s lock now. Upkeep that holds
+    /// it across several units of work releases it between them when this is
+    /// true, so nobody waits behind more than one.
+    pub(crate) fn jj_store_lock_contended(&self, store_dir: &Path) -> bool {
+        self.jj_store_lock_metrics
+            .lock()
+            .unwrap()
+            .get(store_dir.to_string_lossy().as_ref())
+            .is_some_and(|metrics| metrics.waiter_count() > 0)
+    }
+
     /// The operations queued on a store's lock, in service order.
     pub fn jj_store_lock_waiters_for_test(&self, store_dir: &Path) -> Vec<String> {
         self.store_lock_status(store_dir)

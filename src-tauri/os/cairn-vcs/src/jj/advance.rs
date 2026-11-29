@@ -289,7 +289,6 @@ impl BranchAdvanceSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvanceCaptureError {
-    Busy(String),
     UnsettledOperations {
         heads: usize,
     },
@@ -307,7 +306,7 @@ pub enum AdvanceCaptureError {
 impl std::fmt::Display for AdvanceCaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy(reason) | Self::Repository(reason) => f.write_str(reason),
+            Self::Repository(reason) => f.write_str(reason),
             Self::UnsettledOperations { heads } => write!(f, "the store has {heads} operation heads; literal inspection requires one settled operation"),
             Self::UnresolvedCoordinate { name } => write!(f, "advance coordinate `{name}` is missing or conflicted"),
             Self::DestinationOffBase { destination, base_branch } => write!(f, "`{destination}` is no longer in `{base_branch}`'s history"),
@@ -410,15 +409,8 @@ fn capture_replay_typed(
             store.display()
         ))
     })?;
-    let lease =
-        super::object_lease::ObjectLease::acquire(&git_dir).map_err(|error| match error {
-            super::object_lease::LeaseError::Busy => {
-                AdvanceCaptureError::Busy("store maintenance is active".into())
-            }
-            super::object_lease::LeaseError::Repository(error) => {
-                AdvanceCaptureError::Repository(error)
-            }
-        })?;
+    let lease = super::object_lease::ObjectLease::acquire(&git_dir)
+        .map_err(AdvanceCaptureError::Repository)?;
     let workspace = crate::load_workspace(store).map_err(AdvanceCaptureError::Repository)?;
     let loader = workspace.repo_loader();
     let repo = futures::executor::block_on(async {
@@ -532,7 +524,6 @@ pub enum AdvanceComputeError {
     UnknownEvidence {
         commit: String,
     },
-    Busy,
     UnaccountedRemoteCommits {
         commits: Vec<String>,
     },
@@ -570,7 +561,6 @@ impl std::fmt::Display for AdvanceComputeError {
                 f,
                 "branch history/proof exceeds the {limit}-entry bound; rebuild the branch from its current base while preserving its own changes"
             ),
-            Self::Busy => f.write_str("store maintenance is active"),
             Self::UnaccountedRemoteCommits { commits } => {
                 write!(f, "origin has unaccounted commits: {}", commits.join(", "))
             }
@@ -624,11 +614,7 @@ pub fn origin_copy_is_superseded_with_accepted(
     deadline.check()?;
     let git_dir =
         super::store_git_dir(store).ok_or_else(|| compute_error("resolve proof store"))?;
-    let _lease =
-        super::object_lease::ObjectLease::acquire(&git_dir).map_err(|error| match error {
-            super::object_lease::LeaseError::Busy => AdvanceComputeError::Busy,
-            super::object_lease::LeaseError::Repository(error) => compute_error(error),
-        })?;
+    let _lease = super::object_lease::ObjectLease::acquire(&git_dir).map_err(compute_error)?;
     futures::executor::block_on(async {
         deadline.check()?;
         let repo = crate::load_repo_at_head(store)
@@ -5374,7 +5360,14 @@ mod tests {
             head_before,
             "local acceptance must not export before the durable witness is recorded"
         );
-        assert!(super::super::object_lease::Reclamation::for_store(&fixture.store).is_err());
+        assert!(
+            super::super::object_lease::Reclamation::for_store(
+                &fixture.store,
+                std::time::Duration::ZERO
+            )
+            .is_err(),
+            "the accepted install still holds its lease, so a reclamation waits for it"
+        );
         let installed = export_installed_branch_advance(&fixture.jj, local);
         installed.export.unwrap();
         assert_ne!(installed.head, head_before);
@@ -6441,33 +6434,34 @@ mod tests {
         run(&["bookmark", "set", "main", "-r", &owner]);
         assert!(!snapshot.coordinates_match().unwrap());
         assert_eq!(bookmark_commit(&jj, &store, "feature").unwrap(), owner);
-        let error = collect_store_garbage(
-            &store,
-            SystemTime::now(),
-            SystemTime::now(),
-            SystemTime::now(),
-        )
-        .unwrap_err();
-        assert!(error.contains("detached advance"), "{error}");
-        // The truncation's rewrite publishes nothing, so a detached advance
-        // does not hold it off; only the head swap waits for the advance.
+        // The truncation's swap orphans the snapshot's operation and holds
+        // off no lease.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         let mut prepared = prepare_operation_log_truncation(&store, cutoff, deadline)
             .unwrap()
             .expect("an operation inside the window to rewrite");
         let head = operation_id(&jj, &store).unwrap();
-        let error = prepared.finish(deadline, &()).unwrap_err();
-        assert!(error.contains("detached advance"), "{error}");
-        assert!(error.contains("nothing was changed"), "{error}");
-        assert_eq!(operation_id(&jj, &store).unwrap(), head);
-        let error = reclaim_unreachable_objects(&store_git_dir(&store).unwrap(), SystemTime::now())
-            .unwrap_err();
-        assert!(error.contains("detached advance"), "{error}");
+        prepared.finish(deadline, &()).unwrap();
+        assert_ne!(operation_id(&jj, &store).unwrap(), head);
+        // The collection waits for the snapshot, older than itself, so the
+        // orphaned operation it captured stays readable until it is dropped.
+        let collecting = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                let now = SystemTime::now() + std::time::Duration::from_secs(60);
+                collect_store_garbage(&store, now, now, now)
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!collecting.is_finished(), "the older snapshot holds it");
+        // A capture during the collection is granted at once.
+        let started = std::time::Instant::now();
+        let during = capture_branch_advance(&store, "feature", "main").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        run(&["log", "--at-op", &snapshot.operation(), "-r", "main"]);
         drop(snapshot);
-        // Releasing a snapshot permits the same maintenance gate again.
-        let _maintenance =
-            super::super::object_lease::Reclamation::acquire(&store_git_dir(&store).unwrap())
-                .unwrap();
-        assert!(capture_branch_advance(&store, "feature", "main").is_err());
+        collecting.join().unwrap().unwrap();
+        assert!(during.coordinates_match().unwrap());
+        run(&["log", "--at-op", &during.operation(), "-r", "main"]);
     }
 }

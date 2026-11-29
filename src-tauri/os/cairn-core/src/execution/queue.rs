@@ -36,8 +36,14 @@
 //! globally and per thread; active work counts against them even past them,
 //! and only wanting work waits for room.
 //!
+//! What a reader sees is never the stored rank, which counts entries that take
+//! no room: a seated entry shows its place against the limit that binds it
+//! (`running 4/25`), held work its place in line under the limit holding it
+//! (`queued 3`),
+//! and dormant work only what it waits on ([`QueueItem::state`]).
+//!
 //! Park is the only way out short of resolution: a parked row stays stored
-//! (so nothing re-adds it) but takes no position, and parking stops its
+//! (so nothing re-adds it) but takes no rank, and parking stops its
 //! running work at the next tool boundary. Unpark returns it to the end.
 //!
 //! Every change to the list ends in [`settle`], which reads the list, decides,
@@ -50,7 +56,7 @@ use std::sync::{Arc, LazyLock};
 
 use cairn_db::turso::params;
 pub use cairn_workflow::queue::Activity;
-use cairn_workflow::queue::{selection, QueueCaps, QueueEntry};
+use cairn_workflow::queue::{selection, Place, QueueCaps, QueueEntry};
 use serde::Serialize;
 
 use crate::orchestrator::Orchestrator;
@@ -88,35 +94,72 @@ pub struct QueueItem {
     pub execution_id: String,
     pub issue_id: String,
     pub thread_id: Option<String>,
-    /// One-based place in the list; `None` when parked.
-    pub position: Option<usize>,
+    /// One-based index in the stored order, the key a move addresses; `None`
+    /// when parked. Not shown: it counts entries that take no room.
+    pub rank: Option<usize>,
     /// Holds a seat.
     pub runs: bool,
     pub parked: bool,
     pub activity: Activity,
-    /// Wanting and given no seat: its place among those waiting for one.
-    pub in_line: Option<usize>,
+    /// Its place against the limit that binds it; `None` when it takes no
+    /// room (dormant or parked).
+    pub place: Option<QueuePlace>,
 }
 
-impl QueueItem {
-    /// What a launch held for this entry says: `Queued · 2nd in line`.
-    pub fn queued_label(&self) -> String {
-        match self.in_line {
-            Some(place) => format!("Queued · {} in line", ordinal(place)),
-            None => "Queued".into(),
+/// [`Place`] as the queue's readers receive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum QueuePlace {
+    /// Seated: `place` of the binding limit's `of` seats.
+    Seat { place: usize, of: usize },
+    /// Held for room: `place` in line under the limit holding it.
+    Line { place: usize },
+}
+
+impl From<Place> for QueuePlace {
+    fn from(place: Place) -> Self {
+        match place {
+            Place::Seat { place, of } => Self::Seat { place, of },
+            Place::Line { place } => Self::Line { place },
         }
     }
 }
 
-fn ordinal(n: usize) -> String {
-    let suffix = match (n % 10, n % 100) {
-        (_, 11..=13) => "th",
-        (1, _) => "st",
-        (2, _) => "nd",
-        (3, _) => "rd",
-        _ => "th",
-    };
-    format!("{n}{suffix}")
+impl QueueItem {
+    /// Its place among those held for room, when it is held.
+    pub fn in_line(&self) -> Option<usize> {
+        match self.place {
+            Some(QueuePlace::Line { place }) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// What a launch held for this entry says: `Queued 2`.
+    pub fn queued_label(&self) -> String {
+        match self.in_line() {
+            Some(place) => format!("Queued {place}"),
+            None => "Queued".into(),
+        }
+    }
+
+    /// The one plain state every queue surface shows for this entry, given
+    /// what it waits on: `running 4/25`, `waiting on check 2/4`,
+    /// `queued 3`, `waiting on review`, `idle`, `parked`. Only an
+    /// entry that takes room carries a number.
+    pub fn state(&self, waiting: Option<&str>) -> String {
+        let seat = match self.place {
+            Some(QueuePlace::Seat { place, of }) => format!(" {place}/{of}"),
+            _ => String::new(),
+        };
+        match (self.parked, self.runs, self.activity, waiting) {
+            (true, ..) => "parked".into(),
+            (false, true, _, Some(waiting)) => format!("waiting on {waiting}{seat}"),
+            (false, true, _, _) => format!("running{seat}"),
+            (false, false, Activity::Wanting, _) => self.queued_label().to_lowercase(),
+            (false, false, _, Some(waiting)) => format!("waiting on {waiting}"),
+            (false, false, _, None) => "idle".into(),
+        }
+    }
 }
 
 /// The list as one decision saw it: unparked entries in order, then parked.
@@ -256,11 +299,13 @@ pub fn decide(
                 thread_id: facts
                     .get(&row.execution_id)
                     .and_then(|fact| fact.thread_id.clone()),
-                position: Some(index + 1),
+                rank: Some(index + 1),
                 runs: decision.is_some_and(|decision| decision.admitted),
                 parked: false,
                 activity: activity(&row.execution_id),
-                in_line: decision.and_then(|decision| decision.in_line),
+                place: decision
+                    .and_then(|decision| decision.place)
+                    .map(QueuePlace::from),
             }
         })
         .collect();
@@ -271,13 +316,13 @@ pub fn decide(
             thread_id: facts
                 .get(&row.execution_id)
                 .and_then(|fact| fact.thread_id.clone()),
-            position: None,
+            rank: None,
             runs: false,
             parked: true,
             activity: facts
                 .get(&row.execution_id)
                 .map_or(Activity::Dormant, |fact| fact.activity),
-            in_line: None,
+            place: None,
         }
     }));
     QueueState {

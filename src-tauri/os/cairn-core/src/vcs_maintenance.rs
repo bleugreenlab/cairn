@@ -21,10 +21,12 @@
 //!    (`execution::teardown::retire_local_copies`): reserved, then judged and
 //!    removed under the store lock, a merged branch only while its bookmark
 //!    holds what its landing recorded. Every bookmark is in every operation's
-//!    view, so these are most of each view's bytes. The lock is held in holds
-//!    of at most [`BOOKMARK_HOLD`], released between them so landings are
-//!    served, and a prune spends at most [`BOOKMARK_BUDGET`] on it; whatever is
-//!    left waits for the next prune.
+//!    view, so these are most of each view's bytes. The lock is released after
+//!    the retirement in progress as soon as anyone else queues for it, so a
+//!    writer waits behind one retirement (one jj transaction, like any other
+//!    writer's), and an uncontended hold lasts at most [`BOOKMARK_HOLD`]; a
+//!    prune spends at most [`BOOKMARK_BUDGET`] on it, and whatever is left
+//!    waits for the next prune.
 //! 3. Under the store lock, the store's view. First the origin tracking ref of
 //!    every agent branch Cairn's records say is finished
 //!    ([`BranchLifecycle`]) is retired with its `<branch>@origin` remote
@@ -52,13 +54,19 @@
 //!    at most once per retention window and outside every Cairn lock, a cruft
 //!    repack that reclaims unreferenced Git objects older than [`RETENTION`].
 //!    `cairn_vcs::jj::reclaim_unreachable_objects` documents how it honours
-//!    the operator's reflogs, stash, and branches. The operation-store
+//!    the operator's reflogs, stash, and branches, and how it sets expired
+//!    objects aside for [`RECLAIM_SETTLE`] and restores any a writer reused. The operation-store
 //!    collection reads reachability from the operation heads when it starts
 //!    and spares only what is younger than [`OP_STORE_GC_GRACE`]: that grace
 //!    is the invariant that lets it run without the lock, because a writer's
 //!    operation not yet named by the heads it read was written after it
 //!    started. Holding the lock instead would stall every landing for the
-//!    collection's length, which is the number of views it deletes.
+//!    collection's length, which is the number of views it deletes. Writers'
+//!    object leases are never refused or held off: the collection and the
+//!    reclaim each wait for the leases older than themselves and ignore later
+//!    ones (`cairn_vcs::jj` object leases explain why that suffices), and a
+//!    lease outliving that patience defers the collection, recorded as
+//!    partial, with nothing deleted.
 //!
 //! Each prune logs one line saying what the truncation, the collection and
 //! the bookmark retirement did, with the truncation's lock hold and the
@@ -148,9 +156,9 @@ const _: () = assert!(
         && crate::jj::PREPARED_TRUNCATION_LIFETIME.as_secs() < OP_STORE_GC_GRACE.as_secs()
 );
 
-/// The longest one hold of the store lock retiring finished bookmarks. Each
-/// retirement is a jj transaction that writes a full view, and a landing that
-/// waits behind the hold is what this protects.
+/// The longest one uncontended hold of the store lock retiring finished
+/// bookmarks. Each retirement is a jj transaction that writes a full view; a
+/// hold ends after the current one whenever anyone else queues for the lock.
 const BOOKMARK_HOLD: Duration = Duration::from_secs(60);
 /// How long one prune spends retiring finished bookmarks, across holds.
 const BOOKMARK_BUDGET: Duration = Duration::from_secs(15 * 60);
@@ -198,6 +206,12 @@ pub(crate) const LOOSE_OBJECT_LIMIT: u64 = 6_700;
 /// into a cruft pack by the next and dropped by the one after, so it lives
 /// between one and about two windows.
 pub(crate) const RECLAIM_INTERVAL: Duration = RETENTION;
+/// How long the reclaim waits, with the objects it expired set aside, before
+/// checking that no commit written meanwhile needs one: time for a writer that
+/// found an expired tree or blob already present, and so did not rewrite it,
+/// to finish the commit that references it. One jj transaction, even a large
+/// snapshot, is well inside it.
+pub(crate) const RECLAIM_SETTLE: Duration = Duration::from_secs(5 * 60);
 /// An `index.lock` or `packed-refs.lock` older than this is a leftover of an
 /// interrupted writer, not the operator's git at work. Such leftovers do
 /// accumulate in a busy store, and treating each as busy would skip object
@@ -749,6 +763,9 @@ struct PruneReport {
     truncation: Option<OperationLogTruncation>,
     truncation_refusal: Option<String>,
     gc: Option<StoreGarbageCollection>,
+    /// Why the collection waited out its patience for an older object lease
+    /// and deleted nothing; the next prune collects.
+    collection_deferred: Option<String>,
     reclaim: Option<ObjectStoreCompaction>,
     /// Why a reclaim that was due did not run; the next prune retries it.
     reclaim_skipped: Option<String>,
@@ -785,10 +802,15 @@ pub(crate) async fn prune(orch: &Orchestrator, project: &ProjectStore) {
     // needs about the store's size in free disk) is retried at the next daily
     // prune rather than re-running the whole prune every hour.
     let outcome = match run_prune(orch, project, &mut report).await {
-        Ok(()) => match (&report.truncation_refusal, &report.reclaim_failed) {
-            (Some(refusal), _) => format!("partial:{refusal}"),
-            (None, Some(error)) => format!("partial:reclaim-failed:{error}"),
-            (None, None) => "ok".to_string(),
+        Ok(()) => match (
+            &report.truncation_refusal,
+            &report.collection_deferred,
+            &report.reclaim_failed,
+        ) {
+            (Some(refusal), _, _) => format!("partial:{refusal}"),
+            (None, Some(deferral), _) => format!("partial:{deferral}"),
+            (None, None, Some(error)) => format!("partial:reclaim-failed:{error}"),
+            (None, None, None) => "ok".to_string(),
         },
         Err(outcome) => outcome,
     };
@@ -905,7 +927,8 @@ async fn run_prune(
     }
 
     // Outside the store lock: see the module documentation for why the grace
-    // makes that safe.
+    // makes that safe. The cutoffs are taken once the older object leases
+    // have drained, inside the collection's wait.
     let gc = blocking({
         let store = store.clone();
         move || {
@@ -918,9 +941,16 @@ async fn run_prune(
             )
         }
     })
-    .await
-    .map_err(failed)?;
-    report.gc = Some(gc);
+    .await;
+    match gc {
+        Ok(gc) => report.gc = Some(gc),
+        // Nothing was deleted, and the keep refs the reclaim relies on were
+        // not recreated, so the reclaim waits for the next prune too.
+        Err(error) if error.starts_with(crate::jj::RECLAMATION_DEFERRED) => {
+            report.collection_deferred = Some(error);
+        }
+        Err(error) => return Err(failed(error)),
+    }
     log::info!("{}", prune_summary(&store, report));
 
     // After the keep refs were recreated, so every hidden commit inside the
@@ -928,10 +958,12 @@ async fn run_prune(
     // because it rewrites the base pack and takes as long as a full gc. A
     // reclaim the operator's git is racing, or one that fails, waits for the
     // next prune rather than failing a prune whose ref work already landed.
-    if reclaim_is_due(
-        last_successful_reclaim(&orch.db.local, &store).await,
-        unix_now(),
-    ) {
+    if report.gc.is_some()
+        && reclaim_is_due(
+            last_successful_reclaim(&orch.db.local, &store).await,
+            unix_now(),
+        )
+    {
         match object_store_busy(&git_dir, SystemTime::now()) {
             Some(lock) => {
                 let reason = format!("operator-git-busy:{lock}");
@@ -945,6 +977,7 @@ async fn run_prune(
                         crate::jj::reclaim_unreachable_objects(
                             &git_dir,
                             SystemTime::now() - RETENTION,
+                            RECLAIM_SETTLE,
                         )
                     }
                 })
@@ -953,6 +986,16 @@ async fn run_prune(
                     Ok(step) => {
                         log_object_step(&store, "reclaim", &Ok(step));
                         report.reclaim = Some(step);
+                    }
+                    // Deferred by an older lease, refused by a git without
+                    // `--expire-to`, or rescued: nothing was dropped, and the
+                    // next prune retries.
+                    Err(error)
+                        if error.starts_with(crate::jj::RECLAMATION_DEFERRED)
+                            || error.starts_with(crate::jj::RECLAIM_SKIPPED) =>
+                    {
+                        log_object_step(&store, "reclaim", &Err(format!("skipped:{error}")));
+                        report.reclaim_skipped = Some(error);
                     }
                     Err(error) => {
                         log_object_step(&store, "reclaim", &Err(failed(error.clone())));
@@ -1123,6 +1166,9 @@ fn prune_summary(store: &Path, report: &PruneReport) -> String {
         (None, Some(refusal)) => parts.push(format!("did not truncate: {refusal}")),
         (None, None) => {}
     }
+    if let Some(deferral) = &report.collection_deferred {
+        parts.push(format!("did not collect: {deferral}"));
+    }
     if let Some(gc) = &report.gc {
         parts.push(format!(
             "abandoned {} operation(s), deleted {} view(s) freeing {} (op-store gc {:.1}s, keep \
@@ -1240,11 +1286,17 @@ async fn retire_finished_bookmarks(
         }
         let held = Instant::now();
         let mut unreached = Vec::new();
+        let mut attempted = 0;
         for (name, owner, reservation) in slice {
-            if held.elapsed() >= BOOKMARK_HOLD {
+            // One retirement per hold while anyone waits, so a writer queued
+            // behind upkeep waits for one jj transaction, as it would behind
+            // any other writer.
+            let yielding = attempted > 0 && orch.jj_store_lock_contended(&store);
+            if yielding || held.elapsed() >= BOOKMARK_HOLD {
                 unreached.push((name, owner, reservation));
                 continue;
             }
+            attempted += 1;
             let merge_target = if owner.merged {
                 match crate::execution::teardown::resolve_merge_target_for_source(
                     &owner.db,
@@ -1924,6 +1976,7 @@ async fn record_prune(
             "locked_ms": truncation.locked.as_millis() as u64,
         })),
         "truncation_refusal": report.truncation_refusal,
+        "collection_deferred": report.collection_deferred,
         "gc": report.gc.as_ref().map(|gc| json!({
             "index_heads": gc.index_heads,
             "keep_refs_before": gc.keep_refs_before,

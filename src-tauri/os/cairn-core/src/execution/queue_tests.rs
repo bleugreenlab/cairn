@@ -88,11 +88,9 @@ fn dormant_entries_ahead_hold_no_seat_and_held_work_behind_them_runs() {
     let rows = joined(&facts);
     assert_eq!(seated(&rows, &facts), ["cairn-a", "cairn-b"]);
     let state = decide(&rows, &facts, CAPS, None);
-    assert_eq!(state.item("july-review").unwrap().position, Some(1));
-    assert_eq!(
-        state.item("cairn-c").unwrap().queued_label(),
-        "Queued · 1st in line"
-    );
+    assert_eq!(state.item("july-review").unwrap().rank, Some(1));
+    assert_eq!(state.item("july-review").unwrap().place, None);
+    assert_eq!(state.item("cairn-c").unwrap().queued_label(), "Queued 1");
 }
 
 #[test]
@@ -129,7 +127,7 @@ fn a_woken_dormant_entry_takes_the_next_free_seat_by_its_place() {
     // outranks the later filing, which has not started, so it takes the seat.
     let asked = decide(&rows, &facts, CAPS, Some("old"));
     assert!(asked.item("old").unwrap().runs);
-    assert_eq!(asked.item("filed-later").unwrap().in_line, Some(1));
+    assert_eq!(asked.item("filed-later").unwrap().in_line(), Some(1));
     // Once the later filing is running, nothing running is cut for `old`: it
     // is held as first in line for the next free seat.
     let mut started = facts.clone();
@@ -137,7 +135,7 @@ fn a_woken_dormant_entry_takes_the_next_free_seat_by_its_place() {
     let held = decide(&rows, &started, CAPS, Some("old"));
     let old = held.item("old").unwrap();
     assert!(!old.runs);
-    assert_eq!(old.queued_label(), "Queued · 1st in line");
+    assert_eq!(old.queued_label(), "Queued 1");
 }
 
 #[test]
@@ -155,8 +153,62 @@ fn a_move_to_the_top_waits_for_a_free_seat_and_cuts_nothing() {
         decide(&rows, &facts, CAPS, None)
             .item("c1")
             .unwrap()
-            .in_line,
+            .in_line(),
         Some(1)
+    );
+}
+
+/// The specimen: work that starts at once was told it stood 52nd. What any
+/// surface says comes from [`QueueItem::state`], and only work that takes
+/// room carries a number.
+#[test]
+fn the_state_shown_counts_only_work_that_takes_room() {
+    let mut spec: Vec<(String, Option<&str>, Activity)> = (0..40)
+        .map(|n| (format!("review-{n}"), Some("T"), Dormant))
+        .collect();
+    spec.push(("filed".into(), Some("T"), Dormant));
+    let borrowed: Vec<(&str, Option<&str>, Activity)> = spec
+        .iter()
+        .map(|(id, thread, activity)| (id.as_str(), *thread, *activity))
+        .collect();
+    let filed_facts = facts(&borrowed);
+    let caps = QueueCaps {
+        global: 25,
+        per_thread: 4,
+    };
+    // Filed and asking with room free: it starts, and is never in line.
+    let started = decide(&joined(&filed_facts), &filed_facts, caps, Some("filed"));
+    let filed = started.item("filed").unwrap();
+    assert_eq!(filed.rank, Some(41));
+    assert_eq!(filed.in_line(), None);
+    assert_eq!(filed.state(None), "running 1/4");
+    // A waiting-on-review entry has no number.
+    let review = started.item("review-0").unwrap();
+    assert_eq!(review.place, None);
+    assert_eq!(review.state(Some("review")), "waiting on review");
+
+    // The fleet is full: the third held entry is third, whatever sorts above.
+    let full = facts(&[
+        ("r1", None, Dormant),
+        ("a1", Some("A"), Active),
+        ("b1", Some("B"), Active),
+        ("h1", None, Wanting),
+        ("r2", Some("C"), Dormant),
+        ("h2", Some("C"), Wanting),
+        ("h3", Some("D"), Wanting),
+    ]);
+    let held = decide(&joined(&full), &full, CAPS, None);
+    let h3 = held.item("h3").unwrap();
+    assert_eq!(h3.in_line(), Some(3));
+    assert_eq!(h3.state(None), "queued 3");
+    assert_eq!(
+        held.item("a1").unwrap().state(Some("check")),
+        "waiting on check 1/1"
+    );
+    // A seated entry waiting on its thread keeps its seat number.
+    assert_eq!(
+        held.item("a1").unwrap().state(Some("alpha")),
+        "waiting on alpha 1/1"
     );
 }
 
@@ -173,7 +225,7 @@ fn park_removes_an_entry_and_unpark_returns_it_to_the_end() {
     assert_eq!(seated(&rows, &facts), ["b1", "c1"]);
     let state = decide(&rows, &facts, CAPS, Some("a1"));
     let a1 = state.item("a1").unwrap();
-    assert!(a1.parked && a1.position.is_none() && !a1.runs);
+    assert!(a1.parked && a1.rank.is_none() && a1.place.is_none() && !a1.runs);
     // A parked execution is never added back by membership.
     let again = plan_membership(rows.clone(), &facts, &known(&facts));
     assert_eq!(order(&again.rows), ["b1", "c1"]);
@@ -1189,7 +1241,7 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
     let refusal = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-idle")
         .await
         .unwrap();
-    assert_eq!(refusal.as_deref(), Some("Queued · 1st in line"));
+    assert_eq!(refusal.as_deref(), Some("Queued 1"));
     assert_eq!(
         crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-busy")
             .await

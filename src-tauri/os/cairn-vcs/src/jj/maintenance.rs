@@ -27,7 +27,8 @@
 //!   `git prune`, which drops loose ones. Geometric compaction packs every loose
 //!   object, referenced or not, and `git prune` only ever looks at loose
 //!   objects, so without the cruft repack packed garbage would never be
-//!   reclaimed at all.
+//!   reclaimed at all. What it expires is set aside, not deleted, until a
+//!   check shows no commit written meanwhile reuses it.
 //!
 //! An unreferenced object's age is its loose file's mtime, or, once packed, the
 //! mtime of the pack holding it; a cruft pack then records that age per object
@@ -314,10 +315,34 @@ pub fn compact_object_store(git_dir: &Path) -> Result<ObjectStoreCompaction, Str
     )
 }
 
+/// Where the reclaim sets aside what it expires: inside the git directory, so
+/// moving it back is a rename, and outside `objects/`, so nothing reads from it.
+const SET_ASIDE_DIR: &str = "cairn-expired";
+
+/// How a reclaim's `Err` begins when it removed nothing for good: the git on
+/// this machine cannot set expired objects aside, or what it set aside was put
+/// back. The next prune retries it.
+pub const RECLAIM_SKIPPED: &str = "reclaim skipped: ";
+
 /// Repack the whole object database, dropping unreferenced objects older than
-/// `keep_newer`: `git repack --cruft --cruft-expiration=<keep_newer> -d -n
-/// --write-midx`, then `git prune --expire=<keep_newer>`, the two steps
-/// `git gc --cruft` runs.
+/// `keep_newer`: `git repack --cruft --cruft-expiration=<keep_newer>
+/// --expire-to=<set-aside> -d -n --write-midx`, then `git prune
+/// --expire=<keep_newer>`, the two steps `git gc --cruft` runs, with every
+/// expired object first written to a pack set aside under [`SET_ASIDE_DIR`].
+///
+/// The set-aside closes a race no lease can: gix, like git without its
+/// freshening, skips writing an object that already exists and leaves its age
+/// alone, so a tree or blob identical to one unreferenced for the whole window
+/// can be referenced again by a commit written while the repack runs, and the
+/// repack, which read the refs when it started, drops it. jj gives every commit
+/// it writes a `refs/jj/keep/` ref, so once `settle` has passed (time for a
+/// writer that found the object before the repack dropped it to write its
+/// commit), every object anything still needs is reachable from a ref tip
+/// that did not exist before the repack. Those tips are walked, stopping at the
+/// ones that did, whose objects the repack kept. If nothing is missing the
+/// set-aside is deleted; otherwise it is moved back and the reclaim reports
+/// what it rescued, with nothing reclaimed until the next prune retries. A
+/// set-aside left by an interrupted reclaim is moved back before anything else.
 ///
 /// Every object reachable from any ref, any reflog, or any worktree's index goes
 /// into the new main pack, so the operator's branches, stash, and reflogs keep
@@ -331,34 +356,249 @@ pub fn compact_object_store(git_dir: &Path) -> Result<ObjectStoreCompaction, Str
 ///
 /// This rewrites the base pack, so it takes as long as a full `git gc`. It is
 /// the only step that removes objects, and the caller gates and schedules it
-/// accordingly.
+/// accordingly. Like [`collect_store_garbage`] it waits only for the object
+/// leases older than itself and holds no writer off: what a later writer
+/// builds is younger than `keep_newer`.
 pub fn reclaim_unreachable_objects(
     git_dir: &Path,
     keep_newer: SystemTime,
+    settle: Duration,
 ) -> Result<ObjectStoreCompaction, String> {
-    let _reclamation = super::object_lease::Reclamation::acquire(git_dir)?;
-    require_git(git_dir, (2, 37), "a cruft reclaim of unreferenced objects")?;
+    reclaim_with(git_dir, keep_newer, settle, || {})
+}
+
+/// [`reclaim_unreachable_objects`], running `expired` once the expired objects
+/// are gone from the store and before the check, where a racing writer lands.
+fn reclaim_with(
+    git_dir: &Path,
+    keep_newer: SystemTime,
+    settle: Duration,
+    expired: impl FnOnce(),
+) -> Result<ObjectStoreCompaction, String> {
+    let _reclamation = super::object_lease::Reclamation::begin(
+        git_dir,
+        super::object_lease::RECLAMATION_PATIENCE,
+    )?;
+    // `--expire-to` arrived in git 2.39. Without it nothing is reclaimed: an
+    // unprotected delete is never the fallback.
+    require_git(
+        git_dir,
+        (2, 39),
+        "a reclaim that sets expired objects aside",
+    )
+    .map_err(|error| format!("{RECLAIM_SKIPPED}{error}"))?;
+    let set_aside = git_dir.join(SET_ASIDE_DIR);
+    let leftover = restore_set_aside(git_dir, &set_aside)?;
+    if leftover > 0 {
+        log::warn!(
+            "{}: restored {leftover} pack(s) an interrupted reclaim set aside",
+            git_dir.display()
+        );
+    }
+    std::fs::create_dir_all(&set_aside)
+        .map_err(|error| format!("create {}: {error}", set_aside.display()))?;
+    let tips_before = ref_tips(git_dir)?;
     let keep_newer = keep_newer
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut step = run_repack(
+    let expiry = run_repack(
         git_dir,
         &[
             "--cruft".to_string(),
             format!("--cruft-expiration=@{keep_newer} +0000"),
+            format!("--expire-to={SET_ASIDE_DIR}/pack"),
         ],
         "git repack --cruft",
-    )?;
+    )
+    .and_then(|step| {
+        let started = Instant::now();
+        git_capture(
+            git_dir,
+            &["prune", &format!("--expire=@{keep_newer} +0000")],
+            "git prune",
+        )?;
+        Ok((step, started.elapsed()))
+    });
+    let (mut step, pruning) = match expiry {
+        Ok(expiry) => expiry,
+        Err(error) => {
+            restore_set_aside(git_dir, &set_aside)?;
+            return Err(error);
+        }
+    };
+    expired();
+    std::thread::sleep(settle);
     let started = Instant::now();
-    git_capture(
+    let missing = match objects_missing_since(git_dir, &tips_before) {
+        Ok(missing) => missing,
+        Err(error) => {
+            restore_set_aside(git_dir, &set_aside)?;
+            return Err(format!(
+                "{RECLAIM_SKIPPED}could not check the store after the repack, so what it \
+                 set aside was restored: {error}"
+            ));
+        }
+    };
+    if missing.is_empty() {
+        std::fs::remove_dir_all(&set_aside)
+            .map_err(|error| format!("delete {}: {error}", set_aside.display()))?;
+        step.duration += pruning + started.elapsed();
+        step.after = census_object_store(git_dir)?;
+        return Ok(step);
+    }
+    restore_set_aside(git_dir, &set_aside)?;
+    let still_missing = objects_missing_since(git_dir, &tips_before)?;
+    if !still_missing.is_empty() {
+        return Err(format!(
+            "{} object(s) a ref reaches are missing even with the set-aside restored, \
+             so the reclaim did not drop them: {}",
+            still_missing.len(),
+            sample(&still_missing)
+        ));
+    }
+    log::warn!(
+        "{}: the reclaim set aside {} object(s) a writer referenced again while it ran, \
+         and restored them: {}",
+        git_dir.display(),
+        missing.len(),
+        missing.join(" ")
+    );
+    Err(format!(
+        "{RECLAIM_SKIPPED}restored {} object(s) a writer referenced again during the \
+         reclaim: {}",
+        missing.len(),
+        sample(&missing)
+    ))
+}
+
+fn sample(objects: &[String]) -> String {
+    let mut named = objects
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if objects.len() > 5 {
+        named.push_str(&format!(" and {} more", objects.len() - 5));
+    }
+    named
+}
+
+/// The distinct objects the store's refs point at.
+fn ref_tips(git_dir: &Path) -> Result<HashSet<String>, String> {
+    Ok(git_capture(
         git_dir,
-        &["prune", &format!("--expire=@{keep_newer} +0000")],
-        "git prune",
-    )?;
-    step.duration += started.elapsed();
-    step.after = census_object_store(git_dir)?;
-    Ok(step)
+        &["for-each-ref", "--format=%(objectname)"],
+        "list refs",
+    )?
+    .lines()
+    .map(str::to_string)
+    .collect())
+}
+
+/// Objects reachable from a ref tip absent from `before` that the store no
+/// longer has, as `git rev-list --missing=print` names them (a missing tree
+/// stands for what it held). The walk stops at every tip in `before` that is
+/// still a tip, because the repack, having read the refs after `before` was
+/// taken, kept everything those reach.
+fn objects_missing_since(git_dir: &Path, before: &HashSet<String>) -> Result<Vec<String>, String> {
+    let after = ref_tips(git_dir)?;
+    let mut input = String::new();
+    for tip in after.difference(before) {
+        input.push_str(tip);
+        input.push('\n');
+    }
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    for tip in after.intersection(before) {
+        input.push('^');
+        input.push_str(tip);
+        input.push('\n');
+    }
+    let mut child = cairn_platform::env::git()
+        .args([
+            "--git-dir=.",
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "--stdin",
+        ])
+        .current_dir(git_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("start git rev-list: {error}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let output = match output {
+        (Ok(Ok(())), Ok(output)) => output,
+        (_, Err(error)) | (Ok(Err(error)), _) => return Err(format!("git rev-list: {error}")),
+        (Err(_), _) => return Err("git rev-list: the stdin writer panicked".to_string()),
+    };
+    if !output.status.success() {
+        return Err(format!(
+            "git rev-list: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('?'))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Move every pack under `set_aside` back into the object database and index
+/// it in the multi-pack index, returning how many packs came back. Each `.idx`
+/// moves last, because git and gix find a pack by its index.
+fn restore_set_aside(git_dir: &Path, set_aside: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(set_aside) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("list {}: {error}", set_aside.display())),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    files.sort_by_key(|file| file.extension().is_some_and(|extension| extension == "idx"));
+    let pack_dir = git_dir.join("objects").join("pack");
+    let mut packs = 0;
+    for file in files {
+        let Some(name) = file.file_name() else {
+            continue;
+        };
+        let target = pack_dir.join(name);
+        if target.exists() {
+            // The same pack, by its content hash, is already in the store.
+            continue;
+        }
+        std::fs::rename(&file, &target)
+            .map_err(|error| format!("restore {}: {error}", file.display()))?;
+        if target
+            .extension()
+            .is_some_and(|extension| extension == "pack")
+        {
+            packs += 1;
+        }
+    }
+    if packs > 0 {
+        git_capture(
+            git_dir,
+            &["multi-pack-index", "write"],
+            "index the restored packs",
+        )?;
+    }
+    std::fs::remove_dir_all(set_aside)
+        .map_err(|error| format!("delete {}: {error}", set_aside.display()))?;
+    Ok(packs)
 }
 
 fn run_repack(
@@ -483,8 +723,7 @@ impl TruncationPhases for () {
 }
 
 /// The steps of [`PreparedTruncation::finish`], in the order they run.
-pub const TRUNCATION_FINISH_PHASES: [&str; 5] = [
-    "acquire maintenance reclamation",
+pub const TRUNCATION_FINISH_PHASES: [&str; 4] = [
     "catch up operations written while waiting",
     "bring the store working copy to the head",
     "move the operation head",
@@ -647,12 +886,16 @@ impl PreparedTruncation {
     }
 
     /// Swap the operation head to the rewritten log, under the store lock the
-    /// caller holds; every rewritten id is only safe to publish while nothing
-    /// that snapshotted an operation id for rollback is in flight.
+    /// caller holds, which every restore's snapshot is taken under.
     ///
-    /// It takes [`Reclamation`](super::object_lease::Reclamation), refusing
-    /// while a detached advance or other maintenance holds the store's objects,
-    /// then rewrites what landed while the caller waited for the lock (refusing
+    /// The swap orphans the operations it replaces but deletes nothing, so it
+    /// holds off no object lease. A detached snapshot captured before it keeps
+    /// reading its captured operation by id (`--at-op`, a rollback to it), and
+    /// that operation stays on disk because the collection that would delete
+    /// it waits for every lease older than itself
+    /// (see [`object_lease`](super::object_lease)).
+    ///
+    /// It rewrites what landed while the caller waited for the lock (refusing
     /// with [`TRUNCATION_BUSY`] past [`LOCKED_CATCH_UP_LIMIT`]) and links the
     /// final head's index. The store's own working copy is normally stale,
     /// because every store write except `jj workspace add` passes
@@ -684,18 +927,11 @@ impl PreparedTruncation {
         deadline: Instant,
         phases: &impl TruncationPhases,
     ) -> Result<(), String> {
-        let [reclaim, catch_up, refresh, move_head, remap] = TRUNCATION_FINISH_PHASES;
+        let [catch_up, refresh, move_head, remap] = TRUNCATION_FINISH_PHASES;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("start the store maintenance runtime: {error}"))?;
-        let _reclamation = phases
-            .phase(reclaim, || {
-                super::object_lease::Reclamation::for_store(&self.store)
-            })
-            .map_err(|error| {
-                format!("operation-log truncation refused: {error}; nothing was changed")
-            })?;
         past_locked_deadline(deadline)?;
 
         let mut workspace = crate::load_workspace(&self.store)?;
@@ -1123,13 +1359,23 @@ pub struct StoreGarbageCollection {
 /// name every hidden commit inside it, and by the object prune date; sparing
 /// keep refs for the whole window measured as 15,920 surplus loose refs on the
 /// first pass and would hold a month of them in steady state.
+///
+/// Writers are never held off. The collection first waits for the object
+/// leases taken before it to end (a snapshot from before the truncation's swap
+/// may still read an operation the swap orphaned), and ignores leases taken
+/// after; see [`object_lease`](super::object_lease) for why that is enough. A
+/// lease outliving the patience defers the collection with an error starting
+/// [`RECLAMATION_DEFERRED`](super::RECLAMATION_DEFERRED), with nothing deleted.
 pub fn collect_store_garbage(
     store: &Path,
     op_store_newer: SystemTime,
     extras_newer: SystemTime,
     keep_refs_newer: SystemTime,
 ) -> Result<StoreGarbageCollection, String> {
-    let _reclamation = super::object_lease::Reclamation::for_store(store)?;
+    let _reclamation = super::object_lease::Reclamation::for_store(
+        store,
+        super::object_lease::RECLAMATION_PATIENCE,
+    )?;
     block_on(collect_store_garbage_inner(
         store,
         op_store_newer,
@@ -1843,7 +2089,7 @@ fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> 
 mod tests {
     use super::super::testing::*;
     use super::super::*;
-    use super::{block_on, load_repo, millis_since_epoch};
+    use super::{block_on, load_repo, millis_since_epoch, reclaim_with, SET_ASIDE_DIR};
     use futures::TryStreamExt as _;
     use jj_lib::object_id::ObjectId as _;
     use jj_lib::op_walk;
@@ -2118,7 +2364,7 @@ mod tests {
 
         let expired_loose = aged_dangling_blob(repo, &git_dir, "expired\n", 60 * DAY);
         let young_loose = aged_dangling_blob(repo, &git_dir, "young\n", DAY);
-        reclaim_unreachable_objects(&git_dir, window).unwrap();
+        reclaim_unreachable_objects(&git_dir, window, Duration::ZERO).unwrap();
         assert!(
             !object_exists(repo, &expired_loose),
             "an expired loose object is dropped, not left loose"
@@ -2143,7 +2389,7 @@ mod tests {
             "compaction leaves the cruft pack and the ages it records alone"
         );
 
-        reclaim_unreachable_objects(&git_dir, window).unwrap();
+        reclaim_unreachable_objects(&git_dir, window, Duration::ZERO).unwrap();
         assert!(
             object_exists(repo, &restamped),
             "compaction restamped the object with its new pack's date, so this reclaim keeps it"
@@ -2394,7 +2640,7 @@ mod tests {
 
         // Inside the window, the unreferenced object survives in a cruft pack.
         let past = SystemTime::now() - DAY;
-        let kept = reclaim_unreachable_objects(&git_dir, past).unwrap();
+        let kept = reclaim_unreachable_objects(&git_dir, past, Duration::ZERO).unwrap();
         assert!(object_exists(repo, &dangling), "younger than the cutoff");
         assert!(!loose_object_path(&git_dir, &dangling).exists());
         assert!(kept.after.cruft_packs >= 1, "{kept:?}");
@@ -2402,7 +2648,7 @@ mod tests {
 
         // Past the window, it is dropped; everything a ref or reflog reaches
         // is not.
-        let reclaimed = reclaim_unreachable_objects(&git_dir, future).unwrap();
+        let reclaimed = reclaim_unreachable_objects(&git_dir, future, Duration::ZERO).unwrap();
         assert!(
             !object_exists(repo, &dangling),
             "the reclaim dropped what nothing reaches: {reclaimed:?}"
@@ -2415,6 +2661,74 @@ mod tests {
         assert_eq!(fx.branch_tips(), tips, "no branch moved");
         assert_eq!(git_stdout(repo, &["reflog", "show", "HEAD"]), head_reflog);
         assert_eq!(git_stdout(repo, &["reflog", "show", "main"]), main_reflog);
+        fx.jj(&["log", "-r", "all()", "--no-graph"]);
+    }
+
+    /// The race the set-aside exists for. A tree and blob unreferenced for
+    /// longer than the window are dropped by the repack; a writer that found
+    /// the tree already present before then, and so wrote only its commit and
+    /// keep ref (what gix and jj do), lands after. The reclaim puts back what
+    /// it set aside, reports the rescue and reclaims nothing; the next one keeps
+    /// the re-referenced tree and drops the garbage nothing came back for.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn the_reclaim_restores_an_expired_tree_a_writer_references_again() {
+        let Some(fx) = Fixture::new() else {
+            eprintln!("skipping object reclaim race test: jj not resolvable");
+            return;
+        };
+        let repo = fx.proj.path();
+        let git_dir = fx.git_dir();
+        let window = SystemTime::now() - 30 * DAY;
+        let blob = aged_dangling_blob(repo, &git_dir, "raced\n", 60 * DAY);
+        let mut tree_bytes = b"100644 raced.txt\0".to_vec();
+        tree_bytes.extend(
+            (0..blob.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&blob[at..at + 2], 16).unwrap()),
+        );
+        std::fs::write(repo.join("tree.bin"), tree_bytes).unwrap();
+        let tree = git_stdout(repo, &["hash-object", "-t", "tree", "-w", "tree.bin"]);
+        std::fs::remove_file(repo.join("tree.bin")).unwrap();
+        std::fs::File::open(loose_object_path(&git_dir, &tree))
+            .unwrap()
+            .set_modified(SystemTime::now() - 60 * DAY)
+            .unwrap();
+        let garbage = aged_dangling_blob(repo, &git_dir, "garbage\n", 60 * DAY);
+
+        let mut commit = String::new();
+        let rescued = reclaim_with(&git_dir, window, Duration::ZERO, || {
+            assert!(!object_exists(repo, &tree), "the repack dropped the tree");
+            let parent = git_stdout(repo, &["rev-parse", "main"]);
+            std::fs::write(
+                repo.join("commit.txt"),
+                format!(
+                    "tree {tree}\nparent {parent}\nauthor w <w@w> 1 +0000\n\
+                     committer w <w@w> 1 +0000\n\nraced\n"
+                ),
+            )
+            .unwrap();
+            commit = git_stdout(repo, &["hash-object", "-t", "commit", "-w", "commit.txt"]);
+            std::fs::remove_file(repo.join("commit.txt")).unwrap();
+            git(
+                repo,
+                &["update-ref", &format!("refs/jj/keep/{commit}"), &commit],
+            );
+        })
+        .unwrap_err();
+        assert!(
+            rescued.starts_with(RECLAIM_SKIPPED) && rescued.contains(&tree),
+            "{rescued}"
+        );
+        assert!(!git_dir.join(SET_ASIDE_DIR).exists());
+        git(repo, &["rev-list", "--objects", &commit]);
+        assert!(object_exists(repo, &blob));
+        assert!(object_exists(repo, &garbage), "nothing was reclaimed");
+
+        reclaim_unreachable_objects(&git_dir, window, Duration::ZERO).unwrap();
+        assert!(!git_dir.join(SET_ASIDE_DIR).exists());
+        git(repo, &["rev-list", "--objects", &commit]);
+        assert!(!object_exists(repo, &garbage), "the retry reclaims");
         fx.jj(&["log", "-r", "all()", "--no-graph"]);
     }
 
@@ -2984,6 +3298,264 @@ mod tests {
         );
         assert!(gc.op_store_bytes_before > gc.op_store_bytes_after, "{gc:?}");
         assert!(gc.operations_before > gc.operations_after, "{gc:?}");
+        fx.jj(&["log", "-r", "all()", "--no-graph"]);
+    }
+
+    /// Every operation and view file in the store, dated `age` ago: the
+    /// fixture's whole history becomes old enough for the real graces to
+    /// collect, while what is written afterwards is as young as it would be.
+    fn age_op_store(store: &Path, age: Duration) {
+        let when = SystemTime::now() - age;
+        for dir in ["operations", "views"] {
+            for entry in std::fs::read_dir(store.join(".jj/repo/op_store").join(dir)).unwrap() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.unwrap().path())
+                    .unwrap()
+                    .set_modified(when)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// What a detached landing leaves while it validates: a hidden commit on
+    /// `main` and an unpublished operation indexing it, which no head names.
+    struct UnpublishedLanding {
+        operation: String,
+        view: String,
+        commit: String,
+    }
+
+    fn unpublished_landing(store: &Path, label: &str) -> UnpublishedLanding {
+        block_on(async {
+            let repo = load_repo(store).await?;
+            let main = repo
+                .view()
+                .get_local_bookmark(jj_lib::ref_name::RefName::new("main"))
+                .as_normal()
+                .cloned()
+                .ok_or("main is not a normal bookmark")?;
+            let main = repo
+                .store()
+                .get_commit(&main)
+                .map_err(|error| error.to_string())?;
+            let mut tx = repo.start_transaction();
+            let commit = tx
+                .repo_mut()
+                .new_commit(vec![main.id().clone()], main.tree())
+                .set_description(label)
+                .detach()
+                .write_hidden()
+                .await
+                .map_err(|error| error.to_string())?;
+            tx.repo_mut()
+                .add_head(&commit)
+                .await
+                .map_err(|error| error.to_string())?;
+            let unpublished = tx.write(label).await.map_err(|error| error.to_string())?;
+            let landing = UnpublishedLanding {
+                operation: unpublished.operation().id().hex(),
+                view: unpublished.operation().view_id().hex(),
+                commit: commit.id().hex(),
+            };
+            unpublished.leave_unpublished();
+            Ok(landing)
+        })
+        .unwrap()
+    }
+
+    fn operation_exists(store: &Path, operation: &str) -> bool {
+        store
+            .join(".jj/repo/op_store/operations")
+            .join(operation)
+            .exists()
+    }
+
+    /// One writer's round, timed: the lease a landing or advance takes, a
+    /// detached landing under it, a base-advance capture, and an ordinary
+    /// commit published through the CLI.
+    #[derive(Default)]
+    struct WriterLog {
+        rounds: usize,
+        longest_lease: Duration,
+        longest_capture: Duration,
+        longest_commit: Duration,
+        landings: Vec<UnpublishedLanding>,
+        captured: Vec<String>,
+        commits: Vec<String>,
+    }
+
+    /// The acceptance test for maintenance never holding a writer off. A
+    /// detached landing whose lease predates the collection, and whose
+    /// unpublished operation is older than the grace, holds the collection
+    /// off until it ends. Meanwhile, and while the collection and the reclaim
+    /// run, detached landings, base-advance captures and ordinary commits all
+    /// go through without a refusal or a wait, and nothing any of them read
+    /// or wrote is deleted, while the collection still deletes the abandoned
+    /// window it exists to delete.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn maintenance_never_holds_a_writer_off_or_deletes_what_one_holds() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let Some(fx) = Fixture::new() else {
+            eprintln!("skipping concurrent maintenance test: jj not resolvable");
+            return;
+        };
+        let cutoff = cut_after_rewrites(&fx);
+        truncate(&fx.store, cutoff, far_deadline()).unwrap();
+        let views_on_disk = file_names(&fx.store.join(".jj/repo/op_store/views")).len();
+
+        // In flight since before maintenance began, and old.
+        let older_lease = StoreObjectLease::for_store(&fx.store).unwrap();
+        let older = unpublished_landing(&fx.store, "older landing");
+        age_op_store(&fx.store, 2 * DAY);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(WriterLog::default()));
+        let writer = std::thread::spawn({
+            let (store, jj) = (fx.store.clone(), fx.jj.clone());
+            let (stop, rounds, log) = (stop.clone(), rounds.clone(), log.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let n = rounds.load(Ordering::SeqCst);
+                    let started = Instant::now();
+                    let lease = StoreObjectLease::for_store(&store).unwrap();
+                    let lease_wait = started.elapsed();
+                    let landing = unpublished_landing(&store, &format!("landing {n}"));
+                    let started = Instant::now();
+                    let snapshot = capture_branch_advance(&store, "agent/rewritten", "main")
+                        .expect("a base-advance capture is never refused");
+                    let capture_wait = started.elapsed();
+                    let started = Instant::now();
+                    jj.run(
+                        &store,
+                        &[
+                            "new",
+                            "main",
+                            "--no-edit",
+                            "-m",
+                            &format!("writer commit {n}"),
+                            "--ignore-working-copy",
+                        ],
+                        "concurrent writer",
+                    )
+                    .expect("an ordinary commit is never refused");
+                    let commit_wait = started.elapsed();
+                    let commit = jj
+                        .run(
+                            &store,
+                            &[
+                                "log",
+                                "-r",
+                                "latest(children(main))",
+                                "--no-graph",
+                                "-T",
+                                "commit_id",
+                                "--ignore-working-copy",
+                            ],
+                            "concurrent writer",
+                        )
+                        .unwrap();
+                    let mut log = log.lock().unwrap();
+                    log.longest_lease = log.longest_lease.max(lease_wait);
+                    log.longest_capture = log.longest_capture.max(capture_wait);
+                    log.longest_commit = log.longest_commit.max(commit_wait);
+                    log.captured.push(snapshot.operation());
+                    log.landings.push(landing);
+                    log.commits.push(commit.trim().to_string());
+                    log.rounds += 1;
+                    drop(log);
+                    drop(snapshot);
+                    drop(lease);
+                    rounds.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let await_rounds = |target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while rounds.load(Ordering::SeqCst) < target {
+                assert!(Instant::now() < deadline, "the writer stalled");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        await_rounds(2);
+
+        let collector = std::thread::spawn({
+            let (store, git_dir) = (fx.store.clone(), fx.git_dir());
+            move || {
+                let now = SystemTime::now();
+                let gc = collect_store_garbage(
+                    &store,
+                    now - Duration::from_secs(60 * 60),
+                    now - 30 * DAY,
+                    now - Duration::from_secs(60 * 60),
+                )?;
+                let reclaim =
+                    reclaim_unreachable_objects(&git_dir, now - 30 * DAY, Duration::ZERO)?;
+                Ok::<_, String>((gc, reclaim))
+            }
+        });
+        let at_start = rounds.load(Ordering::SeqCst);
+        await_rounds(at_start + 3);
+        assert!(
+            !collector.is_finished(),
+            "the landing older than the collection holds it off"
+        );
+        assert!(operation_exists(&fx.store, &older.operation));
+        assert!(view_exists(&fx.store, &older.view));
+        fx.jj(&["log", "--at-op", &older.operation, "-r", &older.commit]);
+        drop(older_lease);
+
+        let (gc, reclaim) = collector.join().unwrap().unwrap();
+        let at_end = rounds.load(Ordering::SeqCst);
+        await_rounds(at_end + 2);
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+
+        assert!(
+            gc.views_after < gc.views_before && gc.views_before as usize >= views_on_disk,
+            "the collection still deletes the abandoned window: {gc:?}"
+        );
+        assert!(
+            reclaim.after.packs >= 1,
+            "the reclaim ran: {:?}",
+            reclaim.after
+        );
+        let log = log.lock().unwrap();
+        eprintln!(
+            "{} writer rounds; longest lease {:?}, capture {:?}, commit {:?}",
+            log.rounds, log.longest_lease, log.longest_capture, log.longest_commit
+        );
+        assert!(
+            log.longest_lease < Duration::from_secs(1),
+            "a lease waited {:?}",
+            log.longest_lease
+        );
+        for landing in &log.landings {
+            assert!(
+                operation_exists(&fx.store, &landing.operation),
+                "a landing's unpublished operation {} was collected",
+                landing.operation
+            );
+            assert!(view_exists(&fx.store, &landing.view));
+            fx.jj(&["log", "--at-op", &landing.operation, "-r", &landing.commit]);
+            assert!(object_exists(fx.proj.path(), &landing.commit));
+        }
+        for operation in &log.captured {
+            assert!(
+                operation_exists(&fx.store, operation),
+                "a capture's operation {operation} was collected"
+            );
+        }
+        for commit in &log.commits {
+            assert!(
+                object_exists(fx.proj.path(), commit),
+                "commit {commit} is gone"
+            );
+        }
         fx.jj(&["log", "-r", "all()", "--no-graph"]);
     }
 }

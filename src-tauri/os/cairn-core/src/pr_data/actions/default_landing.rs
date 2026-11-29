@@ -286,16 +286,16 @@ impl Publish {
 /// aside (a prospect's fold-and-undo; the landing commit between its undo and
 /// origin's acceptance). The named `refs/cairn/landing` pin is the durable
 /// root once created; this covers the jj metadata and the window before the
-/// pin exists. Taken before the store lock, never under it; refused while
-/// maintenance is reclaiming, so the landing retries rather than racing it.
+/// pin exists. Taken before the store lock, never under it. Maintenance never
+/// refuses it: a reclamation waits for the leases older than itself instead.
 fn object_lease(
     store: &Store,
     merge_context: &LandingSubject,
 ) -> Result<crate::jj::StoreObjectLease, String> {
     crate::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
         format!(
-            "Refusing to merge `{}` into `{}`: the store is busy with maintenance ({error}). \
-             Nothing changed; merge again shortly.",
+            "Refusing to merge `{}` into `{}`: the store's Git repository could not be \
+             resolved ({error}). Nothing changed.",
             merge_context.source_branch, merge_context.target_branch
         )
     })
