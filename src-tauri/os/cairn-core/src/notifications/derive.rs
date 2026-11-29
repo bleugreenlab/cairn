@@ -1,78 +1,57 @@
-//! One derivation per kind. Each reads its source rows and decides, from the
-//! row alone, whether the cause is open now or when it resolved.
+//! Entries from what is stored: the notification rows
+//! (`operator_notifications`, written where each cause changes by
+//! `cairn_db::stored_status::notifications`), the operator's own messages, the
+//! registered holds, and the threads' headlines.
 //!
-//! Two rules recur because the live data needs them. A question or permission
-//! is open only on its job's current turn, the rule the sidebar's awaiting-input
-//! state already uses: a run that crashed or exited leaves its unanswered prompt
-//! behind without withdrawing it. And nothing is open on an issue that already
-//! merged or closed: superseded executions leave PR rows `open` behind them, and
-//! the issue's own resolution is what says the work is over.
+//! A row says whether its cause is open and when it resolved; this module only
+//! renders it. Display is resolved by primary-key joins to the cause's own row
+//! and its job, so the line and address always say what those rows say now.
+//! The builders here are shared with the read-time oracle the tests compare
+//! against, so the two can differ only in which entries exist, never in how
+//! one reads.
 
 use super::{
-    HoldRegistry, NotificationAction, NotificationKind, NotificationState, OperatorNotification,
-    PermissionActionRequest, ProjectRef,
+    HoldRegistry, NotificationAction, NotificationKind, NotificationState, NotificationView,
+    OperatorNotification, PermissionActionRequest, ProjectRef,
 };
 use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_db::stored_status::notifications::{OPEN_BUT_FOR_ISSUE_SQL, OPEN_SQL};
 use cairn_db::turso::{params, Row};
 use cairn_uri as uri;
-use std::collections::HashSet;
-
-/// The jobs and turns one rebuild read, taken from every source row before any
-/// row is filtered out in Rust, so a row held back (a failure inside its
-/// settle window, a question on a turn that is not current) is watched too.
-///
-/// A write to any of them may move the answer. A write to any other job or
-/// turn can only by committing a state that opens an entry by itself, which is
-/// how the generation cache's `touches_a_notification` scopes the frames it is
-/// sent. So every source that reads a job must record it here.
-#[derive(Debug, Default)]
-pub(super) struct Watched {
-    pub(super) jobs: HashSet<String>,
-    pub(super) turns: HashSet<String>,
-}
-
-impl Watched {
-    fn job(&mut self, id: Option<&str>) {
-        if let Some(id) = id {
-            self.jobs.insert(id.to_string());
-        }
-    }
-
-    fn turn(&mut self, id: Option<&str>) {
-        if let Some(id) = id {
-            self.turns.insert(id.to_string());
-        }
-    }
-}
 
 /// The longest summary line, in characters.
 const SUMMARY_CHARS: usize = 160;
 
 /// Where a job lives, for its address and its label. Selected beside any
 /// statement that has a job aliased `j` and [`PLACE_JOINS`] in its FROM.
-const PLACE_COLUMNS: &str = "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
+pub(super) const PLACE_COLUMNS: &str =
+    "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
     i.number, i.status, i.updated_at, th.name";
-const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
+pub(super) const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
     LEFT JOIN executions e ON e.id = j.execution_id
     LEFT JOIN issues i ON i.id = j.issue_id
     LEFT JOIN threads th ON th.id = COALESCE(j.thread_id, parent.thread_id)";
 
 /// Read from [`PLACE_COLUMNS`]. `job_id` is `None` only where the job is
 /// LEFT JOINed and absent.
-struct JobPlace {
-    job_id: Option<String>,
+pub(super) struct JobPlace {
+    pub(super) job_id: Option<String>,
     node_name: Option<String>,
     segment: Option<String>,
     parent_segment: Option<String>,
     exec_seq: Option<i64>,
     issue_number: Option<i64>,
+    /// The issue's status and last write, which only the oracle's resolution
+    /// time reads; the store records the real one.
+    #[cfg(test)]
     issue_status: Option<String>,
+    #[cfg(test)]
     issue_updated_at: Option<i64>,
     thread_name: Option<String>,
 }
 
 impl JobPlace {
-    fn read(row: &Row, at: usize) -> Result<Self, DbError> {
+    pub(super) fn read(row: &Row, at: usize) -> Result<Self, DbError> {
         Ok(Self {
             job_id: row.opt_text(at)?,
             node_name: row.opt_text(at + 1)?,
@@ -80,14 +59,18 @@ impl JobPlace {
             parent_segment: row.opt_text(at + 3)?,
             exec_seq: row.opt_i64(at + 4)?,
             issue_number: row.opt_i64(at + 5)?,
+            #[cfg(test)]
             issue_status: row.opt_text(at + 6)?,
+            #[cfg(test)]
             issue_updated_at: row.opt_i64(at + 7)?,
             thread_name: row.opt_text(at + 8)?,
         })
     }
 
-    /// When the job's issue merged or closed, if it did.
-    fn issue_resolved_at(&self) -> Option<i64> {
+    /// When the job's issue merged or closed, if it did, as the read-time
+    /// derivation took it.
+    #[cfg(test)]
+    pub(super) fn issue_resolved_at(&self) -> Option<i64> {
         issue_resolved_at(self.issue_status.as_deref(), self.issue_updated_at)
     }
 
@@ -99,7 +82,7 @@ impl JobPlace {
         ))
     }
 
-    fn uri(&self, project_key: &str) -> String {
+    pub(super) fn uri(&self, project_key: &str) -> String {
         if let Some((number, seq, segment)) = self.node_address() {
             return uri::build_job_base_uri(
                 project_key,
@@ -160,7 +143,8 @@ impl JobPlace {
     }
 }
 
-fn issue_resolved_at(status: Option<&str>, updated_at: Option<i64>) -> Option<i64> {
+#[cfg(test)]
+pub(super) fn issue_resolved_at(status: Option<&str>, updated_at: Option<i64>) -> Option<i64> {
     match status {
         Some("merged" | "closed") => updated_at,
         _ => None,
@@ -178,7 +162,7 @@ fn truncate(text: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn entry(
+pub(super) fn entry(
     project: &ProjectRef,
     key: String,
     kind: NotificationKind,
@@ -229,7 +213,7 @@ pub(super) async fn attach_headlines(
     if entries.is_empty() {
         return;
     }
-    let about = match crate::threads::headlines::by_ref(db, &project.id, &project.key).await {
+    let about = match crate::threads::headlines::by_ref_warm(db, &project.id, &project.key).await {
         Ok(about) if !about.is_empty() => about,
         Ok(_) => return,
         Err(error) => {
@@ -299,76 +283,8 @@ async fn linked_headline(
     Some(crate::threads::headlines::HeadlineAbout { line, uri })
 }
 
-fn db_error(error: DbError) -> String {
-    error.to_string()
-}
-
-/// Rows a kind reads: those open now, and those resolved inside the window.
-///
-/// Two statements rather than `open OR resolved_at >= ?2`: the halves have
-/// different access paths, and Turso plans an `OR` across them as one scan
-/// (see the database-migrations skill). `select` ends in a `WHERE` clause
-/// binding the project as `?1`; `recent` binds the window's lower bound as `?2`.
-async fn open_and_recent<T: Send + 'static>(
-    db: &LocalDb,
-    select: &str,
-    open: &str,
-    recent: &str,
-    project_id: &str,
-    since: i64,
-    map: fn(&Row) -> Result<T, DbError>,
-) -> Result<Vec<T>, String> {
-    let mut rows = db
-        .query_all(
-            format!("{select} AND {open}"),
-            params![project_id.to_string()],
-            map,
-        )
-        .await
-        .map_err(db_error)?;
-    rows.extend(
-        db.query_all(
-            format!("{select} AND {recent}"),
-            params![project_id.to_string(), since],
-            map,
-        )
-        .await
-        .map_err(db_error)?,
-    );
-    Ok(rows)
-}
-
-/// Every database-backed kind, for one project, and the earliest moment the
-/// answer changes with no write (see [`agent_failures`]). `since` bounds how
-/// far back resolved entries are read. Every job and turn read is recorded in
-/// `watched`.
-pub(super) async fn from_sources(
-    db: &LocalDb,
-    local: &LocalDb,
-    project: &ProjectRef,
-    since: i64,
-    now: i64,
-    watched: &mut Watched,
-) -> Result<(Vec<OperatorNotification>, Option<i64>), String> {
-    let mut entries = Vec::new();
-    entries.extend(operator_messages(local, project, since).await?);
-    entries.extend(questions(db, project, since, watched).await?);
-    entries.extend(permissions(db, project, since, watched).await?);
-    entries.extend(tenets(db, project, since).await?);
-    entries.extend(pull_requests(db, project, since, watched).await?);
-    let (failures, failures_settle_at) = agent_failures(db, project, since, now, watched).await?;
-    entries.extend(failures);
-    let (reviews, stale_at) = awaiting_review(db, project, now, watched).await?;
-    entries.extend(reviews);
-    let next_change_at = match (failures_settle_at, stale_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    Ok((entries, next_change_at))
-}
-
 /// The first question's text from a stored `questions` payload.
-fn first_question(questions: &str) -> Option<String> {
+pub(super) fn first_question(questions: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(questions).ok()?;
     let list = value
         .as_array()
@@ -380,223 +296,89 @@ fn first_question(questions: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Open while it waits on the operator ([`cairn_db::pending_question_sql!`]):
-/// a blocking question on its job's current turn, on a live job and a turn
-/// that was not cancelled, or a non-blocking one on a live job whatever turn
-/// it is on now; resolved when answered, handled, moot or withdrawn. A crashed
-/// run alone does not close a question: its yielded turn can still be answered
-/// and resumed.
-pub(super) async fn questions(
-    db: &LocalDb,
-    project: &ProjectRef,
-    since: i64,
-    watched: &mut Watched,
-) -> Result<Vec<OperatorNotification>, String> {
-    let sql = format!(
-        "SELECT p.id, p.run_id, p.questions, p.created_at, p.answered_at, p.withdrawn_at,
-                {pending_question}, p.uri_segment, p.context, p.turn_id,
-                {PLACE_COLUMNS}
-           FROM prompts p
-           JOIN runs r ON r.id = p.run_id
-           JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
-           LEFT JOIN turns pt ON pt.id = p.turn_id
-           {PLACE_JOINS}
-          WHERE j.project_id = ?1",
-        // One definition of a question waiting on the operator, shared with
-        // the questions listing, the thread seed and the children census.
-        pending_question = cairn_db::pending_question_sql!()
-    );
-    let rows = open_and_recent(
-        db,
-        &sql,
-        "p.response IS NULL AND p.withdrawn_at IS NULL",
-        "COALESCE(p.answered_at, p.withdrawn_at) >= ?2",
-        &project.id,
-        since,
-        |row| {
-            Ok((
-                row.text(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.i64(3)?,
-                row.opt_i64(4)?.or(row.opt_i64(5)?),
-                row.opt_i64(6)?.unwrap_or(0) != 0,
-                (row.opt_text(7)?, row.opt_text(8)?, row.opt_text(9)?),
-                JobPlace::read(row, 10)?,
-            ))
-        },
-    )
-    .await?;
-    // Whether a question is open turns on its job's status and current turn
-    // and on its own turn's state, so a question not open now is watched too:
-    // resuming its job can reopen it.
-    for (.., (_, _, turn_id), place) in &rows {
-        watched.job(place.job_id.as_deref());
-        watched.turn(turn_id.as_deref());
-    }
-    Ok(rows
-        .into_iter()
-        .filter_map(
-            |(
-                id,
-                run_id,
-                questions,
-                created_at,
-                closed_at,
-                current,
-                (segment, context, _),
-                place,
-            )| {
-                let resolved_at = match closed_at {
-                    Some(at) => Some(at),
-                    // Unanswered: open only on the current turn of a live issue.
-                    None if current => place.issue_resolved_at(),
-                    None => return None,
-                };
-                let asked = first_question(&questions)
-                    .map(|question| format!(": {question}"))
-                    .unwrap_or_default();
-                let home = place.uri(&project.key);
-                let uri = segment.as_deref().and_then(|segment| {
-                    crate::mcp::handlers::planning::question_uri_under_home(&home, segment)
-                });
-                Some(entry(
-                    project,
-                    format!("question:{id}"),
-                    NotificationKind::Question,
-                    created_at,
-                    format!("{} asks{asked}", place.label()),
-                    home,
-                    resolved_at,
-                    Some(NotificationAction::Question {
-                        prompt_id: id,
-                        run_id,
-                        questions,
-                        uri,
-                        context,
-                    }),
-                ))
-            },
-        )
-        .collect())
+pub(super) struct QuestionRow {
+    pub(super) id: String,
+    pub(super) run_id: String,
+    pub(super) questions: String,
+    pub(super) created_at: i64,
+    pub(super) segment: Option<String>,
+    pub(super) context: Option<String>,
 }
 
-/// Open while `pending`; resolved when answered or withdrawn.
-pub(super) async fn permissions(
-    db: &LocalDb,
+pub(super) fn question_entry(
     project: &ProjectRef,
-    since: i64,
-    watched: &mut Watched,
-) -> Result<Vec<OperatorNotification>, String> {
-    let sql = format!(
-        "SELECT pr.id, pr.run_id, pr.tool_use_id, pr.tool_name, pr.tool_input, pr.created_at,
-                pr.status, pr.responded_at, {PLACE_COLUMNS}
-           FROM permission_requests pr
-           JOIN runs r ON r.id = pr.run_id
-           JOIN jobs j ON j.id = COALESCE(pr.job_id, r.job_id)
-           {PLACE_JOINS}
-          WHERE j.project_id = ?1"
-    );
-    let rows = open_and_recent(
-        db,
-        &sql,
-        cairn_db::pending_permission_sql!(),
-        "pr.status <> 'pending' AND pr.responded_at >= ?2",
-        &project.id,
-        since,
-        |row| {
-            Ok((
-                PermissionActionRequest {
-                    id: row.text(0)?,
-                    run_id: row.text(1)?,
-                    tool_use_id: row.text(2)?,
-                    tool_name: row.text(3)?,
-                    tool_input: serde_json::from_str(&row.text(4)?)
-                        .unwrap_or(serde_json::Value::Null),
-                    created_at: row.i64(5)?,
-                },
-                row.text(6)?,
-                row.opt_i64(7)?,
-                JobPlace::read(row, 8)?,
-            ))
-        },
+    place: &JobPlace,
+    row: QuestionRow,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let asked = first_question(&row.questions)
+        .map(|question| format!(": {question}"))
+        .unwrap_or_default();
+    let home = place.uri(&project.key);
+    let uri = row.segment.as_deref().and_then(|segment| {
+        crate::mcp::handlers::planning::question_uri_under_home(&home, segment)
+    });
+    entry(
+        project,
+        format!("question:{}", row.id),
+        NotificationKind::Question,
+        row.created_at,
+        format!("{} asks{asked}", place.label()),
+        home,
+        resolved_at,
+        Some(NotificationAction::Question {
+            prompt_id: row.id,
+            run_id: row.run_id,
+            questions: row.questions,
+            uri,
+            context: row.context,
+        }),
     )
-    .await?;
-    for (.., place) in &rows {
-        watched.job(place.job_id.as_deref());
-    }
-    Ok(rows
-        .into_iter()
-        .filter_map(|(request, status, responded_at, place)| {
-            let resolved_at = if status == "pending" {
-                place.issue_resolved_at()
-            } else {
-                Some(responded_at?)
-            };
-            Some(entry(
-                project,
-                format!("permission:{}", request.id),
-                NotificationKind::Permission,
-                request.created_at,
-                format!(
-                    "{} needs permission for {}",
-                    place.label(),
-                    request.tool_name
-                ),
-                place.uri(&project.key),
-                resolved_at,
-                Some(NotificationAction::Permission { request }),
-            ))
-        })
-        .collect())
 }
 
-/// Open while `proposed`; resolved at the verdict, or at the withdrawal or
-/// supersession (`updated_at`) for a tenet that never got one.
-pub(super) async fn tenets(
-    db: &LocalDb,
+pub(super) fn permission_entry(
     project: &ProjectRef,
-    since: i64,
-) -> Result<Vec<OperatorNotification>, String> {
-    let rows = open_and_recent(
-        db,
-        "SELECT number, statement, status, created_at, COALESCE(answered_at, updated_at)
-           FROM tenets
-          WHERE project_id = ?1",
-        "status = 'proposed'",
-        "status <> 'proposed' AND COALESCE(answered_at, updated_at) >= ?2",
-        &project.id,
-        since,
-        |row| {
-            Ok((
-                row.i64(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.i64(3)?,
-                row.i64(4)?,
-            ))
-        },
+    place: &JobPlace,
+    request: PermissionActionRequest,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    entry(
+        project,
+        format!("permission:{}", request.id),
+        NotificationKind::Permission,
+        request.created_at,
+        format!(
+            "{} needs permission for {}",
+            place.label(),
+            request.tool_name
+        ),
+        place.uri(&project.key),
+        resolved_at,
+        Some(NotificationAction::Permission { request }),
     )
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(number, statement, status, created_at, closed_at)| {
-            let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
-            entry(
-                project,
-                format!("tenet:{}:{number}", project.id),
-                NotificationKind::Tenet,
-                created_at,
-                format!("Tenet {number} awaits your verdict: {statement}"),
-                tenet_uri.clone(),
-                (status != "proposed").then_some(closed_at),
-                Some(NotificationAction::Tenet { number, tenet_uri }),
-            )
-        })
-        .collect())
 }
 
-fn pr_condition(checks_status: Option<&str>, mergeable: Option<&str>) -> String {
+pub(super) fn tenet_entry(
+    project: &ProjectRef,
+    number: i64,
+    statement: &str,
+    created_at: i64,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
+    entry(
+        project,
+        format!("tenet:{}:{number}", project.id),
+        NotificationKind::Tenet,
+        created_at,
+        format!("Tenet {number} awaits your verdict: {statement}"),
+        tenet_uri.clone(),
+        resolved_at,
+        Some(NotificationAction::Tenet { number, tenet_uri }),
+    )
+}
+
+pub(super) fn pr_condition(checks_status: Option<&str>, mergeable: Option<&str>) -> String {
     let mut parts = Vec::new();
     match checks_status.map(str::to_ascii_lowercase).as_deref() {
         Some("success") => parts.push("checks passing"),
@@ -614,286 +396,388 @@ fn pr_condition(checks_status: Option<&str>, mergeable: Option<&str>) -> String 
     }
 }
 
-/// A PR row still `open`, and one merged or closed inside the window.
-const PR_OPEN: &str = "mr.status = 'open'";
-const PR_RECENT: &str = "mr.status <> 'open' AND COALESCE(mr.merged_at, mr.closed_at) >= ?2";
+pub(super) struct PrRow {
+    pub(super) id: String,
+    pub(super) owner: String,
+    pub(super) title: String,
+    pub(super) merge_method: String,
+    pub(super) opened_at: i64,
+    pub(super) checks_status: Option<String>,
+    pub(super) mergeable: Option<String>,
+    pub(super) output_name: Option<String>,
+    pub(super) action_segment: Option<String>,
+    pub(super) action_seq: Option<i64>,
+    pub(super) issue_number: Option<i64>,
+}
 
-/// Open while `open` on an issue that has not merged or closed; resolved at
-/// the PR's merge or close, or at the issue's.
-pub(super) async fn pull_requests(
+pub(super) fn pr_entry(
+    project: &ProjectRef,
+    place: Option<&JobPlace>,
+    row: PrRow,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let source_uri = match (place, row.action_segment, row.action_seq, row.issue_number) {
+        (Some(place), ..) => place.artifact_uri(&project.key, row.output_name.as_deref()),
+        (None, Some(segment), Some(seq), Some(number)) => {
+            uri::build_node_uri(&project.key, number as i32, seq as i32, &segment)
+        }
+        (None, _, _, Some(number)) => uri::build_issue_uri(&project.key, number as i32),
+        _ => uri::build_project_uri(&project.key),
+    };
+    let on = row
+        .issue_number
+        .map(|n| format!("#{n} "))
+        .unwrap_or_default();
+    entry(
+        project,
+        format!("pr:{}", row.id),
+        NotificationKind::PrReady,
+        row.opened_at,
+        format!(
+            "{on}PR ready to merge: {}{}",
+            row.title,
+            pr_condition(row.checks_status.as_deref(), row.mergeable.as_deref())
+        ),
+        source_uri,
+        resolved_at,
+        Some(NotificationAction::Merge {
+            action_run_id: row.owner,
+            merge_method: row.merge_method,
+        }),
+    )
+}
+
+/// Per turn: a warm run hosts many turns, and a dismissal closes one failure,
+/// not every later one in the same run. `cause` is why the unowned-running
+/// sweep did not continue it (its `Cause::tag`), when it reported one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn failure_entry(
+    project: &ProjectRef,
+    place: &JobPlace,
+    turn_id: &str,
+    ending: &str,
+    cause: Option<&str>,
+    ended_at: i64,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let what = match ending {
+        "failed" => "failed",
+        "provider_failure" => "turn failed at its provider",
+        _ => "crashed",
+    };
+    let why = match cause {
+        Some("budget_spent") => "; its automatic continuations are spent",
+        Some("dispatch_failed") => "; its automatic continuation did not start",
+        Some("liveness_unknown") => "; whether its provider is alive is unknown",
+        _ => "",
+    };
+    entry(
+        project,
+        format!("agent_failed:{turn_id}"),
+        NotificationKind::AgentFailed,
+        ended_at,
+        format!("{} {what}{why}", place.label()),
+        place.uri(&project.key),
+        resolved_at,
+        None,
+    )
+}
+
+/// What a review entry says about its node: the node's name, else its
+/// segment.
+fn review_entry(
+    project: &ProjectRef,
+    place: &JobPlace,
+    artifact_id: &str,
+    resurfaced_by: Option<&str>,
+    output_name: Option<&str>,
+    pending_since: i64,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let key = match resurfaced_by {
+        Some(condition) => format!("review:{artifact_id}:{condition}"),
+        None => format!("review:{artifact_id}"),
+    };
+    let node = place
+        .node_name
+        .as_deref()
+        .or(place.segment.as_deref())
+        .unwrap_or("node");
+    let artifact_uri = match (place.issue_number, place.exec_seq, place.segment.as_deref()) {
+        (Some(number), Some(seq), Some(segment)) => uri::build_node_artifact_uri_named(
+            &project.key,
+            number as i32,
+            seq as i32,
+            segment,
+            output_name,
+        ),
+        (Some(number), ..) => uri::build_issue_uri(&project.key, number as i32),
+        _ => uri::build_project_uri(&project.key),
+    };
+    entry(
+        project,
+        key,
+        NotificationKind::AwaitingReview,
+        pending_since,
+        format!(
+            "#{} {node}: {} awaits your review",
+            place.issue_number.unwrap_or_default(),
+            output_name.unwrap_or("output")
+        ),
+        artifact_uri,
+        resolved_at,
+        None,
+    )
+}
+
+/// The stored-entry statement; `{filter}` names the rows and binds the
+/// project as `?1`. Every join is by primary key, to the cause's own row and
+/// the job it belongs to.
+const STORED_SQL: &str =
+    "SELECT n.kind, n.source_id, n.at, COALESCE(n.resolved_at, n.issue_resolved_at),
+        n.stale_at, n.deferral_id, n.resurfaced_by, n.detail_json, n.job_id,
+        p.run_id, p.questions, p.uri_segment, p.context,
+        pr.run_id, pr.tool_use_id, pr.tool_name, pr.tool_input, pr.created_at,
+        tn.number, tn.statement,
+        ar.uri_segment, ae.seq, pi.number,
+        a.output_name, ac.until_json,
+        {PLACE}
+   FROM operator_notifications n INDEXED BY {INDEX}
+   LEFT JOIN prompts p ON n.kind = 'question' AND p.id = n.source_id
+   LEFT JOIN permission_requests pr ON n.kind = 'permission' AND pr.id = n.source_id
+   LEFT JOIN tenets tn ON n.kind = 'tenet' AND tn.id = n.source_id
+   LEFT JOIN action_runs ar ON n.kind = 'pr_ready' AND ar.id = n.job_id
+   LEFT JOIN executions ae ON ae.id = ar.execution_id
+   LEFT JOIN issues pi ON n.kind = 'pr_ready' AND pi.id = n.issue_id
+   LEFT JOIN artifacts a ON n.kind = 'awaiting_review' AND a.id = n.source_id
+   LEFT JOIN ask_conditions ac ON ac.id = n.deferral_id AND ac.fired_at IS NULL
+   LEFT JOIN jobs j ON j.id = n.job_id
+   {JOINS}
+  WHERE n.project_id = ?1 AND {FILTER}";
+
+fn stored_sql(index: &str, filter: &str) -> String {
+    STORED_SQL
+        .replace("{PLACE}", PLACE_COLUMNS)
+        .replace("{JOINS}", PLACE_JOINS)
+        .replace("{INDEX}", index)
+        .replace("{FILTER}", filter)
+}
+
+/// The three stored reads: open now; resolved by their own resolution inside
+/// the window; and resolved by their issue's inside the window. Each seeks the
+/// partial index its filter names, so an open read never visits a row on a
+/// resolved issue or an ended job.
+///
+/// A closed review records its resolution, so the evictor reaches it, but
+/// neither resolved read shows it: the center has only ever listed a review
+/// while it awaits the operator.
+pub(super) fn stored_statements() -> [String; 3] {
+    [
+        stored_sql("idx_operator_notifications_open", OPEN_SQL),
+        stored_sql(
+            "idx_operator_notifications_resolved",
+            "n.resolved_at IS NOT NULL AND n.resolved_at >= ?2 AND n.kind <> 'awaiting_review'",
+        ),
+        stored_sql(
+            "idx_operator_notifications_issue_resolved",
+            &format!(
+                "n.resolved_at IS NULL AND n.issue_resolved_at >= ?2 AND {OPEN_BUT_FOR_ISSUE_SQL}"
+            ),
+        ),
+    ]
+}
+
+/// One stored row, before rendering.
+struct StoredRow {
+    kind: String,
+    source_id: String,
+    at: i64,
+    resolved_at: Option<i64>,
+    stale_at: Option<i64>,
+    resurfaced_by: Option<String>,
+    detail: serde_json::Value,
+    job_id: Option<String>,
+    question: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+    permission: Option<PermissionActionRequest>,
+    tenet: (Option<i64>, Option<String>),
+    action: (Option<String>, Option<i64>, Option<i64>),
+    review_output: Option<String>,
+    deferral_until: Option<String>,
+    place: JobPlace,
+}
+
+fn read_stored(row: &Row) -> Result<StoredRow, DbError> {
+    let permission = match row.opt_text(13)? {
+        Some(run_id) => Some(PermissionActionRequest {
+            id: row.text(1)?,
+            run_id,
+            tool_use_id: row.text(14)?,
+            tool_name: row.text(15)?,
+            tool_input: serde_json::from_str(&row.text(16)?).unwrap_or(serde_json::Value::Null),
+            created_at: row.i64(17)?,
+        }),
+        None => None,
+    };
+    Ok(StoredRow {
+        kind: row.text(0)?,
+        source_id: row.text(1)?,
+        at: row.i64(2)?,
+        resolved_at: row.opt_i64(3)?,
+        stale_at: row.opt_i64(4)?,
+        resurfaced_by: row.opt_text(6)?,
+        detail: serde_json::from_str(&row.text(7)?).unwrap_or(serde_json::Value::Null),
+        job_id: row.opt_text(8)?,
+        question: (
+            row.opt_text(9)?,
+            row.opt_text(10)?,
+            row.opt_text(11)?,
+            row.opt_text(12)?,
+        ),
+        permission,
+        tenet: (row.opt_i64(18)?, row.opt_text(19)?),
+        action: (row.opt_text(20)?, row.opt_i64(21)?, row.opt_i64(22)?),
+        review_output: row.opt_text(23)?,
+        deferral_until: row.opt_text(24)?,
+        place: JobPlace::read(row, 25)?,
+    })
+}
+
+fn detail_text(detail: &serde_json::Value, field: &str) -> Option<String> {
+    detail
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn render(
+    project: &ProjectRef,
+    row: StoredRow,
+    now: i64,
+    vocabulary: &crate::execution::gates::vocabulary::GateVocabulary,
+) -> Option<OperatorNotification> {
+    let resolved_at = row.resolved_at;
+    match row.kind.as_str() {
+        "question" => {
+            let (run_id, questions, segment, context) = row.question;
+            Some(question_entry(
+                project,
+                &row.place,
+                QuestionRow {
+                    id: row.source_id,
+                    run_id: run_id?,
+                    questions: questions?,
+                    created_at: row.at,
+                    segment,
+                    context,
+                },
+                resolved_at,
+            ))
+        }
+        "permission" => Some(permission_entry(
+            project,
+            &row.place,
+            row.permission?,
+            resolved_at,
+        )),
+        "tenet" => {
+            let (number, statement) = row.tenet;
+            Some(tenet_entry(
+                project,
+                number?,
+                &statement?,
+                row.at,
+                resolved_at,
+            ))
+        }
+        "pr_ready" => {
+            let (action_segment, action_seq, issue_number) = row.action;
+            let place = row.place.job_id.is_some().then_some(&row.place);
+            let issue_number = issue_number.or(row.place.issue_number);
+            Some(pr_entry(
+                project,
+                place,
+                PrRow {
+                    id: row.source_id,
+                    owner: row.job_id.unwrap_or_default(),
+                    title: detail_text(&row.detail, "title").unwrap_or_default(),
+                    merge_method: detail_text(&row.detail, "merge_method")
+                        .unwrap_or_else(|| "squash".to_string()),
+                    opened_at: row.at,
+                    checks_status: detail_text(&row.detail, "checks_status"),
+                    mergeable: detail_text(&row.detail, "mergeable"),
+                    output_name: detail_text(&row.detail, "output_name"),
+                    action_segment,
+                    action_seq,
+                    issue_number,
+                },
+                resolved_at,
+            ))
+        }
+        "agent_failed" => Some(failure_entry(
+            project,
+            &row.place,
+            &row.source_id,
+            &detail_text(&row.detail, "ending").unwrap_or_else(|| "failed".to_string()),
+            detail_text(&row.detail, "cause").as_deref(),
+            row.at,
+            resolved_at,
+        )),
+        "awaiting_review" => {
+            let mut review = review_entry(
+                project,
+                &row.place,
+                &row.source_id,
+                row.resurfaced_by.as_deref(),
+                row.review_output.as_deref(),
+                row.at,
+                resolved_at,
+            );
+            review.stale = row.stale_at.is_some_and(|at| at <= now);
+            review.deferred_until = row.deferral_until.map(|until| {
+                crate::execution::approvals::render_until(
+                    vocabulary,
+                    &crate::execution::approvals::parse_until(&until),
+                )
+            });
+            Some(review)
+        }
+        _ => None,
+    }
+}
+
+/// Every stored entry of one project open now, and for the "all" view those
+/// resolved since `since`. The open view runs the open statement alone.
+pub(super) async fn stored(
     db: &LocalDb,
     project: &ProjectRef,
+    view: NotificationView,
     since: i64,
-    watched: &mut Watched,
+    now: i64,
 ) -> Result<Vec<OperatorNotification>, String> {
-    let sql = format!(
-        "SELECT mr.id, mr.job_id, mr.title, mr.status, mr.merge_method, mr.opened_at,
-                COALESCE(mr.merged_at, mr.closed_at), mr.checks_status, mr.github_mergeable,
-                (SELECT a.output_name FROM artifacts a WHERE a.job_id = mr.job_id
-                  ORDER BY a.created_at DESC, a.version DESC LIMIT 1),
-                ar.uri_segment, ae.seq, pi.number, pi.status, pi.updated_at,
-                {PLACE_COLUMNS}
-           FROM merge_requests mr
-           LEFT JOIN jobs j ON j.id = mr.job_id
-           {PLACE_JOINS}
-           LEFT JOIN action_runs ar ON ar.id = mr.job_id
-           LEFT JOIN executions ae ON ae.id = ar.execution_id
-           LEFT JOIN issues pi ON pi.id = mr.issue_id
-          WHERE mr.project_id = ?1"
-    );
-    let rows = open_and_recent(db, &sql, PR_OPEN, PR_RECENT, &project.id, since, |row| {
-        let place = match row.opt_text(15)? {
-            Some(_) => Some(JobPlace::read(row, 15)?),
-            None => None,
-        };
-        Ok((
-            (
-                row.text(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.text(3)?,
-                row.text(4)?,
-                row.i64(5)?,
-                row.opt_i64(6)?,
-            ),
-            (row.opt_text(7)?, row.opt_text(8)?, row.opt_text(9)?),
-            (
-                row.opt_text(10)?,
-                row.opt_i64(11)?,
-                row.opt_i64(12)?,
-                row.opt_text(13)?,
-                row.opt_i64(14)?,
-            ),
-            place,
-        ))
-    })
-    .await?;
-    for (.., place) in &rows {
-        watched.job(place.as_ref().and_then(|place| place.job_id.as_deref()));
+    let [open, resolved, issue_resolved] = stored_statements();
+    let mut rows = db
+        .query_all(open, params![project.id.clone()], read_stored)
+        .await
+        .map_err(|error| error.to_string())?;
+    if view == NotificationView::All {
+        for sql in [resolved, issue_resolved] {
+            rows.extend(
+                db.query_all(sql, params![project.id.clone(), since], read_stored)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
+        }
     }
+    let vocabulary = crate::execution::gates::authoring::gate_vocabulary();
     Ok(rows
         .into_iter()
-        .filter_map(
-            |(
-                (id, owner, title, status, merge_method, opened_at, closed_at),
-                (checks_status, mergeable, output_name),
-                (action_segment, action_seq, number, issue_status, issue_updated_at),
-                place,
-            )| {
-                let resolved_at = if status == "open" {
-                    issue_resolved_at(issue_status.as_deref(), issue_updated_at)
-                } else {
-                    Some(closed_at?)
-                };
-                let source_uri = match (&place, action_segment, action_seq, number) {
-                    (Some(place), ..) => place.artifact_uri(&project.key, output_name.as_deref()),
-                    (None, Some(segment), Some(seq), Some(number)) => {
-                        uri::build_node_uri(&project.key, number as i32, seq as i32, &segment)
-                    }
-                    (None, _, _, Some(number)) => uri::build_issue_uri(&project.key, number as i32),
-                    _ => uri::build_project_uri(&project.key),
-                };
-                let on = number.map(|n| format!("#{n} ")).unwrap_or_default();
-                Some(entry(
-                    project,
-                    format!("pr:{id}"),
-                    NotificationKind::PrReady,
-                    opened_at,
-                    format!(
-                        "{on}PR ready to merge: {title}{}",
-                        pr_condition(checks_status.as_deref(), mergeable.as_deref())
-                    ),
-                    source_uri,
-                    resolved_at,
-                    Some(NotificationAction::Merge {
-                        action_run_id: owner,
-                        merge_method,
-                    }),
-                ))
-            },
-        )
+        .filter_map(|row| render(project, row, now, &vocabulary))
         .collect())
-}
-
-/// A failed turn: its id, run, state, end time, the start of the turn after
-/// it (if any), and where its job lives.
-type FailedTurn = (String, Option<String>, String, i64, Option<i64>, JobPlace);
-
-fn read_failed_turn(row: &Row) -> Result<FailedTurn, DbError> {
-    Ok((
-        row.text(0)?,
-        row.opt_text(1)?,
-        row.text(2)?,
-        row.i64(3)?,
-        row.opt_i64(4)?,
-        JobPlace::read(row, 5)?,
-    ))
-}
-
-/// A top-level job whose turn failed, or was cut short by a crash nothing
-/// recovered from. Open while that turn is still the job's current one on an
-/// issue that has not merged or closed; resolved by the next turn on the job,
-/// or by the issue's resolution.
-///
-/// A crash Cairn recovers from on its own (the provider-silence watchdog, the
-/// digest reseed) starts a successor turn only after several more writes, any
-/// of which can trigger a rebuild in between. So a failed turn becomes an entry
-/// only once it has stood for [`super::AGENT_FAILURE_SETTLE_SECS`] with no
-/// successor. Returns the earliest moment a held-back turn settles, which the
-/// projection schedules its own rebuild for.
-pub(super) async fn agent_failures(
-    db: &LocalDb,
-    project: &ProjectRef,
-    since: i64,
-    now: i64,
-    watched: &mut Watched,
-) -> Result<(Vec<OperatorNotification>, Option<i64>), String> {
-    const FAILED_TURN: &str = "(t.state = 'failed' OR (t.state = 'interrupted' AND t.end_reason IN ('crash', 'provider_failure')))";
-    // What the entry calls the ending: a failure, a crash, or a turn the
-    // provider failed while its process lived on.
-    const ENDING: &str =
-        "CASE WHEN t.end_reason = 'provider_failure' THEN 'provider_failure' ELSE t.state END";
-    let open_sql = format!(
-        "SELECT t.id, t.run_id, {ENDING}, COALESCE(t.ended_at, t.updated_at), NULL,
-                {PLACE_COLUMNS}
-           FROM jobs j
-           JOIN turns t ON t.id = j.current_turn_id
-           {PLACE_JOINS}
-          WHERE j.project_id = ?1 AND j.parent_job_id IS NULL AND {FAILED_TURN}"
-    );
-    // Recent failures only, through the turn-time index: older ones have no
-    // resolution inside the window, and an open one is found above.
-    let recent_sql = format!(
-        "SELECT t.id, t.run_id, {ENDING}, COALESCE(t.ended_at, t.updated_at),
-                (SELECT MIN(n.created_at) FROM turns n
-                  WHERE n.job_id = t.job_id AND n.created_at > t.created_at),
-                {PLACE_COLUMNS}
-           FROM turns t
-           JOIN jobs j ON j.id = t.job_id
-           {PLACE_JOINS}
-          WHERE t.created_at >= ?2
-            AND j.project_id = ?1 AND j.parent_job_id IS NULL AND {FAILED_TURN}"
-    );
-    let mut rows = db
-        .query_all(open_sql, params![project.id.clone()], read_failed_turn)
-        .await
-        .map_err(db_error)?;
-    rows.extend(
-        db.query_all(
-            recent_sql,
-            params![project.id.clone(), since],
-            read_failed_turn,
-        )
-        .await
-        .map_err(db_error)?,
-    );
-    // A held-back failure included: its successor's insert is what resolves
-    // it, and that insert names nothing but its job.
-    for (turn_id, .., place) in &rows {
-        watched.turn(Some(turn_id));
-        watched.job(place.job_id.as_deref());
-    }
-    let mut settles_at: Option<i64> = None;
-    let entries = rows
-        .into_iter()
-        .filter_map(|(turn_id, _run_id, state, ended_at, next_turn_at, place)| {
-            let resolved_at = next_turn_at.or(place.issue_resolved_at());
-            // Too fresh to call: a recovery may be about to start its successor.
-            // Report when it will settle, so the projection rebuilds then.
-            if resolved_at.is_none() && ended_at > now - super::AGENT_FAILURE_SETTLE_SECS {
-                let at = ended_at + super::AGENT_FAILURE_SETTLE_SECS;
-                settles_at = Some(settles_at.map_or(at, |earliest| earliest.min(at)));
-                return None;
-            }
-            let what = match state.as_str() {
-                "failed" => "failed",
-                "provider_failure" => "turn failed at its provider",
-                _ => "crashed",
-            };
-            // Per turn: a warm run hosts many turns, and a dismissal closes one
-            // failure, not every later one in the same run.
-            Some(entry(
-                project,
-                format!("agent_failed:{turn_id}"),
-                NotificationKind::AgentFailed,
-                ended_at,
-                format!("{} {what}", place.label()),
-                place.uri(&project.key),
-                resolved_at,
-                None,
-            ))
-        })
-        .collect();
-    Ok((entries, settles_at))
-}
-
-/// A gated artifact awaiting review that is not a PR (PRs are
-/// [`pull_requests`]), read through the one definition of a pending approval
-/// (`execution::approvals`), so a planner stored `running` while its plan
-/// waits is listed too. Open only: the confirmation that clears it records no
-/// time of its own, so once reviewed the entry leaves the list.
-///
-/// A deferred entry stays listed, marked with what it waits on; one undeferred
-/// past a week is marked stale. Neither sends anything. Once a deferral on the
-/// pending version has fired, the entry is keyed by that deferral too, so it
-/// re-surfaces as a new occurrence an earlier dismissal does not hide.
-///
-/// Also returns the soonest instant an undeferred entry turns stale, so the
-/// cached list is rebuilt then with no write to announce it.
-pub(super) async fn awaiting_review(
-    db: &LocalDb,
-    project: &ProjectRef,
-    now: i64,
-    watched: &mut Watched,
-) -> Result<(Vec<OperatorNotification>, Option<i64>), String> {
-    use crate::execution::approvals::{approval_candidate_jobs, pending_approvals, ApprovalScope};
-    let approvals = pending_approvals(db, ApprovalScope::Project(project.id.clone()))
-        .await
-        .map_err(db_error)?;
-    // A pending approval admits any job that has not ended, so a job joins it
-    // through a status no frame can single out (a resume). Watch every job an
-    // unconfirmed artifact could make pending instead.
-    watched.jobs.extend(
-        approval_candidate_jobs(db, &project.id)
-            .await
-            .map_err(db_error)?,
-    );
-    for approval in &approvals {
-        watched.job(Some(&approval.job_id));
-    }
-    let stale_at = approvals
-        .iter()
-        .filter_map(|approval| approval.stale_from())
-        .filter(|at| *at > now)
-        .min();
-    let entries = approvals
-        .into_iter()
-        .map(|approval| {
-            let key = match &approval.resurfaced_by {
-                Some(condition) => format!("review:{}:{condition}", approval.artifact_id),
-                None => format!("review:{}", approval.artifact_id),
-            };
-            let mut review = entry(
-                project,
-                key,
-                NotificationKind::AwaitingReview,
-                approval.pending_since,
-                format!(
-                    "#{} {}: {} awaits your review",
-                    approval.issue_number,
-                    approval.node_name,
-                    approval.what()
-                ),
-                approval.artifact_uri.clone(),
-                None,
-                None,
-            );
-            review.stale = approval.is_stale(now);
-            review.deferred_until = approval.deferral.map(|deferral| deferral.until_rendered);
-            review
-        })
-        .collect();
-    Ok((entries, stale_at))
 }
 
 /// What the registered hold sources report for the project.

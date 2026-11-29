@@ -1237,14 +1237,32 @@ async fn mark_publication_unconfirmed(
     branch: &str,
 ) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp();
-    db.execute(
-        "UPDATE merge_requests
-         SET github_mergeable = 'UNKNOWN', github_fetched_at = NULL, updated_at = ?3
-         WHERE project_id = ?1 AND source_branch = ?2
-           AND status NOT IN ('merged', 'closed')
-           AND (github_state IS NULL OR lower(github_state) NOT IN ('merged', 'closed'))",
-        params![project_id, branch, now],
-    )
+    db.write(|conn| {
+        let project_id = project_id.to_string();
+        let branch = branch.to_string();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "UPDATE merge_requests
+                     SET github_mergeable = 'UNKNOWN', github_fetched_at = NULL, updated_at = ?3
+                     WHERE project_id = ?1 AND source_branch = ?2
+                       AND status NOT IN ('merged', 'closed')
+                       AND (github_state IS NULL OR lower(github_state) NOT IN ('merged', 'closed'))
+                     RETURNING id",
+                    params![project_id.as_str(), branch.as_str(), now],
+                )
+                .await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ids.push(row.text(0)?);
+            }
+            drop(rows);
+            for id in &ids {
+                let _ = cairn_db::stored_status::notifications::pr_row_summarized(conn, id).await?;
+            }
+            Ok(())
+        })
+    })
     .await
     .map_err(|error| format!("invalidate stale pull-request verdict for `{branch}`: {error}"))?;
     // The row's own cached verdict has just been downgraded, so any snapshot

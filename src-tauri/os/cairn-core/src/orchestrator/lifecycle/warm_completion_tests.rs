@@ -487,21 +487,20 @@ async fn seed_top_level_run(
         }).await.unwrap();
 }
 
-/// The operator's entries for the seeded project, derived from rows the way
-/// the notification center derives them.
+/// The operator's entries for the seeded project, as the notification center
+/// reads them from what the production writers stored.
 async fn operator_entries(orch: &Orchestrator) -> Vec<crate::notifications::OperatorNotification> {
-    crate::notifications::derive_snapshot(
+    crate::notifications::read_project(
         &orch.db.local,
         &orch.db.local,
         &crate::notifications::HoldRegistry::default(),
         "p-attn",
-        // Past the settle window, when an unrecovered crash becomes an entry.
-        chrono::Utc::now().timestamp() + crate::notifications::AGENT_FAILURE_SETTLE_SECS + 1,
+        crate::notifications::NotificationView::All,
+        chrono::Utc::now().timestamp(),
         &std::collections::HashMap::new(),
     )
     .await
     .unwrap()
-    .entries
 }
 
 #[tokio::test]
@@ -1825,6 +1824,7 @@ mod backend_turn {
                 &identity,
                 Some(&owner),
                 Some((crate::models::TurnState::Complete, None)),
+                crate::orchestrator::lifecycle::FailureOwner::Operator,
             )
         };
         let published = emitter.events_named("db-change").len();
@@ -2042,7 +2042,11 @@ mod backend_turn {
                     ));
                 }
                 assert_eq!(published.get(), 0);
-                assert!(emitter.events.lock().unwrap().is_empty());
+                assert!(
+                    emitter.events.lock().unwrap().is_empty(),
+                    "{:?}",
+                    emitter.events.lock().unwrap()
+                );
                 assert_eq!(turn_state(&orch, "child-turn").await, "interrupted");
                 assert_eq!(
                     scalar_text(

@@ -15151,7 +15151,7 @@ mod decide_door_tests {
 /// provider, against a seeded run whose turn can park.
 #[cfg(test)]
 pub(crate) mod host_batch_tests {
-    use super::tests::{busy_home, named, shell, test_placement};
+    use super::tests::{named, shell, test_placement};
     use super::types::RunSpec;
     use super::*;
 
@@ -16448,7 +16448,7 @@ pub(crate) mod host_batch_tests {
             Some(ms(600_000)),
         );
         let control = BatchControl::new(true);
-        let waiting = home_wait_sentence(&busy_home(), Some("bgsrv-mac"));
+        let waiting = home_wait_sentence(&super::tests::busy_home(), Some("bgsrv-mac"));
         assert_eq!(
             waiting,
             "waiting for the job's residency on bgsrv-mac: running `cairn:~/batches/1`"

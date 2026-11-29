@@ -399,6 +399,19 @@ async fn ask_questions_owned(
                     if mcp_wait_id.is_some() && inserted == 0 {
                         return Err(DbError::internal("MCP continuation wait is not active"));
                     }
+                    if inserted > 0 {
+                        if let Some(job_id) = job_id.as_deref() {
+                            record_question_asked_conn(
+                                conn,
+                                &prompt_id,
+                                job_id,
+                                current_turn_id.as_deref(),
+                                background && mcp_wait_id.is_none(),
+                                i64::from(now),
+                            )
+                            .await?;
+                        }
+                    }
 
                     // Every asker with a home has the question's address: a
                     // thread's beneath its name, a node's beneath its coordinate.
@@ -837,6 +850,55 @@ pub fn withdrawn_question_notice(cause: Option<WithdrawalCause>) -> String {
     )
 }
 
+/// The notification-center entry for a prompt just inserted for `job_id` on
+/// `turn_id`: waiting on the operator while that turn is the job's current one
+/// and not cancelled and the job is live, or, `background`, while the job is.
+async fn record_question_asked_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    prompt_id: &str,
+    job_id: &str,
+    turn_id: Option<&str>,
+    background: bool,
+    at: i64,
+) -> DbResult<()> {
+    use cairn_db::stored_status::notifications as stored;
+    let Some(job) = stored::job_facts(conn, job_id).await? else {
+        return Ok(());
+    };
+    let on_current_turn = turn_id.is_some() && turn_id == job.current_turn_id.as_deref();
+    let _ = stored::question_asked(
+        conn,
+        &stored::Cause {
+            source_id: prompt_id,
+            project_id: &job.project_id,
+            job_id: Some(job_id),
+            turn_id,
+            issue_id: job.issue_id.as_deref(),
+            at,
+        },
+        on_current_turn,
+        background,
+    )
+    .await?;
+    if let Some(turn_id) = turn_id {
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM turns WHERE id = ?1 AND state = 'cancelled'",
+                params![turn_id],
+            )
+            .await?;
+        let cancelled = rows.next().await?.is_some();
+        drop(rows);
+        if cancelled {
+            let _ = stored::turn_cancelled(conn, turn_id, true).await?;
+        }
+    }
+    if job.ended() {
+        let _ = stored::job_liveness(conn, job_id, false).await?;
+    }
+    Ok(())
+}
+
 /// Withdraw a pending question: it stops being pending everywhere, and a later
 /// answer is refused with `cause` rather than recorded. Reports whether this
 /// call withdrew it (an answered or already-withdrawn row is left alone).
@@ -855,6 +917,8 @@ pub(crate) async fn withdraw_prompt_conn(
         )
         .await?;
     if changed > 0 {
+        let _ =
+            cairn_db::stored_status::notifications::question_closed(conn, prompt_id, now).await?;
         let mut rows = conn
             .query(
                 "SELECT r.job_id FROM prompts p JOIN runs r ON p.run_id = r.id WHERE p.id = ?1",
@@ -884,14 +948,24 @@ pub(crate) async fn withdraw_job_prompts_conn(
     now: i64,
 ) -> DbResult<u64> {
     let cause = withdrawal_cause_text(cause)?;
-    let withdrawn = conn
-        .execute(
+    let mut rows = conn
+        .query(
             "UPDATE prompts SET withdrawn_at = ?2, withdrawn_cause = ?3
               WHERE response IS NULL AND withdrawn_at IS NULL AND background = 0
-                AND turn_id IN (SELECT id FROM turns WHERE job_id = ?1)",
+                AND turn_id IN (SELECT id FROM turns WHERE job_id = ?1)
+             RETURNING id",
             params![job_id, now, cause],
         )
         .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.text(0)?);
+    }
+    drop(rows);
+    for id in &ids {
+        let _ = cairn_db::stored_status::notifications::question_closed(conn, id, now).await?;
+    }
+    let withdrawn = ids.len() as u64;
     if withdrawn > 0 {
         crate::transitions::outcome::recompute_job_thread_attention_conn(conn, job_id).await?;
     }
@@ -2291,6 +2365,11 @@ async fn record_prompt_response_conn(
         .await?
             == 0
     };
+    if !duplicate {
+        let _ =
+            cairn_db::stored_status::notifications::question_closed(conn, prompt_id, answered_at)
+                .await?;
+    }
 
     // The answer and its successor commit together: a reader never sees an
     // answered question whose continuation is undecided. The minter classifies

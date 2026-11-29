@@ -950,7 +950,7 @@ async fn claim_retry_successor_if_head_matches_conn(
     Ok(Some(retry_turn_id))
 }
 
-async fn consecutive_retry_turn_count_conn(
+pub(crate) async fn consecutive_retry_turn_count_conn(
     conn: &crate::storage::TrackedConnection,
     head_turn_id: &str,
 ) -> DbResult<u32> {
@@ -1122,6 +1122,26 @@ pub(crate) fn abandon_pending_retry_if_head_matches(
                             i64::from(now),
                         )
                         .await?;
+                        // The retry never started: the failure it was owed to
+                        // answer is the operator's again.
+                        let mut rows = conn
+                            .query(
+                                "SELECT predecessor_id FROM turns WHERE id = ?1",
+                                params![retry_turn_id.as_str()],
+                            )
+                            .await?;
+                        let predecessor = match rows.next().await? {
+                            Some(row) => row.opt_text(0)?,
+                            None => None,
+                        };
+                        drop(rows);
+                        if let Some(predecessor) = predecessor {
+                            let _ = cairn_db::stored_status::notifications::failure_given_up(
+                                conn,
+                                &predecessor,
+                            )
+                            .await?;
+                        }
                     }
                     conn.on_commit(cairn_db::admission_hint::evidence_changed);
                     Ok(changed > 0)
@@ -1294,6 +1314,9 @@ async fn create_turn_conn(
         params![Some(turn_id), job_id],
     )
     .await?;
+    let _ =
+        cairn_db::stored_status::notifications::turn_started(conn, job_id, turn_id, i64::from(now))
+            .await?;
     let _ = cairn_db::stored_status::jobs::set_head_turn(
         conn,
         job_id,
@@ -1824,6 +1847,11 @@ pub(crate) fn admit_codex_goal_turn(
                         params![turn_id.as_str(), now, job_id.as_str()],
                     )
                     .await?;
+                    {
+                        use cairn_db::stored_status::notifications as stored;
+                        let _ = stored::current_turn_moved(conn, &job_id, Some(&turn_id)).await?;
+                        let _ = stored::job_status_written(conn, &job_id, "running").await?;
+                    }
                     // The head is now the running turn this admission claimed.
                     let _ = cairn_db::stored_status::jobs::set_head_turn(
                         conn,

@@ -260,6 +260,18 @@ async fn insert_event_at_conn(
         .await?;
     if count > 0 {
         cairn_db::storage::skyline_watermarks::record_event_insert(conn, &event.id).await?;
+        // A thread's unread count rides the insert: a write-write conflict on
+        // its read position retries this whole transaction, so the error
+        // propagates rather than being swallowed with the rollups below.
+        if let (None, Some(session_id)) = (&event.parent_tool_use_id, &session_id) {
+            let _ = cairn_db::stored_status::threads::thread_event_inserted(
+                conn,
+                session_id,
+                &event.id,
+                i64::from(event.created_at),
+            )
+            .await?;
+        }
         // Per-event analytics rollup maintenance (Tier A token/cost + Tier B
         // tool invocations) rides this same insert transaction, gated on a NEW
         // row landing so a duplicate-id re-insert never double-counts. This is

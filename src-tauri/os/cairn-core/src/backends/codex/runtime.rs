@@ -248,6 +248,7 @@ fn handle_selected_model_capacity_failure(
                 run_id,
                 error
             );
+            give_up_capacity_retry(run_db, &target.cairn_turn_id);
             return true;
         }
     };
@@ -437,6 +438,28 @@ fn hold_at_capacity(
     CapacityHoldOutcome::Armed
 }
 
+/// The capacity retry for `turn_id` could not claim its successor: the failure
+/// is the operator's.
+fn give_up_capacity_retry(run_db: &Arc<LocalDb>, turn_id: &str) {
+    let turn_id = turn_id.to_string();
+    let given_up = crate::storage::run_db_blocking({
+        let db = run_db.clone();
+        move || async move {
+            db.write(|conn| {
+                let turn_id = turn_id.clone();
+                Box::pin(async move {
+                    cairn_db::stored_status::notifications::failure_given_up(conn, &turn_id).await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    if let Err(error) = given_up {
+        log::warn!("Failed to hand an unretried Codex capacity failure to the operator: {error}");
+    }
+}
+
 /// End the turn the provider refused for capacity.
 ///
 /// A capacity refusal says nothing about the process, so a top-level or recipe
@@ -464,6 +487,18 @@ fn settle_capacity_failed_turn(
             || {},
         );
     }
+    // With retries left, the retry claimed next owes this turn its successor,
+    // so the failure is not the operator's unless that claim gives up.
+    let failure_owner = if exhausted {
+        crate::orchestrator::lifecycle::FailureOwner::Operator
+    } else {
+        crate::orchestrator::lifecycle::FailureOwner::AutomaticRetry(
+            cairn_db::stored_status::notifications::OwedRecovery {
+                by: cairn_db::stored_status::notifications::RecoveryOwner::CapacityRetry,
+                within_secs: CAPACITY_RETRY_OWED_SECS,
+            },
+        )
+    };
     if crate::orchestrator::lifecycle::release_owned_completion(
         orch,
         owner.process_identity(),
@@ -472,6 +507,7 @@ fn settle_capacity_failed_turn(
             crate::models::TurnState::Interrupted,
             Some(crate::models::TurnEndReason::ProviderFailure),
         )),
+        failure_owner,
     ) {
         crate::backends::codex::emit_codex_run_turn_completed(&orch.services.emitter, run_id);
         // With retries left, the retry claimed next drains whatever is queued.
@@ -499,6 +535,13 @@ const CAPACITY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(8),
     Duration::from_secs(30),
 ];
+
+/// How long after a capacity failure its retry is owed. The retry claims its
+/// successor right after the failure write, which settles the debt, so this
+/// bounds only a host that stops between the two: the longest retry delay,
+/// plus as much again for a slow claim.
+const CAPACITY_RETRY_OWED_SECS: i64 =
+    2 * CAPACITY_RETRY_DELAYS[CAPACITY_RETRY_DELAYS.len() - 1].as_secs() as i64;
 impl CodexBackend {
     /// What a Codex session answers its app-server through: its reader's
     /// host and, on a session's own server, its router's

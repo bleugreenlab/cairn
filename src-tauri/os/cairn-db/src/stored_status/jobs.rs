@@ -3,7 +3,7 @@
 //!
 //! | column | value | written by |
 //! |---|---|---|
-//! | `head_turn` | what the current turn is doing ([`HeadTurn`]) | every turn-state, turn `run_id`/`end_reason` and `current_turn_id` writer |
+//! | `head_turn` | what the current turn is doing ([`HeadTurn`]); the sidebar's running state | every turn-state, turn `run_id`/`end_reason` and `current_turn_id` writer |
 //! | `activity_at` | when `head_turn` last changed | [`set_head_turn`] |
 //! | `turn_end_attempt_state` | the state of the attempt `turn_end_check_attempt_id` names | every attempt-state and pointer writer |
 //! | `open_cairn_waits` | waits resolving, or pending on anything but a person | every `agent_waits` state, kind and row writer |
@@ -121,6 +121,29 @@ pub const TURN_END_ATTEMPT_ACTIVE_STATES: &[&str] = &[
     "submitted",
 ];
 
+macro_rules! sidebar_live_sql {
+    () => {
+        "(open_questions > 0 OR open_permissions > 0 OR head_turn IN ('running', 'resume_owed') \
+         OR turn_end_attempt_state IN ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted'))"
+    };
+}
+
+/// A job row the sidebar reads: awaiting the operator, running, or with
+/// turn-end checks in flight. The predicate of `idx_jobs_sidebar_live`,
+/// verbatim; columns unqualified, so a read binds `jobs` without an alias.
+pub const SIDEBAR_LIVE_SQL: &str = sidebar_live_sql!();
+
+/// A job row's sidebar activity, awaiting input over running over idle, as
+/// a rank (2, 1, 0) so a thread or issue rolls its jobs up with `MAX`. The
+/// one place the precedence is written.
+pub const SIDEBAR_ACTIVITY_RANK_SQL: &str =
+    "CASE WHEN open_questions > 0 OR open_permissions > 0 THEN 2 \
+     WHEN head_turn IN ('running', 'resume_owed') THEN 1 ELSE 0 END";
+
+/// Whether a job row's turn-end checks are in flight, as 1 or 0.
+pub const SIDEBAR_CHECKS_RUNNING_SQL: &str = "CASE WHEN turn_end_attempt_state IN \
+     ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted') THEN 1 ELSE 0 END";
+
 /// Check request states before settlement.
 pub const CHECK_REQUEST_OPEN_STATES: &[&str] = &["accepted", "queued", "granted", "running"];
 
@@ -236,6 +259,59 @@ impl HoldStanding {
     }
 }
 
+/// Which sidebar rollups a job column feeds: the thread row of a job under a
+/// thread, the issue row of a job under an issue.
+#[derive(Clone, Copy)]
+struct Feeds {
+    thread_status: bool,
+    issue_status: bool,
+}
+
+/// `head_turn` is both rollups' activity.
+const HEAD_TURN_FEEDS: Feeds = Feeds {
+    thread_status: true,
+    issue_status: true,
+};
+
+/// `turn_end_attempt_state` is the issue row's checks glyph only.
+const TURN_END_ATTEMPT_FEEDS: Feeds = Feeds {
+    thread_status: false,
+    issue_status: true,
+};
+
+/// Run a compare-and-set `UPDATE jobs ... RETURNING project_id, thread_id,
+/// issue_id`, and announce on commit the rollups `feeds` names for every job
+/// it changed. A job that changed nothing announces nothing.
+async fn update_announcing(
+    conn: &TrackedConnection,
+    sql: &str,
+    params: impl crate::turso::IntoParams,
+    feeds: Feeds,
+) -> DbResult<StatusWritten> {
+    use crate::storage::RowExt;
+    let mut rows = conn.query(sql, params).await?;
+    let mut moved = Vec::new();
+    while let Some(row) = rows.next().await? {
+        moved.push((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?));
+    }
+    drop(rows);
+    for (project_id, thread_id, issue_id) in &moved {
+        // A job with no project has no sidebar row to announce.
+        let Some(project_id) = project_id else {
+            continue;
+        };
+        if feeds.thread_status && thread_id.is_some() {
+            conn.announce_on_commit(super::projection::THREAD_STATUS, project_id);
+        }
+        if feeds.issue_status && issue_id.is_some() {
+            conn.announce_on_commit(super::projection::ISSUE_STATUS, project_id);
+        }
+    }
+    Ok(StatusWritten {
+        changed: !moved.is_empty(),
+    })
+}
+
 /// Set `job_id`'s `head_turn` after the caller moved its pointer or changed
 /// its current turn, stamping `activity_at` when it changes.
 pub async fn set_head_turn(
@@ -244,13 +320,14 @@ pub async fn set_head_turn(
     head: HeadTurn,
     now: i64,
 ) -> DbResult<StatusWritten> {
-    let rows = conn
-        .execute(
-            "UPDATE jobs SET head_turn = ?2, activity_at = ?3 WHERE id = ?1 AND head_turn <> ?2",
-            params![job_id, head.as_str(), now],
-        )
-        .await?;
-    Ok(StatusWritten::from_rows(rows))
+    update_announcing(
+        conn,
+        "UPDATE jobs SET head_turn = ?2, activity_at = ?3 WHERE id = ?1 AND head_turn <> ?2
+         RETURNING project_id, thread_id, issue_id",
+        params![job_id, head.as_str(), now],
+        HEAD_TURN_FEEDS,
+    )
+    .await
 }
 
 /// [`set_head_turn`] for the job whose current turn is `turn_id`, if any: for
@@ -262,14 +339,15 @@ pub async fn set_head_turn_at(
     head: HeadTurn,
     now: i64,
 ) -> DbResult<StatusWritten> {
-    let rows = conn
-        .execute(
-            "UPDATE jobs SET head_turn = ?2, activity_at = ?3
-              WHERE current_turn_id = ?1 AND head_turn <> ?2",
-            params![turn_id, head.as_str(), now],
-        )
-        .await?;
-    Ok(StatusWritten::from_rows(rows))
+    update_announcing(
+        conn,
+        "UPDATE jobs SET head_turn = ?2, activity_at = ?3
+          WHERE current_turn_id = ?1 AND head_turn <> ?2
+         RETURNING project_id, thread_id, issue_id",
+        params![turn_id, head.as_str(), now],
+        HEAD_TURN_FEEDS,
+    )
+    .await
 }
 
 /// Record that `job_id` has no pending or running turn left, for a writer
@@ -280,14 +358,15 @@ pub async fn set_no_turn_running(
     job_id: &str,
     now: i64,
 ) -> DbResult<StatusWritten> {
-    let rows = conn
-        .execute(
-            "UPDATE jobs SET head_turn = 'idle', activity_at = ?2
-              WHERE id = ?1 AND head_turn = 'running'",
-            params![job_id, now],
-        )
-        .await?;
-    Ok(StatusWritten::from_rows(rows))
+    update_announcing(
+        conn,
+        "UPDATE jobs SET head_turn = 'idle', activity_at = ?2
+          WHERE id = ?1 AND head_turn = 'running'
+         RETURNING project_id, thread_id, issue_id",
+        params![job_id, now],
+        HEAD_TURN_FEEDS,
+    )
+    .await
 }
 
 /// Set `job_id`'s `turn_end_attempt_state`: the state of the attempt its
@@ -297,14 +376,15 @@ pub async fn set_turn_end_attempt_state(
     job_id: &str,
     state: Option<&str>,
 ) -> DbResult<StatusWritten> {
-    let rows = conn
-        .execute(
-            "UPDATE jobs SET turn_end_attempt_state = ?2
-              WHERE id = ?1 AND turn_end_attempt_state IS NOT ?2",
-            params![job_id, state],
-        )
-        .await?;
-    Ok(StatusWritten::from_rows(rows))
+    update_announcing(
+        conn,
+        "UPDATE jobs SET turn_end_attempt_state = ?2
+          WHERE id = ?1 AND turn_end_attempt_state IS NOT ?2
+         RETURNING project_id, thread_id, issue_id",
+        params![job_id, state],
+        TURN_END_ATTEMPT_FEEDS,
+    )
+    .await
 }
 
 /// [`set_turn_end_attempt_state`] for a writer that moved `attempt_id` to
@@ -316,15 +396,16 @@ pub async fn set_turn_end_attempt_state_if_pointed(
     attempt_id: &str,
     state: &str,
 ) -> DbResult<StatusWritten> {
-    let rows = conn
-        .execute(
-            "UPDATE jobs SET turn_end_attempt_state = ?3
-              WHERE id = ?1 AND turn_end_check_attempt_id = ?2
-                AND turn_end_attempt_state IS NOT ?3",
-            params![job_id, attempt_id, state],
-        )
-        .await?;
-    Ok(StatusWritten::from_rows(rows))
+    update_announcing(
+        conn,
+        "UPDATE jobs SET turn_end_attempt_state = ?3
+          WHERE id = ?1 AND turn_end_check_attempt_id = ?2
+            AND turn_end_attempt_state IS NOT ?3
+         RETURNING project_id, thread_id, issue_id",
+        params![job_id, attempt_id, state],
+        TURN_END_ATTEMPT_FEEDS,
+    )
+    .await
 }
 
 /// Add `delta` to `job_id`'s `open_cairn_waits`.

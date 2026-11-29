@@ -446,6 +446,13 @@ fn request_codex_permission(
                         ],
                     )
                     .await?;
+                    let _ = cairn_db::stored_status::notifications::permission_filed(
+                        conn,
+                        &request_id,
+                        job_id.as_deref(),
+                        i64::from(now),
+                    )
+                    .await?;
                     Ok(())
                 })
             })

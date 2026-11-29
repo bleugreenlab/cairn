@@ -269,6 +269,11 @@ async fn update_terminal_turn(
                 ],
             )
             .await?;
+            {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
+                    .await?;
+            }
             // Every state this writes is terminal: the head is no longer due.
             let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                 conn,

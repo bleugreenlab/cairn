@@ -72,6 +72,7 @@ pub(crate) mod speak;
 pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 mod store_lock;
+pub(crate) mod stored_status_announcements;
 use store_lock::summarize_bounded;
 pub(crate) use store_lock::BatchAdmission;
 #[cfg(test)]
@@ -157,12 +158,6 @@ pub struct OrchestratorBuilder {
     vibe_state: Option<Arc<VibeState>>,
     account_manager: Arc<AccountManager>,
     notifier: Notifier,
-    thread_status_cache: Arc<generation_cache::ThreadStatusCache>,
-    issue_status_cache: Arc<generation_cache::IssueStatusCache>,
-    issue_list_cache: Arc<generation_cache::IssueListCache>,
-    issue_work_source:
-        Arc<std::sync::OnceLock<crate::execution::jobs::liveness::WorkObserverSource>>,
-    operator_notifications_cache: Arc<generation_cache::OperatorNotificationsCache>,
     pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
     gate_inputs: Arc<generation_cache::GateInputGenerations>,
     hold_sources: Arc<crate::notifications::HoldRegistry>,
@@ -272,99 +267,13 @@ impl OrchestratorBuilder {
         // out. Wrapping in `build()` instead would leave `Notifier` bound to the
         // raw emitter and silently miss the job and thread mutations it carries.
         //
-        // The sidebar projections announce what they publish on the host's own
-        // emitter, not the wrapped one: an announcement is not a write, and
+        // The pending-delivery lists announce what they publish on the host's
+        // own emitter, not the wrapped one: an announcement is not a write, and
         // nothing that invalidates a projection should see it. Their rebuilds
         // hold the databases weakly, so a driver task outliving the runner
         // finds nothing to rebuild rather than keeping it alive.
-        let announce = |projection: &'static str| -> generation_cache::Announce {
-            let emitter = services.emitter.clone();
-            Arc::new(move |project_id: &str| {
-                let _ = emitter.emit(
-                    "db-change",
-                    crate::notify::projection_published_db_change(projection, project_id),
-                );
-            })
-        };
         let dbs = Arc::downgrade(&db);
-        let thread_status_cache = generation_cache::ThreadStatusCache::new(
-            "thread status projection",
-            generation_cache::STATUS_ROLLUP_FLOOR,
-            generation_cache::rebuild_with({
-                let dbs = dbs.clone();
-                move |project_id: String| {
-                    let dbs = dbs.clone();
-                    async move {
-                        let dbs = dbs.upgrade().ok_or_else(runner_gone)?;
-                        crate::jobs::queries::rebuild_thread_status(&dbs, &project_id)
-                            .await
-                            .map(Arc::new)
-                    }
-                }
-            }),
-            announce("thread_status"),
-        );
-        let issue_status_cache = generation_cache::IssueStatusCache::new(
-            "issue status projection",
-            generation_cache::STATUS_ROLLUP_FLOOR,
-            generation_cache::rebuild_with({
-                let dbs = dbs.clone();
-                move |project_id: String| {
-                    let dbs = dbs.clone();
-                    async move {
-                        let dbs = dbs.upgrade().ok_or_else(runner_gone)?;
-                        crate::jobs::queries::rebuild_issue_status(&dbs, &project_id)
-                            .await
-                            .map(Arc::new)
-                    }
-                }
-            }),
-            announce("issue_status"),
-        );
         let hold_sources = Arc::new(crate::notifications::HoldRegistry::default());
-        // The rebuild schedules its own time-dependent re-check on the cache it
-        // belongs to, which exists only once construction returns.
-        let notifications_cache_slot: Arc<
-            std::sync::OnceLock<std::sync::Weak<generation_cache::OperatorNotificationsCache>>,
-        > = Arc::default();
-        let operator_notifications_cache = generation_cache::OperatorNotificationsCache::new(
-            "operator notifications projection",
-            generation_cache::STATUS_ROLLUP_FLOOR,
-            generation_cache::rebuild_with({
-                let dbs = dbs.clone();
-                let holds = Arc::downgrade(&hold_sources);
-                let slot = notifications_cache_slot.clone();
-                move |project_id: String| {
-                    let dbs = dbs.clone();
-                    let holds = holds.clone();
-                    let slot = slot.clone();
-                    async move {
-                        let dbs = dbs.upgrade().ok_or_else(runner_gone)?;
-                        let holds = holds.upgrade().ok_or_else(runner_gone)?;
-                        let snapshot = crate::notifications::rebuild_operator_notifications(
-                            &dbs,
-                            &holds,
-                            &project_id,
-                        )
-                        .await?;
-                        if let (Some(at), Some(cache)) = (
-                            snapshot.next_change_at,
-                            slot.get().and_then(std::sync::Weak::upgrade),
-                        ) {
-                            let wait = (at - chrono::Utc::now().timestamp()).max(0) as u64 + 1;
-                            cache.invalidate_after(
-                                &project_id,
-                                std::time::Duration::from_secs(wait),
-                                "time-dependent-entry-due",
-                            );
-                        }
-                        Ok(Arc::new(snapshot))
-                    }
-                }
-            }),
-            announce(crate::notifications::PROJECTION),
-        );
-        let _ = notifications_cache_slot.set(Arc::downgrade(&operator_notifications_cache));
         // One list per job, announced per job, so a change reaches only the panes
         // showing that job. A side-channel notice ages out of its list with no
         // write to say so; the rebuild asks for a re-check then, once per distinct
@@ -424,35 +333,16 @@ impl OrchestratorBuilder {
             },
         );
         let _ = pending_deliveries_cache_slot.set(Arc::downgrade(&pending_deliveries_cache));
-        let issue_work_source: Arc<
-            std::sync::OnceLock<crate::execution::jobs::liveness::WorkObserverSource>,
-        > = Arc::default();
-        let issue_source = issue_work_source.clone();
-        let issue_list_cache = generation_cache::IssueListCache::new(
-            "issue list projection",
-            generation_cache::ISSUE_LIST_FLOOR,
-            generation_cache::rebuild_with(move |project_id: String| {
-                let dbs = dbs.clone();
-                let source = issue_source.clone();
-                async move {
-                    let dbs = dbs.upgrade().ok_or_else(runner_gone)?;
-                    let observer = source.get().ok_or_else(runner_gone)?.read().await?;
-                    crate::issues::crud::rebuild_issue_list(&dbs, &project_id, &observer).await
-                }
-            }),
-            announce("issue_list"),
-        );
         let gate_inputs = Arc::new(generation_cache::GateInputGenerations::default());
+        // Stored status announces on the host's own emitter, as the caches'
+        // publications do: an announcement is not a write.
+        stored_status_announcements::install(&db, &services.emitter);
         let services = Arc::new(Services {
             process: services.process.clone(),
             git: services.git.clone(),
             http: services.http.clone(),
             emitter: Arc::new(generation_cache::ProjectionInvalidatingEmitter::new(
                 services.emitter.clone(),
-                thread_status_cache.clone(),
-                issue_status_cache.clone(),
-                issue_list_cache.clone(),
-                operator_notifications_cache.clone(),
                 pending_deliveries_cache.clone(),
                 gate_inputs.clone(),
             )),
@@ -493,11 +383,6 @@ impl OrchestratorBuilder {
             vibe_state: None,
             account_manager,
             notifier,
-            thread_status_cache,
-            issue_status_cache,
-            issue_list_cache,
-            issue_work_source,
-            operator_notifications_cache,
             pending_deliveries_cache,
             gate_inputs,
             hold_sources,
@@ -1002,10 +887,6 @@ impl OrchestratorBuilder {
                     "pr refresh projection",
                 ),
             ),
-            thread_status_cache: self.thread_status_cache,
-            issue_status_cache: self.issue_status_cache,
-            issue_list_cache: self.issue_list_cache,
-            operator_notifications_cache: self.operator_notifications_cache,
             pending_deliveries_cache: self.pending_deliveries_cache,
             gate_inputs: self.gate_inputs,
             hold_sources: self.hold_sources,
@@ -1014,18 +895,10 @@ impl OrchestratorBuilder {
             ),
             codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::default()),
         };
-        let _ = self
-            .issue_work_source
-            .set(orchestrator.work_observer_source());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // The sidebar caches rebuild on the runner's own runtime, whatever
             // thread or short-lived runtime the write that invalidates them
             // arrives on.
-            orchestrator
-                .thread_status_cache
-                .bind_runtime(handle.clone());
-            orchestrator.issue_status_cache.bind_runtime(handle.clone());
-            orchestrator.issue_list_cache.bind_runtime(handle.clone());
             orchestrator
                 .provider_admission_cache
                 .bind_runtime(handle.clone());
@@ -1044,9 +917,6 @@ impl OrchestratorBuilder {
                     );
                 }
             });
-            orchestrator
-                .operator_notifications_cache
-                .bind_runtime(handle.clone());
             orchestrator
                 .pending_deliveries_cache
                 .bind_runtime(handle.clone());
@@ -1075,6 +945,11 @@ impl OrchestratorBuilder {
 /// Three heartbeat intervals: startup silence becomes evidence only after the
 /// fleet has had ample opportunity to report into this runner session.
 const FLEET_STARTUP_GRACE_SECS: i64 = 90;
+
+/// The period of the process sweep (reaping, unowned-running continuation,
+/// warm trim). A recovery that sweep owes is due within one interval of
+/// becoming eligible.
+pub(crate) const PROCESS_SWEEP_INTERVAL_SECS: u64 = 30;
 
 fn fleet_is_warming(executor_count: usize, boot_at: i64, captured_at_unix_ms: u64) -> bool {
     executor_count == 0
@@ -1830,16 +1705,6 @@ pub struct Orchestrator {
             Arc<crate::pr_data::actions::refresh::PrSnapshot>,
         >,
     >,
-    /// Per-project thread activity rollup, keyed by project id. Shared with the
-    /// emitter decorator that invalidates it.
-    pub(crate) thread_status_cache: Arc<generation_cache::ThreadStatusCache>,
-    /// Per-project issue activity/PR rollup, keyed by project id, on the same
-    /// terms.
-    pub(crate) issue_status_cache: Arc<generation_cache::IssueStatusCache>,
-    /// Per-project issue list, encoded once per publish, on the same terms.
-    pub(crate) issue_list_cache: Arc<generation_cache::IssueListCache>,
-    /// Per-project operator notification center list, on the same terms.
-    pub(crate) operator_notifications_cache: Arc<generation_cache::OperatorNotificationsCache>,
     /// Per-job pending-delivery list (the composer's system chips), keyed by job
     /// id and announced per job, on the same terms.
     pub(crate) pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
@@ -3210,7 +3075,6 @@ impl Orchestrator {
             jobs.remove(job_id);
         }
         self.invalidate_node_check_status(job_id, "check-submission");
-        self.announce_checks_running(job_id);
         Ok(TurnEndSlot {
             orch: self.clone(),
             job_id: job_id.to_string(),
@@ -3254,20 +3118,7 @@ impl Orchestrator {
             }
         };
         self.invalidate_node_check_status(job_id, "check-settlement");
-        if released {
-            self.announce_checks_running(job_id);
-        }
         released
-    }
-
-    /// The issue row's checks-running glyph is decorated onto every read from
-    /// this in-memory flag, outside the published snapshot, so a rebuild would
-    /// find nothing changed. Announce the projection directly for every project
-    /// whose snapshot names the job, and the reader's next fetch decorates it
-    /// afresh.
-    fn announce_checks_running(&self, job_id: &str) {
-        self.issue_status_cache
-            .announce_where(|snapshot| snapshot.job_ids.contains(job_id));
     }
 
     /// Whether a turn-end check run is currently in flight for a job — the signal
@@ -3395,24 +3246,20 @@ impl Orchestrator {
         self.pr_refresh_cache.invalidate(job_id, reason);
     }
 
-    /// Rebuild a project's thread rollup now, past the floor, because a person
-    /// just acknowledged something on it (marked a thread viewed) and is
-    /// looking at the badge it should clear. The only caller allowed to skip
-    /// the floor; every write goes through the emitter instead.
-    pub fn acknowledge_thread_status(&self, project_id: &str, reason: &'static str) {
-        self.thread_status_cache.invalidate_now(project_id, reason);
-        // The thread's unread burst is an entry in the notification center too,
-        // and the operator who just read it expects it gone there as well.
-        self.operator_notifications_cache
-            .invalidate_now(project_id, reason);
-    }
-
     /// Add a producer of hold entries to the notification center. A source
     /// registered under a name already present replaces it.
     pub fn register_hold_source(&self, source: Arc<dyn crate::notifications::HoldSource>) {
         self.hold_sources.register(source);
-        self.operator_notifications_cache
-            .invalidate_matching("hold-source-registered", |_| true);
+        self.announce_holds_changed();
+    }
+
+    /// Holds are in-memory facts, so a change to one is announced directly:
+    /// the notification center rereads them on this frame.
+    pub(crate) fn announce_holds_changed(&self) {
+        let _ = self.services.emitter.emit(
+            "db-change",
+            serde_json::json!({"table": crate::notifications::HOLDS_TABLE, "action": "update"}),
+        );
     }
 
     /// Spawn a background task that registers an anonymous device JWT for the
@@ -4594,7 +4441,8 @@ impl Orchestrator {
     ///
     /// Must be called from within a tokio runtime.
     pub fn spawn_process_sweep(&self) {
-        const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+        const SWEEP_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(PROCESS_SWEEP_INTERVAL_SECS);
         let orch = self.clone();
         let sign_in_notices = Arc::new(sign_in_notices::SignInExpiryNotices::new(
             self.credential_store.clone(),
@@ -4632,8 +4480,7 @@ impl Orchestrator {
                         // A deadline crossing a warning stage changes the
                         // center with no write to announce it.
                         if sign_in_notices.changed(chrono::Utc::now().timestamp()) {
-                            orch.operator_notifications_cache
-                                .invalidate_matching("sign-in-expiry", |_| true);
+                            orch.announce_holds_changed();
                         }
                     });
                 }

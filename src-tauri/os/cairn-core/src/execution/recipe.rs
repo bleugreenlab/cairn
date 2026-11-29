@@ -1579,6 +1579,51 @@ async fn insert_issue_execution_atomic(
                     }
                 }
             }
+            // The fence above ran before this row existed; with it inserted,
+            // a fenced gated row names its successor's seq. A held filing
+            // waits, unless its issue is already resolved: the resource
+            // route refuses that filing, but not every path reaches it.
+            let (project_id, merged, closed) = {
+                use crate::storage::RowExt;
+                let mut rows = conn
+                    .query(
+                        "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL
+                           FROM issues WHERE id = ?1",
+                        params![issue_id.as_str()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => (row.opt_text(0)?, row.i64(1)? != 0, row.i64(2)? != 0),
+                    None => (None, false, false),
+                }
+            };
+            let project_id = project_id.as_deref();
+            for supersession in &supersessions {
+                let _ = cairn_db::stored_status::executions::set_superseded(
+                    conn,
+                    &supersession.superseded_execution_id,
+                    project_id,
+                    Some(i64::from(seq)),
+                )
+                .await?;
+            }
+            if held {
+                let _ = cairn_db::stored_status::executions::set_held(
+                    conn,
+                    execution.id.as_str(),
+                    project_id,
+                )
+                .await?;
+                use cairn_db::stored_status::executions::{set_issue_resolved, IssueResolution};
+                for (resolved, resolution) in [
+                    (merged, IssueResolution::Merged),
+                    (closed, IssueResolution::Closed),
+                ] {
+                    if resolved {
+                        let _ = set_issue_resolved(conn, &issue_id, project_id, resolution).await?;
+                    }
+                }
+            }
             // Filing changes attempt ownership before preparation or any run.
             // Publish its projection in this transaction, including held filings.
             crate::transitions::outcome::recompute_issue_status_conn(conn, &issue_id).await?;

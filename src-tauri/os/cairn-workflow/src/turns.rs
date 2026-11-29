@@ -231,6 +231,12 @@ pub async fn update_turn(
                     ],
                 )
                 .await?;
+                {
+                    use cairn_db::stored_status::notifications as stored;
+                    let _ =
+                        stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
+                            .await?;
+                }
                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                     conn,
                     &turn_id,
@@ -428,6 +434,14 @@ pub async fn record_permission_response(
                     .await?
                         == 0
                 };
+                if !duplicate {
+                    let _ = cairn_db::stored_status::notifications::permission_closed(
+                        conn,
+                        &request_id,
+                        i64::from(responded_at),
+                    )
+                    .await?;
+                }
 
                 let successor_turn_id = ensure_resume_successor_conn(
                     conn,
@@ -561,6 +575,13 @@ async fn create_turn_conn(
         conn.execute(
             "UPDATE jobs SET current_turn_id = ?1 WHERE id = ?2",
             params![new_turn.id.as_str(), job_id],
+        )
+        .await?;
+        let _ = cairn_db::stored_status::notifications::turn_started(
+            conn,
+            job_id,
+            &new_turn.id,
+            i64::from(new_turn.created_at),
         )
         .await?;
         let _ = cairn_db::stored_status::jobs::set_head_turn(

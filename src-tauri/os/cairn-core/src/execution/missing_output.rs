@@ -9,8 +9,10 @@
 //! stored, so the mark can never drift from the status, and a job that was
 //! blocked before this read existed is marked the first time it is read.
 //!
-//! It is a mark and never a send. The census, the notification center and the
-//! node summary read it; no message, push, wake or re-prompt follows from it.
+//! It is a mark and never a send. The census and the node summary read it; no
+//! message, push, wake or re-prompt follows from it. The notification center
+//! does not list it: the job waits on its own agent, not the operator
+//! (tenet 1314).
 //!
 //! ## Exclusive with approvals
 //!

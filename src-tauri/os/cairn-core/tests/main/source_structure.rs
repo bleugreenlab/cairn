@@ -1313,6 +1313,238 @@ fn orchestrator_async_spawns_use_counted_task_wrappers() {
     );
 }
 
+/// An execution's gate standing is written only by its setters, which write
+/// it on change and announce the issue list (cairn/7687). A second writer
+/// would be a second definition of when an execution is held.
+#[test]
+fn only_the_stored_status_setters_write_gate_standing() {
+    assert_only_in(
+        &["SET gate_standing", "gate_reason_json ="],
+        &["stored_status/executions.rs"],
+        "executions.gate_standing and gate_reason_json are written only by \
+         cairn_db::stored_status::executions",
+    );
+}
+
+/// The operator's notification center and the per-job input counters are
+/// written only by their setters (cairn/7687): a second writer would be a
+/// second definition of when an entry is open, and a counter moved outside
+/// the setter that flips its row could drift from the rows it counts.
+#[test]
+fn only_the_stored_status_setters_write_operator_notifications_and_job_input_counters() {
+    assert_only_in(
+        &[
+            "INTO operator_notifications",
+            "UPDATE operator_notifications",
+            "DELETE FROM operator_notifications",
+            "SET open_questions",
+            "SET open_permissions",
+            "open_questions = open_questions",
+            "open_permissions = open_permissions",
+        ],
+        &["stored_status/notifications.rs"],
+        "operator_notifications, jobs.open_questions and jobs.open_permissions are written \
+         only by cairn_db::stored_status::notifications",
+    );
+}
+
+/// The inputs a notification entry stands on, by the statement that writes
+/// them.
+const NOTIFICATION_INPUT_WRITES: &[&str] = &[
+    "INSERT INTO prompts",
+    "INSERT INTO permission_requests",
+    "INSERT INTO tenets",
+    "INSERT INTO merge_requests",
+    "INSERT INTO artifacts",
+    "UPDATE prompts",
+    "UPDATE permission_requests",
+    "SET current_turn_id",
+    "current_turn_id=?1",
+    "current_turn_id = ?1",
+    "UPDATE turns",
+    "UPDATE jobs SET status",
+    "status = 'cancelled', completed_at",
+];
+
+/// Production functions that write a notification input but reach no setter,
+/// each with why it owes the center nothing. Shrink-only: a new writer calls
+/// its setter rather than joining this list.
+const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "execution/delegation/runtime/resume.rs",
+        "release_unlaunched_dependency_unblock",
+        "stamps end_reason on a complete marker; no state change",
+    ),
+    (
+        "execution/jobs/lifecycle.rs",
+        "adopt_successor_turn",
+        "moves a pending turn's session and sequence only",
+    ),
+    (
+        "execution/jobs/ordinary_admission.rs",
+        "enqueue_or_start",
+        "binds run_id to a pending turn",
+    ),
+    (
+        "execution/jobs/stale_plan.rs",
+        "record_pending_notice",
+        "writes plan_notice_base_commit only",
+    ),
+    (
+        "execution/jobs/turns.rs",
+        "start_prepared_turn",
+        "rebinds run_id on a running retry",
+    ),
+    (
+        "execution/jobs/turns.rs",
+        "start_turn",
+        "starts a turn: running",
+    ),
+    (
+        "execution/jobs/turns.rs",
+        "supersede_pending_retry_conn",
+        "rewrites start_reason only",
+    ),
+    (
+        "execution/jobs/turns.rs",
+        "transition_job_to_running",
+        "running: the job stays or becomes live, which its caller's turn admission records",
+    ),
+    (
+        "mcp/handlers/host_wait_successor.rs",
+        "record_resume_error",
+        "writes resume_error only",
+    ),
+    (
+        "mcp/handlers/host_wait_successor.rs",
+        "start_turn_for_run",
+        "starts a turn: running",
+    ),
+    (
+        "mcp/handlers/permission.rs",
+        "yield_turn_for_host",
+        "yields a running turn for the host: neither cancelled nor failed",
+    ),
+    (
+        "orchestrator/wakes/provider_limits.rs",
+        "arm_job_hold",
+        "pending from pending or running: the job stays live",
+    ),
+    (
+        "cairn-workflow/src/advancement/actions.rs",
+        "record_job_failure_conn",
+        "writes failure_reason; the state is force_fail_job_turn_conn's, which records it",
+    ),
+    (
+        "cairn-workflow/src/advancement/status.rs",
+        "transition_job_to_running_conn",
+        "pending to running: live either way",
+    ),
+    (
+        "cairn-workflow/src/transitions/turn.rs",
+        "start_turn",
+        "pending to running",
+    ),
+    (
+        "cairn-workflow/src/transitions/turn.rs",
+        "yield_running_turn_conn",
+        "running to yielded",
+    ),
+    (
+        "cairn-db/src/stored_status/jobs.rs",
+        "set_head_turn_at",
+        "matches current_turn_id to find the turn's job and writes only its stored head",
+    ),
+];
+
+/// Every production function that writes what a notification entry stands on
+/// (a prompt, a permission request, a tenet, a merge request, an artifact
+/// version, a job's head, a turn's state, a job's status) reaches a
+/// `stored_status::notifications` setter in its body, or through a function of
+/// its own file that does, or is a listed exception (cairn/7687).
+#[test]
+fn every_notification_input_writer_reaches_its_setter() {
+    const SETTER: [&str; 2] = ["stored_status::notifications", "notifications as stored"];
+    let files = workspace_runtime_sources();
+    let test_only = test_only_module_files(&files);
+    let mut offenders = Vec::new();
+    let mut excused = HashSet::new();
+    for (path, source) in &files {
+        let display = path.to_string_lossy().into_owned();
+        if test_only.contains(path)
+            || display.contains("/examples/")
+            || display.ends_with("_tests.rs")
+            || display.ends_with("test_support.rs")
+        {
+            continue;
+        }
+        let mut bodies: Vec<(String, bool, Vec<&str>)> = Vec::new();
+        let mut test_attr = false;
+        for (_, line) in non_test_lines(source) {
+            let trimmed = line.trim_start();
+            if let Some(name) = declared_fn(line) {
+                bodies.push((name.to_string(), test_attr, Vec::new()));
+                test_attr = false;
+            } else if trimmed.starts_with("#[") && trimmed.contains("test") {
+                test_attr = true;
+            }
+            if let Some((_, _, lines)) = bodies.last_mut() {
+                lines.push(line);
+            }
+        }
+        let reaches: HashSet<&str> = bodies
+            .iter()
+            .filter(|(_, _, lines)| {
+                lines
+                    .iter()
+                    .any(|line| SETTER.iter().any(|s| line.contains(s)))
+            })
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        for (name, is_test, lines) in &bodies {
+            if *is_test || reaches.contains(name.as_str()) {
+                continue;
+            }
+            let writes = lines
+                .iter()
+                .any(|line| NOTIFICATION_INPUT_WRITES.iter().any(|w| line.contains(w)));
+            if !writes {
+                continue;
+            }
+            let via_helper = lines.iter().any(|line| {
+                reaches
+                    .iter()
+                    .any(|helper| line.contains(&format!("{helper}(")))
+            });
+            if via_helper {
+                continue;
+            }
+            match NOTIFICATION_INPUT_EXCEPTIONS
+                .iter()
+                .find(|(file, function, _)| display.ends_with(file) && function == name)
+            {
+                Some(exception) => {
+                    excused.insert((exception.0, exception.1));
+                }
+                None => offenders.push(format!("{display} {name}")),
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these functions write a notification input but call no \
+         cairn_db::stored_status::notifications setter: {offenders:#?}"
+    );
+    let stale: Vec<_> = NOTIFICATION_INPUT_EXCEPTIONS
+        .iter()
+        .filter(|(file, function, _)| !excused.contains(&(*file, *function)))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "these exceptions no longer apply; remove them: {stale:#?}"
+    );
+}
+
 /// The inputs of each per-job stored fact (`cairn_db::stored_status::jobs`), as
 /// `(table, columns an UPDATE may set, whether an INSERT or DELETE of a row
 /// writes one, the setters that store it)`. A statement writing an input must
@@ -1343,6 +1575,21 @@ const STORED_STATUS_INPUTS: &[(&str, &[&str], bool, &[&str])] = &[
         &["state"],
         false,
         &["set_turn_end_attempt_state"],
+    ),
+    // An execution's `awaiting_artifacts` counts its chains whose head is
+    // unconfirmed (cairn/7687): a version's insert, its confirmation and a
+    // job's artifacts' removal each move it.
+    (
+        "artifacts",
+        &["confirmed"],
+        true,
+        &[
+            "artifact_version_written",
+            "artifact_version_inserted",
+            "artifact_confirmed",
+            "job_artifacts_removing",
+            "job_deleted",
+        ],
     ),
     (
         "agent_waits",
@@ -1677,6 +1924,25 @@ fn only_stored_status_writes_the_job_facts() {
         &needles,
         &["cairn-db/src/stored_status/jobs.rs"],
         "the per-job stored facts are written only by their cairn_db::stored_status::jobs setters",
+    );
+}
+
+/// What an issue's sidebar row shows of its canonical execution has one
+/// writer module (cairn/7687).
+#[test]
+fn only_stored_status_writes_the_executions_sidebar_facts() {
+    let mut needles = Vec::new();
+    for column in ["current_pr_id", "awaiting_artifacts"] {
+        needles.push(format!("SET {column}"));
+        needles.push(format!(", {column} ="));
+        needles.push(format!(",{column}="));
+    }
+    let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+    assert_only_in(
+        &needles,
+        &["cairn-db/src/stored_status/executions.rs"],
+        "executions.current_pr_id and awaiting_artifacts are written only by their \
+         cairn_db::stored_status::executions setters",
     );
 }
 

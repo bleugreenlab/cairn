@@ -2660,6 +2660,10 @@ pub const TABLE_SCOPES: &[(&str, TableScope)] = &[
         "operator_notification_dismissals",
         TableScope::Private(PrivateReason::IdentityCredential),
     ),
+    // cairn/7687: the notification center's entries, stored beside the causes
+    // they are written with (a question, a PR, a failed turn), so they share
+    // the causes' scope.
+    ("operator_notifications", TableScope::ProjectScoped),
     ("tenet_evidence", TableScope::ProjectScoped),
     ("tenet_evidence_events", TableScope::ProjectScoped),
     ("tenet_ruling_imports", TableScope::ProjectScoped),
@@ -3691,6 +3695,18 @@ pub const PROJECT_REKEY_MANIFEST: &[RekeyTableManifest] = &[
     RekeyTableManifest {
         table: "merge_requests",
         id_columns: &["id", "job_id", "project_id", "issue_id"],
+    },
+    RekeyTableManifest {
+        table: "operator_notifications",
+        id_columns: &[
+            "source_id",
+            "project_id",
+            "job_id",
+            "turn_id",
+            "issue_id",
+            "deferral_id",
+            "resurfaced_by",
+        ],
     },
     RekeyTableManifest {
         table: "merge_attempt_events",

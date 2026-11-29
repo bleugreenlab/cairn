@@ -1169,6 +1169,8 @@ pub async fn revert_delivery(db: &LocalDb, carrying_event_id: &str) -> DbResult<
                 .await? as usize;
             let previous =
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &event_id).await?;
+            let _ =
+                cairn_db::stored_status::threads::thread_event_deleting(conn, &event_id).await?;
             let removed = conn
                 .execute("DELETE FROM events WHERE id=?1", params![event_id.as_str()])
                 .await?;
@@ -1251,6 +1253,7 @@ pub async fn revert_turn_deliveries_conn(
         }
         drop(rows);
         for id in ids {
+            let _ = cairn_db::stored_status::threads::thread_event_deleting(conn, &id).await?;
             if let Some(snapshot) =
                 cairn_db::storage::skyline_watermarks::snapshot_event(conn, &id).await?
             {

@@ -263,6 +263,7 @@ pub(crate) fn apply_codex_turn_completion(
                         crate::models::TurnState::Interrupted,
                         Some(TurnEndReason::ProviderFailure),
                     )),
+                    super::common::FailureOwner::Operator,
                 ) {
                     if context
                         .owner
@@ -441,6 +442,7 @@ fn handle_codex_interrupted_turn(
             &context.process_identity,
             context.owner.as_ref(),
             outcome,
+            super::common::FailureOwner::Operator,
         ) {
             super::stop::publish_retained_turn_idle(orch, run_id);
         }

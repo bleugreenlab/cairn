@@ -2013,6 +2013,10 @@ async fn reconcile_stale_runs_db(
                 }
                 conn.on_commit(cairn_db::admission_hint::evidence_changed);
                 if updated > 0 {
+                    use cairn_db::stored_status::notifications as stored;
+                    let _ =
+                        stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator)
+                            .await?;
                     orphaned_pending_count += 1;
                     reproject_job_ids.insert(job_id.clone());
                     swept_turns.push(SettledTurn {
@@ -2561,6 +2565,11 @@ pub async fn settle_stranded_turns(
             params![target_state, end_reason, now, turn_id.as_str()],
         )
         .await?;
+        {
+            use cairn_db::stored_status::notifications as stored;
+            let _ =
+                stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
+        }
         // Every target state is terminal: the head, if this turn, is idle.
         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
             conn,

@@ -169,6 +169,9 @@ pub(crate) async fn sweep_with(
     vocabulary: &GateVocabulary,
     now: i64,
 ) -> Result<SweepReport, String> {
+    // An owed recovery's deadline rides this timer. First, so a part of the
+    // pass that fails below cannot keep a lapsed failure from opening.
+    crate::notifications::open_lapsed_recoveries(orch, now).await;
     crate::orchestrator::wakes::recover_held_work(orch, now).await?;
     let mut report = SweepReport::default();
     let mut held = Vec::new();
@@ -243,6 +246,8 @@ pub(crate) async fn sweep_with(
     // Conditions on pending asks (deferred approvals) resolve through the same
     // vocabulary in the same pass; there is no second sweeper.
     report.asks = super::ask_conditions::sweep_ask_conditions(orch, vocabulary, now).await;
+    // A headline's authored expiry rides the same timer.
+    crate::threads::headlines::announce_expired(now).await;
     Ok(report)
 }
 
@@ -743,15 +748,26 @@ pub(crate) async fn release_conn(
     }
     let mut rows = conn
         .query(
-            "SELECT issue_id, lifecycle FROM executions WHERE id = ?1",
+            "SELECT e.issue_id, e.lifecycle, e.seq, i.project_id
+               FROM executions e LEFT JOIN issues i ON i.id = e.issue_id
+              WHERE e.id = ?1",
             params![execution_id],
         )
         .await?;
-    let (issue_id, lifecycle) = match rows.next().await? {
-        Some(row) => (row.opt_text(0)?, row.text(1)?),
+    let (issue_id, lifecycle, seq, project_id) = match rows.next().await? {
+        Some(row) => (
+            row.opt_text(0)?,
+            row.text(1)?,
+            row.opt_i64(2)?,
+            row.opt_text(3)?,
+        ),
         None => return Ok(ConnRelease::NotHeld),
     };
     drop(rows);
+    let project_id = project_id.as_deref();
+    // Released, it has started: it is no longer gated and unreleased.
+    let _ =
+        cairn_db::stored_status::executions::set_ungated(conn, execution_id, project_id).await?;
     let mut supersessions = Vec::new();
     if let (Some(issue_id), "pending") = (issue_id.as_deref(), lifecycle.as_str()) {
         let actor = match cause {
@@ -778,6 +794,15 @@ pub(crate) async fn release_conn(
             now,
         )
         .await?;
+        for supersession in &supersessions {
+            let _ = cairn_db::stored_status::executions::set_superseded(
+                conn,
+                &supersession.superseded_execution_id,
+                project_id,
+                seq,
+            )
+            .await?;
+        }
         conn.execute(
             "UPDATE executions SET lifecycle = 'canonical' WHERE id = ?1",
             params![execution_id],
@@ -1147,14 +1172,17 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
             }
         }
     }
-    // A `clock` deferral on a pending approval is due on the same bound.
-    match (
+    // A `clock` deferral on a pending approval, a headline's expiry, and an
+    // owed recovery's deadline are due on the same bound.
+    [
         soonest,
         super::ask_conditions::next_condition_due_after(orch, now).await,
-    ) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+        crate::threads::headlines::next_expiry_after(now),
+        crate::notifications::next_recovery_due_after(orch, now).await,
+    ]
+    .into_iter()
+    .flatten()
+    .min()
 }
 
 #[cfg(test)]

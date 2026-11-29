@@ -2236,6 +2236,8 @@ async fn write_merge_request_row(
                 if status != "open" {
                     conn.on_commit(cairn_db::admission_hint::evidence_changed);
                 }
+                merge_request_opened_conn(conn, &existing_id, &producing_job_id, i64::from(now))
+                    .await?;
                 return Ok(existing_id);
             }
 
@@ -2285,12 +2287,27 @@ async fn write_merge_request_row(
                 ],
             )
             .await?;
+            merge_request_opened_conn(conn, &mr_id, &producing_job_id, i64::from(now)).await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
             Ok(mr_id)
         })
     })
     .await
     .map_err(|e| format!("Failed to record merge_request: {}", e))
+}
+
+/// A merge request set open for `job_id` at `now`: its PR entry opens, and the
+/// job's artifact reviews end, the PR's own lifecycle being its approval.
+async fn merge_request_opened_conn(
+    conn: &crate::storage::TrackedConnection,
+    mr_id: &str,
+    job_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    use cairn_db::stored_status::notifications as stored;
+    let _ = stored::pr_row_opened(conn, mr_id).await?;
+    let _ = stored::reviews_closed_for_job(conn, job_id, now).await?;
+    Ok(())
 }
 
 async fn validate_merge_request_job(

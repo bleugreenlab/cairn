@@ -997,15 +997,28 @@ pub async fn settle_supply_held_start(
                         run_id
                     }
                 };
-                let cancelled_head = conn.execute(
-                    "UPDATE turns SET state='cancelled', end_reason='launch_refused', ended_at=?2, updated_at=?2
-                     WHERE id=(SELECT current_turn_id FROM jobs WHERE id=?1)
-                       AND (state='pending' OR (state='running' AND start_reason='retry'))",
-                    params![job.as_str(), now],
-                )
-                .await?;
+                let mut cancelled = conn
+                    .query(
+                        "UPDATE turns SET state='cancelled', end_reason='launch_refused', ended_at=?2, updated_at=?2
+                         WHERE id=(SELECT current_turn_id FROM jobs WHERE id=?1)
+                           AND (state='pending' OR (state='running' AND start_reason='retry'))
+                         RETURNING id",
+                        params![job.as_str(), now],
+                    )
+                    .await?;
+                let cancelled_turn = match cancelled.next().await? {
+                    Some(row) => Some(row.text(0)?),
+                    None => None,
+                };
+                drop(cancelled);
                 // `id=current_turn_id`: a cancelled turn here is the head.
-                if cancelled_head > 0 {
+                if let Some(turn_id) = cancelled_turn {
+                    let _ = cairn_db::stored_status::notifications::turn_state_written(
+                        conn,
+                        &turn_id,
+                        cairn_db::stored_status::notifications::FailureOwner::Operator,
+                    )
+                    .await?;
                     let _ = cairn_db::stored_status::jobs::set_head_turn(
                         conn,
                         &job,
@@ -1304,6 +1317,13 @@ async fn claim(
             if changed != 1 {
                 return Err(DbError::internal("provider hold lost its head during claim".to_string()));
             }
+            let _ = cairn_db::stored_status::notifications::turn_started(
+                conn,
+                &hold.job_id,
+                &successor,
+                now,
+            )
+            .await?;
             conn.execute(
                 "UPDATE provider_limit_holds SET state='resolved', resolved_at=?1, updated_at=?1 WHERE id=?2",
                 params![now, id],
@@ -1403,10 +1423,17 @@ async fn restore_after_launch_failure(
             if changed == 0 { return Ok(false) }
             // Detach the unserved launch from the successor chain so an explicit
             // Continue can still create a successor from the restored head.
-            conn.execute(
+            let restored = conn.execute(
                 "UPDATE jobs SET current_turn_id=?1, updated_at=?2 WHERE id=?3 AND current_turn_id=?4",
                 params![turn_id.as_str(), now, hold.job_id.as_str(), successor.as_str()],
             ).await?;
+            {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::turn_state_written(conn, &successor, stored::FailureOwner::Operator).await?;
+                if restored > 0 {
+                    let _ = stored::current_turn_moved(conn, &hold.job_id, Some(&turn_id)).await?;
+                }
+            }
             // The head is again the provider-yielded turn checked above.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
@@ -1681,6 +1708,12 @@ async fn restore_resume_claim_inner(
             if changed == 0 {
                 return Ok(false);
             }
+            let _ = cairn_db::stored_status::notifications::turn_state_written(
+                conn,
+                &current,
+                cairn_db::stored_status::notifications::FailureOwner::Operator,
+            )
+            .await?;
             // The head is this successor, pending again.
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
@@ -1697,10 +1730,18 @@ async fn restore_resume_claim_inner(
                 params![current.as_str(), now],
             )
             .await?;
-            conn.execute(
+            let restored = conn.execute(
                 "UPDATE jobs SET current_turn_id=?2,updated_at=?3 WHERE id=?1 AND current_turn_id=?4",
                 params![hold.job_id.as_str(),original,now,current.as_str()],
             ).await?;
+            {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::turn_state_written(conn, &current, stored::FailureOwner::Operator)
+                    .await?;
+                if restored > 0 {
+                    let _ = stored::current_turn_moved(conn, &hold.job_id, Some(original)).await?;
+                }
+            }
             // The head is the original again, a terminal turn (it had a
             // pending successor).
             let _ = cairn_db::stored_status::jobs::set_head_turn(

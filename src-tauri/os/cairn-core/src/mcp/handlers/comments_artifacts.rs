@@ -1056,7 +1056,7 @@ pub(crate) async fn capture_call_structured_output(
     Ok(true)
 }
 
-struct StoredArtifact {
+pub(crate) struct StoredArtifact {
     artifact_id: String,
     artifact_type: String,
     version: i32,
@@ -1679,7 +1679,7 @@ pub(crate) async fn append_restored_artifact_versions(
 /// never bumps name B's version and links its parent only within its own chain.
 /// A node that only ever writes one name increments exactly as a per-job chain
 /// did.
-async fn insert_next_artifact_version(
+pub(crate) async fn insert_next_artifact_version(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     artifact_type: &str,
@@ -1735,6 +1735,8 @@ async fn insert_next_artifact_version(
         ],
     )
     .await?;
+    let _ = cairn_db::stored_status::notifications::artifact_version_written(conn, &artifact_id)
+        .await?;
 
     Ok(StoredArtifact {
         artifact_id,

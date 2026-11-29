@@ -205,6 +205,11 @@ async fn withdraw_conn(
         params![execution],
     )
     .await?;
+    // Its gates are gone, so it leaves the census altogether.
+    let project_id = crate::issues::crud::issue_project_conn(conn, &issue).await?;
+    let _ =
+        cairn_db::stored_status::executions::set_ungated(conn, execution, project_id.as_deref())
+            .await?;
     conn.execute(
         "INSERT INTO execution_supersessions
          (id, issue_id, superseded_execution_id, successor_execution_id, reason, actor_kind, actor_ref, created_at)

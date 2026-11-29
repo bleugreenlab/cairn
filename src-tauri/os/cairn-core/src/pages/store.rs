@@ -438,6 +438,7 @@ async fn store_conn(
         ],
     )
     .await?;
+    let _ = cairn_db::stored_status::notifications::artifact_version_written(conn, &id).await?;
     Ok(Ok(StoredPage {
         row: PageRow {
             id,

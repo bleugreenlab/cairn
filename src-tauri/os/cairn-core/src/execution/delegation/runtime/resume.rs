@@ -829,6 +829,13 @@ async fn claim_dependency_unblock(
                     "dependency-unblock ownership changed during atomic claim".to_string(),
                 ));
             }
+            let _ = cairn_db::stored_status::notifications::turn_started(
+                conn,
+                &parent_job_id,
+                &successor_id,
+                i64::from(now),
+            )
+            .await?;
             let _ = cairn_db::stored_status::jobs::set_head_turn(
                 conn,
                 &parent_job_id,

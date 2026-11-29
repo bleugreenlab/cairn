@@ -162,6 +162,20 @@ pub async fn insert_conn(
         ],
     )
     .await?;
+    if tenet.status.as_str() == "proposed" {
+        let _ = cairn_db::stored_status::notifications::tenet_proposed(
+            conn,
+            &cairn_db::stored_status::notifications::Cause {
+                source_id: &id,
+                project_id: &tenet.project_id,
+                job_id: None,
+                turn_id: None,
+                issue_id: None,
+                at: tenet.now,
+            },
+        )
+        .await?;
+    }
     Ok((id, number))
 }
 
@@ -324,6 +338,8 @@ pub async fn withdraw(
                     params![now, row.id.as_str()],
                 )
                 .await?;
+                let _ = cairn_db::stored_status::notifications::tenet_closed(conn, &row.id, now)
+                    .await?;
                 Ok(row_conn(conn, &project_id, number)
                     .await?
                     .ok_or_else(|| not_found(number)))
@@ -442,6 +458,8 @@ pub async fn answer(
                     ],
                 )
                 .await?;
+                let _ = cairn_db::stored_status::notifications::tenet_closed(conn, &row.id, now)
+                    .await?;
                 let tenet = row_conn(conn, &project_id, number)
                     .await?
                     .ok_or_else(|| DbError::Row(not_found(number)))?;

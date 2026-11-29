@@ -27,8 +27,6 @@
 //! retrying it is itself the failure: it serves the last published value, owns
 //! its own rebuild cadence, and announces only changed answers.
 
-use crate::issues::crud::EncodedIssueList;
-use crate::jobs::queries::{IssueStatusSnapshot, ThreadStatusSnapshot};
 use crate::services::EventEmitter;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,29 +36,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-pub(crate) type ThreadStatusCache = CadencedCache<Arc<ThreadStatusSnapshot>>;
-pub(crate) type IssueStatusCache = CadencedCache<Arc<IssueStatusSnapshot>>;
-pub(crate) type IssueListCache = CadencedCache<EncodedIssueList>;
-pub(crate) type OperatorNotificationsCache =
-    CadencedCache<Arc<crate::notifications::OperatorNotificationsSnapshot>>;
 pub(crate) type PendingDeliveriesCache = CadencedCache<crate::messages::pending::PendingDeliveries>;
 
-/// The shortest interval between two rebuilds of one project's thread or issue
-/// status rollup.
+/// The shortest interval between two rebuilds of one key of a whole-project
+/// cadenced projection (provider admission).
 ///
-/// One census of a large project costs whole seconds (6.2 s for cairn's thread
-/// rollup on a production clone, 0.9 s for its issue rollup), and agent writes
-/// arrive several times a second, so a rollup that rebuilt per write would never
-/// finish one census before the next was owed. Every input goes through this
-/// floor, lifecycle transitions included: the cache schedules the trailing
-/// rebuild itself and announces what it publishes, so the last write of a burst
-/// reaches the sidebar within one floor rather than waiting for a reader that
-/// may never come.
+/// Agent writes arrive several times a second, so a projection that rebuilt
+/// per write would never finish one rebuild before the next was owed. Every
+/// input goes through this floor: the cache schedules the trailing rebuild
+/// itself and announces what it publishes, so the last write of a burst
+/// reaches its readers within one floor rather than waiting for a read.
 pub(crate) const STATUS_ROLLUP_FLOOR: Duration = Duration::from_secs(2);
-
-/// The same bound for the issue list. Shorter, because a new or retitled issue
-/// is something a person just did and is waiting to see.
-pub(crate) const ISSUE_LIST_FLOOR: Duration = Duration::from_secs(1);
 
 /// The same bound for one job's pending-delivery list.
 ///
@@ -109,150 +95,26 @@ const PENDING_DELIVERY_INPUT_TABLES: &[&str] = &[
     "permission_requests",
 ];
 
-/// The tables the issue rollup reads.
+/// Stored rows a sidebar rollup shows as they are, and the rollup each one's
+/// change announces.
 ///
-/// Wider than the thread rollup's because an issue row says more: `executions`
-/// selects which jobs count as current, `merge_requests` and `action_runs` carry
-/// the PR facts, and `artifacts` carries the awaiting-confirmation glyph.
-///
-/// `events` is deliberately absent, and that absence is load-bearing rather than
-/// an oversight: the issue rollup reads no transcript at all, so the single
-/// highest-volume table in the workspace cannot touch it.
-const ISSUE_STATUS_INPUT_TABLES: &[&str] = &[
-    "issues",
-    "executions",
-    "jobs",
-    "turns",
-    "prompts",
-    "permission_requests",
-    "runs",
-    "merge_requests",
-    "action_runs",
-    "artifacts",
-];
-
-/// The tables the thread activity rollup actually reads.
-///
-/// This list IS the projection's dependency set, and it has to match
-/// `THREAD_STATUS_ROWS_SQL` statement for statement. The query joins threads to
-/// their jobs and asks each job for its head turn's state, an unanswered prompt,
-/// and a pending permission — and it resolves that last one's owning job through
-/// `runs` whenever the permission row itself carries no job id
-/// (`COALESCE(pr.job_id, r.job_id)`). `runs` is therefore a real input, not an
-/// incidental join, and omitting it would leave a warm snapshot showing the
-/// wrong Awaiting Input state until some other listed table happened to change.
-///
-/// Persisting the owning job authoritatively on every `permission_requests` row
-/// would remove that runtime dependency and let `runs` leave this set. That is a
-/// write-path and backfill change rather than a read-path one, so it is
-/// deliberately not folded in here.
-///
-/// Everything absent is absent on purpose: merge requests, check results, issue
-/// state and execution rows cannot move this answer, and routing them here would
-/// rebuild a whole-project rollup to reach the value it already held.
-///
-/// `events` is here because the snapshot now covers the unread count as well
-/// (CAIRN-4331). It was previously excluded on the grounds that an event's
-/// `db-change` payload carried no project id, which would have forced the
-/// unscoped path and rebuilt every project on every event. That is no longer
-/// true: `notify::event_db_change_scoped` resolves and carries `projectId` and
-/// `jobId`. Leaving the count outside the fence instead meant re-running a
-/// whole-project statement on every sidebar poll, which cost more than the
-/// rebuild it was avoiding.
-///
-/// `tenets` is here because a thread row badges the proposals it has awaiting
-/// the operator's verdict, and an answer given anywhere must clear that badge.
-/// Every tenets frame carries `projectId` (`tenets::emit_changed`), so an answer
-/// rebuilds only its own project's rollup.
-///
-/// Membership here only says a table CAN move the projection. Which individual
-/// writes actually can is a second question, answered per frame by
-/// [`ProjectionInvalidatingEmitter::touches_a_thread`].
-const THREAD_STATUS_INPUT_TABLES: &[&str] = &[
-    "threads",
-    "jobs",
-    "turns",
-    "prompts",
-    "permission_requests",
-    "runs",
-    "events",
-    "tenets",
-    "requests",
-];
-
-/// The tables `list_issues` reads: the issue rows themselves, their labels, and
-/// the gate census each row carries (`executions`, `execution_gates`, the
-/// supersession audit, and the project key a won't-start reason names).
-///
-/// `labels` and `projects` are workspace-level rows: renaming a label or a
-/// project key moves every list that shows it, so an unscoped frame for either
-/// is the honest one. Author display reads `executor_enrollments` in the local
-/// database, which is equally project-agnostic and rare.
-///
-/// Focus standings also read head turns, waits, job holds and approvals.
-/// Transcript events remain absent: token streaming changes no standing.
-/// The cadence coalesces transitions without freezing a released builder's hold.
-pub(crate) const ISSUE_LIST_INPUT_TABLES: &[&str] = &[
-    "issues",
-    "issue_labels",
-    "labels",
-    "executions",
-    "execution_gates",
-    "execution_supersessions",
-    "projects",
-    "executor_enrollments",
-    "jobs",
-    "turns",
-    "agent_waits",
-    "provider_limit_holds",
-    "artifacts",
-    "ask_conditions",
-    "merge_requests",
-];
-
-/// The tables the operator notification center derives its entries from.
-///
-/// Each kind's source of truth (`crate::notifications::derive`), plus the
-/// rows that place a job (`executions`, `threads`, `action_runs`), the project
-/// key every entry carries (`projects`), the operator's dismissals, and the
-/// frame hold sources announce on. No entry reads a transcript, so `events` is
-/// absent.
-///
-/// `runs` is absent too. The center reads a run only as the join from a
-/// question or permission to its job (`runs.job_id`), which is fixed when the
-/// run is inserted, and a run is deleted only with its issue or thread, whose
-/// own frames move the center. Nothing about a run starting, ending or
-/// crashing is an entry.
-///
-/// `operator_messages` is absent because its frame names no project: every
-/// write to it (`operator::messages`, and the operator-message dispatch)
-/// dirties exactly the projects whose waiting messages moved, directly, and
-/// routing the bare frame here would rebuild every project as well.
-///
-/// `turns` and `jobs` are the two inputs every working agent writes several
-/// times a second, and almost none of those writes can move an entry. Which
-/// ones can is answered per frame by
-/// [`ProjectionInvalidatingEmitter::touches_a_notification`]. A job set alone
-/// cannot answer it (any job in the project may yet ask or fail), but the
-/// state a frame carries plus the jobs and turns the last rebuild read can.
-const OPERATOR_NOTIFICATION_INPUT_TABLES: &[&str] = &[
-    "prompts",
-    "permission_requests",
-    "tenets",
-    "merge_requests",
-    "turns",
-    "jobs",
-    "projects",
-    "issues",
-    "executions",
-    "artifacts",
-    "ask_conditions",
-    "action_runs",
-    "threads",
-    // An entry carries the headline a thread wrote about its cause.
-    crate::threads::headlines::HEADLINES_PROJECTION,
-    crate::notifications::DISMISSALS_TABLE,
-    crate::notifications::HOLDS_TABLE,
+/// The rollups read stored facts only. The columns this branch of the store
+/// added are written by `cairn_db::stored_status` setters, which announce on
+/// commit. These rows are older, written from many sites that already emit a
+/// project-scoped `db-change` for them, so their frame is the announcement:
+/// an issue's status moving it into or out of the live set, an execution's
+/// lineage, and a pull request's GitHub facts (state, review, mergeability,
+/// checks, number, url) that the issue row shows from the row itself.
+const STORED_ROW_ANNOUNCEMENTS: &[(&str, &str)] = &[
+    ("issues", cairn_db::stored_status::projection::ISSUE_STATUS),
+    (
+        "executions",
+        cairn_db::stored_status::projection::ISSUE_STATUS,
+    ),
+    (
+        "merge_requests",
+        cairn_db::stored_status::projection::ISSUE_STATUS,
+    ),
 ];
 
 /// The channel router's three gate sources (`channels::router::shared_gates`).
@@ -460,49 +322,33 @@ impl GateInputGenerations {
 pub(crate) const WORKSPACE_PROJECTION_INPUT_TABLES: &[&str] =
     &["labels", "projects", "executor_enrollments", "requests"];
 
-/// Every table some sidebar projection reads, deduplicated.
+/// Every table whose frame announces a sidebar rollup.
 ///
 /// The source-scan test over emit sites reads this rather than keeping its own
-/// copy, so adding an input here is what extends the scoping requirement to it.
+/// copy, so adding a table here is what extends the scoping requirement to it:
+/// an unscoped frame names no project to announce.
 #[cfg(test)]
 pub(crate) fn every_projection_input_table() -> Vec<&'static str> {
-    let mut tables: Vec<&'static str> = THREAD_STATUS_INPUT_TABLES
+    let mut tables: Vec<&'static str> = STORED_ROW_ANNOUNCEMENTS
         .iter()
-        .chain(ISSUE_STATUS_INPUT_TABLES)
-        .chain(ISSUE_LIST_INPUT_TABLES)
-        .copied()
+        .map(|(table, _)| *table)
         .collect();
     tables.sort_unstable();
     tables.dedup();
     tables
 }
 
-/// The `'static` name of a projection input table, so a cache can tally the
-/// frame's table in its activity summary without allocating per frame.
-fn input_table_name(table: &str) -> Option<&'static str> {
-    THREAD_STATUS_INPUT_TABLES
-        .iter()
-        .chain(ISSUE_STATUS_INPUT_TABLES)
-        .chain(ISSUE_LIST_INPUT_TABLES)
-        .chain(OPERATOR_NOTIFICATION_INPUT_TABLES)
-        .find(|name| **name == table)
-        .copied()
-}
-
-/// Advances projection generations at the one boundary every durable mutation
-/// already crosses: the post-commit `db-change` notification.
+/// Dirties projection caches, and announces the rollups whose stored rows a
+/// frame names, at the one boundary every durable mutation already crosses:
+/// the post-commit `db-change` notification.
 ///
 /// This is deliberately NOT "the emitted notification is the cache coherence" in
 /// the sense that bit us on PR refresh, where the refresh itself emitted and so
-/// invalidated its own result. Nothing in the thread rollup's path emits, so for
-/// this projection the notification is exactly what it claims to be: a
-/// mutation of one of its inputs, already committed, announced once.
+/// invalidated its own result. Nothing these caches rebuild emits, so the
+/// notification is exactly what it claims to be: a mutation of one of their
+/// inputs, already committed, announced once.
 pub(crate) struct ProjectionInvalidatingEmitter {
     inner: Arc<dyn EventEmitter>,
-    thread_status: Arc<ThreadStatusCache>,
-    issue_status: Arc<IssueStatusCache>,
-    issue_list: Arc<IssueListCache>,
-    operator_notifications: Arc<OperatorNotificationsCache>,
     pending_deliveries: Arc<PendingDeliveriesCache>,
     gate_inputs: Arc<GateInputGenerations>,
 }
@@ -510,19 +356,11 @@ pub(crate) struct ProjectionInvalidatingEmitter {
 impl ProjectionInvalidatingEmitter {
     pub(crate) fn new(
         inner: Arc<dyn EventEmitter>,
-        thread_status: Arc<ThreadStatusCache>,
-        issue_status: Arc<IssueStatusCache>,
-        issue_list: Arc<IssueListCache>,
-        operator_notifications: Arc<OperatorNotificationsCache>,
         pending_deliveries: Arc<PendingDeliveriesCache>,
         gate_inputs: Arc<GateInputGenerations>,
     ) -> Self {
         Self {
             inner,
-            thread_status,
-            issue_status,
-            issue_list,
-            operator_notifications,
             pending_deliveries,
             gate_inputs,
         }
@@ -539,80 +377,17 @@ impl ProjectionInvalidatingEmitter {
         }
         self.gate_inputs.note_table(table);
         self.note_pending_delivery_input(table, payload);
-        let thread_input = THREAD_STATUS_INPUT_TABLES.contains(&table);
-        let issue_input = ISSUE_STATUS_INPUT_TABLES.contains(&table);
-        let list_input = ISSUE_LIST_INPUT_TABLES.contains(&table);
-        let notification_input = OPERATOR_NOTIFICATION_INPUT_TABLES.contains(&table);
-        if !thread_input && !issue_input && !list_input && !notification_input {
-            return;
-        }
-        let tallied = input_table_name(table);
-        let Some(project_id) = payload
+        let project_id = payload
             .get("projectId")
             .or_else(|| payload.get("project_id"))
-            .and_then(Value::as_str)
-        else {
-            // A scope-less emit is a workspace-level row or a multi-row
-            // recovery sweep, either of which really can have moved any
-            // project. Rebuilding all of them is the honest answer; the
-            // alternative is serving a snapshot the write invalidated.
-            if thread_input {
-                self.thread_status.invalidate_matching_from(
-                    "thread-input-unscoped",
-                    tallied,
-                    |_| true,
-                );
+            .and_then(Value::as_str);
+        if let Some(project_id) = project_id {
+            for (_, projection) in STORED_ROW_ANNOUNCEMENTS
+                .iter()
+                .filter(|(row_table, _)| *row_table == table)
+            {
+                self.announce(projection, project_id);
             }
-            if issue_input {
-                self.issue_status
-                    .invalidate_matching_from("issue-input-unscoped", tallied, |_| true);
-            }
-            if list_input {
-                self.issue_list.invalidate_matching_from(
-                    "issue-list-input-unscoped",
-                    tallied,
-                    |_| true,
-                );
-            }
-            if notification_input {
-                self.operator_notifications.invalidate_matching_from(
-                    "notification-input-unscoped",
-                    tallied,
-                    |_| true,
-                );
-            }
-            return;
-        };
-        if thread_input {
-            if self.touches_a_thread(project_id, table, payload) {
-                self.thread_status
-                    .invalidate_from(project_id, "thread-input", tallied);
-            } else {
-                self.thread_status.note_filtered(tallied);
-            }
-        }
-        if notification_input {
-            if self.touches_a_notification(project_id, table, payload) {
-                self.operator_notifications.invalidate_from(
-                    project_id,
-                    "notification-input",
-                    tallied,
-                );
-            } else {
-                self.operator_notifications.note_filtered(tallied);
-            }
-        }
-        if issue_input {
-            if self.touches_an_issue(project_id, table, payload) {
-                self.issue_status
-                    .invalidate_from(project_id, "issue-input", tallied);
-            } else {
-                self.issue_status.note_filtered(tallied);
-            }
-        }
-        if list_input {
-            self.issue_list
-                .invalidate_from(project_id, "issue-list-input", tallied);
         }
     }
 
@@ -641,181 +416,38 @@ impl ProjectionInvalidatingEmitter {
 
     /// A team pull applies a batch of remote rows at once and announces it with
     /// one frame naming the projects it reconciled, not one frame per table, so
-    /// any of the three projections may have moved in any of those projects.
+    /// any of the projections may have moved in any of those projects.
     /// Pending-delivery lists are keyed by job, not project, so a pull dirties
     /// every one of them.
+    ///
+    /// The pulled rows carry the stored status the remote writers' setters
+    /// wrote, but no setter ran here to announce it, so the pull announces
+    /// both rollups of each project it names. A pull that names none is
+    /// announced to no project: the frontend drops a projection frame without
+    /// one, and the next named pull or local write announces it.
     fn note_team_sync(&self, payload: &Value) {
+        use cairn_db::stored_status::projection;
         self.pending_deliveries
             .invalidate_matching("team-sync", |_| true);
-        let projects: Option<Vec<&str>> = payload
+        let projects = payload
             .get("projectIds")
             .and_then(Value::as_array)
-            .map(|ids| ids.iter().filter_map(Value::as_str).collect());
-        match projects {
-            Some(projects) => {
-                for project_id in projects {
-                    self.thread_status.invalidate(project_id, "team-sync");
-                    self.issue_status.invalidate(project_id, "team-sync");
-                    self.issue_list.invalidate(project_id, "team-sync");
-                    self.operator_notifications
-                        .invalidate(project_id, "team-sync");
-                }
-            }
-            None => {
-                self.thread_status
-                    .invalidate_matching("team-sync", |_| true);
-                self.issue_status.invalidate_matching("team-sync", |_| true);
-                self.issue_list.invalidate_matching("team-sync", |_| true);
-                self.operator_notifications
-                    .invalidate_matching("team-sync", |_| true);
-            }
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for project_id in projects {
+            self.announce(projection::THREAD_STATUS, project_id);
+            self.announce(projection::ISSUE_STATUS, project_id);
         }
     }
 
-    /// Whether one committed write could have changed the thread rollup this
-    /// project has already published.
-    ///
-    /// The rollup reads threads and the jobs hanging off them. In a real
-    /// workspace those jobs are a small minority of all jobs (121 of 15,119 in
-    /// the sample behind CAIRN-4331), so treating every write to an input TABLE
-    /// as a write to the projection charged every agent, on every issue, for a
-    /// census of rows it could not touch.
-    ///
-    /// The published snapshot names the jobs it read, which is what makes this
-    /// answerable without a query. Anything not placeable against that set is
-    /// treated as relevant: this decides whether to skip work, so uncertainty
-    /// has to fall on the side of rebuilding.
-    fn touches_a_thread(&self, project_id: &str, table: &str, payload: &Value) -> bool {
-        match table {
-            // A tenet hangs off its proposing thread, not a job, so there is no
-            // job set to place it against.
-            "threads" | "tenets" | "requests" => true,
-            // A job frame names its owner outright, and does so before the job
-            // can produce any rows of its own, which is what lets a job that has
-            // never appeared in a snapshot still cold it the moment it joins a
-            // thread.
-            "jobs" => payload.get("threadId").and_then(Value::as_str).is_some(),
-            // Everything else is a row UNDER a job.
-            _ => self
-                .thread_status
-                .published_if_current(project_id)
-                .is_none_or(|snapshot| frame_could_touch(payload, &snapshot.thread_job_ids)),
-        }
+    /// Emit `projection`'s change frame for `project_id`, past this decorator:
+    /// an announcement is not a write, and nothing here should see it as one.
+    fn announce(&self, projection: &str, project_id: &str) {
+        let _ = self.inner.emit(
+            "db-change",
+            crate::notify::projection_published_db_change(projection, project_id),
+        );
     }
-
-    /// The same question for the issue rollup.
-    ///
-    /// Scoping buys less here than it does for threads — most agent work IS on
-    /// issues, so most frames land inside the set — but the two cases it does
-    /// exclude are worth excluding: a thread's own churn, and a job belonging to
-    /// an execution that is no longer the current one.
-    fn touches_an_issue(&self, project_id: &str, table: &str, payload: &Value) -> bool {
-        match table {
-            "issues" | "executions" => true,
-            // A job that names a thread and no issue is a thread's, and the
-            // issue rollup never reads it.
-            "jobs" => payload.get("issueId").and_then(Value::as_str).is_some(),
-            _ => self
-                .issue_status
-                .published_if_current(project_id)
-                .is_none_or(|snapshot| frame_could_touch(payload, &snapshot.job_ids)),
-        }
-    }
-
-    /// The same question for the operator notification center, which only
-    /// `turns` and `jobs` frames are asked: every other input is either rare or
-    /// a direct source of entries.
-    ///
-    /// The center's entries hang off a few jobs (an open or recent question or
-    /// permission, a PR, a recent failure, a pending approval candidate), and
-    /// the published snapshot names them and their turns
-    /// (`watched_job_ids`, `watched_turn_ids`). Any write to one of those is
-    /// relevant. A write to any other job can open an entry only by carrying a
-    /// state that opens one by itself, and the frame says which state it
-    /// committed:
-    ///
-    /// - a turn reaching `failed` or `interrupted` may be an agent failure, and
-    ///   one reaching `cancelled` may close a question on it;
-    /// - a job inserted or deleted is relevant whatever it says.
-    ///
-    /// A running agent's turn starting, streaming and completing, and its job's
-    /// `running`/`idle`/current-turn updates, are none of these. Everything
-    /// unplaceable (no current snapshot, no job, no state) is relevant, because
-    /// this decides whether to skip work. A snapshot an invalidation has
-    /// outrun is not current: see [`CadencedCache::published_if_current`].
-    fn touches_a_notification(&self, project_id: &str, table: &str, payload: &Value) -> bool {
-        notification_frame_could_move(
-            self.operator_notifications
-                .published_if_current(project_id)
-                .as_deref(),
-            table,
-            payload,
-        )
-    }
-}
-
-/// Whether one committed write's frame dirties a notification center whose
-/// published snapshot is `published`: the emitter's whole decision, input
-/// list included, for tests that feed it frames from the real builders.
-#[cfg(test)]
-pub(crate) fn dirties_notification_center(
-    published: Option<&crate::notifications::OperatorNotificationsSnapshot>,
-    payload: &Value,
-) -> bool {
-    payload
-        .get("table")
-        .and_then(Value::as_str)
-        .is_some_and(|table| {
-            OPERATOR_NOTIFICATION_INPUT_TABLES.contains(&table)
-                && notification_frame_could_move(published, table, payload)
-        })
-}
-
-/// The body of [`ProjectionInvalidatingEmitter::touches_a_notification`].
-fn notification_frame_could_move(
-    published: Option<&crate::notifications::OperatorNotificationsSnapshot>,
-    table: &str,
-    payload: &Value,
-) -> bool {
-    if !matches!(table, "turns" | "jobs") {
-        return true;
-    }
-    let Some(snapshot) = published else {
-        return true;
-    };
-    let Some(job_id) = payload
-        .get("jobId")
-        .or_else(|| payload.get("job_id"))
-        .and_then(Value::as_str)
-    else {
-        return true;
-    };
-    if snapshot.watched_job_ids.contains(job_id) {
-        return true;
-    }
-    let text = |field: &str| payload.get(field).and_then(Value::as_str);
-    if table == "turns" {
-        if text("turnId").is_some_and(|turn| snapshot.watched_turn_ids.contains(turn)) {
-            return true;
-        }
-        return text("state")
-            .is_none_or(|state| matches!(state, "failed" | "interrupted" | "cancelled"));
-    }
-    text("action") != Some("update") || text("status").is_none()
-}
-
-/// Whether a frame describing a row under some job could touch a projection
-/// that read exactly `job_ids`.
-///
-/// A frame that names no job cannot be placed, and unplaceable means relevant:
-/// this decides whether to SKIP work, so the only safe answer to "I cannot tell"
-/// is to do it.
-fn frame_could_touch(payload: &Value, job_ids: &std::collections::HashSet<String>) -> bool {
-    payload
-        .get("jobId")
-        .or_else(|| payload.get("job_id"))
-        .and_then(Value::as_str)
-        .is_none_or(|job_id| job_ids.contains(job_id))
 }
 
 impl EventEmitter for ProjectionInvalidatingEmitter {
@@ -869,9 +501,6 @@ enum Activity<'a> {
         reason: &'static str,
         table: Option<&'static str>,
     },
-    /// A frame on an input table that the cache's scoping judged unable to
-    /// move anything it published, so it dirtied nothing.
-    Filtered(&'static str),
     Read(&'static str),
     Rebuilt,
 }
@@ -893,7 +522,6 @@ struct ActivityTally {
     since: Option<Instant>,
     invalidations: BTreeMap<&'static str, u64>,
     by_table: BTreeMap<&'static str, u64>,
-    filtered: BTreeMap<&'static str, u64>,
     keys: HashSet<String>,
     reads: BTreeMap<&'static str, u64>,
     rebuilds: u64,
@@ -914,7 +542,6 @@ impl ActivityTally {
                     self.keys.insert(key.to_string());
                 }
             }
-            Activity::Filtered(table) => *self.filtered.entry(table).or_default() += 1,
             Activity::Read(outcome) => *self.reads.entry(outcome).or_default() += 1,
             Activity::Rebuilt => self.rebuilds += 1,
         }
@@ -939,13 +566,12 @@ impl ActivityTally {
                 .join(",")
         };
         format!(
-            "interval_s={} invalidations={} keys={} by_reason={} by_table={} filtered={} reads={} rebuilds={}",
+            "interval_s={} invalidations={} keys={} by_reason={} by_table={} reads={} rebuilds={}",
             elapsed.as_secs(),
             self.invalidations.values().sum::<u64>(),
             self.keys.len(),
             tally(&self.invalidations),
             tally(&self.by_table),
-            tally(&self.filtered),
             tally(&self.reads),
             self.rebuilds,
         )
@@ -1568,18 +1194,6 @@ where
         self.activity.lock().unwrap().reads.clone()
     }
 
-    /// Frames the scoping declined in the open summary window, by table.
-    #[cfg(test)]
-    pub(crate) fn activity_filtered(&self) -> BTreeMap<&'static str, u64> {
-        self.activity.lock().unwrap().filtered.clone()
-    }
-
-    /// Invalidations in the open summary window, by the frame's table.
-    #[cfg(test)]
-    pub(crate) fn activity_by_table(&self) -> BTreeMap<&'static str, u64> {
-        self.activity.lock().unwrap().by_table.clone()
-    }
-
     /// Run this cache's drivers on `runtime` from now on. The orchestrator binds
     /// its long-lived runtime here when it is built; construction captures the
     /// current runtime as a default.
@@ -1614,28 +1228,6 @@ where
         Some(slots.get(key)?.published.as_ref()?.value.clone())
     }
 
-    /// The value last published for a key, but only while it is current:
-    /// `None` when nothing is published, or when an invalidation has outrun it
-    /// and a rebuild is owed or in flight.
-    ///
-    /// For callers that skip a write because it touches nothing the published
-    /// value read. A running rebuild may be reading rows the published value
-    /// never named (a question just asked, on a job nobody watched), and a
-    /// write to one of those that lands before the rebuild publishes would
-    /// otherwise be judged against the old dependency set, skipped, and leave
-    /// the rebuild's stale answer published with nothing owed after it. The
-    /// dirty check and the read share one critical section: a rebuild starts
-    /// only after an invalidation, so a write judged against a current value
-    /// committed before any later rebuild reads.
-    pub(crate) fn published_if_current(&self, key: &str) -> Option<V> {
-        let slots = self.slots.lock().ok()?;
-        let slot = slots.get(key)?;
-        if slot.dirty() {
-            return None;
-        }
-        Some(slot.published.as_ref()?.value.clone())
-    }
-
     /// The current correctness generation for a key.
     #[cfg(test)]
     pub(crate) fn generation(&self, key: &str) -> u64 {
@@ -1658,26 +1250,6 @@ where
         self.advance(key, reason, None, false);
     }
 
-    /// [`Self::invalidate`] for a `db-change` frame, tallying the frame's
-    /// input table in the activity summary so the summary says which table
-    /// drives the rebuilds.
-    pub(crate) fn invalidate_from(
-        &self,
-        key: &str,
-        reason: &'static str,
-        table: Option<&'static str>,
-    ) {
-        self.advance(key, reason, table, false);
-    }
-
-    /// Count a frame on one of this cache's input tables that its scoping
-    /// declined, so the summary shows what the scoping saved.
-    pub(crate) fn note_filtered(&self, table: Option<&'static str>) {
-        if let Some(table) = table {
-            self.note(Activity::Filtered(table));
-        }
-    }
-
     /// The same, rebuilding at once regardless of the floor.
     ///
     /// Reserved for a person's own acknowledgement (marking a thread viewed),
@@ -1698,8 +1270,8 @@ where
         self.invalidate_matching_from(reason, None, predicate);
     }
 
-    /// [`Self::invalidate_matching`] for a `db-change` frame, tallying its
-    /// table (see [`Self::invalidate_from`]).
+    /// [`Self::invalidate_matching`], tallying the frame's input table in the
+    /// activity summary when one drove it.
     pub(crate) fn invalidate_matching_from(
         &self,
         reason: &'static str,
@@ -1735,32 +1307,6 @@ where
                 cache.invalidate(&key, reason);
             }
         });
-    }
-
-    /// Announce every key whose published value satisfies `predicate`, without
-    /// rebuilding anything.
-    ///
-    /// For a fact a reader decorates onto the published value at read time, which
-    /// therefore changes without the value itself changing.
-    pub(crate) fn announce_where(&self, predicate: impl Fn(&V) -> bool) {
-        let keys: Vec<String> = self
-            .slots
-            .lock()
-            .map(|slots| {
-                slots
-                    .iter()
-                    .filter(|(_, slot)| {
-                        slot.published
-                            .as_ref()
-                            .is_some_and(|published| predicate(&published.value))
-                    })
-                    .map(|(key, _)| key.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for key in keys {
-            (self.announce)(&key);
-        }
     }
 
     fn advance(&self, key: &str, reason: &'static str, table: Option<&'static str>, urgent: bool) {
@@ -2015,7 +1561,6 @@ where
 mod tests {
     use super::*;
     use crate::services::testing::CapturingEmitter;
-    use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Barrier;
 
@@ -2532,7 +2077,7 @@ mod tests {
             summary,
             "interval_s=60 invalidations=1001 keys=2 \
              by_reason=pending-delivery-carrier:1,pending-delivery-input:1000 \
-             by_table=messages:1000 filtered=none reads=none rebuilds=1"
+             by_table=messages:1000 reads=none rebuilds=1"
         );
         assert_eq!(
             tally.record(Activity::Read("hit"), start + ACTIVITY_SUMMARY_INTERVAL),
@@ -2541,11 +2086,11 @@ mod tests {
         );
     }
 
-    /// The summary says which table drove the invalidations, what the scoping
-    /// declined, and how reads were served, so a production log can tell
-    /// "rebuilt for nobody" from "rebuilt for a hot key".
+    /// The summary says which table drove the invalidations and how reads were
+    /// served, so a production log can tell "rebuilt for nobody" from "rebuilt
+    /// for a hot key".
     #[test]
-    fn the_summary_tallies_tables_filtered_frames_and_reads() {
+    fn the_summary_tallies_tables_and_reads() {
         let mut tally = ActivityTally::default();
         let start = Instant::now();
         tally.record(
@@ -2556,9 +2101,6 @@ mod tests {
             },
             start,
         );
-        for table in ["turns", "turns", "jobs"] {
-            tally.record(Activity::Filtered(table), start);
-        }
         for served in [
             READ_SERVED_CLEAN,
             READ_SERVED_CLEAN,
@@ -2573,7 +2115,7 @@ mod tests {
         assert_eq!(
             summary,
             "interval_s=60 invalidations=1 keys=1 by_reason=notification-input:1 \
-             by_table=turns:1 filtered=jobs:1,turns:2 \
+             by_table=turns:1 \
              reads=served-clean:2,served-dirty:1,waited:1 rebuilds=1"
         );
     }
@@ -3003,97 +2545,17 @@ mod tests {
 
     // ── The emitter ──
 
-    /// The three sidebar caches wired to the emitter exactly as the
-    /// orchestrator wires them. Each status rebuild publishes whichever job set
-    /// the test last put in place, so a test can say what a snapshot "read".
+    /// The caches wired to the emitter exactly as the orchestrator wires them,
+    /// and the frames it passes on.
     struct Sidebar {
         emitter: ProjectionInvalidatingEmitter,
-        threads: Arc<ThreadStatusCache>,
-        issues: Arc<IssueStatusCache>,
-        list: Arc<IssueListCache>,
-        notifications: Arc<OperatorNotificationsCache>,
+        frames: Arc<CapturingEmitter>,
         pending: Arc<PendingDeliveriesCache>,
         gate_inputs: Arc<GateInputGenerations>,
-        thread_jobs: Arc<Mutex<HashSet<String>>>,
-        issue_jobs: Arc<Mutex<HashSet<String>>>,
-        /// The jobs and turns the next notification rebuild says it read.
-        watched_jobs: Arc<Mutex<HashSet<String>>>,
-        watched_turns: Arc<Mutex<HashSet<String>>>,
-        announced: Arc<Mutex<Vec<String>>>,
-    }
-
-    fn job_set(ids: &[&str]) -> HashSet<String> {
-        ids.iter().map(|id| id.to_string()).collect()
     }
 
     fn sidebar(floor: Duration) -> Sidebar {
-        let thread_jobs = Arc::new(Mutex::new(HashSet::new()));
-        let issue_jobs = Arc::new(Mutex::new(HashSet::new()));
         let announced = Arc::new(Mutex::new(Vec::new()));
-        let threads = ThreadStatusCache::new(
-            "test-threads",
-            floor,
-            rebuild_with({
-                let jobs = thread_jobs.clone();
-                move |_key| {
-                    let thread_job_ids = jobs.lock().unwrap().clone();
-                    async move {
-                        Ok(Arc::new(ThreadStatusSnapshot {
-                            indicators: Vec::new(),
-                            thread_job_ids,
-                        }))
-                    }
-                }
-            }),
-            recording(&announced, "thread_status"),
-        );
-        let issues = IssueStatusCache::new(
-            "test-issues",
-            floor,
-            rebuild_with({
-                let jobs = issue_jobs.clone();
-                move |_key| {
-                    let job_ids = jobs.lock().unwrap().clone();
-                    async move {
-                        Ok(Arc::new(IssueStatusSnapshot {
-                            indicators: Vec::new(),
-                            job_ids,
-                        }))
-                    }
-                }
-            }),
-            recording(&announced, "issue_status"),
-        );
-        let list = IssueListCache::new(
-            "test-list",
-            floor,
-            rebuild_with(|_key| async { Ok(EncodedIssueList::from_json("[]")) }),
-            recording(&announced, "issue_list"),
-        );
-        let watched_jobs = Arc::new(Mutex::new(HashSet::new()));
-        let watched_turns = Arc::new(Mutex::new(HashSet::new()));
-        let notifications = OperatorNotificationsCache::new(
-            "test-notifications",
-            floor,
-            rebuild_with({
-                let jobs = watched_jobs.clone();
-                let turns = watched_turns.clone();
-                move |_key| {
-                    let watched_job_ids = jobs.lock().unwrap().clone();
-                    let watched_turn_ids = turns.lock().unwrap().clone();
-                    async move {
-                        Ok(Arc::new(
-                            crate::notifications::OperatorNotificationsSnapshot {
-                                watched_job_ids,
-                                watched_turn_ids,
-                                ..Default::default()
-                            },
-                        ))
-                    }
-                }
-            }),
-            recording(&announced, "operator_notifications"),
-        );
         let pending = PendingDeliveriesCache::new(
             "test-pending",
             floor,
@@ -3101,28 +2563,17 @@ mod tests {
             recording(&announced, "pending_deliveries"),
         );
         let gate_inputs = Arc::new(GateInputGenerations::default());
+        let frames = Arc::new(CapturingEmitter::new());
         let emitter = ProjectionInvalidatingEmitter::new(
-            Arc::new(CapturingEmitter::new()),
-            threads.clone(),
-            issues.clone(),
-            list.clone(),
-            notifications.clone(),
+            frames.clone(),
             pending.clone(),
             gate_inputs.clone(),
         );
         Sidebar {
             emitter,
-            gate_inputs,
-            threads,
-            issues,
-            list,
-            notifications,
+            frames,
             pending,
-            thread_jobs,
-            issue_jobs,
-            watched_jobs,
-            watched_turns,
-            announced,
+            gate_inputs,
         }
     }
 
@@ -3131,399 +2582,38 @@ mod tests {
             self.emitter.emit("db-change", payload).unwrap();
         }
 
-        async fn settle(&self, key: &str) {
-            self.threads.settle(key).await;
-            self.issues.settle(key).await;
-            self.list.settle(key).await;
-            self.notifications.settle(key).await;
+        /// The projection announcements the decorator emitted, as
+        /// `projection:project`.
+        fn announcements(&self) -> Vec<String> {
+            self.frames
+                .events_named("db-change")
+                .into_iter()
+                .filter(|frame| frame["action"] == "published")
+                .map(|frame| {
+                    format!(
+                        "{}:{}",
+                        frame["table"].as_str().unwrap_or_default(),
+                        frame["projectId"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect()
         }
     }
 
     /// A key asked to change with time is rebuilt then, with no write.
     #[tokio::test(start_paused = true)]
     async fn a_delayed_invalidation_dirties_its_key_when_it_comes_due() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.notifications.get("proj").await.unwrap();
-        let before = s.notifications.generation("proj");
-        s.notifications
-            .invalidate_after("proj", Duration::from_secs(31), "settle");
+        let s = sidebar(PENDING_DELIVERIES_FLOOR);
+        s.pending.get("job").await.unwrap();
+        let before = s.pending.generation("job");
+        s.pending
+            .invalidate_after("job", Duration::from_secs(31), "notice-expiry");
 
         tokio::time::sleep(Duration::from_secs(30)).await;
-        assert_eq!(s.notifications.generation("proj"), before, "not yet due");
+        assert_eq!(s.pending.generation("job"), before, "not yet due");
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(s.notifications.generation("proj"), before + 1);
-        assert_eq!(
-            s.notifications.generation("other"),
-            0,
-            "only the asking key"
-        );
-    }
-
-    /// Every table an entry is derived from moves the center; a transcript
-    /// write, even one that moves a thread's unread count, does not.
-    #[tokio::test(start_paused = true)]
-    async fn every_notification_input_dirties_the_notification_center() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        for table in OPERATOR_NOTIFICATION_INPUT_TABLES {
-            let before = s.notifications.generation("proj");
-            s.emit(serde_json::json!({"table": table, "projectId": "proj"}));
-            assert_eq!(s.notifications.generation("proj"), before + 1, "{table}");
-        }
-
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        s.threads.get("proj").await.unwrap();
-        let (threads, before) = (
-            s.threads.generation("proj"),
-            s.notifications.generation("proj"),
-        );
-        s.emit(events_frame("proj", "thread-job"));
-        assert_eq!(
-            s.threads.generation("proj"),
-            threads + 1,
-            "the write moved a thread"
-        );
-        assert_eq!(
-            s.notifications.generation("proj"),
-            before,
-            "a thread's unread replies are not the center's"
-        );
-
-        let before = s.notifications.generation("proj");
-        s.emit(serde_json::json!({"table": "session_positions", "projectId": "proj"}));
-        assert_eq!(
-            s.notifications.generation("proj"),
-            before,
-            "a table no entry reads"
-        );
-    }
-
-    fn turn_frame(job: &str, turn: &str, action: &str, state: Option<&str>) -> Value {
-        serde_json::json!({
-            "table": "turns",
-            "action": action,
-            "projectId": "proj",
-            "jobId": job,
-            "turnId": turn,
-            "state": state,
-        })
-    }
-
-    fn job_frame(job: &str, action: &str, status: Option<&str>) -> Value {
-        serde_json::json!({
-            "table": "jobs",
-            "action": action,
-            "projectId": "proj",
-            "jobId": job,
-            "issueId": "issue",
-            "status": status,
-        })
-    }
-
-    /// A center that read one asking job and its turn, published.
-    async fn watching_center() -> Sidebar {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.watched_jobs.lock().unwrap() = job_set(&["asker"]);
-        *s.watched_turns.lock().unwrap() = job_set(&["asked-turn"]);
-        s.notifications.get("proj").await.unwrap();
-        s
-    }
-
-    /// What a working agent writes while its turn runs and ends, on a job the
-    /// center did not read, cannot open an entry, so it dirties nothing. The
-    /// declines are counted, which is what the post-deploy summary reads.
-    #[tokio::test(start_paused = true)]
-    async fn an_agents_progress_writes_do_not_dirty_the_notification_center() {
-        let s = watching_center().await;
-        let before = s.notifications.generation("proj");
-        for frame in [
-            turn_frame("worker", "w-t2", "insert", Some("pending")),
-            turn_frame("worker", "w-t2", "update", Some("running")),
-            job_frame("worker", "update", Some("running")),
-            job_frame("worker", "update", Some("running")),
-            turn_frame("worker", "w-t2", "update", Some("yielded")),
-            turn_frame("worker", "w-t2", "update", Some("complete")),
-            job_frame("worker", "update", Some("idle")),
-            job_frame("worker", "update", Some("complete")),
-            // A blocked job waits on its own agent or reviewer; a review it
-            // is blocked on is watched through its artifact's job.
-            job_frame("worker", "update", Some("blocked")),
-            // A run's join to its job is fixed at insert, so the center does
-            // not read `runs` at all.
-            serde_json::json!({"table": "runs", "action": "update", "projectId": "proj", "runId": "r", "jobId": "worker"}),
-        ] {
-            s.emit(frame);
-        }
-        assert_eq!(s.notifications.generation("proj"), before);
-        assert_eq!(
-            s.notifications.activity_filtered(),
-            BTreeMap::from([("jobs", 5), ("turns", 4)])
-        );
-    }
-
-    /// Each write that can open, close or move an entry still dirties the
-    /// center, and is tallied under its table.
-    #[tokio::test(start_paused = true)]
-    async fn writes_that_can_move_an_entry_dirty_the_notification_center() {
-        let s = watching_center().await;
-        for (frame, why) in [
-            (
-                turn_frame("worker", "w-t2", "update", Some("failed")),
-                "a failure",
-            ),
-            (
-                turn_frame("worker", "w-t2", "update", Some("interrupted")),
-                "a crash or provider failure",
-            ),
-            (
-                turn_frame("worker", "w-t2", "update", Some("cancelled")),
-                "a cancelled turn",
-            ),
-            (
-                turn_frame("asker", "a-t2", "insert", Some("pending")),
-                "a successor on a read job",
-            ),
-            (
-                turn_frame("elsewhere", "asked-turn", "update", Some("running")),
-                "a read turn",
-            ),
-            (
-                turn_frame("worker", "w-t2", "update", None),
-                "a turn frame without its state",
-            ),
-            (
-                serde_json::json!({"table": "turns", "action": "update", "projectId": "proj"}),
-                "a turn frame without its job",
-            ),
-            (
-                job_frame("asker", "update", Some("complete")),
-                "the asker's job ending",
-            ),
-            (
-                job_frame("worker", "update", None),
-                "a job frame without its status",
-            ),
-            (job_frame("new-job", "insert", Some("pending")), "a new job"),
-            (
-                job_frame("worker", "delete", Some("complete")),
-                "a deleted job",
-            ),
-            (
-                serde_json::json!({"table": "jobs", "action": "update", "projectId": "proj"}),
-                "a job frame without its job",
-            ),
-            (
-                serde_json::json!({"table": "projects", "action": "update"}),
-                "a project rename",
-            ),
-        ] {
-            let before = s.notifications.generation("proj");
-            s.emit(frame);
-            assert_eq!(s.notifications.generation("proj"), before + 1, "{why}");
-        }
-        assert!(s.notifications.activity_filtered().is_empty());
-        assert_eq!(
-            s.notifications.activity_by_table(),
-            BTreeMap::from([("jobs", 5), ("projects", 1), ("turns", 7)])
-        );
-    }
-
-    /// A rebuild in flight may be reading a job its published predecessor
-    /// never watched. Here it reads a question just asked on job J, and J's
-    /// job ends before the rebuild publishes. Judged against the old watched
-    /// set that write would be skipped and the open question published with
-    /// nothing owed after it; instead the frame counts, and the settled center
-    /// matches a fresh derivation.
-    #[tokio::test(start_paused = true)]
-    async fn a_write_during_a_rebuild_is_judged_against_what_that_rebuild_reads() {
-        // (question asked, J live): the derivation lists the question only
-        // while both hold, and watches J once the question exists.
-        let rows = Arc::new(Mutex::new((false, true)));
-        let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let derive = |(asked, live): (bool, bool)| {
-            crate::notifications::OperatorNotificationsSnapshot {
-                // Stands in for the question entry.
-                next_change_at: (asked && live).then_some(1),
-                watched_job_ids: if asked {
-                    job_set(&["J"])
-                } else {
-                    HashSet::new()
-                },
-                ..Default::default()
-            }
-        };
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        let notifications = OperatorNotificationsCache::new(
-            "test-racing",
-            STATUS_ROLLUP_FLOOR,
-            rebuild_with({
-                let (rows, pause, entered, release) = (
-                    rows.clone(),
-                    pause.clone(),
-                    entered.clone(),
-                    release.clone(),
-                );
-                move |_key| {
-                    let (rows, pause, entered, release) = (
-                        rows.clone(),
-                        pause.clone(),
-                        entered.clone(),
-                        release.clone(),
-                    );
-                    async move {
-                        let read = *rows.lock().unwrap();
-                        if pause.swap(false, Ordering::SeqCst) {
-                            entered.notify_one();
-                            release.notified().await;
-                        }
-                        Ok(Arc::new(derive(read)))
-                    }
-                }
-            }),
-            Arc::new(|_key: &str| {}),
-        );
-        let emitter = ProjectionInvalidatingEmitter::new(
-            Arc::new(CapturingEmitter::new()),
-            s.threads.clone(),
-            s.issues.clone(),
-            s.list.clone(),
-            notifications.clone(),
-            s.pending.clone(),
-            s.gate_inputs.clone(),
-        );
-        notifications.get("proj").await.unwrap();
-
-        pause.store(true, Ordering::SeqCst);
-        rows.lock().unwrap().0 = true;
-        emitter
-            .emit(
-                "db-change",
-                serde_json::json!({"table": "prompts", "action": "insert", "projectId": "proj", "jobId": "J"}),
-            )
-            .unwrap();
-        entered.notified().await;
-
-        // The rebuild has read the question; J's job ends before it publishes.
-        rows.lock().unwrap().1 = false;
-        let generation = notifications.generation("proj");
-        emitter
-            .emit("db-change", job_frame("J", "update", Some("complete")))
-            .unwrap();
-        assert_eq!(notifications.generation("proj"), generation + 1);
-
-        release.notify_one();
-        notifications.settle("proj").await;
-        assert_eq!(
-            *notifications.published("proj").unwrap(),
-            derive(*rows.lock().unwrap())
-        );
-    }
-
-    /// Until a center has published, it has no record of what it read, so
-    /// every frame is relevant.
-    #[tokio::test(start_paused = true)]
-    async fn every_frame_dirties_a_center_that_has_published_nothing() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.emit(turn_frame("worker", "w-t2", "update", Some("running")));
-        s.emit(job_frame("worker", "update", Some("running")));
-        assert_eq!(s.notifications.generation("proj"), 2);
-    }
-
-    /// A center over a held-back agent failure, rebuilt the way the
-    /// orchestrator rebuilds it: the second rebuild holds the failure back and
-    /// asks to be rebuilt when it settles; every later one has it settled.
-    fn settling_center() -> (Arc<OperatorNotificationsCache>, Arc<Mutex<Vec<String>>>) {
-        let announced = Arc::new(Mutex::new(Vec::new()));
-        let slot: Arc<std::sync::OnceLock<Weak<OperatorNotificationsCache>>> = Arc::default();
-        let rebuilds = Arc::new(AtomicU64::new(0));
-        let cache = OperatorNotificationsCache::new(
-            "test-settling",
-            STATUS_ROLLUP_FLOOR,
-            rebuild_with({
-                let slot = slot.clone();
-                move |key| {
-                    let n = rebuilds.fetch_add(1, Ordering::SeqCst);
-                    let cache = slot.get().and_then(Weak::upgrade);
-                    async move {
-                        let next_change_at = (n == 1).then_some(31);
-                        if let (true, Some(cache)) = (n == 1, cache) {
-                            cache.invalidate_after(
-                                &key,
-                                Duration::from_secs(31),
-                                "time-dependent-entry-due",
-                            );
-                        }
-                        Ok(Arc::new(
-                            crate::notifications::OperatorNotificationsSnapshot {
-                                next_change_at,
-                                // Settled: a failure now stands as an entry,
-                                // modeled by the answer simply differing.
-                                watched_job_ids: job_set(&["failer"]),
-                                ..Default::default()
-                            },
-                        ))
-                    }
-                }
-            }),
-            recording(&announced, "operator_notifications"),
-        );
-        slot.set(Arc::downgrade(&cache)).unwrap();
-        (cache, announced)
-    }
-
-    /// A failure held back by its settle window is published once it settles,
-    /// with no frame of any kind after the failing write. Now that a working
-    /// agent's progress no longer dirties the center, nothing incidental would
-    /// publish it; the time the rebuild asked for must.
-    #[tokio::test(start_paused = true)]
-    async fn a_held_back_failure_is_published_when_it_settles_with_no_further_frame() {
-        let (cache, announced) = settling_center();
-        cache.get("proj").await.unwrap();
-        // The failing turn's own frame, the last write anyone makes.
-        cache.invalidate("proj", "notification-input");
-        cache.settle("proj").await;
-        assert_eq!(cache.published("proj").unwrap().next_change_at, Some(31));
-        announced.lock().unwrap().clear();
-
-        tokio::time::sleep(Duration::from_secs(33)).await;
-        cache.settle("proj").await;
-        assert_eq!(
-            cache.published("proj").unwrap().next_change_at,
-            None,
-            "the reader is still inside the read horizon, so it was rebuilt"
-        );
-        assert_eq!(
-            *announced.lock().unwrap(),
-            vec!["operator_notifications:proj"]
-        );
-    }
-
-    /// The same when nobody has read the center inside the read horizon: the
-    /// key goes dirty when the failure settles and says so once, which is what
-    /// brings a mounted reader back to fetch it, as it did before frames were
-    /// scoped.
-    #[tokio::test(start_paused = true)]
-    async fn a_held_back_failure_that_settles_unread_is_announced_for_the_next_read() {
-        let (cache, announced) = settling_center();
-        cache.get("proj").await.unwrap();
-        tokio::time::sleep(Duration::from_secs(50)).await;
-        cache.invalidate("proj", "notification-input");
-        cache.settle("proj").await;
-        assert_eq!(cache.published("proj").unwrap().next_change_at, Some(31));
-        announced.lock().unwrap().clear();
-        let generation = cache.generation("proj");
-
-        // Settles 81 s after the last read, past the 60 s horizon.
-        tokio::time::sleep(Duration::from_secs(33)).await;
-        assert_eq!(cache.generation("proj"), generation + 1);
-        assert_eq!(
-            *announced.lock().unwrap(),
-            vec!["operator_notifications:proj"]
-        );
-        cache.get("proj").await.unwrap();
-        cache.settle("proj").await;
-        assert_eq!(cache.published("proj").unwrap().next_change_at, None);
+        assert_eq!(s.pending.generation("job"), before + 1);
+        assert_eq!(s.pending.generation("other"), 0, "only the asking key");
     }
 
     /// A job's pending-delivery list cannot be placed against the frame's job for
@@ -3593,222 +2683,51 @@ mod tests {
         })
     }
 
-    /// The two status rollups read overlapping tables but disjoint rows, so one
-    /// project's thread churn must not rebuild its issue rollup, and vice versa.
-    #[tokio::test(start_paused = true)]
-    async fn the_two_sidebar_rollups_do_not_rebuild_each_other() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        *s.issue_jobs.lock().unwrap() = job_set(&["issue-job"]);
-        s.threads.get("proj").await.unwrap();
-        s.issues.get("proj").await.unwrap();
-
-        s.emit(serde_json::json!({"table": "turns", "projectId": "proj", "jobId": "thread-job"}));
-        s.emit(serde_json::json!({"table": "turns", "projectId": "proj", "jobId": "issue-job"}));
-        s.settle("proj").await;
-
-        assert_eq!(
-            s.threads.rebuilds(),
-            2,
-            "the thread rollup rebuilt for its own job only"
-        );
-        assert_eq!(s.issues.rebuilds(), 2, "and the issue rollup for its own");
-    }
-
-    /// The issue rollup reads no transcript, so the workspace's highest-volume
-    /// table cannot reach it at all.
-    #[tokio::test(start_paused = true)]
-    async fn transcript_events_never_rebuild_the_issue_rollup() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.issue_jobs.lock().unwrap() = job_set(&["issue-job"]);
-        s.issues.get("proj").await.unwrap();
-        let generation = s.issues.generation("proj");
-
-        for _ in 0..200 {
-            s.emit(events_frame("proj", "issue-job"));
-        }
-        s.settle("proj").await;
-
-        assert_eq!(s.issues.rebuilds(), 1);
-        assert_eq!(s.issues.generation("proj"), generation);
-    }
-
-    /// The defect CAIRN-4331 fixed, asserted as work done: an agent writing a
-    /// transcript on an ISSUE cannot make the thread sidebar recount anything.
-    #[tokio::test(start_paused = true)]
-    async fn an_issue_nodes_transcript_cannot_rebuild_the_thread_rollup() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        s.threads.get("proj").await.unwrap();
-        let generation = s.threads.generation("proj");
-
-        for _ in 0..500 {
-            s.emit(events_frame("proj", "issue-node-job"));
-        }
-        s.settle("proj").await;
-
-        assert_eq!(
-            s.threads.rebuilds(),
-            1,
-            "500 transcript events on an issue node must cost zero thread censuses"
-        );
-        assert_eq!(s.threads.generation("proj"), generation);
-    }
-
-    /// A thread's OWN transcript does move its row, at the floor's rate.
-    #[tokio::test(start_paused = true)]
-    async fn a_threads_own_transcript_rebuilds_at_the_floors_rate() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        s.threads.get("proj").await.unwrap();
-
-        // 200 events over 10 seconds while the sidebar keeps reading.
-        for _ in 0..200 {
-            s.emit(events_frame("proj", "thread-job"));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            s.threads.get("proj").await.unwrap();
-        }
-        s.settle("proj").await;
-
-        let rebuilds = s.threads.rebuilds();
-        assert!(
-            (2..=7).contains(&rebuilds),
-            "got {rebuilds} rebuilds for 10 s of writes"
-        );
-    }
-
-    /// The hazard that kept the old floor narrow, now closed for every input:
-    /// the write that ENDS an agent's work is its last, and nothing reads after
-    /// it. The cache rebuilds behind it on its own and announces the change, so
-    /// the sidebar learns the work ended without having to ask.
-    #[tokio::test(start_paused = true)]
-    async fn the_last_write_of_a_burst_reaches_the_sidebar_without_a_read() {
-        let s = sidebar(Duration::from_secs(30));
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        s.threads.get("proj").await.unwrap();
-        s.announced.lock().unwrap().clear();
-
-        for _ in 0..50 {
-            s.emit(events_frame("proj", "thread-job"));
-        }
-        // The job's final transition changes what the rollup reads.
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job", "follow-up"]);
-        s.emit(serde_json::json!({"table": "turns", "projectId": "proj", "jobId": "thread-job"}));
-        s.settle("proj").await;
-
-        assert_eq!(
-            s.threads.rebuilds(),
-            2,
-            "one trailing rebuild for the whole burst"
-        );
-        assert_eq!(
-            s.threads.published("proj").unwrap().thread_job_ids,
-            job_set(&["thread-job", "follow-up"])
-        );
-        assert_eq!(
-            *s.announced.lock().unwrap(),
-            vec!["thread_status:proj".to_string()]
-        );
-    }
-
-    /// A job that joins a thread announces itself before it can write anything,
-    /// which is what lets the published job set be trusted as a filter.
-    #[tokio::test(start_paused = true)]
-    async fn a_job_joining_a_thread_reaches_the_rollup_that_has_not_seen_it() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.thread_jobs.lock().unwrap() = job_set(&["old-job"]);
-        s.threads.get("proj").await.unwrap();
-
-        *s.thread_jobs.lock().unwrap() = job_set(&["old-job", "new-job"]);
-        let before = s.threads.generation("proj");
-        s.emit(serde_json::json!({
-            "table": "jobs", "jobId": "new-job", "threadId": "th", "projectId": "proj",
-        }));
-        assert!(s.threads.generation("proj") > before);
-        s.settle("proj").await;
-
-        // Now that it is in the set, its transcript reaches the rollup too.
-        let before = s.threads.generation("proj");
-        s.emit(events_frame("proj", "new-job"));
-        assert!(s.threads.generation("proj") > before);
-    }
-
-    /// An issue node's job insert is not a thread's business.
-    #[tokio::test(start_paused = true)]
-    async fn a_job_outside_any_thread_does_not_touch_the_thread_rollup() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.threads.get("proj").await.unwrap();
-        let before = s.threads.generation("proj");
-        s.emit(serde_json::json!({
-            "table": "jobs", "jobId": "issue-node", "issueId": "i-1",
-            "threadId": Value::Null, "projectId": "proj",
-        }));
-        assert_eq!(s.threads.generation("proj"), before);
-    }
-
-    /// A frame that cannot be placed against the job set counts as relevant.
-    /// Skipping work is only safe where the projection is CERTAIN it is
-    /// unnecessary.
-    #[tokio::test(start_paused = true)]
-    async fn an_unplaceable_frame_still_invalidates() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.thread_jobs.lock().unwrap() = job_set(&["thread-job"]);
-        s.threads.get("proj").await.unwrap();
-        let before = s.threads.generation("proj");
-        s.emit(serde_json::json!({"table": "permission_requests", "projectId": "proj"}));
-        assert!(s.threads.generation("proj") > before);
-    }
-
-    /// The dependency sets, asserted as behavior: each projection advances on
-    /// its own input tables and on nothing else.
-    ///
-    /// Every frame here is deliberately unplaceable against a job set, so this
-    /// asserts only which TABLES are inputs; which writes to those tables are
-    /// relevant is the job-scoping contract above.
+    /// The rollups are stored and announced by their writers, so a frame
+    /// announces one only for the stored rows it shows as they are, and only
+    /// for the project the frame names. Transcript, turn, job and prompt
+    /// traffic announces nothing here.
     #[test]
-    fn each_projection_advances_on_its_own_inputs_only() {
-        let advances = |table: &str| {
+    fn only_a_stored_rows_frame_announces_its_rollup() {
+        let announced = |frame: Value| {
             let s = sidebar(STATUS_ROLLUP_FLOOR);
-            let before = (
-                s.threads.generation("proj"),
-                s.issues.generation("proj"),
-                s.list.generation("proj"),
-            );
-            s.emit(serde_json::json!({"table": table, "projectId": "proj"}));
-            (
-                s.threads.generation("proj") > before.0,
-                s.issues.generation("proj") > before.1,
-                s.list.generation("proj") > before.2,
-            )
+            s.emit(frame);
+            s.announcements()
         };
-        // (thread rollup, issue rollup, issue list)
-        let expected = [
-            ("threads", (true, false, false)),
-            ("events", (true, false, false)),
-            ("tenets", (true, false, false)),
-            ("requests", (true, false, false)),
-            ("turns", (true, true, true)),
-            ("jobs", (false, false, true)),
-            ("prompts", (true, true, false)),
-            ("permission_requests", (true, true, false)),
-            ("runs", (true, true, false)),
-            ("issues", (false, true, true)),
-            ("executions", (false, true, true)),
-            ("merge_requests", (false, true, true)),
-            ("action_runs", (false, true, false)),
-            ("artifacts", (false, true, true)),
-            ("issue_labels", (false, false, true)),
-            ("execution_gates", (false, false, true)),
-            ("execution_supersessions", (false, false, true)),
-            ("check_result_cache", (false, false, false)),
-            ("comments", (false, false, false)),
-            ("agent_waits", (false, false, true)),
-            ("provider_limit_holds", (false, false, true)),
-            ("ask_conditions", (false, false, true)),
-        ];
-        for (table, want) in expected {
-            assert_eq!(advances(table), want, "{table}: (thread, issue, list)");
+        for table in ["issues", "executions", "merge_requests"] {
+            assert_eq!(
+                announced(serde_json::json!({"table": table, "projectId": "proj"})),
+                vec!["issue_status:proj".to_string()],
+                "{table}"
+            );
+            assert!(
+                announced(serde_json::json!({"table": table})).is_empty(),
+                "{table} unscoped names no project"
+            );
         }
+        for table in [
+            "events",
+            "turns",
+            "jobs",
+            "prompts",
+            "permission_requests",
+            "runs",
+            "threads",
+            "tenets",
+            "artifacts",
+            "action_runs",
+        ] {
+            assert!(
+                announced(serde_json::json!({"table": table, "projectId": "proj"})).is_empty(),
+                "{table}"
+            );
+        }
+        assert!(
+            announced(serde_json::json!({"table": "issue_status", "action": "published", "projectId": "proj"}))
+                .iter()
+                .all(|frame| frame == "issue_status:proj"),
+            "an announcement is passed on, not answered with another"
+        );
     }
 
     /// The channel router's gate sources, asserted the same way: each kind
@@ -3881,89 +2800,21 @@ mod tests {
         assert!(woken.has_changed().unwrap());
     }
 
-    /// A scoped input change touches only its own project.
+    /// A team pull lands as one frame naming the projects it reconciled. Its
+    /// rows carry the remote writers' stored status, which no local setter
+    /// announced, so both rollups of each named project are announced; a pull
+    /// that names none announces nothing.
     #[test]
-    fn invalidation_is_scoped_by_project() {
+    fn a_team_pull_announces_both_rollups_of_the_projects_it_names() {
         let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.threads.invalidate("other", "seed");
-        s.list.invalidate("other", "seed");
-        let (threads, list) = (s.threads.generation("other"), s.list.generation("other"));
-        s.emit(serde_json::json!({"table": "turns", "projectId": "proj"}));
-        s.emit(serde_json::json!({"table": "issues", "projectId": "proj"}));
-        assert_eq!(s.threads.generation("other"), threads);
-        assert_eq!(s.list.generation("other"), list);
-    }
-
-    /// A scope-less frame is a workspace row or a recovery sweep, which really
-    /// can have moved any project, so it reaches all of them.
-    #[test]
-    fn an_unscoped_frame_reaches_every_project() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.threads.invalidate("a", "seed");
-        s.threads.invalidate("b", "seed");
-        s.list.invalidate("a", "seed");
-        s.list.invalidate("b", "seed");
-        let threads = (s.threads.generation("a"), s.threads.generation("b"));
-        let lists = (s.list.generation("a"), s.list.generation("b"));
-
-        s.emit(serde_json::json!({"table": "turns"}));
-        s.emit(serde_json::json!({"table": "labels", "action": "update"}));
-
-        assert!(s.threads.generation("a") > threads.0);
-        assert!(s.threads.generation("b") > threads.1);
-        assert!(s.list.generation("a") > lists.0);
-        assert!(s.list.generation("b") > lists.1);
-    }
-
-    /// A team pull lands as one frame naming the projects it reconciled, and any
-    /// of the three projections may have moved in each.
-    #[test]
-    fn a_team_pull_reaches_every_projection_of_the_projects_it_names() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        let caches_of = |key: &str| {
-            (
-                s.threads.generation(key),
-                s.issues.generation(key),
-                s.list.generation(key),
-            )
-        };
-        for key in ["a", "b"] {
-            s.threads.invalidate(key, "seed");
-            s.issues.invalidate(key, "seed");
-            s.list.invalidate(key, "seed");
-        }
-        let (a, b) = (caches_of("a"), caches_of("b"));
-
         s.emit(serde_json::json!({
             "table": "team_sync", "action": "update", "teamId": "t", "projectIds": ["a"],
         }));
-        let after = caches_of("a");
-        assert!(after.0 > a.0 && after.1 > a.1 && after.2 > a.2);
-        assert_eq!(caches_of("b"), b, "an unnamed project is untouched");
-
-        s.emit(serde_json::json!({"table": "team_sync", "action": "update"}));
-        let after = caches_of("b");
-        assert!(after.0 > b.0 && after.1 > b.1 && after.2 > b.2);
-    }
-
-    /// A fact decorated at read time is announced directly, for the projects
-    /// whose snapshot names the job, without a rebuild.
-    #[tokio::test(start_paused = true)]
-    async fn announce_where_names_only_the_matching_projects() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        *s.issue_jobs.lock().unwrap() = job_set(&["j"]);
-        s.issues.get("with-job").await.unwrap();
-        *s.issue_jobs.lock().unwrap() = job_set(&["other"]);
-        s.issues.get("without-job").await.unwrap();
-        s.announced.lock().unwrap().clear();
-
-        s.issues
-            .announce_where(|snapshot| snapshot.job_ids.contains("j"));
-
         assert_eq!(
-            *s.announced.lock().unwrap(),
-            vec!["issue_status:with-job".to_string()]
+            s.announcements(),
+            vec!["thread_status:a".to_string(), "issue_status:a".to_string()]
         );
-        assert_eq!(s.issues.rebuilds(), 2);
+        s.emit(serde_json::json!({"table": "team_sync", "action": "update"}));
+        assert_eq!(s.announcements().len(), 2);
     }
 }

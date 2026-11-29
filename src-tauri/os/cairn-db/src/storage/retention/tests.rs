@@ -195,6 +195,13 @@ async fn every_selection_and_delete_seeks() {
     assert_seeks(&db, ARC_CHAINS, 2, "idx_artifacts_output_job_version").await;
     assert_seeks(&db, ARC_SUPERSEDED, 4, "idx_artifacts_output_job_version").await;
     assert_seeks(&db, ARC_PINNED, 1, "idx_job_artifact_inputs_producer").await;
+    assert_seeks(
+        &db,
+        RESOLVED_NOTIFICATION_WALK,
+        2,
+        "idx_operator_notifications_prunable",
+    )
+    .await;
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -1706,6 +1713,63 @@ async fn only_aged_ad_hoc_command_profiles_are_evicted() {
             ["ad-hoc:fresh", "configured-check-key"]
         );
     }
+}
+
+/// A resolved notification entry goes once the center's seven-day view has
+/// passed it; an open entry, an owed debt and a recent resolution stay,
+/// however old the cause. A review closed by its writer is resolved like any
+/// other cause.
+#[tokio::test]
+async fn only_resolved_notifications_past_the_window_are_evicted() {
+    let (_temp, db) = private_db().await;
+    let old = NOW - 8 * DAY_S;
+    let recent = NOW - 6 * DAY_S;
+    for (source, cause_open, resolved_at, owed_until) in [
+        ("resolved-old", 0, Some(old), None),
+        ("resolved-recent", 0, Some(recent), None),
+        ("open-old", 1, None, None),
+        ("owed-old", 0, None, Some(old)),
+    ] {
+        db.execute(
+            "INSERT INTO operator_notifications
+                (kind, source_id, project_id, at, cause_open, resolved_at, owed_until)
+             VALUES ('question', ?1, 'p', ?2, ?3, ?4, ?5)",
+            (source.to_string(), old, cause_open, resolved_at, owed_until),
+        )
+        .await
+        .unwrap();
+    }
+    for (source, closed_at) in [("review-closed-old", old), ("review-closed-recent", recent)] {
+        db.execute(
+            "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open)
+             VALUES ('awaiting_review', ?1, 'p', ?2, 1)",
+            (source.to_string(), old),
+        )
+        .await
+        .unwrap();
+        db.write(move |conn| {
+            Box::pin(async move {
+                crate::stored_status::notifications::review_closed(conn, source, closed_at).await
+            })
+        })
+        .await
+        .unwrap();
+    }
+    let report = run(&db, UNBOUNDED, &[Eviction::ResolvedNotifications]).await;
+    assert_eq!(report.rules[0].rows, 2, "{report}");
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT source_id FROM operator_notifications ORDER BY source_id"
+        )
+        .await,
+        [
+            "open-old",
+            "owed-old",
+            "resolved-recent",
+            "review-closed-recent"
+        ]
+    );
 }
 
 #[tokio::test]

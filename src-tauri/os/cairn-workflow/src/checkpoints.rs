@@ -122,6 +122,18 @@ pub async fn confirm_latest_artifact_conn(
                 params![now, artifact.id.as_str()],
             )
             .await?;
+            let _ = cairn_db::stored_status::notifications::review_closed(
+                conn,
+                &artifact.id,
+                i64::from(now),
+            )
+            .await?;
+            let _ = cairn_db::stored_status::executions::artifact_confirmed(
+                conn,
+                &artifact.id,
+                artifact.confirmed,
+            )
+            .await?;
             artifact.confirmed = true;
             artifact.updated_at = now as i64;
             Ok(artifact)
@@ -133,6 +145,11 @@ pub async fn confirm_latest_artifact_conn(
                                         created_at, updated_at, confirmed)
                  VALUES (?1, ?2, 'checkpoint', 1, '{}', 1, ?3, ?3, 1)",
                 params![artifact_id.as_str(), job_id, now],
+            )
+            .await?;
+            let _ = cairn_db::stored_status::notifications::artifact_version_written(
+                conn,
+                &artifact_id,
             )
             .await?;
             Ok(Artifact {
@@ -207,6 +224,9 @@ pub async fn ensure_checkpoint_artifact_conn(
             params![artifact_id.as_str(), job_id, now],
         )
         .await?;
+        let _ =
+            cairn_db::stored_status::notifications::artifact_version_written(conn, &artifact_id)
+                .await?;
     }
     Ok(())
 }

@@ -823,6 +823,8 @@ fn reset_checkpoint_job_to_pending(runtime: &WorkflowRuntime, job_id: &str) -> R
                 // Delete the seeded checkpoint artifact so `artifact_present`
                 // resets and the projection falls through to Pending; the
                 // pending-scan then re-claims and re-runs the command.
+                let _ = cairn_db::stored_status::executions::job_artifacts_removing(conn, &job_id)
+                    .await?;
                 conn.execute(
                     "DELETE FROM artifacts WHERE job_id = ?1",
                     (job_id.as_str(),),
@@ -835,6 +837,12 @@ fn reset_checkpoint_job_to_pending(runtime: &WorkflowRuntime, job_id: &str) -> R
                     params![now, job_id.as_str()],
                 )
                 .await?;
+                {
+                    use cairn_db::stored_status::notifications as stored;
+                    // Its artifacts are gone, and with them any review they awaited.
+                    let _ = stored::reviews_closed_for_job(conn, &job_id, i64::from(now)).await?;
+                    let _ = stored::job_status_written(conn, &job_id, "pending").await?;
+                }
                 Ok(())
             })
         })

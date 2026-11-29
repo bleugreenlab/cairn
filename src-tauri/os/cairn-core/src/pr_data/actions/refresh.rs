@@ -239,6 +239,7 @@ async fn update_merge_request_github_cache(
                 ],
             )
             .await?;
+            let _ = cairn_db::stored_status::notifications::pr_row_summarized(conn, &mr_id).await?;
             Ok(())
         })
     })
@@ -1301,6 +1302,8 @@ async fn refresh_unbound_pr_for_job(
                     ],
                 )
                 .await?;
+                let _ =
+                    cairn_db::stored_status::notifications::pr_row_summarized(conn, &mr_id).await?;
                 Ok(())
             })
         })

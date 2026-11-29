@@ -478,6 +478,8 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                             )
                             .await?;
                             if changed > 0 {
+                                use cairn_db::stored_status::notifications as stored;
+                                let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
                                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                                     conn,
                                     &turn_id,
@@ -517,6 +519,8 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                             )
                             .await?;
                             if changed > 0 {
+                                use cairn_db::stored_status::notifications as stored;
+                                let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
                                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                                     conn,
                                     &turn_id,
@@ -6568,6 +6572,12 @@ fn mark_stale_active_turn_for_continue(
                     ],
                 )
                 .await?;
+                {
+                    use cairn_db::stored_status::notifications as stored;
+                    let _ =
+                        stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
+                            .await?;
+                }
                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                     conn,
                     &turn_id,

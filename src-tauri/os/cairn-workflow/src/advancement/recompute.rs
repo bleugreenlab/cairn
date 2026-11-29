@@ -559,6 +559,11 @@ pub async fn force_fail_job_turn_conn(
                 params![now, now, turn_id.as_str()],
             )
             .await?;
+            {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
+                    .await?;
+            }
             let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                 conn,
                 &turn_id,
@@ -604,6 +609,9 @@ pub async fn force_fail_job_turn_conn(
                 ],
             )
             .await?;
+            // The synthetic turn does not head the job, so it opens no failure
+            // of its own; as a later turn it resolves the earlier ones.
+            let _ = cairn_db::stored_status::notifications::turn_created(conn, job_id, now).await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
         }
     }
@@ -1291,6 +1299,9 @@ pub async fn write_job_status(
             .await?;
         }
     }
+    let _ =
+        cairn_db::stored_status::notifications::job_status_written(conn, job_id, &to.to_string())
+            .await?;
     if frees_capacity(from, to) {
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
     }

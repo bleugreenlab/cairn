@@ -533,13 +533,26 @@ async fn freeze_execution_conn(
         job_ids.push(row.text(0)?);
     }
 
-    let cancelled = conn
-        .execute(
+    drop(rows);
+    let mut rows = conn
+        .query(
             "UPDATE jobs SET status = 'cancelled', completed_at = ?1, updated_at = ?1
-              WHERE execution_id = ?2 AND status NOT IN ('complete', 'failed', 'cancelled')",
+              WHERE execution_id = ?2 AND status NOT IN ('complete', 'failed', 'cancelled')
+             RETURNING id",
             params![now, execution_id],
         )
         .await?;
+    let mut ended = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ended.push(row.text(0)?);
+    }
+    drop(rows);
+    let cancelled = ended.len();
+    for job_id in &ended {
+        let _ =
+            cairn_db::stored_status::notifications::job_status_written(conn, job_id, "cancelled")
+                .await?;
+    }
     // Ended jobs may free a fleet slot or a thread's open-children count.
     if cancelled > 0 {
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
@@ -574,6 +587,8 @@ async fn freeze_execution_conn(
     }
     drop(rows);
     for turn_id in &cancelled_turns {
+        use cairn_db::stored_status::notifications as stored;
+        let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
             conn,
             turn_id,

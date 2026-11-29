@@ -125,8 +125,11 @@ impl HoldSource for InitializationSource {
 
 /// Register the fleet's load failure with the notification center, not a second
 /// drain or notice store. Weak ownership avoids retaining the orchestrator.
+/// Called while the orchestrator is built, before anything can have read the
+/// center through it, so the registration itself announces nothing; the
+/// source announces each load it observes.
 pub(crate) fn register(orch: &Orchestrator) {
-    orch.register_hold_source(Arc::new(InitializationSource {
+    orch.hold_sources.register(Arc::new(InitializationSource {
         fleet: Arc::downgrade(&orch.fleet),
         config_dir: orch.config_dir.clone(),
         emitter: orch.services.emitter.clone(),

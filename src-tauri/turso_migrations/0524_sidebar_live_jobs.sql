@@ -1,0 +1,11 @@
+-- lineage: shared
+-- cairn/7687: the sidebar's thread and issue rows read only the jobs that are
+-- doing something they show, through this partial index. A job is in it
+-- while it awaits the operator (`open_questions`, `open_permissions`), while
+-- its current turn runs or its resume is owed (`head_turn`), or while its
+-- turn-end checks are in flight (`turn_end_attempt_state`). The predicate is
+-- `stored_status::jobs::SIDEBAR_LIVE_SQL`, verbatim, so the reads name it and
+-- a write to any of those columns moves the row in or out with no writer of
+-- its own. Every column is a stored fact written by its setter; nothing here
+-- is derived, so there is no backfill.
+CREATE INDEX idx_jobs_sidebar_live ON jobs(project_id, thread_id, execution_id) WHERE (open_questions > 0 OR open_permissions > 0 OR head_turn IN ('running', 'resume_owed') OR turn_end_attempt_state IN ('requested', 'claimed', 'runtime_started', 'deferred', 'submitted'));

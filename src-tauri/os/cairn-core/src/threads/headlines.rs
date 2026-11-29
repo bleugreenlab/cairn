@@ -275,6 +275,25 @@ pub async fn merged(
     project_id: &str,
     filter: &HeadlineFilter,
 ) -> Result<MergedHeadlines, String> {
+    merged_from(db, project_id, filter, StoreOpen::Any).await
+}
+
+/// Which thread stores a merged read may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreOpen {
+    /// Open any store, paying a first open's log replay if it comes to that.
+    Any,
+    /// Only stores this process already holds open. A store boot has not
+    /// warmed yet contributes no lines until it has.
+    Warm,
+}
+
+async fn merged_from(
+    db: &LocalDb,
+    project_id: &str,
+    filter: &HeadlineFilter,
+    open: StoreOpen,
+) -> Result<MergedHeadlines, String> {
     let threads: Vec<(String, String)> = db
         .query_all(
             "SELECT id, name FROM threads WHERE project_id = ?1 AND status = 'active' ORDER BY name",
@@ -301,7 +320,7 @@ pub async fn merged(
         .collect();
 
     let reads = threads.into_iter().map(|(thread_id, name)| async move {
-        let lines = live_lines(&thread_id).await;
+        let lines = live_lines(&thread_id, open).await;
         (thread_id, name, lines)
     });
     let mut lines = Vec::new();
@@ -381,7 +400,28 @@ pub async fn by_ref(
     project_id: &str,
     project_key: &str,
 ) -> Result<HashMap<String, HeadlineAbout>, String> {
-    let merged = merged(db, project_id, &HeadlineFilter::default()).await?;
+    by_ref_from(db, project_id, project_key, StoreOpen::Any).await
+}
+
+/// [`by_ref`] from the stores already open, for a read that must never pay a
+/// cold open: the notification center. Boot's warm-up announces the center
+/// once every store is open, so a list read before then is refetched with its
+/// lines.
+pub async fn by_ref_warm(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+) -> Result<HashMap<String, HeadlineAbout>, String> {
+    by_ref_from(db, project_id, project_key, StoreOpen::Warm).await
+}
+
+async fn by_ref_from(
+    db: &LocalDb,
+    project_id: &str,
+    project_key: &str,
+    open: StoreOpen,
+) -> Result<HashMap<String, HeadlineAbout>, String> {
+    let merged = merged_from(db, project_id, &HeadlineFilter::default(), open).await?;
     for error in &merged.errors {
         log::warn!("headlines for {project_key} missing a thread: {error}");
     }
@@ -416,28 +456,43 @@ pub async fn by_ref(
 pub async fn warm_stores(dbs: Vec<std::sync::Arc<LocalDb>>) {
     let started = std::time::Instant::now();
     let mut opened = 0usize;
+    let mut projects = std::collections::BTreeSet::new();
     for db in dbs {
-        let ids = match db
+        let threads = match db
             .query_all(
-                "SELECT id FROM threads WHERE status = 'active'",
+                "SELECT id, project_id FROM threads WHERE status = 'active'",
                 (),
-                |row| row.text(0),
+                |row| Ok((row.text(0)?, row.text(1)?)),
             )
             .await
         {
-            Ok(ids) => ids,
+            Ok(threads) => threads,
             Err(error) => {
                 log::warn!("headline store warm-up could not list threads: {error}");
                 continue;
             }
         };
-        for id in ids {
+        for (id, project_id) in threads {
             match super::db_store::open_existing(&id).await {
-                Ok(Some(_)) => opened += 1,
+                Ok(Some(_)) => {
+                    opened += 1;
+                    // Boot computes each thread's next expiry from its store,
+                    // which is the only record of it.
+                    rearm_thread(&id, &project_id).await;
+                    projects.insert(project_id);
+                }
                 Ok(None) => {}
                 Err(error) => log::warn!("headline store warm-up skipped thread {id}: {error}"),
             }
         }
+    }
+    // A notification read before this point attached lines only from the
+    // stores open then; now that every one is, its readers refetch.
+    for project_id in &projects {
+        crate::orchestrator::stored_status_announcements::announce(
+            cairn_db::stored_status::projection::OPERATOR_NOTIFICATIONS,
+            project_id,
+        );
     }
     log::info!(
         "thread stores warmed for headlines; stores={opened}; duration_ms={}",
@@ -445,11 +500,91 @@ pub async fn warm_stores(dbs: Vec<std::sync::Arc<LocalDb>>) {
     );
 }
 
+/// Each thread's earliest live headline `until`, unix seconds, with its
+/// project: when that line expires with no write to say so, the project's
+/// headlines are announced so an open screen drops it. This is a schedule
+/// derived from the stores, never a record of headlines: boot recomputes it
+/// from the warmed stores and every headline write recomputes its thread's,
+/// so a crash between a store's commit and its re-arm costs at most a late
+/// drop that the read's own `until > now` filter already hides.
+static NEXT_EXPIRY: std::sync::Mutex<std::collections::BTreeMap<String, (String, i64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn next_expiry() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, (String, i64)>>
+{
+    NEXT_EXPIRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Recompute `thread_id`'s earliest live `until` from its store, and wake the
+/// gate sweep, whose sleep bound carries it.
+pub(crate) async fn rearm_thread(thread_id: &str, project_id: &str) {
+    let earliest = match super::db_store::open_existing(thread_id).await {
+        Ok(Some(store)) => store
+            .query_opt_text(format!("SELECT MIN(until) FROM headlines WHERE {LIVE}"), ())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|until| chrono::DateTime::parse_from_rfc3339(&until).ok())
+            .map(|until| until.timestamp()),
+        _ => None,
+    };
+    {
+        let mut armed = next_expiry();
+        match earliest {
+            Some(at) => {
+                armed.insert(thread_id.to_string(), (project_id.to_string(), at));
+            }
+            None => {
+                armed.remove(thread_id);
+            }
+        }
+    }
+    crate::execution::gates::sweep::notify_gate_evidence_changed();
+}
+
+/// The soonest headline expiry after `now`, which the gate sweep's sleep
+/// bound includes.
+pub(crate) fn next_expiry_after(now: i64) -> Option<i64> {
+    next_expiry()
+        .values()
+        .map(|(_, at)| *at)
+        .filter(|at| *at > now)
+        .min()
+}
+
+/// Announce every project whose earliest live line has expired by `now`, then
+/// re-arm those threads from their stores. Run by each gate sweep pass.
+pub(crate) async fn announce_expired(now: i64) {
+    let due: Vec<(String, String)> = next_expiry()
+        .iter()
+        .filter(|(_, (_, at))| *at <= now)
+        .map(|(thread, (project, _))| (thread.clone(), project.clone()))
+        .collect();
+    let projects: std::collections::BTreeSet<&str> =
+        due.iter().map(|(_, project)| project.as_str()).collect();
+    for project_id in projects {
+        crate::orchestrator::stored_status_announcements::announce(
+            HEADLINES_PROJECTION,
+            project_id,
+        );
+    }
+    for (thread_id, project_id) in &due {
+        rearm_thread(thread_id, project_id).await;
+    }
+}
+
 type LiveRow = (i64, String, String, String, String);
 
-/// One thread's live lines, or nothing if it has no store yet.
-async fn live_lines(thread_id: &str) -> Result<Vec<LiveRow>, String> {
-    let Some(store) = super::db_store::open_existing(thread_id).await? else {
+/// One thread's live lines, or nothing if it has no store yet (or, reading
+/// only warm stores, none open yet).
+async fn live_lines(thread_id: &str, open: StoreOpen) -> Result<Vec<LiveRow>, String> {
+    let store = match open {
+        StoreOpen::Any => super::db_store::open_existing(thread_id).await?,
+        StoreOpen::Warm => super::db_store::open_cached(thread_id).await,
+    };
+    let Some(store) = store else {
         return Ok(Vec::new());
     };
     store

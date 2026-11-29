@@ -537,12 +537,21 @@ pub(crate) async fn replace_gates_observed(
                     cairn_db::turso::params![execution_id.as_str()],
                 )
                 .await?;
-                let issue_id = crate::storage::query_opt_text_conn(
-                    conn,
-                    "SELECT issue_id FROM executions WHERE id = ?1",
-                    cairn_db::turso::params![execution_id.as_str()],
-                )
-                .await?;
+                let (issue_id, project_id) = {
+                    use crate::storage::RowExt;
+                    let mut rows = conn
+                        .query(
+                            "SELECT e.issue_id, i.project_id
+                               FROM executions e LEFT JOIN issues i ON i.id = e.issue_id
+                              WHERE e.id = ?1",
+                            cairn_db::turso::params![execution_id.as_str()],
+                        )
+                        .await?;
+                    match rows.next().await? {
+                        Some(row) => (row.opt_text(0)?, row.opt_text(1)?),
+                        None => (None, None),
+                    }
+                };
                 if let Some(issue_id) = issue_id.as_deref() {
                     refuse_cycles_conn(
                         conn,
@@ -579,6 +588,24 @@ pub(crate) async fn replace_gates_observed(
                         store::record_outcome_conn(conn, &gate_id, "satisfied", Some(now)).await?;
                     }
                 }
+                // Held is checked above, so the patch leaves it waiting on
+                // its new gates, or, with none left, not gated at all —
+                // whether or not the release below may start it.
+                let _ = if gates.is_empty() {
+                    cairn_db::stored_status::executions::set_ungated(
+                        conn,
+                        &execution_id,
+                        project_id.as_deref(),
+                    )
+                    .await?
+                } else {
+                    cairn_db::stored_status::executions::set_held(
+                        conn,
+                        &execution_id,
+                        project_id.as_deref(),
+                    )
+                    .await?
+                };
                 if gates.is_empty() {
                     return super::sweep::release_conn(
                         conn,

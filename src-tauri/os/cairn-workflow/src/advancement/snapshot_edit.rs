@@ -266,6 +266,8 @@ pub async fn cancel_job_conn(
         params![now, job_id],
     )
     .await?;
+    let _ = cairn_db::stored_status::notifications::job_status_written(conn, job_id, "cancelled")
+        .await?;
     // An ended job may free a fleet slot or a thread's open-children count.
     conn.on_commit(cairn_db::admission_hint::evidence_changed);
     close_job_sessions_conn(conn, job_id, reason, now).await?;

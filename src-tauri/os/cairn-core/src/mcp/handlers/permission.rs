@@ -477,6 +477,13 @@ pub(crate) async fn await_permission_decision(
                     ],
                 )
                 .await?;
+                let _ = cairn_db::stored_status::notifications::permission_filed(
+                    conn,
+                    &request_id,
+                    job_id.as_deref(),
+                    i64::from(now),
+                )
+                .await?;
 
                 // The permission row is now the durable owner of this exact tool
                 // call. Retire an outer run-batch wait in the same transaction so
@@ -868,6 +875,12 @@ pub(crate) async fn withdraw_permission_request(
                 if changed == 0 {
                     return Ok(Withdrawal::NotPending);
                 }
+                let _ = cairn_db::stored_status::notifications::permission_closed(
+                    conn,
+                    &request_id,
+                    i64::from(now),
+                )
+                .await?;
                 let restored_outer_wait =
                     super::durable_suspend::reclaim_from_inner_wait(conn, &run_id, &tool_use_id)
                         .await?;
@@ -3588,6 +3601,12 @@ async fn record_permission_response_with(
                         == 0
                 };
                 if !duplicate {
+                    let _ = cairn_db::stored_status::notifications::permission_closed(
+                        conn,
+                        &request_id,
+                        i64::from(responded_at),
+                    )
+                    .await?;
                     if let Some((execution_id, snapshot_json)) = snapshot_write.as_ref() {
                         conn.execute(
                             "UPDATE executions SET snapshot = ?1 WHERE id = ?2",

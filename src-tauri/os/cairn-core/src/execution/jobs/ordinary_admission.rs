@@ -1287,12 +1287,19 @@ fn terminalize_failed_start(
                 let run_id = run_id.clone();
                 Box::pin(async move {
                     if !held {
-                        conn.execute(
+                        let failed = conn.execute(
                             "UPDATE turns SET state='failed', failure_reason=?1, ended_at=?2, updated_at=?2
                              WHERE id=?3 AND run_id=?4 AND
                              (state IN ('pending','running') OR (state='cancelled' AND end_reason='launch_refused'))",
                             cairn_db::turso::params![error.as_str(), now, turn_id.as_str(), run_id.as_str()],
                         ).await?;
+                        if failed > 0 {
+                            // A refusal's cancel rewritten to a failure: its
+                            // questions wait again, and the failure is the
+                            // operator's, no hold having taken it.
+                            use cairn_db::stored_status::notifications as stored;
+                            let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
+                        }
                         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                             conn,
                             &turn_id,
@@ -1718,7 +1725,7 @@ fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Re
                         if changed == 0 {
                             return Ok(false);
                         }
-                        conn.execute(
+                        let cancelled = conn.execute(
                             // Every turn the launch would have started: pending, or
                             // a retry reserved on this run (`TURN_AWAITS_LAUNCH_SQL`).
                             "UPDATE turns SET state='cancelled', end_reason=?3, ended_at=?4, updated_at=?4 WHERE id=?1 AND run_id=?2 AND (state='pending' OR (state='running' AND start_reason='retry'))",
@@ -1730,6 +1737,10 @@ fn settle_unlaunched_run(orch: &Orchestrator, run_id: &str, turn_id: &str) -> Re
                             ],
                         )
                         .await?;
+                        if cancelled > 0 {
+                            use cairn_db::stored_status::notifications as stored;
+                            let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
+                        }
                         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                             conn,
                             &turn_id,

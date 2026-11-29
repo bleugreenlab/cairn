@@ -33,18 +33,23 @@ pub(super) fn apply_turn_outcome(
     outcome: TurnState,
     end_reason: Option<TurnEndReason>,
 ) -> Result<(), String> {
-    let change = settle_turn_outcome(orch, turn_id, outcome, end_reason)?;
+    let change = settle_turn_outcome(orch, turn_id, outcome, end_reason, FailureOwner::Operator)?;
     let _ = orch.services.emitter.emit("db-change", change);
     Ok(())
 }
 
+pub(crate) use cairn_db::stored_status::notifications::FailureOwner;
+
 /// Settle without publishing: an ownership handoff publishes only after releasing
 /// launch authority, so notification callbacks cannot reenter the launch lock.
+/// `failure_owner` says who answers a failure this writes: the operator, or an
+/// automatic retry the caller claims next.
 pub(super) fn settle_turn_outcome(
     orch: &Orchestrator,
     turn_id: &str,
     outcome: TurnState,
     end_reason: Option<TurnEndReason>,
+    failure_owner: FailureOwner,
 ) -> Result<serde_json::Value, String> {
     if !matches!(
         outcome,
@@ -152,6 +157,12 @@ pub(super) fn settle_turn_outcome(
                         ),
                     )
                     .await?;
+                    let _ = cairn_db::stored_status::notifications::turn_state_written(
+                        conn,
+                        &turn_id,
+                        failure_owner,
+                    )
+                    .await?;
                     let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                         conn,
                         &turn_id,
@@ -171,12 +182,12 @@ pub(super) fn settle_turn_outcome(
     Ok(change)
 }
 
-pub(super) fn interrupt_turn(
+pub(crate) fn interrupt_turn(
     orch: &Orchestrator,
     turn_id: &str,
     end_reason: Option<TurnEndReason>,
 ) -> Result<(), String> {
-    let change = settle_turn_interruption(orch, turn_id, end_reason)?;
+    let change = settle_turn_interruption(orch, turn_id, end_reason, FailureOwner::Operator)?;
     let _ = orch.services.emitter.emit("db-change", change);
     Ok(())
 }
@@ -185,6 +196,7 @@ pub(super) fn settle_turn_interruption(
     orch: &Orchestrator,
     turn_id: &str,
     end_reason: Option<TurnEndReason>,
+    failure_owner: FailureOwner,
 ) -> Result<serde_json::Value, String> {
     let turn_id = turn_id.to_string();
     let end_reason = end_reason.map(|reason| reason.to_string());
@@ -258,6 +270,20 @@ pub(super) fn settle_turn_interruption(
                          updated_at = ?2
                      WHERE id = ?3",
                         (end_reason.as_deref(), now, turn_id.as_str()),
+                    )
+                    .await?;
+                    // A crash or provider failure the unowned-running sweep
+                    // will continue is owed, not yet the operator's.
+                    let failure_owner = match failure_owner {
+                        FailureOwner::Operator => {
+                            super::unowned_running::failure_owner_at_write(conn, &turn_id).await?
+                        }
+                        owed => owed,
+                    };
+                    let _ = cairn_db::stored_status::notifications::turn_state_written(
+                        conn,
+                        &turn_id,
+                        failure_owner,
                     )
                     .await?;
                     let _ = cairn_db::stored_status::jobs::set_head_turn_at(

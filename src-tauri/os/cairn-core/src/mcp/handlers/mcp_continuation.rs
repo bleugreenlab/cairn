@@ -319,6 +319,14 @@ pub(crate) async fn record_and_claim_answer_conn(
     if changed == 0 {
         return Ok(Some(AnswerClaim::AlreadyConsumed { wait_id }));
     }
+    // `answered_at` here is in milliseconds; the entry's resolution is in
+    // seconds, like every other entry's.
+    let _ = cairn_db::stored_status::notifications::question_closed(
+        conn,
+        prompt_id,
+        now_ms.div_euclid(1000),
+    )
+    .await?;
     Ok(Some(AnswerClaim::Claimed {
         wait_id,
         answer: mcp_input_value(&stored),
@@ -854,7 +862,7 @@ mod tests {
     async fn db() -> LocalDb {
         let db = LocalDb::open(":memory:").await.unwrap();
         db.exclusive(|conn| Box::pin(async move {
-            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER);").await?;
+            conn.execute_batch("CREATE TABLE agent_waits(id TEXT PRIMARY KEY,job_id TEXT,state TEXT NOT NULL,condition_json TEXT NOT NULL,deadline_ms INTEGER,created_at INTEGER DEFAULT 0,kind TEXT,due_at_ms INTEGER,next_poll_at_ms INTEGER,pending_prompt_id TEXT); CREATE TABLE prompts(id TEXT PRIMARY KEY,response TEXT,answered_at INTEGER,mcp_wait_id TEXT REFERENCES agent_waits(id),mcp_consumed_at INTEGER,withdrawn_at INTEGER); CREATE TABLE operator_notifications(kind TEXT NOT NULL,source_id TEXT NOT NULL,project_id TEXT NOT NULL,job_id TEXT,cause_open INTEGER NOT NULL,resolved_at INTEGER,on_current_turn INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,source_id));").await?;
             Ok(())
         })).await.unwrap();
         db
@@ -970,6 +978,11 @@ mod tests {
                     (),
                 )
                 .await?;
+                conn.execute(
+                    "INSERT INTO operator_notifications(kind,source_id,project_id,cause_open) VALUES('question','owned','p',1)",
+                    (),
+                )
+                .await?;
                 Ok(())
             })
         })
@@ -1006,6 +1019,17 @@ mod tests {
             .unwrap();
         assert_eq!(stored, yes.to_stored());
         assert_eq!(mcp_input_value(&stored), serde_json::json!("yes"));
+        // The claim closes the question's entry, resolved in seconds.
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT cause_open || ':' || resolved_at FROM operator_notifications WHERE source_id='owned'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("0:0")
+        );
         assert_eq!(
             mcp_input_value(&json_answer.to_stored()),
             serde_json::json!({"approval": true})

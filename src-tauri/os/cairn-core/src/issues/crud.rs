@@ -23,6 +23,28 @@ const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status,
     merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
     appearance_snapshot_json";
 
+/// [`ISSUE_COLUMNS`] with `description` read as NULL, in the same positions
+/// so one row decoder serves both. The list never carries a description
+/// (cairn's are 24 MB together); an issue's own read does.
+const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progress,
+    attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
+    merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
+    appearance_snapshot_json";
+
+/// The project an issue belongs to, for announcing a stored change to that
+/// project's readers. An issue's project never changes.
+pub(crate) async fn issue_project_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> DbResult<Option<String>> {
+    crate::storage::query_opt_text_conn(
+        conn,
+        "SELECT project_id FROM issues WHERE id = ?1",
+        params![issue_id],
+    )
+    .await
+}
+
 fn db_internal(message: impl Into<String>) -> DbError {
     DbError::internal(message.into())
 }
@@ -275,18 +297,48 @@ async fn hydrate_issue_relations_with_observer(
         .map(|issue| issue.id.clone())
         .collect::<Vec<_>>();
     observe_query(RelationQuery::Labels);
-    let mut labels = attach::list_labels_for_issues(conn, &issue_ids).await?;
+    let labels = attach::list_labels_for_issues(conn, &issue_ids).await?;
     observe_query(RelationQuery::HeldExecutions);
-    let mut gated =
+    let gated =
         crate::execution::gates::census::gated_executions_for_issues_conn(conn, &issue_ids).await?;
+    attach_relations(issues, labels, gated);
+    Ok(())
+}
 
+/// [`hydrate_issue_relations`] for every issue of one project: the labels and
+/// the census rows (the project's stored gate standings) are each one
+/// project-scoped statement whatever the project's size, rather than a probe
+/// over its issue ids.
+async fn hydrate_project_issues(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    issues: &mut [Issue],
+) -> DbResult<()> {
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let labels = attach::list_labels_for_project_issues(conn, project_id).await?;
+    let gated =
+        crate::execution::gates::census::gated_executions_for_project_conn(conn, project_id)
+            .await?;
+    attach_relations(issues, labels, gated);
+    Ok(())
+}
+
+fn attach_relations(
+    issues: &mut [Issue],
+    mut labels: std::collections::HashMap<String, Vec<Label>>,
+    mut gated: std::collections::HashMap<
+        String,
+        crate::execution::gates::census::IssueGatedExecutions,
+    >,
+) {
     for issue in issues {
         let gated = gated.remove(&issue.id).unwrap_or_default();
         issue.held_executions = gated.held;
         issue.wont_start_executions = gated.wont_start;
         issue.labels = labels.remove(&issue.id).unwrap_or_default();
     }
-    Ok(())
 }
 
 async fn load_optional_conn(
@@ -621,13 +673,18 @@ pub async fn get_by_number(
     .map_err(CairnError::from)
 }
 
+/// Every issue of one project, newest first, without descriptions (each reads
+/// as empty; an issue's own read carries it). Three statements plus one per
+/// [`cairn_db::sql::IN_LIST_CHUNK`] gated executions: the issue rows, their
+/// labels, and the project's stored gate standings with those executions'
+/// gates. Nothing is derived here, so there is nothing to cache in front of it.
 pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Issue>, CairnError> {
     let project_id = project_id.to_string();
     db.read(|conn| {
         let project_id = project_id.clone();
         Box::pin(async move {
             let sql = format!(
-                "SELECT {ISSUE_COLUMNS}
+                "SELECT {LIST_COLUMNS}
                  FROM issues
                  WHERE project_id = ?1
                  ORDER BY number DESC"
@@ -637,7 +694,8 @@ pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Issue>, CairnErr
             while let Some(row) = rows.next().await? {
                 issues.push(issue_from_row(&row)?);
             }
-            hydrate_issue_relations(conn, &mut issues).await?;
+            drop(rows);
+            hydrate_project_issues(conn, &project_id, &mut issues).await?;
             Ok(issues)
         })
     })
@@ -645,68 +703,107 @@ pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Issue>, CairnErr
     .map_err(CairnError::from)
 }
 
-/// One project's issue list, encoded once when it is published.
-///
-/// The encoding is the expensive part to repeat: on a production clone cairn's
-/// 5,309 issues are 19.5 MB of JSON and take ~0.7 s to serialize, so a snapshot
-/// that held rows would still pay that on every read. Readers hand these bytes
-/// to the wire as they are.
-#[derive(Clone)]
-pub struct EncodedIssueList(Arc<serde_json::value::RawValue>);
+/// One issue as the list carries it on the wire: every field of [`Issue`]
+/// except `description`. The exhaustive destructuring in [`From`] is what
+/// keeps the two in step: a field added to `Issue` fails to compile here
+/// until the list decides whether it carries it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueListRow<'a> {
+    id: &'a str,
+    project_id: &'a str,
+    number: i32,
+    title: &'a str,
+    status: &'a IssueStatus,
+    progress: &'a IssueProgress,
+    attention: &'a IssueAttention,
+    priority: i32,
+    completed_at: Option<i64>,
+    dismissed_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+    author: &'a Option<PrincipalRef>,
+    author_display: &'a Option<cairn_common::identity::display::PrincipalDisplay>,
+    backend_override: &'a Option<String>,
+    merged_at: Option<i64>,
+    closed_at: Option<i64>,
+    held_executions: &'a [crate::models::HeldExecution],
+    wont_start_executions: &'a [crate::models::HeldExecution],
+    parent_issue_id: &'a Option<String>,
+    parent_thread_id: &'a Option<String>,
+    labels: &'a [Label],
+}
 
-impl PartialEq for EncodedIssueList {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.get() == other.0.get()
+impl<'a> From<&'a Issue> for IssueListRow<'a> {
+    fn from(issue: &'a Issue) -> Self {
+        let Issue {
+            id,
+            project_id,
+            number,
+            title,
+            description: _,
+            status,
+            progress,
+            attention,
+            priority,
+            completed_at,
+            dismissed_at,
+            created_at,
+            updated_at,
+            author,
+            author_display,
+            backend_override,
+            merged_at,
+            closed_at,
+            held_executions,
+            wont_start_executions,
+            parent_issue_id,
+            parent_thread_id,
+            labels,
+        } = issue;
+        Self {
+            id,
+            project_id,
+            number: *number,
+            title,
+            status,
+            progress,
+            attention,
+            priority: *priority,
+            completed_at: *completed_at,
+            dismissed_at: *dismissed_at,
+            created_at: *created_at,
+            updated_at: *updated_at,
+            author,
+            author_display,
+            backend_override,
+            merged_at: *merged_at,
+            closed_at: *closed_at,
+            held_executions,
+            wont_start_executions,
+            parent_issue_id,
+            parent_thread_id,
+            labels,
+        }
     }
 }
 
-impl EncodedIssueList {
-    pub fn json(&self) -> Arc<serde_json::value::RawValue> {
-        self.0.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_json(json: &str) -> Self {
-        Self(Arc::from(
-            serde_json::value::RawValue::from_string(json.to_string()).unwrap(),
-        ))
-    }
-}
-
-/// The published issue list for one project, from the orchestrator's cadenced
-/// cache: a repeat read with nothing changed executes no SQL and encodes
-/// nothing. See [`crate::orchestrator::generation_cache::CadencedCache`].
-pub async fn published_issue_list(
-    orch: &crate::orchestrator::Orchestrator,
-    project_id: &str,
-) -> Result<EncodedIssueList, CairnError> {
-    orch.issue_list_cache
-        .get(project_id)
-        .await
-        .map_err(CairnError::Internal)
-}
-
-/// Rebuild one project's issue list, author displays resolved, and encode it:
-/// the issue list cache's rebuild.
-pub(crate) async fn rebuild_issue_list(
+/// One project's issue list, author displays resolved, encoded for the wire.
+/// Read straight from stored rows on every request: the frontend refetches it
+/// on the project's `issues`, `issue_labels`, `labels` and `execution_gates`
+/// frames and on the `issue_list` announcement a stored gate standing or
+/// issue status change makes on commit.
+pub async fn list_for_wire(
     dbs: &crate::db::DbState,
     project_id: &str,
-    _observer: &crate::execution::jobs::liveness::WorkObserver,
-) -> Result<EncodedIssueList, String> {
-    let db = crate::projects::crud::owning_db(dbs, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut issues = list(&db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
+) -> Result<Arc<serde_json::value::RawValue>, CairnError> {
+    let db = crate::projects::crud::owning_db(dbs, project_id).await?;
+    let mut issues = list(&db, project_id).await?;
     crate::identity::display::resolve_author_displays(&dbs.local, &mut issues).await;
-    // Encoding a large project's list is most of a second of pure CPU; keep it
-    // off the async workers that answer everything else.
-    let encoded = tokio::task::spawn_blocking(move || serde_json::value::to_raw_value(&issues))
-        .await
-        .map_err(|error| format!("the issue list encoder stopped: {error}"))?
-        .map_err(|error| format!("failed to encode the issue list: {error}"))?;
-    Ok(EncodedIssueList(Arc::from(encoded)))
+    let rows: Vec<IssueListRow<'_>> = issues.iter().map(IssueListRow::from).collect();
+    serde_json::value::to_raw_value(&rows)
+        .map(Arc::from)
+        .map_err(|error| CairnError::Internal(format!("failed to encode the issue list: {error}")))
 }
 
 pub async fn update(
@@ -846,7 +943,7 @@ pub async fn resolve(
             };
             drop(prior);
 
-            match resolution {
+            let resolved = match resolution {
                 Resolution::Merged => {
                     conn.execute(
                         "UPDATE issues
@@ -855,7 +952,7 @@ pub async fn resolve(
                          WHERE id = ?4 AND status IS NOT 'merged'",
                         params![now, now, now, id.as_str()],
                     )
-                    .await?;
+                    .await?
                 }
                 Resolution::Closed => {
                     conn.execute(
@@ -865,9 +962,31 @@ pub async fn resolve(
                          WHERE id = ?4 AND status IS NOT 'closed'",
                         params![now, now, now, id.as_str()],
                     )
-                    .await?;
+                    .await?
                 }
+            };
+            // Resolved now, every entry under the issue reads resolved by it.
+            if resolved > 0 {
+                let _ =
+                    cairn_db::stored_status::notifications::issue_resolution(conn, &id, Some(now))
+                        .await?;
             }
+            // Resolved, none of the issue's gated executions will start.
+            let project_id = issue_project_conn(conn, &id).await?;
+            let _ = cairn_db::stored_status::executions::set_issue_resolved(
+                conn,
+                &id,
+                project_id.as_deref(),
+                match resolution {
+                    Resolution::Merged => {
+                        cairn_db::stored_status::executions::IssueResolution::Merged
+                    }
+                    Resolution::Closed => {
+                        cairn_db::stored_status::executions::IssueResolution::Closed
+                    }
+                },
+            )
+            .await?;
             // Settlement of what the issue's jobs hold is owed from this
             // commit on, until a pass leaves nothing pending.
             crate::execution::resolution_cleanups::record_issue(conn, &id, resolution).await?;
@@ -1002,8 +1121,19 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
                 params![now, id.as_str()],
             )
             .await?;
+            // Reopened, its resolution no longer ends its gated executions.
+            let project_id = issue_project_conn(conn, &id).await?;
+            let _ = cairn_db::stored_status::executions::set_issue_reopened(
+                conn,
+                &id,
+                project_id.as_deref(),
+            )
+            .await?;
             crate::transitions::outcome::recompute_issue_status_after_unresolve_conn(conn, &id)
                 .await?;
+            // Reopened, its entries are its own again.
+            let _ =
+                cairn_db::stored_status::notifications::issue_resolution(conn, &id, None).await?;
             // A reopened issue's work is never a settlement retry's to stop.
             // Its cancelled turns' unanswered calls stay owed.
             crate::execution::resolution_cleanups::clear_issue_any(conn, &id).await?;
@@ -1667,6 +1797,82 @@ mod tests {
         assert_eq!(one.held_executions[0].seq, Some(2));
         assert_eq!(one.held_executions[0].census.summary, HELD_SUMMARY);
         assert!(two.held_executions.is_empty());
+    }
+
+    /// The list read derives nothing: whatever the project's size it runs
+    /// the issue rows, their labels, the stored gate standings and those
+    /// executions' gates. The census it replaced ran a census statement per
+    /// 500 issue ids, and a gate statement for each of those that found a
+    /// gated row, on top of the first two.
+    #[tokio::test]
+    async fn a_list_read_runs_only_its_stored_reads() {
+        use crate::execution::gates::census::{oracle, test_support::hold_execution};
+        let db = crate::storage::migrated_test_db("issue-list-statements.db").await;
+        let mut script = String::from(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);",
+        );
+        for number in 1..=1_200 {
+            script.push_str(&format!(
+                "INSERT INTO issues(id, project_id, number, title, description, status, progress, attention, created_at, updated_at)
+                   VALUES('i{number}', 'p', {number}, 'Issue {number}', 'A long description', 'backlog', 'backlog', 'none', 1, 1);"
+            ));
+        }
+        script.push_str(
+            "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES('e3', 'r', 'i3', 'p', 'held', 1, 1), ('e900', 'r', 'i900', 'p', 'held', 1, 1);",
+        );
+        db.execute_script(&script).await.unwrap();
+        hold_execution(&db, "e3").await;
+        hold_execution(&db, "e900").await;
+
+        let before = db.read_statement_count();
+        let issues = list(&db, "p").await.unwrap();
+        let after = db.read_statement_count();
+        assert_eq!(issues.len(), 1_200);
+        assert_eq!(after - before, 4, "issues, labels, standings, gates");
+        let held: Vec<&str> = issues
+            .iter()
+            .filter(|issue| !issue.held_executions.is_empty())
+            .map(|issue| issue.id.as_str())
+            .collect();
+        assert_eq!(held, vec!["i900", "i3"]);
+        assert!(issues.iter().all(|issue| issue.description.is_empty()));
+
+        let ids: Vec<String> = issues.iter().map(|issue| issue.id.clone()).collect();
+        let before = db.read_statement_count();
+        db.read(move |conn| {
+            let ids = ids.clone();
+            Box::pin(async move { oracle::gated_executions_for_issues_conn(conn, &ids).await })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.read_statement_count() - before,
+            5,
+            "the derivation: three census statements and two gate statements"
+        );
+    }
+
+    /// The list carries every field an issue's own read does except its
+    /// description, under the same wire names.
+    #[tokio::test]
+    async fn a_list_row_is_the_issue_without_its_description() {
+        let db = seeded_relation_db().await;
+        db.execute(
+            "UPDATE issues SET description = 'Body' WHERE id = 'i-one'",
+            (),
+        )
+        .await
+        .unwrap();
+        let issue = get(&db, "i-one").await.unwrap().unwrap();
+        assert_eq!(issue.description, "Body");
+        let mut expected = serde_json::to_value(&issue).unwrap();
+        expected.as_object_mut().unwrap().remove("description");
+        assert_eq!(
+            serde_json::to_value(IssueListRow::from(&issue)).unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]

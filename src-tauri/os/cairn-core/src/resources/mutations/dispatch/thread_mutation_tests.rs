@@ -78,7 +78,11 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     apply_dry_run(&orch, &patch(serde_json::json!({ "name": "preview" })))
         .await
         .unwrap();
-    assert!(emitter.events_named("db-change").is_empty());
+    assert!(
+        emitter.events_named("db-change").is_empty(),
+        "{:?}",
+        emitter.events_named("db-change")
+    );
 
     apply(&orch, &patch(serde_json::json!({ "name": "north-star" })))
         .await
@@ -158,7 +162,11 @@ async fn thread_creation_resource_refuses_model_keys_without_persisting() {
                 .unwrap(),
             Some(0)
         );
-        assert!(emitter.events_named("db-change").is_empty());
+        assert!(
+            emitter.events_named("db-change").is_empty(),
+            "{:?}",
+            emitter.events_named("db-change")
+        );
     }
 }
 

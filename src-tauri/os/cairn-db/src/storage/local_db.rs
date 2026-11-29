@@ -864,6 +864,9 @@ pub struct LocalDb {
     history_catalog_present: AtomicBool,
     /// Monotonic for this handle: eviction must raise this after committing.
     history_evicted: AtomicBool,
+    /// Where this database's committed stored-status announcements go; see
+    /// [`crate::stored_status::AnnouncementRoute`].
+    announcements: Arc<crate::stored_status::AnnouncementRoute>,
 }
 
 impl std::fmt::Debug for LocalDb {
@@ -951,6 +954,7 @@ impl LocalDb {
             history_source_override: Mutex::new(None),
             history_catalog_present: AtomicBool::new(false),
             history_evicted: AtomicBool::new(false),
+            announcements: Arc::default(),
         };
         if let Some(lineage) = lineage {
             db.refuse_newer_store(lineage).await?;
@@ -1079,6 +1083,7 @@ impl LocalDb {
             history_source_override: Mutex::new(None),
             history_catalog_present: AtomicBool::new(false),
             history_evicted: AtomicBool::new(false),
+            announcements: Arc::default(),
         };
         db.configure().await?;
         db.initialize_history_capability().await?;
@@ -1142,10 +1147,17 @@ impl LocalDb {
             history_source_override: Mutex::new(None),
             history_catalog_present: AtomicBool::new(false),
             history_evicted: AtomicBool::new(false),
+            announcements: Arc::default(),
         };
         db.configure().await?;
         db.initialize_history_capability().await?;
         Ok(db)
+    }
+
+    /// Where this database's committed stored-status announcements go. The
+    /// host that owns the database routes it to its own emitter.
+    pub fn announcements(&self) -> &crate::stored_status::AnnouncementRoute {
+        &self.announcements
     }
 
     /// Whether this handle is backed by a Turso Sync replica (vs a local file).
@@ -1584,7 +1596,12 @@ impl LocalDb {
                 .await;
             let conn = self.open_connection().await?;
             holder.arm(conn.clone());
-            Ok(TrackedConnection::new(conn, slot))
+            Ok(TrackedConnection::new(
+                conn,
+                slot,
+                self.is_synced(),
+                self.announcements.clone(),
+            ))
         })
     }
 
@@ -1671,7 +1688,12 @@ impl LocalDb {
         } else {
             conn.set_query_timeout(Duration::ZERO)?;
         }
-        Ok(TrackedConnection::new(conn, slot))
+        Ok(TrackedConnection::new(
+            conn,
+            slot,
+            self.is_synced(),
+            self.announcements.clone(),
+        ))
     }
 
     /// How long a whole pooled read may stay open before it is dropped.
@@ -3209,15 +3231,51 @@ pub struct TrackedConnection {
     conn: Connection,
     slot: ConnectionSlot,
     commit_callbacks: std::sync::Mutex<Vec<fn()>>,
+    commit_announcements: std::sync::Mutex<Vec<(&'static str, String)>>,
+    synced: bool,
+    route: Arc<crate::stored_status::AnnouncementRoute>,
+}
+
+/// What a transaction scheduled for its commit: in-memory hints, and the
+/// stored-status projections it changed, by project.
+struct CommitHints {
+    callbacks: Vec<fn()>,
+    announcements: Vec<(&'static str, String)>,
+}
+
+impl CommitHints {
+    fn fire(self, route: &crate::stored_status::AnnouncementRoute) {
+        for callback in self.callbacks {
+            callback();
+        }
+        for (projection, project_id) in self.announcements {
+            route.deliver(projection, &project_id);
+        }
+    }
 }
 
 impl TrackedConnection {
-    pub(super) fn new(conn: Connection, slot: ConnectionSlot) -> Self {
+    pub(super) fn new(
+        conn: Connection,
+        slot: ConnectionSlot,
+        synced: bool,
+        route: Arc<crate::stored_status::AnnouncementRoute>,
+    ) -> Self {
         Self {
             conn,
             slot,
             commit_callbacks: std::sync::Mutex::new(Vec::new()),
+            commit_announcements: std::sync::Mutex::new(Vec::new()),
+            synced,
+            route,
         }
+    }
+
+    /// Whether this connection is to a Turso Sync replica (a team project's
+    /// database) rather than this install's private one. Private-only tables,
+    /// such as the operator's thread read positions, exist only on the latter.
+    pub fn is_synced_replica(&self) -> bool {
+        self.synced
     }
 
     /// Schedule an in-memory hint after this `LocalDb::write`/`exclusive`
@@ -3227,8 +3285,24 @@ impl TrackedConnection {
         self.commit_callbacks.lock().unwrap().push(callback);
     }
 
-    fn take_commit_callbacks(&self) -> Vec<fn()> {
-        std::mem::take(&mut *self.commit_callbacks.lock().unwrap())
+    /// Announce, once this transaction commits, that `projection`'s stored
+    /// answer for `project_id` changed. Discarded exactly as [`Self::on_commit`]
+    /// callbacks are; repeats within one transaction are delivered once.
+    pub fn announce_on_commit(&self, projection: &'static str, project_id: &str) {
+        let mut pending = self.commit_announcements.lock().unwrap();
+        if !pending
+            .iter()
+            .any(|(name, id)| *name == projection && id == project_id)
+        {
+            pending.push((projection, project_id.to_string()));
+        }
+    }
+
+    fn take_commit_callbacks(&self) -> CommitHints {
+        CommitHints {
+            callbacks: std::mem::take(&mut *self.commit_callbacks.lock().unwrap()),
+            announcements: std::mem::take(&mut *self.commit_announcements.lock().unwrap()),
+        }
     }
 
     /// [`Connection::query`], recording the statement first. The statement
@@ -4136,9 +4210,7 @@ async fn run_tx<T>(
     match f(conn).await {
         Ok(value) => match end_tx(conn, "COMMIT").await {
             Ok(()) => {
-                for callback in conn.take_commit_callbacks() {
-                    callback();
-                }
+                conn.take_commit_callbacks().fire(&conn.route);
                 TxAttempt {
                     result: Ok(value),
                     reusable: true,
@@ -5265,6 +5337,7 @@ mod tests {
             history_source_override: Mutex::new(None),
             history_catalog_present: AtomicBool::new(false),
             history_evicted: AtomicBool::new(false),
+            announcements: Arc::default(),
         };
         db.configure().await?;
         MigrationRunner::new(TEST_SCHEMA.to_vec()).run(&db).await?;

@@ -46,8 +46,11 @@ pub(crate) use backend_turn::{
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
 pub(crate) use child_stall::{render_stall_push_body, sweep_stalled_children};
 pub(crate) use child_unresumed::{render_unresumed_push_body, sweep_unresumed_children};
+#[cfg(test)]
+pub(crate) use common::interrupt_turn;
 pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
+pub(crate) use common::FailureOwner;
 pub(crate) use finalize::{
     current_session_closed, finalize_owned_completion, finalize_run_for_operator_compact,
     finalize_run_for_recovery, interrupt_run_for_provider_depletion, memory_review_turn_ended,
@@ -69,6 +72,8 @@ pub use review_push::{
     create_review_push_for_pr_open, evaluate_review_readiness, rearm_one_bounded_failed_review,
     rearm_review_checks_on_startup,
 };
+#[cfg(test)]
+pub(crate) use stop::cancel_open_input_and_live_turns_for_job;
 pub use stop::displace_execution;
 pub(crate) use stop::finish_resolution_response;
 #[cfg(test)]
@@ -101,6 +106,8 @@ pub(crate) use unanswered_calls::{
     USER_STOP_REASON,
 };
 pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
+#[cfg(test)]
+pub(crate) use unowned_running::{sweep_unowned_running_in, UNOWNED_OWED_SECS};
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
 pub(crate) use watchdog_recovery::sweep_stranded_watchdog_jobs;
 pub(crate) use watchdog_recovery::{

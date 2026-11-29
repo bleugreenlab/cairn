@@ -376,33 +376,11 @@ mod tests {
     /// Unscoped emits on a projection input that are genuine multi-row sweeps:
     /// each can have moved any project, so invalidating every project's
     /// snapshot is the honest answer. `(path under src-tauri, table, why)`.
-    const UNSCOPED_SWEEPS: &[(&str, &str, &str)] = &[
-        (
-            "os/cairn-session/src/runs/queries.rs",
-            "runs",
-            "reconcile_stale_runs settles stale runs of every project at startup",
-        ),
-        (
-            "os/cairn-session/src/runs/queries.rs",
-            "turns",
-            "reconcile_stale_runs settles orphaned turns of every project at startup",
-        ),
-        (
-            "os/cairn-core/src/resources/mutations/labels.rs",
-            "issue_labels",
-            "a workspace label's links can sit in any project",
-        ),
-        (
-            "os/cairn-core/src/resources/mutations/labels.rs",
-            "issues",
-            "deleting a workspace label changes issues in any project",
-        ),
-        (
-            "cairn-transport/src/routes/invoke/sync_commands/records.rs",
-            "issue_labels",
-            "deleting a workspace label unlinks it from issues in any project",
-        ),
-    ];
+    const UNSCOPED_SWEEPS: &[(&str, &str, &str)] = &[(
+        "os/cairn-core/src/resources/mutations/labels.rs",
+        "issues",
+        "deleting a workspace label changes issues in any project",
+    )];
 
     /// The files that ARE the scoped builders.
     const BUILDER_FILES: &[&str] = &["os/cairn-db/src/changes.rs", "os/cairn-core/src/notify.rs"];

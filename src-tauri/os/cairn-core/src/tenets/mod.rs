@@ -358,9 +358,8 @@ pub async fn answer_and_wake(
         verdict,
     )
     .await?;
-    // The operator just answered and is looking at the badge the answer clears,
-    // so the thread rollup rebuilds now rather than after the cadence floor.
-    orch.acknowledge_thread_status(project_id, "tenet-answered");
+    // The answer's own transaction announced the thread rollup it cleared
+    // (`stored_status::notifications::tenet_closed`).
     if let Some(session) = answered.wake.as_deref() {
         if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
             orch,

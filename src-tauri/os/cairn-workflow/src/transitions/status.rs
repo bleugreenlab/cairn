@@ -112,6 +112,12 @@ pub async fn transition_job_readiness(
                     )
                     .await?;
                 }
+                let _ = cairn_db::stored_status::notifications::job_status_written(
+                    conn,
+                    &job_id,
+                    &target.to_string(),
+                )
+                .await?;
 
                 let effective_issue_id = if let Some(execution_id) = execution_id.as_deref() {
                     if target == JobStatus::Running {

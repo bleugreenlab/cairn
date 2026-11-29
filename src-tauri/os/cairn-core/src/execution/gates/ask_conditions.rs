@@ -345,6 +345,8 @@ pub async fn defer(
                     ],
                 )
                 .await?;
+                let _ = cairn_db::stored_status::notifications::review_deferred(conn, &ask_id, &id)
+                    .await?;
                 crate::storage::query_opt_text_conn(
                     conn,
                     "SELECT project_id FROM jobs WHERE id = ?1",
@@ -739,14 +741,47 @@ async fn latch(
 ) -> Result<bool, String> {
     // A cleared condition owes nothing, so it is delivered as it latches.
     let delivered = (kind == "cleared").then_some(now);
-    db.execute(
-        "UPDATE ask_conditions
-            SET fired_at = ?1, fired_kind = ?2, fired_reason = ?3, delivered_at = ?4
-          WHERE id = ?5 AND fired_at IS NULL",
-        params![now, kind, reason, delivered, id],
-    )
+    let id = id.to_string();
+    let reason = reason.to_string();
+    db.write(|conn| {
+        let id = id.clone();
+        let reason = reason.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "UPDATE ask_conditions
+                        SET fired_at = ?1, fired_kind = ?2, fired_reason = ?3, delivered_at = ?4
+                      WHERE id = ?5 AND fired_at IS NULL
+                     RETURNING ask_kind, ask_id,
+                               (SELECT a.created_at FROM artifacts a WHERE a.id = ask_conditions.ask_id)",
+                    params![now, kind, reason.as_str(), delivered, id.as_str()],
+                )
+                .await?;
+            let latched = match rows.next().await? {
+                Some(row) => Some((row.text(0)?, row.text(1)?, row.opt_i64(2)?)),
+                None => None,
+            };
+            drop(rows);
+            let Some((ask_kind, ask_id, written_at)) = latched else {
+                return Ok(false);
+            };
+            // A fired deferral leaves its review waiting undeferred again; one
+            // whose cause came true or could not resurfaces it.
+            if let (ASK_KIND_ARTIFACT, Some(written_at)) = (ask_kind.as_str(), written_at) {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::review_deferral_fired(
+                    conn,
+                    &ask_id,
+                    &id,
+                    matches!(kind, "satisfied" | "foreclosed"),
+                    stored::review_stale_at(written_at),
+                )
+                .await?;
+            }
+            Ok(true)
+        })
+    })
     .await
-    .map(|changed| changed > 0)
     .map_err(|error| format!("failed to latch ask condition: {error}"))
 }
 

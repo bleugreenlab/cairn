@@ -314,6 +314,12 @@ async fn changed_many(
         )
         .await?;
     }
+    let destinations: Vec<String> = records
+        .values()
+        .flat_map(|r| r.requesters.iter())
+        .map(|c| c.wake_destination.clone())
+        .collect();
+    announce_thread_destinations(conn, &destinations).await?;
     if wake {
         let mut destinations: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
             BTreeMap::new();
@@ -359,6 +365,45 @@ async fn changed_many(
     }
     Ok(())
 }
+/// A thread's sidebar row counts the open request cohorts routed to it, so a
+/// transition announces the thread rollup of every project a destination
+/// thread (`cairn://p/KEY/NAME`) belongs to. Destinations that are not a
+/// thread, or name no project this database holds, announce nothing.
+async fn announce_thread_destinations(
+    conn: &TrackedConnection,
+    destinations: &[String],
+) -> DbResult<()> {
+    let keys: std::collections::BTreeSet<String> = destinations
+        .iter()
+        .filter_map(|destination| {
+            let rest = destination.strip_prefix("cairn://p/")?;
+            let (key, name) = rest.split_once('/')?;
+            let is_thread = !key.is_empty()
+                && !name.is_empty()
+                && !name.contains('/')
+                && !name.chars().all(|c| c.is_ascii_digit());
+            is_thread.then(|| key.to_ascii_lowercase())
+        })
+        .collect();
+    for key in keys {
+        let mut rows = conn
+            .query(
+                "SELECT id FROM projects WHERE lower(key) = ?1",
+                params![key.as_str()],
+            )
+            .await?;
+        let mut projects = Vec::new();
+        while let Some(row) = rows.next().await? {
+            projects.push(row.text(0)?);
+        }
+        drop(rows);
+        for project_id in projects {
+            conn.announce_on_commit(crate::stored_status::projection::THREAD_STATUS, &project_id);
+        }
+    }
+    Ok(())
+}
+
 /// Recomputes each member's state and the cohort's open target from its
 /// active, unsatisfied contributions.
 async fn recompute(conn: &TrackedConnection, cohort: &str, now: i64) -> DbResult<()> {

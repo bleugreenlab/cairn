@@ -71,6 +71,7 @@ pub(crate) async fn delete_counted_events(
     let mut removed_events = BTreeMap::<String, i64>::new();
     let mut removed_vibes = Vec::new();
     for id in &ids {
+        let _ = cairn_db::stored_status::threads::thread_event_deleting(conn, id).await?;
         let Some(snapshot) = snapshot_event(conn, id).await? else {
             continue;
         };
@@ -150,6 +151,15 @@ pub(crate) async fn delete_owned_jobs(
     let jobs = format!("SELECT id FROM jobs WHERE {column} = ?1");
     let runs = owner.runs(&jobs);
 
+    let mut rows = conn.query(&jobs, params![owner_id]).await?;
+    let mut job_ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        job_ids.push(row.text(0)?);
+    }
+    drop(rows);
+    for job_id in &job_ids {
+        let _ = cairn_db::stored_status::notifications::job_deleted(conn, job_id).await?;
+    }
     conn.execute(
         &format!(
             "UPDATE jobs SET current_session_id = NULL, current_turn_id = NULL,

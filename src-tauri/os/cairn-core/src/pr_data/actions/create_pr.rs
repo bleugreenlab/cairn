@@ -30,6 +30,7 @@ async fn update_merge_request_title_body(
                 params![title.as_str(), body.as_deref(), now, mr_id.as_str()],
             )
             .await?;
+            let _ = cairn_db::stored_status::notifications::pr_row_summarized(conn, &mr_id).await?;
             Ok(())
         })
     })

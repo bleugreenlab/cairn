@@ -119,17 +119,47 @@ pub(crate) async fn list_labels_for_issues(
     let issue_ids_json = serde_json::to_string(issue_ids).map_err(|error| {
         crate::storage::DbError::internal(format!("failed to serialize issue ids: {error}"))
     })?;
-    let mut rows = conn
-        .query(
-            "SELECT il.issue_id,
-                    l.id, l.workspace_id, l.name, l.color, l.created_at, l.updated_at
-             FROM issue_labels il
-             JOIN labels l ON l.id = il.label_id
-             WHERE il.issue_id IN (SELECT value FROM json_each(?1))
-             ORDER BY il.issue_id ASC, LOWER(l.name) ASC",
-            params![issue_ids_json],
-        )
-        .await?;
+    labels_by_issue(
+        conn,
+        "SELECT il.issue_id,
+                l.id, l.workspace_id, l.name, l.color, l.created_at, l.updated_at
+         FROM issue_labels il
+         JOIN labels l ON l.id = il.label_id
+         WHERE il.issue_id IN (SELECT value FROM json_each(?1))
+         ORDER BY il.issue_id ASC, LOWER(l.name) ASC",
+        params![issue_ids_json],
+    )
+    .await
+}
+
+/// Every issue of `project_id`'s labels: the project's issues by
+/// `idx_issues_project_id`, each one's attachments by `issue_labels`' primary
+/// key, each label by its own. A whole project's id list through `json_each`
+/// costs several times this.
+const PROJECT_ISSUE_LABELS_SQL: &str = "SELECT il.issue_id,
+        l.id, l.workspace_id, l.name, l.color, l.created_at, l.updated_at
+   FROM issues i
+   JOIN issue_labels il ON il.issue_id = i.id
+   JOIN labels l ON l.id = il.label_id
+  WHERE i.project_id = ?1
+  ORDER BY il.issue_id ASC, LOWER(l.name) ASC";
+
+/// [`list_labels_for_issues`] for every issue of one project.
+pub(crate) async fn list_labels_for_project_issues(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+) -> DbResult<HashMap<String, Vec<Label>>> {
+    labels_by_issue(conn, PROJECT_ISSUE_LABELS_SQL, params![project_id]).await
+}
+
+/// Run a statement selecting an issue id followed by the label columns, and
+/// group its labels by issue in the statement's order.
+async fn labels_by_issue(
+    conn: &crate::storage::TrackedConnection,
+    sql: &str,
+    params: impl cairn_db::turso::IntoParams,
+) -> DbResult<HashMap<String, Vec<Label>>> {
+    let mut rows = conn.query(sql, params).await?;
     let mut labels = HashMap::<String, Vec<Label>>::new();
     while let Some(row) = rows.next().await? {
         let issue_id = row.text(0)?;
@@ -402,6 +432,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The project-scoped read groups exactly what the id-list read does for
+    /// that project's issues, leaves other projects' out, and seeks indexes.
+    #[tokio::test]
+    async fn a_projects_labels_are_read_by_index_as_the_id_list_reads_them() {
+        let db = test_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                seed_issue(conn, "i-one", 1).await;
+                seed_issue(conn, "i-two", 2).await;
+                seed_issue(conn, "i-bare", 3).await;
+                conn.execute(
+                    "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+                     VALUES ('p-other', 'default', 'Other', 'OTH', '/tmp/oth', 1, 1)",
+                    (),
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, created_at, updated_at)
+                     VALUES ('i-other', 'p-other', 1, 'Issue', '', 'backlog', 'backlog', 'none', 0, 1, 1)",
+                    (),
+                )
+                .await?;
+                let refs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+                replace_issue_labels(conn, "i-one", &refs(&["UI", "bug"]), 3).await.unwrap();
+                replace_issue_labels(conn, "i-two", &refs(&["Bug"]), 3).await.unwrap();
+                replace_issue_labels(conn, "i-other", &refs(&["UI"]), 3).await.unwrap();
+
+                let project = list_labels_for_project_issues(conn, "p-labels").await?;
+                let ids = refs(&["i-one", "i-two", "i-bare"]);
+                assert_eq!(project, list_labels_for_issues(conn, &ids).await?);
+                let names = |issue: &str| {
+                    project[issue].iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+                };
+                assert_eq!(names("i-one"), ["bug", "UI"]);
+                assert_eq!(names("i-two"), ["bug"]);
+                assert!(!project.contains_key("i-other"));
+                assert!(!project.contains_key("i-bare"));
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {PROJECT_ISSUE_LABELS_SQL}"),
+                params!["p-labels"],
+                |row| row.text(3),
+            )
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("USING INDEX idx_issues_project_id"), "{plan}");
+        assert!(
+            plan.contains("USING COVERING INDEX sqlite_autoindex_issue_labels_1"),
+            "{plan}"
+        );
     }
 
     #[tokio::test]

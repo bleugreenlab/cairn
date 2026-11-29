@@ -349,44 +349,19 @@ async fn job_thread_id_conn(
 /// holds the derived value nothing is written, so `threads.updated_at` (the
 /// thread's "moved" ordering) reports a real change rather than when the
 /// projection last ran.
+///
+/// A question counts only on its job's current turn, as the sidebar counts it
+/// (`jobs.open_questions`): a prompt a cancelled or superseded turn left
+/// unanswered does not hold its thread at `needs_input`. The definition lives
+/// with the stored facts it reads, in `cairn_db::stored_status::threads`.
 pub async fn recompute_thread_attention_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
 ) -> DbResult<()> {
-    let attention = if count(
+    let _ = cairn_db::stored_status::threads::write_thread_attention(
         conn,
-        "SELECT COUNT(*) FROM prompts p JOIN runs r ON p.run_id = r.id JOIN jobs j ON r.job_id = j.id WHERE j.thread_id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL",
         thread_id,
-    )
-    .await? > 0
-    {
-        IssueAttention::NeedsInput
-    } else if count(
-        conn,
-        "SELECT COUNT(*) FROM permission_requests pr JOIN runs r ON pr.run_id = r.id JOIN jobs j ON r.job_id = j.id WHERE j.thread_id = ?1 AND pr.status = 'pending'",
-        thread_id,
-    )
-    .await? > 0
-    {
-        IssueAttention::NeedsAuthorization
-    } else if count(
-        conn,
-        "SELECT COUNT(*) FROM jobs WHERE thread_id = ?1 AND status = 'blocked'",
-        thread_id,
-    )
-    .await? > 0
-    {
-        IssueAttention::NeedsApproval
-    } else {
-        IssueAttention::None
-    };
-    conn.execute(
-        "UPDATE threads SET attention = ?1, updated_at = ?2 WHERE id = ?3 AND attention != ?1",
-        params![
-            attention.to_string(),
-            chrono::Utc::now().timestamp(),
-            thread_id
-        ],
+        chrono::Utc::now().timestamp(),
     )
     .await?;
     Ok(())
@@ -444,7 +419,7 @@ async fn recompute_issue_status_with_reopen_conn(
 
     let progress_text = progress.to_string();
     let attention_text = attention.to_string();
-    let stored = stored_projection(conn, issue_id).await?;
+    let (stored, project_id) = stored_projection(conn, issue_id).await?;
     let changed = match &stored {
         Some((stored_status, stored_progress, stored_attention)) => {
             stored_status != status
@@ -466,6 +441,19 @@ async fn recompute_issue_status_with_reopen_conn(
         && stored
             .as_ref()
             .is_some_and(|(status, _, _)| status == "failed");
+    // Every branch below writes the issue row the project's issue list reads.
+    let writes = reopened_failure
+        || changed
+        || (matches!(progress, IssueProgress::Complete | IssueProgress::Failed)
+            && issue_completed_at(conn, issue_id).await?.is_none());
+    if writes {
+        if let Some(project_id) = project_id.as_deref() {
+            use cairn_db::stored_status::projection;
+            conn.announce_on_commit(projection::ISSUE_LIST, project_id);
+            // The sidebar's issue rows are the live (active and waiting) ones.
+            conn.announce_on_commit(projection::ISSUE_STATUS, project_id);
+        }
+    }
     if reopened_failure {
         // A delayed retry can revive failed work without explicit unresolve.
         // Advance identity with the status write so repeated projections cannot
@@ -524,6 +512,20 @@ async fn recompute_issue_status_with_reopen_conn(
         )
         .await?;
     }
+    // The projection that moves the issue into or out of merged or closed
+    // resolves or reopens its notification entries.
+    let resolves = |status: &str| matches!(status, "merged" | "closed");
+    let was_resolved = stored
+        .as_ref()
+        .is_some_and(|(stored_status, _, _)| resolves(stored_status));
+    if writes && resolves(status) != was_resolved {
+        let _ = cairn_db::stored_status::notifications::issue_resolution(
+            conn,
+            issue_id,
+            resolves(status).then_some(now),
+        )
+        .await?;
+    }
     Ok(StatusWrite {
         changed,
         became_terminal: is_terminal && !was_terminal,
@@ -536,23 +538,26 @@ async fn recompute_issue_status_with_reopen_conn(
 /// the write would be a no-op, and that is a question about the stored bytes. A
 /// value the model cannot parse must read as "different" so the projection
 /// repairs it.
+/// The issue's stored `(status, progress, attention)`, and its project.
 async fn stored_projection(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
-) -> DbResult<Option<(String, String, String)>> {
+) -> DbResult<(Option<(String, String, String)>, Option<String>)> {
     let mut rows = conn
         .query(
-            "SELECT status, progress, attention FROM issues WHERE id = ?1",
+            "SELECT status, progress, attention, project_id FROM issues WHERE id = ?1",
             (issue_id,),
         )
         .await?;
     let Some(row) = rows.next().await? else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    match (row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?) {
-        (Some(status), Some(progress), Some(attention)) => Ok(Some((status, progress, attention))),
-        _ => Ok(None),
-    }
+    let project_id = row.opt_text(3)?;
+    let stored = match (row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?) {
+        (Some(status), Some(progress), Some(attention)) => Some((status, progress, attention)),
+        _ => None,
+    };
+    Ok((stored, project_id))
 }
 
 async fn issue_progress_attention(
@@ -1056,34 +1061,65 @@ mod tests {
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','proj','/tmp/p',1,1);
              INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('th','p','topic','active','none',1,1);
              INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,node_name,created_at,updated_at) VALUES('j','th','p','idle','thread','thread',1,1);
-             INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r','j','p','live',1,1);"
+             INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r','j','p','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('t1','s','r','j',1,'yielded','initial',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('t2','s','r','j',2,'running','user_message',2,2);
+             UPDATE jobs SET current_turn_id = 't1' WHERE id = 'j';"
         ).await.unwrap();
-        db.write(|conn| Box::pin(async move { recompute_thread_attention_conn(conn, "th").await }))
-            .await
-            .unwrap();
-        assert_eq!(
+        let attention = || async {
             db.query_opt_text("SELECT attention FROM threads WHERE id='th'", ())
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("none")
-        );
-        db.execute(
-            "INSERT INTO prompts(id,run_id,questions,created_at) VALUES('q','r','[]',1)",
-            (),
-        )
+        };
+        db.write(|conn| Box::pin(async move { recompute_thread_attention_conn(conn, "th").await }))
+            .await
+            .unwrap();
+        assert_eq!(attention().await.as_deref(), Some("none"));
+
+        // A question on the job's current turn, through the writer that asks it.
+        db.write(|conn| {
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO prompts(id,run_id,job_id,turn_id,questions,created_at) VALUES('q','r','j','t1','[]',1)",
+                    (),
+                )
+                .await?;
+                let cause = cairn_db::stored_status::notifications::Cause {
+                    source_id: "q",
+                    project_id: "p",
+                    job_id: Some("j"),
+                    turn_id: Some("t1"),
+                    issue_id: None,
+                    at: 1,
+                };
+                let _ =
+                    cairn_db::stored_status::notifications::question_asked(conn, &cause, true, false)
+                        .await?;
+                Ok(())
+            })
+        })
         .await
         .unwrap();
-        db.write(|conn| Box::pin(async move { recompute_thread_attention_conn(conn, "th").await }))
-            .await
-            .unwrap();
-        assert_eq!(
-            db.query_opt_text("SELECT attention FROM threads WHERE id='th'", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("needs_input")
-        );
+        assert_eq!(attention().await.as_deref(), Some("needs_input"));
+
+        // The turn moves on with the question unanswered: a prompt a superseded
+        // turn left behind does not hold its thread at needs_input.
+        db.write(|conn| {
+            Box::pin(async move {
+                conn.execute("UPDATE jobs SET current_turn_id = 't2' WHERE id = 'j'", ())
+                    .await?;
+                let _ = cairn_db::stored_status::notifications::current_turn_moved(
+                    conn,
+                    "j",
+                    Some("t2"),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attention().await.as_deref(), Some("none"));
     }
 
     async fn thread_attention_and_updated_at(db: &LocalDb) -> (String, i64) {
@@ -1116,6 +1152,24 @@ mod tests {
              INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r','j','p','live',1,1);
              INSERT INTO permission_requests(id,run_id,tool_use_id,tool_name,tool_input,status,created_at) VALUES('pr','r','t','read','{}','pending',1);"
         ).await.unwrap();
+        // The request's filing, as its writer records it.
+        db.write(|conn| {
+            Box::pin(async move {
+                let cause = cairn_db::stored_status::notifications::Cause {
+                    source_id: "pr",
+                    project_id: "p",
+                    job_id: Some("j"),
+                    turn_id: None,
+                    issue_id: None,
+                    at: 1,
+                };
+                let _ = cairn_db::stored_status::notifications::permission_requested(conn, &cause)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
 
         recompute_thread(&db).await;
         assert_eq!(
@@ -1123,10 +1177,18 @@ mod tests {
             "needs_authorization"
         );
 
-        db.execute(
-            "UPDATE permission_requests SET status='allowed' WHERE id='pr'",
-            (),
-        )
+        db.write(|conn| {
+            Box::pin(async move {
+                conn.execute(
+                    "UPDATE permission_requests SET status='allowed' WHERE id='pr'",
+                    (),
+                )
+                .await?;
+                let _ = cairn_db::stored_status::notifications::permission_closed(conn, "pr", 2)
+                    .await?;
+                Ok(())
+            })
+        })
         .await
         .unwrap();
         recompute_thread(&db).await;

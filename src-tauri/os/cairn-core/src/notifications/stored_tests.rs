@@ -1,0 +1,1245 @@
+//! The stored notification center against the derivation it replaced
+//! ([`super::oracle`]): each production writer, driven for real on a seeded
+//! database, must leave `operator_notifications` (read by
+//! [`super::read_project`]) saying exactly what the oracle derives from the
+//! source rows, and must keep each job's input counters equal to the count of
+//! its rows.
+
+use super::*;
+use crate::db::DbState;
+use crate::orchestrator::Orchestrator;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
+use cairn_db::stored_status::notifications as stored;
+use std::sync::Arc;
+
+const SEED: &str = "
+    INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+      VALUES ('p', 'default', 'P', 'prj', '/tmp/prj', 1, 1);
+    INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+      VALUES ('t-design', 'p', 'design', 'active', 'none', 1, 1);
+    INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+      VALUES ('i', 'p', 7, 'T', 'active', 1, 1);
+    INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+      VALUES ('e', 'planbuild', 'i', 'p', 'running', 1, 1);
+    INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, current_session_id,
+                      created_at, updated_at, uri_segment)
+      VALUES ('j', 'e', 'i', 'p', 'Builder', 'running', 's', 1, 1, 'builder');
+    INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+      VALUES ('s', 'j', 'claude', 'open', 1, 1, 1);
+    INSERT INTO runs (id, job_id, project_id, issue_id, session_id, status, created_at, updated_at)
+      VALUES ('r', 'j', 'p', 'i', 's', 'live', 1, 1);
+    INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+      VALUES ('t1', 's', 'r', 'j', 1, 'running', 'initial', 1, 1);
+    UPDATE jobs SET current_turn_id = 't1' WHERE id = 'j';";
+
+fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
+    let root = tempfile::tempdir().unwrap().keep();
+    let state = Arc::new(DbState::new(
+        db,
+        Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+    ));
+    Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build()
+}
+
+async fn seeded(name: &str) -> (Arc<LocalDb>, Orchestrator) {
+    let db = Arc::new(migrated_test_db(name).await);
+    db.execute_script(SEED).await.unwrap();
+    // A raw insert is not a writer: give the seeded job the stored facts its
+    // rows imply, as the migration's backfill would.
+    cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
+        .await
+        .unwrap();
+    // The derivation windows a failure by its turn's creation; the store by
+    // its resolution. A turn created now is inside both.
+    db.execute(
+        "UPDATE turns SET created_at = ?1, updated_at = ?1 WHERE id = 't1'",
+        (chrono::Utc::now().timestamp() - 5,),
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db.clone());
+    orch.process_state.set_current_turn_id("r", Some("t1"));
+    (db, orch)
+}
+
+/// What an entry shows, compared field by field.
+type Shown = (
+    String,
+    NotificationKind,
+    NotificationState,
+    Option<i64>,
+    String,
+    String,
+    Option<NotificationAction>,
+    bool,
+);
+
+fn shown(entries: Vec<OperatorNotification>) -> Vec<Shown> {
+    let mut shown: Vec<Shown> = entries
+        .into_iter()
+        .map(|e| {
+            (
+                e.key,
+                e.kind,
+                e.state,
+                e.state_at,
+                e.summary,
+                e.source_uri,
+                e.action,
+                e.stale,
+            )
+        })
+        .collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    shown
+}
+
+/// Stored equals derived, and every job's counters equal their rows, and the
+/// sidebar rows read from them equal the old read-time derivation.
+async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
+    crate::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(db, "p", step).await;
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(db, "p", step).await;
+    // The oracle reads an issue's resolution time from `issues.updated_at`; the
+    // store records the real one (`merged_at` / `closed_at`). They are equal
+    // when the resolve writes them, but any later write to the issue row (an
+    // ask or answer re-deriving its attention) moves `updated_at` on, and when
+    // that lands in a later wall-clock second the two disagree by one second.
+    // Put the oracle's proxy back on the real resolution time so the
+    // comparison still checks every other field exactly.
+    db.execute(
+        "UPDATE issues SET updated_at = COALESCE(merged_at, closed_at, updated_at)
+          WHERE status IN ('merged', 'closed')",
+        (),
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().timestamp() + 1;
+    let holds = HoldRegistry::default();
+    let dismissals = HashMap::new();
+    let read = read_project(db, db, &holds, "p", NotificationView::All, now, &dismissals)
+        .await
+        .unwrap();
+    let derived = super::oracle::derive_snapshot(db, db, &holds, "p", now, &dismissals)
+        .await
+        .unwrap();
+    let (read, derived) = (shown(read), shown(derived));
+    if read != derived {
+        let rows = db
+            .query_all(
+                "SELECT kind || ':' || source_id || ' open=' || cause_open || ' live=' || job_live
+                        || ' cur=' || on_current_turn || ' bg=' || background
+                        || ' resolved=' || COALESCE(resolved_at, '-')
+                        || ' issue=' || COALESCE(issue_resolved_at, '-')
+                   FROM operator_notifications",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        let issue = db
+            .query_opt_text(
+                "SELECT status || ' ' || COALESCE(merged_at, '-') || ' ' || updated_at FROM issues WHERE id = 'i'",
+                (),
+            )
+            .await
+            .unwrap();
+        let differing: Vec<_> = read
+            .iter()
+            .map(Some)
+            .chain(std::iter::repeat(None))
+            .zip(derived.iter().map(Some).chain(std::iter::repeat(None)))
+            .take(read.len().max(derived.len()))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| format!("stored {a:?}\n derived {b:?}"))
+            .collect();
+        panic!("after {step}:\n differing {differing:#?}\n stored  {read:#?}\n derived {derived:#?}\n rows {rows:#?}\n issue {issue:?}");
+    }
+    let counters = db
+        .query_all(
+            "SELECT j.id, j.open_questions, j.open_permissions,
+                    (SELECT COUNT(*) FROM operator_notifications n
+                      WHERE n.job_id = j.id AND n.kind = 'question'
+                        AND n.cause_open = 1 AND n.on_current_turn = 1),
+                    (SELECT COUNT(*) FROM operator_notifications n
+                      WHERE n.job_id = j.id AND n.kind = 'permission' AND n.cause_open = 1),
+                    (SELECT COUNT(*) FROM prompts p WHERE p.job_id = j.id AND p.turn_id = j.current_turn_id
+                        AND p.response IS NULL AND p.withdrawn_at IS NULL),
+                    (SELECT COUNT(*) FROM permission_requests pr JOIN runs r ON r.id = pr.run_id
+                      WHERE COALESCE(pr.job_id, r.job_id) = j.id AND pr.status = 'pending')
+               FROM jobs j",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    [row.i64(1)?, row.i64(2)?, row.i64(3)?, row.i64(4)?, row.i64(5)?, row.i64(6)?],
+                ))
+            },
+        )
+        .await
+        .unwrap();
+    for (job, [questions, permissions, question_rows, permission_rows, prompts, requests]) in
+        counters
+    {
+        assert!(questions >= 0 && permissions >= 0, "{job} after {step}");
+        assert_eq!(
+            questions, question_rows,
+            "{job} open_questions after {step}"
+        );
+        assert_eq!(
+            questions, prompts,
+            "{job} open_questions vs prompts after {step}"
+        );
+        assert_eq!(
+            permissions, permission_rows,
+            "{job} open_permissions after {step}"
+        );
+        assert_eq!(
+            permissions, requests,
+            "{job} open_permissions vs requests after {step}"
+        );
+    }
+}
+
+fn request() -> crate::mcp::types::McpCallbackRequest {
+    serde_json::from_value(serde_json::json!({
+        "cwd": "/tmp/prj", "run_id": "r", "tool": "write", "payload": {}
+    }))
+    .unwrap()
+}
+
+fn payload(question: &str) -> crate::mcp::types::AskUserPayload {
+    serde_json::from_value(serde_json::json!({
+        "questions": [{"question": question, "options": [], "multiSelect": false}]
+    }))
+    .unwrap()
+}
+
+async fn newest_prompt(db: &LocalDb, background: bool) -> String {
+    db.query_opt_text(
+        "SELECT id FROM prompts WHERE background = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (i64::from(background),),
+    )
+    .await
+    .unwrap()
+    .expect("the ask stored its prompt")
+}
+
+async fn ask_background(orch: &Orchestrator) -> String {
+    let _ = crate::mcp::handlers::planning::ask_questions(
+        orch,
+        &request(),
+        payload("Background?"),
+        true,
+        None,
+    )
+    .await;
+    newest_prompt(&orch.db.local, true).await
+}
+
+/// A blocking ask commits its prompt and yields its turn before it waits for
+/// the answer; the test takes the committed state and drops the waiter.
+async fn ask_blocking(orch: &Orchestrator) -> Option<String> {
+    let before: i64 = orch
+        .db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM prompts WHERE background = 0",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    // The ask waits for its answer once its prompt commits; the timeout drops
+    // that wait.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        crate::mcp::handlers::planning::ask_questions(
+            orch,
+            &request(),
+            payload("Blocking?"),
+            false,
+            Some("tool-use"),
+        ),
+    )
+    .await;
+    let after: i64 = orch
+        .db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM prompts WHERE background = 0",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    if after > before {
+        Some(newest_prompt(&orch.db.local, false).await)
+    } else {
+        None
+    }
+}
+
+async fn answer(orch: &Orchestrator, prompt_id: &str) {
+    let _ = crate::mcp::handlers::planning::answer_prompt_payload(
+        orch,
+        prompt_id,
+        &serde_json::json!({"answer": "yes"}),
+        crate::turns::queries::ResolutionProvenance::new(
+            cairn_common::identity::AppearanceTransport::ResourcePatch,
+            Some("cairn://p/prj/7/1/reviewer".into()),
+        ),
+    )
+    .await;
+}
+
+async fn withdraw(db: &LocalDb, prompt_id: &str) {
+    let prompt_id = prompt_id.to_string();
+    db.write(|conn| {
+        let prompt_id = prompt_id.clone();
+        Box::pin(async move {
+            crate::mcp::handlers::planning::withdraw_prompt_conn(
+                conn,
+                &prompt_id,
+                crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+        })
+    })
+    .await
+    .unwrap();
+}
+
+async fn job_status(db: &LocalDb, from: crate::models::JobStatus, to: crate::models::JobStatus) {
+    db.write(|conn| {
+        let (from, to) = (from.clone(), to.clone());
+        Box::pin(async move {
+            cairn_workflow::advancement::recompute::write_job_status(conn, "j", &from, &to).await
+        })
+    })
+    .await
+    .unwrap();
+}
+
+async fn write_artifact(db: &LocalDb) {
+    db.write(|conn| {
+        Box::pin(async move {
+            crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
+                conn, "j", "plan", "plan", "{}", false, None,
+            )
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+async fn confirm_artifact(db: &LocalDb) {
+    db.write(|conn| {
+        Box::pin(async move {
+            cairn_workflow::checkpoints::confirm_latest_artifact_conn(conn, "j")
+                .await
+                .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+fn proposer() -> crate::tenets::Proposer {
+    crate::tenets::Proposer {
+        project_id: "p".into(),
+        thread_id: "t-design".into(),
+        principal: cairn_common::identity::PrincipalRef::Agent {
+            node: "cairn://p/prj/design".into(),
+            run_id: Some("run-1".into()),
+        },
+    }
+}
+
+async fn propose(orch: &Orchestrator, n: usize) -> i64 {
+    crate::tenets::propose(
+        &orch.db.local,
+        &*orch.services.emitter,
+        chrono::Utc::now().timestamp(),
+        &proposer(),
+        crate::tenets::Proposal {
+            statement: format!("Tenet number {n} holds."),
+            rationale: None,
+            supersedes: None,
+            origin: crate::tenets::TenetOrigin::Standing,
+        },
+    )
+    .await
+    .unwrap()
+    .number
+}
+
+async fn withdraw_tenet(orch: &Orchestrator, number: i64) {
+    let _ = crate::tenets::withdraw(
+        &orch.db.local,
+        &*orch.services.emitter,
+        chrono::Utc::now().timestamp(),
+        "p",
+        number,
+        "t-design",
+    )
+    .await;
+}
+
+async fn file_permission(db: &LocalDb, id: &str) {
+    let id = id.to_string();
+    db.write(|conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            let now = chrono::Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO permission_requests (id, run_id, job_id, tool_use_id, tool_name,
+                     tool_input, status, created_at)
+                 VALUES (?1, 'r', 'j', ?1, 'Bash', '{}', 'pending', ?2)",
+                (id.as_str(), now),
+            )
+            .await?;
+            stored::permission_filed(conn, &id, Some("j"), now)
+                .await
+                .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+async fn answer_permission(orch: &Orchestrator, id: &str) {
+    let _ = cairn_workflow::turns::record_permission_response(
+        &orch.db.local,
+        id,
+        "approved",
+        "{}",
+        chrono::Utc::now().timestamp() as i32,
+        &*orch.services.emitter,
+    )
+    .await;
+}
+
+async fn resolve_issue(orch: &Orchestrator) {
+    crate::issues::crud::resolve(
+        &orch.db.local,
+        &crate::services::RealClock,
+        "i",
+        crate::transitions::Resolution::Merged,
+        "device",
+    )
+    .await
+    .unwrap();
+}
+
+async fn unresolve_issue(orch: &Orchestrator) {
+    crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "i")
+        .await
+        .unwrap();
+}
+
+async fn next_turn(orch: &Orchestrator) -> String {
+    let orch2 = orch.clone();
+    let turn = tokio::task::spawn_blocking(move || {
+        crate::execution::jobs::create_followup_turn(&orch2, "s", "j", true, false)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    orch.process_state.set_current_turn_id("r", Some(&turn));
+    turn
+}
+
+async fn cancel_turns(orch: &Orchestrator) {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::cancel_open_input_and_live_turns_for_job(&orch, "j")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// One case per writer family, each through the production writer, each
+/// compared with the oracle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_writer_family_stores_what_the_oracle_derives() {
+    let (db, orch) = seeded("stored-table").await;
+    assert_stored_is_derived(&db, "seed").await;
+
+    let background = ask_background(&orch).await;
+    assert_stored_is_derived(&db, "background ask").await;
+    answer(&orch, &background).await;
+    assert_stored_is_derived(&db, "background answer").await;
+
+    let crash = {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::orchestrator::lifecycle::finalize_run(
+                &orch,
+                "r",
+                crate::models::RunStatus::Crashed,
+            )
+        })
+    };
+    crash.await.unwrap();
+    // The seeded job is in the unowned-running sweep's shape, so the crash is
+    // owed a continuation: a debt the oracle cannot see, and no entry.
+    assert!(
+        open_failures(&db).await.is_empty(),
+        "an owed crash is no entry"
+    );
+    assert_eq!(debt(&db, "t1").await.0, 0);
+    // The successor resolves the failure strictly after it.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    next_turn(&orch).await;
+    assert_stored_is_derived(&db, "successor turn").await;
+
+    if let Some(blocking) = ask_blocking(&orch).await {
+        assert_stored_is_derived(&db, "blocking ask").await;
+        job_status(
+            &db,
+            crate::models::JobStatus::Running,
+            crate::models::JobStatus::Complete,
+        )
+        .await;
+        assert_stored_is_derived(&db, "job ended").await;
+        job_status(
+            &db,
+            crate::models::JobStatus::Complete,
+            crate::models::JobStatus::Running,
+        )
+        .await;
+        assert_stored_is_derived(&db, "job resumed").await;
+        cancel_turns(&orch).await;
+        assert_stored_is_derived(&db, "turns cancelled").await;
+        withdraw(&db, &blocking).await;
+        assert_stored_is_derived(&db, "withdraw after the stop").await;
+    }
+
+    let number = propose(&orch, 1).await;
+    assert_stored_is_derived(&db, "tenet proposed").await;
+    withdraw_tenet(&orch, number).await;
+    assert_stored_is_derived(&db, "tenet withdrawn").await;
+
+    write_artifact(&db).await;
+    assert_stored_is_derived(&db, "artifact awaiting review").await;
+    write_artifact(&db).await;
+    assert_stored_is_derived(&db, "newer version replaces the review").await;
+    confirm_artifact(&db).await;
+    assert_stored_is_derived(&db, "artifact confirmed").await;
+
+    file_permission(&db, "perm-1").await;
+    assert_stored_is_derived(&db, "permission filed").await;
+    answer_permission(&orch, "perm-1").await;
+    assert_stored_is_derived(&db, "permission answered").await;
+
+    write_artifact(&db).await;
+    resolve_issue(&orch).await;
+    assert_stored_is_derived(&db, "issue resolved").await;
+    unresolve_issue(&orch).await;
+    assert_stored_is_derived(&db, "issue reopened").await;
+}
+
+/// The open view runs the open statement alone; "all" adds the two resolved
+/// ones. Either way the open view shows exactly what "all" shows open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_view_skips_the_resolved_statements() {
+    let (db, orch) = seeded("stored-view-statements").await;
+    let withdrawn = propose(&orch, 1).await;
+    withdraw_tenet(&orch, withdrawn).await;
+    propose(&orch, 2).await;
+    let now = chrono::Utc::now().timestamp() + 1;
+    let (holds, dismissals) = (HoldRegistry::default(), HashMap::new());
+    // The counter is the whole database's, and the orchestrator's background
+    // work reads it too. Those reads only ever add, so the fewest statements
+    // over a few repetitions is the read's own count.
+    let mut read = Vec::new();
+    for view in [NotificationView::Open, NotificationView::All] {
+        let mut counted = Vec::new();
+        let mut entries = Vec::new();
+        for _ in 0..8 {
+            let before = db.read_statement_count();
+            entries = read_project(&db, &db, &holds, "p", view, now, &dismissals)
+                .await
+                .unwrap();
+            counted.push(db.read_statement_count() - before);
+        }
+        read.push((counted.into_iter().min().unwrap(), entries));
+    }
+    let [(open_statements, open), (all_statements, all)] = <[_; 2]>::try_from(read).unwrap();
+    assert_eq!(
+        (open_statements, all_statements),
+        (OPEN_VIEW_STATEMENTS, OPEN_VIEW_STATEMENTS + 2)
+    );
+    assert!(all.iter().any(|entry| !entry.is_open()), "{all:#?}");
+    let since = now - RECENT_WINDOW_SECS;
+    let open = select_view(&open, NotificationView::Open, since);
+    assert!(!open.is_empty());
+    assert_eq!(
+        shown(open),
+        shown(select_view(&all, NotificationView::Open, since))
+    );
+}
+
+/// The open view's read, five statements: the project's key, the operator's
+/// messages, the open stored statement, and the headlines.
+const OPEN_VIEW_STATEMENTS: usize = 5;
+
+/// A fixed-seed walk over the real writers, checked after every step,
+/// including the transitions whose deltas are easiest to double-count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_random_sequence_of_writers_keeps_stored_equal_to_derived() {
+    let (db, orch) = seeded("stored-random").await;
+    let mut state: u64 = 0x7687;
+    let mut next = move |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    let mut prompts: Vec<String> = Vec::new();
+    let mut tenets: Vec<i64> = Vec::new();
+    let mut ended = false;
+    let mut resolved = false;
+    let mut permissions = 0;
+    for step in 0..200 {
+        let pick = next(14);
+        let label = match pick {
+            0 => {
+                prompts.push(ask_background(&orch).await);
+                "ask (background)"
+            }
+            1 => {
+                if let Some(id) = ask_blocking(&orch).await {
+                    prompts.push(id);
+                }
+                "ask (blocking)"
+            }
+            2 | 3 if !prompts.is_empty() => {
+                let id = prompts[next(prompts.len() as u64) as usize].clone();
+                answer(&orch, &id).await;
+                "answer, or answer again"
+            }
+            4 if !prompts.is_empty() => {
+                let id = prompts[next(prompts.len() as u64) as usize].clone();
+                withdraw(&db, &id).await;
+                "withdraw, or withdraw after an answer"
+            }
+            5 => {
+                cancel_turns(&orch).await;
+                "cancel the job's live turns"
+            }
+            6 => {
+                next_turn(&orch).await;
+                "new turn, or the open head"
+            }
+            7 => {
+                let (from, to) = if ended {
+                    (
+                        crate::models::JobStatus::Complete,
+                        crate::models::JobStatus::Running,
+                    )
+                } else {
+                    (
+                        crate::models::JobStatus::Running,
+                        crate::models::JobStatus::Complete,
+                    )
+                };
+                job_status(&db, from, to).await;
+                ended = !ended;
+                "end or resume the job"
+            }
+            8 => {
+                permissions += 1;
+                file_permission(&db, &format!("perm-{permissions}")).await;
+                "permission filed"
+            }
+            9 if permissions > 0 => {
+                let id = format!("perm-{}", 1 + next(permissions));
+                answer_permission(&orch, &id).await;
+                "permission answered"
+            }
+            10 => {
+                write_artifact(&db).await;
+                "artifact written"
+            }
+            11 => {
+                confirm_artifact(&db).await;
+                "artifact confirmed"
+            }
+            12 => {
+                if resolved {
+                    unresolve_issue(&orch).await;
+                } else {
+                    resolve_issue(&orch).await;
+                }
+                resolved = !resolved;
+                "issue resolved or reopened"
+            }
+            _ => {
+                if tenets.is_empty() || next(2) == 0 {
+                    tenets.push(propose(&orch, step).await);
+                    "tenet proposed"
+                } else {
+                    let number = tenets.remove(0);
+                    withdraw_tenet(&orch, number).await;
+                    "tenet withdrawn"
+                }
+            }
+        };
+        assert_stored_is_derived(&db, &format!("step {step}: {label}")).await;
+    }
+}
+
+/// The same walk with the job under a thread as well as its issue, so every
+/// writer also moves a thread row: its activity must stay what the old
+/// derivation says, and each move must announce the thread rollup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_random_sequence_on_a_thread_job_keeps_its_thread_row_derived() {
+    let (db, orch) = seeded("stored-thread-random").await;
+    db.execute_script("UPDATE jobs SET thread_id = 't-design' WHERE id = 'j'")
+        .await
+        .unwrap();
+    let check = |step: String| {
+        let db = db.clone();
+        async move {
+            crate::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(&db, "p", &step)
+                .await
+        }
+    };
+    check("seed".into()).await;
+    let mut state: u64 = 0x2b;
+    let mut next = move |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    let mut prompts: Vec<String> = Vec::new();
+    let mut permissions = 0;
+    for step in 0..80 {
+        let label = match next(8) {
+            0 => {
+                prompts.push(ask_background(&orch).await);
+                "ask (background)"
+            }
+            1 => {
+                if let Some(id) = ask_blocking(&orch).await {
+                    prompts.push(id);
+                }
+                "ask (blocking)"
+            }
+            2 if !prompts.is_empty() => {
+                let id = prompts[next(prompts.len() as u64) as usize].clone();
+                answer(&orch, &id).await;
+                "answer"
+            }
+            3 => {
+                cancel_turns(&orch).await;
+                "cancel the job's live turns"
+            }
+            4 => {
+                next_turn(&orch).await;
+                "new turn"
+            }
+            5 => {
+                permissions += 1;
+                file_permission(&db, &format!("perm-{permissions}")).await;
+                "permission filed"
+            }
+            6 if permissions > 0 => {
+                let id = format!("perm-{}", 1 + next(permissions));
+                answer_permission(&orch, &id).await;
+                "permission answered"
+            }
+            _ => {
+                propose(&orch, step).await;
+                "tenet proposed"
+            }
+        };
+        check(format!("step {step}: {label}")).await;
+        crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(
+            &db,
+            "p",
+            &format!("thread walk step {step}: {label}"),
+        )
+        .await;
+    }
+}
+
+/// A turn-end attempt a dead process left in flight shows the issue's checks
+/// glyph only until boot: the startup reconciliation fails it through the
+/// stored-state setter, so the glyph clears with no other writer, and the
+/// change is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_clears_the_checks_glyph_an_attempt_left_by_a_dead_process_shows() {
+    let (db, orch) = seeded("stored-boot-checks").await;
+    db.write(|conn| {
+        Box::pin(async move {
+            conn.execute(
+                "INSERT INTO turn_end_check_attempts (id, job_id, state, created_at, updated_at)
+                 VALUES ('attempt', 'j', 'runtime_started', 1, 1)",
+                (),
+            )
+            .await?;
+            conn.execute(
+                "UPDATE jobs SET turn_end_check_attempt_id = 'attempt' WHERE id = 'j'",
+                (),
+            )
+            .await?;
+            cairn_db::stored_status::jobs::set_turn_end_attempt_state(
+                conn,
+                "j",
+                Some("runtime_started"),
+            )
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+    let checks_running = |db: Arc<LocalDb>| async move {
+        let rows = crate::jobs::queries::issue_status_indicators(&db, "p")
+            .await
+            .unwrap();
+        serde_json::to_value(&rows).unwrap()[0]["checksRunning"] == true
+    };
+    assert!(
+        checks_running(db.clone()).await,
+        "in flight before the restart"
+    );
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(&db, "p", "in flight")
+        .await;
+
+    crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
+
+    assert!(!checks_running(db.clone()).await, "boot cleared it");
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(&db, "p", "after boot")
+        .await;
+}
+
+/// A setter inside a write that then fails leaves nothing behind: no row, no
+/// counter, no announcement.
+#[tokio::test]
+async fn a_rolled_back_write_stores_and_announces_nothing() {
+    let db = migrated_test_db("stored-rollback").await;
+    db.execute_script(SEED).await.unwrap();
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    let failed = db
+        .write(|conn| {
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO prompts (id, run_id, job_id, questions, created_at, turn_id, uri_segment, background)
+                     VALUES ('p-rolled', 'r', 'j', '[]', 5, 't1', 'q-1', 0)",
+                    (),
+                )
+                .await?;
+                let _ = stored::question_asked(
+                    conn,
+                    &stored::Cause {
+                        source_id: "p-rolled",
+                        project_id: "p",
+                        job_id: Some("j"),
+                        turn_id: Some("t1"),
+                        issue_id: Some("i"),
+                        at: 5,
+                    },
+                    true,
+                    false,
+                )
+                .await?;
+                Err::<(), _>(crate::storage::DbError::internal("the write fails after its setter"))
+            })
+        })
+        .await;
+    assert!(failed.is_err());
+    let rows: i64 = db
+        .query_one("SELECT COUNT(*) FROM operator_notifications", (), |row| {
+            row.i64(0)
+        })
+        .await
+        .unwrap();
+    let counter: i64 = db
+        .query_one(
+            "SELECT open_questions FROM jobs WHERE id = 'j'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!((rows, counter), (0, 0));
+    assert!(cairn_db::stored_status::take_delivered_on_this_thread().is_empty());
+}
+
+/// The migrations' backfill, replayed over rows written before them, stores
+/// what the oracle derives from those rows.
+#[tokio::test]
+async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
+    use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
+    let temp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open(temp.path().join("stored-backfill.turso.db"))
+        .await
+        .unwrap();
+    let first = "operator_notifications";
+    let before: Vec<_> = TURSO_MIGRATIONS
+        .iter()
+        .take_while(|migration| migration.name() != first)
+        .copied()
+        .collect();
+    let rest: Vec<_> = TURSO_MIGRATIONS
+        .iter()
+        .skip_while(|migration| migration.name() != first)
+        .copied()
+        .collect();
+    assert!(!rest.is_empty(), "the registry names {first}");
+    MigrationRunner::new(before).run(&db).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    db.execute_script(SEED).await.unwrap();
+    db.execute_script(&format!(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, end_reason,
+                            created_at, ended_at, updated_at)
+           VALUES ('t2', 's', 'r', 'j', 2, 'interrupted', 'follow_up', 'crash', {n}, {n}, {n});
+         UPDATE turns SET state = 'complete', ended_at = 2 WHERE id = 't1';
+         UPDATE jobs SET current_turn_id = 't2' WHERE id = 'j';
+         INSERT INTO prompts (id, run_id, job_id, questions, created_at, turn_id, uri_segment, background)
+           VALUES ('q-open', 'r', 'j', '[{{\"question\":\"Open?\"}}]', {n}, 't2', 'q-1', 0),
+                  ('q-old', 'r', 'j', '[{{\"question\":\"Old?\"}}]', {n}, 't1', 'q-2', 0),
+                  ('q-bg', 'r', 'j', '[{{\"question\":\"Bg?\"}}]', {n}, 't1', 'q-3', 1);
+         INSERT INTO prompts (id, run_id, job_id, questions, created_at, answered_at, response, turn_id, uri_segment, background)
+           VALUES ('q-done', 'r', 'j', '[{{\"question\":\"Done?\"}}]', {n}, {n}, '[]', 't2', 'q-4', 0);
+         INSERT INTO permission_requests (id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at)
+           VALUES ('perm-open', 'r', 'j', 'u1', 'Bash', '{{}}', 'pending', {n});
+         INSERT INTO tenets (id, project_id, number, proposing_thread_id, statement, status, origin,
+                             proposer_principal_json, created_at, updated_at)
+           VALUES ('tn-1', 'p', 1, 't-design', 'Proposed.', 'proposed', 'standing', '{{}}', {n}, {n});
+         INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+           VALUES ('a1', 'j', 'plan', '{{}}', 1, 'plan', 0, {n}, {n});",
+        n = now
+    ))
+    .await
+    .unwrap();
+    MigrationRunner::new(rest).run(&db).await.unwrap();
+    assert_stored_is_derived(&db, "backfill").await;
+}
+
+// ---------------------------------------------------------------------------
+// Owed recoveries. The oracle cannot see a debt, so these assert on the
+// stored entries and rows directly.
+// ---------------------------------------------------------------------------
+
+/// Every failure entry the center shows, open or resolved: key, state and
+/// summary.
+async fn failures(db: &LocalDb) -> Vec<(String, NotificationState, String)> {
+    read_project(
+        db,
+        db,
+        &HoldRegistry::default(),
+        "p",
+        NotificationView::All,
+        chrono::Utc::now().timestamp() + 1,
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|entry| entry.kind == NotificationKind::AgentFailed)
+    .map(|entry| (entry.key, entry.state, entry.summary))
+    .collect()
+}
+
+async fn open_failures(db: &LocalDb) -> Vec<(String, NotificationState, String)> {
+    failures(db)
+        .await
+        .into_iter()
+        .filter(|(_, state, _)| *state == NotificationState::Open)
+        .collect()
+}
+
+/// The failure row of `turn`: `cause_open`, `owed_until`, `detail_json`.
+async fn debt(db: &LocalDb, turn: &str) -> (i64, Option<i64>, String) {
+    db.query_one(
+        "SELECT cause_open, owed_until, detail_json FROM operator_notifications
+          WHERE kind = 'agent_failed' AND source_id = ?1",
+        (turn.to_string(),),
+        |row| Ok((row.i64(0)?, row.opt_i64(1)?, row.text(2)?)),
+    )
+    .await
+    .unwrap()
+}
+
+/// A crash the job's process outlived, through the production interruption
+/// writer. Returns the turn's end.
+async fn crash_t1(orch: &Orchestrator) -> i64 {
+    let writer = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::interrupt_turn(
+            &writer,
+            "t1",
+            Some(crate::models::TurnEndReason::Crash),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    orch.db
+        .local
+        .query_one("SELECT ended_at FROM turns WHERE id = 't1'", (), |row| {
+            row.i64(0)
+        })
+        .await
+        .unwrap()
+}
+
+async fn unowned_sweep(orch: &Orchestrator, now: i64) {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = orch.db.local.clone();
+        crate::orchestrator::lifecycle::sweep_unowned_running_in(&orch, &db, now).unwrap()
+    })
+    .await
+    .unwrap();
+}
+
+async fn gate_pass(orch: &Orchestrator, now: i64) {
+    crate::execution::gates::sweep::sweep_at(orch, now)
+        .await
+        .unwrap();
+}
+
+async fn claim_retry(orch: &Orchestrator) -> String {
+    let (orch, db) = (orch.clone(), orch.db.local.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::execution::jobs::claim_retry_successor_if_head_matches(&orch, db, "j", "s", "t1")
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("the retry claims its successor")
+}
+
+/// A crash on a job the unowned-running sweep will continue is a debt from
+/// the failure write to the successor, and no read between them shows it:
+/// not inside the grace, not after a pass of either sweep before the
+/// deadline. The successor the sweep claims resolves it, and the deadline
+/// passing afterwards opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_the_sweep_recovers_never_shows_an_open_failure() {
+    let (db, orch) = seeded("stored-owed-recovered").await;
+    let ended = crash_t1(&orch).await;
+    let deadline = ended + crate::orchestrator::lifecycle::UNOWNED_OWED_SECS;
+    let (cause_open, owed_until, detail) = debt(&db, "t1").await;
+    assert_eq!((cause_open, owed_until), (0, Some(deadline)));
+    assert!(
+        detail.contains("\"owed_by\":\"unowned_running\""),
+        "{detail}"
+    );
+    assert!(failures(&db).await.is_empty(), "after the failure write");
+
+    unowned_sweep(&orch, ended + 10).await;
+    assert!(failures(&db).await.is_empty(), "inside the grace");
+    gate_pass(&orch, deadline - 1).await;
+    assert!(
+        failures(&db).await.is_empty(),
+        "a gate pass before the deadline"
+    );
+
+    // The continuation the sweep launches claims its successor first.
+    claim_retry(&orch).await;
+    let shown = failures(&db).await;
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert_eq!(shown[0].1, NotificationState::Resolved);
+    assert_eq!(
+        debt(&db, "t1").await.1,
+        None,
+        "the successor settled the debt"
+    );
+    gate_pass(&orch, deadline + 60).await;
+    assert!(
+        open_failures(&db).await.is_empty(),
+        "a settled debt never lapses"
+    );
+}
+
+/// The failure write reads the retry chain: an episode whose continuations
+/// are spent is the operator's at once, without waiting for the sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spent_budget_at_the_failure_write_opens_at_once() {
+    let (db, orch) = seeded("stored-owed-spent").await;
+    db.execute_script(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            end_reason, created_at, ended_at, updated_at)
+           VALUES ('t0b', 's', 'r', 'j', 101, 'interrupted', 'retry', 'provider_failure', 1, 1, 1),
+                  ('t0c', 's', 'r', 'j', 102, 'interrupted', 'retry', 'provider_failure', 1, 1, 1);
+         UPDATE turns SET predecessor_id = 't0b' WHERE id = 't0c';
+         UPDATE turns SET start_reason = 'retry', predecessor_id = 't0c' WHERE id = 't1';",
+    )
+    .await
+    .unwrap();
+    crash_t1(&orch).await;
+    assert_eq!(debt(&db, "t1").await.1, None, "nothing is owed");
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].0, "agent_failed:t1");
+}
+
+/// A provider found dead is left by the sweep, and a sweep that never runs
+/// settles nothing: either way the gate pass opens the debt at its deadline,
+/// on the loop's sleep bound, and announces it like any other entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_debt_nothing_settles_opens_at_its_deadline_and_is_announced() {
+    let (db, orch) = seeded("stored-owed-lapsed").await;
+    let ended = crash_t1(&orch).await;
+    let deadline = ended + crate::orchestrator::lifecycle::UNOWNED_OWED_SECS;
+    assert_eq!(
+        crate::execution::gates::sweep::next_gate_due_after(&orch, ended).await,
+        Some(deadline),
+        "the gate loop sleeps until the deadline"
+    );
+
+    // The process is gone and no run reads live: `Liveness::Dead`.
+    db.execute("UPDATE runs SET status = 'crashed' WHERE id = 'r'", ())
+        .await
+        .unwrap();
+    unowned_sweep(&orch, ended + 60).await;
+    assert!(
+        failures(&db).await.is_empty(),
+        "the sweep leaves a dead provider"
+    );
+    gate_pass(&orch, deadline - 1).await;
+    assert!(failures(&db).await.is_empty(), "before the deadline");
+
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    gate_pass(&orch, deadline).await;
+    let announced = cairn_db::stored_status::take_delivered_on_this_thread();
+    assert!(
+        announced.contains(&(super::PROJECTION.to_string(), "p".to_string())),
+        "{announced:?}"
+    );
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].0, "agent_failed:t1");
+    assert_eq!(debt(&db, "t1").await.1, None);
+    assert_eq!(
+        crate::execution::gates::sweep::next_gate_due_after(&orch, deadline).await,
+        None
+    );
+}
+
+/// The sweep that cannot tell whether the provider lives reports it, and its
+/// report opens the entry with that cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_liveness_report_opens_with_its_cause() {
+    let (db, orch) = seeded("stored-owed-unknown").await;
+    let ended = crash_t1(&orch).await;
+    assert!(failures(&db).await.is_empty());
+    // No process on this host, yet the run still reads live.
+    unowned_sweep(
+        &orch,
+        ended + crate::orchestrator::lifecycle::UNOWNED_OWED_SECS - 1,
+    )
+    .await;
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].0, "agent_failed:t1");
+    assert!(
+        open[0]
+            .2
+            .ends_with("crashed; whether its provider is alive is unknown"),
+        "{}",
+        open[0].2
+    );
+    assert_eq!(debt(&db, "t1").await.1, None);
+}
+
+/// The Codex capacity retry's failure write, as `settle_capacity_failed_turn`
+/// makes it.
+async fn capacity_failure(db: &LocalDb) -> i64 {
+    db.write(|conn| {
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE turns SET state = 'interrupted', end_reason = 'provider_failure',
+                        ended_at = updated_at WHERE id = 't1'",
+                (),
+            )
+            .await?;
+            stored::turn_state_written(
+                conn,
+                "t1",
+                stored::FailureOwner::AutomaticRetry(stored::OwedRecovery {
+                    by: stored::RecoveryOwner::CapacityRetry,
+                    within_secs: 60,
+                }),
+            )
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .unwrap();
+    db.query_one("SELECT ended_at FROM turns WHERE id = 't1'", (), |row| {
+        row.i64(0)
+    })
+    .await
+    .unwrap()
+}
+
+/// A failure the capacity retry owes is no entry while the debt stands; its
+/// claimed successor resolves it, and the retry that gives up (its claimed
+/// turn never started) hands the failure to the operator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owed_retry_opens_no_failure_until_it_gives_up() {
+    let (db, orch) = seeded("stored-owed-retry").await;
+    let ended = capacity_failure(&db).await;
+    let (_, owed_until, detail) = debt(&db, "t1").await;
+    assert_eq!(owed_until, Some(ended + 60));
+    assert!(
+        detail.contains("\"owed_by\":\"capacity_retry\""),
+        "{detail}"
+    );
+    assert!(
+        failures(&db).await.is_empty(),
+        "an owed failure is no entry"
+    );
+
+    let retry = claim_retry(&orch).await;
+    assert!(
+        open_failures(&db).await.is_empty(),
+        "the claimed retry owes it still"
+    );
+
+    let abandoned = {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::execution::jobs::abandon_pending_retry_if_head_matches(db, "j", &retry)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert!(abandoned);
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(
+        open[0].0, "agent_failed:t1",
+        "the abandoned retry gives the failure to the operator"
+    );
+}
+
+/// A capacity retry that never claimed its successor (its host stopped
+/// between the failure write and the claim) opens at its deadline, not
+/// before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclaimed_capacity_retry_opens_only_at_its_deadline() {
+    let (db, orch) = seeded("stored-owed-unclaimed").await;
+    let ended = capacity_failure(&db).await;
+    gate_pass(&orch, ended + 59).await;
+    assert!(failures(&db).await.is_empty(), "before the deadline");
+    gate_pass(&orch, ended + 60).await;
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].0, "agent_failed:t1");
+}

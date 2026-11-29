@@ -312,6 +312,9 @@ pub async fn apply_write(
                 "threadId": scope.thread_id,
             }),
         );
+        // An insert, renewal or retirement can move the thread's earliest
+        // live `until`, which the expiry announcement is armed on.
+        super::headlines::rearm_thread(&scope.thread_id, &scope.project_id).await;
     }
     let row_uris: Vec<String> = rows.iter().flatten().cloned().collect();
     crate::orchestrator::wakes::conditions::notify_thread_db_written(&scope.thread_id, &row_uris);
@@ -635,6 +638,14 @@ pub async fn open_existing(thread_id: &str) -> Result<Option<Arc<LocalDb>>, Stri
         return Ok(None);
     }
     open_path(path).await.map(Some)
+}
+
+/// A thread's store if this process has already opened it, without opening
+/// one: a first open replays the store's log, which a read on a request path
+/// must never pay (`headlines::warm_stores` pays it at boot).
+pub(crate) async fn open_cached(thread_id: &str) -> Option<Arc<LocalDb>> {
+    validate_thread_id(thread_id).ok()?;
+    cache().read().await.get(&store_path(thread_id)).cloned()
 }
 
 pub(crate) async fn open_path(path: PathBuf) -> Result<Arc<LocalDb>, String> {

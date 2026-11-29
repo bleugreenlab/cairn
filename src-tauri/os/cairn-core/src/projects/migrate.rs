@@ -1662,6 +1662,7 @@ async fn sweep_shared_half(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
 ) -> Result<(), DbError> {
+    let _ = cairn_db::stored_status::notifications::project_deleted(conn, project_id).await?;
     conn.execute("UPDATE jobs SET current_turn_id = NULL, resume_session_id = NULL, turn_end_check_attempt_id = NULL WHERE project_id = ?1", (project_id,)).await?;
     conn.execute("UPDATE turns SET predecessor_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)", (project_id,)).await?;
     conn.execute("UPDATE sessions SET replaced_by_id = NULL, parent_session_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;

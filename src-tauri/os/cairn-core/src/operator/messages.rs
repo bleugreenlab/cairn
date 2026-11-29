@@ -761,10 +761,6 @@ fn announce(orch: &Orchestrator, messages: &[Message]) {
         .collect::<Vec<_>>();
     projects.sort_unstable();
     projects.dedup();
-    for project_id in projects {
-        orch.operator_notifications_cache
-            .invalidate(project_id, "operator-message");
-    }
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "operator_messages", "action": "update"}),

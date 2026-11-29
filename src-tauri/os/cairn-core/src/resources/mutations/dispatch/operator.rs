@@ -450,10 +450,6 @@ async fn send(
     if via.is_phone() {
         operator_message::submit(via.as_str(), &id);
     }
-    if default.is_some() {
-        orch.operator_notifications_cache
-            .invalidate(&project_id, "operator-message");
-    }
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "operator_messages", "action": "insert"}),
@@ -776,17 +772,17 @@ mod tests {
     }
 
     async fn entries(orch: &Orchestrator) -> Vec<crate::notifications::OperatorNotification> {
-        crate::notifications::derive_snapshot(
+        crate::notifications::read_project(
             &orch.db.local,
             &orch.db.local,
             &crate::notifications::HoldRegistry::default(),
             "p",
+            crate::notifications::NotificationView::All,
             chrono::Utc::now().timestamp(),
             &std::collections::HashMap::new(),
         )
         .await
         .unwrap()
-        .entries
         .into_iter()
         .filter(|entry| entry.kind == crate::notifications::NotificationKind::OperatorMessage)
         .collect()

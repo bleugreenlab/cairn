@@ -6,20 +6,33 @@
 //! act on (the PR's own entry names its check condition). Admitting either
 //! buries what is actually waiting.
 //!
-//! Nothing here is a message log. Every entry is derived, on each rebuild, from
-//! the live row that is its cause: a pending question, a proposed tenet, an open
-//! PR, a failed agent nothing recovered. "Open" means the source's open
-//! predicate holds right now, and "resolved" is read from the source's own
-//! resolution timestamp. So an item handled anywhere in the app can never show
-//! as needing action here (tenet 1290). The one thing the center stores is the
-//! operator's own dismissals, in `operator_notification_dismissals`.
+//! Nothing here is a message log. Every entry is a stored row in
+//! `operator_notifications`, one per cause (a pending question, a proposed
+//! tenet, an open PR, a failed agent nothing owes a recovery), written in the
+//! same transaction as the change to that cause by
+//! `cairn_db::stored_status::notifications`. "Open" is the row's own stored
+//! state and "resolved" its stored resolution time, both written by the sites
+//! that changed them, so an item handled anywhere in the app can never show as
+//! needing action here (tenet 1290). The operator's own dismissals live apart,
+//! in his private `operator_notification_dismissals`.
 //!
-//! Each project's list is a [`crate::orchestrator::generation_cache`] projection
-//! beside the sidebar rollups, dirtied by writes to the tables it reads and
-//! announced as `operator_notifications` when its answer changes.
+//! A read is a few indexed statements per project; nothing is cached in front
+//! of it. The setters announce `operator_notifications` for the project when
+//! they change a row, and the frontend refetches on that frame.
+//!
+//! A failure an automatic recovery owes a successor (a Codex capacity retry,
+//! an unowned-running continuation) is stored as a debt with a deadline,
+//! which no read shows. The deadline rides the gate sweep's timer:
+//! [`open_lapsed_recoveries`] opens each debt still owed when it passes, and
+//! [`next_recovery_due_after`] bounds that loop's sleep, so the entry opens on
+//! time through the setters and gets its announcement like any other.
 
 mod derive;
 pub mod holds;
+#[cfg(test)]
+mod oracle;
+#[cfg(test)]
+mod stored_tests;
 #[cfg(test)]
 mod tests;
 
@@ -32,16 +45,57 @@ use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Open every failure whose owed recovery lapsed by `now`, in every open
+/// database. A read first, so a pass with nothing due writes nothing.
+pub(crate) async fn open_lapsed_recoveries(orch: &Orchestrator, now: i64) {
+    use cairn_db::stored_status::notifications as stored;
+    for db in orch.db.all_dbs().await {
+        let due = db
+            .read(|conn| Box::pin(async move { stored::any_owed_failure_lapsed(conn, now).await }))
+            .await;
+        match due {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => {
+                log::error!("failed to read lapsed owed recoveries: {error}");
+                continue;
+            }
+        }
+        if let Err(error) = db
+            .write(|conn| Box::pin(async move { stored::owed_failures_lapsed(conn, now).await }))
+            .await
+        {
+            log::error!("failed to open lapsed owed recoveries: {error}");
+        }
+    }
+}
+
+/// The soonest deadline after `now` of a recovery still owed, in any open
+/// database: the gate sweep loop's sleep bound for it.
+pub(crate) async fn next_recovery_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
+    let mut soonest: Option<i64> = None;
+    for db in orch.db.all_dbs().await {
+        let due = db
+            .read(|conn| {
+                Box::pin(async move {
+                    cairn_db::stored_status::notifications::next_owed_failure_after(conn, now).await
+                })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                log::error!("failed to read owed recoveries for the sweep loop's bound: {error}");
+                None
+            });
+        soonest = soonest.into_iter().chain(due).min();
+    }
+    soonest
+}
+
 /// How far back the "all" view reaches for resolved and dismissed entries.
 pub const RECENT_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// The most resolved or dismissed entries one project contributes to "all".
 pub const ALL_VIEW_CAP_PER_PROJECT: usize = 200;
-
-/// How long a failed or crashed turn must stand with no successor before it
-/// is an "agent failed" entry. Automatic recovery starts its successor well
-/// inside this; a failure still standing after it is one the operator owns.
-pub const AGENT_FAILURE_SETTLE_SECS: i64 = 30;
 
 /// The projection's announcement name, which the frontend maps to its query.
 pub const PROJECTION: &str = "operator_notifications";
@@ -197,28 +251,6 @@ impl NotificationView {
     }
 }
 
-/// One project's derived list, newest first, with dismissals applied.
-#[derive(Debug, Clone, Default)]
-pub struct OperatorNotificationsSnapshot {
-    pub entries: Vec<OperatorNotification>,
-    /// Unix seconds when this answer next changes with no write to announce
-    /// it (a held-back failure settling). The cache schedules a rebuild then.
-    pub next_change_at: Option<i64>,
-    /// Every job and turn the rebuild read, which the cache's frame scoping
-    /// (`touches_a_notification`) treats as able to move the answer. Not part
-    /// of the answer: two rebuilds that read different rows but derive the
-    /// same entries are equal, and the cache replaces the published value on
-    /// every rebuild either way, so these are always the latest read's.
-    pub(crate) watched_job_ids: HashSet<String>,
-    pub(crate) watched_turn_ids: HashSet<String>,
-}
-
-impl PartialEq for OperatorNotificationsSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries && self.next_change_at == other.next_change_at
-    }
-}
-
 /// The project an entry belongs to.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectRef {
@@ -226,35 +258,19 @@ pub(crate) struct ProjectRef {
     pub(crate) key: String,
 }
 
-/// Rebuild one project's list: the notification cache's rebuild.
-///
-/// Sources are read from the project's owning database (a team project's
-/// replica); dismissals from the private database, because a dismissal is one
-/// operator's and never replicates.
-pub(crate) async fn rebuild_operator_notifications(
-    dbs: &DbState,
-    holds: &HoldRegistry,
-    project_id: &str,
-) -> Result<OperatorNotificationsSnapshot, String> {
-    let db = crate::execution::routing::owning_db_for_project(dbs, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let dismissals = load_dismissals(&dbs.local, project_id).await?;
-    let now = chrono::Utc::now().timestamp();
-    derive_snapshot(&db, &dbs.local, holds, project_id, now, &dismissals).await
-}
-
-/// Every entry one project's sources produce at `now`, with `dismissals`
-/// (entry key to dismissal time) applied. `db` is the project's owning
-/// database; `local` the private one, which holds the operator's own messages.
-pub(crate) async fn derive_snapshot(
+/// Every entry of one project at `now` that `view` can show, newest first,
+/// with `dismissals` (entry key to dismissal time) applied. `db` is the
+/// project's owning database (a team project's replica); `local` the private
+/// one, which holds the operator's own messages.
+pub(crate) async fn read_project(
     db: &LocalDb,
     local: &LocalDb,
     holds: &HoldRegistry,
     project_id: &str,
+    view: NotificationView,
     now: i64,
     dismissals: &HashMap<String, i64>,
-) -> Result<OperatorNotificationsSnapshot, String> {
+) -> Result<Vec<OperatorNotification>, String> {
     let Some(key) = db
         .query_opt_text(
             "SELECT key FROM projects WHERE id = ?1",
@@ -263,18 +279,26 @@ pub(crate) async fn derive_snapshot(
         .await
         .map_err(|error| error.to_string())?
     else {
-        return Ok(OperatorNotificationsSnapshot::default());
+        return Ok(Vec::new());
     };
     let project = ProjectRef {
         id: project_id.to_string(),
         key,
     };
     let since = now - RECENT_WINDOW_SECS;
-    let mut watched = derive::Watched::default();
-    let (mut entries, next_change_at) =
-        derive::from_sources(db, local, &project, since, now, &mut watched).await?;
+    let mut entries = derive::operator_messages(local, &project, since).await?;
+    entries.extend(derive::stored(db, &project, view, since, now).await?);
     entries.extend(derive::holds(holds, &project));
     derive::attach_headlines(db, &project, &mut entries).await;
+    Ok(finish(entries, dismissals, since))
+}
+
+/// Apply dismissals and the window, keep one entry per key, newest first.
+pub(crate) fn finish(
+    mut entries: Vec<OperatorNotification>,
+    dismissals: &HashMap<String, i64>,
+    since: i64,
+) -> Vec<OperatorNotification> {
     for entry in &mut entries {
         // A resolved entry stays resolved: that it was handled says more than
         // that the operator also closed it.
@@ -289,12 +313,7 @@ pub(crate) async fn derive_snapshot(
     let mut seen = HashSet::new();
     entries.retain(|entry| seen.insert(entry.key.clone()));
     sort_newest_first(&mut entries);
-    Ok(OperatorNotificationsSnapshot {
-        entries,
-        next_change_at,
-        watched_job_ids: watched.jobs,
-        watched_turn_ids: watched.turns,
-    })
+    entries
 }
 
 fn sort_newest_first(entries: &mut [OperatorNotification]) {
@@ -327,17 +346,32 @@ pub async fn list_operator_notifications(
         Some(project_id) => vec![project_id.to_string()],
         None => listed_project_ids(&orch.db).await,
     };
-    let since = chrono::Utc::now().timestamp() - RECENT_WINDOW_SECS;
+    let now = chrono::Utc::now().timestamp();
+    let since = now - RECENT_WINDOW_SECS;
     let mut entries = Vec::new();
     for project_id in project_ids {
-        let snapshot = match orch.operator_notifications_cache.get(&project_id).await {
-            Ok(snapshot) => snapshot,
+        let read = async {
+            let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let dismissals = load_dismissals(&orch.db.local, &project_id).await?;
+            read_project(
+                &db,
+                &orch.db.local,
+                &orch.hold_sources,
+                &project_id,
+                view,
+                now,
+                &dismissals,
+            )
+            .await
+        };
+        match read.await {
+            Ok(project_entries) => entries.extend(select_view(&project_entries, view, since)),
             Err(error) => {
                 log::warn!("operator notifications for project {project_id} unavailable: {error}");
-                continue;
             }
-        };
-        entries.extend(select_view(&snapshot.entries, view, since));
+        }
     }
     // A workspace-wide hold is carried by every project's list; show it once.
     let mut seen = HashSet::new();
@@ -431,10 +465,6 @@ pub async fn dismiss_operator_notifications(
     // Announce what did land even when a later row failed, so the list the
     // operator is looking at never hides a recorded dismissal.
     for project_id in touched {
-        // The operator is looking at the rows they just closed, so this
-        // rebuild skips the floor, as marking a thread viewed does.
-        orch.operator_notifications_cache
-            .invalidate_now(project_id, "dismissal");
         let _ = orch.services.emitter.emit(
             "db-change",
             serde_json::json!({
@@ -476,7 +506,9 @@ pub fn override_operator_hold(
 ) -> Result<(), String> {
     orch.hold_sources.override_hold(source, hold_id)?;
     // The source announces its own change; this covers one that does not.
-    orch.operator_notifications_cache
-        .invalidate_matching("hold-override", |_| true);
+    let _ = orch.services.emitter.emit(
+        "db-change",
+        serde_json::json!({"table": HOLDS_TABLE, "action": "update"}),
+    );
     Ok(())
 }

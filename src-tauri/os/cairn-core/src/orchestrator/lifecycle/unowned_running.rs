@@ -74,7 +74,20 @@ pub(crate) const UNOWNED_GRACE_SECS: i64 = 30;
 /// capacity retry takes, counted on the same retry chain.
 pub(crate) const CONTINUATION_BUDGET: u32 = 3;
 
+/// Slack past the first sweep pass that could continue an unowned failure,
+/// for a slow pass or a claim that lands late.
+const OWED_MARGIN_SECS: i64 = 30;
+
+/// How long after its end an unowned failure's continuation is owed: the
+/// grace, then one process-sweep interval for the first pass past it, then
+/// the margin. Past it with no successor the failure is the operator's, which
+/// covers a provider found dead (the sweep leaves it) and a sweep that never
+/// runs.
+pub(crate) const UNOWNED_OWED_SECS: i64 =
+    UNOWNED_GRACE_SECS + crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64 + OWED_MARGIN_SECS;
+
 pub(crate) use crate::execution::jobs::liveness::Liveness;
+use cairn_db::stored_status::notifications::{FailureOwner, OwedRecovery, RecoveryOwner};
 
 /// The job's latest work turn and what has been tried since it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +111,18 @@ impl Episode {
             && (self.end_reason == TurnEndReason::ProviderFailure.to_string()
                 || self.end_reason == TurnEndReason::Crash.to_string())
     }
+
+    /// What forbids any continuation of this episode, whatever its provider's
+    /// liveness: both facts are durable, so the failure write reads them too.
+    fn spent(&self) -> Option<Cause> {
+        if self.dispatch_failed {
+            Some(Cause::DispatchFailed)
+        } else if self.retries >= CONTINUATION_BUDGET {
+            Some(Cause::BudgetSpent)
+        } else {
+            None
+        }
+    }
 }
 
 /// Why a stranded job was reported instead of continued.
@@ -110,7 +135,8 @@ pub(crate) enum Cause {
 
 impl Cause {
     /// Stable across sweeps: nothing time-derived, so a standing fact wakes once.
-    fn tag(&self) -> &'static str {
+    /// The failure entry stores it and names it (`derive::failure_entry`).
+    pub(crate) fn tag(&self) -> &'static str {
         match self {
             Cause::BudgetSpent => "budget_spent",
             Cause::DispatchFailed => "dispatch_failed",
@@ -146,18 +172,49 @@ pub(crate) fn decide(
     match liveness {
         Liveness::Busy | Liveness::Dead => Decision::Leave,
         Liveness::Unknown { since } => Decision::Report(Cause::LivenessUnknown { since: *since }),
-        Liveness::Alive { run_id } => {
-            if episode.dispatch_failed {
-                Decision::Report(Cause::DispatchFailed)
-            } else if episode.retries >= CONTINUATION_BUDGET {
-                Decision::Report(Cause::BudgetSpent)
-            } else {
-                Decision::Resume {
-                    run_id: run_id.clone(),
-                }
-            }
-        }
+        Liveness::Alive { run_id } => match episode.spent() {
+            Some(cause) => Decision::Report(cause),
+            None => Decision::Resume {
+                run_id: run_id.clone(),
+            },
+        },
     }
+}
+
+/// Who answers the failure just written on turn `turn_id`, decided in its
+/// writer's transaction from what [`decide`] would read that is durable: the
+/// job in this module's shape, the turn its latest work turn and an
+/// unfinished failure, and the episode not [`Episode::spent`]. Then this sweep
+/// owes it a continuation, as a debt due [`UNOWNED_OWED_SECS`] after its end.
+/// Otherwise nothing will continue it and the failure is the operator's at
+/// once. Liveness and launch reservations are in memory, so the debt's
+/// settlement and deadline answer for them.
+pub(crate) async fn failure_owner_at_write(
+    conn: &crate::storage::TrackedConnection,
+    turn_id: &str,
+) -> crate::storage::DbResult<FailureOwner> {
+    let mut rows = conn
+        .query(
+            &format!("{CANDIDATE_SQL} AND j.id = (SELECT t.job_id FROM turns t WHERE t.id = ?1)"),
+            cairn_db::turso::params![turn_id],
+        )
+        .await?;
+    let job_id = match rows.next().await? {
+        Some(row) => row.text(0)?,
+        None => return Ok(FailureOwner::Operator),
+    };
+    drop(rows);
+    let owed = episode_conn(conn, &job_id).await?.is_some_and(|episode| {
+        episode.turn_id == turn_id && episode.is_unfinished_failure() && episode.spent().is_none()
+    });
+    Ok(if owed {
+        FailureOwner::AutomaticRetry(OwedRecovery {
+            by: RecoveryOwner::UnownedRunning,
+            within_secs: UNOWNED_OWED_SECS,
+        })
+    } else {
+        FailureOwner::Operator
+    })
 }
 
 /// One running job nothing owns, with the evidence and the decision.
@@ -260,46 +317,27 @@ const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
       ORDER BY t.created_at DESC, t.sequence DESC
       LIMIT 1";
 
-async fn retry_chain(db: &LocalDb, turn_id: &str) -> Result<u32, String> {
-    let mut count = 0;
-    let mut next = Some(turn_id.to_string());
-    while let Some(id) = next {
-        let row = db
-            .query_opt(
-                "SELECT start_reason, predecessor_id FROM turns WHERE id = ?1",
-                (id,),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        match row {
-            Some((reason, predecessor)) if reason == "retry" => {
-                count += 1;
-                next = predecessor;
-            }
-            _ => break,
-        }
-    }
-    Ok(count)
-}
-
-async fn episode(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> {
-    let row = db
-        .query_opt(EPISODE_SQL, (job_id.to_string(),), |row| {
-            Ok((
-                row.text(0)?,
-                row.text(1)?,
-                row.text(2)?,
-                row.i64(3)?,
-                row.i64(4)? != 0,
-            ))
-        })
-        .await
-        .map_err(|error| format!("unowned-running sweep failed to load a turn: {error}"))?;
-    let Some((turn_id, state, end_reason, ended_at, dispatch_failed)) = row else {
+/// The job's episode, with its retry chain counted on the capacity retry's
+/// own counter.
+async fn episode_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> crate::storage::DbResult<Option<Episode>> {
+    let mut rows = conn
+        .query(EPISODE_SQL, cairn_db::turso::params![job_id])
+        .await?;
+    let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    let retries = retry_chain(db, &turn_id).await?;
+    let (turn_id, state, end_reason, ended_at, dispatch_failed) = (
+        row.text(0)?,
+        row.text(1)?,
+        row.text(2)?,
+        row.i64(3)?,
+        row.i64(4)? != 0,
+    );
+    drop(rows);
+    let retries = crate::execution::jobs::consecutive_retry_turn_count_conn(conn, &turn_id).await?;
     Ok(Some(Episode {
         turn_id,
         state,
@@ -308,6 +346,16 @@ async fn episode(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> 
         retries,
         dispatch_failed,
     }))
+}
+
+async fn episode(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> {
+    let job_id = job_id.to_string();
+    db.read(|conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move { episode_conn(conn, &job_id).await })
+    })
+    .await
+    .map_err(|error| format!("unowned-running sweep failed to load a turn: {error}"))
 }
 
 /// Every job in `db` in this module's shape whose decision is not `Leave`.
@@ -461,6 +509,28 @@ async fn tell(db: &LocalDb, job: &UnownedJob, cause: &Cause) -> Result<Vec<Strin
     .await
 }
 
+/// A reported job's failure is the operator's, with the reason nothing
+/// continued it: whatever the failure write owed it, the debt opens.
+fn hand_to_operator(db: &Arc<LocalDb>, job: &UnownedJob, cause: &Cause) -> Result<(), String> {
+    let turn_id = job.episode.turn_id.clone();
+    let tag = cause.tag();
+    run_db_blocking({
+        let db = db.clone();
+        move || async move {
+            db.write(|conn| {
+                let turn_id = turn_id.clone();
+                Box::pin(async move {
+                    cairn_db::stored_status::notifications::failure_reported(conn, &turn_id, tag)
+                        .await
+                })
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        }
+    })
+}
+
 /// Delete every undelivered fact whose node no longer stands reported.
 async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<usize, String> {
     let pending = db
@@ -520,6 +590,12 @@ pub(crate) fn sweep_unowned_running_in(
             Decision::Report(cause) => {
                 if let Some(node_uri) = job.child_node_uri.as_deref() {
                     reported_keys.insert(unowned_push_key(node_uri));
+                }
+                if let Err(error) = hand_to_operator(db, job, cause) {
+                    log::warn!(
+                        "unowned-running: job {}'s failure entry did not open: {error}",
+                        &job.job_id[..job.job_id.len().min(8)]
+                    );
                 }
                 let told = run_db_blocking({
                     let db = db.clone();

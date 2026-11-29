@@ -800,12 +800,23 @@ async fn reset_run_for_redispatch(db: &LocalDb, run_id: &str, job_id: &str) -> R
             )
             .await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
-            conn.execute(
-                "UPDATE turns SET state = 'failed', ended_at = ?1, updated_at = ?1 \
-                 WHERE job_id = ?2 AND state = 'pending'",
-                params![now, job_id.as_str()],
-            )
-            .await?;
+            let mut rows = conn
+                .query(
+                    "UPDATE turns SET state = 'failed', ended_at = ?1, updated_at = ?1 \
+                     WHERE job_id = ?2 AND state = 'pending' RETURNING id",
+                    params![now, job_id.as_str()],
+                )
+                .await?;
+            let mut failed = Vec::new();
+            while let Some(row) = rows.next().await? {
+                failed.push(row.text(0)?);
+            }
+            drop(rows);
+            for turn_id in &failed {
+                use cairn_db::stored_status::notifications as stored;
+                let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator)
+                    .await?;
+            }
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
             // `started_at` restarts with the run: the stale-run reaper measures
             // its grace from it, and the old value would leave a re-dispatched

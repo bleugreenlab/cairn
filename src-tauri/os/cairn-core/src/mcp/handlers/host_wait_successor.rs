@@ -462,13 +462,17 @@ fn start_inline_host_wait_successor_locked(
                 let (end_reason, turn_id, run_id) =
                     (end_reason.clone(), turn_id.clone(), run_id.clone());
                 Box::pin(async move {
-                    conn.execute(
-                        "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2 \
-                         WHERE id = ?3 AND run_id = ?4 AND state = 'running'",
-                        params![end_reason.as_str(), chrono::Utc::now().timestamp(),
-                            turn_id.as_str(), run_id.as_str()],
-                    )
-                    .await?;
+                    let cancelled = conn
+                        .execute(
+                            "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2 \
+                             WHERE id = ?3 AND run_id = ?4 AND state = 'running'",
+                            params![end_reason.as_str(), chrono::Utc::now().timestamp(),
+                                turn_id.as_str(), run_id.as_str()],
+                        )
+                        .await?;
+                    if cancelled > 0 {
+                        cancelled_turn_written(conn, &turn_id).await?;
+                    }
                     let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                         conn,
                         &turn_id,
@@ -527,6 +531,7 @@ fn cancel_inline_pending_successor(
                         )
                         .await?;
                     if changed > 0 {
+                        cancelled_turn_written(conn, &turn_id).await?;
                         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                             conn,
                             &turn_id,
@@ -765,6 +770,7 @@ fn settle_undriven_successor_locked(
                         )
                         .await?;
                     if settled > 0 {
+                        cancelled_turn_written(conn, &turn_id).await?;
                         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                             conn,
                             &turn_id,
@@ -783,6 +789,17 @@ fn settle_undriven_successor_locked(
         }
         Ok(settled > 0)
     })
+}
+
+/// A successor this module minted was cancelled undriven: its blocking
+/// questions stop waiting on the operator.
+async fn cancelled_turn_written(
+    conn: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+) -> DbResult<()> {
+    use cairn_db::stored_status::notifications as stored;
+    let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
+    Ok(())
 }
 
 /// Record on the answered row why its answer did not resume the job, so the
@@ -913,6 +930,13 @@ pub(super) async fn ensure_successor_turn(
     conn.execute(
         "UPDATE jobs SET current_turn_id = ?1 WHERE id = ?2",
         params![turn_id.as_str(), job_id],
+    )
+    .await?;
+    let _ = cairn_db::stored_status::notifications::turn_started(
+        conn,
+        job_id,
+        &turn_id,
+        i64::from(now),
     )
     .await?;
     let _ = cairn_db::stored_status::jobs::set_head_turn(

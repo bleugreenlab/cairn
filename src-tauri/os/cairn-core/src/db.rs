@@ -610,7 +610,33 @@ impl DbState {
 
     #[cfg(test)]
     pub(crate) async fn register_team_db_for_test(&self, team_id: TeamId, db: Arc<LocalDb>) {
+        self.route_like_private(&db);
         self.teams.write().await.insert(team_id, db);
+    }
+
+    /// Send every database's committed stored-status announcements to `hook`:
+    /// the private database, each open team replica, and (through
+    /// [`Self::route_like_private`]) every replica opened later.
+    pub fn route_announcements(&self, hook: cairn_db::stored_status::AnnouncementHook) {
+        self.local.announcements().set(hook.clone());
+        match self.teams.try_read() {
+            Ok(teams) => {
+                for team in teams.values() {
+                    team.announcements().set(hook.clone());
+                }
+            }
+            Err(_) => log::warn!(
+                "stored-status announcements: team replicas were being opened while the host \
+                 routed announcements; a replica opened now keeps the previous route"
+            ),
+        }
+    }
+
+    /// A team replica announces to the same host as the private database.
+    fn route_like_private(&self, team: &LocalDb) {
+        if let Some(hook) = self.local.announcements().hook() {
+            team.announcements().set(hook);
+        }
     }
 
     /// Opens (or returns the already-open) synced replica for a team, running
@@ -733,6 +759,7 @@ impl DbState {
                 log::warn!("incremental pack catalog backfill failed: {error}");
             }
         }
+        self.route_like_private(&db);
         let db = Arc::new(db);
         self.teams
             .write()
@@ -975,6 +1002,7 @@ impl DbState {
     /// desktop gap shipped.
     #[cfg(feature = "test-utils")]
     pub async fn insert_team_db_for_test(&self, team_id: &str, db: Arc<LocalDb>) {
+        self.route_like_private(&db);
         self.teams.write().await.insert(team_id.to_string(), db);
     }
 

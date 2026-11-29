@@ -3,7 +3,7 @@
 pub use cairn_db::lineage::home_uri_for_job;
 pub(crate) use cairn_db::lineage::home_uri_for_job_conn;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::config::slugify_resource_segment;
 use crate::db_records::{db_job_from_row, DbJob, JOB_COLUMNS};
@@ -1002,65 +1002,50 @@ pub async fn node_status_indicators(
     .map_err(CairnError::from)
 }
 
-/// The published thread rollup for one project.
-///
-/// The SQL behind it joins every thread's jobs and evaluates a correlated
-/// head-turn, prompt and permission lookup per job, so it costs the same whether
-/// one thread moved or none did. It is served from the orchestrator's cadenced
-/// cache: a read returns the last published snapshot at once, and the cache
-/// rebuilds at most once per [`STATUS_ROLLUP_FLOOR`] and announces a changed
-/// answer. A read waits only on a cold start.
-///
-/// [`STATUS_ROLLUP_FLOOR`]: crate::orchestrator::generation_cache::STATUS_ROLLUP_FLOOR
-pub async fn published_thread_status_indicators(
-    orch: &crate::orchestrator::Orchestrator,
-    project_id: &str,
-) -> Result<Vec<ThreadStatusIndicator>, CairnError> {
-    orch.thread_status_cache
-        .get(project_id)
-        .await
-        .map(|snapshot| snapshot.indicators.clone())
-        .map_err(CairnError::Internal)
-}
-
-/// Rebuild one project's thread rollup from its owning database: the thread
-/// status cache's rebuild, and nothing else's.
-pub(crate) async fn rebuild_thread_status(
+/// One project's thread rows, read from its owning database.
+pub async fn thread_status_for_project(
     dbs: &crate::db::DbState,
     project_id: &str,
-) -> Result<ThreadStatusSnapshot, String> {
+) -> Result<Vec<ThreadStatusIndicator>, CairnError> {
     let db = crate::execution::routing::owning_db_for_project(dbs, project_id)
         .await
-        .map_err(|error| error.to_string())?;
-    thread_status_snapshot(&db, &dbs.local, project_id)
-        .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| CairnError::Internal(error.to_string()))?;
+    thread_status_indicators(&db, &dbs.local, project_id).await
 }
 
-/// Everything one project's thread rows show, plus the evidence needed to decide
-/// which later writes could change it.
-///
-/// The two halves are materialized together because they are read together and a
-/// half-fenced projection is not fenced: while the unread count was recomputed on
-/// every read, a warm activity snapshot saved nothing a sidebar poll could feel.
-///
-/// Compared whole after each rebuild, so an unchanged rollup is not announced.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ThreadStatusSnapshot {
-    pub(crate) indicators: Vec<ThreadStatusIndicator>,
-    /// Every job the rollup above actually read.
-    ///
-    /// This is the projection telling its invalidator what it depends on. A
-    /// `turns`, `runs`, or `events` write names the job it belongs to, and a job
-    /// outside this set is an issue node's — it cannot move any row in
-    /// `indicators`, so it must not be allowed to cold this snapshot. In the
-    /// sample workspace behind CAIRN-4331 that distinction is 121 jobs against
-    /// 15,000, and roughly four out of five transcript writes.
-    ///
-    /// Replaced wholesale on every rebuild, so it cannot drift: a job that leaves
-    /// a thread leaves the set at the next rebuild, and a job that joins one
-    /// announces itself through its own `jobs` write before it can produce any.
-    pub(crate) thread_job_ids: HashSet<String>,
+/// Every thread row of a project, from stored facts only: the thread list
+/// with each one's stored unread count, the live jobs under them
+/// (`idx_jobs_sidebar_live`), and the pending tenets and requests. Four
+/// indexed reads, plus the request census's thread-URI lookup; none derives
+/// a state from turns, prompts, permissions or events.
+pub async fn thread_status_indicators(
+    db: &LocalDb,
+    private_db: &LocalDb,
+    project_id: &str,
+) -> Result<Vec<ThreadStatusIndicator>, CairnError> {
+    let unread = thread_unread_counts(db, project_id).await?;
+    let activity = thread_live_activity(db, project_id).await?;
+    let pending_tenets = thread_pending_tenet_counts(db, project_id).await?;
+    let pending_requests = thread_pending_request_counts(db, private_db, project_id).await?;
+    let mut rows: Vec<_> = unread
+        .into_iter()
+        .map(|(thread_id, unread)| ThreadStatusIndicator {
+            activity: activity
+                .get(&thread_id)
+                .copied()
+                .unwrap_or(NodeActivity::Idle),
+            unread_count: unread.count,
+            latest_event_rowid: unread.latest_event_rowid,
+            pending_request_count: pending_requests
+                .get(&thread_id)
+                .copied()
+                .unwrap_or_default(),
+            pending_tenet_count: pending_tenets.get(&thread_id).copied().unwrap_or_default(),
+            thread_id,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+    Ok(rows)
 }
 
 /// Request authority stays private even when the threads being projected live
@@ -1113,41 +1098,6 @@ async fn thread_pending_request_counts(
     .map_err(CairnError::Storage)
 }
 
-async fn thread_status_snapshot(
-    db: &LocalDb,
-    private_db: &LocalDb,
-    project_id: &str,
-) -> Result<ThreadStatusSnapshot, CairnError> {
-    let activity = thread_activity_rows(db, project_id).await?;
-    let unread = thread_unread_counts(db, project_id).await?;
-    let pending_tenets = thread_pending_tenet_counts(db, project_id).await?;
-    let pending_requests = thread_pending_request_counts(db, private_db, project_id).await?;
-    Ok(ThreadStatusSnapshot {
-        indicators: activity
-            .rows
-            .iter()
-            .map(|row| {
-                let unread = unread.get(&row.thread_id).copied().unwrap_or_default();
-                ThreadStatusIndicator {
-                    thread_id: row.thread_id.clone(),
-                    activity: row.activity,
-                    unread_count: unread.count,
-                    latest_event_rowid: unread.latest_event_rowid,
-                    pending_request_count: pending_requests
-                        .get(&row.thread_id)
-                        .copied()
-                        .unwrap_or_default(),
-                    pending_tenet_count: pending_tenets
-                        .get(&row.thread_id)
-                        .copied()
-                        .unwrap_or_default(),
-                }
-            })
-            .collect(),
-        thread_job_ids: activity.job_ids,
-    })
-}
-
 /// Everything one thread row shows about itself beyond its name: whether work is
 /// happening under it right now, how many of its tenets await the operator's
 /// verdict, and how much of its transcript this operator has not seen. They are
@@ -1178,109 +1128,46 @@ pub struct ThreadStatusIndicator {
     pending_request_count: i64,
 }
 
-/// One thread's live activity — the half of a thread row that is a pure function
-/// of orchestration state, and therefore the half worth caching per generation.
-///
-/// Separate from [`ThreadStatusIndicator`] because the unread count has a
-/// completely different dependency set: it moves on every durable event, which
-/// no snapshot keyed on the activity inputs could notice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadActivityRow {
-    pub thread_id: String,
-    pub activity: NodeActivity,
+/// A job's sidebar activity from its stored rank
+/// ([`cairn_db::stored_status::jobs::SIDEBAR_ACTIVITY_RANK_SQL`]).
+fn activity_of_rank(rank: i64) -> NodeActivity {
+    match rank {
+        2 => NodeActivity::AwaitingInput,
+        1 => NodeActivity::Running,
+        _ => NodeActivity::Idle,
+    }
 }
 
-/// The one selector behind every thread activity indicator.
-///
-/// Named so the snapshot rebuild and the query-plan assertion below run the
-/// exact same statement: a second, approximate copy of this SQL would let the
-/// plan test pass while the projection took a different path.
-pub(crate) const THREAD_STATUS_ROWS_SQL: &str = "SELECT
-        t.id,
-        j.id AS job_id,
-        COALESCE(
-            (SELECT ct.state FROM turns ct WHERE ct.id = j.current_turn_id),
-            (SELECT tu.state
-               FROM turns tu
-              WHERE tu.job_id = j.id
-              ORDER BY tu.created_at DESC, tu.sequence DESC
-              LIMIT 1)
-        ) AS head_turn_state,
-        EXISTS (
-            SELECT 1 FROM prompts p
-             WHERE p.turn_id = j.current_turn_id
-               AND p.response IS NULL
-               AND p.withdrawn_at IS NULL
-        ) AS has_pending_prompt,
-        EXISTS (
-            SELECT 1 FROM permission_requests pr
-             LEFT JOIN runs r ON pr.run_id = r.id
-             WHERE COALESCE(pr.job_id, r.job_id) = j.id
-               AND pr.status = 'pending'
-        ) AS has_pending_permission
-   FROM threads t
-   LEFT JOIN jobs j ON j.thread_id = t.id
-  WHERE t.project_id = ?1";
-
-/// One project's thread activity, and the jobs it was derived from.
-pub struct ThreadActivity {
-    pub rows: Vec<ThreadActivityRow>,
-    /// Every job the statement visited, whatever its state. Collected here
-    /// rather than re-queried because the rollup already joins exactly this set,
-    /// and because a dependency list assembled by a second statement could
-    /// disagree with the one the answer was actually built from.
-    pub job_ids: HashSet<String>,
+/// Each thread's activity, rolled up over its live jobs, with
+/// `AwaitingInput > Running > Idle` precedence, so a thread reads as live
+/// while its own session or a task it delegated works. A thread with no live
+/// job is absent (idle).
+fn thread_live_activity_sql() -> String {
+    use cairn_db::stored_status::jobs::{SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_LIVE_SQL};
+    format!(
+        "SELECT thread_id, MAX({SIDEBAR_ACTIVITY_RANK_SQL})
+           FROM jobs INDEXED BY idx_jobs_sidebar_live
+          WHERE project_id = ?1 AND thread_id IS NOT NULL AND {SIDEBAR_LIVE_SQL}
+          GROUP BY thread_id"
+    )
 }
 
-/// Batched, project-scoped live activity for every thread, one row per thread.
-///
-/// A thread's status column is permanently `active` and says nothing, so what a
-/// thread row actually wants to show is whether work is happening under it right
-/// now. That is the same head-turn question `node_status_indicators` answers,
-/// rolled up per thread and computed for the whole project in one statement
-/// rather than a per-row fan-out.
-pub async fn thread_activity_rows(
+async fn thread_live_activity(
     db: &LocalDb,
     project_id: &str,
-) -> Result<ThreadActivity, CairnError> {
+) -> Result<HashMap<String, NodeActivity>, CairnError> {
     let project_id = project_id.to_string();
     db.read(|conn| {
         let project_id = project_id.clone();
         Box::pin(async move {
             let mut rows = conn
-                .query(THREAD_STATUS_ROWS_SQL, params![project_id.as_str()])
+                .query(thread_live_activity_sql(), params![project_id.as_str()])
                 .await?;
-            // Every thread gets a row, including one whose LEFT JOIN found no
-            // job at all: a thread with no work under it is idle, not absent.
-            // Ordered, because the snapshot is compared whole after each
-            // rebuild: a hash map's per-instance seed would reorder the rows
-            // every time and announce a change that never happened.
-            let mut by_thread: std::collections::BTreeMap<String, NodeActivity> =
-                std::collections::BTreeMap::new();
-            let mut job_ids: HashSet<String> = HashSet::new();
+            let mut by_thread = HashMap::new();
             while let Some(row) = rows.next().await? {
-                let thread_id = row.text(0)?;
-                if let Some(job_id) = row.opt_text(1)? {
-                    job_ids.insert(job_id);
-                }
-                let activity = derive_node_activity(
-                    row.opt_text(2)?.as_deref(),
-                    row.i64(3)? != 0,
-                    row.i64(4)? != 0,
-                );
-                let entry = by_thread.entry(thread_id).or_insert(NodeActivity::Idle);
-                *entry = rollup_activity([*entry, activity]);
+                by_thread.insert(row.text(0)?, activity_of_rank(row.i64(1)?));
             }
-            Ok::<ThreadActivity, DbError>(ThreadActivity {
-                rows: by_thread
-                    .into_iter()
-                    .map(|(thread_id, activity)| ThreadActivityRow {
-                        thread_id,
-                        activity,
-                    })
-                    .collect(),
-                job_ids,
-            })
+            Ok::<_, DbError>(by_thread)
         })
     })
     .await
@@ -1310,6 +1197,7 @@ pub(crate) const UNREAD_COUNT_CAP: i64 = 100;
 ///
 /// Bound to the alias `e`, and used for BOTH the count and the watermark that
 /// clears it, so "what is unread" and "what marking viewed consumes" cannot drift.
+#[cfg(test)]
 pub(crate) const UNREAD_EVENT_SHAPE: &str = "e.parent_tool_use_id IS NULL";
 
 /// The one selector behind every thread's unread count.
@@ -1347,7 +1235,11 @@ pub(crate) const UNREAD_EVENT_SHAPE: &str = "e.parent_tool_use_id IS NULL";
 ///
 /// The per-session counts are summed rather than capped individually: the cap
 /// belongs to the thread's total, and [`thread_unread_counts`] applies it once.
-fn thread_unread_rows_sql() -> String {
+///
+/// Kept as the oracle the stored count (`stored_status::threads`) is tested
+/// against; nothing reads it in production.
+#[cfg(test)]
+pub(crate) fn thread_unread_rows_sql() -> String {
     format!(
         "SELECT
         t.id,
@@ -1390,6 +1282,15 @@ fn thread_unread_rows_sql() -> String {
     )
 }
 
+/// Each thread's stored unread count (`cairn_db::stored_status::threads`)
+/// and the rowid it was counted against, which is the newest entry, or the
+/// acknowledged position when the thread has none.
+const THREAD_UNREAD_STORED_SQL: &str = "SELECT t.id, rp.unread_count,
+        MAX(COALESCE(rp.latest_event_rowid, 0), COALESCE(rp.acknowledged_event_rowid, 0))
+   FROM threads t
+   LEFT JOIN thread_read_positions rp ON rp.thread_id = t.id
+  WHERE t.project_id = ?1";
+
 /// One thread's unread facts: how many entries are waiting, and the exact rowid
 /// that number was computed against.
 ///
@@ -1417,8 +1318,9 @@ pub async fn thread_unread_counts(
     db.read(|conn| {
         let project_id = project_id.clone();
         Box::pin(async move {
-            let sql = thread_unread_rows_sql();
-            let mut rows = conn.query(&sql, params![project_id.as_str()]).await?;
+            let mut rows = conn
+                .query(THREAD_UNREAD_STORED_SQL, params![project_id.as_str()])
+                .await?;
             let mut by_thread: HashMap<String, ThreadUnread> = HashMap::new();
             while let Some(row) = rows.next().await? {
                 let thread_id = row.text(0)?;
@@ -1509,38 +1411,14 @@ pub async fn mark_thread_viewed(
     db.write(|conn| {
         let thread_id = thread_id.clone();
         Box::pin(async move {
-            let sql = format!(
-                "WITH observed AS (
-                     SELECT COALESCE((
-                         SELECT MAX(e.rowid)
-                           FROM jobs j
-                           JOIN sessions s ON s.job_id = j.id
-                           JOIN events e ON e.session_id = s.id
-                          WHERE j.thread_id = ?1
-                            AND {session}
-                            AND {shape}
-                     ), 0) AS newest
-                 )
-                 INSERT INTO thread_read_positions
-                        (thread_id, acknowledged_event_rowid, updated_at)
-                 SELECT ?1, MIN(?3, observed.newest), ?2
-                   FROM observed
-                  WHERE EXISTS (SELECT 1 FROM threads WHERE id = ?1)
-                 ON CONFLICT(thread_id) DO UPDATE SET
-                        acknowledged_event_rowid = MAX(
-                            thread_read_positions.acknowledged_event_rowid,
-                            excluded.acknowledged_event_rowid
-                        ),
-                        updated_at = excluded.updated_at
-                 WHERE excluded.acknowledged_event_rowid
-                       > thread_read_positions.acknowledged_event_rowid",
-                session = crate::threads::SESSION_JOB_SHAPE,
-                shape = UNREAD_EVENT_SHAPE,
-            );
-            let changed = conn
-                .execute(&sql, params![thread_id.as_str(), now, through_rowid])
-                .await?;
-            Ok::<bool, DbError>(changed > 0)
+            let written = cairn_db::stored_status::threads::thread_viewed(
+                conn,
+                &thread_id,
+                through_rowid,
+                now,
+            )
+            .await?;
+            Ok::<bool, DbError>(written.changed())
         })
     })
     .await
@@ -1601,130 +1479,59 @@ pub struct IssueStatusIndicator {
     agents: Vec<IssueAgentRef>,
     /// The issue's current pull request, if any.
     pr: Option<IssuePrIndicator>,
-    /// Current-execution job ids. Not itself a rendered field: the transport
-    /// command tests these against the orchestrator's in-memory turn-end-checks
-    /// set to fill `checks_running`, which no SQL column records.
-    pub job_ids: Vec<String>,
-    /// Whether turn-end review checks are currently in flight for the issue.
-    /// This is NOT persisted anywhere — it is an in-memory runtime fact on the
-    /// orchestrator (`Orchestrator::turn_end_checks_in_flight`), so the pure SQL
-    /// query here always leaves it `false`; the transport command decorates it
-    /// from `job_ids`. Kept on this struct (rather than layered on later) so the
-    /// serialized payload is whole.
-    pub checks_running: bool,
+    /// Whether a current-execution job's turn-end check attempt is in flight
+    /// (`jobs.turn_end_attempt_state`).
+    checks_running: bool,
     /// Whether a latest non-PR artifact version is awaiting human confirmation.
     /// This deliberately excludes `create-pr`: open PR attention is represented
     /// by `pr`, not by the generic artifact-review glyph.
     artifact_waiting: bool,
 }
 
-/// Roll several jobs' activities into one issue-level signal with
-/// `AwaitingInput > Running > Idle` precedence.
-fn rollup_activity(activities: impl IntoIterator<Item = NodeActivity>) -> NodeActivity {
-    let mut rolled = NodeActivity::Idle;
-    for activity in activities {
-        match activity {
-            NodeActivity::AwaitingInput => return NodeActivity::AwaitingInput,
-            NodeActivity::Running => rolled = NodeActivity::Running,
-            NodeActivity::Idle => {}
-        }
-    }
-    rolled
+/// Every live issue of a project with what its canonical execution stores:
+/// the waiting-artifact count and its current pull request's row, by primary
+/// key.
+const ISSUE_ROWS_SQL: &str = "SELECT i.id, e.awaiting_artifacts,
+        m.id, m.github_pr_number, m.github_pr_url, m.status, m.github_state,
+        m.github_review, m.github_mergeable, m.checks_status, m.is_local
+   FROM issues i INDEXED BY idx_issues_project_status
+   LEFT JOIN executions e ON e.issue_id = i.id AND e.lifecycle = 'canonical'
+   LEFT JOIN merge_requests m ON m.id = e.current_pr_id
+  WHERE i.project_id = ?1 AND i.status IN ('active', 'waiting')";
+
+/// The live jobs of a project's canonical executions
+/// (`idx_jobs_sidebar_live`), each with its activity rank, whether its
+/// turn-end checks run, and when its head turn last moved.
+fn issue_live_jobs_sql() -> String {
+    use cairn_db::stored_status::jobs::{
+        SIDEBAR_ACTIVITY_RANK_SQL, SIDEBAR_CHECKS_RUNNING_SQL, SIDEBAR_LIVE_SQL,
+    };
+    format!(
+        "SELECT j.issue_id, j.id, j.node_name, j.agent_config_id,
+                {SIDEBAR_ACTIVITY_RANK_SQL}, {SIDEBAR_CHECKS_RUNNING_SQL},
+                COALESCE(j.activity_at, j.updated_at)
+           FROM jobs j INDEXED BY idx_jobs_sidebar_live
+           JOIN executions e ON e.id = j.execution_id AND e.lifecycle = 'canonical'
+          WHERE j.project_id = ?1 AND j.issue_id IS NOT NULL AND {SIDEBAR_LIVE_SQL}"
+    )
 }
 
-/// Batched, project-scoped live status indicators for every in-progress
-/// (active/waiting) issue in a project, one row per issue. A small constant
-/// number of SQL statements — never a per-issue fan-out — computes, per issue:
-/// the rolled-up agent activity (running/awaiting-input/idle) and the live
-/// agents behind it, plus the cached PR facts.
-///
-/// Activity + agents are derived over the issue's CURRENT execution (highest
-/// `executions.seq`) using the same three facts as `node_status_indicators`
-/// (head-turn state, pending prompt, pending permission) via the shared
-/// `derive_node_activity`. The head-turn state is read from `jobs.current_turn_id`
-/// first because turn sequence restarts on cold-resume reseed session rotation.
-/// The PR is the issue's most relevant `merge_requests`
-/// row scoped to that same current execution (an open one preferred, else the
-/// most recently updated), matched through BOTH supported ownership shapes:
-/// a row whose `job_id` is a current-execution job, or — the legacy first-class
-/// PR-node shape (migration 0019) — a row whose `job_id` is an `action_runs.id`
-/// whose `parent_job_id` is a current-execution job. This mirrors the
-/// parent-job/action-run fallback the other PR readers use
-/// (`merge_requests::queries::get_summaries_for_action_runs`).
-///
-/// `checks_running` is intentionally left `false` here: whether turn-end review
-/// checks are in flight is an in-memory orchestrator fact with no DB column, so
-/// the transport command fills it from `Orchestrator::turn_end_checks_in_flight`
-/// using the returned `job_ids`.
-const ISSUE_STATUS_JOB_ROWS_SQL: &str = "SELECT
-    i.id AS issue_id,
-    j.id AS job_id,
-    j.node_name,
-    j.agent_config_id,
-    COALESCE(
-        (SELECT ct.state FROM turns ct WHERE ct.id = j.current_turn_id),
-        (SELECT t.state
-           FROM turns t
-          WHERE t.job_id = j.id
-          ORDER BY t.created_at DESC, t.sequence DESC
-          LIMIT 1)
-    ) AS head_turn_state,
-    COALESCE(
-        (SELECT ct.updated_at FROM turns ct WHERE ct.id = j.current_turn_id),
-        j.updated_at
-    ) AS activity_updated_at,
-    EXISTS (
-        SELECT 1 FROM prompts p
-         WHERE p.turn_id = j.current_turn_id
-           AND p.response IS NULL
-           AND p.withdrawn_at IS NULL
-    ) AS has_pending_prompt,
-    EXISTS (
-        SELECT 1 FROM permission_requests pr
-         LEFT JOIN runs r ON pr.run_id = r.id
-         WHERE COALESCE(pr.job_id, r.job_id) = j.id
-           AND pr.status = 'pending'
-    ) AS has_pending_permission
- FROM issues i
- JOIN jobs j ON j.issue_id = i.id
- WHERE i.project_id = ?1
-   AND i.status IN ('active', 'waiting')
-   AND j.execution_id = (
-       SELECT e.id FROM executions e
-        WHERE e.issue_id = i.id
-        ORDER BY e.seq DESC
-        LIMIT 1
-   )";
+/// One project's issue rows, read from its owning database.
+pub async fn issue_status_for_project(
+    dbs: &crate::db::DbState,
+    project_id: &str,
+) -> Result<Vec<IssueStatusIndicator>, CairnError> {
+    let db = crate::execution::routing::owning_db_for_project(dbs, project_id)
+        .await
+        .map_err(|error| CairnError::Internal(error.to_string()))?;
+    issue_status_indicators(&db, project_id).await
+}
 
-const ISSUE_STATUS_PR_ROWS_SQL: &str = "WITH current_jobs AS (
-    SELECT i.id AS issue_id, j.id AS job_id
-      FROM issues i
-      JOIN jobs j ON j.issue_id = i.id
-     WHERE i.project_id = ?1
-       AND i.status IN ('active', 'waiting')
-       AND j.execution_id = (
-           SELECT e.id FROM executions e
-            WHERE e.issue_id = i.id
-            ORDER BY e.seq DESC
-            LIMIT 1
-       )
-), owned_merge_requests AS (
-    SELECT cj.issue_id, m.*
-      FROM current_jobs cj
-      JOIN merge_requests m ON m.job_id = cj.job_id
-    UNION ALL
-    SELECT cj.issue_id, m.*
-      FROM current_jobs cj
-      JOIN action_runs ar ON ar.parent_job_id = cj.job_id
-      JOIN merge_requests m ON m.job_id = ar.id
-)
-SELECT issue_id, github_pr_number, github_pr_url, status, github_state,
-       github_review, github_mergeable, checks_status, is_local
-  FROM owned_merge_requests
- ORDER BY issue_id,
-          CASE status WHEN 'open' THEN 0 ELSE 1 END,
-          updated_at DESC";
-
+/// Every live (active or waiting) issue's sidebar row, from stored facts
+/// only, in two indexed statements: the issues with their canonical
+/// execution and its pull request, and the live jobs under canonical
+/// executions. An issue's current execution is its canonical lineage, not its
+/// highest seq; nothing here reads turns, prompts, permissions or artifacts.
 pub async fn issue_status_indicators(
     db: &LocalDb,
     project_id: &str,
@@ -1733,237 +1540,78 @@ pub async fn issue_status_indicators(
     db.read(|conn| {
         let project_id = project_id.clone();
         Box::pin(async move {
-            // (1) Base set: every in-progress issue in the project. Included even
-            // with zero jobs, so a freshly-activated issue still gets a row.
-            let mut issue_ids: Vec<String> = Vec::new();
+            let mut out: Vec<IssueStatusIndicator> = Vec::new();
             let mut rows = conn
-                .query(
-                    "SELECT id FROM issues
-                      WHERE project_id = ?1
-                        AND status IN ('active', 'waiting')
-                      ORDER BY id",
-                    params![project_id.as_str()],
-                )
+                .query(ISSUE_ROWS_SQL, params![project_id.as_str()])
                 .await?;
             while let Some(row) = rows.next().await? {
-                issue_ids.push(row.text(0)?);
-            }
-
-            // (2) Current-execution jobs for those issues, each with the three
-            // activity facts and the agent columns, in ONE statement. Includes
-            // task jobs (a running sub-agent means the issue is running), exactly
-            // like `node_status_indicators`.
-            struct JobRow {
-                issue_id: String,
-                job_id: String,
-                node_name: Option<String>,
-                agent_config_id: Option<String>,
-                activity: NodeActivity,
-                activity_updated_at: i64,
-            }
-            let mut job_rows: Vec<JobRow> = Vec::new();
-            let mut rows = conn
-                .query(ISSUE_STATUS_JOB_ROWS_SQL, params![project_id.as_str()])
-                .await?;
-            while let Some(row) = rows.next().await? {
-                let issue_id = row.text(0)?;
-                let job_id = row.text(1)?;
-                let node_name = row.opt_text(2)?;
-                let agent_config_id = row.opt_text(3)?;
-                let head_turn_state = row.opt_text(4)?;
-                let activity_updated_at = row.i64(5)?;
-                let has_pending_prompt = row.i64(6)? != 0;
-                let has_pending_permission = row.i64(7)? != 0;
-                job_rows.push(JobRow {
-                    issue_id,
-                    job_id,
-                    node_name,
-                    agent_config_id,
-                    activity: derive_node_activity(
-                        head_turn_state.as_deref(),
-                        has_pending_prompt,
-                        has_pending_permission,
-                    ),
-                    activity_updated_at,
-                });
-            }
-
-            // (3) The most relevant PR for each issue's CURRENT execution: open
-            // preferred, else the most recently updated. Scoped to the same
-            // highest-`seq` execution as the activity above (keying by `issue_id`
-            // alone would leak a stale open PR from an OLDER execution onto an
-            // issue whose current execution has none yet), and matched through
-            // BOTH `merge_requests` ownership shapes: `job_id` is either a
-            // current-execution job directly, or an `action_runs.id` whose
-            // `parent_job_id` is a current-execution job (migration 0019's
-            // first-class PR-node shape, which the other PR readers resolve via
-            // the same action-run parent fallback).
-            struct PrRow {
-                issue_id: String,
-                pr: IssuePrIndicator,
-            }
-            let mut pr_rows: Vec<PrRow> = Vec::new();
-            let mut rows = conn
-                .query(ISSUE_STATUS_PR_ROWS_SQL, params![project_id.as_str()])
-                .await?;
-            while let Some(row) = rows.next().await? {
-                pr_rows.push(PrRow {
+                let pr = match row.opt_text(2)? {
+                    Some(_) => Some(IssuePrIndicator {
+                        pr_number: row.opt_i64(3)?,
+                        pr_url: row.opt_text(4)?,
+                        status: row.text(5)?,
+                        github_state: row.opt_text(6)?,
+                        review_decision: row.opt_text(7)?,
+                        mergeable: row.opt_text(8)?,
+                        checks_status: row.opt_text(9)?,
+                        is_local: row.opt_i64(10)?.unwrap_or(0) != 0,
+                    }),
+                    None => None,
+                };
+                out.push(IssueStatusIndicator {
                     issue_id: row.text(0)?,
-                    pr: IssuePrIndicator {
-                        pr_number: row.opt_i64(1)?,
-                        pr_url: row.opt_text(2)?,
-                        status: row.text(3)?,
-                        github_state: row.opt_text(4)?,
-                        review_decision: row.opt_text(5)?,
-                        mergeable: row.opt_text(6)?,
-                        checks_status: row.opt_text(7)?,
-                        is_local: row.opt_i64(8)?.unwrap_or(0) != 0,
-                    },
+                    activity: NodeActivity::Idle,
+                    agents: Vec::new(),
+                    pr,
+                    checks_running: false,
+                    artifact_waiting: row.opt_i64(1)?.unwrap_or(0) > 0,
                 });
             }
-
-            // Group jobs and PRs by issue in Rust, then assemble in the base
-            // order. First PR row per issue wins (the ORDER BY already prefers an
-            // open/most-recent one).
-            let mut jobs_by_issue: HashMap<String, Vec<JobRow>> = HashMap::new();
-            for job in job_rows {
-                jobs_by_issue
-                    .entry(job.issue_id.clone())
-                    .or_default()
-                    .push(job);
-            }
-            let mut pr_by_issue: HashMap<String, IssuePrIndicator> = HashMap::new();
-            for pr_row in pr_rows {
-                pr_by_issue.entry(pr_row.issue_id).or_insert(pr_row.pr);
-            }
-
-            // (4) Issues whose current execution has a latest non-PR artifact
-            // version still awaiting confirmation. An older unconfirmed version
-            // does not count once a newer version in the same output chain exists.
-            let mut artifact_waiting_issues = std::collections::HashSet::new();
+            drop(rows);
+            let index: HashMap<String, usize> = out
+                .iter()
+                .enumerate()
+                .map(|(at, indicator)| (indicator.issue_id.clone(), at))
+                .collect();
             let mut rows = conn
-                .query(
-                    "SELECT DISTINCT i.id
-                       FROM issues i
-                       JOIN jobs j ON j.issue_id = i.id
-                       JOIN artifacts a ON a.job_id = j.id
-                      WHERE i.project_id = ?1
-                        AND i.status IN ('active', 'waiting')
-                        AND j.execution_id = (
-                            SELECT e.id FROM executions e
-                             WHERE e.issue_id = i.id
-                             ORDER BY e.seq DESC
-                             LIMIT 1
-                        )
-                        AND a.artifact_type != 'create-pr'
-                        AND a.confirmed = 0
-                        AND NOT EXISTS (
-                            SELECT 1 FROM artifacts newer
-                             WHERE newer.job_id = a.job_id
-                               AND newer.output_name IS a.output_name
-                               AND newer.version > a.version
-                        )",
-                    params![project_id.as_str()],
-                )
+                .query(issue_live_jobs_sql(), params![project_id.as_str()])
                 .await?;
             while let Some(row) = rows.next().await? {
-                artifact_waiting_issues.insert(row.text(0)?);
+                let Some(&at) = index.get(&row.text(0)?) else {
+                    continue;
+                };
+                let indicator = &mut out[at];
+                let activity = activity_of_rank(row.i64(4)?);
+                indicator.checks_running |= row.i64(5)? != 0;
+                if activity == NodeActivity::Idle {
+                    continue;
+                }
+                if activity == NodeActivity::AwaitingInput
+                    || indicator.activity == NodeActivity::Idle
+                {
+                    indicator.activity = activity;
+                }
+                indicator.agents.push(IssueAgentRef {
+                    job_id: row.text(1)?,
+                    node_name: row.opt_text(2)?,
+                    agent_config_id: row.opt_text(3)?,
+                    activity,
+                    activity_updated_at: row.opt_i64(6)?.unwrap_or(0),
+                });
             }
-
-            let mut out = Vec::with_capacity(issue_ids.len());
-            for issue_id in issue_ids {
-                let jobs = jobs_by_issue.remove(&issue_id).unwrap_or_default();
-                let activity = rollup_activity(jobs.iter().map(|job| job.activity));
-                let mut agents: Vec<_> = jobs
-                    .iter()
-                    .filter(|job| job.activity != NodeActivity::Idle)
-                    .map(|job| IssueAgentRef {
-                        job_id: job.job_id.clone(),
-                        node_name: job.node_name.clone(),
-                        agent_config_id: job.agent_config_id.clone(),
-                        activity: job.activity,
-                        activity_updated_at: job.activity_updated_at,
-                    })
-                    .collect();
-                agents.sort_by(|a, b| {
+            for indicator in &mut out {
+                indicator.agents.sort_by(|a, b| {
                     b.activity_updated_at
                         .cmp(&a.activity_updated_at)
                         .then_with(|| a.job_id.cmp(&b.job_id))
                 });
-                // Sorted: the statement has no ORDER BY, and the indicator is
-                // compared whole after each rebuild.
-                let mut job_ids: Vec<String> = jobs.iter().map(|job| job.job_id.clone()).collect();
-                job_ids.sort_unstable();
-                out.push(IssueStatusIndicator {
-                    issue_id: issue_id.clone(),
-                    activity,
-                    agents,
-                    pr: pr_by_issue.remove(&issue_id),
-                    job_ids,
-                    checks_running: false,
-                    artifact_waiting: artifact_waiting_issues.contains(&issue_id),
-                });
             }
-            Ok::<Vec<IssueStatusIndicator>, DbError>(out)
+            out.sort_by(|a, b| a.issue_id.cmp(&b.issue_id));
+            Ok::<_, DbError>(out)
         })
     })
     .await
     .map_err(CairnError::from)
-}
-
-/// Everything one project's issue rows show, plus the jobs the rollup read.
-///
-/// The issue rollup is four project-wide statements that cost the same whether
-/// one issue moved or none did, and unlike the thread rollup it had no fence at
-/// all: in the hour profiled for CAIRN-4331 it spent 756 seconds answering 1,275
-/// reads, nearly all of which were driven by `db-change` traffic rather than by
-/// anyone looking.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct IssueStatusSnapshot {
-    pub(crate) indicators: Vec<IssueStatusIndicator>,
-    /// The current-execution jobs the rollup read. See
-    /// [`ThreadStatusSnapshot::thread_job_ids`] for why the projection states
-    /// its own dependency rather than having the invalidator guess at one.
-    pub(crate) job_ids: HashSet<String>,
-}
-
-/// The published issue rollup for one project, served on the same terms as
-/// [`published_thread_status_indicators`].
-///
-/// `checks_running` stays outside the snapshot deliberately. It is an in-memory
-/// orchestrator fact with no DB row, so no `db-change` could invalidate it; the
-/// transport command decorates every read from `job_ids`, and the orchestrator
-/// announces the projection whenever that fact flips for a job it names.
-pub async fn published_issue_status_indicators(
-    orch: &crate::orchestrator::Orchestrator,
-    project_id: &str,
-) -> Result<Vec<IssueStatusIndicator>, CairnError> {
-    orch.issue_status_cache
-        .get(project_id)
-        .await
-        .map(|snapshot| snapshot.indicators.clone())
-        .map_err(CairnError::Internal)
-}
-
-/// Rebuild one project's issue rollup: the issue status cache's rebuild.
-pub(crate) async fn rebuild_issue_status(
-    dbs: &crate::db::DbState,
-    project_id: &str,
-) -> Result<IssueStatusSnapshot, String> {
-    let db = crate::execution::routing::owning_db_for_project(dbs, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let indicators = issue_status_indicators(&db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let job_ids = indicators
-        .iter()
-        .flat_map(|indicator| indicator.job_ids.iter().cloned())
-        .collect();
-    Ok(IssueStatusSnapshot {
-        indicators,
-        job_ids,
-    })
 }
 
 fn node_name_from_snapshot(snapshot_json: &str, node_id: &str) -> Option<String> {
@@ -1995,10 +1643,354 @@ fn has_single_downstream_action(recipe: &RecipeSnapshot, node_id: &str) -> bool 
         .unwrap_or(false)
 }
 
+/// The derivations the stored sidebar reads replaced, kept as the oracle the
+/// stored values are tested against. Nothing reads them in production.
+#[cfg(test)]
+pub(crate) mod sidebar_oracle {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Every job of every thread, with the three facts the thread's activity
+    /// used to be derived from at read time.
+    const THREAD_STATUS_ROWS_SQL: &str = "SELECT
+            t.id,
+            j.id AS job_id,
+            COALESCE(
+                (SELECT ct.state FROM turns ct WHERE ct.id = j.current_turn_id),
+                (SELECT tu.state
+                   FROM turns tu
+                  WHERE tu.job_id = j.id
+                  ORDER BY tu.created_at DESC, tu.sequence DESC
+                  LIMIT 1)
+            ) AS head_turn_state,
+            EXISTS (
+                SELECT 1 FROM prompts p
+                 WHERE p.turn_id = j.current_turn_id
+                   AND p.response IS NULL
+                   AND p.withdrawn_at IS NULL
+            ) AS has_pending_prompt,
+            EXISTS (
+                SELECT 1 FROM permission_requests pr
+                 LEFT JOIN runs r ON pr.run_id = r.id
+                 WHERE COALESCE(pr.job_id, r.job_id) = j.id
+                   AND pr.status = 'pending'
+            ) AS has_pending_permission
+       FROM threads t
+       LEFT JOIN jobs j ON j.thread_id = t.id
+      WHERE t.project_id = ?1";
+
+    /// `AwaitingInput > Running > Idle`.
+    pub(crate) fn rollup(activities: impl IntoIterator<Item = NodeActivity>) -> NodeActivity {
+        let mut rolled = NodeActivity::Idle;
+        for activity in activities {
+            match activity {
+                NodeActivity::AwaitingInput => return NodeActivity::AwaitingInput,
+                NodeActivity::Running => rolled = NodeActivity::Running,
+                NodeActivity::Idle => {}
+            }
+        }
+        rolled
+    }
+
+    /// A project's thread rows as they were derived at read time.
+    pub(crate) async fn thread_status(
+        db: &LocalDb,
+        private_db: &LocalDb,
+        project_id: &str,
+    ) -> Vec<ThreadStatusIndicator> {
+        let project = project_id.to_string();
+        let (activity, unread) = db
+            .read(|conn| {
+                let project = project.clone();
+                Box::pin(async move {
+                    let mut activity: BTreeMap<String, NodeActivity> = BTreeMap::new();
+                    let mut rows = conn
+                        .query(THREAD_STATUS_ROWS_SQL, params![project.as_str()])
+                        .await?;
+                    while let Some(row) = rows.next().await? {
+                        let derived = derive_node_activity(
+                            row.opt_text(2)?.as_deref(),
+                            row.i64(3)? != 0,
+                            row.i64(4)? != 0,
+                        );
+                        let entry = activity.entry(row.text(0)?).or_insert(NodeActivity::Idle);
+                        *entry = rollup([*entry, derived]);
+                    }
+                    drop(rows);
+                    let mut unread: HashMap<String, ThreadUnread> = HashMap::new();
+                    let mut rows = conn
+                        .query(thread_unread_rows_sql(), params![project.as_str()])
+                        .await?;
+                    while let Some(row) = rows.next().await? {
+                        let entry = unread.entry(row.text(0)?).or_default();
+                        entry.count = entry.count.max(row.i64(1)?).min(UNREAD_COUNT_CAP);
+                        entry.latest_event_rowid = entry.latest_event_rowid.max(row.i64(2)?);
+                    }
+                    Ok::<_, DbError>((activity, unread))
+                })
+            })
+            .await
+            .unwrap();
+        let tenets = thread_pending_tenet_counts(db, project_id).await.unwrap();
+        let requests = thread_pending_request_counts(db, private_db, project_id)
+            .await
+            .unwrap();
+        activity
+            .into_iter()
+            .map(|(thread_id, activity)| {
+                let unread = unread.get(&thread_id).copied().unwrap_or_default();
+                ThreadStatusIndicator {
+                    activity,
+                    unread_count: unread.count,
+                    latest_event_rowid: unread.latest_event_rowid,
+                    pending_tenet_count: tenets.get(&thread_id).copied().unwrap_or_default(),
+                    pending_request_count: requests.get(&thread_id).copied().unwrap_or_default(),
+                    thread_id,
+                }
+            })
+            .collect()
+    }
+
+    /// Every job of each live issue's highest-seq execution with the three
+    /// facts its activity was derived from, and when its current turn moved.
+    const ISSUE_STATUS_JOB_ROWS_SQL: &str = "SELECT
+        i.id AS issue_id,
+        j.id AS job_id,
+        j.node_name,
+        j.agent_config_id,
+        COALESCE(
+            (SELECT ct.state FROM turns ct WHERE ct.id = j.current_turn_id),
+            (SELECT t.state
+               FROM turns t
+              WHERE t.job_id = j.id
+              ORDER BY t.created_at DESC, t.sequence DESC
+              LIMIT 1)
+        ) AS head_turn_state,
+        COALESCE(
+            (SELECT ct.updated_at FROM turns ct WHERE ct.id = j.current_turn_id),
+            j.updated_at
+        ) AS activity_updated_at,
+        EXISTS (
+            SELECT 1 FROM prompts p
+             WHERE p.turn_id = j.current_turn_id
+               AND p.response IS NULL
+               AND p.withdrawn_at IS NULL
+        ) AS has_pending_prompt,
+        EXISTS (
+            SELECT 1 FROM permission_requests pr
+             LEFT JOIN runs r ON pr.run_id = r.id
+             WHERE COALESCE(pr.job_id, r.job_id) = j.id
+               AND pr.status = 'pending'
+        ) AS has_pending_permission,
+        j.turn_end_attempt_state
+     FROM issues i
+     JOIN jobs j ON j.issue_id = i.id
+     WHERE i.project_id = ?1
+       AND i.status IN ('active', 'waiting')
+       AND j.execution_id = (
+           SELECT e.id FROM executions e
+            WHERE e.issue_id = i.id
+            ORDER BY e.seq DESC
+            LIMIT 1
+       )";
+
+    /// The pull requests of each live issue's highest-seq execution, open
+    /// first, then the most recently updated.
+    const ISSUE_STATUS_PR_ROWS_SQL: &str = "WITH current_jobs AS (
+        SELECT i.id AS issue_id, j.id AS job_id
+          FROM issues i
+          JOIN jobs j ON j.issue_id = i.id
+         WHERE i.project_id = ?1
+           AND i.status IN ('active', 'waiting')
+           AND j.execution_id = (
+               SELECT e.id FROM executions e
+                WHERE e.issue_id = i.id
+                ORDER BY e.seq DESC
+                LIMIT 1
+           )
+    ), owned_merge_requests AS (
+        SELECT cj.issue_id, m.*
+          FROM current_jobs cj
+          JOIN merge_requests m ON m.job_id = cj.job_id
+        UNION ALL
+        SELECT cj.issue_id, m.*
+          FROM current_jobs cj
+          JOIN action_runs ar ON ar.parent_job_id = cj.job_id
+          JOIN merge_requests m ON m.job_id = ar.id
+    )
+    SELECT issue_id, github_pr_number, github_pr_url, status, github_state,
+           github_review, github_mergeable, checks_status, is_local
+      FROM owned_merge_requests
+     ORDER BY issue_id,
+              CASE status WHEN 'open' THEN 0 ELSE 1 END,
+              updated_at DESC";
+
+    /// Live issues whose highest-seq execution has a chain ending in an
+    /// unconfirmed, non-create-pr artifact version.
+    const ISSUE_STATUS_ARTIFACT_SQL: &str = "SELECT DISTINCT i.id
+       FROM issues i
+       JOIN jobs j ON j.issue_id = i.id
+       JOIN artifacts a ON a.job_id = j.id
+      WHERE i.project_id = ?1
+        AND i.status IN ('active', 'waiting')
+        AND j.execution_id = (
+            SELECT e.id FROM executions e
+             WHERE e.issue_id = i.id
+             ORDER BY e.seq DESC
+             LIMIT 1
+        )
+        AND a.artifact_type != 'create-pr'
+        AND a.confirmed = 0
+        AND NOT EXISTS (
+            SELECT 1 FROM artifacts newer
+             WHERE newer.job_id = a.job_id
+               AND newer.output_name IS a.output_name
+               AND newer.version > a.version
+        )";
+
+    /// A project's issue rows as they were derived at read time, with
+    /// `checks_running` from each current job's attempt state (where the
+    /// in-memory decoration used to put it). Agents carry no timestamp: the
+    /// old one was the current turn's `updated_at`, the stored one is when
+    /// the head turn last moved, and only their order is shown.
+    pub(crate) async fn issue_status(db: &LocalDb, project_id: &str) -> Vec<IssueStatusIndicator> {
+        let project = project_id.to_string();
+        db.read(|conn| {
+            let project = project.clone();
+            Box::pin(async move {
+                let mut out: BTreeMap<String, IssueStatusIndicator> = BTreeMap::new();
+                let mut rows = conn
+                    .query(
+                        "SELECT id FROM issues WHERE project_id = ?1 AND status IN ('active', 'waiting')",
+                        params![project.as_str()],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let issue_id = row.text(0)?;
+                    out.insert(
+                        issue_id.clone(),
+                        IssueStatusIndicator {
+                            issue_id,
+                            activity: NodeActivity::Idle,
+                            agents: Vec::new(),
+                            pr: None,
+                            checks_running: false,
+                            artifact_waiting: false,
+                        },
+                    );
+                }
+                drop(rows);
+                let mut rows = conn
+                    .query(ISSUE_STATUS_JOB_ROWS_SQL, params![project.as_str()])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let indicator = out.get_mut(&row.text(0)?).expect("a live issue");
+                    let activity = derive_node_activity(
+                        row.opt_text(4)?.as_deref(),
+                        row.i64(6)? != 0,
+                        row.i64(7)? != 0,
+                    );
+                    indicator.activity = rollup([indicator.activity, activity]);
+                    indicator.checks_running |= row.opt_text(8)?.is_some_and(|state| {
+                        cairn_db::stored_status::jobs::TURN_END_ATTEMPT_ACTIVE_STATES
+                            .contains(&state.as_str())
+                    });
+                    if activity != NodeActivity::Idle {
+                        indicator.agents.push(IssueAgentRef {
+                            job_id: row.text(1)?,
+                            node_name: row.opt_text(2)?,
+                            agent_config_id: row.opt_text(3)?,
+                            activity,
+                            activity_updated_at: 0,
+                        });
+                    }
+                }
+                drop(rows);
+                let mut rows = conn
+                    .query(ISSUE_STATUS_PR_ROWS_SQL, params![project.as_str()])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    let indicator = out.get_mut(&row.text(0)?).expect("a live issue");
+                    if indicator.pr.is_none() {
+                        indicator.pr = Some(IssuePrIndicator {
+                            pr_number: row.opt_i64(1)?,
+                            pr_url: row.opt_text(2)?,
+                            status: row.text(3)?,
+                            github_state: row.opt_text(4)?,
+                            review_decision: row.opt_text(5)?,
+                            mergeable: row.opt_text(6)?,
+                            checks_status: row.opt_text(7)?,
+                            is_local: row.opt_i64(8)?.unwrap_or(0) != 0,
+                        });
+                    }
+                }
+                drop(rows);
+                let mut rows = conn
+                    .query(ISSUE_STATUS_ARTIFACT_SQL, params![project.as_str()])
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    out.get_mut(&row.text(0)?)
+                        .expect("a live issue")
+                        .artifact_waiting = true;
+                }
+                Ok::<_, DbError>(out.into_values().map(without_times).collect())
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// An issue row with its agents' timestamps dropped and the agents in
+    /// job order, for comparison.
+    pub(crate) fn without_times(mut indicator: IssueStatusIndicator) -> IssueStatusIndicator {
+        for agent in &mut indicator.agents {
+            agent.activity_updated_at = 0;
+        }
+        indicator.agents.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        indicator
+    }
+
+    /// The stored issue rows, timestamps dropped.
+    pub(crate) async fn stored_issue_status(
+        db: &LocalDb,
+        project_id: &str,
+    ) -> Vec<IssueStatusIndicator> {
+        issue_status_indicators(db, project_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(without_times)
+            .collect()
+    }
+
+    /// The stored issue rows equal what the oracle derives, or the test fails
+    /// naming `step`. The oracle's highest-seq execution and the stored
+    /// canonical one are the same execution in every walk that calls this.
+    pub(crate) async fn assert_issue_status_is_derived(db: &LocalDb, project_id: &str, step: &str) {
+        assert_eq!(
+            stored_issue_status(db, project_id).await,
+            issue_status(db, project_id).await,
+            "issue status after {step}"
+        );
+    }
+
+    /// The stored thread rows equal what the oracle derives, or the test
+    /// fails naming `step`.
+    pub(crate) async fn assert_thread_status_is_derived(
+        db: &LocalDb,
+        project_id: &str,
+        step: &str,
+    ) {
+        let stored = thread_status_indicators(db, db, project_id).await.unwrap();
+        let derived = thread_status(db, db, project_id).await;
+        assert_eq!(stored, derived, "thread status after {step}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        derive_node_activity, issue_status_indicators, mark_thread_viewed, thread_activity_rows,
+        derive_node_activity, issue_status_indicators, mark_thread_viewed, thread_live_activity,
         thread_unread_counts, JobTabs, NodeActivity,
     };
     use crate::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
@@ -2121,6 +2113,137 @@ mod tests {
     }
 
     // ── Per-thread unread transcript counts ────────────────────────────────
+
+    /// One project with a thread per case, each job's stored facts written
+    /// directly: the read's precedence and cap, not the writers, are what
+    /// this pins (the writers are held to the oracle in
+    /// `notifications::stored_tests`).
+    async fn stored_threads_fixture() -> LocalDb {
+        let db = test_db().await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'T', 'cairn', '/tmp/r', 1, 1),
+                      ('q', 'default', 'Q', 'other', '/tmp/q', 1, 1);
+             INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('t-run', 'p', 'run', 'active', 'none', 1, 1),
+                      ('t-ask', 'p', 'ask', 'active', 'none', 1, 1),
+                      ('t-owed', 'p', 'owed', 'active', 'none', 1, 1),
+                      ('t-checks', 'p', 'checks', 'active', 'none', 1, 1),
+                      ('t-empty', 'p', 'empty', 'active', 'none', 1, 1),
+                      ('t-other', 'q', 'other', 'active', 'none', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+               VALUES ('j-run', 't-run', 'p', 'thread', 'running', 1, 1, 'thread'),
+                      ('j-ask', 't-ask', 'p', 'thread', 'running', 1, 1, 'thread'),
+                      ('j-ask-task', 't-ask', 'p', 'task', 'running', 1, 1, 'task'),
+                      ('j-owed', 't-owed', 'p', 'thread', 'idle', 1, 1, 'thread'),
+                      ('j-checks', 't-checks', 'p', 'thread', 'idle', 1, 1, 'thread'),
+                      ('j-other', 't-other', 'q', 'thread', 'running', 1, 1, 'thread');
+             UPDATE jobs SET head_turn = 'running' WHERE id IN ('j-run', 'j-ask-task', 'j-other');
+             UPDATE jobs SET open_permissions = 1 WHERE id = 'j-ask';
+             UPDATE jobs SET head_turn = 'resume_owed' WHERE id = 'j-owed';
+             UPDATE jobs SET turn_end_attempt_state = 'claimed' WHERE id = 'j-checks';
+             INSERT INTO thread_read_positions
+                    (thread_id, acknowledged_event_rowid, updated_at, unread_count, latest_event_rowid)
+               VALUES ('t-run', 10, 1, 150, 900), ('t-ask', 40, 1, 2, 30);",
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    /// Awaiting input beats running beats idle across a thread's jobs; an owed
+    /// resume is running; checks alone are not; a thread with no live job is
+    /// idle; the unread count is capped at read and its rowid is never behind
+    /// the acknowledged one.
+    #[tokio::test]
+    async fn a_thread_row_is_its_live_jobs_stored_facts_by_precedence() {
+        let db = stored_threads_fixture().await;
+        let rows = super::thread_status_indicators(&db, &db, "p")
+            .await
+            .unwrap();
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.thread_id.as_str(),
+                    row.activity,
+                    row.unread_count,
+                    row.latest_event_rowid,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("t-ask", NodeActivity::AwaitingInput, 2, 40),
+                ("t-checks", NodeActivity::Idle, 0, 0),
+                ("t-empty", NodeActivity::Idle, 0, 0),
+                ("t-owed", NodeActivity::Running, 0, 0),
+                ("t-run", NodeActivity::Running, super::UNREAD_COUNT_CAP, 900),
+            ]
+        );
+    }
+
+    /// The activity read seeks the partial index by project, and the whole
+    /// read is its four indexed statements plus the request census's thread
+    /// lookup, whatever the transcripts hold.
+    #[tokio::test]
+    async fn the_thread_read_seeks_the_live_index_in_five_statements() {
+        let db = stored_threads_fixture().await;
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {}", super::thread_live_activity_sql()),
+                params!["p"],
+                |row| row.text(3),
+            )
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("idx_jobs_sidebar_live"), "{plan}");
+        let before = db.read_statement_count();
+        super::thread_status_indicators(&db, &db, "p")
+            .await
+            .unwrap();
+        assert_eq!(db.read_statement_count() - before, 5);
+    }
+
+    /// A head-turn write announces the thread rollup for a thread's job and
+    /// the issue rollup for an issue's, on commit, and nothing when it changes
+    /// nothing.
+    #[tokio::test]
+    async fn a_head_turn_write_announces_the_rollups_its_job_feeds() {
+        use cairn_db::stored_status::{jobs, projection, take_delivered_on_this_thread};
+        let db = stored_threads_fixture().await;
+        db.execute_script(
+            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+               VALUES ('i', 'p', 1, 'T', 'active', 1, 1);
+             INSERT INTO jobs (id, issue_id, project_id, node_name, status, created_at, updated_at)
+               VALUES ('j-issue', 'i', 'p', 'builder', 'running', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let _ = take_delivered_on_this_thread();
+        async fn write(db: &LocalDb, job: &'static str, head: jobs::HeadTurn) -> bool {
+            db.write(move |conn| {
+                Box::pin(async move { jobs::set_head_turn(conn, job, head, 5).await })
+            })
+            .await
+            .unwrap()
+            .changed()
+        }
+        assert!(write(&db, "j-run", jobs::HeadTurn::Idle).await);
+        assert_eq!(
+            take_delivered_on_this_thread(),
+            vec![(projection::THREAD_STATUS.to_string(), "p".to_string())]
+        );
+        assert!(write(&db, "j-issue", jobs::HeadTurn::Running).await);
+        assert_eq!(
+            take_delivered_on_this_thread(),
+            vec![(projection::ISSUE_STATUS.to_string(), "p".to_string())]
+        );
+        assert!(!write(&db, "j-issue", jobs::HeadTurn::Running).await);
+        assert!(take_delivered_on_this_thread().is_empty());
+    }
 
     async fn latest_rowid_for(db: &LocalDb, thread_id: &str) -> i64 {
         thread_unread_counts(db, "p")
@@ -2267,38 +2390,151 @@ mod tests {
         .unwrap();
     }
 
-    /// The cache publishes a rebuild as a change, and so announces it and makes
-    /// every mounted sidebar refetch, whenever the snapshot differs from the
-    /// last one. Two censuses of unchanged rows must therefore be equal, row
-    /// order included.
-    #[tokio::test]
-    async fn an_unchanged_project_rebuilds_to_an_equal_thread_snapshot() {
-        let db = census_fixture_read(8, 3, true).await;
-        let first = super::thread_status_snapshot(&db, &db, "p").await.unwrap();
-        assert!(
-            first.indicators.len() >= 5,
-            "enough rows for order to matter"
-        );
-        for _ in 0..10 {
-            assert_eq!(
-                super::thread_status_snapshot(&db, &db, "p").await.unwrap(),
-                first
-            );
+    /// An issue whose canonical execution is seq 1 and whose seq 2 is a
+    /// gated next attempt: each execution has a live job and a pull request.
+    async fn two_lineages_fixture() -> LocalDb {
+        let db = test_db().await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'T', 'cairn', '/tmp/r', 1, 1);
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+               VALUES ('i', 'p', 1, 'T', 'active', 1, 1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, seq, status, started_at, lifecycle)
+               VALUES ('e1', 'r', 'i', 'p', 1, 'running', 1, 'canonical'),
+                      ('e2', 'r', 'i', 'p', 2, 'pending', 2, 'pending');
+             INSERT INTO jobs (id, issue_id, execution_id, project_id, node_name, status, created_at, updated_at)
+               VALUES ('j1', 'i', 'e1', 'p', 'builder', 'running', 1, 1),
+                      ('j2', 'i', 'e2', 'p', 'planner', 'running', 1, 1);
+             INSERT INTO sessions (id, job_id, created_at, updated_at) VALUES ('s1', 'j1', 1, 1), ('s2', 'j2', 1, 1);
+             INSERT INTO runs (id, job_id, created_at, updated_at) VALUES ('r1', 'j1', 1, 1), ('r2', 'j2', 1, 1);
+             INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('t1', 's1', 'r1', 'j1', 1, 'running', 'initial', 1, 1),
+                      ('t2', 's2', 'r2', 'j2', 1, 'running', 'initial', 1, 1);
+             UPDATE jobs SET current_turn_id = 't1', head_turn = 'running', activity_at = 5 WHERE id = 'j1';
+             UPDATE jobs SET current_turn_id = 't2', head_turn = 'running', activity_at = 6 WHERE id = 'j2';
+             INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+               VALUES ('mr1', 'j1', 'p', 'i', 'One', 'agent/one', 'main', 'open', 1, 1),
+                      ('mr2', 'j2', 'p', 'i', 'Two', 'agent/two', 'main', 'open', 2, 2);",
+        )
+        .await
+        .unwrap();
+        for mr in ["mr1", "mr2"] {
+            let _ = db
+                .write(move |conn| {
+                    Box::pin(async move {
+                        cairn_db::stored_status::notifications::pr_row_opened(conn, mr).await
+                    })
+                })
+                .await
+                .unwrap();
         }
+        db
     }
 
-    /// The same for the issue rollup, whose job ids come from a statement with
-    /// no ORDER BY.
+    /// An issue's current execution is its canonical lineage: a higher-seq
+    /// execution off it (a gated next attempt) does not take over the row's
+    /// activity, agents or pull request, though the old highest-seq
+    /// derivation would hand them all to it.
     #[tokio::test]
-    async fn an_unchanged_project_rebuilds_to_an_equal_issue_rollup() {
-        let db = census_fixture_read(1, 1, true).await;
-        seed_issues(&db, 3, 6).await;
-        let first = issue_status_indicators(&db, "p").await.unwrap();
-        assert!(first.iter().any(|indicator| indicator.job_ids.len() == 6));
-        for indicator in &first {
-            assert!(indicator.job_ids.is_sorted(), "{:?}", indicator.job_ids);
-        }
-        assert_eq!(issue_status_indicators(&db, "p").await.unwrap(), first);
+    async fn a_higher_seq_execution_off_the_canonical_lineage_does_not_take_over_the_issue() {
+        use super::sidebar_oracle::{issue_status, stored_issue_status};
+        let db = two_lineages_fixture().await;
+        let stored = stored_issue_status(&db, "p").await;
+        assert_eq!(stored.len(), 1);
+        let row = &stored[0];
+        assert_eq!(row.activity, NodeActivity::Running);
+        assert_eq!(
+            row.agents
+                .iter()
+                .map(|agent| agent.job_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["j1"]
+        );
+        assert_eq!(row.pr.as_ref().map(|pr| pr.status.as_str()), Some("open"));
+        let derived = issue_status(&db, "p").await;
+        assert_eq!(
+            derived[0]
+                .agents
+                .iter()
+                .map(|agent| agent.job_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["j2"],
+            "MAX(seq) picks e2"
+        );
+        assert_ne!(stored, derived);
+
+        // The next attempt starts: it becomes the canonical lineage, and the
+        // row follows it with no write but the lineage's own.
+        db.execute_script(
+            "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'e1';
+             UPDATE executions SET lifecycle = 'canonical' WHERE id = 'e2';",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_issue_status(&db, "p").await,
+            issue_status(&db, "p").await
+        );
+    }
+
+    /// The issue read is two statements, each on its index: issues by
+    /// project and status, and the live jobs through the sidebar's partial
+    /// index.
+    #[tokio::test]
+    async fn the_issue_read_seeks_its_indexes_in_two_statements() {
+        let db = two_lineages_fixture().await;
+        let plan = |sql: String| {
+            let db = &db;
+            async move {
+                db.query_all(format!("EXPLAIN QUERY PLAN {sql}"), params!["p"], |row| {
+                    row.text(3)
+                })
+                .await
+                .unwrap()
+                .join("\n")
+            }
+        };
+        let issues = plan(super::ISSUE_ROWS_SQL.to_string()).await;
+        assert!(issues.contains("idx_issues_project_status"), "{issues}");
+        assert!(
+            issues.contains("SEARCH e USING INDEX") && issues.contains("SEARCH m USING INDEX"),
+            "the execution and its pull request are seeks: {issues}"
+        );
+        let jobs = plan(super::issue_live_jobs_sql()).await;
+        assert!(jobs.contains("idx_jobs_sidebar_live"), "{jobs}");
+        let before = db.read_statement_count();
+        issue_status_indicators(&db, "p").await.unwrap();
+        assert_eq!(db.read_statement_count() - before, 2);
+    }
+
+    /// A pull request opened by a PR action run under a job belongs to that
+    /// job's execution, and the most recently opened one is the row's.
+    #[tokio::test]
+    async fn the_row_shows_its_canonical_executions_most_recently_opened_pull_request() {
+        let db = two_lineages_fixture().await;
+        db.execute_script(
+            "INSERT INTO action_runs (id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, created_at, parent_job_id)
+               VALUES ('ar', 'e1', 'pr', 'builtin:pr', 'i', 'p', 'blocked', 3, 'j1');
+             UPDATE merge_requests SET status = 'merged' WHERE id = 'mr1';
+             INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at, github_pr_number)
+               VALUES ('mr3', 'ar', 'p', 'i', 'Three', 'agent/three', 'main', 'open', 3, 3, 33);",
+        )
+        .await
+        .unwrap();
+        let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+        let opened = db
+            .write(|conn| {
+                Box::pin(async move {
+                    cairn_db::stored_status::notifications::pr_row_opened(conn, "mr3").await
+                })
+            })
+            .await
+            .unwrap();
+        assert!(opened.changed());
+        assert!(cairn_db::stored_status::take_delivered_on_this_thread()
+            .contains(&("issue_status".to_string(), "p".to_string())));
+        let rows = issue_status_indicators(&db, "p").await.unwrap();
+        assert_eq!(rows[0].pr.as_ref().and_then(|pr| pr.pr_number), Some(33));
     }
 
     /// What the sidebar census costs, printed rather than asserted.
@@ -2322,12 +2558,12 @@ mod tests {
             for events_per_thread in [500usize, 1000, 2000] {
                 let db = census_fixture_read(30, events_per_thread, caught_up).await;
                 // One untimed pass so the comparison is between warm page caches.
-                thread_activity_rows(&db, "p").await.unwrap();
+                thread_live_activity(&db, "p").await.unwrap();
                 thread_unread_counts(&db, "p").await.unwrap();
 
                 let started = std::time::Instant::now();
                 for _ in 0..5 {
-                    thread_activity_rows(&db, "p").await.unwrap();
+                    thread_live_activity(&db, "p").await.unwrap();
                 }
                 let activity = started.elapsed() / 5;
 
@@ -2468,7 +2704,7 @@ mod tests {
             let description_bytes: usize = issues.iter().map(|issue| issue.description.len()).sum();
 
             let started = std::time::Instant::now();
-            let thread = super::thread_status_snapshot(&db, &db, &project_id)
+            let thread = super::thread_status_indicators(&db, &db, &project_id)
                 .await
                 .unwrap();
             let thread_census = started.elapsed();
@@ -2483,7 +2719,7 @@ mod tests {
                  thread census {thread_census:?} ({} threads), issue census {issue_census:?} \
                  ({} rows)",
                 encoded.len(),
-                thread.indicators.len(),
+                thread.len(),
                 issue_rollup.len(),
             );
         }

@@ -31,6 +31,7 @@ use crate::models::{
 };
 use crate::routes::{FactRegistry, TriggerClause};
 use crate::storage::{DbResult, RowExt};
+use cairn_db::stored_status::executions::{GateReason, Withdrawal};
 use cairn_workflow::gates::store::list_gates_for_executions_conn;
 
 /// The shared fact registry, whose gate half is the vocabulary every census
@@ -400,34 +401,99 @@ pub async fn census_for_executions_conn(
     Ok(out)
 }
 
-/// The census statement for gated, unreleased executions selected by `filter`,
-/// a SQL predicate over `e`. The gate list is its row source
-/// ([`cairn_db::gated_execution_source_sql!`]), so `filter` must not be one
-/// the planner would rather drive from.
-fn gated_unreleased_rows_sql(filter: &str) -> String {
-    census_rows_sql(&format!(
-        "{} AND {filter} AND e.issue_id IS NOT NULL AND {}",
-        cairn_db::gated_execution_source_sql!(),
-        cairn_db::gated_unreleased_sql!()
-    ))
+/// The census rows of the gated, unreleased executions `filter` selects, from
+/// their stored standing (`cairn_db::stored_status::executions`) rather than
+/// from the facts that decide it. `filter` is a predicate over `e` and its
+/// issue `i`. Every column taken from `e` is in the partial
+/// `idx_executions_gate_standing`, so no execution row (and its snapshot) is
+/// read, and the issue and project are each one primary-key probe.
+///
+/// The issue's number and its project's key are joined rather than stored in
+/// the reason: neither ever changes, so a stored copy would only be a second
+/// place to keep right.
+const STANDING_ROW_SQL: &str =
+    "SELECT e.id, e.issue_id, e.seq, e.gate_standing, e.gate_reason_json,
+            p.key, i.number
+       FROM executions e
+       JOIN issues i ON i.id = e.issue_id
+       LEFT JOIN projects p ON p.id = i.project_id
+      WHERE e.gate_standing IS NOT NULL AND ";
+
+fn standing_rows_sql(filter: &str) -> String {
+    format!("{STANDING_ROW_SQL}{filter} ORDER BY e.issue_id, e.seq, e.id")
 }
 
-/// The gated, unreleased executions on `n` issues. The unary `+` keeps
-/// `idx_executions_issue_seq` from serving the issue list: through it, every
-/// execution on those issues is read from its row, snapshot and all, before
-/// the gate test drops the ungated ones.
-pub(super) fn issues_gated_sql(n: usize) -> String {
-    gated_unreleased_rows_sql(&format!("+e.issue_id IN ({})", placeholders(n)))
+/// The issue list's census statement: every gated, unreleased execution on an
+/// issue of project `?1`, read whole from the partial index.
+fn project_standing_sql() -> String {
+    standing_rows_sql("i.project_id = ?1")
+}
+
+/// The gated, unreleased executions on `n` issues.
+fn issues_standing_sql(n: usize) -> String {
+    standing_rows_sql(&format!("e.issue_id IN ({})", placeholders(n)))
 }
 
 /// The gated, unreleased executions on the unresolved issues of project `?1`.
-/// The project's issues are a per-row probe, not a list of every open issue
-/// whose executions would each be read.
-pub(super) fn project_gated_sql() -> String {
-    gated_unreleased_rows_sql(
-        "EXISTS (SELECT 1 FROM issues project_issue
-                  WHERE project_issue.id = e.issue_id AND project_issue.project_id = ?1
-                    AND project_issue.status NOT IN ('merged', 'closed'))",
+fn open_project_standing_sql() -> String {
+    standing_rows_sql("i.project_id = ?1 AND i.status NOT IN ('merged', 'closed')")
+}
+
+#[track_caller]
+fn standing_rows<'a>(
+    conn: &'a crate::storage::TrackedConnection,
+    sql: &'a str,
+    bound: Vec<SqlValue>,
+) -> impl std::future::Future<Output = DbResult<Vec<CensusRow>>> + Send + 'a {
+    let rows = conn.query(sql, bound);
+    async move {
+        let mut rows = rows.await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let wont_start = match row.opt_text(3)?.as_deref() {
+                Some(cairn_db::stored_status::executions::WONT_START) => {
+                    let reason = GateReason::decode(row.opt_text(4)?.as_deref());
+                    let key = row.opt_text(5)?;
+                    let number = row.opt_i64(6)?;
+                    let issue = key.as_deref().zip(number);
+                    Some(stored_wont_start_reason(&reason, issue))
+                }
+                _ => None,
+            };
+            out.push(CensusRow {
+                id: row.text(0)?,
+                issue_id: row.opt_text(1)?,
+                seq: row.opt_i64(2)?,
+                // A stored standing is only ever written for an unreleased
+                // execution, and only a release records an override.
+                released_at: None,
+                release_override_json: None,
+                wont_start,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// What a stored reason says, in the census's words: a withdrawal first, then
+/// the issue's resolution, then the supersession — the order
+/// [`wont_start_reason`] and the derivation it replaced rank them in.
+/// `issue` is the issue's `(project key, number)`.
+fn stored_wont_start_reason(reason: &GateReason, issue: Option<(&str, i64)>) -> String {
+    if let Some(withdrawal) = &reason.withdrawn {
+        return withdrawn_reason(withdrawal);
+    }
+    let resolved = reason
+        .issue
+        .filter(|resolved| resolved.merged || resolved.closed)
+        .zip(issue)
+        .map(|(resolved, (key, number))| (key, number, resolved.merged));
+    wont_start_reason(
+        reason.superseded.is_some(),
+        reason
+            .superseded
+            .and_then(|superseded| superseded.successor_seq),
+        resolved,
     )
 }
 
@@ -482,6 +548,12 @@ impl IssueGatedExecutions {
     }
 }
 
+fn group(grouped: &mut HashMap<String, IssueGatedExecutions>, gated: Vec<(String, HeldExecution)>) {
+    for (issue_id, execution) in gated {
+        grouped.entry(issue_id).or_default().push(execution);
+    }
+}
+
 /// Every gated, unreleased execution on each of `issue_ids`, grouped by issue
 /// and split into waiting and won't-start.
 pub async fn gated_executions_for_issues_conn(
@@ -492,12 +564,27 @@ pub async fn gated_executions_for_issues_conn(
     // Each issue lands in exactly one chunk, so its executions keep their seq
     // order across the split.
     for chunk in issue_ids.chunks(IN_LIST_CHUNK) {
-        let rows = census_rows(conn, &issues_gated_sql(chunk.len()), bound_ids(chunk)).await?;
-        let gated = gated_unreleased_rows(conn, rows).await?;
-        for (issue_id, execution) in gated {
-            grouped.entry(issue_id).or_default().push(execution);
-        }
+        let rows = standing_rows(conn, &issues_standing_sql(chunk.len()), bound_ids(chunk)).await?;
+        group(&mut grouped, gated_unreleased_rows(conn, rows).await?);
     }
+    Ok(grouped)
+}
+
+/// Every gated, unreleased execution on an issue of `project_id`, grouped by
+/// issue: the issue list's census, one statement for the rows and one for
+/// their gates however many issues the project has.
+pub async fn gated_executions_for_project_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+) -> DbResult<HashMap<String, IssueGatedExecutions>> {
+    let rows = standing_rows(
+        conn,
+        &project_standing_sql(),
+        vec![SqlValue::Text(project_id.to_string())],
+    )
+    .await?;
+    let mut grouped = HashMap::new();
+    group(&mut grouped, gated_unreleased_rows(conn, rows).await?);
     Ok(grouped)
 }
 
@@ -519,9 +606,9 @@ pub async fn held_executions_for_project_conn(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,
 ) -> DbResult<Vec<ProjectHeldExecution>> {
-    let rows = census_rows(
+    let rows = standing_rows(
         conn,
-        &project_gated_sql(),
+        &open_project_standing_sql(),
         vec![SqlValue::Text(project_id.to_string())],
     )
     .await?;
@@ -558,6 +645,45 @@ pub async fn held_executions_for_project_conn(
     Ok(out)
 }
 
+/// The derivation the stored standing replaced, kept as the oracle every
+/// writer of it is tested against: an execution is listed when it is gated and
+/// unreleased, and won't start when it is not live
+/// ([`cairn_db::awaiting_release_sql!`]'s complement).
+#[cfg(test)]
+pub(crate) mod oracle {
+    use super::*;
+
+    /// The census statement for gated, unreleased executions selected by
+    /// `filter`, a SQL predicate over `e`. The gate list is its row source
+    /// ([`cairn_db::gated_execution_source_sql!`]).
+    fn gated_unreleased_rows_sql(filter: &str) -> String {
+        census_rows_sql(&format!(
+            "{} AND {filter} AND e.issue_id IS NOT NULL AND {}",
+            cairn_db::gated_execution_source_sql!(),
+            cairn_db::gated_unreleased_sql!()
+        ))
+    }
+
+    /// The gated, unreleased executions on `n` issues.
+    pub(crate) fn issues_gated_sql(n: usize) -> String {
+        gated_unreleased_rows_sql(&format!("+e.issue_id IN ({})", placeholders(n)))
+    }
+
+    /// The derived census of every gated, unreleased execution on
+    /// `issue_ids`, grouped by issue exactly as the stored read groups it.
+    pub(crate) async fn gated_executions_for_issues_conn(
+        conn: &crate::storage::TrackedConnection,
+        issue_ids: &[String],
+    ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
+        let mut grouped = HashMap::<String, IssueGatedExecutions>::new();
+        for chunk in issue_ids.chunks(IN_LIST_CHUNK) {
+            let rows = census_rows(conn, &issues_gated_sql(chunk.len()), bound_ids(chunk)).await?;
+            group(&mut grouped, gated_unreleased_rows(conn, rows).await?);
+        }
+        Ok(grouped)
+    }
+}
+
 /// Seed gate rows directly, through the same store helpers the sweep uses, so
 /// census tests exercise exactly the rows a real sweep would leave behind.
 #[cfg(test)]
@@ -575,7 +701,8 @@ pub(crate) mod test_support {
     pub const HELD_SUMMARY: &str = "held, waiting on check rust-tests passed on cairn://p/cairn/4724 (no verdict yet); check lint passed on cairn://p/cairn/4724 (evidence says no)";
 
     /// Gate an existing execution with `gates` — `(predicate, last_outcome)`,
-    /// where `None` leaves the gate as no sweep has touched it.
+    /// where `None` leaves the gate as no sweep has touched it — and record it
+    /// held, as filing a gated execution does.
     pub async fn gate_execution(db: &LocalDb, execution_id: &str, gates: &[(&str, Option<&str>)]) {
         let execution_id = execution_id.to_string();
         let gates: Vec<(String, Option<String>)> = gates
@@ -593,6 +720,8 @@ pub(crate) mod test_support {
                         record_outcome_conn(conn, id, outcome, None).await?;
                     }
                 }
+                let _ = cairn_db::stored_status::executions::set_held(conn, &execution_id, None)
+                    .await?;
                 Ok(())
             })
         })
@@ -731,11 +860,7 @@ mod tests {
     #[tokio::test]
     async fn census_statements_never_scan() {
         let db = crate::storage::migrated_test_db("gate-census-plan.db").await;
-        for (label, sql, bound) in [
-            ("issues", issues_gated_sql(3), 3),
-            ("executions", executions_census_sql(3), 3),
-            ("project", project_gated_sql(), 1),
-        ] {
+        for (label, sql, bound) in [("executions", executions_census_sql(3), 3)] {
             let plan = query_plan(&db, sql, bound).await;
             for alias in ["e", "successor"] {
                 assert!(
@@ -766,6 +891,31 @@ mod tests {
         }
     }
 
+    /// The stored census rows come from the partial standing index alone: a
+    /// workspace's few dozen gated executions, never an execution's row, and
+    /// each issue and project one primary-key probe.
+    #[tokio::test]
+    async fn stored_standing_statements_read_only_the_partial_index() {
+        let db = crate::storage::migrated_test_db("gate-standing-plan.db").await;
+        for (label, sql, bound) in [
+            ("project", project_standing_sql(), 1),
+            ("issues", issues_standing_sql(3), 3),
+            ("open project", open_project_standing_sql(), 1),
+        ] {
+            let plan = query_plan(&db, sql, bound).await;
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_executions_gate_standing")),
+                "{label}: executions come from the standing index: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN")
+                    && !line.contains("idx_executions_gate_standing")),
+                "{label}: nothing else is scanned: {plan:#?}"
+            );
+        }
+    }
+
     /// More issues than one bound list carries: the held execution in the
     /// second chunk is still found and grouped under its issue.
     #[tokio::test]
@@ -784,14 +934,16 @@ mod tests {
         assert_eq!(gated["i"].held[0].execution_id, "e-held");
     }
 
-    /// Every surface reads its gated executions through these two: the issue
-    /// listings and the per-execution census.
+    /// The two derivations: the issue listings' (now the stored standing's
+    /// oracle) and the per-execution census. These tests move facts with raw
+    /// SQL, which no stored-standing writer sees, so they read the oracle.
     async fn listings(
         db: &LocalDb,
     ) -> (IssueGatedExecutions, HashMap<String, ExecutionGateCensus>) {
         db.read(|conn| {
             Box::pin(async move {
-                let mut gated = gated_executions_for_issues_conn(conn, &["i".to_string()]).await?;
+                let mut gated =
+                    oracle::gated_executions_for_issues_conn(conn, &["i".to_string()]).await?;
                 let census = census_for_executions_conn(conn, &["e-held".to_string()]).await?;
                 Ok((gated.remove("i").unwrap_or_default(), census))
             })
@@ -927,7 +1079,7 @@ mod tests {
             .read(|conn| {
                 Box::pin(async move {
                     Ok((
-                        gated_executions_for_issues_conn(conn, &["i".to_string()]).await?,
+                        oracle::gated_executions_for_issues_conn(conn, &["i".to_string()]).await?,
                         census_for_executions_conn(conn, &["e-held".to_string()]).await?,
                     ))
                 })
@@ -1078,15 +1230,20 @@ mod tests {
     }
 }
 
+/// A withdrawal's audit record (`{kind, ref, at}`, any of them absent), in
+/// words.
 fn withdrawal_reason(record: &str) -> String {
-    let value: serde_json::Value = serde_json::from_str(record).unwrap_or_default();
-    let kind = value["kind"].as_str().unwrap_or("unknown actor");
-    let actor = match value["ref"].as_str() {
+    withdrawn_reason(&serde_json::from_str::<Withdrawal>(record).unwrap_or_default())
+}
+
+fn withdrawn_reason(withdrawal: &Withdrawal) -> String {
+    let kind = withdrawal.kind.as_deref().unwrap_or("unknown actor");
+    let actor = match withdrawal.reference.as_deref() {
         Some(reference) => format!("{kind} {reference}"),
         None => kind.to_string(),
     };
-    let at = value["at"]
-        .as_i64()
+    let at = withdrawal
+        .at
         .map(|at| crate::clock::stamp(at).unwrap_or_else(|| at.to_string()))
         .unwrap_or_else(|| "unknown time".into());
     format!("withdrawn by {actor} at {at}; never started")

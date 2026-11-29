@@ -376,14 +376,19 @@ fn settle_live_turn_outcome(
 ) -> Result<Option<serde_json::Value>, String> {
     let state = turn_state(orch, turn_id).ok_or_else(|| format!("turn {turn_id} was not found"))?;
     match (state.as_str(), settlement) {
-        ("running", TurnSettlement::UserStop) => {
-            settle_turn_interruption(orch, turn_id, Some(TurnEndReason::UserStop)).map(Some)
-        }
+        ("running", TurnSettlement::UserStop) => settle_turn_interruption(
+            orch,
+            turn_id,
+            Some(TurnEndReason::UserStop),
+            super::common::FailureOwner::Operator,
+        )
+        .map(Some),
         ("pending" | "yielded", TurnSettlement::UserStop) => settle_turn_outcome(
             orch,
             turn_id,
             TurnState::Cancelled,
             Some(TurnEndReason::UserStop),
+            super::common::FailureOwner::Operator,
         )
         .map(Some),
         ("running" | "pending" | "yielded", TurnSettlement::OperatorCompact) => {
@@ -392,6 +397,7 @@ fn settle_live_turn_outcome(
                 turn_id,
                 TurnState::Cancelled,
                 Some(TurnEndReason::OperatorCompact),
+                super::common::FailureOwner::Operator,
             )
             .map(Some)
         }
@@ -1208,11 +1214,18 @@ pub fn stop_job_for_resolution_preserving_run(
                                 crate::transitions::Resolution::Closed => crate::mcp::handlers::permission::WithdrawalCause::IssueClosed,
                             }, now,
                         ).await?;
-                        conn.execute(
+                        let mut rows = conn.query(
                             "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
-                             WHERE job_id = ?1 AND state IN ('pending', 'running', 'yielded')",
+                             WHERE job_id = ?1 AND state IN ('pending', 'running', 'yielded')
+                             RETURNING id",
                             (job.as_str(), reason, now),
                         ).await?;
+                        let mut cancelled = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            cancelled.push(row.text(0)?);
+                        }
+                        drop(rows);
+                        cancelled_turns_written(conn, &cancelled).await?;
                         let mut rows = conn.query(
                             "SELECT DISTINCT run_id FROM agent_waits WHERE job_id = ?1
                              AND state IN ('pending', 'resolving')",
@@ -1233,11 +1246,16 @@ pub fn stop_job_for_resolution_preserving_run(
                              WHERE job_id = ?1 AND status != 'closed'",
                             (job.as_str(), match resolution { crate::transitions::Resolution::Merged => "issue_merged", crate::transitions::Resolution::Closed => "issue_closed" }, now),
                         ).await?;
-                        conn.execute(
+                        let ended = conn.execute(
                             "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
                              WHERE id = ?1 AND status NOT IN ('complete', 'completed', 'failed', 'cancelled', 'skipped')",
                             (job.as_str(), now),
                         ).await?;
+                        if ended > 0 {
+                            let _ = cairn_db::stored_status::notifications::job_status_written(
+                                conn, job, "cancelled",
+                            ).await?;
+                        }
                         conn.execute(
                             "UPDATE runs SET exit_reason = ?2 WHERE job_id = ?1 AND status IN ('starting', 'live')",
                             (job.as_str(), reason),
@@ -1405,7 +1423,7 @@ fn cancel_provider_holds(orch: &Orchestrator, job_id: &str) -> Result<(), String
 /// drops a pending delegated successor and ends the yielded work turn, so
 /// nothing is left waiting on the question: the job recomputes to a steerable
 /// state and the user starts a fresh turn with a follow-up (CAIRN-1907).
-fn cancel_open_input_and_live_turns_for_job(
+pub(crate) fn cancel_open_input_and_live_turns_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<(), String> {
@@ -1451,6 +1469,7 @@ fn cancel_open_input_and_live_turns_for_job(
                     cancelled.push(row.text(0)?);
                 }
                 drop(rows);
+                cancelled_turns_written(conn, &cancelled).await?;
                 for turn_id in &cancelled {
                     let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                         conn,
@@ -1467,6 +1486,19 @@ fn cancel_open_input_and_live_turns_for_job(
         .await
         .map_err(|e| e.to_string())
     })
+}
+
+/// Turns a stop cancelled: their blocking questions stop waiting on the
+/// operator.
+async fn cancelled_turns_written(
+    conn: &crate::storage::TrackedConnection,
+    turn_ids: &[String],
+) -> crate::storage::DbResult<()> {
+    use cairn_db::stored_status::notifications as stored;
+    for turn_id in turn_ids {
+        let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

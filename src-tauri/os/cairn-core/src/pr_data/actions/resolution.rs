@@ -886,44 +886,67 @@ async fn claim_merge_request_resolution_in_generation(
     // The resolution's own time is when it happened; `updated_at` is when the
     // row learned of it.
     let resolved_at = landed.resolved_at.unwrap_or(now);
-    let moved = match resolution {
-        PrNodeResolution::Merge => {
-            db.execute(
-                "UPDATE merge_requests
-                 SET status = 'merged', merged_at = ?1, updated_at = ?5,
-                     merged_commit = COALESCE(?2, merged_commit),
-                     merged_source_commit = COALESCE(?3, merged_source_commit),
-                     issue_resolution_generation = (
-                         SELECT resolution_generation FROM issues WHERE id = ?6
-                     )
-                 WHERE id = ?4 AND status IN ('open', 'closed')
-                   AND (?7 IS NULL OR (SELECT resolution_generation FROM issues WHERE id = ?6) = ?7)",
-                params![
-                    resolved_at,
-                    landed.commit,
-                    landed.source,
-                    mr_id,
-                    now,
-                    issue_id,
-                    expected_generation
-                ],
-            )
-            .await
-        }
-        PrNodeResolution::Close => {
-            db.execute(
-                "UPDATE merge_requests
-                 SET status = 'closed', closed_at = ?1, updated_at = ?3,
-                     issue_resolution_generation = (
-                         SELECT resolution_generation FROM issues WHERE id = ?4
-                     )
-                 WHERE id = ?2 AND status = 'open'",
-                params![resolved_at, mr_id, now, issue_id],
-            )
-            .await
-        }
-    }
-    .map_err(|e| db_error("Failed to update merge request", e))?;
+    let mr_id = mr_id.to_string();
+    let issue_id = issue_id.map(str::to_string);
+    let commit = landed.commit.map(str::to_string);
+    let source = landed.source.map(str::to_string);
+    let moved = db
+        .write(|conn| {
+            let mr_id = mr_id.clone();
+            let issue_id = issue_id.clone();
+            let commit = commit.clone();
+            let source = source.clone();
+            Box::pin(async move {
+                let moved = match resolution {
+                    PrNodeResolution::Merge => {
+                        conn.execute(
+                            "UPDATE merge_requests
+                             SET status = 'merged', merged_at = ?1, updated_at = ?5,
+                                 merged_commit = COALESCE(?2, merged_commit),
+                                 merged_source_commit = COALESCE(?3, merged_source_commit),
+                                 issue_resolution_generation = (
+                                     SELECT resolution_generation FROM issues WHERE id = ?6
+                                 )
+                             WHERE id = ?4 AND status IN ('open', 'closed')
+                               AND (?7 IS NULL OR (SELECT resolution_generation FROM issues WHERE id = ?6) = ?7)",
+                            params![
+                                resolved_at,
+                                commit.as_deref(),
+                                source.as_deref(),
+                                mr_id.as_str(),
+                                now,
+                                issue_id.as_deref(),
+                                expected_generation
+                            ],
+                        )
+                        .await?
+                    }
+                    PrNodeResolution::Close => {
+                        conn.execute(
+                            "UPDATE merge_requests
+                             SET status = 'closed', closed_at = ?1, updated_at = ?3,
+                                 issue_resolution_generation = (
+                                     SELECT resolution_generation FROM issues WHERE id = ?4
+                                 )
+                             WHERE id = ?2 AND status = 'open'",
+                            params![resolved_at, mr_id.as_str(), now, issue_id.as_deref()],
+                        )
+                        .await?
+                    }
+                };
+                if moved > 0 {
+                    let _ = cairn_db::stored_status::notifications::pr_resolved(
+                        conn,
+                        &mr_id,
+                        resolved_at,
+                    )
+                    .await?;
+                }
+                Ok(moved)
+            })
+        })
+        .await
+        .map_err(|e| db_error("Failed to update merge request", e))?;
     if moved > 0 {
         cairn_db::admission_hint::evidence_changed();
     }

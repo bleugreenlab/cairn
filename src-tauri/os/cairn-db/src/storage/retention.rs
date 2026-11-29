@@ -254,6 +254,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     evict("artifacts", Eviction::SupersededArcVersions).budget(768),
     evict("agent_waits", Eviction::SettledWaits).budget(64),
     evict("codex_watchdog_lifecycle", Eviction::WatchdogLifecycle).budget(256),
+    // The notification center's entries: open ones and owed debts are kept;
+    // resolved ones go once the center's seven-day view has passed them.
+    evict("operator_notifications", Eviction::ResolvedNotifications).budget(32),
     // A few rows per install that takes a declared regenerable path, each a
     // few kilobytes at most (a failure keeps a 4,000-character output tail).
     evict("branch_regenerations", Eviction::SettledRegenerations).budget(16),
@@ -878,6 +881,9 @@ const SETTLED_WAIT_AGE_S: i64 = 7 * DAY_S;
 /// reserve_watchdog_successor counts recent successor_reserved rows to enforce
 /// the live recovery budget. Older evidence is forensic, not recovery state.
 const WATCHDOG_ROUTINE_AGE_S: i64 = 7 * DAY_S;
+/// The notification center shows a resolved entry for seven days after its
+/// cause resolved; past that no read returns it.
+const RESOLVED_NOTIFICATION_AGE_S: i64 = 7 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -995,6 +1001,13 @@ pub(crate) const WATCHDOG_WALK: &str = "SELECT rowid FROM codex_watchdog_lifecyc
      WHERE created_at < ?1 AND (created_at < ?2 \
      OR kind IN ('phase_transition', 'armed', 'disarmed')) \
      ORDER BY created_at LIMIT ?3";
+
+/// Resolved notification entries past the center's window, oldest first, from
+/// the partial index that holds only entries a cause resolved: an open entry
+/// or an owed debt is never read.
+pub(crate) const RESOLVED_NOTIFICATION_WALK: &str = "SELECT rowid FROM operator_notifications \
+     WHERE resolved_at IS NOT NULL AND cause_open = 0 AND owed_until IS NULL \
+     AND resolved_at < ?1 ORDER BY resolved_at LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1154,6 +1167,10 @@ pub enum Eviction {
     /// what the project configures; configured-check and submitter identities
     /// are never deleted.
     AdHocCommandProfiles,
+    /// `operator_notifications` entries whose cause resolved more than the
+    /// center's seven days ago. An open entry, and a failure a recovery still
+    /// owes a successor, are never deleted, whatever their age.
+    ResolvedNotifications,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1185,7 +1202,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 15] = [
+    pub const ALL: [Eviction; 16] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1196,6 +1213,7 @@ impl Eviction {
         Eviction::SettledRegenerations,
         Eviction::SettledQueueEntries,
         Eviction::AdHocCommandProfiles,
+        Eviction::ResolvedNotifications,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1215,6 +1233,7 @@ impl Eviction {
             Eviction::SettledRegenerations => "settled_regenerations",
             Eviction::SettledQueueEntries => "settled_queue_entries",
             Eviction::AdHocCommandProfiles => "ad_hoc_command_profiles",
+            Eviction::ResolvedNotifications => "resolved_notifications",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1240,6 +1259,7 @@ impl Eviction {
             Eviction::AdHocCommandProfiles => {
                 &["command_resource_profiles", "command_duration_profiles"]
             }
+            Eviction::ResolvedNotifications => &["operator_notifications"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1269,6 +1289,7 @@ impl Eviction {
             Eviction::SettledRegenerations => select_settled_regenerations(db, now, cursor).await?,
             Eviction::SettledQueueEntries => select_settled_queue_entries(db, now, cursor).await?,
             Eviction::AdHocCommandProfiles => select_ad_hoc_profiles(db, now).await?,
+            Eviction::ResolvedNotifications => select_resolved_notifications(db, now).await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -1691,6 +1712,21 @@ async fn select_watchdog_lifecycle(db: &LocalDb, now: i64) -> DbResult<Selection
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
         deletes: vec![("codex_watchdog_lifecycle", rowids)],
+        ..Selection::default()
+    })
+}
+
+async fn select_resolved_notifications(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let rowids = db
+        .query_all(
+            RESOLVED_NOTIFICATION_WALK,
+            (now - RESOLVED_NOTIFICATION_AGE_S, PAGE_ROWS as i64),
+            |row| row.i64(0),
+        )
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![("operator_notifications", rowids)],
         ..Selection::default()
     })
 }

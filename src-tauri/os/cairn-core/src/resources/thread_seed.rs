@@ -4390,20 +4390,20 @@ mod tests {
                 "{}",
                 seed.content
             );
-            let snapshot = crate::notifications::derive_snapshot(
+            let entries = crate::notifications::read_project(
                 &db,
                 &db,
                 &crate::notifications::HoldRegistry::default(),
                 "p",
+                crate::notifications::NotificationView::All,
                 at,
                 &HashMap::new(),
             )
             .await
             .unwrap();
             assert!(
-                snapshot.entries.is_empty(),
-                "a missing output waits on its agent, not the operator: {:#?}",
-                snapshot.entries
+                entries.is_empty(),
+                "a missing output waits on its agent, not the operator: {entries:#?}"
             );
         }
         let summary =

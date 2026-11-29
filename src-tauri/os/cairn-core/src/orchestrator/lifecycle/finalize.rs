@@ -63,17 +63,20 @@ pub(crate) fn transition_owned_completion_to_warm(
     owner: Option<&ProcessTurnOwner>,
     outcome: Option<(TurnState, Option<TurnEndReason>)>,
 ) -> bool {
-    if !release_owned_completion(orch, identity, owner, outcome) {
+    if !release_owned_completion(orch, identity, owner, outcome, FailureOwner::Operator) {
         return false;
     }
     finish_warm_transition(orch, identity.run_id())
 }
 
+/// `failure_owner` says who answers a failed `outcome`: the operator, unless
+/// the caller claims an automatic retry next.
 pub(crate) fn release_owned_completion(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
     outcome: Option<(TurnState, Option<TurnEndReason>)>,
+    failure_owner: FailureOwner,
 ) -> bool {
     let run_id = identity.run_id();
     let job_id = job_id_for_run(orch, run_id);
@@ -109,9 +112,9 @@ pub(crate) fn release_owned_completion(
             None
         } else {
             let settled = if state == TurnState::Interrupted {
-                settle_turn_interruption(orch, owner.turn_id(), reason)
+                settle_turn_interruption(orch, owner.turn_id(), reason, failure_owner)
             } else {
-                settle_turn_outcome(orch, owner.turn_id(), state, reason)
+                settle_turn_outcome(orch, owner.turn_id(), state, reason, failure_owner)
             };
             match settled {
                 Ok(change) => Some(change),
@@ -1066,6 +1069,7 @@ pub(crate) fn finalize_owned_completion(
                     owner.turn_id(),
                     TurnState::Complete,
                     None,
+                    FailureOwner::Operator,
                 )?);
             }
         }
@@ -1129,12 +1133,19 @@ pub(crate) fn finalize_owned_completion(
                 .parse::<TurnState>()?;
             if !current.is_terminal() {
                 let change = if run_fails_terminally(orch, run_id) {
-                    settle_turn_outcome(orch, owner.turn_id(), TurnState::Failed, None)?
+                    settle_turn_outcome(
+                        orch,
+                        owner.turn_id(),
+                        TurnState::Failed,
+                        None,
+                        FailureOwner::Operator,
+                    )?
                 } else {
                     settle_turn_interruption(
                         orch,
                         owner.turn_id(),
                         Some(TurnEndReason::ProviderFailure),
+                        FailureOwner::Operator,
                     )?
                 };
                 changes.push(change);
@@ -1387,18 +1398,37 @@ fn finalize_run_inner(
             {
                 Ok(None)
             } else if let (Some(reason), "running") = (cut_off.as_ref(), turn_state.as_str()) {
-                settle_turn_interruption(orch, turn_id, Some(reason.clone())).map(Some)
+                settle_turn_interruption(
+                    orch,
+                    turn_id,
+                    Some(reason.clone()),
+                    FailureOwner::Operator,
+                )
+                .map(Some)
             } else if status == RunStatus::Exited {
                 let outcome = if turn_state.as_str() == "pending" {
                     TurnState::Failed
                 } else {
                     TurnState::Complete
                 };
-                settle_turn_outcome(orch, turn_id, outcome, None).map(Some)
+                settle_turn_outcome(orch, turn_id, outcome, None, FailureOwner::Operator).map(Some)
             } else if turn_state.as_str() == "running" {
-                settle_turn_interruption(orch, turn_id, Some(TurnEndReason::Crash)).map(Some)
+                settle_turn_interruption(
+                    orch,
+                    turn_id,
+                    Some(TurnEndReason::Crash),
+                    FailureOwner::Operator,
+                )
+                .map(Some)
             } else {
-                settle_turn_outcome(orch, turn_id, TurnState::Failed, None).map(Some)
+                settle_turn_outcome(
+                    orch,
+                    turn_id,
+                    TurnState::Failed,
+                    None,
+                    FailureOwner::Operator,
+                )
+                .map(Some)
             };
             let result = result.map(|change| generic_changes.extend(change));
             if let Err(e) = result {

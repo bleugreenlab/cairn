@@ -209,9 +209,11 @@ pub use workflow::restart_workflow;
 pub use workflow::{launch_standalone_workflow, LaunchedWorkflow};
 // The canonical, routing-aware turn-start. Host job-start paths call this
 // instead of hand-rolling the turns UPDATE against the private DB (CAIRN-2206).
+#[cfg(test)]
+pub(crate) use turns::create_followup_turn;
 pub(crate) use turns::{
     abandon_pending_retry_if_head_matches, claim_retry_successor_if_head_matches,
-    claim_retry_turn_start, consecutive_retry_turn_count,
+    claim_retry_turn_start, consecutive_retry_turn_count, consecutive_retry_turn_count_conn,
 };
 pub(crate) use turns::{start_turn, TURN_AWAITS_LAUNCH_SQL};
 
