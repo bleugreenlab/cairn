@@ -1747,13 +1747,16 @@ async fn only_resolved_notifications_past_the_window_are_evicted() {
         )
         .await
         .unwrap();
-        db.write(move |conn| {
-            Box::pin(async move {
-                crate::stored_status::notifications::review_closed(conn, source, closed_at).await
+        let written = db
+            .write(move |conn| {
+                Box::pin(async move {
+                    crate::stored_status::notifications::review_closed(conn, source, closed_at)
+                        .await
+                })
             })
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        assert!(written.changed(), "closing {source} resolves its row");
     }
     let report = run(&db, UNBOUNDED, &[Eviction::ResolvedNotifications]).await;
     assert_eq!(report.rules[0].rows, 2, "{report}");

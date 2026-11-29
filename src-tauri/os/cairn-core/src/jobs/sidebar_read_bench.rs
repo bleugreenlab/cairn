@@ -134,19 +134,19 @@ impl Shape {
 
     /// One issue in thirteen was re-run, leaving a superseded execution.
     fn has_history(n: usize) -> bool {
-        n % 13 == 0
+        n.is_multiple_of(13)
     }
 
     fn status(&self, n: usize) -> &'static str {
         if self.is_live(n) {
-            if n % 3 == 0 {
+            if n.is_multiple_of(3) {
                 "waiting"
             } else {
                 "active"
             }
         } else if n > self.issues - self.live - self.backlog {
             "backlog"
-        } else if n % 4 == 0 {
+        } else if n.is_multiple_of(4) {
             "closed"
         } else {
             "merged"

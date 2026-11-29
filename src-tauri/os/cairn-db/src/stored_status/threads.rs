@@ -125,7 +125,9 @@ pub async fn thread_event_deleting(
            JOIN thread_read_positions rp ON rp.thread_id = j.thread_id
           WHERE e.id = ?1 AND e.parent_tool_use_id IS NULL AND {SESSION_JOB_SHAPE}"
     );
-    let found: DbResult<Option<(String, String, i64, i64, i64)>> = async {
+    /// Thread id, job id, event rowid, acknowledged rowid, latest rowid.
+    type DeletedEntry = (String, String, i64, i64, i64);
+    let found: DbResult<Option<DeletedEntry>> = async {
         let mut rows = conn.query(&sql, params![event_id]).await?;
         match rows.next().await? {
             Some(row) => Ok(Some((

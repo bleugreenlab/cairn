@@ -899,7 +899,7 @@ async fn the_backfill_stores_what_the_oracle_derives_from_legacy_rows() {
     MigrationRunner::new(before).run(&db).await.unwrap();
     let now = chrono::Utc::now().timestamp();
     db.execute_script(SEED).await.unwrap();
-    db.execute_script(&format!(
+    db.execute_script(format!(
         "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, end_reason,
                             created_at, ended_at, updated_at)
            VALUES ('t2', 's', 'r', 'j', 2, 'interrupted', 'follow_up', 'crash', {n}, {n}, {n});
