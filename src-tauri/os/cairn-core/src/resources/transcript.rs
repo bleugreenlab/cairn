@@ -7,9 +7,9 @@ use cairn_db::turso::params;
 use cairn_models::continuation::{
     self, cleaned_tool_name, count_prefixed_diff_lines, figure_for_read_result,
     figure_for_run_result, first_nonempty_line, first_result_line, json_value_to_display,
-    single_line_preview, summarize_scalar, summarize_tool_input, DigestOptions, DigestRow, Entry,
-    Marker, RowContext, ToolCall, ToolOutcome, ToolRenderers, Transcript, Turn, ERROR_LINE_PREVIEW,
-    ROW_LABEL_PREVIEW,
+    run_item_label, single_line_preview, summarize_scalar, summarize_tool_input, DigestOptions,
+    DigestRow, Entry, Marker, RowContext, ToolCall, ToolOutcome, ToolRenderers, Transcript, Turn,
+    ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
 };
 use serde::Serialize;
 
@@ -1135,17 +1135,6 @@ fn cap_body_lines(body: &str, max: usize) -> String {
     out
 }
 
-fn command_label(value: &serde_json::Value) -> String {
-    value
-        .get("description")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| value.get("command").and_then(|v| v.as_str()))
-        .or_else(|| value.get("target").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string()
-}
-
 fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
     let input = &call.input;
     let result = call.outcome.as_ref();
@@ -1187,7 +1176,7 @@ fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
                 error: failed,
                 text: format!(
                     "run {}",
-                    single_line_preview(&command_label(command), ROW_LABEL_PREVIEW)
+                    single_line_preview(&run_item_label(command), ROW_LABEL_PREVIEW)
                 ),
                 metric,
                 detail: if first_failed == Some(index) {
@@ -1204,7 +1193,7 @@ fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
         }
     }
 
-    let label = command_label(input);
+    let label = run_item_label(input);
     let metric = result
         .filter(|r| !r.is_error)
         .and_then(|r| figure_for_run_result(&r.content));

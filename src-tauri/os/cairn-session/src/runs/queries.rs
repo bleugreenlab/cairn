@@ -12,6 +12,7 @@ use cairn_db::storage::events::history::{
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
 use cairn_domain::{Event, Prompt, Run, RunStatus};
+use cairn_models::continuation::tool_call_summary;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::future::Future;
@@ -1004,7 +1005,10 @@ async fn load_last_event_for_session(
                     if !completed_tool_ids.contains(&tool.id) {
                         return Ok(Some(LastEventDigest {
                             kind: "tool".to_string(),
-                            content: truncate_digest(clean_tool_name(&tool.name), 200),
+                            content: truncate_digest(
+                                tool_call_summary(&tool.name, &tool.input),
+                                200,
+                            ),
                             tool_name: Some(tool.name.clone()),
                             is_pending: true,
                         }));
@@ -1038,10 +1042,6 @@ async fn load_last_event_for_session(
         tool_name: None,
         is_pending: true,
     }))
-}
-
-fn clean_tool_name(name: &str) -> &str {
-    name.rsplit_once("__").map(|(_, tail)| tail).unwrap_or(name)
 }
 
 fn truncate_digest(text: impl AsRef<str>, len: usize) -> String {
@@ -2851,9 +2851,13 @@ mod tests {
         assert_eq!(free.cost_usd, None);
     }
 
-    #[tokio::test]
-    async fn last_event_for_session_returns_pending_tool() {
-        let db = cairn_db::storage::migrated_test_db("last-event-pending-tool.db").await;
+    /// The last-event digest of a session whose only event is one pending call.
+    async fn pending_tool_digest(
+        db_name: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> LastEventDigest {
+        let db = cairn_db::storage::migrated_test_db(db_name).await;
         seed_run(&db, "sess-1").await;
         insert_event(
             &db,
@@ -2866,21 +2870,70 @@ mod tests {
                 None,
                 Some(vec![ToolUseInfo {
                     id: "tool-1".to_string(),
-                    name: "mcp__cairn__read".to_string(),
-                    input: json!({"paths": ["file:src/lib.rs"]}),
+                    name: name.to_string(),
+                    input,
                 }]),
             ),
         )
         .await;
-
-        let digest = load_last_event_for_session(&db, "sess-1")
+        load_last_event_for_session(&db, "sess-1")
             .await
             .unwrap()
-            .expect("digest");
+            .expect("digest")
+    }
+
+    #[tokio::test]
+    async fn last_event_for_session_returns_pending_tool() {
+        let digest = pending_tool_digest(
+            "last-event-pending-tool.db",
+            "mcp__cairn__read",
+            json!({"paths": ["file:src/lib.rs"]}),
+        )
+        .await;
         assert_eq!(digest.kind, "tool");
-        assert_eq!(digest.content, "read");
+        assert_eq!(digest.content, "file:src/lib.rs");
         assert_eq!(digest.tool_name.as_deref(), Some("mcp__cairn__read"));
         assert!(digest.is_pending);
+    }
+
+    #[tokio::test]
+    async fn pending_batch_read_names_its_first_path_and_counts_the_rest() {
+        let digest = pending_tool_digest(
+            "last-event-pending-batch-read.db",
+            "mcp__cairn__read",
+            json!({"paths": ["cairn://p/cairn/7558/1/coordinator/board", "file:src/lib.rs"]}),
+        )
+        .await;
+        assert_eq!(
+            digest.content,
+            "cairn://p/cairn/7558/1/coordinator/board +1"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_run_reads_as_its_item_description() {
+        let digest = pending_tool_digest(
+            "last-event-pending-run.db",
+            "mcp__cairn__run",
+            json!({"commands": [{
+                "command": "bun run test:frontend src/hooks",
+                "description": "run the hooks tests",
+            }]}),
+        )
+        .await;
+        assert_eq!(digest.content, "run the hooks tests");
+    }
+
+    #[tokio::test]
+    async fn pending_tool_without_strings_has_empty_content_not_its_name() {
+        let digest = pending_tool_digest(
+            "last-event-pending-unknown.db",
+            "mcp__other__frobnicate",
+            json!({"count": 3, "items": [1, 2]}),
+        )
+        .await;
+        assert_eq!(digest.content, "");
+        assert_eq!(digest.tool_name.as_deref(), Some("mcp__other__frobnicate"));
     }
 
     #[tokio::test]

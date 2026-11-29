@@ -83,10 +83,10 @@ mod transcript;
 pub use digest::{
     cleaned_tool_name, count_prefixed_diff_lines, figure_for_read_result, figure_for_run_result,
     first_nonempty_line, first_result_line, generic_rows, json_value_to_display, line_count,
-    render_digest, render_digest_matches, render_verbatim, searchable_tool_input,
-    single_line_preview, summarize_scalar, summarize_tool_input, truncate_with_info,
-    verbatim_bytes, DigestMatches, DigestOptions, DigestRow, FieldMatches, RowContext,
-    ToolRenderers, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
+    render_digest, render_digest_matches, render_verbatim, run_item_label, searchable_tool_input,
+    single_line_preview, summarize_scalar, summarize_tool_input, tool_call_summary,
+    truncate_with_info, verbatim_bytes, DigestMatches, DigestOptions, DigestRow, FieldMatches,
+    RowContext, ToolRenderers, ERROR_LINE_PREVIEW, ROW_LABEL_PREVIEW,
 };
 pub use transcript::{Entry, Marker, ToolCall, ToolOutcome, Transcript, TranscriptBuilder, Turn};
 

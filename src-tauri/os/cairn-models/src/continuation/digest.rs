@@ -794,6 +794,91 @@ pub fn summarize_tool_input(tool_name: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// What one `run` batch item does: its description, else its command or
+/// target, else the interpreter its inline code runs under. A `waitFor` item
+/// reads as the wait. Empty when the item names none of these.
+pub fn run_item_label(item: &Value) -> String {
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(label) = text("description")
+        .or_else(|| text("command"))
+        .or_else(|| text("target"))
+    {
+        return label.to_string();
+    }
+    if let Some(wait) = item.get("waitFor") {
+        let field = |key: &str| {
+            wait.get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        };
+        return match (field("duration"), field("ref")) {
+            (Some(duration), _) => format!("waiting {duration}"),
+            (None, Some(target)) => format!("waiting on {target}"),
+            (None, None) => "waiting".to_string(),
+        };
+    }
+    text("interpreter")
+        .map(|interpreter| format!("{interpreter} code"))
+        .unwrap_or_default()
+}
+
+/// One line naming what a call acts on, for a surface that already shows the
+/// tool's name beside it. A Cairn batch verb (`read`, `write`, `run`) reads as
+/// its first item, with `+N` for the rest of the batch; any other tool reads as
+/// [`summarize_tool_input`], else its input's first string field. Empty when
+/// the input names nothing, never the tool's name again.
+pub fn tool_call_summary(tool_name: &str, input: &Value) -> String {
+    let items = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+    };
+    let string_at = |item: &Value, key: &str| {
+        item.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let batch = match registry_key(tool_name).as_str() {
+        "read" => items("paths")
+            .map(|paths| batch_summary(paths, |path| path.as_str().unwrap_or("").to_string())),
+        "write" => items("changes")
+            .map(|changes| batch_summary(changes, |change| string_at(change, "target"))),
+        "run" => items("commands").map(|commands| batch_summary(commands, run_item_label)),
+        _ => None,
+    };
+    let summary = batch
+        .filter(|summary| !summary.is_empty())
+        .or_else(|| summarize_tool_input(tool_name, input))
+        .or_else(|| {
+            input
+                .as_object()?
+                .values()
+                .filter(|value| value.is_string())
+                .find_map(summarize_scalar)
+        })
+        .unwrap_or_default();
+    summary.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first item's label, with `+N` counting the rest; empty when the first
+/// item has no label.
+fn batch_summary(items: &[Value], label: impl Fn(&Value) -> String) -> String {
+    let first = label(&items[0]);
+    let first = first.trim();
+    match (first.is_empty(), items.len()) {
+        (true, _) => String::new(),
+        (false, 1) => first.to_string(),
+        (false, len) => format!("{first} +{}", len - 1),
+    }
+}
+
 /// Lines in `text`, counting a non-empty text without a newline as one.
 pub fn line_count(text: &str) -> usize {
     text.lines()
