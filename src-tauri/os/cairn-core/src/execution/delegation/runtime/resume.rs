@@ -161,6 +161,12 @@ async fn prepare_parent_for_delegated_wait_db(
                     (now, pred_turn_id.as_str()),
                 )
                 .await?;
+                let _ = cairn_db::stored_status::notifications::turn_state_written(
+                    conn,
+                    &pred_turn_id,
+                    cairn_db::stored_status::notifications::FailureOwner::Operator,
+                )
+                .await?;
                 let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                     conn,
                     &pred_turn_id,
