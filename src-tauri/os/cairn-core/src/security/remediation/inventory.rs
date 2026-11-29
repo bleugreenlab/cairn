@@ -559,13 +559,19 @@ async fn scan_history_packs(
                         "history pack {hash} of {scope_id} could not be scanned: {error}"
                     ))
                 })?;
-            let (found, found_turns) = found;
-            out.extend(found);
-            turns.extend(found_turns);
+            out.extend(found.records);
+            turns.extend(found.turns);
         }
         after = last;
     }
     Ok((out, turns))
+}
+
+/// What [`scan_pack`] found in one history pack.
+struct PackScan {
+    records: Vec<AffectedRecord>,
+    /// `(event id, turn id)` of each affected event that has a turn.
+    turns: Vec<(String, String)>,
 }
 
 /// Every packed event carrying `secret`, counted over every string the row
@@ -575,8 +581,7 @@ fn scan_pack(
     bytes: Vec<u8>,
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
-) -> Result<(Vec<AffectedRecord>, Vec<(String, String)>), cairn_db::storage::history_pack::PackError>
-{
+) -> Result<PackScan, cairn_db::storage::history_pack::PackError> {
     use cairn_db::storage::history_pack::{HistoryPack, Section};
     let pack = HistoryPack::open(bytes)?;
     let runs: Vec<String> = pack
@@ -609,7 +614,10 @@ fn scan_pack(
             }
         }
     }
-    Ok((out, turns))
+    Ok(PackScan {
+        records: out,
+        turns,
+    })
 }
 
 fn count_in_json(

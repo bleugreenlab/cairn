@@ -1124,7 +1124,7 @@ enum ProseCandidate {
     /// A stored hot row, for [`reconstruct_events`] to decode.
     ///
     /// [`reconstruct_events`]: cairn_db::storage::events::reconstruct_events
-    Stored(crate::models::Event),
+    Stored(Box<crate::models::Event>),
     /// A turn whose events are in its history pack.
     Archived {
         turn_id: String,
@@ -1209,7 +1209,7 @@ async fn newest_assistant_prose(
                 continue;
             }
             let plain = matches!(event.storage_mode.as_deref(), None | Some("full"));
-            found.push(ProseCandidate::Stored(event));
+            found.push(ProseCandidate::Stored(Box::new(event)));
             if plain {
                 return Ok(found);
             }
@@ -1240,7 +1240,7 @@ async fn window_prose(db: &LocalDb, candidates: Vec<ProseCandidate>) -> Option<S
     for candidate in candidates {
         let (turn_id, run_id, started) = match candidate {
             ProseCandidate::Stored(event) => {
-                pending.push(event);
+                pending.push(*event);
                 continue;
             }
             ProseCandidate::Archived {
