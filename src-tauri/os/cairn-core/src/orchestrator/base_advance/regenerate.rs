@@ -32,6 +32,16 @@
 //! meanwhile supersedes it, and the row is run once more only when the stale
 //! paths still hold the bytes that were taken.
 //!
+//! A result that cannot land because the branch's own run batch holds the
+//! branch is no failure: that batch carries a commit_msg, and is often the
+//! owner regenerating the same outputs by hand. The install's rows step aside
+//! as `superseded`, which releases the hold that batch's own commit would wait
+//! on, and are revived once it settles unless a later install replaced them
+//! ([`defer`], [`revive`]). The revived row runs once more at the branch's
+//! head even when the batch changed the stale paths: its check is the proof,
+//! and outputs the batch already made fresh settle it `succeeded` with nothing
+//! to commit. A row deferred when the process stops stays superseded.
+//!
 //! Trust: the commands are the base's, but they run the BRANCH's scripts in
 //! the branch's checkout, exactly as a write-cadence lane does. The glob
 //! restriction on the sealed delta is the containment, and nothing wider.
@@ -44,8 +54,10 @@
 //! ([`wait_for_settle`]) instead of being refused. A failed row releases the
 //! hold and stays as a named fact: the owner is told once, and the merge reply,
 //! the PR's checks block and the red lane say the paths are stale
-//! ([`Regeneration::stale_line`]). Whether a stale-marked branch may merge is
-//! the operator's approval policy, never this module's.
+//! ([`Regeneration::stale_line`]). A merge judges that at the head it lands,
+//! by the lanes its producing job recorded there ([`merge_notes`]). Whether a
+//! stale-marked branch may merge is the operator's approval policy, never this
+//! module's.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -86,6 +98,11 @@ const OUTPUT_TAIL_CHARS: usize = 4_000;
 /// How many batches one row may run: its first, and one more after the branch
 /// moved under it with the stale paths unchanged.
 const MAX_DISPATCHES: i64 = 2;
+/// How long a deferred install waits for the branch's own run batch to
+/// settle: a run batch's own ceiling.
+const OWNER_BATCH_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often that wait looks again: a run batch settling raises no signal.
+const OWNER_BATCH_POLL: Duration = Duration::from_secs(2);
 
 /// One path a replay landed with the branch's bytes, and those bytes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -864,6 +881,21 @@ async fn passing_lanes(
         .collect()
 }
 
+/// The blob each path holds at `commit`.
+async fn tree_at(
+    orch: &Orchestrator,
+    store: &Path,
+    commit: &str,
+) -> Result<HashMap<String, String>, String> {
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let (store, commit) = (store.to_path_buf(), commit.to_string());
+    tokio::task::spawn_blocking(move || {
+        crate::jj::tree_entries(&jj, &store, &commit).map(|entries| entries.into_iter().collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// `branch`'s head and the blob each path holds there.
 async fn read_head(
     orch: &Orchestrator,
@@ -951,6 +983,134 @@ pub(crate) async fn stale_lines(
             "whether `{branch}` carries stale declared outputs is unknown: {error}"
         )],
     }
+}
+
+/// One thing a merge says of the declared outputs it landed: `agent` in full,
+/// for whoever called the merge, and `operator`, only when the person who
+/// merged can act on it, as one plain sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergeNote {
+    pub(crate) agent: String,
+    pub(crate) operator: Option<String>,
+}
+
+/// The commit a merge of `branch` is about to land, read before it lands: a
+/// squash then re-points the bookmark at the landing commit, which no lane ran
+/// on. `None` when the branch has no regeneration for a merge to judge.
+pub(crate) async fn merging_head(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+) -> Option<String> {
+    let row = latest(db, project_id, branch).await.ok().flatten()?;
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let (store, name) = (PathBuf::from(&row.store_path), branch.to_string());
+    tokio::task::spawn_blocking(move || crate::jj::bookmark_commit(&jj, &store, &name))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// What a merge says of `branch`'s failed regenerations, judged at `head`, the
+/// commit it landed ([`merging_head`]), by the lanes `lanes_of`, the pull
+/// request's producing job, recorded there. Never the branch's live owner or
+/// its bookmark: the merge settles the one and moves the other.
+///
+/// A row whose proving lane passed at `head` is cleared and says nothing. One
+/// whose lane is still running says so to the caller alone: there is nothing
+/// for the operator to do until it ends. Any other is stale, and the operator
+/// is told in one sentence that `target` may carry stale outputs.
+pub(crate) async fn merge_notes(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    target: &str,
+    head: Option<&str>,
+    lanes_of: &str,
+) -> Vec<MergeNote> {
+    use crate::execution::checks_status::NodeCheckState;
+    let rows = match stale_failures(db, project_id, branch).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            return vec![MergeNote {
+                agent: format!(
+                    "whether `{branch}` carries stale declared outputs is unknown: {error}"
+                ),
+                operator: None,
+            }]
+        }
+    };
+    let Some(first) = rows.first() else {
+        return Vec::new();
+    };
+    let (blobs, lanes): (
+        Option<HashMap<String, String>>,
+        HashMap<String, NodeCheckState>,
+    ) = match head {
+        Some(head) => (
+            tree_at(orch, Path::new(&first.store_path), head).await.ok(),
+            crate::execution::checks_status::node_check_statuses_at_head(orch, lanes_of, head)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|lane| (lane.name, lane.state))
+                .collect(),
+        ),
+        None => (None, HashMap::new()),
+    };
+    let mut notes = Vec::new();
+    for row in rows {
+        let Some(line) = row.stale_line() else {
+            continue;
+        };
+        let proving = row
+            .rule
+            .lane
+            .as_ref()
+            .and_then(|lane| lanes.get(lane).map(|state| (lane, state)));
+        match (proving, head) {
+            (Some((_, NodeCheckState::Passed)), _) => {
+                if let Err(error) = clear(db, row.id).await {
+                    log::warn!("{error}");
+                }
+                continue;
+            }
+            (Some((lane, NodeCheckState::Running | NodeCheckState::Pending)), Some(head)) => {
+                notes.push(MergeNote {
+                    agent: format!(
+                        "{} failed to regenerate after a base advance, and `{lane}`, the lane \
+                         proving them, is still running at the merged head `{head}`",
+                        row.globs()
+                    ),
+                    operator: None,
+                });
+                continue;
+            }
+            _ => {}
+        }
+        let changed = blobs
+            .as_ref()
+            .is_some_and(|blobs| !taken_bytes_stand(&row, blobs));
+        let agent = if changed {
+            format!(
+                "{line}. The branch has changed those paths since, and the lane proving them \
+                 has not passed at its head yet"
+            )
+        } else {
+            line
+        };
+        notes.push(MergeNote {
+            agent,
+            operator: Some(format!(
+                "Generated files {} may be stale on {target}: the automatic rebuild failed and \
+                 the check that proves them has not passed.",
+                row.rule.paths.join(", ")
+            )),
+        });
+    }
+    notes
 }
 
 /// What the PR shows of `branch`'s declared outputs: the hold while one is
@@ -1314,6 +1474,7 @@ pub(crate) async fn recover_after_restart(orch: &Orchestrator) {
 }
 
 async fn run_row(orch: &Orchestrator, db: &LocalDb, id: i64) {
+    let mut after_owner_batch = false;
     loop {
         let row = match load(db, id).await {
             Ok(Some(row)) if row.holds() => row,
@@ -1323,9 +1484,15 @@ async fn run_row(orch: &Orchestrator, db: &LocalDb, id: i64) {
                 return;
             }
         };
-        match run_once(orch, db, row).await {
+        match run_once(orch, db, row, std::mem::take(&mut after_owner_batch)).await {
             Next::Done => return,
             Next::Again => continue,
+            Next::Deferred(deferral) => {
+                let Deferral { row, ids, owner } = *deferral;
+                wait_out_owner_batch(db, &row, owner.as_deref()).await;
+                revive(db, &row, &ids).await;
+                after_owner_batch = true;
+            }
         }
     }
 }
@@ -1333,18 +1500,31 @@ async fn run_row(orch: &Orchestrator, db: &LocalDb, id: i64) {
 enum Next {
     Done,
     Again,
+    /// The result met the branch's own run batch; wait it out and run again.
+    Deferred(Box<Deferral>),
+}
+
+/// An install that stepped aside for the branch's own run batch ([`defer`]).
+struct Deferral {
+    row: Regeneration,
+    /// The install's rows that stepped aside, to be revived.
+    ids: Vec<i64>,
+    owner: Option<String>,
 }
 
 /// Bring `row` to its branch's head before it runs. The head it was recorded
 /// at moves only by its siblings' commits (the hold admits nothing else), or
 /// it may never have been installed (a restart between record and install).
 /// A row whose install the branch does not contain, or whose taken bytes the
-/// head no longer holds, is superseded; otherwise it runs at the head.
+/// head no longer holds, is superseded; otherwise it runs at the head. After
+/// waiting out the branch's own run batch, changed bytes are that batch's
+/// work, and the row runs to prove them rather than presuming them fresh.
 async fn catch_up(
     orch: &Orchestrator,
     db: &LocalDb,
     job: &RegenerationJob,
     row: Regeneration,
+    after_owner_batch: bool,
 ) -> Option<Regeneration> {
     let (head, blobs) = match read_head(orch, &job.store, &row.bookmark).await {
         Ok(read) => read,
@@ -1369,7 +1549,7 @@ async fn catch_up(
         .map(|status| status.success())
         // An unreadable ancestry is not evidence the install never happened.
         .unwrap_or(true);
-    if !contains_install || !taken_bytes_stand(&row, &blobs) {
+    if !contains_install || (!after_owner_batch && !taken_bytes_stand(&row, &blobs)) {
         log::info!(
             "regeneration #{} of `{}` is superseded at {head}: {}",
             row.id,
@@ -1398,7 +1578,12 @@ async fn catch_up(
     }
 }
 
-async fn run_once(orch: &Orchestrator, db: &LocalDb, row: Regeneration) -> Next {
+async fn run_once(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: Regeneration,
+    after_owner_batch: bool,
+) -> Next {
     let id = row.id;
     let mut job = match job_for(db, &row).await {
         Ok(job) => job,
@@ -1407,7 +1592,7 @@ async fn run_once(orch: &Orchestrator, db: &LocalDb, row: Regeneration) -> Next 
             return Next::Done;
         }
     };
-    let Some(row) = catch_up(orch, db, &job, row).await else {
+    let Some(row) = catch_up(orch, db, &job, row, after_owner_batch).await else {
         return Next::Done;
     };
     job.row = row.clone();
@@ -1492,6 +1677,14 @@ async fn run_once(orch: &Orchestrator, db: &LocalDb, row: Regeneration) -> Next 
         }
         Ok(None) => superseded(orch, db, &row).await,
         Err(reason) => {
+            // `row` was read before this dispatch was counted, as in
+            // `superseded`: a deferral spends the row's second dispatch.
+            if row.dispatches < MAX_DISPATCHES - 1 {
+                let owner = job.owner_job_id.clone();
+                if let Some(next) = defer(orch, db, &row, owner, &reason).await {
+                    return next;
+                }
+            }
             let failure = RegenerationFailure {
                 command: row.rule.regenerate.clone(),
                 exit: None,
@@ -1525,6 +1718,121 @@ async fn superseded(orch: &Orchestrator, db: &LocalDb, row: &Regeneration) -> Ne
         Err(error) => {
             log::warn!("{error}");
             Next::Done
+        }
+    }
+}
+
+/// `row`'s result could not land, for `reason`. When a run batch on its branch
+/// holds the branch, every row of `row`'s install still holding steps aside as
+/// superseded, which releases the hold that batch's own commit would wait on.
+/// `None` when no batch holds it, or nothing stepped aside: a real failure.
+async fn defer(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &Regeneration,
+    owner: Option<String>,
+    reason: &str,
+) -> Option<Next> {
+    let batch = super::inflight_run_batch_for_landing(
+        db,
+        &row.project_id,
+        &row.bookmark,
+        owner.as_deref(),
+        None,
+        None,
+    )
+    .await
+    .map_err(|error| log::warn!("{error}"))
+    .ok()
+    .flatten()?;
+    let holding = db
+        .query_all(
+            "SELECT id FROM branch_regenerations
+              WHERE project_id = ?1 AND bookmark = ?2 AND install_group = ?3
+                AND state IN ('pending', 'running')
+              ORDER BY id",
+            params![
+                row.project_id.as_str(),
+                row.bookmark.as_str(),
+                row.install_group.as_str()
+            ],
+            |found| Ok(found.get::<i64>(0)?),
+        )
+        .await
+        .map_err(|error| log::warn!("read regeneration #{}'s install: {error}", row.id))
+        .ok()?;
+    let mut ids = Vec::with_capacity(holding.len());
+    for id in holding {
+        match settle(db, id, SUPERSEDED, None, None).await {
+            Ok(true) => ids.push(id),
+            Ok(false) => {}
+            Err(error) => log::warn!("{error}"),
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    log::info!(
+        "regeneration #{} of `{}` waits for {} to settle: its result could not land ({reason})",
+        row.id,
+        row.bookmark,
+        batch.describe()
+    );
+    released(orch, row);
+    Some(Next::Deferred(Box::new(Deferral {
+        row: row.clone(),
+        ids,
+        owner,
+    })))
+}
+
+/// Wait, holding nothing, until no run batch holds `row`'s branch, or the
+/// wait outlives a run batch's own ceiling. Either way the install is revived
+/// and runs again: a batch still there then refuses it, and it fails as any
+/// unlandable result does.
+async fn wait_out_owner_batch(db: &LocalDb, row: &Regeneration, owner: Option<&str>) {
+    let deadline = Instant::now() + OWNER_BATCH_WAIT;
+    while Instant::now() < deadline {
+        match super::inflight_run_batch_for_landing(
+            db,
+            &row.project_id,
+            &row.bookmark,
+            owner,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(error) => log::warn!("{error}"),
+        }
+        tokio::time::sleep(OWNER_BATCH_POLL).await;
+    }
+}
+
+/// Return a deferred install's rows `ids` to `pending`, unless a later install
+/// of the branch replaced them while they waited.
+async fn revive(db: &LocalDb, row: &Regeneration, ids: &[i64]) {
+    match latest(db, &row.project_id, &row.bookmark).await {
+        Ok(Some(newest)) if newest.install_group != row.install_group => return,
+        Ok(_) => {}
+        Err(error) => {
+            log::warn!("{error}");
+            return;
+        }
+    }
+    for id in ids {
+        if let Err(error) = transition(
+            db,
+            *id,
+            "UPDATE branch_regenerations SET state = 'pending', updated_ms = ?2
+              WHERE id = ?1 AND state = 'superseded'",
+            params![*id, now_ms()],
+        )
+        .await
+        {
+            log::warn!("{error}");
         }
     }
 }

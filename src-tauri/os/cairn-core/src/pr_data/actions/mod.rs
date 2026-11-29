@@ -53,8 +53,9 @@ pub use landing_record::{
 };
 pub(crate) use merge::merge_response_run;
 pub use merge::{
-    merge_pr_for_job, merge_pr_for_job_preserving_run, parse_merge_precondition,
-    reconcile_after_merge, CheckoutReconciliation, MergePrecondition,
+    merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,
+    parse_merge_precondition, reconcile_after_merge, CheckoutReconciliation, MergePrecondition,
+    MergeReply,
 };
 pub use refresh::{
     close_pr_for_job, refresh_pr_for_job, refresh_pr_for_job_live, render_live_pr_section,

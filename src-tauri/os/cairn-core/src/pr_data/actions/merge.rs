@@ -728,6 +728,54 @@ fn is_remote_default_landing(ctx: &MergeMrContext, resolved_default: &str) -> bo
 
 tokio::task_local! {
     static MERGE_RESPONSE_RUN: Option<String>;
+    /// What the person merging from the app is told, gathered while a merge
+    /// runs under [`merge_pr_for_operator`].
+    static OPERATOR_NOTICES: std::sync::Mutex<Vec<String>>;
+}
+
+/// What a merge answers a person in the app: the reply in full, exactly as an
+/// agent or tool gets it, and apart from it the notices that person can act
+/// on, each one plain sentence with no agent-facing detail.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeReply {
+    pub reply: String,
+    pub notices: Vec<String>,
+}
+
+/// Tell the person merging from the app `notice`; outside
+/// [`merge_pr_for_operator`] nobody is listening and it is dropped.
+fn tell_operator(notice: &str) {
+    let _ = OPERATOR_NOTICES.try_with(|notices| {
+        notices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(notice.to_string())
+    });
+}
+
+/// [`merge_pr_for_job`] for a person in the app: the same merge and reply,
+/// with what they must know carried as typed notices rather than left inside
+/// the agent's prose.
+pub async fn merge_pr_for_operator(
+    orch: &Orchestrator,
+    job_id: &str,
+    merge_method: Option<String>,
+    attribution: Option<super::PrResolutionAttribution>,
+) -> Result<MergeReply, String> {
+    OPERATOR_NOTICES
+        .scope(std::sync::Mutex::new(Vec::new()), async {
+            let reply = merge_pr_for_job(orch, job_id, merge_method, attribution, None).await?;
+            let notices = OPERATOR_NOTICES.with(|notices| {
+                std::mem::take(
+                    &mut *notices
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            });
+            Ok(MergeReply { reply, notices })
+        })
+        .await
 }
 
 pub(crate) fn merge_response_run() -> Option<String> {
@@ -837,6 +885,10 @@ async fn merge_pr_for_job_measured(
     // anything: its own commit needs the reservation the landing would hold.
     // A merge waits on it and is told why; it is never refused for it.
     let mut gates = Some(gates);
+    // The head each attempt lands, read just before it: what the merge reply
+    // judges declared outputs at, since landing moves the source bookmark.
+    let merged_head = std::sync::Mutex::new(None::<String>);
+    let (landing_db, merged_head_ref): (&LocalDb, _) = (&db, &merged_head);
     let (result, waited) = regenerate::land_after_regenerations(&db, project_id, source, || {
         let timer = gates
             .take()
@@ -854,18 +906,44 @@ async fn merge_pr_for_job_measured(
             precondition,
             timer,
         ));
-        landing
+        let judged: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>,
+        > = Box::pin(async move {
+            let head = regenerate::merging_head(orch, landing_db, project_id, source).await;
+            *merged_head_ref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = head;
+            landing.await
+        });
+        judged
     })
     .await?;
-    let stale = regenerate::stale_lines(orch, &db, project_id, source).await;
+    let merged_head = merged_head
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let notes = regenerate::merge_notes(
+        orch,
+        &db,
+        project_id,
+        source,
+        &merge_context.target_branch,
+        merged_head.as_deref(),
+        &merge_context.mr.job_id,
+    )
+    .await;
+    if result.is_ok() {
+        for notice in notes.iter().filter_map(|note| note.operator.as_deref()) {
+            tell_operator(notice);
+        }
+    }
     let annotate = |text: String| {
         let mut out = waited.join("\n");
         if !out.is_empty() {
             out.push_str("\n\n");
         }
         out.push_str(&text);
-        for line in &stale {
-            out.push_str(&format!("\n\n⚠️ {line}"));
+        for note in &notes {
+            out.push_str(&format!("\n\n⚠️ {}", note.agent));
         }
         out
     };
@@ -1390,10 +1468,13 @@ fn merge_journal_detail(details: &[Option<&str>]) -> Option<String> {
 }
 
 /// A merge's reply with a notice the person who merged must read, set apart
-/// as a `⚠️` paragraph: the PR view raises each such paragraph on its own.
+/// as a `⚠️` paragraph, and told to them in the app ([`tell_operator`]).
 fn with_merge_notice(reply: String, notice: Option<&str>) -> String {
     match notice {
-        Some(notice) => format!("{reply}\n\n⚠️ {notice}"),
+        Some(notice) => {
+            tell_operator(notice);
+            format!("{reply}\n\n⚠️ {notice}")
+        }
         None => reply,
     }
 }

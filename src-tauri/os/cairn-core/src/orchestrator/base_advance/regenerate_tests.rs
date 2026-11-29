@@ -32,6 +32,11 @@ enum Plan {
     /// Before the result lands, the branch moves: by an owner commit to
     /// `out.gen` when given, else to an unrelated path.
     Supersede(Option<&'static str>),
+    /// Both commands pass, and the result cannot land: the branch could not
+    /// be prepared for its publication.
+    Held,
+    /// Both commands pass and change nothing: the outputs were fresh.
+    Fresh,
 }
 
 struct Fake {
@@ -95,7 +100,8 @@ impl RegenerationRunner for Fake {
             };
             let request_id = Some(format!("request-{}-{}", job.row.id, self.runs()));
             let delta = |content: Option<&'static str>,
-                         superseding: Option<Option<&'static str>>| {
+                         superseding: Option<Option<&'static str>>,
+                         refused: bool| {
                 Some(Box::new(FakeDelta {
                     path: job.row.stale[0].path.clone(),
                     jj: self.jj.clone(),
@@ -104,6 +110,7 @@ impl RegenerationRunner for Fake {
                     head: job.row.installed_head.clone(),
                     content,
                     superseding,
+                    refused,
                 }) as Box<dyn RegeneratedDelta>)
             };
             match plan {
@@ -117,13 +124,25 @@ impl RegenerationRunner for Fake {
                     request_id,
                     regenerate: ended(0, ""),
                     check: ended(0, ""),
-                    delta: delta(Some(content), None),
+                    delta: delta(Some(content), None, false),
                 },
                 Plan::Supersede(owner_edit) => BatchOutcome::Ran {
                     request_id,
                     regenerate: ended(0, ""),
                     check: ended(0, ""),
-                    delta: delta(None, Some(owner_edit)),
+                    delta: delta(None, Some(owner_edit), false),
+                },
+                Plan::Held => BatchOutcome::Ran {
+                    request_id,
+                    regenerate: ended(0, ""),
+                    check: ended(0, ""),
+                    delta: delta(None, None, true),
+                },
+                Plan::Fresh => BatchOutcome::Ran {
+                    request_id,
+                    regenerate: ended(0, ""),
+                    check: ended(0, ""),
+                    delta: None,
                 },
             }
         })
@@ -139,6 +158,8 @@ struct FakeDelta {
     head: String,
     content: Option<&'static str>,
     superseding: Option<Option<&'static str>>,
+    /// The seal is refused as a run batch holding the branch refuses it.
+    refused: bool,
 }
 
 /// Commit `content` to `file` in the branch workspace, on the branch's tip.
@@ -173,6 +194,14 @@ impl RegeneratedDelta for FakeDelta {
         assert!(!admits("src-a.txt"), "and nothing else");
         let (branch, message) = (branch.to_string(), message.to_string());
         Box::pin(async move {
+            if self.refused {
+                return Err(
+                    "check output discarded: its branch could not be prepared for \
+                            publication (run batch `batches/3` (\"Rebuild on merged tree\"), \
+                            which carries a commit_msg and may commit to this branch)"
+                        .to_string(),
+                );
+            }
             tokio::task::spawn_blocking(move || {
                 if let Some(owner_edit) = self.superseding {
                     let (file, content) = match owner_edit {
@@ -362,7 +391,16 @@ async fn a_rule_only_the_branch_declares_settles_nothing() {
 async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
     let h = harness_or_skip!("regenerate-failed.db");
     diverge(&h, false);
-    let fake = Fake::install(&h, None, vec![Plan::Fail(3), Plan::Pass("fresh\n")]);
+    let fake = Fake::install(
+        &h,
+        None,
+        vec![
+            Plan::Fail(3),
+            Plan::Pass("fresh\n"),
+            Plan::Held,
+            Plan::Fresh,
+        ],
+    );
 
     let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
     let row = settled(&h).await;
@@ -409,6 +447,87 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
     assert!(regenerate::stale_lines(&h.orch, &h.db, PROJECT, BRANCH)
         .await
         .is_empty());
+
+    // A result that cannot land because the owner's own run batch holds the
+    // branch is no failure. The row steps aside, which releases its hold so
+    // that batch can commit, and once the batch settles it runs again at the
+    // head the batch left, proving outputs the batch made fresh.
+    use crate::orchestrator::base_advance::preparation::tests::{JOB, RUN};
+    h.db.execute_script(format!(
+        "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
+           VALUES ('session-batch', '{JOB}', 'open', 'backend', 1, 1);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            created_at, updated_at)
+           VALUES ('turn-batch', 'session-batch', '{RUN}', '{JOB}', 1, 'running', 'initial', 1, 1);
+         INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id,
+                                  tool_use_id, condition_json, state, created_at)
+           VALUES ('wait-batch', '{JOB}', '{RUN}', 'session-batch', 'turn-batch', 'tool-batch',
+                   '{{\"kind\":\"run_batch\",\"request_id\":\"req-owner\",\"commits\":true}}',
+                   'pending', 1);"
+    ))
+    .await
+    .unwrap();
+    regenerate::redispatch(&h.orch, h.db.clone(), PROJECT, &h.store, BRANCH)
+        .await
+        .unwrap();
+    let row_now = || async {
+        regenerate::latest(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let deadline = std::time::Instant::now() + SETTLE;
+    while fake.runs() < 3 || row_now().await.state != regenerate::SUPERSEDED {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            row_now().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        regenerate::holding(&h.db, PROJECT, BRANCH)
+            .await
+            .unwrap()
+            .is_none(),
+        "waiting, the row holds nothing the owner's batch needs"
+    );
+    seal_file(
+        &h.jj,
+        &h.branch_ws,
+        "out.gen",
+        "fresh by hand\n",
+        "rebuild",
+        None,
+    );
+    h.db.execute(
+        "UPDATE agent_waits SET state = 'resolved' WHERE id = 'wait-batch'",
+        (),
+    )
+    .await
+    .unwrap();
+    while row_now().await.state != regenerate::SUCCEEDED {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            row_now().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = row_now().await;
+    assert_eq!(row.commit, None, "the batch's outputs were fresh: {row:?}");
+    assert_eq!(fake.runs(), 4);
+    assert_eq!(show(&h, &h.tip(BRANCH), "out.gen"), "fresh by hand");
+    assert!(regenerate::stale_lines(&h.orch, &h.db, PROJECT, BRANCH)
+        .await
+        .is_empty());
+    let failures = h
+        .messages()
+        .await
+        .into_iter()
+        .filter(|(content, _)| content.contains("regeneration failed"))
+        .count();
+    assert_eq!(failures, 1, "the held result told the owner nothing");
 }
 
 #[tokio::test(flavor = "multi_thread")]
