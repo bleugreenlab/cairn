@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-uri"
-version = "0.13.8"
+version = "0.1.0"
 dependencies = [
  "regex",
  "schemars 1.2.0",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-uri-wasm"
-version = "0.13.8"
+version = "0.1.0"
 dependencies = [
  "cairn-uri",
  "schemars 1.2.0",

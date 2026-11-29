@@ -165,7 +165,7 @@ fn is_stamped_version(candidate: &[u8]) -> bool {
 /// that binary's entry point.
 ///
 /// `env!` expands against the invoking crate, so each sidecar stamps its own
-/// `CARGO_PKG_VERSION` — which every first-party crate inherits from
+/// `CARGO_PKG_VERSION` — which every sidecar crate inherits from
 /// `[workspace.package]`, making the stamp the release version of record.
 #[macro_export]
 macro_rules! sidecar_version_stamp {

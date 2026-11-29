@@ -1,6 +1,8 @@
 [package]
 name = "cairn-uri"
-version.workspace = true
+# Not the workspace version: the committed uri-wasm build (packages/ui/src/uri-wasm)
+# is bound to this crate's identity, so it must not follow release bumps.
+version = "0.1.0"
 edition = "2021"
 description = "The cairn:// URI grammar: parse, build, and resolve Cairn resource addresses"
 license = "BUSL-1.1"
