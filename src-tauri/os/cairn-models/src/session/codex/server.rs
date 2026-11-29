@@ -707,7 +707,10 @@ mod tests {
         assert_eq!(launched.facts.account_id.as_deref(), Some("acct-1"));
         launched
             .control
-            .open_turn(&MessageContent::text("hello"))
+            .open_turn(
+                &MessageContent::text("hello"),
+                crate::interface::session::InputAuthor::Operator,
+            )
             .unwrap();
 
         assert_eq!(
@@ -783,7 +786,10 @@ mod tests {
         ));
         launched
             .control
-            .open_turn(&MessageContent::text("call"))
+            .open_turn(
+                &MessageContent::text("call"),
+                crate::interface::session::InputAuthor::Operator,
+            )
             .unwrap();
         assert_eq!(methods(&requests), ["thread/start", "turn/start"]);
     }
@@ -820,7 +826,10 @@ mod tests {
         );
         launched
             .control
-            .open_turn(&MessageContent::text("latest"))
+            .open_turn(
+                &MessageContent::text("latest"),
+                crate::interface::session::InputAuthor::Operator,
+            )
             .unwrap();
         assert_eq!(
             methods(&requests),
@@ -873,7 +882,10 @@ mod tests {
         );
         launched
             .control
-            .open_turn(&MessageContent::text("latest"))
+            .open_turn(
+                &MessageContent::text("latest"),
+                crate::interface::session::InputAuthor::Operator,
+            )
             .unwrap();
         assert_eq!(
             methods(&requests),

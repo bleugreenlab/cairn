@@ -155,6 +155,10 @@ pub struct SessionConfig {
     /// threads, whose perpetual jurisdiction is driven only by admitted attention.
     pub(crate) clear_native_goal: bool,
     pub(crate) message_content: crate::agent_process::stdin::MessageContent,
+    /// Whose words `message_content` speaks for. A backend whose wire can say
+    /// so marks an opening message that is not the operator's; the rest ignore
+    /// it.
+    pub(crate) opening_author: cairn_models::interface::session::InputAuthor,
     /// Agent role instructions (injected as system prompt content)
     pub(crate) system_prompt_content: Option<String>,
     /// The trailing per-run dynamic suffix of `system_prompt_content` (the

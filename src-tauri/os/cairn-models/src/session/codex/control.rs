@@ -296,7 +296,11 @@ impl CodexControl {
 impl SessionControl for CodexControl {
     /// The first `turn/start`. Unlike a later turn it carries the output
     /// schema, and it leaves effort and service tier to the thread.
-    fn open_turn(&mut self, content: &MessageContent) -> Result<(), String> {
+    fn open_turn(
+        &mut self,
+        content: &MessageContent,
+        _author: crate::interface::session::InputAuthor,
+    ) -> Result<(), String> {
         let opening = std::mem::take(&mut self.opening);
         let content = match opening.text {
             Some(text) => content.with_text(text),

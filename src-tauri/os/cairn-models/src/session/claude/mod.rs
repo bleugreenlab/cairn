@@ -367,15 +367,18 @@ impl ClaudeControl {
 }
 
 impl SessionControl for ClaudeControl {
-    fn open_turn(&mut self, content: &MessageContent) -> Result<(), String> {
+    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
         let content = claude_stream::build_message_content(content)?;
-        let initial_message = json!({
+        let mut initial_message = json!({
             "type": "user",
             "message": {
                 "role": "user",
                 "content": content
             }
         });
+        if author != InputAuthor::Operator {
+            initial_message["isSynthetic"] = json!(true);
+        }
         writeln!(self.stdin, "{}", initial_message)
             .map_err(|e| format!("Failed to send initial prompt via stdin: {}", e))?;
         self.stdin
@@ -722,7 +725,7 @@ mod tests {
         let shared = Shared::default();
         let mut control = ClaudeControl::new(Box::new(shared.clone()));
         let content = MessageContent::text("hello");
-        control.open_turn(&content).unwrap();
+        control.open_turn(&content, InputAuthor::Operator).unwrap();
         control
             .send(&SessionInput {
                 content: &MessageContent::text("again"),
@@ -763,6 +766,24 @@ mod tests {
         let sent = lines(&shared);
         assert!(sent[0].get("isSynthetic").is_none());
         assert_eq!(sent[1]["isSynthetic"], true);
+    }
+
+    /// The opening line is marked by the same rule, keeping its own shape.
+    #[test]
+    fn an_opening_message_not_from_the_operator_is_sent_synthetic() {
+        for author in [InputAuthor::Operator, InputAuthor::Cairn] {
+            let shared = Shared::default();
+            let mut control = ClaudeControl::new(Box::new(shared.clone()));
+            control
+                .open_turn(&MessageContent::text("words"), author)
+                .unwrap();
+            let mut expected =
+                json!({"type": "user", "message": {"role": "user", "content": "words"}});
+            if author == InputAuthor::Cairn {
+                expected["isSynthetic"] = json!(true);
+            }
+            assert_eq!(lines(&shared), vec![expected]);
+        }
     }
 
     #[test]

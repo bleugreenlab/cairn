@@ -452,7 +452,11 @@ mod tests {
     struct RecordingControl(Pushes);
 
     impl SessionControl for RecordingControl {
-        fn open_turn(&mut self, _content: &MessageContent) -> Result<(), String> {
+        fn open_turn(
+            &mut self,
+            _content: &MessageContent,
+            _author: crate::interface::session::InputAuthor,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn send(&mut self, _input: &SessionInput<'_>) -> Result<(), String> {

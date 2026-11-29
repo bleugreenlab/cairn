@@ -598,6 +598,7 @@ fn start_ordinary_session(
     artifact_schema_info: Option<&OutputSchemaInfo>,
     execution_id: Option<&str>,
     identity_override: Option<crate::identity::UserIdentity>,
+    opening_author: cairn_models::interface::session::InputAuthor,
 ) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -612,6 +613,7 @@ fn start_ordinary_session(
         false,
         execution_id,
         identity_override,
+        opening_author,
     )
 }
 
@@ -655,6 +657,7 @@ fn start_ordinary_session_now(
         prepared.artifact_schema_info.as_ref(),
         prepared.execution_id.as_deref(),
         identity_override,
+        lifecycle::prepared_launch_author(prepared.origin, prepared.resume_json.as_deref()),
     )
 }
 

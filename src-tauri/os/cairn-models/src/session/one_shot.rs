@@ -345,7 +345,11 @@ mod tests {
     struct Control(Arc<Seen>);
 
     impl SessionControl for Control {
-        fn open_turn(&mut self, _: &MessageContent) -> Result<(), String> {
+        fn open_turn(
+            &mut self,
+            _: &MessageContent,
+            _: crate::interface::session::InputAuthor,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn send(&mut self, _: &SessionInput<'_>) -> Result<(), String> {

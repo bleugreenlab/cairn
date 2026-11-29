@@ -375,6 +375,7 @@ fn config_with(
         goal_objective: None,
         clear_native_goal: false,
         message_content: MessageContent::text("hi"),
+        opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
         model: None,

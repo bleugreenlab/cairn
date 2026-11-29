@@ -534,7 +534,10 @@ impl Session {
         if self.opened {
             self.control().send_turn(&content)?;
         } else {
-            self.launched.control.open_turn(&content)?;
+            self.launched.control.open_turn(
+                &content,
+                cairn_models::interface::session::InputAuthor::Operator,
+            )?;
             self.opened = true;
         }
         self.current_turn

@@ -1811,7 +1811,7 @@ impl AgentBackend for ClaudeBackend {
         if bidirectional {
             let mut guard = control.lock().map_err(|e| e.to_string())?;
             if let Some(control) = guard.as_mut() {
-                control.open_turn(&config.message_content)?;
+                control.open_turn(&config.message_content, config.opening_author)?;
                 let mut event =
                     crate::resume_timing::ResumeTimingEvent::new("claude_initial_stdin_written")
                         .elapsed(start_time);

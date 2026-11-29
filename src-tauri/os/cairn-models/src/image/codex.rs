@@ -447,7 +447,10 @@ impl Worker {
                 })
                 .collect(),
         };
-        if let Err(error) = launched.control.open_turn(&content) {
+        if let Err(error) = launched
+            .control
+            .open_turn(&content, crate::interface::session::InputAuthor::Operator)
+        {
             // A failed start may still have been accepted (a lost response),
             // so the thread is followed like any turn that ended badly.
             self.release(thread_dir, &[], Some((watch, route)));

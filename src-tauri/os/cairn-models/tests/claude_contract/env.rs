@@ -631,9 +631,14 @@ impl Session {
         if self.opened {
             self.send_as(text, InputAuthor::Operator)
         } else {
-            self.opened = true;
-            self.control.open_turn(&MessageContent::text(text))
+            self.open_as(text, InputAuthor::Operator)
         }
+    }
+
+    /// Open the session's first turn through `open_turn`, as `author`.
+    pub fn open_as(&mut self, text: &str, author: InputAuthor) -> Result<(), String> {
+        self.opened = true;
+        self.control.open_turn(&MessageContent::text(text), author)
     }
 
     /// Send a message to the opened session through `send`, as `author`.
@@ -796,7 +801,7 @@ impl Drop for Session {
 struct Closed;
 
 impl SessionControl for Closed {
-    fn open_turn(&mut self, _: &MessageContent) -> Result<(), String> {
+    fn open_turn(&mut self, _: &MessageContent, _: InputAuthor) -> Result<(), String> {
         Err("closed".to_string())
     }
     fn send(&mut self, _: &SessionInput<'_>) -> Result<(), String> {

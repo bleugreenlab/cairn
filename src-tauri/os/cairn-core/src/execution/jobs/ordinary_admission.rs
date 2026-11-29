@@ -1601,6 +1601,7 @@ fn start_leased_inner(
         output.as_ref(),
         Some(&snapshot.execution_id),
         identity_override,
+        super::lifecycle::prepared_launch_author(snapshot.origin, snapshot.resume_json.as_deref()),
     );
     *registration = orch
         .process_state

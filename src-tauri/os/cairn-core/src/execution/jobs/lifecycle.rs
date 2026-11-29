@@ -93,10 +93,7 @@ pub(super) fn deliver_prepared_warm_continuation(
         &message_content,
         &launch.session_id,
         None,
-        continuation_author(
-            launch.origin,
-            HeldContinuation::message_of(launch.resume_json.as_deref()).as_deref(),
-        ),
+        prepared_launch_author(launch.origin, launch.resume_json.as_deref()),
     )?;
     pending_launch_turn.adopted();
     super::stale_plan::confirm_delivered(orch, turn_id, run_id);
@@ -5053,6 +5050,25 @@ fn continuation_author(
     }
 }
 
+/// Whose words a prepared launch's prompt speaks for, whichever process ends
+/// up taking it: a cold one through `open_turn`, or a warm one that overtook
+/// the queued launch. A continuation keeps the answer [`continuation_author`]
+/// gives a warm resume, read back from the continuation it holds, so a cold
+/// start woken only by peers or notices is not delivered as the operator. A
+/// launch holding no continuation is an initial start, whose prompt is the
+/// work it was given.
+pub(super) fn prepared_launch_author(
+    origin: crate::storage::LaunchOrigin,
+    resume_json: Option<&str>,
+) -> cairn_models::interface::session::InputAuthor {
+    match resume_json {
+        None => cairn_models::interface::session::InputAuthor::Operator,
+        Some(_) => {
+            continuation_author(origin, HeldContinuation::message_of(resume_json).as_deref())
+        }
+    }
+}
+
 #[cfg(test)]
 mod continuation_author_tests {
     use super::{continuation_author, HeldContinuation};
@@ -7170,8 +7186,11 @@ mod tests {
     }
 
     /// Registers a process for each launch and serves its turn, so a cold
-    /// continuation completes its admission without a real provider.
-    struct RegisteringBackend;
+    /// continuation completes its admission without a real provider. Like the
+    /// Claude backend, it writes the launch's opening line through a
+    /// `ClaudeControl`, here into the stdin it holds.
+    #[derive(Default)]
+    struct RegisteringBackend(Arc<Mutex<Vec<u8>>>);
 
     impl crate::backends::AgentBackend for RegisteringBackend {
         fn name(&self) -> &str {
@@ -7210,6 +7229,7 @@ mod tests {
             orch: &Orchestrator,
             _admitted: crate::backends::Admitted,
         ) -> Result<(), String> {
+            use cairn_models::interface::session::SessionControl as _;
             let session_id = config.session_start.session_id().to_string();
             orch.process_state
                 .register_process(
@@ -7217,7 +7237,10 @@ mod tests {
                     RunHandle::test_handle(Some(&session_id), Some("j")),
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(())
+            cairn_models::session::claude::ClaudeControl::new(Box::new(CapturedStdin(
+                self.0.clone(),
+            )))
+            .open_turn(&config.message_content, config.opening_author)
         }
     }
 
@@ -7294,7 +7317,7 @@ mod tests {
         use crate::storage::RowExt as _;
         let _backend =
             crate::orchestrator::session::install_orchestrator_test_session_backend(orch, || {
-                Box::new(RegisteringBackend)
+                Box::new(RegisteringBackend::default())
             });
         let launcher = orch.clone();
         tokio::task::spawn_blocking(move || {
@@ -7361,6 +7384,98 @@ mod tests {
             .await,
             (0, "background".to_string())
         );
+    }
+
+    /// Resume `j` cold, woken by whatever the test queued for it, and return
+    /// the one line its new process was sent.
+    async fn cold_opening_line(orch: &Orchestrator) -> serde_json::Value {
+        let stdin = Arc::new(Mutex::new(Vec::new()));
+        let _backend = {
+            let stdin = stdin.clone();
+            crate::orchestrator::session::install_orchestrator_test_session_backend(
+                orch,
+                move || Box::new(RegisteringBackend(stdin.clone())),
+            )
+        };
+        let launcher = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::continue_job_impl(
+                crate::execution::jobs::WakeCause::Addressed,
+                &launcher,
+                "j",
+                None,
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("the continuation is admitted");
+        assert_eq!(settled_admission(orch).await, ("active".to_string(), None));
+        let sent = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "a cold start sends one opening line: {sent}"
+        );
+        serde_json::from_str(lines[0]).unwrap()
+    }
+
+    /// A cold start's opening line is marked as not the operator's exactly
+    /// when a warm resume carrying the same content would be: woken only by a
+    /// peer or by a Cairn notice it is, and once operator text rides in the
+    /// same line it is not, because one line is one CLI turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
+        const BATCH_NOTICE: &str = "Your run batch finished.";
+        for (case, carried, synthetic) in [
+            ("operator", &["ship it"][..], false),
+            ("peer", &["please look"][..], true),
+            ("notice", &[BATCH_NOTICE][..], true),
+            ("mixed", &["ship it", "please look"][..], false),
+        ] {
+            let orch = idle_cold_job(&format!("cold-opening-author-{case}")).await;
+            if matches!(case, "operator" | "mixed") {
+                super::enqueue_continuation_message(&orch.db.local, "j", "ship it", None).unwrap();
+            }
+            if matches!(case, "peer" | "mixed") {
+                direct_message(&orch, "m-peer", Some("peer-run")).await;
+            }
+            if case == "notice" {
+                orch.db
+                    .local
+                    .write(|conn| {
+                        Box::pin(async move {
+                            crate::mcp::handlers::run::detached::queue_notice(
+                                conn,
+                                "j",
+                                "req-1",
+                                BATCH_NOTICE,
+                                // Notices older than the delivery horizon are
+                                // never claimed.
+                                chrono::Utc::now().timestamp(),
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .unwrap();
+            }
+            let opening = cold_opening_line(&orch).await;
+            let text = opening["message"]["content"].to_string();
+            for content in carried {
+                assert!(
+                    text.contains(content),
+                    "{case}: {content:?} not in {opening}"
+                );
+            }
+            assert_eq!(
+                opening.get("isSynthetic").cloned(),
+                synthetic.then_some(serde_json::Value::Bool(true)),
+                "{case}: {opening}"
+            );
+        }
     }
 
     /// Records every byte a test process's stdin receives.
@@ -7544,7 +7659,7 @@ mod tests {
         .expect("an interrupted head takes a retry");
         let _backend =
             crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend)
+                Box::new(RegisteringBackend::default())
             });
 
         let launcher = orch.clone();
@@ -9411,7 +9526,7 @@ mod tests {
 
         let _backend =
             crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend)
+                Box::new(RegisteringBackend::default())
             });
         super::super::ordinary_admission::promote_private_lane_blocking(&orch, "lane").unwrap();
         let admission = crate::storage::get_admission_request(&db, "req-queued")

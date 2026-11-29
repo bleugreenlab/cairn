@@ -168,7 +168,11 @@ pub(in crate::backends) struct HttpTurnControl {
 }
 
 impl SessionControl for HttpTurnControl {
-    fn open_turn(&mut self, _content: &MessageContent) -> Result<(), String> {
+    fn open_turn(
+        &mut self,
+        _content: &MessageContent,
+        _author: cairn_models::interface::session::InputAuthor,
+    ) -> Result<(), String> {
         Err(format!(
             "{} HTTP turns do not keep a warm stdin; start a new run/turn",
             self.provider

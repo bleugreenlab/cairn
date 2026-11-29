@@ -608,8 +608,8 @@ pub trait SessionControl: Send + Any {
     /// The conversation's first turn. It is its own operation because each
     /// CLI's opening message differs from a later one (Claude's carries no
     /// session reference; Codex's first `turn/start` carries the output
-    /// schema).
-    fn open_turn(&mut self, content: &MessageContent) -> Result<(), String>;
+    /// schema). `author` is decided by the same rule as a later message's.
+    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String>;
     /// A later message.
     fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String>;
     /// Stop the current turn, because of `cause`; the session stays open.

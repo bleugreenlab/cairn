@@ -142,10 +142,10 @@ pub fn normal_turn_streams_and_completes(env: &ContractEnv) -> CaseResult {
     // Cairn's one-shot assembly over the real stream.
     let mut one_shot = c.ok(env.open(&client, Open::new()), "opening a tool-free thread")?;
     c.ok(
-        one_shot
-            .launched
-            .control
-            .open_turn(&MessageContent::text("say hi")),
+        one_shot.launched.control.open_turn(
+            &MessageContent::text("say hi"),
+            cairn_models::interface::session::InputAuthor::Operator,
+        ),
         "starting the one-shot turn",
     )?;
     let reply = c.ok(

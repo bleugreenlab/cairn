@@ -2049,22 +2049,47 @@ fn last_user_text(body: &Value) -> Option<String> {
     }
 }
 
+/// Where the canary reaches the CLI.
+#[derive(Clone, Copy, Debug)]
+enum Delivery {
+    /// Through `send`, after a finished turn.
+    BetweenTurns,
+    /// Through `send`, while a tool call holds a turn open.
+    MidTurn,
+    /// Through `open_turn`, as the first line of a fresh process resuming the
+    /// session: how Cairn starts a cold continuation.
+    ColdOpening,
+}
+
 /// The Messages request that delivered the canary, sent as `author`.
 fn synthetic_delivery(
     c: Check,
-    mid_turn: bool,
+    delivery: Delivery,
     author: cairn_models::interface::session::InputAuthor,
 ) -> Result<Value, CaseFailure> {
     let env = c.setup(ContractEnv::new(), "creating an isolated case")?;
-    let (mut session, gate) = synthetic_session(c, &env, mid_turn)?;
-    c.ok(
-        session.send_as(SYNTHETIC_CANARY, author),
-        "sending the canary through ClaudeControl",
-    )?;
-    drop(gate);
-    // A message sent while a tool call is open is not folded into that turn:
-    // the CLI runs it as the next one.
-    results_until(c, &mut session, 2)?;
+    if let Delivery::ColdOpening = delivery {
+        let (mut first, _) = synthetic_session(c, &env, false)?;
+        let id = first.session_id.clone();
+        first.close();
+        let mut resumed = launch(c, &env, Launch::new().model(SYNTHETIC_MODEL).resume(&id))?;
+        c.ok(
+            resumed.open_as(SYNTHETIC_CANARY, author),
+            "opening the resumed session with the canary",
+        )?;
+        resumed.result(c)?;
+    } else {
+        let (mut session, gate) =
+            synthetic_session(c, &env, matches!(delivery, Delivery::MidTurn))?;
+        c.ok(
+            session.send_as(SYNTHETIC_CANARY, author),
+            "sending the canary through ClaudeControl",
+        )?;
+        drop(gate);
+        // A message sent while a tool call is open is not folded into that
+        // turn: the CLI runs it as the next one.
+        results_until(c, &mut session, 2)?;
+    }
     let request = env
         .fake
         .inference()
@@ -2108,25 +2133,30 @@ fn json_diff(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
 
 /// `isSynthetic: true` changes exactly one thing the model is sent: the
 /// message's text gains [`NON_USER_PREFIX`]. Unmarked, it reaches the model
-/// verbatim, as the user's words.
+/// verbatim, as the user's words. That holds for the opening line of a cold
+/// resume as for a later message.
 pub fn synthetic_input_attribution() -> CaseResult {
     use cairn_models::interface::session::InputAuthor;
     let c = Check("synthetic_input_attribution");
-    for mid_turn in [false, true] {
-        let plain = synthetic_delivery(c, mid_turn, InputAuthor::Operator)?;
-        let marked = synthetic_delivery(c, mid_turn, InputAuthor::Cairn)?;
+    for delivery in [
+        Delivery::BetweenTurns,
+        Delivery::MidTurn,
+        Delivery::ColdOpening,
+    ] {
+        let plain = synthetic_delivery(c, delivery, InputAuthor::Operator)?;
+        let marked = synthetic_delivery(c, delivery, InputAuthor::Cairn)?;
         c.that(
             last_user_text(&plain).as_deref() == Some(SYNTHETIC_CANARY),
-            || format!("mid_turn={mid_turn}: the operator's message reached the model as {plain}"),
+            || format!("{delivery:?}: the operator's message reached the model as {plain}"),
         )?;
         c.that(
             last_user_text(&marked) == Some(format!("{NON_USER_PREFIX}{SYNTHETIC_CANARY}")),
-            || format!("mid_turn={mid_turn}: the synthetic message reached the model as {marked}"),
+            || format!("{delivery:?}: the synthetic message reached the model as {marked}"),
         )?;
         let mut diff = Vec::new();
         json_diff("", &plain, &marked, &mut diff);
         c.that(diff.len() == 1, || {
-            format!("mid_turn={mid_turn}: marking changed more than the text: {diff:?}")
+            format!("{delivery:?}: marking changed more than the text: {diff:?}")
         })?;
     }
     Ok(())

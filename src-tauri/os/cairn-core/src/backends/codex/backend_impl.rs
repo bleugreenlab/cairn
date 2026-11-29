@@ -497,7 +497,10 @@ impl AgentBackend for CodexBackend {
             &native_goal(&config),
             control.as_mut(),
         )?;
-        control.open_turn(&config.message_content.with_text(config.prompt.clone()))?;
+        control.open_turn(
+            &config.message_content.with_text(config.prompt.clone()),
+            config.opening_author,
+        )?;
 
         // Transition run to Running AFTER successful spawn (sets started_at accurately)
         if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
@@ -673,7 +676,10 @@ impl AgentBackend for CodexBackend {
             }
             launched
                 .control
-                .open_turn(&MessageContent::text(request.single_prompt()))
+                .open_turn(
+                    &MessageContent::text(request.single_prompt()),
+                    cairn_models::interface::session::InputAuthor::Operator,
+                )
                 .map_err(CompletionError::Upstream)?;
             let reply =
                 await_one_shot(launched, one_shot_timeout(&request)).map_err(map_one_shot_error)?;
@@ -1074,7 +1080,7 @@ fn start_pooled_call(config: SessionConfig, orch: &Orchestrator) -> Result<(), S
     );
 
     let mut control = launched.control;
-    control.open_turn(&config.message_content)?;
+    control.open_turn(&config.message_content, config.opening_author)?;
 
     if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
         log::warn!("Failed to transition codex pooled call to running: {}", e);

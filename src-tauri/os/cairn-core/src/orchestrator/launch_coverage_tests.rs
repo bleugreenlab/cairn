@@ -178,7 +178,11 @@ struct ScriptedCodexTurn {
 }
 
 impl SessionControl for ScriptedCodexTurn {
-    fn open_turn(&mut self, _content: &MessageContent) -> Result<(), String> {
+    fn open_turn(
+        &mut self,
+        _content: &MessageContent,
+        _author: cairn_models::interface::session::InputAuthor,
+    ) -> Result<(), String> {
         self.recorder.record("codex:open_turn");
         let notify = self
             .recorder
@@ -263,7 +267,11 @@ struct RecordingControl {
 }
 
 impl SessionControl for RecordingControl {
-    fn open_turn(&mut self, _content: &MessageContent) -> Result<(), String> {
+    fn open_turn(
+        &mut self,
+        _content: &MessageContent,
+        _author: cairn_models::interface::session::InputAuthor,
+    ) -> Result<(), String> {
         self.recorder.record(format!("{}:open_turn", self.provider));
         Ok(())
     }
@@ -885,6 +893,7 @@ pub(crate) fn config(
         goal_objective: None,
         clear_native_goal: false,
         message_content: MessageContent::text("hi"),
+        opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
         model: Some(Model::new(model)),

@@ -2382,6 +2382,8 @@ pub fn start_agent_session(
     _is_job_level: bool,
     _execution_id: Option<&str>,
     identity_override: Option<crate::identity::UserIdentity>,
+    // Whose words `prompt` speaks for, decided by the caller's launch path.
+    opening_author: cairn_models::interface::session::InputAuthor,
 ) -> Result<(), String> {
     log::debug!("start_agent_session: entered");
     let start_time = std::time::Instant::now();
@@ -3057,6 +3059,7 @@ pub fn start_agent_session(
         project_id,
         project_key,
         message_content,
+        opening_author,
         prompt: final_prompt,
         goal_objective: (!constrain_output_natively)
             .then(|| db_context.goal_objective.clone())
@@ -3765,6 +3768,7 @@ mod tests {
                 false,
                 None,
                 None,
+                cairn_models::interface::session::InputAuthor::Operator,
             )
             .expect("session reaches the capturing backend without contacting MCP");
         };
@@ -4343,6 +4347,7 @@ mod tests {
             false,
             None,
             None,
+            cairn_models::interface::session::InputAuthor::Operator,
         )
         .expect("session reaches the backend boundary");
 
@@ -4423,6 +4428,7 @@ mod tests {
             false,
             None,
             None,
+            cairn_models::interface::session::InputAuthor::Operator,
         )
         .expect("session reaches the backend boundary");
 
