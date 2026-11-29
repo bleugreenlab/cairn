@@ -8,12 +8,17 @@
 //! - **Bounds.** `min(rowid)` and `max(rowid)` are seeks to the ends of the
 //!   table's b-tree. The high-water's advance between two censuses is the rows
 //!   inserted in between, whatever has since been deleted.
+//! - **Used pages.** `(page_count - freelist_count) * page_size` is the file's
+//!   exact used bytes, and the freelist its free bytes. The database's total
+//!   budget is a number of used pages, never of the payload estimates below.
 //! - **Rows and bytes.** A few short windows of consecutive rows, read at
 //!   spread-out rowids, each measure two things in their stretch of the rowid
 //!   space: how densely live rows occupy it, and their mean payload. Scaling
 //!   each stratum by its width and summing gives the table's live rows and
 //!   payload (a stratified estimate). A table that fits in its first window is
-//!   read whole and reported exactly.
+//!   read whole and reported exactly. A sampled table's figures are the
+//!   median of the last [`MEDIAN_DAYS`] days' samples, and each carries its
+//!   [`Confidence`].
 //! - **History.** The bytes the history tier moves per event row, recalibrated
 //!   on a sample of issues resolved 30-60 days ago: the ones the hot budget
 //!   evicts next ([`HistoryCalibration`]).
@@ -113,6 +118,13 @@ const PROJECTION_MAX_CENSUSES: i64 = 31;
 const PROJECTION_FASTEST: usize = 10;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
+
+/// Days of samples a sampled table's figures are the median of, today's
+/// among them.
+pub const MEDIAN_DAYS: usize = 7;
+/// Days of samples below which a sampled figure is
+/// [`Confidence::Provisional`].
+pub const SETTLED_DAYS: usize = 3;
 
 /// The history tier's archive root: `<cairn home>/archive`.
 pub fn default_archive_dir() -> PathBuf {
@@ -273,23 +285,45 @@ pub struct TableCensus {
     pub error: Option<String>,
     /// Windows read: 1 for a table measured by its survey alone.
     pub strata: u32,
-    /// Today's sample alone, before pooling with earlier censuses; `rows` and
-    /// `bytes` are the pooled figures. Absent for an exact table.
+    /// Today's sample alone, before it is settled against earlier censuses;
+    /// `rows` and `bytes` are the settled figures. Absent for an exact table.
     pub day_rows: Option<i64>,
     pub day_bytes: Option<i64>,
-    /// The decayed sample weight behind the pooled figures.
-    pub pool_weight: f64,
-    /// The rows today's estimate stands on, and so today's pooling weight:
-    /// those the strata's windows read, not the survey's window that only
-    /// sized them.
+    /// The days of samples, today's among them, that `rows` and `bytes` are
+    /// the median of. 0 for an exact or unmeasured table.
+    #[serde(default)]
+    pub settled_days: u32,
+    /// How far `rows` and `bytes` can be trusted.
+    #[serde(default)]
+    pub confidence: Confidence,
+    /// The rows today's estimate stands on: those the strata's windows read,
+    /// not the survey's window that only sized them.
     #[serde(default)]
     pub estimate_rows: u32,
-    /// Today's estimate was more than [`REGIME_RATIO`] from the pooled one, so
-    /// the pool restarted from today's rather than averaging the change away.
-    #[serde(default)]
-    pub pool_reset: bool,
     /// Time spent measuring the table.
     pub measure_ms: u64,
+}
+
+/// How far a table's `rows` and `bytes` can be trusted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    /// Read whole: the figures are counts.
+    Exact,
+    /// The median of [`SETTLED_DAYS`] or more days of samples, with today's
+    /// sample in line with the days before it.
+    Settled,
+    /// The median of fewer than [`SETTLED_DAYS`] days of samples.
+    #[default]
+    Provisional,
+    /// Today's sample is more than [`REGIME_RATIO`] from the median of the
+    /// days before it, in density or row width. Either the windows landed on
+    /// unrepresentative rows or the table changed. The median follows a real
+    /// change within half its window; until it has, the file's used pages are
+    /// the figure to trust.
+    Shifting,
+    /// Not measured this census.
+    Unmeasured,
 }
 
 impl TableCensus {
@@ -413,6 +447,18 @@ pub struct CensusReport {
     pub page_size: Option<i64>,
     pub page_count: Option<i64>,
     pub freelist_count: Option<i64>,
+    /// `(page_count - freelist_count) * page_size`: the file's exact used
+    /// bytes, which the total budget holds.
+    #[serde(default)]
+    pub used_bytes: Option<i64>,
+    /// `freelist_count * page_size`: pages a deletion freed, reused by later
+    /// writes and returned to the disk only by a compaction.
+    #[serde(default)]
+    pub free_bytes: Option<i64>,
+    /// The total budget of used bytes (`archive.dbBudgetGb`), when the runner
+    /// gave one ([`CensusReport::attach_budget`]).
+    #[serde(default)]
+    pub budget_bytes: Option<i64>,
     /// Estimated payload across every measured table.
     pub payload_bytes: i64,
     /// The bytes of the file's used pages that the measured payload does not
@@ -506,6 +552,9 @@ impl CensusReport {
             "slowest_read": self.slowest_read,
             "file_bytes": self.file_bytes,
             "log_bytes": self.log_bytes,
+            "used_bytes": self.used_bytes,
+            "free_bytes": self.free_bytes,
+            "budget_bytes": self.budget_bytes,
             "payload_bytes": self.payload_bytes,
             "unaccounted_bytes": self.unaccounted_bytes,
             "mostly_unaccounted": self.mostly_unaccounted,
@@ -524,6 +573,11 @@ impl CensusReport {
             "projection": self.projection,
             "deleting_rules": self.deleting_rules,
         })
+    }
+
+    /// Record the total budget the used bytes are held to.
+    pub fn attach_budget(&mut self, budget_bytes: i64) {
+        self.budget_bytes = Some(budget_bytes);
     }
 }
 
@@ -1665,14 +1719,14 @@ pub fn project(current: &CensusReport, previous: &[CensusReport]) -> Option<Proj
     Some(projection)
 }
 
-/// How much of a table's pooled sample survives each day.
+/// How much of the history calibration's pooled sample survives each day.
 const POOL_DECAY: f64 = 0.75;
 
-/// How far apart today's estimate and the pooled one may be, in density or
-/// bytes per row, before the pool restarts from today's. Pooling averages
-/// out sampling noise; a change this large is the table changing, and
-/// averaging it in kept `execution_queue` about 10x low for days after its
-/// rows grew 40-fold (cairn/7252).
+/// How far today's sample may sit from the median of the days before it, in
+/// density or bytes per row, before the figure is marked
+/// [`Confidence::Shifting`]. A change this large is the table changing or a
+/// sample that missed it: `execution_queue` grew 40-fold in rows in a day
+/// (cairn/7252).
 pub(crate) const REGIME_RATIO: f64 = 3.0;
 
 /// Whether two positive measures are more than [`REGIME_RATIO`] apart.
@@ -1680,59 +1734,102 @@ fn regime_change(today: f64, then: f64) -> bool {
     today > 0.0 && then > 0.0 && today.max(then) / today.min(then) > REGIME_RATIO
 }
 
-/// Pool a sampled table's estimate with the previous census's. One day's
-/// windows land on a dozen or so rows, which misjudges tables whose rows vary
-/// widely (a few huge `execution_history` packs among small ones) or whose
-/// rowids cluster. Each census lands its windows elsewhere, so the table
-/// carries two decayed, sample-weighted means, live rows per rowid and bytes
-/// per row, and applies them to today's exact rowid span. An eviction still
-/// shows the same day, because it moves the span; sampling noise averages
-/// over about `1 / (1 - POOL_DECAY)` days of windows. Today weighs the rows
-/// its strata read, and a [`regime_change`] restarts the pool from today.
-fn pool(census: &mut TableCensus, before: Option<&TableCensus>) {
+fn median(values: &mut [f64]) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(values[n / 2]),
+        _ => Some((values[n / 2 - 1] + values[n / 2]) / 2.0),
+    }
+}
+
+/// One census's own sample of a table, before settling: live rows per rowid
+/// and payload per row. `None` for an exact, unmeasured or empty table.
+fn day_sample(census: &TableCensus) -> Option<(f64, f64)> {
+    if !census.measured() || census.exact {
+        return None;
+    }
+    let (Some(low), Some(high), Some(rows), Some(bytes)) = (
+        census.low_water,
+        census.high_water,
+        census.day_rows,
+        census.day_bytes,
+    ) else {
+        return None;
+    };
+    (rows > 0).then(|| {
+        (
+            rows as f64 / (high - low + 1).max(1) as f64,
+            bytes as f64 / rows as f64,
+        )
+    })
+}
+
+/// Settle a sampled table's estimate against the censuses before it
+/// (`earlier`, newest first). One day's windows land on a dozen or so rows,
+/// which misjudges tables whose rows vary widely (a few huge
+/// `execution_history` packs among small ones) or whose rowids cluster, and
+/// each census lands its windows elsewhere. So the table's live rows per
+/// rowid and bytes per row are each the median of the last [`MEDIAN_DAYS`]
+/// days' samples, applied to today's exact rowid span. An eviction from the
+/// oldest end still shows the same day, because it moves the span.
+///
+/// The median replaces a decayed mean that restarted from one day's sample
+/// whenever that sample sat [`REGIME_RATIO`] from the mean. One bad window set
+/// then became the figure, and per-table estimates swung threefold from day
+/// to day. A median ignores a stray day; a real change outvotes it within
+/// half the window, and [`Confidence::Shifting`] marks the days in between.
+fn settle(census: &mut TableCensus, earlier: &[&TableCensus]) {
     census.day_rows = None;
     census.day_bytes = None;
-    census.pool_weight = 0.0;
-    census.pool_reset = false;
+    census.settled_days = 0;
+    if !census.measured() {
+        census.confidence = Confidence::Unmeasured;
+        return;
+    }
+    if census.exact {
+        census.confidence = Confidence::Exact;
+        return;
+    }
+    census.confidence = Confidence::Provisional;
     let (Some(low), Some(high)) = (census.low_water, census.high_water) else {
         return;
     };
-    if census.exact || census.rows <= 0 {
-        return;
-    }
-    let span = (high - low + 1) as f64;
-    let weight = f64::from(census.estimate_rows).max(1.0);
     census.day_rows = Some(census.rows);
     census.day_bytes = Some(census.bytes);
-    census.pool_weight = weight;
-    let Some(before) =
-        before.filter(|b| b.measured() && !b.exact && b.pool_weight > 0.0 && b.rows > 0)
-    else {
+    let Some(today) = day_sample(census) else {
         return;
     };
-    let (Some(before_low), Some(before_high)) = (before.low_water, before.high_water) else {
-        return;
-    };
-    let (today_density, then_density) = (
-        census.rows as f64 / span,
-        before.rows as f64 / (before_high - before_low + 1) as f64,
-    );
-    let (today_row_bytes, then_row_bytes) = (
-        census.bytes as f64 / census.rows as f64,
-        before.bytes as f64 / before.rows as f64,
-    );
-    if regime_change(today_density, then_density) || regime_change(today_row_bytes, then_row_bytes)
-    {
-        census.pool_reset = true;
+    let before: Vec<(f64, f64)> = earlier
+        .iter()
+        .filter_map(|t| day_sample(t))
+        .take(MEDIAN_DAYS - 1)
+        .collect();
+    let mut densities: Vec<f64> = std::iter::once(today.0)
+        .chain(before.iter().map(|s| s.0))
+        .collect();
+    let mut widths: Vec<f64> = std::iter::once(today.1)
+        .chain(before.iter().map(|s| s.1))
+        .collect();
+    let span = (high - low + 1) as f64;
+    let density = median(&mut densities).unwrap_or(today.0).min(1.0);
+    let width = median(&mut widths).unwrap_or(today.1);
+    census.rows = (density * span).round() as i64;
+    census.bytes = (census.rows as f64 * width).round() as i64;
+    census.settled_days = densities.len() as u32;
+    if densities.len() < SETTLED_DAYS {
         return;
     }
-    let carried = POOL_DECAY * before.pool_weight;
-    let mix = |today: f64, then: f64| (weight * today + carried * then) / (weight + carried);
-    let density = mix(today_density, then_density).min(1.0);
-    let row_bytes = mix(today_row_bytes, then_row_bytes);
-    census.rows = (density * span).round() as i64;
-    census.bytes = (census.rows as f64 * row_bytes).round() as i64;
-    census.pool_weight = weight + carried;
+    let mut then_densities: Vec<f64> = before.iter().map(|s| s.0).collect();
+    let mut then_widths: Vec<f64> = before.iter().map(|s| s.1).collect();
+    let shifted = median(&mut then_densities).is_some_and(|then| regime_change(today.0, then))
+        || median(&mut then_widths).is_some_and(|then| regime_change(today.1, then));
+    census.confidence = if shifted {
+        Confidence::Shifting
+    } else {
+        Confidence::Settled
+    };
 }
 
 /// Take a census of `db` at `now` (unix seconds) within [`TIME_BUDGET`].
@@ -1771,8 +1868,16 @@ pub async fn take_after(
     let deadline = clock.started + budget;
     let seed = now as u64;
 
-    let last = previous.iter().find(|census| census.taken_at < now);
-    let last_tables: HashMap<&str, &TableCensus> = last
+    let earlier: Vec<&CensusReport> = previous
+        .iter()
+        .filter(|census| census.taken_at < now)
+        .collect();
+    let last = earlier.first().copied();
+    // The censuses whose samples a table's figures are the median of, newest
+    // first, each by table.
+    let earlier_tables: Vec<HashMap<&str, &TableCensus>> = earlier
+        .iter()
+        .take(MEDIAN_DAYS - 1)
         .map(|census| {
             census
                 .tables
@@ -1780,7 +1885,9 @@ pub async fn take_after(
                 .map(|t| (t.table.as_str(), t))
                 .collect()
         })
-        .unwrap_or_default();
+        .collect();
+    let last_tables: HashMap<&str, &TableCensus> =
+        earlier_tables.first().cloned().unwrap_or_default();
 
     let names = clock
         .time(|| "sqlite_schema: tables".to_string(), table_names(db))
@@ -1846,9 +1953,15 @@ pub async fn take_after(
         census.measure_ms += started.elapsed().as_millis() as u64;
     }
 
-    for census in tables.iter_mut().filter(|t| t.measured()) {
-        pool(census, last_tables.get(census.table.as_str()).copied());
-        census.over_budget = census.bytes as f64 > f64::from(census.budget_mb) * BYTES_PER_MB;
+    for census in tables.iter_mut() {
+        let history: Vec<&TableCensus> = earlier_tables
+            .iter()
+            .filter_map(|tables| tables.get(census.table.as_str()).copied())
+            .collect();
+        settle(census, &history);
+        if census.measured() {
+            census.over_budget = census.bytes as f64 > f64::from(census.budget_mb) * BYTES_PER_MB;
+        }
     }
 
     if let Some(last) = last {
@@ -1860,9 +1973,11 @@ pub async fn take_after(
             else {
                 continue;
             };
-            if let (Some(high), Some(before_high)) = (census.high_water, before.high_water) {
-                census.rowids_per_day = Some((high - before_high) as f64 / days);
-            }
+            // An empty table has no high-water; it inserted nothing, or as
+            // many rows as its first high-water. A table emptied since
+            // reads as no inflow rather than negative.
+            let advance = census.high_water.unwrap_or(0) - before.high_water.unwrap_or(0);
+            census.rowids_per_day = Some(advance.max(0) as f64 / days);
             census.rows_per_day = Some((census.rows - before.rows) as f64 / days);
             if let (Some(rowids), Some(rows)) = (census.rowids_per_day, census.rows_per_day) {
                 census.vacated_per_day = Some((rowids - rows).max(0.0));
@@ -1901,6 +2016,13 @@ pub async fn take_after(
     let tokens = tokens_per_day(db, &mut clock, tokens_from, now)
         .await
         .unwrap_or(None);
+    let used_bytes = match (page_count, freelist_count, page_size) {
+        (Some(pages), free, Some(size)) => Some((pages - free.unwrap_or(0)) * size),
+        _ => None,
+    };
+    let free_bytes = freelist_count
+        .zip(page_size)
+        .map(|(free, size)| free * size);
 
     let mut report = CensusReport {
         taken_at: now,
@@ -1915,6 +2037,9 @@ pub async fn take_after(
         page_size,
         page_count,
         freelist_count,
+        used_bytes,
+        free_bytes,
+        budget_bytes: None,
         payload_bytes: tables
             .iter()
             .filter(|t| t.measured())
@@ -1952,8 +2077,7 @@ pub async fn take_after(
 
 /// [`CensusReport::unaccounted_bytes`], when the engine reported its pages.
 fn unaccounted_bytes(report: &CensusReport) -> Option<i64> {
-    let used = report.page_count? - report.freelist_count.unwrap_or(0);
-    Some(used * report.page_size? - report.payload_bytes)
+    Some(report.used_bytes? - report.payload_bytes)
 }
 
 /// Store `report` as the newest census and drop all but the newest

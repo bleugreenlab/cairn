@@ -2506,3 +2506,184 @@ async fn plain_pass_rows_fold_into_pass_sets_within_the_budget_and_resume() {
         "{report}"
     );
 }
+
+/// Seeds one row (or set of rows) past `eviction`'s age that it must remove.
+/// The match is exhaustive, so a new rule cannot join [`Eviction::ALL`]
+/// without saying what it deletes.
+async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
+    let old = NOW - 3 * 24 * HOUR;
+    let days = |n: i64| NOW - n * DAY_S;
+    match eviction {
+        Eviction::WatchdogLifecycle => {
+            seed_wait_owners(db).await;
+            insert_watchdog(db, "watchdog-old", "phase_transition", days(8)).await;
+        }
+        Eviction::DoneOutbox => insert_outbox(db, "done-old", "done", old, days(2)).await,
+        Eviction::TerminalStreams => {
+            seed_owners(db).await;
+            insert_stream(db, "finalized-old", "finalized", old, Some(old), 1).await;
+        }
+        Eviction::InvalidatedCodemaps => {
+            seed_owners(db).await;
+            insert_codemap(db, "invalidated-old", old, Some(old)).await;
+            insert_codemap(db, "invalidated-newest", old + 1, Some(old)).await;
+        }
+        Eviction::SupersededArcVersions => {
+            seed_owners(db).await;
+            for version in 1..=6i64 {
+                let parent = (version > 1).then(|| format!("arc-{}", version - 1));
+                db.execute(
+                    "INSERT INTO artifacts (id, job_id, artifact_type, data, version, parent_version_id, output_name, created_at, updated_at)
+                     VALUES (?1, 'j', 'arc', '{}', ?2, ?3, 'arc', 1, 1)",
+                    (format!("arc-{version}"), version, parent),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        Eviction::AppliedSearchOutbox => db
+            .execute(
+                "INSERT INTO search_outbox (id, source_table, source_id, content_type, op, status, created_at)
+                 VALUES ('applied-old', 'events', 'e', 'event', 'upsert', 'applied', ?1)",
+                (old,),
+            )
+            .await
+            .map(drop)
+            .unwrap(),
+        Eviction::SettledWaits => {
+            seed_wait_owners(db).await;
+            insert_wait(
+                db,
+                "resolved-old",
+                "resolved",
+                Some(r#"{"outcome":"ok"}"#),
+                NOW_MS - 40 * DAY_MS,
+                Some(NOW_MS - 8 * DAY_MS),
+            )
+            .await;
+        }
+        Eviction::SettledRegenerations => {
+            seed_owners(db).await;
+            db.execute_script(
+                "INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at)
+                     VALUES ('m','p',2,'M','merged','none',1,1);
+                 INSERT INTO jobs (id,issue_id,project_id,status,uri_segment,node_name,branch,created_at,updated_at)
+                     VALUES ('gone','m','p','complete','g','g','merged',1,1);",
+            )
+            .await
+            .unwrap();
+            insert_regeneration(db, 1, "merged", "wasm/*", "failed", days(8)).await;
+        }
+        Eviction::SettledCheckRequests => {
+            seed_owners(db).await;
+            insert_check_request(
+                db,
+                "requested-old",
+                "requested",
+                "recorded",
+                (days(9), days(8)),
+                "consumer",
+                16,
+            )
+            .await;
+        }
+        Eviction::AdHocCommandProfiles => db
+            .execute(
+                "INSERT INTO command_resource_profiles (identity_version, command_identity, executor_class, os, arch, toolchain_fingerprint, sample_count, updated_at_unix_ms, confidence_millis)
+                 VALUES (1, 'ad-hoc:old', 'device:executor', 'linux', 'x86_64', 'rust', 1, ?1, 200)",
+                (days(31) * 1_000,),
+            )
+            .await
+            .map(drop)
+            .unwrap(),
+        Eviction::ResolvedNotifications => db
+            .execute(
+                "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)
+                 VALUES ('question', 'resolved-old', 'p', ?1, 0, ?1)",
+                (days(8),),
+            )
+            .await
+            .map(drop)
+            .unwrap(),
+        Eviction::FinishedRunQueueEntries => {
+            seed_owners(db).await;
+            let old = NOW - 2 * HOUR;
+            db.execute_script(format!(
+                "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,lifecycle,completed_at)
+                     VALUES ('withdrawn-old','r','i','p','withdrawn',1,'withdrawn',{old});
+                 INSERT INTO run_queue (execution_id,issue_id,rank,parked_at,added_at)
+                     VALUES ('withdrawn-old','i',1,NULL,{old});"
+            ))
+            .await
+            .unwrap();
+        }
+        Eviction::GoneResolutionCleanups => {
+            let old = NOW - 2 * HOUR;
+            db.execute_script(format!(
+                "INSERT INTO resolution_cleanups (kind,subject_id,run_id,resolution,resolution_generation,token,recorded_at)
+                     VALUES ('issue','deleted-issue',NULL,'merged',1,'k',{old});"
+            ))
+            .await
+            .unwrap();
+        }
+        Eviction::EndedPinMoves => {
+            let finished = NOW_MS - 8 * DAY_MS;
+            db.execute(
+                "INSERT INTO inference_pin_moves (id, profile_id, candidate_id, pool_id, template_id,
+                     from_engine, to_engine, profile_digest, candidate_digest, surface_digest,
+                     governed, state, started_at, finished_at)
+                 VALUES ('moved-old', 'moved-old', 'removed', 'pool', 'template', 'a', 'b', 'd', 'd', 'd', 0, 'moved', ?1, ?2)",
+                (finished - DAY_MS, finished),
+            )
+            .await
+            .unwrap();
+        }
+        Eviction::PlainPassTestResults => {
+            seed_owners(db).await;
+            insert_observation(db, "obs").await;
+            db.execute(
+                "INSERT INTO check_test_results (observation_id, test_id, status, duration_ms, attempt_count, flaky)
+                 VALUES ('obs', 't', 'passed', 10, 1, 0)",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+        Eviction::SettledQueueEntries => {
+            close_incarnation(db, "runner-1", "runner-2").await;
+            insert_entry(
+                db,
+                "ended-old",
+                "runner-1",
+                &["queued", "completed"],
+                NOW_MS - 8 * DAY_MS,
+            )
+            .await;
+        }
+    }
+}
+
+/// The enforceable half of the census's `paper` verdict: every evicting rule,
+/// shown rows past its age, removes some. A rule whose selection can never
+/// match what it is meant to delete fails here rather than standing on paper
+/// in production. (Whether production rows ever reach a rule's predicate is a
+/// fact about the live database, which the daily census records as the rule's
+/// verdict.)
+#[tokio::test]
+async fn every_eviction_removes_rows_past_its_age() {
+    let mut paper = Vec::new();
+    for eviction in Eviction::ALL {
+        let (_temp, db) = private_db().await;
+        seed_past_age(&db, eviction).await;
+        let report = run(&db, UNBOUNDED, &[eviction]).await;
+        let rule = &report.rules[0];
+        if rule.error.is_some() || rule.rows == 0 {
+            paper.push(format!("{}: {report}", eviction.name()));
+        }
+    }
+    assert!(
+        paper.is_empty(),
+        "these rules removed nothing past their age:\n{}",
+        paper.join("\n")
+    );
+}

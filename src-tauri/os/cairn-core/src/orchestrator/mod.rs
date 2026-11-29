@@ -3337,6 +3337,12 @@ impl Orchestrator {
         }
     }
 
+    /// The private database's total budget, in bytes of used pages
+    /// (`archive.dbBudgetGb`).
+    pub fn db_budget_bytes(&self) -> i64 {
+        crate::config::settings::load_archive_settings(&self.config_dir).db_budget_bytes()
+    }
+
     /// Run one retention evictor pass over the private database: delete what
     /// the `Evict` rules in `cairn_db::storage::retention` name, a page at a
     /// time, folding the logical log when the pass has grown it. Team replicas

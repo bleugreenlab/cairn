@@ -268,50 +268,104 @@ fn sampled(rows: i64, bytes: i64, low: i64, high: i64, sampled: u32) -> TableCen
     }
 }
 
-/// A sampled table carries decayed means of its density and row width
-/// forward, applied to today's span; an exact table carries nothing.
+/// A sampled table's density and row width are each the median of the last
+/// days' samples, applied to today's span. One stray day does not move the
+/// figure; it is marked shifting instead. An exact table carries nothing.
 #[test]
-fn sampled_estimates_pool_with_the_previous_census() {
+fn sampled_estimates_settle_on_the_median_of_the_last_days() {
     let mut first = sampled(500, 50_000, 1, 1_000, 40);
-    pool(&mut first, None);
-    assert_eq!(
-        (first.rows, first.bytes, first.pool_weight),
-        (500, 50_000, 40.0)
-    );
+    settle(&mut first, &[]);
+    assert_eq!((first.rows, first.bytes), (500, 50_000));
     assert_eq!((first.day_rows, first.day_bytes), (Some(500), Some(50_000)));
+    assert_eq!(
+        (first.confidence, first.settled_days),
+        (Confidence::Provisional, 1)
+    );
 
     // The next day the span moved up by 1,000 rowids (an eviction) and the
-    // windows read denser, wider rows.
+    // windows read denser, wider rows: the median of two days is their mean.
     let mut second = sampled(1_000, 300_000, 1_001, 2_000, 40);
-    pool(&mut second, Some(&first));
-    let carried = POOL_DECAY * 40.0;
-    let density = (40.0 * 1.0 + carried * 0.5) / (40.0 + carried);
-    let row_bytes = (40.0 * 300.0 + carried * 100.0) / (40.0 + carried);
-    assert_eq!(second.rows, (density * 1_000.0).round() as i64);
-    assert_eq!(
-        second.bytes,
-        (second.rows as f64 * row_bytes).round() as i64
-    );
-    assert_eq!(second.pool_weight, 40.0 + carried);
+    settle(&mut second, &[&first]);
+    assert_eq!(second.rows, 750);
+    assert_eq!(second.bytes, 750 * 200);
     assert_eq!(second.day_rows, Some(1_000));
-    assert!(!second.pool_reset);
 
-    // Rows ten times wider than the pool's: the table changed, and the pool
-    // restarts from today rather than averaging the change away.
-    let mut shifted = sampled(1_000, 3_000_000, 1_001, 2_000, 40);
-    pool(&mut shifted, Some(&second));
-    assert!(shifted.pool_reset);
-    assert_eq!(
-        (shifted.rows, shifted.bytes, shifted.pool_weight),
-        (1_000, 3_000_000, 40.0)
-    );
+    // Five ordinary days, then one whose windows read rows ten times wider:
+    // the median holds, and the figure says it may be shifting.
+    let ordinary: Vec<TableCensus> = (0..5)
+        .map(|_| {
+            let mut day = sampled(500, 50_000, 1_001, 2_000, 40);
+            day.day_rows = Some(500);
+            day.day_bytes = Some(50_000);
+            day
+        })
+        .collect();
+    let history: Vec<&TableCensus> = ordinary.iter().collect();
+    let mut stray = sampled(500, 500_000, 1_001, 2_000, 40);
+    settle(&mut stray, &history);
+    assert_eq!((stray.rows, stray.bytes), (500, 50_000));
+    assert_eq!(stray.confidence, Confidence::Shifting);
+    assert_eq!(stray.settled_days, 6);
+
+    let mut steady = sampled(520, 52_000, 1_001, 2_000, 40);
+    settle(&mut steady, &history);
+    assert_eq!(steady.confidence, Confidence::Settled);
 
     let mut exact = sampled(10, 100, 1, 10, 10);
     exact.exact = true;
-    pool(&mut exact, Some(&second));
+    settle(&mut exact, &[&second]);
     assert_eq!(
-        (exact.rows, exact.pool_weight, exact.day_rows),
-        (10, 0.0, None)
+        (exact.rows, exact.day_rows, exact.confidence),
+        (10, None, Confidence::Exact)
+    );
+}
+
+/// Two consecutive censuses of the same data, each landing its windows
+/// elsewhere, agree on the payload total within 15%: the second settles on
+/// the median of both days rather than restarting from its own windows.
+#[tokio::test]
+async fn two_consecutive_censuses_of_the_same_data_agree_within_15_percent() {
+    let (temp, db) = bare_db().await;
+    db.execute_batch(
+        "CREATE TABLE mixed(id INTEGER PRIMARY KEY, body TEXT);
+         CREATE TABLE gappy(id INTEGER PRIMARY KEY, body TEXT);
+         CREATE TABLE steady(id INTEGER PRIMARY KEY, body TEXT);",
+    )
+    .await
+    .unwrap();
+    // Runs of narrow rows broken by runs of wide ones, the shape that made a
+    // day's windows land high or low.
+    let mut id = 1;
+    for run in 0..24 {
+        let width = if run % 4 == 3 { 6_000 } else { 300 };
+        fill(&db, "mixed", id, 1, 250, width).await;
+        id += 250;
+    }
+    fill(&db, "gappy", 1, 13, 4_000, 900).await;
+    fill(&db, "steady", 1, 1, 5_000, 400).await;
+
+    let budget = Duration::from_secs(60);
+    let first = take_after(&db, NOW, temp.path(), budget, &[])
+        .await
+        .unwrap();
+    let second = take_after(
+        &db,
+        NOW + DAY_S,
+        temp.path(),
+        budget,
+        std::slice::from_ref(&first),
+    )
+    .await
+    .unwrap();
+    let (a, b) = (first.payload_bytes as f64, second.payload_bytes as f64);
+    assert!(
+        (a - b).abs() / a.max(b) < 0.15,
+        "{a} then {b}: {:?}",
+        second
+            .tables
+            .iter()
+            .map(|t| (&t.table, t.day_bytes, t.bytes))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -610,9 +664,8 @@ async fn a_census_that_runs_out_of_time_names_what_it_did_not_reach() {
     assert_eq!(report.payload_bytes, 0);
 }
 
-/// A deleting rule reports its tables' backlog over budget and the rowids
-/// they vacated, so a starved rule reads as a flat line beside a growing
-/// backlog.
+/// The rules that delete rows group their tables' backlog over budget and the
+/// rowids they vacated; a kept table's rule is not among them.
 #[test]
 fn deleting_rules_report_their_backlog_and_their_deletions() {
     let mut chunks = table(
@@ -633,6 +686,30 @@ fn deleting_rules_report_their_backlog_and_their_deletions() {
     assert_eq!(rule.tables, ["message_stream_chunks", "message_streams"]);
     assert_eq!(rule.over_budget_bytes, 1_144_000_000 + 96_000_000);
     assert_eq!(rule.vacated_per_day, Some(10.0));
+}
+
+/// The census records the file's exact used and free bytes, and the budget
+/// the runner holds them to.
+#[tokio::test]
+async fn the_census_measures_used_pages_exactly() {
+    let (temp, db) = bare_db().await;
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);")
+        .await
+        .unwrap();
+    fill(&db, "t", 1, 1, 400, 2_000).await;
+    fold(&db).await;
+    let mut report = take_within(&db, NOW, temp.path(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let (pages, free, size) = (
+        report.page_count.unwrap(),
+        report.freelist_count.unwrap(),
+        report.page_size.unwrap(),
+    );
+    assert_eq!(report.used_bytes, Some((pages - free) * size));
+    assert_eq!(report.free_bytes, Some(free * size));
+    report.attach_budget(30_000_000_000);
+    assert_eq!(report.summary(1)["budget_bytes"], 30_000_000_000i64);
 }
 
 #[test]
@@ -690,10 +767,12 @@ fn a_clone_tool_refuses_a_live_directory_and_its_archive() {
 /// The table that went unmeasured for a week (cairn/7252): small rows for two
 /// thirds of its rowids, then rows thirty times wider with a few of 700 KB,
 /// the newest among them, after days of censuses that saw only the small
-/// rows. One huge newest row used to cut the sample to a row per stratum, and
-/// the pool weighed today's few rows against days of small ones.
+/// rows. One huge newest row used to cut the sample to a row per stratum.
+/// The day the rows grow, today's own sample sees it and the settled figure
+/// is marked shifting; once the grown days are the median's majority, the
+/// settled figure follows.
 #[tokio::test]
-async fn a_table_whose_rows_grew_is_estimated_within_2x_the_day_they_grow() {
+async fn a_table_whose_rows_grew_is_flagged_the_day_they_grow_and_settles_on_them() {
     let (temp, db) = bare_db().await;
     db.execute_batch("CREATE TABLE journal(id INTEGER PRIMARY KEY, body TEXT);")
         .await
@@ -725,17 +804,36 @@ async fn a_table_whose_rows_grew_is_estimated_within_2x_the_day_they_grow() {
     .await
     .unwrap();
 
+    let (_, exact) = exact_of(&db, "journal").await;
+    let within_2x = |bytes: i64| bytes * 2 >= exact && bytes <= exact * 2;
     let report = take_after(&db, NOW, temp.path(), budget, &previous)
         .await
         .unwrap();
     let journal = report.tables.iter().find(|t| t.table == "journal").unwrap();
-    let (_, exact) = exact_of(&db, "journal").await;
+    let day_bytes = journal.day_bytes.unwrap();
     assert!(
-        journal.bytes * 2 >= exact && journal.bytes <= exact * 2,
-        "{} bytes estimated, {exact} exact: {journal:?}",
+        within_2x(day_bytes),
+        "{day_bytes} bytes sampled, {exact} exact: {journal:?}"
+    );
+    assert_eq!(journal.confidence, Confidence::Shifting, "{journal:?}");
+    previous.insert(0, report);
+
+    for day in 1..=3 {
+        let report = take_after(&db, NOW + day * DAY_S, temp.path(), budget, &previous)
+            .await
+            .unwrap();
+        previous.insert(0, report);
+    }
+    let journal = previous[0]
+        .tables
+        .iter()
+        .find(|t| t.table == "journal")
+        .unwrap();
+    assert!(
+        within_2x(journal.bytes),
+        "{} bytes settled, {exact} exact: {journal:?}",
         journal.bytes
     );
-    assert!(journal.pool_reset, "{journal:?}");
 }
 
 async fn fold(db: &LocalDb) {

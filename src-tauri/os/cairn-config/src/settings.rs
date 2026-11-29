@@ -595,10 +595,11 @@ pub struct ArchiveSettings {
     /// hot-only before the history pack pass packs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_window_days: Option<u32>,
-    /// The hot history, in GiB, the database should hold at most once eviction
-    /// exists; past it the oldest packed executions inside the window go too.
+    /// The main database's total budget, in GB (10^9 bytes) of used pages:
+    /// `(page_count - freelist_count) * page_size`. The hourly storage pulse
+    /// alarms at 80% of it and past it; writes are never refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hot_budget_gb: Option<u64>,
+    pub db_budget_gb: Option<u64>,
     /// The estimated hot cost of one `events` row, in bytes. Absent means the
     /// latest storage census's figure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,8 +608,9 @@ pub struct ArchiveSettings {
 
 /// `archive.hotWindowDays` when unset.
 pub const DEFAULT_HOT_WINDOW_DAYS: u32 = 30;
-/// `archive.hotBudgetGb` when unset.
-pub const DEFAULT_HOT_BUDGET_GB: u64 = 10;
+/// `archive.dbBudgetGb` when unset: the measured steady state of 20 to 23 GB
+/// plus about 30% headroom (cairn/7777).
+pub const DEFAULT_DB_BUDGET_GB: u64 = 30;
 
 impl ArchiveSettings {
     /// The hot window, in days.
@@ -621,11 +623,12 @@ impl ArchiveSettings {
         i64::from(self.hot_window_days()) * 86_400
     }
 
-    /// The hot budget, in bytes.
-    pub fn hot_budget_bytes(&self) -> u64 {
-        self.hot_budget_gb
-            .unwrap_or(DEFAULT_HOT_BUDGET_GB)
-            .saturating_mul(1024 * 1024 * 1024)
+    /// The database's total budget, in bytes of used pages.
+    pub fn db_budget_bytes(&self) -> i64 {
+        self.db_budget_gb
+            .unwrap_or(DEFAULT_DB_BUDGET_GB)
+            .saturating_mul(1_000_000_000)
+            .min(i64::MAX as u64) as i64
     }
 
     /// The archive root these settings name, for a Cairn home at `home`.
@@ -3656,18 +3659,18 @@ buildServices:
         let unset = load_archive_settings(dir);
         assert_eq!(unset.hot_window_days(), 30);
         assert_eq!(unset.hot_window_secs(), 30 * 86_400);
-        assert_eq!(unset.hot_budget_bytes(), 10 * 1024 * 1024 * 1024);
+        assert_eq!(unset.db_budget_bytes(), 30_000_000_000);
         assert_eq!(unset.estimate_bytes_per_event_row, None);
 
         std::fs::write(
             get_settings_path(dir),
-            "archive:\n  hotWindowDays: 7\n  hotBudgetGb: 2\n  estimateBytesPerEventRow: 1500\n",
+            "archive:\n  hotWindowDays: 7\n  dbBudgetGb: 2\n  estimateBytesPerEventRow: 1500\n",
         )
         .unwrap();
         save_settings(dir, &load_settings(dir)).unwrap();
         let loaded = load_archive_settings(dir);
         assert_eq!(loaded.hot_window_days(), 7);
-        assert_eq!(loaded.hot_budget_bytes(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(loaded.db_budget_bytes(), 2_000_000_000);
         assert_eq!(loaded.estimate_bytes_per_event_row, Some(1500));
     }
 
