@@ -187,6 +187,8 @@ pub(super) async fn read_project_queue(orch: &Orchestrator, _project: &str) -> S
     }
 }
 
+type QueueGroup = (&'static str, fn(&QueueItem) -> bool);
+
 pub(super) fn render(view: &QueueView) -> String {
     let running = view.items.iter().filter(|row| row.item.runs).count();
     let queued = view
@@ -200,7 +202,7 @@ pub(super) fn render(view: &QueueView) -> String {
     );
     // Each group keeps the authority's order; only a row's state carries a
     // number, and only when the row takes room.
-    let groups: [(&str, fn(&QueueItem) -> bool); 4] = [
+    let groups: [QueueGroup; 4] = [
         ("Running", |item| item.runs),
         ("Queued", |item| {
             !item.runs && !item.parked && item.activity == Activity::Wanting
