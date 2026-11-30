@@ -640,15 +640,18 @@ pub(crate) mod tests {
     #[test]
     fn a_loaded_model_answers_without_waiting() {
         let heard = RefCell::new(Vec::new());
+        // Routes compare their withdrawal by identity, so the expected route
+        // must be the very one handed in, not a second `ready()`.
+        let expected = ready();
         let route = wait(
-            Asked::Ready(ready()),
+            Asked::Ready(expected.clone()),
             &FAST,
             patience(None, || false, &heard),
             |_| panic!("a ready request is not polled"),
             |_| panic!("a ready request is not cancelled"),
         )
         .unwrap();
-        assert_eq!(route, ready());
+        assert_eq!(route, expected);
         assert!(heard.borrow().is_empty());
     }
 

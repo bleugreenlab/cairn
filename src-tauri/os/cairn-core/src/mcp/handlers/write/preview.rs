@@ -2,6 +2,7 @@ use super::file_mutations::{
     hash_file_target_uri, prepare_file_changes_with_snapshot, PreparedChange,
 };
 use super::handle_write_with_expected_hashes;
+use super::is_change_tool_name;
 use super::logical_snapshot;
 use super::types::{
     build_failure, empty_change_report, mode_name, resource_failure, AppliedChange, ChangeFailure,
@@ -22,12 +23,6 @@ pub(super) struct ChangePreviewEvent {
     pub(super) tool_use_id: String,
     data: serde_json::Value,
     status: Option<String>,
-}
-
-pub(super) fn is_change_tool_name(name: &str) -> bool {
-    // `write` is the current verb name; `change` is recognized so previews
-    // recorded under the legacy name still resolve when applied.
-    name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change")
 }
 
 /// Whether a stored change tool-use input is preview-shaped — its tool result is

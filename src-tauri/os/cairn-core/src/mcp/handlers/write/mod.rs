@@ -32,6 +32,13 @@ use crate::storage::RowExt;
 use cairn_common::authorization::AuthorityRequest;
 use cairn_platform::stack::off_frame;
 
+/// Whether a recorded tool-use name is the write verb, under its bare or
+/// MCP-qualified (`mcp__cairn__write`) name. The legacy `change` name is
+/// accepted too: transcripts recorded before the rename still carry it.
+pub(crate) fn is_change_tool_name(name: &str) -> bool {
+    name == "write" || name.ends_with("__write") || name == "change" || name.ends_with("__change")
+}
+
 /// The first item that addresses a node's `rebase` resource. Every one of its
 /// actions (`replay`, `fast-forward-from-origin`, `dismiss-acceptance`) takes
 /// the project store lock
@@ -3042,7 +3049,7 @@ mod change_preview_tests {
     use super::file_mutations::{
         hash_file_target, prepare_file_changes_with_snapshot, sha256_hex, PreparedChange,
     };
-    use super::preview::{find_change_preview_in_assistant_rows, is_change_tool_name};
+    use super::preview::find_change_preview_in_assistant_rows;
     use super::*;
     use crate::mcp::types::{ChangeItem, ChangeMode};
 

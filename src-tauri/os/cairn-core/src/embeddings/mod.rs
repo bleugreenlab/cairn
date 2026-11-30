@@ -83,7 +83,11 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
 
     let mut parts: Vec<String> = Vec::new();
     for tool in tool_uses {
-        if tool.get("name").and_then(|n| n.as_str()) != Some("change") {
+        let is_write = tool
+            .get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(crate::mcp::handlers::write::is_change_tool_name);
+        if !is_write {
             continue;
         }
         let Some(input) = tool.get("input") else {
@@ -133,7 +137,7 @@ mod tests {
         let json = r#"{
             "toolUses": [
                 {
-                    "name": "change",
+                    "name": "mcp__cairn__write",
                     "input": {
                         "commit_msg": "Add validation",
                         "changes": [
@@ -170,7 +174,7 @@ mod tests {
     fn extract_change_signal_skips_amend_commit_msg() {
         let json = r#"{
             "toolUses": [
-                {"name": "change", "input": {"commit_msg": "^", "changes": [{"target": "file:x.rs"}]}}
+                {"name": "mcp__cairn__write", "input": {"commit_msg": "^", "changes": [{"target": "file:x.rs"}]}}
             ]
         }"#;
         assert_eq!(
