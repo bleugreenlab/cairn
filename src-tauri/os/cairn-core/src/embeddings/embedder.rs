@@ -595,8 +595,8 @@ pub(crate) mod stub {
     pub(crate) struct ScriptedSource {
         selection: String,
         pub configured: AtomicBool,
-        /// How long each request takes before it answers.
-        pub delay: Mutex<Duration>,
+        /// When set, the next request blocks until its sender sends or drops.
+        held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// What the offer declares; the gateway's unless a test says otherwise.
         pub capabilities: Mutex<EmbeddingCapabilities>,
         replies: Mutex<VecDeque<Result<(), EmbedError>>>,
@@ -609,7 +609,7 @@ pub(crate) mod stub {
             Arc::new(Self {
                 selection: selection.to_string(),
                 configured: AtomicBool::new(true),
-                delay: Mutex::new(Duration::ZERO),
+                held: Mutex::new(None),
                 capabilities: Mutex::new(EmbeddingCapabilities::cairn_gateway()),
                 replies: Mutex::new(VecDeque::new()),
                 sent: Mutex::new(Vec::new()),
@@ -618,6 +618,14 @@ pub(crate) mod stub {
 
         pub(crate) fn answer(&self, replies: Vec<Result<(), EmbedError>>) {
             self.replies.lock().unwrap().extend(replies);
+        }
+
+        /// Hold the next request in flight until the returned sender sends
+        /// or is dropped.
+        pub(crate) fn hold(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel();
+            *self.held.lock().unwrap() = Some(held);
+            release
         }
 
         pub(crate) fn sent(&self) -> Vec<EmbedRequest> {
@@ -646,7 +654,10 @@ pub(crate) mod stub {
         }
         fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
             self.sent.lock().unwrap().push(request.clone());
-            std::thread::sleep(*self.delay.lock().unwrap());
+            let held = self.held.lock().unwrap().take();
+            if let Some(held) = held {
+                let _ = held.recv();
+            }
             self.replies
                 .lock()
                 .unwrap()
@@ -940,18 +951,21 @@ mod tests {
     async fn a_caller_that_stops_waiting_still_leaves_the_gate_knowing() {
         capture_log(HEALTH_TARGET);
         let source = Scripted::new("gate-cancelled");
-        *source.delay.lock().unwrap() = Duration::from_millis(300);
+        let release = source.hold();
         source.answer(vec![Err(http(500, None))]);
         let (embedder, _) = gated(&source);
 
         // Search's deadline: the caller drops the call while it is in flight.
+        // The source is held, so the deadline always comes first.
         let cut = tokio::time::timeout(Duration::from_millis(50), embed_one(&embedder)).await;
         assert!(cut.is_err(), "the call outlasted the deadline");
         assert_eq!(embedder.health().unavailable_since, None, "still in flight");
 
-        // The request finishes on its own and settles the gate.
-        for _ in 0..100 {
-            if embedder.health().unavailable_since.is_some() {
+        // The request finishes on its own and settles the gate. The log line
+        // is written after the gate's state, so it is the end state to await.
+        release.send(()).unwrap();
+        for _ in 0..500 {
+            if !lines("gate-cancelled").is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
