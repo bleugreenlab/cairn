@@ -136,6 +136,9 @@ async fn claim_wait_tool_use_id(
         if name != "run" && !name.ends_with("__run") {
             return false;
         }
+        let Ok((input, _)) = cairn_common::run_grammar::normalize_run_input(input) else {
+            return false;
+        };
         let Some(commands) = input.get("commands").and_then(|value| value.as_array()) else {
             return false;
         };
@@ -158,9 +161,12 @@ pub(crate) async fn handle_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     wait: &WaitFor,
+    adjustments: &[cairn_common::adjustment::Adjustment],
 ) -> String {
     let (wait, note) = clamp_wait_duration(wait);
-    let answer = serve_owned_wait(orch, request, &wait).await;
+    let mut resume_adjustments = adjustments.to_vec();
+    resume_adjustments.extend(note.iter().cloned());
+    let answer = serve_owned_wait(orch, request, &wait, resume_adjustments).await;
     match note {
         None => answer,
         Some(note) => match serde_json::from_str::<serde_json::Value>(&answer) {
@@ -212,6 +218,7 @@ async fn serve_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     wait: &WaitFor,
+    resume_adjustments: Vec<cairn_common::adjustment::Adjustment>,
 ) -> String {
     let (ctx, db) = match super::run_context::lookup_run_routed(&orch.db, request).await {
         Ok(value) => value,
@@ -304,6 +311,7 @@ async fn serve_owned_wait(
                             serde_json::json!({"outcome":"error","error":error}).to_string()
                         }
                     };
+                let result = cairn_common::adjustment::with_summary(result, &resume_adjustments);
                 durable_suspend::drive_resolution(
                     &owned_orch,
                     &owned_db,

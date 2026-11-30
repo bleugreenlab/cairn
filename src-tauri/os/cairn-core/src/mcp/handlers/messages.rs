@@ -670,6 +670,7 @@ enum Recipient {
 struct Recipients {
     live: Vec<ResolvedRecipient>,
     issue_logs: Vec<IssueLogRecipient>,
+    adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 /// Resolve one recipient, writing nothing: an address on a resolved issue is
@@ -770,8 +771,8 @@ async fn resolve_recipient(
 
 /// Resolve the target and every cc entry together, writing nothing. Each
 /// failure is collected, so one refusal names every bad entry. A cc entry
-/// that resolves to a job already addressed, to the sender, or to another
-/// database than the target's is refused rather than quietly dropped.
+/// that resolves to the sender is dropped and reported. Duplicate recipients
+/// and recipients in another database remain refused.
 async fn resolve_recipients(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -830,6 +831,17 @@ async fn resolve_recipients(
                 continue;
             }
         };
+        if sender_job.as_deref() == Some(recipient.job_id.as_str()) {
+            recipients
+                .adjustments
+                .push(cairn_common::adjustment::Adjustment::new(
+                    format!("cc[{index}]"),
+                    entry,
+                    "dropped",
+                    "this address is you, the sender",
+                ));
+            continue;
+        }
         let resolved = &recipients.live;
         let same_job = resolved
             .iter()
@@ -839,8 +851,6 @@ async fn resolve_recipients(
                 "names the same recipient as {}; each recipient is named once",
                 other.entry
             ))
-        } else if sender_job.as_deref() == Some(recipient.job_id.as_str()) {
-            Some("is you, the sender".to_string())
         } else if resolved
             .first()
             .is_some_and(|target| !std::sync::Arc::ptr_eq(&target.db, &recipient.db))
@@ -1024,6 +1034,7 @@ pub async fn send_direct_message(
     let Recipients {
         live: recipients,
         issue_logs,
+        adjustments,
     } = resolve_recipients(orch, request, &send).await?;
     let Some(first) = recipients.first() else {
         // Every address is on a resolved issue: the logs are the whole send.
@@ -1031,7 +1042,7 @@ pub async fn send_direct_message(
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
-            .map(|lines| lines.join("\n"));
+            .map(|lines| cairn_common::adjustment::with_summary(lines.join("\n"), &adjustments));
     };
     let project_key = first.address.project.clone();
     let project_key = project_key.as_str();
@@ -1255,7 +1266,7 @@ pub async fn send_direct_message(
                 Ok(line) | Err(line) => line,
             });
         }
-        reply
+        cairn_common::adjustment::with_summary(reply, &adjustments)
     };
     if planned.len() == 1 {
         let label = planned[0].recipient.address.short_label();

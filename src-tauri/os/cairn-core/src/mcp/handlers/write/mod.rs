@@ -384,7 +384,37 @@ async fn serve_write(
     // A write whose items can each mean exactly one thing is carried out in
     // that form, and the report names what was changed on the way in.
     let mut normalized = request.payload.clone();
-    let adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
+    let mut adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
+    if let Some(raw_items) = normalized.get("changes").cloned() {
+        if let Ok(mut items) =
+            serde_json::from_value::<Vec<crate::mcp::types::ChangeItem>>(raw_items)
+        {
+            match crate::resources::mutations::normalize_resource_payloads(
+                orch, request, &mut items,
+            )
+            .await
+            {
+                Ok(mapped) => {
+                    adjustments.extend(mapped);
+                    normalized["changes"] =
+                        serde_json::to_value(items).expect("change items serialize");
+                }
+                Err(failures) => {
+                    let mut failures: Vec<_> = failures
+                        .into_iter()
+                        .map(|failure| types::resource_failure(failure).failure)
+                        .collect();
+                    report_unreported_items(
+                        &items,
+                        &[],
+                        &mut failures,
+                        "Not applied: this batch has unresolved payload keys. Nothing was applied.",
+                    );
+                    return change_report_json(Vec::new(), failures, None, false);
+                }
+            }
+        }
+    }
     let adjusted_request;
     let request = if adjustments.is_empty() {
         request

@@ -35,7 +35,7 @@ use crate::output::{
     assemble_reminders, cap_text_result, change_callback_result, redact_command,
     run_transport_error_result, tool_result_blocks, CallbackOutcome,
 };
-use crate::schemas::{validate_run_input, ChangeInput, ReadFileInput, RunInput};
+use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RunPrincipal};
 
 /// The `run` tool's `_meta`: the client carries its results inline up to
@@ -351,38 +351,37 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
 
 Items run in PARALLEL by default; `sequential:true` runs in order (fail-fast unless `stop_on_error:false`). Output composes under `=== <header> ===` headers in input order. One call in, one final result out, in the same turn whenever it can be. A batch in which every item declares a `timeout` stays open for their parallel maximum or sequential sum (at least the 120-second synchronous window, at most the 6-hour batch ceiling). Only a batch that outlives its window suspends: one with an item that omits `timeout` after 120 seconds, or a declared one past its sum; it resumes with the finished result. A batch that outlives its window but whose call cannot suspend (a call nested in another tool's cell, or one whose wait could not be recorded in time) keeps running instead of being cancelled: the call answers with a `cairn:~/batches/<id>` handle, Cairn delivers the batch's result to this job as a notice when it settles, and the batch must not be re-run. An item's `timeout` (ms) kills that item at the bound and reports whatever output it produced rather than terminating the call. For a tree-bound batch in which every item declares a timeout, those bounds also limit how long the batch waits for a busy machine (the parallel maximum or sequential sum, capped at the 6-hour batch ceiling) and tell a remote executor how long to hold its queue place; if any item omits one, the batch may wait up to that ceiling. An omitted timeout also lets a tree-bound item run to completion under the ceiling. A response item (`cairn://responses/...`) runs to its `timeout`, or without one to its definition's declared timeout, under the same ceiling, and its batch suspends past the window like a long shell batch. An MCP-tool item runs to its declared `timeout` under the same ceiling and suspends the same way. Without a `timeout` it is never cut short: it runs inline through the 120-second window, and if it is still running then, the call answers with its batch's `cairn:~/batches/<id>` handle (not an error) while the call keeps running up to the ceiling. Your turn continues, and the result arrives as a notice. Do not call the tool again, since that starts the same work twice; cancel it with `write {target:<handle>, mode:"patch", payload:{action:"cancel"}}`. `background:true` on an MCP-tool or response item answers with that handle at once, and `background:false` waits and suspends as a declared `timeout` does; one item that goes to the background takes its whole batch, whose other items report in the same notice. Stopping the run cancels an in-flight MCP request. A `cairn.run` of a response or MCP-tool item from @cairn/sdk inside a shell item has no call of its own to suspend on: one with a declared `timeout` ends at 120 seconds, and one that goes to the background answers with its handle there. REPL, decide (`cairn://models/decide`), and embed (`cairn://models/embed`) items execute on the host inside the 120-second window, and a longer `timeout` is cut to 120 seconds; a complete (`cairn://models/complete`) item runs like a response item.
 
-If a successful batch dirties the tree, `commit_msg` is required and commits all worktree changes once after success (`^` amends); without it the worktree is restored to HEAD. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. `executor` places the batch on a specific machine (`{name:"..."}`) or platform (`{os:"linux"}`), optionally refined by `requiredToolchains`: the batch runs on a machine that satisfies it or is refused naming what prevents it, never quietly elsewhere. It is a call-level option beside `commands` (one batch runs on one machine), and one inside a command item is refused like any key outside this grammar; read cairn://executors for what is available, and omit it otherwise. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it may be omitted when exactly one machine serves the server, is required when several do, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. Every result's first line names the machine the batch ran on, unless an item failed: then the result is `isError:true` and its first line names each failed item ahead of that (`1 of 2 items failed: item 2 exited 1.`). A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default machine with `write cairn:~ patch {executor:{...}}`; a call that names none inherits it (the result says `(node default)`), and sub-agent tasks and check lanes never do.
+If a successful batch dirties the tree, `commit_msg` is required and commits all worktree changes once after success (`^` amends); without it the worktree is restored to HEAD. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. `executor` places the batch on a specific machine (`{name:"..."}`) or platform (`{os:"linux"}`), optionally refined by `requiredToolchains`: the batch runs on a machine that satisfies it or is refused naming what prevents it, never quietly elsewhere. It is a call-level option beside `commands` (one batch runs on one machine), and a selector inside every item moves beside `commands` when all items name the same selector (different machines require separate calls); read cairn://executors for what is available, and omit it otherwise. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it may be omitted when exactly one machine serves the server, is required when several do, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. Every result's first line names the machine the batch ran on, unless an item failed: then the result is `isError:true` and its first line names each failed item ahead of that (`1 of 2 items failed: item 2 exited 1.`). A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default machine with `write cairn:~ patch {executor:{...}}`; a call that names none inherits it (the result says `(node default)`), and sub-agent tasks and check lanes never do.
 
 A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`), a terminal exits or prints a phrase (`{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}`), or ANOTHER node's project check lanes settle (`{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}`, or `on:"verdict",suite:"..."` for one suite), resuming with the lanes' verdicts. You cannot wait on your own lanes; for those, end the turn on `write cairn:~/wakes {subscribe:{kind:"checks"}}` instead."#,
         meta = run_tool_meta()
     )]
     async fn run(
         &self,
-        params: Parameters<RunInput>,
+        params: Parameters<RawRunInput>,
         meta: rmcp::model::RequestMetaObject,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let input = params.0;
+        let Parameters(RawRunInput(input)) = params;
         let thread_id = self.thread_id(&meta);
-
-        if let Err(msg) = validate_run_input(&input) {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        if let Err(message) = validate_raw_run_input(&input) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
         }
 
-        let first = input
-            .commands
-            .first()
-            .and_then(|item| item.command.clone().or_else(|| item.target.clone()))
+        let commands = input.get("commands").and_then(serde_json::Value::as_array);
+        let first = commands
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("command").or_else(|| item.get("target")))
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         let redacted = redact_command(&first);
         tracing::info!(
             "run called: {} item(s), first={}",
-            input.commands.len(),
+            commands.map_or(0, Vec::len),
             &redacted[..redacted.len().min(100)]
         );
 
-        // Stamped after `validate_run_input`, which judges only the caller's
-        // own keys; the host's grammar check accepts the stamp by name.
-        let mut payload = serde_json::to_value(&input).unwrap_or_default();
+        // Preserve raw keys through transport; only the host normalizes them.
+        let mut payload = input.clone();
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         let request = CallbackRequest {
             answer_bound_ms: None,
@@ -405,12 +404,17 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             // No host answer arrived: an error, with the one line that says
             // what the batch may have done and what to do next.
             Err(_) if !outcome.transport_ok => {
-                let is_wait = input.commands.iter().any(|item| item.wait_for.is_some());
+                let normalized = cairn_common::run_grammar::normalize_run_input(&input)
+                    .map(|(value, _)| value)
+                    .unwrap_or_else(|_| input.clone());
+                let is_wait = normalized["commands"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.get("waitFor").is_some()));
                 return Ok(run_transport_error_result(
                     &outcome,
                     self.sink.describe(),
                     is_wait,
-                    input.commit_msg.as_deref(),
+                    normalized["commit_msg"].as_str(),
                 ));
             }
             Err(_) => RunBatchEnvelope::text(outcome.result.clone()),
@@ -1085,7 +1089,7 @@ mod tests {
             .expect("tool write");
         mcp.write_cli(change()).await.expect("cli write");
         mcp.run(
-            Parameters(crate::test_support::run_input(
+            Parameters(RawRunInput(
                 serde_json::json!({"commands": [{"command": "true"}]}),
             )),
             rmcp::model::RequestMetaObject::default(),
@@ -1102,9 +1106,11 @@ mod tests {
         assert_eq!(requests[2].tool, "run");
         assert!(requests[2].is_model_facing(), "{:?}", requests[2].payload);
         // What the host's front door will see: the stamp passes the grammar.
-        assert_eq!(
-            cairn_common::run_grammar::run_grammar_refusal(&requests[2].payload),
-            None
+        assert!(
+            cairn_common::run_grammar::normalize_run_input(&requests[2].payload)
+                .expect("origin stamp is accepted")
+                .1
+                .is_empty()
         );
     }
 
@@ -1132,7 +1138,7 @@ mod tests {
             },
         );
         mcp.run(
-            Parameters(crate::test_support::run_input(input)),
+            Parameters(RawRunInput(input)),
             rmcp::model::RequestMetaObject::default(),
         )
         .await

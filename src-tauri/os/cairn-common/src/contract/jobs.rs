@@ -205,8 +205,9 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
                     KeyType::Str,
                     "new (fresh context) | fork (copy parent's); default new",
                 ),
-                KeySpec::new(
+                KeySpec::with_aliases(
                     "background",
+                    &["runInBackground"],
                     KeyType::Bool,
                     "fire-and-forget; returns task URIs without waiting",
                 ),
@@ -251,11 +252,15 @@ pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
             ),
             KeySpec::new("label", KeyType::Str, "durable workflow tag"),
             KeySpec::new("phase", KeyType::Str, "durable workflow phase tag"),
-            KeySpec::new(
+            KeySpec::with_aliases(
                 "background",
+                &["runInBackground"],
                 KeyType::Bool,
                 "fire-and-forget; returns call URIs without waiting",
             ),
+            KeySpec::new("description", KeyType::Str, "display title; defaults to the label or prompt"),
+            KeySpec::new("taskIndex", KeyType::Int, "workflow call index"),
+            KeySpec::new("ordinal", KeyType::Int, "workflow dispatch ordinal; replay reuses the journaled call"),
         ],
         label: "spawn call",
         example: "write({changes:[{target:\"cairn:~/calls\",mode:\"append\",payload:{prompt:\"Summarize X as JSON\",outputSchema:\"return\"}}]})",

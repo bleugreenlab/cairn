@@ -1,23 +1,13 @@
 //! The `run` verb's key grammar, stated once for every surface that accepts a
 //! run call.
 //!
-//! A key the grammar does not define used to be dropped without a word. That is
-//! how an `executor` written inside a command item (rather than beside
-//! `commands`) placed batches on whatever machine the job already held while the
-//! caller believed it had pinned one, and how a camelCase `commitMsg` would drop
-//! the commit with it. The MCP tool validator and cairn-core's `handle_run` both
-//! ask [`run_grammar_refusal`] before anything executes, so the SDK, the CLI and
-//! the MCP tool refuse the same call with the same words.
-//!
-//! The check walks the raw JSON rather than leaning on the deserializer, so it
-//! can name every offending key at once with its location, suggest the key the
-//! caller most likely meant, and teach the corrected shape. Callers that only
-//! need a batch's identity keep parsing leniently; this is the front door, not
-//! the type.
+//! Unknown keys are mapped only when one valid key at one location matches.
+//! Normalization happens before deserialization so no execution can silently
+//! lose an executor selector or commit message. Ambiguous calls refuse as a whole.
 
 use serde_json::{Map, Value};
 
-use crate::adjustment::nearest;
+use crate::adjustment::{nearest, unique_nearest, Adjustment};
 
 /// Keys a `run` call accepts beside `commands`.
 pub const RUN_CALL_KEYS: &[&str] = &[
@@ -51,74 +41,203 @@ pub const RUN_ITEM_PAYLOAD_KEYS: &[&str] = &["args", "args_json"];
 /// writes it learns the key that took its place.
 const RETIRED_PLACEMENT_KEY: &str = "constraints";
 
-/// The refusal for a `run` call carrying keys outside the grammar, or `None`
-/// when every key is one the grammar defines.
-///
-/// The whole call is refused: a batch with one refused item and the rest run is
-/// worse than either outcome. A misplaced key is never moved for the caller,
-/// because two items naming different machines have no correct hoist; the
-/// refusal teaches the one accepted shape instead.
-pub fn run_grammar_refusal(raw: &Value) -> Option<String> {
-    let Value::Object(call) = raw else {
-        return None;
+/// Normalize only keys with one meaning, before any execution or deserialization.
+/// All findings are returned together; no partially normalized call may execute.
+pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), String> {
+    let mut normalized = raw.clone();
+    let Value::Object(call) = &mut normalized else {
+        return Ok((normalized, Vec::new()));
     };
+    let mut adjustments = Vec::new();
     let mut findings = Vec::new();
-    for (key, value) in call {
-        // The sender's stamp of what kind of caller it is: envelope metadata,
-        // not a grammar key, so it is accepted here and taught nowhere.
-        if key == crate::protocol::CALLBACK_ORIGIN_KEY {
+    let all_keys: Vec<&str> = RUN_CALL_KEYS.iter().chain(RUN_ITEM_KEYS).copied().collect();
+    normalize_keys(call, &all_keys, "", &mut adjustments, &mut findings);
+
+    let had_commands = call.get("commands").is_some_and(Value::is_array);
+    let mut items = match call.remove("commands") {
+        Some(Value::Array(items)) => items,
+        other => {
+            if let Some(value) = other {
+                call.insert("commands".into(), value);
+            }
+            Vec::new()
+        }
+    };
+    for key in RUN_ITEM_KEYS {
+        if let Some(value) = call.remove(*key) {
+            if items.len() == 1 {
+                if let Some(item) = items[0].as_object_mut() {
+                    put(item, key, value, key, &mut findings);
+                    adjustments.push(Adjustment::new(
+                        *key,
+                        "call option",
+                        format!("commands[0].{key}"),
+                        "one item gives this option one location",
+                    ));
+                } else {
+                    findings.push(call_key_finding(key, &value));
+                }
+            } else {
+                findings.push(call_key_finding(key, &value));
+            }
+        }
+    }
+    for (index, item) in items.iter_mut().enumerate() {
+        let Value::Object(item) = item else { continue };
+        item.remove(crate::protocol::CALLBACK_ORIGIN_KEY);
+        let prefix = format!("commands[{index}].");
+        let item_keys: Vec<&str> = all_keys
+            .iter()
+            .chain(RUN_ITEM_PAYLOAD_KEYS)
+            .copied()
+            .collect();
+        normalize_keys(item, &item_keys, &prefix, &mut adjustments, &mut findings);
+        if item.contains_key("commands") {
+            findings.push(format!("`commands[{index}].commands` cannot name a nested batch; split it into a separate run call"));
+        }
+        // Payload argument keys have only one location, never a batch-wide meaning.
+        for key in RUN_ITEM_PAYLOAD_KEYS {
+            if let Some(value) = item.remove(*key) {
+                let payload = item
+                    .entry("payload")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(payload) = payload.as_object_mut() {
+                    put(
+                        payload,
+                        key,
+                        value,
+                        &format!("{prefix}{key}"),
+                        &mut findings,
+                    );
+                    adjustments.push(Adjustment::new(
+                        format!("{prefix}{key}"),
+                        "item option",
+                        format!("payload.{key}"),
+                        "arguments belong in payload",
+                    ));
+                } else {
+                    findings.push(format!(
+                        "`{prefix}{key}` cannot be moved into a non-object payload"
+                    ));
+                }
+            }
+        }
+        if let Some(Value::Object(payload)) = item.get_mut("payload") {
+            normalize_keys(
+                payload,
+                RUN_ITEM_PAYLOAD_KEYS,
+                &format!("{prefix}payload."),
+                &mut adjustments,
+                &mut findings,
+            );
+        }
+    }
+
+    for key in RUN_CALL_KEYS.iter().filter(|key| **key != "commands") {
+        let values: Vec<(usize, Value)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.get(*key).cloned().map(|v| (i, v)))
+            .collect();
+        if values.is_empty() {
             continue;
         }
-        if !RUN_CALL_KEYS.contains(&key.as_str()) {
-            findings.push(call_key_finding(key, value));
+        let value = &values[0].1;
+        let equal = values.iter().all(|(_, v)| v == value);
+        if !equal || values.len() != items.len() || call.get(*key).is_some_and(|v| v != value) {
+            for (i, v) in &values {
+                findings.push(item_key_finding(*i, key, v));
+            }
+            if *key == "executor" && (!equal || call.get(*key).is_some_and(|v| v != value)) {
+                findings.push("The items name different machines, and one batch runs on one machine: split them into one run call per machine.".into());
+            }
+            continue;
+        }
+        call.insert((*key).into(), value.clone());
+        for (i, _) in values {
+            items[i].as_object_mut().unwrap().remove(*key);
+            adjustments.push(Adjustment::new(
+                format!("commands[{i}].{key}"),
+                "inside an item",
+                format!("beside commands as {key}"),
+                call_level_reason(key),
+            ));
         }
     }
-    let mut misplaced_executors: Vec<&Value> = Vec::new();
-    if let Some(Value::Array(items)) = call.get("commands") {
-        for (index, item) in items.iter().enumerate() {
-            let Value::Object(item) = item else {
-                continue;
-            };
-            for (key, value) in item {
-                if RUN_ITEM_KEYS.contains(&key.as_str()) {
-                    continue;
-                }
-                if key == "executor" {
-                    misplaced_executors.push(value);
-                }
-                findings.push(item_key_finding(index, key, value));
-            }
-            if let Some(Value::Object(payload)) = item.get("payload") {
-                findings.extend(payload_findings(index, payload));
-            }
-        }
+    if had_commands {
+        call.insert("commands".into(), Value::Array(items));
     }
     if findings.is_empty() {
-        return None;
-    }
-    let mut text = if findings.len() == 1 {
-        format!("This `run` call was refused: {}", findings[0])
+        Ok((normalized, adjustments))
     } else {
-        let mut text = format!(
-            "This `run` call was refused: {} keys are outside the run grammar.",
-            findings.len()
-        );
-        for finding in &findings {
-            text.push_str("\n- ");
-            text.push_str(finding);
-        }
-        text
-    };
-    if misplaced_executors
-        .windows(2)
-        .any(|pair| pair[0] != pair[1])
-    {
-        text.push_str(
-            "\nThe items name different machines, and one batch runs on one machine: split them into one run call per machine.",
-        );
+        Err(format!(
+            "This `run` call was refused:\n- {}\nNothing ran.",
+            findings.join("\n- ")
+        ))
     }
-    text.push_str("\nNothing ran.");
-    Some(text)
+}
+
+fn put(
+    map: &mut Map<String, Value>,
+    key: &str,
+    value: Value,
+    location: &str,
+    findings: &mut Vec<String>,
+) {
+    if map.get(key).is_some_and(|existing| existing != &value) {
+        findings.push(format!(
+            "`{location}` conflicts with `{key}`; provide one value"
+        ));
+    } else {
+        map.insert(key.into(), value);
+    }
+}
+
+fn normalize_keys(
+    map: &mut Map<String, Value>,
+    valid: &[&str],
+    prefix: &str,
+    adjustments: &mut Vec<Adjustment>,
+    findings: &mut Vec<String>,
+) {
+    for key in map.keys().cloned().collect::<Vec<_>>() {
+        if valid.contains(&key.as_str())
+            || (prefix.is_empty() && key == crate::protocol::CALLBACK_ORIGIN_KEY)
+        {
+            continue;
+        }
+        let location = format!("{prefix}{key}");
+        let value = map.get(&key).unwrap();
+        let meant = if key == RETIRED_PLACEMENT_KEY && valid.contains(&"executor") {
+            value
+                .as_object()
+                .filter(|v| {
+                    v.len() == 1
+                        && (v.get("name").or_else(|| v.get("os"))).is_some_and(Value::is_string)
+                })
+                .map(|_| "executor")
+        } else {
+            unique_nearest(&key, valid)
+        };
+        if let Some(meant) = meant {
+            let value = map.remove(&key).unwrap();
+            put(map, meant, value, &location, findings);
+            adjustments.push(Adjustment::new(
+                location,
+                format!("`{key}`"),
+                format!("`{meant}`"),
+                "one valid key matches",
+            ));
+        } else {
+            let suggestion = nearest(&key, valid)
+                .map(|k| format!("; did you mean `{k}`?"))
+                .unwrap_or_default();
+            findings.push(format!(
+                "unknown key `{location}`{suggestion}. Accepted keys: {}",
+                key_list(valid)
+            ));
+        }
+    }
 }
 
 fn call_key_finding(key: &str, value: &Value) -> String {
@@ -176,22 +295,6 @@ fn item_key_finding(index: usize, key: &str, value: &Value) -> String {
         "unknown key `{location}`. A run item takes {}.",
         key_list(RUN_ITEM_KEYS)
     )
-}
-
-fn payload_findings(index: usize, payload: &Map<String, Value>) -> Vec<String> {
-    payload
-        .keys()
-        .filter(|key| !RUN_ITEM_PAYLOAD_KEYS.contains(&key.as_str()))
-        .map(|key| {
-            let location = format!("commands[{index}].payload.{key}");
-            match nearest(key, RUN_ITEM_PAYLOAD_KEYS) {
-                Some(meant) => format!("unknown key `{location}`; did you mean `{meant}`?"),
-                None => format!(
-                    "unknown key `{location}`. An item's payload takes `args` (a skill script's positional arguments) or `args_json` (an MCP tool's named arguments)."
-                ),
-            }
-        })
-        .collect()
 }
 
 /// Why a call-level key cannot ride on one item.
@@ -253,30 +356,30 @@ mod tests {
             "executor": {"name": "fedora"},
             "conflict_markers_reason": "fixture"
         });
-        assert_eq!(run_grammar_refusal(&call), None);
+        assert_eq!(normalize_run_input(&call).unwrap(), (call.clone(), vec![]));
         let wait = json!({"commands": [{"waitFor": {"duration": "3m"}}]});
-        assert_eq!(run_grammar_refusal(&wait), None);
+        assert_eq!(normalize_run_input(&wait).unwrap(), (wait.clone(), vec![]));
     }
 
     #[test]
     fn the_retired_placement_key_names_its_replacement() {
         let call = json!({"commands": [{"command": "a"}], "constraints": {"os": "linux"}});
-        run_grammar_refusal(&call).expect("refused");
+        normalize_run_input(&call).expect("mapped");
     }
 
-    /// A model-facing edge stamps its run calls with the callback origin, and
-    /// the host gates tool-boundary delivery on it, so the stamp must pass the
-    /// front door. It is a call-level envelope key only: inside an item it is as
-    /// foreign as any other unknown key.
+    /// Transport metadata stays at call level and is silently stripped from items.
     #[test]
-    fn the_callback_origin_is_accepted_beside_commands_and_nowhere_else() {
+    fn the_callback_origin_is_accepted_beside_commands_and_stripped_from_items() {
         let stamped = json!({"commands": [{"command": "true"}], "_cairn_origin": "model"});
-        assert_eq!(run_grammar_refusal(&stamped), None);
+        assert_eq!(
+            normalize_run_input(&stamped).unwrap(),
+            (stamped.clone(), vec![])
+        );
 
         let in_item = json!({"commands": [{"command": "true", "_cairn_origin": "model"}]});
-        run_grammar_refusal(&in_item).expect("refused");
+        normalize_run_input(&in_item).expect("transport metadata is stripped");
 
         let in_payload = json!({"commands": [{"target": "cairn://mcp/s/t", "payload": {"_cairn_origin": "model"}}]});
-        assert!(run_grammar_refusal(&in_payload).is_some());
+        assert!(normalize_run_input(&in_payload).is_err());
     }
 }

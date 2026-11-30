@@ -332,7 +332,7 @@ fn apply_payload_fields(
             }
             other => {
                 return Err(format!(
-                    "unknown field '{other}'. Accepted fields: {CONFIG_FIELDS}"
+                    "Unknown payload key at payload.{other}. Accepted fields: {CONFIG_FIELDS}. Example: {{\"enabled\":false}}. Nothing was applied."
                 ))
             }
         }

@@ -6417,13 +6417,47 @@ async fn refuse_retired_surface_targets(
 /// Handle run tool call - an ordered batch of synchronous shell commands and
 /// skill-script invocations. Parallel by default; `sequential` runs in order.
 pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
-    let arrival = tokio::time::Instant::now();
-    // Asked of the raw call, before the lenient parse below drops what the
-    // grammar does not define: a dropped `executor` or `commitMsg` is a batch
-    // placed or committed other than its caller asked.
-    if let Some(refusal) = cairn_common::run_grammar::run_grammar_refusal(&request.payload) {
-        return run_input_refusal(refusal);
+    let (payload, adjustments) =
+        match cairn_common::run_grammar::normalize_run_input(&request.payload) {
+            Ok(normalized) => normalized,
+            Err(error) => return run_input_refusal(error),
+        };
+    let mut normalized = request.clone();
+    normalized.payload = payload;
+    let reply = handle_normalized_run(orch, &normalized, adjustments.clone()).await;
+    run_reply_with_adjustments(reply, &adjustments)
+}
+
+/// Decorate only the actual reply, after every early and routed return. Notes
+/// follow the output so existing image byte anchors and failure openings stay
+/// valid; no downstream execution path has to remember to carry them.
+fn run_reply_with_adjustments(
+    reply: String,
+    adjustments: &[cairn_common::adjustment::Adjustment],
+) -> String {
+    if adjustments.is_empty() {
+        return reply;
     }
+    match serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&reply) {
+        Ok(mut envelope) => {
+            if envelope.text == RUN_BATCH_SUSPENDED_MARKER
+                || envelope.text == RUN_ITEM_SUSPENDED_MARKER
+            {
+                return reply;
+            }
+            envelope.text = cairn_common::adjustment::with_summary(envelope.text, adjustments);
+            serde_json::to_string(&envelope).expect("run envelope serializes")
+        }
+        Err(_) => cairn_common::adjustment::with_summary(reply, adjustments),
+    }
+}
+
+async fn handle_normalized_run(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    adjustments: Vec<cairn_common::adjustment::Adjustment>,
+) -> String {
+    let arrival = tokio::time::Instant::now();
     let payload: RunPayload = match super::parse_payload(request) {
         Ok(payload) => payload,
         Err(error) => return run_input_refusal(error),
@@ -6508,6 +6542,7 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
                 orch,
                 request,
                 item.wait_for.as_ref().expect("checked waitFor"),
+                &adjustments,
             )
             .await,
             Vec::new(),
@@ -6608,6 +6643,12 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
             );
         }
         let mut answer = BatchAnswer::from_envelope(envelope);
+        // Inline replies are decorated by handle_run. Durable delivery bypasses
+        // that wrapper and reads resume_text instead.
+        if !answer.item_suspended {
+            answer.resume_text =
+                cairn_common::adjustment::with_summary(answer.resume_text, &adjustments);
+        }
         answer._result_ack = Some(result_ack);
         if let Err(answer) = answer_tx.send(answer) {
             log::warn!(
@@ -9780,7 +9821,8 @@ fn is_this_batchs_call(
 /// schema, so two spellings of the same batch compare equal and any key the
 /// schema does not model cannot make them differ.
 fn batch_identity(input: &serde_json::Value) -> Option<serde_json::Value> {
-    let payload = serde_json::from_value::<RunPayload>(input.clone()).ok()?;
+    let (normalized, _) = cairn_common::run_grammar::normalize_run_input(input).ok()?;
+    let payload = serde_json::from_value::<RunPayload>(normalized).ok()?;
     serde_json::to_value(payload).ok()
 }
 
@@ -14190,33 +14232,21 @@ mod decide_door_tests {
             .unwrap_or(envelope)
     }
 
-    /// The rs/778 call exactly: the selector sat inside the item, the lenient
-    /// parse dropped it, and the batch ran on the job's residency machine. The
-    /// SDK and CLI reach `handle_run` without the MCP schema, so core refuses it
-    /// itself, typed as invalid input, before anything runs.
     #[tokio::test(flavor = "multi_thread")]
-    async fn keys_outside_the_run_grammar_are_refused_before_anything_runs() {
+    async fn normalized_keys_are_reported_once_even_when_parsing_fails() {
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        for (payload, expected) in [
-            (
-                json!({"commands": [{"command": "hostname", "executor": {"name": "fedora"}}]}),
-                "`commands[0].executor` is a call-level option: one batch runs on one machine. Move it beside `commands`",
-            ),
-            (
-                json!({"commands": [{"command": "true"}], "commitMsg": "m"}),
-                "unknown key `commitMsg`; did you mean `commit_msg`?",
-            ),
-            (
-                json!({"commands": [{"command": "true", "timout": 5, "zzqq": 1}]}),
-                "2 keys are outside the run grammar",
-            ),
-        ] {
-            let envelope = super::handle_run(&orch, &request(payload.clone())).await;
-            let value: Value = serde_json::from_str(&envelope).expect("a run envelope");
-            assert_eq!(value["invalid_input"], json!(true), "{payload}: {envelope}");
-            let text = value["text"].as_str().expect("envelope text");
-            assert!(text.contains(expected), "{payload}: {text}");
-        }
+        let envelope = super::handle_run(
+            &orch,
+            &request(json!({"commands": [{"command": 9, "timout": 5}]})),
+        )
+        .await;
+        let value: Value = serde_json::from_str(&envelope).expect("a run envelope");
+        assert_eq!(value["invalid_input"], json!(true), "{envelope}");
+        let text = value["text"].as_str().unwrap();
+        assert!(
+            text.matches("Adjusted:").count() == 1 && text.contains("commands[0].timout"),
+            "{text}"
+        );
     }
 
     /// Every advertised run target reaches its own dispatch arm, never the

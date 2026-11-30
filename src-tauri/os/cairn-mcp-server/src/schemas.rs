@@ -1,6 +1,6 @@
 //! Input and data types for the cairn-cmd MCP tools: the lenient `ChangeInput`
 //! carrier, the `read`/`run` inputs, and the agent-info descriptor. Pure data
-//! plus `validate_run_input`; no I/O.
+//! plus raw run-input validation; no I/O.
 use serde::{Deserialize, Serialize};
 
 /// One change item as received from the MCP client.
@@ -119,18 +119,18 @@ pub struct ReadFileInput {
     pub paths: Vec<String>,
 }
 
-/// Validate a run batch: every key is one the run grammar defines, the batch is
-/// non-empty, and each item has exactly one of `command` / `target` / `code`.
-/// Returns the problem as a user-facing message.
-pub fn validate_run_input(input: &RunInput) -> Result<(), String> {
-    // Re-serializing restores the call's own keys: the modeled fields under
-    // their wire names and every captured unknown one where the caller put it.
-    // The grammar refusal is cairn-core's text verbatim, from the one function
-    // both sides call.
-    let raw = serde_json::to_value(input).map_err(|error| error.to_string())?;
-    if let Some(refusal) = cairn_common::run_grammar::run_grammar_refusal(&raw) {
-        return Err(refusal);
-    }
+/// Validate a normalized view without replacing the original wire input. A
+/// locally refused call has no host reply, so its notes belong on this error;
+/// a valid call keeps its raw keys for the host to normalize and report.
+pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
+    let (normalized, adjustments) = cairn_common::run_grammar::normalize_run_input(raw)?;
+    let result = serde_json::from_value::<RunInput>(normalized)
+        .map_err(|error| error.to_string())
+        .and_then(|input| validate_normalized_run_input(&input));
+    result.map_err(|error| cairn_common::adjustment::with_summary(error, &adjustments))
+}
+
+fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
     if input.commands.is_empty() {
         return Err("`commands` must contain at least one item".to_string());
     }
@@ -267,6 +267,24 @@ fn validate_executor_selector(selector: &RunExecutorSelectorInput) -> Result<(),
     Ok(())
 }
 
+/// The MCP edge publishes the canonical schema but forwards the exact input.
+/// Parsing modeled fields here would discard or reject keys before the host
+/// can normalize them and report its adjustments on the actual execution reply.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct RawRunInput(pub serde_json::Value);
+
+impl schemars::JsonSchema for RawRunInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RawRunInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // MCP requires the root object itself, not a reference to its definition.
+        RunInput::json_schema(generator)
+    }
+}
+
 /// Input for run tool: an ordered batch of invocations.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunInput {
@@ -303,8 +321,9 @@ pub struct RunInput {
     /// name, or `{os}` for any machine on that platform, optionally refined by
     /// `requiredToolchains`. The batch runs on a machine that satisfies it or is
     /// refused naming what prevents it, never quietly elsewhere. It sits beside
-    /// `commands` (one batch runs on one machine); one inside a command item is
-    /// refused. Every result's first line names the machine the batch ran on.
+    /// `commands` (one batch runs on one machine). An item-level selector moves
+    /// here when every item supplies the same value; conflicting selectors
+    /// require separate calls. Every result names the machine the batch ran on.
     /// Read cairn://executors for the names, platforms, and toolchains
     /// available. Omit unless the batch must land somewhere specific. When the
     /// node declared a default (`write cairn:~ patch {executor:{...}}`), an
@@ -321,15 +340,10 @@ pub struct RunInput {
     /// or a test fixture; the reason is recorded with the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_markers_reason: Option<String>,
-    /// Every key the run grammar does not define, captured for the sole purpose
-    /// of refusing it.
-    ///
-    /// Dropping an unknown key is how an `executor` written inside an item ran
-    /// a batch on a machine its caller never asked for. Capturing the leftovers
-    /// (rather than denying them in the deserializer, which stops at the first)
-    /// lets [`validate_run_input`] name every one with its location through
-    /// `cairn_common::run_grammar`. Kept out of the published schema; a call
-    /// carrying any is refused before it is forwarded.
+    /// Unmodeled keys retained when typed callers validate a run. The shared
+    /// normalizer maps a key only when it has one meaning, otherwise refuses it
+    /// by location. MCP transport uses RawRunInput to retain the original shape
+    /// even before these fields can be parsed. Not part of the published schema.
     #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
@@ -623,7 +637,7 @@ mod tests {
             "commands": [{"command": "uname -m"}],
             "executor": {"name": "bglab-ub", "requiredToolchains": ["rust"]}
         }));
-        assert!(validate_run_input(&named).is_ok());
+        assert!(validate_raw_run_input(&serde_json::to_value(&named).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(named).expect("serialize RunInput")["executor"],
             serde_json::json!({"name": "bglab-ub", "requiredToolchains": ["rust"]})
@@ -633,7 +647,7 @@ mod tests {
             "commands": [{"command": "uname -m"}],
             "executor": {"os": "linux"}
         }));
-        assert!(validate_run_input(&platform).is_ok());
+        assert!(validate_raw_run_input(&serde_json::to_value(&platform).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(platform).expect("serialize RunInput")["executor"],
             serde_json::json!({"os": "linux"})
@@ -659,58 +673,43 @@ mod tests {
                 "expected a rejection for {raw}"
             );
         }
-        // The retired TOP-LEVEL block is the dangerous one: silently dropping it
-        // runs the batch untargeted while its caller believes it pinned a
-        // machine. It is refused by name, pointing at the key that replaced it.
+        // A single legacy selector has one meaning and is normalized.
         let legacy = run_input(serde_json::json!({
             "commands": [{"command": "uname -m"}],
             "constraints": {"os": "linux"}
         }));
-        let error = validate_run_input(&legacy)
-            .expect_err("a legacy `constraints` block must be refused, never ignored");
-        assert!(
-            error.contains("`constraints` was replaced by `executor`"),
-            "{error}"
-        );
-        assert!(error.contains("cairn://executors"), "{error}");
+        assert!(validate_raw_run_input(&serde_json::to_value(&legacy).unwrap()).is_ok());
     }
 
-    /// The rs/778 specimen exactly: the selector rode inside the item, was
-    /// dropped by the deserializer, and the batch ran on the job's residency
-    /// machine. It is refused with the call-level shape, and nothing runs.
     #[test]
-    fn an_item_level_executor_is_refused_with_the_move_it_text() {
-        let input = run_input(serde_json::json!({
-            "commands": [{"command": "hostname", "executor": {"name": "fedora"}}]
-        }));
-        let error = validate_run_input(&input).expect_err("a misplaced executor is refused");
+    fn misplaced_executor_and_typo_keys_are_normalized_before_validation() {
+        let raw = serde_json::json!({
+            "commands": [{"command": "hostname", "executor": {"name": "fedora"}, "timout": 5}],
+            "commitMsg": "m"
+        });
+        let input = run_input(raw.clone());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
+        let (normalized, adjustments) =
+            cairn_common::run_grammar::normalize_run_input(&raw).unwrap();
         assert_eq!(
-            Some(error.as_str()),
-            cairn_common::run_grammar::run_grammar_refusal(&serde_json::json!({
-                "commands": [{"command": "hostname", "executor": {"name": "fedora"}}]
-            }))
-            .as_deref(),
-            "the MCP refusal is the core text verbatim"
+            normalized,
+            serde_json::json!({
+                "commands": [{"command": "hostname", "timeout": 5}],
+                "executor": {"name": "fedora"}, "commit_msg": "m"
+            })
         );
-        assert!(
-            error.contains("`commands[0].executor` is a call-level option: one batch runs on one machine. Move it beside `commands`"),
-            "{error}"
-        );
-        assert!(error.ends_with("Nothing ran."), "{error}");
+        assert_eq!(adjustments.len(), 3);
     }
 
-    /// A camelCase `commitMsg` would drop the commit with it; an item with two
-    /// unknown keys names both. Every offending key is reported in one refusal.
     #[test]
-    fn unknown_keys_are_refused_together_by_location() {
+    fn unmappable_keys_are_refused_by_location() {
         let input = run_input(serde_json::json!({
             "commands": [{"command": "true", "timout": 5, "zzqq": true}],
             "commitMsg": "m"
         }));
-        let error = validate_run_input(&input).expect_err("unknown keys are refused");
-        assert!(error.contains("did you mean `commit_msg`"), "{error}");
-        assert!(error.contains("`commands[0].timout`"), "{error}");
-        assert!(error.contains("`commands[0].zzqq`"), "{error}");
+        let error = validate_raw_run_input(&serde_json::to_value(&input).unwrap())
+            .expect_err("unmappable key is refused");
+        assert!(error.contains("commands[0].zzqq"), "{error}");
         assert!(error.ends_with("Nothing ran."), "{error}");
     }
 
@@ -721,7 +720,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{"target": "cairn://workflows/w", "background": true}]
         }));
-        assert!(validate_run_input(&input).is_ok());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(&input).expect("serialize RunInput")["commands"][0]["background"],
             serde_json::json!(true)
@@ -762,16 +761,20 @@ mod tests {
     fn run_input_rejects_empty_and_contradictory_executor_selectors() {
         let empty =
             run_input(serde_json::json!({"commands": [{"command": "true"}], "executor": {}}));
-        assert!(validate_run_input(&empty)
-            .unwrap_err()
-            .contains("at least one"));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&empty).unwrap())
+                .unwrap_err()
+                .contains("at least one")
+        );
         let both = run_input(serde_json::json!({
             "commands": [{"command": "true"}],
             "executor": {"name": "bglab-ub", "os": "linux"}
         }));
-        assert!(validate_run_input(&both)
-            .unwrap_err()
-            .contains("never both"));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&both).unwrap())
+                .unwrap_err()
+                .contains("never both")
+        );
     }
 
     #[test]
@@ -783,30 +786,38 @@ mod tests {
             serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/dev","on":"output","phrase":"ready"}),
         ] {
             let input = run_input(serde_json::json!({"commands":[{"waitFor":wait_for}]}));
-            assert!(validate_run_input(&input).is_ok());
+            assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
         }
         let mixed = run_input(
             serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}},{"command":"echo no"}]}),
         );
-        assert!(validate_run_input(&mixed)
-            .unwrap_err()
-            .contains("only item"));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&mixed).unwrap())
+                .unwrap_err()
+                .contains("only item")
+        );
         let branch = run_input(
             serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}}],"branch":"main"}),
         );
-        assert!(validate_run_input(&branch).unwrap_err().contains("branch"));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&branch).unwrap())
+                .unwrap_err()
+                .contains("branch")
+        );
         let commit = run_input(
             serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}}],"commit_msg":"no"}),
         );
-        assert!(validate_run_input(&commit)
-            .unwrap_err()
-            .contains("commit_msg"));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&commit).unwrap())
+                .unwrap_err()
+                .contains("commit_msg")
+        );
     }
 
     #[test]
     fn validate_run_input_rejects_empty_commands() {
         let input = run_input(serde_json::json!({ "commands": [] }));
-        assert!(validate_run_input(&input).is_err());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_err());
     }
 
     #[test]
@@ -814,7 +825,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "command": "echo hi", "target": "cairn://skills/ui/scripts/x.sh" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(err.contains("both"));
     }
 
@@ -823,7 +834,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "description": "nothing" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(err.contains("none of"), "got: {err}");
     }
 
@@ -835,7 +846,7 @@ mod tests {
                 { "target": "cairn://skills/ui/scripts/x.sh" }
             ]
         }));
-        assert!(validate_run_input(&input).is_ok());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
     }
 
     #[test]
@@ -843,7 +854,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "code": "console.log(1)", "interpreter": "typescript" }]
         }));
-        assert!(validate_run_input(&input).is_ok());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
         assert_eq!(input.commands[0].code.as_deref(), Some("console.log(1)"));
         assert_eq!(input.commands[0].interpreter.as_deref(), Some("typescript"));
     }
@@ -853,7 +864,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "code": "print(1)", "interpreter": "python", "command": "echo hi" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(err.contains("both") && err.contains("code"), "got: {err}");
     }
 
@@ -862,7 +873,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "code": "print(1)", "interpreter": "python", "target": "cairn://skills/ui/scripts/x.sh" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(err.contains("both"), "got: {err}");
     }
 
@@ -871,7 +882,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "code": "print(1)" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(err.contains("interpreter"), "got: {err}");
     }
 
@@ -880,7 +891,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "command": "echo hi", "interpreter": "python" }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(
             err.contains("interpreter") && err.contains("code"),
             "got: {err}"
@@ -892,7 +903,7 @@ mod tests {
         let input = run_input(serde_json::json!({
             "commands": [{ "code": "print(1)", "interpreter": "python", "payload": { "args": ["x"] } }]
         }));
-        let err = validate_run_input(&input).unwrap_err();
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
         assert!(
             err.contains("payload") && err.contains("code"),
             "got: {err}"

@@ -439,7 +439,7 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     // `done` is on a resolved issue, which is no failure: it would have been
     // recorded on that issue's log, but the refused send records nothing.
     assert!(
-        reply.contains("5 of the 8 addresses cannot receive this message"),
+        reply.contains("4 of the 8 addresses cannot receive this message"),
         "{reply}"
     );
     assert!(!reply.contains("- cairn://p/proj/43/1/done:"), "{reply}");
@@ -453,7 +453,6 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
             &format!("{ALPHA}/messages") as &str,
             "names the same recipient as",
         ),
-        (SENDER, "is you, the sender"),
         (
             "cairn://p/proj/issues",
             "is not an address a direct message can reach",
