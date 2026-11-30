@@ -7279,6 +7279,11 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/7812 does not move the number. The executor's node scratch snapshot
+/// retries `git add` up to sixteen times, not three, while every failure is a
+/// file a resident deleted mid-add. That is local to the executor's staging;
+/// no frame or field changes, and an older executor only gives up sooner.
+///
 /// cairn/7759 does not move the number. The executor's node scratch snapshot
 /// also retries `git add` when a resident deletes a file between Git's stat
 /// and its open, not only between listing and stat. That is local to the

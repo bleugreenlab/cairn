@@ -235,11 +235,14 @@ impl ScratchRepo {
             let output = child
                 .wait_with_output()
                 .map_err(|error| format!("wait for git: {error}"))?;
-            writer
+            let written = writer
                 .join()
-                .map_err(|_| "git stdin writer panicked".to_string())?
-                .map_err(|error| format!("write git stdin: {error}"))?;
-            return finish(&args, output);
+                .map_err(|_| "git stdin writer panicked".to_string())?;
+            // Git that dies before reading its input (an index.lock it cannot
+            // take) breaks the pipe; its own error is the one that explains.
+            let stdout = finish(&args, output)?;
+            written.map_err(|error| format!("write git stdin: {error}"))?;
+            return Ok(stdout);
         }
         let output = child
             .wait_with_output()
