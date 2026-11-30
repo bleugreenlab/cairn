@@ -1374,10 +1374,22 @@ where
         let db = owning_db.clone();
         let issue_id = issue_id.to_string();
         let execution_id = execution_id.to_string();
+        let mode = mode.clone();
         async move {
-            continuity::prior_branch_bearing_jobs(&db, &issue_id, &execution_id)
-                .await
-                .map_err(|e| db_error("Failed to enumerate prior executions", e))
+            let mut candidates =
+                continuity::prior_branch_bearing_jobs(&db, &issue_id, &execution_id)
+                    .await
+                    .map_err(|e| db_error("Failed to enumerate prior executions", e))?;
+            if let crate::models::Continuity::From(coordinate) = &mode {
+                if let Some(source) =
+                    continuity::explicit_cross_issue_job(&db, &issue_id, coordinate)
+                        .await
+                        .map_err(|e| db_error("Failed to resolve explicit continuity source", e))?
+                {
+                    candidates.push(source);
+                }
+            }
+            Ok(candidates)
         }
     })?;
     // Only an UNASKED question may be answered without consulting the store.

@@ -22,6 +22,8 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 pub struct CreateExecutionSpec {
     pub(crate) principal: Option<crate::execution::gates::cancellation::Actor>,
     pub(crate) recipe: Option<String>,
+    pub(crate) branch_target: Option<crate::models::BranchTarget>,
+    pub(crate) continuity: Option<crate::models::Continuity>,
     /// Who files it, for the resolution record.
     pub(crate) creator: crate::execution::recipe_resolution::ResolutionCreator,
     /// `overrides` exactly as written, for the resolution record.
@@ -238,8 +240,8 @@ pub async fn create_issue_in_project(
                 creator: spec.creator,
                 overrides_filed: spec.overrides_filed,
             },
-            None,
-            None,
+            spec.branch_target,
+            spec.continuity,
             spec.overrides,
             // The issue was created by this same call, so nothing owns its
             // attempt yet.

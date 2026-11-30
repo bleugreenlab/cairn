@@ -460,6 +460,24 @@ fn parse_create_execution_spec(
     Ok(Some(issues::CreateExecutionSpec {
         principal: None,
         recipe: str_field("recipe")?,
+        branch_target: str_field("branch")?
+            .map(|raw| {
+                raw.parse().map_err(|error| {
+                    build_failure(index, item, format!("payload.execution.branch: {error}"))
+                })
+            })
+            .transpose()?,
+        continuity: str_field("continuity")?
+            .map(|raw| {
+                raw.parse().map_err(|error| {
+                    build_failure(
+                        index,
+                        item,
+                        format!("payload.execution.continuity: {error}"),
+                    )
+                })
+            })
+            .transpose()?,
         creator: Default::default(),
         overrides_filed: obj.get("overrides").cloned(),
         overrides: super::executions::parse_launch_overrides(index, item, Some(value)).map_err(

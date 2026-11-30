@@ -115,12 +115,91 @@ pub(super) async fn dispatch(
                 item.payload.as_ref().and_then(|p| p.get("place")),
                 "payload.place",
             )?;
-            // Before adoption, resolution or any write, and on a preview too:
-            // the release predicate never starts an execution on a merged or
-            // closed issue, so accepting one would be a false `Queued`.
-            executions::refuse_filing_on_resolved_issue(orch, project, *number)
+            if let Some(original) = executions::resolved_filing(orch, project, *number)
+                .await
+                .map_err(|error| build_failure(index, item, error))?
+            {
+                let creator = crate::execution::recipe_resolution::ResolutionCreator::of_request(
+                    orch, request,
+                )
+                .await;
+                let mut filing = executions::resolve_filing(
+                    orch,
+                    project,
+                    *number,
+                    recipe,
+                    creator,
+                    item.payload
+                        .as_ref()
+                        .and_then(|p| p.get("overrides"))
+                        .cloned(),
+                )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
+                filing.principal =
+                    crate::execution::gates::cancellation::filing_actor(orch, request)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                executions::check_filing(
+                    orch,
+                    project,
+                    *number,
+                    &filing,
+                    overrides.as_ref(),
+                    branch_target,
+                    Some(original.continuity.clone()),
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                let title = format!("{} (continues {project}/{number})", original.title);
+                let description = format!("Continues cairn://p/{project}/{number}, which is {}. The original issue was not reopened.", original.resolution);
+                if dry_run {
+                    return Ok(Some(format!(
+                        "Would file successor issue \"{title}\" and its execution from {}. The original was not reopened.\n{}",
+                        original.start, filing.resolution.line()
+                    )));
+                }
+                let agent =
+                    crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                let (author, appearance) = agent
+                    .appearance(orch.services.clock.now())
+                    .map_err(|error| build_failure(index, item, error))?;
+                let authorship = crate::issues::crud::IssueAuthorship::new(author, appearance)
+                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                let outcome = crate::mcp::handlers::issues::create_issue_in_project(
+                    orch,
+                    project,
+                    title,
+                    Some(description),
+                    None,
+                    Some(crate::mcp::handlers::issues::CreateExecutionSpec {
+                        principal: filing.principal,
+                        recipe: Some(filing.resolution.recipe),
+                        creator: filing.creator,
+                        overrides_filed: filing.overrides_filed,
+                        overrides,
+                        after,
+                        branch_target,
+                        continuity: Some(original.continuity),
+                    }),
+                    original.parent,
+                    // A successor keeps the original's parent, not an inferred
+                    // parent from whoever happened to file the continuation.
+                    None,
+                    authorship,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
+                let adjustment = cairn_common::adjustment::Adjustment::new(
+                    "target",
+                    format!("cairn://p/{project}/{number}/executions"),
+                    format!("{}; starts from {}", outcome.uri, original.start),
+                    "the original issue is resolved and was not reopened",
+                );
+                return Ok(Some(format!("{adjustment}\n{}", outcome.summary)));
+            }
             // A same-project thread filing work on an issue that hangs from
             // nothing adopts it, so the issue's attention (its plan gates, its
             // reviews, its failure) reaches the thread that asked for it, and

@@ -1,9 +1,8 @@
-//! Filing an execution on a merged or closed issue is refused before anything
-//! is written, by the same resolved-issue clause the gate sweep's release
-//! predicate excludes by (`cairn_db::resolved_issue_sql!`). An execution held
-//! BEFORE its issue resolved is untouched: the census still reads it as
-//! `won't start`.
-//!
+//! Filing an execution on a merged or closed issue files it on a successor
+//! issue instead, decided by the same resolved-issue clause the gate sweep's
+//! release predicate excludes by (`cairn_db::resolved_issue_sql!`). The
+//! original is not reopened, and an execution held BEFORE it resolved is
+//! untouched: the census still reads it as `won't start`.
 use std::collections::BTreeSet;
 
 use serde_json::json;
@@ -22,7 +21,7 @@ async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
     };
     crate::resources::mutations::dispatch_resource_change(
         &env.orch,
-        &request(None),
+        &request(Some("run-coord")),
         0,
         &item,
         dry_run,
@@ -35,7 +34,8 @@ async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
 async fn resolve(env: &Env, number: i32, column: &str, status: &str) {
     env.db
         .execute_script(format!(
-            "UPDATE issues SET status = '{status}', {column} = 5 WHERE id = 'si{number}';"
+            "UPDATE issues SET status = '{status}', {column} = 5 WHERE id = 'si{number}';\
+             UPDATE projects SET next_issue_number = 1000 WHERE id = 'p';"
         ))
         .await
         .unwrap();
@@ -61,14 +61,14 @@ async fn written(env: &Env, number: i32) -> (i64, i64, i64) {
     )
 }
 
-/// The defect: on main both filings were accepted and answered `Queued`. Now
-/// each is refused, preview and filing alike, naming the resolution, the
-/// continuity route and the old head, and nothing is written.
+/// Each filing on a resolved issue, preview and filing alike, names a successor
+/// that starts from the original's newest head (closed) or the base (merged),
+/// and writes nothing on the original. An unknown issue is not redirected.
 #[tokio::test]
-async fn filing_on_a_merged_or_closed_issue_is_refused_and_writes_nothing() {
+async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
     for (column, resolution) in [("closed_at", "closed"), ("merged_at", "merged")] {
         let env = env(&format!("file-on-{resolution}.db")).await;
-        // An issue whose first execution minted a branch, and one with none.
+        // An issue whose first execution minted a branch.
         add_issue(&env, 310, None).await;
         env.db.execute_script("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('se310','recipe','si310','p','complete',1,1); INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at) VALUES('sj310','se310','si310','p','builder','complete',1,1);").await.unwrap();
         env.db
@@ -78,50 +78,37 @@ async fn filing_on_a_merged_or_closed_issue_is_refused_and_writes_nothing() {
             )
             .await
             .unwrap();
-        add_issue(&env, 311, None).await;
         resolve(&env, 310, column, resolution).await;
-        resolve(&env, 311, column, resolution).await;
 
-        for (number, head) in [
-            (
-                310,
-                "Start from its head: branch `agent/prj-310-builder-0` (node \
-                 cairn://p/prj/310/1/builder).",
-            ),
-            (311, "Start from its head: <node URI, branch or commit>."),
-        ] {
-            let before = written(&env, number).await;
+        let start = match resolution {
+            "closed" => "head of `agent/prj-310-builder-0` (cairn://p/prj/310/1/builder)",
+            _ => "the base branch",
+        };
+        for (number, start) in [(310, start), (999, "Issue prj/999 not found")] {
+            let (filed, before) = (number == 310, written(&env, number).await);
             for dry_run in [true, false] {
-                let refusal = file(&env, number, dry_run)
-                    .await
-                    .expect_err("a filing on a resolved issue is refused");
-                assert!(
-                    refusal.starts_with(&format!(
-                        "prj/{number} is {resolution}: an execution filed on it would never start"
-                    )),
-                    "{refusal}"
-                );
-                assert!(
-                    refusal.contains("target:\"cairn://p/prj/issues\",mode:\"append\"")
-                        && refusal.contains("execution:true")
-                        && refusal.contains(&format!("Continues cairn://p/prj/{number}.")),
-                    "the route is a new issue: {refusal}"
-                );
-                assert!(refusal.contains(head), "names the old head: {refusal}");
-                assert!(refusal.ends_with("Nothing was filed."), "{refusal}");
-                assert_eq!(
-                    written(&env, number).await,
-                    before,
-                    "{resolution} {number} dry_run={dry_run}: no execution or gate row"
-                );
+                let reply = file(&env, number, dry_run).await;
+                assert_eq!(reply.is_ok(), filed, "{number}: {reply:?}");
+                let reply = reply.unwrap_or_else(|error| error);
+                let successor = match dry_run {
+                    true => "Would file successor issue \"Issue 310 (continues prj/310)\"",
+                    false => "Adjusted: `target` cairn://p/prj/310/executions \u{2192} cairn://p/prj/1000;",
+                };
+                assert!(!filed || reply.starts_with(successor), "{reply}");
+                assert!(reply.contains(start), "names where it starts: {reply}");
+                assert!(!filed || reply.contains("not reopened"), "{reply}");
+                // Nothing lands on the original; the successor's gate only when filed.
+                let gate = i64::from(filed && !dry_run);
+                let expected = (before.0, before.1, before.2 + gate);
+                assert_eq!(written(&env, number).await, expected, "{number} {dry_run}");
             }
         }
     }
 }
 
 /// Unchanged: an execution filed while its issue was open and held there
-/// reads `won't start` once the issue closes, and the next filing is refused
-/// rather than queued beside it.
+/// reads `won't start` once the issue closes, and the next filing goes to a
+/// successor rather than queueing beside it.
 #[tokio::test]
 async fn an_execution_held_before_its_issue_closed_still_reads_wont_start() {
     let env = env("held-then-closed.db").await;
@@ -153,12 +140,14 @@ async fn an_execution_held_before_its_issue_closed_still_reads_wont_start() {
     );
 
     let before = written(&env, 320).await;
-    assert!(file(&env, 320, false).await.is_err());
-    assert_eq!(written(&env, 320).await, before);
+    assert!(file(&env, 320, false)
+        .await
+        .is_ok_and(|r| r.starts_with("Adjusted:")));
+    assert_eq!(written(&env, 320).await, (before.0, before.1, before.2 + 1));
 }
 
 /// Filing and release read one clause, so they agree row for row: a gated,
-/// unreleased execution is held exactly when filing on its issue is allowed.
+/// unreleased execution is held exactly when filing stays on its issue.
 /// The status-only row shows both read the resolution timestamps, not
 /// `status`.
 #[tokio::test]
@@ -199,11 +188,10 @@ async fn filing_and_release_agree_on_which_issues_are_resolved() {
         .collect();
     let mut fileable = BTreeSet::new();
     for (number, _) in states {
-        if crate::mcp::handlers::executions::refuse_filing_on_resolved_issue(
-            &env.orch, "prj", number,
-        )
-        .await
-        .is_ok()
+        if crate::mcp::handlers::executions::resolved_filing(&env.orch, "prj", number)
+            .await
+            .unwrap()
+            .is_none()
         {
             fileable.insert(i64::from(number));
         }
@@ -211,6 +199,6 @@ async fn filing_and_release_agree_on_which_issues_are_resolved() {
     assert_eq!(held, BTreeSet::from([330, 334]));
     assert_eq!(
         fileable, held,
-        "filing allows exactly the issues release would start"
+        "filing stays on exactly the issues release would start"
     );
 }

@@ -67,6 +67,12 @@ pub enum MessageAuthor<'a> {
 const RESOLVED_ISSUE_MESSAGE: &str =
     "the issue is resolved, so no agent will read it; to have the work picked up, file a successor issue";
 
+fn successor_hint(project: &str, number: i32) -> String {
+    format!(
+        "To file and start the successor: write({{changes:[{{target:\"cairn://p/{project}/{number}/executions\",mode:\"append\",payload:{{}}}}]}})"
+    )
+}
+
 /// The reply to a message recorded on a resolved issue's log: what was done,
 /// and the call that files a successor whose agent would read it.
 fn resolved_issue_note(
@@ -83,7 +89,8 @@ fn resolved_issue_note(
         RESOLVED_ISSUE_MESSAGE,
     );
     format!(
-        "{recorded}\n{adjustment}\nTo file the successor: write({{changes:[{{target:\"cairn://p/{project}/issues\",mode:\"append\",payload:{{title:\"...\",description:\"Continues cairn://p/{project}/{number}. ...\"}}}}]}})"
+        "{recorded}\n{adjustment}\n{}",
+        successor_hint(&project, number)
     )
 }
 
@@ -381,6 +388,18 @@ pub async fn append_project_or_issue_message(
     issue_number: Option<i32>,
     content: &str,
 ) -> Result<String, String> {
+    append_project_or_issue_message_inner(orch, author, project_key, issue_number, content, true)
+        .await
+}
+
+async fn append_project_or_issue_message_inner(
+    orch: &Orchestrator,
+    author: MessageAuthor<'_>,
+    project_key: &str,
+    issue_number: Option<i32>,
+    content: &str,
+    report_resolved: bool,
+) -> Result<String, String> {
     if content.is_empty() {
         return Err("Message content cannot be empty".to_string());
     }
@@ -445,6 +464,9 @@ pub async fn append_project_or_issue_message(
     );
 
     if let (Some(number), Some((canonical_key, status))) = (issue_number, &resolved) {
+        if !report_resolved {
+            return Ok(success_message);
+        }
         return Ok(resolved_issue_note(
             &success_message,
             canonical_key,
@@ -985,12 +1007,13 @@ async fn record_on_issue_logs(
         if !recorded.contains(&issue) {
             recorded.push(issue);
             lines.push(
-                append_project_or_issue_message(
+                append_project_or_issue_message_inner(
                     orch,
                     MessageAuthor::Mcp(request),
                     issue.0,
                     Some(issue.1),
                     content,
+                    false,
                 )
                 .await
                 .map_err(|error| {
@@ -1000,6 +1023,7 @@ async fn record_on_issue_logs(
                     )
                 }),
             );
+            lines.push(Ok(successor_hint(issue.0, issue.1)));
         }
         lines.push(Ok(cairn_common::adjustment::Adjustment::new(
             log.location.clone(),

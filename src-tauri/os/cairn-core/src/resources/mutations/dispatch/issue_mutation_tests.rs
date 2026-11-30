@@ -120,7 +120,7 @@ async fn a_message_to_a_merged_issue_is_recorded_and_says_nobody_will_read_it() 
         summary.contains("Appended message to issue channel")
             && summary.contains("(merged)")
             && summary.contains("no agent will read it")
-            && summary.contains("cairn://p/cairn/issues"),
+            && summary.contains(&format!("cairn://p/cairn/{number}/executions")),
         "{summary}"
     );
     let stored = orch
@@ -162,7 +162,8 @@ async fn a_direct_message_to_a_merged_issues_agent_lands_on_the_issue_log() {
     .unwrap();
     let summary = format!("{summary:?}");
     assert!(
-        summary.contains("its issue's message log") && summary.contains("no agent will read it"),
+        summary.contains("its issue's message log")
+            && summary.contains(&format!("cairn://p/cairn/{number}/executions")),
         "{summary}"
     );
 }

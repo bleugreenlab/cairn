@@ -1,5 +1,7 @@
 //! Execution-layer continuity: what a successor execution does with committed
-//! work earlier executions on the same issue left on their branches.
+//! work earlier executions left on their branches. Automatic continuity stays
+//! within an issue; an explicit node URI can select another issue in the same
+//! project, using the same head resolution and adoption policy.
 //!
 //! An execution is not the only attempt an issue gets. When one dies for a
 //! reason that has nothing to do with its work — a provider fault, a wedged
@@ -181,7 +183,7 @@ impl Continuation {
             } => {
                 let mut out = format!(
                     "Refusing to start: `continuity: \"{coordinate}\"` names no adoptable committed \
-                     head on this issue.\n"
+                     head among the continuity sources.\n"
                 );
                 if candidates.is_empty() {
                     out.push_str(
@@ -224,7 +226,7 @@ impl Continuation {
             Continuation::NotApplicable => return None,
             Continuation::Fresh { prior } if prior.is_empty() => return None,
             Continuation::Fresh { prior } => (
-                "Earlier executions of this issue left branches, but none of them holds work to \
+                "Prior continuity sources left branches, but none of them holds work to \
                  carry into yours, so your branch starts at the base. Each is listed below with \
                  the reason."
                     .to_string(),
@@ -259,7 +261,7 @@ impl Continuation {
             Continuation::Undecided { .. } | Continuation::Unresolved { .. } => return None,
         };
 
-        let mut out = String::from("## Prior executions of this issue\n\n");
+        let mut out = String::from("## Prior work and continuity sources\n\n");
         out.push_str(&lead);
         out.push_str("\n\n");
         let adopted_job = match self {
@@ -314,7 +316,7 @@ pub fn decide(
     let candidates: Vec<PriorWork> = candidates
         .into_iter()
         .map(|mut work| {
-            if work.disposition == Disposition::Reachable && descends(base, &work.head) {
+            if descends(base, &work.head) {
                 work.disposition = Disposition::Landed;
             }
             work
@@ -328,14 +330,14 @@ pub fn decide(
 
     // An explicit coordinate may reach past a `Rejected` or `Superseded`
     // classification: both of those record somebody's earlier decision, and this
-    // is somebody deciding now. It may NOT name a head the base already contains
-    // — that would start the successor behind its own base, which is never what
-    // anyone means.
+    // is somebody deciding now. A head already contained in the base needs no
+    // adoption: the successor starts at the base rather than moving behind it.
     if let Continuity::From(coordinate) = mode {
-        let named = candidates
-            .iter()
-            .find(|work| work.disposition != Disposition::Landed && work.named_by(coordinate));
+        let named = candidates.iter().find(|work| work.named_by(coordinate));
         return match named {
+            Some(work) if work.disposition == Disposition::Landed => {
+                Continuation::Fresh { prior: candidates }
+            }
             Some(work) => Continuation::Adopt {
                 adopted: work.clone(),
                 prior: candidates.clone(),
@@ -593,6 +595,88 @@ pub async fn prior_branch_bearing_jobs(
     .await
 }
 
+/// Add only the explicitly named node from another issue in the same project.
+/// Automatic history and supersession remain local to the successor's issue;
+/// execution sequence numbers from different issues are not comparable.
+pub async fn explicit_cross_issue_job(
+    db: &LocalDb,
+    issue_id: &str,
+    coordinate: &str,
+) -> DbResult<Option<PriorCandidate>> {
+    let (project, number, exec_seq, node_id, by_branch) =
+        match cairn_uri::parse_uri(coordinate.trim()) {
+            Some(cairn_uri::CairnResource::Node {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            }) => (project, number, exec_seq, node_id, false),
+            None if !coordinate.trim().starts_with("cairn:") => {
+                (String::new(), 0, 0, String::new(), true)
+            }
+            _ => return Ok(None),
+        };
+    let issue_id = issue_id.to_string();
+    let coordinate = coordinate.trim().to_string();
+    db.read(move |conn| {
+        let (issue_id, project, node_id, coordinate) = (
+            issue_id.clone(),
+            project.clone(),
+            node_id.clone(),
+            coordinate.clone(),
+        );
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT j.id, j.branch,
+                        (SELECT mr.status FROM merge_requests mr
+                         WHERE mr.source_branch = j.branch
+                         ORDER BY mr.updated_at DESC LIMIT 1)
+                 FROM jobs j
+                 JOIN executions e ON e.id = j.execution_id
+                 JOIN issues source ON source.id = j.issue_id
+                 JOIN projects p ON p.id = source.project_id
+                 JOIN issues target ON target.project_id = p.id
+                 WHERE target.id = ?1 AND source.id != target.id
+                   AND e.issue_id = source.id
+                   AND ((?6 = 0 AND lower(p.key) = ?2 AND source.number = ?3
+                         AND e.seq = ?4 AND j.uri_segment = ?5)
+                        OR (?6 = 1 AND j.branch = ?7))
+                   AND j.parent_job_id IS NULL
+                   AND j.branch IS NOT NULL AND j.branch != ''
+                 LIMIT 2",
+                    params![
+                        issue_id,
+                        project,
+                        number,
+                        exec_seq,
+                        node_id,
+                        by_branch as i64,
+                        coordinate.as_str()
+                    ],
+                )
+                .await?;
+            let candidate = match rows.next().await? {
+                Some(row) => Some(PriorCandidate {
+                    job_id: row.text(0)?,
+                    node_uri: (!by_branch).then_some(coordinate),
+                    branch: row.text(1)?,
+                    rejected: row.opt_text(2)?.as_deref() == Some("closed"),
+                    superseded: false,
+                }),
+                None => None,
+            };
+            // A legacy branch coordinate must name exactly one minting job.
+            Ok(if rows.next().await?.is_some() {
+                None
+            } else {
+                candidate
+            })
+        })
+    })
+    .await
+}
+
 /// Ask the store where each candidate's branch actually is, dropping the ones it
 /// can no longer produce.
 ///
@@ -727,8 +811,8 @@ mod tests {
     }
 
     /// Naming a coordinate is somebody deciding NOW, so it reaches past an
-    /// earlier classification. It still cannot name a head the base contains,
-    /// which would start the successor behind its own base.
+    /// earlier classification. A head the base contains instead starts fresh at
+    /// the base, preserving the inherited commits without moving backwards.
     #[test]
     fn an_explicit_coordinate_overrides_a_prior_classification_but_not_the_base() {
         for disposition in [Disposition::Superseded, Disposition::Rejected] {
@@ -754,8 +838,8 @@ mod tests {
             ancestry(&[("base", "landed")]),
         );
         assert!(
-            outcome.refusal().is_some(),
-            "a head the base already contains is never a start point"
+            matches!(outcome, Continuation::Fresh { .. }),
+            "a landed explicit source starts at the base rather than behind it"
         );
     }
 }
