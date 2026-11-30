@@ -601,27 +601,29 @@ async fn share_skill_prompts(db: &LocalDb) -> Res<Json> {
     let (mut before, mut after) = (0u64, 0u64);
     let (mut read_ms, mut write_ms, mut fold_ms) = (Vec::new(), Vec::new(), Vec::new());
     let mut log_peak = db.logical_log_bytes();
-    while !completed {
-        let (page, next) = share_page(db, cursor).await.map_err(|e| e.to_string())?;
-        pages += 1;
-        rows += page.rows_read;
-        rewritten += page.rewritten;
-        contended += page.contended;
-        before += page.bytes_before;
-        after += page.bytes_after;
-        read_ms.push(page.read.as_millis() as u64);
-        write_ms.push(page.write.as_millis() as u64);
-        cursor = next;
-        log_peak = log_peak.max(db.logical_log_bytes());
-        if page.done {
-            break;
-        }
-        if db.logical_log_bytes() >= FOLD_AT_LOG_BYTES {
-            let folding = Instant::now();
-            db.checkpoint(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
-                .await
-                .map_err(|e| e.to_string())?;
-            fold_ms.push(folding.elapsed().as_millis() as u64);
+    if !completed {
+        loop {
+            let (page, next) = share_page(db, cursor).await.map_err(|e| e.to_string())?;
+            pages += 1;
+            rows += page.rows_read;
+            rewritten += page.rewritten;
+            contended += page.contended;
+            before += page.bytes_before;
+            after += page.bytes_after;
+            read_ms.push(page.read.as_millis() as u64);
+            write_ms.push(page.write.as_millis() as u64);
+            cursor = next;
+            log_peak = log_peak.max(db.logical_log_bytes());
+            if page.done {
+                break;
+            }
+            if db.logical_log_bytes() >= FOLD_AT_LOG_BYTES {
+                let folding = Instant::now();
+                db.checkpoint(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                fold_ms.push(folding.elapsed().as_millis() as u64);
+            }
         }
     }
     let wall_s = started.elapsed().as_secs_f64();
