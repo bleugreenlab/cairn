@@ -2117,6 +2117,33 @@ edges: []
         }
     }
 
+    /// The recipe-authoring skill teaches by one complete example; agents copy
+    /// it verbatim, so it must stay a recipe this parser accepts, ending on a
+    /// report artifact with no PR node.
+    #[test]
+    fn recipe_authoring_skill_example_parses_and_ends_on_a_report() {
+        let skill = include_str!("../../../packs/core/skills/recipe-authoring/SKILL.md");
+        let yaml = skill
+            .split("```yaml\n")
+            .map(|block| block.split("```").next().unwrap_or_default())
+            .find(|block| block.starts_with("cairnVersion:"))
+            .expect("the skill carries a complete recipe example");
+        let parsed = RecipeFile::from_yaml(yaml).expect("the example parses");
+        let validation = parsed.validate();
+        assert!(validation.valid, "{:?}", validation.errors);
+        assert!(parsed
+            .nodes
+            .iter()
+            .all(|node| node.node_type != RecipeNodeType::Pr));
+        let report = parsed
+            .nodes
+            .iter()
+            .find(|node| node.node_type == RecipeNodeType::Artifact)
+            .and_then(|node| node.config.as_ref())
+            .and_then(|config| config.artifact_type.as_deref());
+        assert_eq!(report, Some("report"));
+    }
+
     #[test]
     fn instruction_edge_to_non_agent_fails_validation() {
         // An Instruction node wired to a non-agent target (here a PR node) drops

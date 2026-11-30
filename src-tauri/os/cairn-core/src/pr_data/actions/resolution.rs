@@ -648,7 +648,7 @@ pub async fn provenance_links(
                 (id,),
                 |row| {
                     Ok(format!(
-                        "cairn://p/{}/{}/{}",
+                        "cairn://p/{}/{}/executions/{}",
                         row.text(0)?,
                         row.i64(1)?,
                         row.i64(2)?
@@ -3933,7 +3933,7 @@ mod tests {
             &attribution,
             &ProvenanceLinks {
                 checks: Some("cairn://p/proj/3/1/builder/checks".to_string()),
-                execution: Some("cairn://p/proj/3/1".to_string()),
+                execution: Some("cairn://p/proj/3/executions/1".to_string()),
             },
         );
 
@@ -3963,7 +3963,7 @@ mod tests {
         );
         assert!(rendered.contains("| rust-lint | pending, no verdict | `feedfacecafe` |"));
         assert!(rendered.contains(
-            "The rest: lane detail: cairn://p/proj/3/1/builder/checks; execution: cairn://p/proj/3/1."
+            "The rest: lane detail: cairn://p/proj/3/1/builder/checks; execution: cairn://p/proj/3/executions/1."
         ));
         assert!(!rendered.contains('{'), "no JSON in the block: {rendered}");
         assert!(rendered.ends_with("</details>\n"));

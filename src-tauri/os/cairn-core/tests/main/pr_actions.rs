@@ -984,7 +984,7 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
         "{provenance}"
     );
     assert!(
-        provenance.contains("execution: cairn://p/gh/1/1"),
+        provenance.contains("execution: cairn://p/gh/1/executions/1"),
         "{provenance}"
     );
     assert!(!provenance.contains("Lane snapshot"), "{provenance}");
