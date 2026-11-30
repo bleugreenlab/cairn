@@ -1581,6 +1581,60 @@ mod tests {
         .is_ok());
     }
 
+    #[tokio::test]
+    async fn live_targets_read_external_git_targets_at_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repository");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::env::git()
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "--initial-branch=main"]);
+        std::fs::create_dir(repo.join(".cairn")).unwrap();
+        let config = repo.join(".cairn/config.yaml");
+        std::fs::write(
+            &config,
+            "publish:\n  liveTargets:\n    - x86_64-unknown-linux-gnu\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "config",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        // The publication must read the pinned commit, not the working copy.
+        std::fs::write(&config, "publish:\n  liveTargets: []\n").unwrap();
+        let store = dir.path().join("store");
+        let backend = store.join(".jj/repo/store");
+        std::fs::create_dir_all(&backend).unwrap();
+        for target in [
+            repo.join(".git"),
+            std::path::PathBuf::from("../../../../repository/.git"),
+        ] {
+            std::fs::write(backend.join("git_target"), target.to_str().unwrap()).unwrap();
+            assert_eq!(
+                live_targets_at(&store, &commit).await.unwrap(),
+                ["x86_64-unknown-linux-gnu"]
+            );
+        }
+    }
+
     mod actor {
         use super::super::*;
         use cairn_common::executor_protocol::{

@@ -900,6 +900,25 @@ fn objects_dir(repo_path: &Path) -> Result<PathBuf, String> {
     if bare.is_dir() {
         return Ok(bare);
     }
+    let git_target = repo_path.join(".jj/repo/store/git_target");
+    match std::fs::read_to_string(&git_target) {
+        Ok(target) => {
+            let objects = git_target
+                .parent()
+                .expect("git_target has a parent")
+                .join(target.trim())
+                .join("objects");
+            if objects.is_dir() {
+                return Ok(objects);
+            }
+            return Err(format!(
+                "no git object database found at {}",
+                objects.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("reading {}: {error}", git_target.display())),
+    }
     Err(format!(
         "no git object database found under {}",
         repo_path.display()
