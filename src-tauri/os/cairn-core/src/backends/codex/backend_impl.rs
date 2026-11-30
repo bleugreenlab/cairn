@@ -52,7 +52,7 @@ impl Drop for UnclaimedServer {
 
 use super::super::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
-    CompletionShape, ResolvedTools, SessionConfig,
+    CompletionShape, SessionConfig,
 };
 use cairn_models::types::catalog::{
     DiscoveredModel, OptionChoice, OptionKind, ProviderOptionDescriptor, ProviderOptionKey,
@@ -240,30 +240,6 @@ impl AgentBackend for CodexBackend {
                 default: None,
             },
         ]
-    }
-
-    fn resolve_tools(&self, agent_tools: &[String], _agent_disallowed: &[String]) -> ResolvedTools {
-        use crate::agent_process::toolkits;
-
-        // Resolve agent tool names to the Cairn allow-list (same canonical
-        // resolution as Claude).
-        let mut allowed = toolkits::resolve_tools(agent_tools);
-
-        // Temporary permissions floor: the three core verbs are always allowed
-        // for every agent (CAIRN-1172).
-        toolkits::ensure_core_verbs(&mut allowed);
-
-        // The retired `mcp__cairn__return` tool is no longer injected: returning
-        // is `write cairn:~/return` (CAIRN-2505). No MCP handler dispatched it.
-
-        // Codex ignores `--disallowedTools` — tool access is governed by its own
-        // MCP/approval config. Native-off is enforced by simply not allowing
-        // native tools (resolve_tools already drops them), so the disallow list
-        // stays empty.
-        ResolvedTools {
-            allowed,
-            disallowed: vec![],
-        }
     }
 
     /// A Codex thread that carries Cairn's server keeps its native shell and

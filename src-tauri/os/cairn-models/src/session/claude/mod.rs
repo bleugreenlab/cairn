@@ -176,8 +176,6 @@ impl ClaudeCli {
             model: spec.model.clone(),
             session_start: spec.start.clone(),
             effort: spec.effort.clone(),
-            allowed_tools: claude.allowed_tools.clone(),
-            disallowed_tools: claude.disallowed_tools.clone(),
             system_prompt_file: system_prompt.map(Into::into),
             settings_path: settings.map(Into::into),
             bidirectional,
@@ -506,8 +504,6 @@ mod tests {
                     contents: "work".to_string(),
                 },
                 hook_settings: None,
-                allowed_tools: vec!["mcp__cairn__read".to_string()],
-                disallowed_tools: vec![],
                 mode: ClaudeMode::Interactive,
             }),
         };
@@ -520,6 +516,10 @@ mod tests {
                 .map(|index| config.args[index + 1].clone())
         };
         assert_eq!(value("--tools").as_deref(), Some(""));
+        assert_eq!(
+            value("--allowedTools").as_deref(),
+            Some("mcp__cairn__read,mcp__cairn__write,mcp__cairn__run")
+        );
         assert_eq!(value("--disallowedTools"), None);
         assert!(!config
             .args
@@ -559,8 +559,6 @@ mod tests {
                     contents: "answer".to_string(),
                 },
                 hook_settings: None,
-                allowed_tools: vec![],
-                disallowed_tools: vec![],
                 mode: ClaudeMode::OneShot {
                     prompt: "hello".to_string(),
                 },
@@ -632,8 +630,6 @@ mod tests {
             provider: ProviderSpec::Claude(crate::interface::session::ClaudeSpec {
                 system_prompt: claude.system_prompt.clone(),
                 hook_settings: claude.hook_settings.clone(),
-                allowed_tools: claude.allowed_tools.clone(),
-                disallowed_tools: claude.disallowed_tools.clone(),
                 mode: claude.mode.clone(),
             }),
         }
@@ -704,8 +700,6 @@ mod tests {
                     contents: "answer".to_string(),
                 },
                 hook_settings: None,
-                allowed_tools: vec![],
-                disallowed_tools: vec![],
                 mode: ClaudeMode::OneShot {
                     prompt: "x".repeat(300_000),
                 },
@@ -838,8 +832,6 @@ mod tests {
                     contents: "answer".to_string(),
                 },
                 hook_settings: None,
-                allowed_tools: vec![],
-                disallowed_tools: vec![],
                 mode: ClaudeMode::Interactive,
             }),
         }

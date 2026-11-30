@@ -25,13 +25,11 @@ fn file_agent_to_config(
         name: agent.name,
         description: agent.description,
         prompt: agent.prompt,
-        tools: agent.tools,
         models: agent.models,
         workspace_id,
         project_id,
         created_at: now,
         updated_at: now,
-        disallowed_tools: agent.disallowed_tools,
         skills: agent.skills,
         fence: agent.fence,
         icon: agent.icon,
@@ -137,7 +135,6 @@ impl ConfigResource for AgentResource {
             name: input.name,
             description: input.description,
             prompt: input.prompt,
-            tools: input.tools,
             models: input.models,
             fence: input.fence.or_else(|| {
                 Some(crate::models::Fence::from_legacy(
@@ -145,7 +142,6 @@ impl ConfigResource for AgentResource {
                     input.on_escape,
                 ))
             }),
-            disallowed_tools: input.disallowed_tools,
             skills: input.skills,
             hooks: None,
             icon: input.icon,
@@ -189,10 +185,8 @@ impl ConfigResource for AgentResource {
                 .description
                 .unwrap_or_else(|| existing.description.clone()),
             prompt: input.prompt.unwrap_or_else(|| existing.prompt.clone()),
-            tools: input.tools.unwrap_or_else(|| existing.tools.clone()),
             models: input.models.unwrap_or_else(|| existing.models.clone()),
             fence: merge_optional(&existing.fence, &input.fence),
-            disallowed_tools: merge_optional(&existing.disallowed_tools, &input.disallowed_tools),
             skills: merge_optional(&existing.skills, &input.skills),
             hooks: existing.hooks.clone(),
             icon: merge_optional(&existing.icon, &input.icon),
@@ -241,10 +235,8 @@ impl ConfigResource for AgentResource {
             name: source.name.clone(),
             description: source.description.clone(),
             prompt: source.prompt.clone(),
-            tools: source.tools.clone(),
             models: source.models.clone(),
             fence: source.fence,
-            disallowed_tools: source.disallowed_tools.clone(),
             skills: source.skills.clone(),
             hooks: source.hooks.clone(),
             icon: source.icon.clone(),
@@ -414,10 +406,10 @@ mod tests {
         );
     }
 
-    /// An agent the Settings form writes (empty tools) round-trips: it lists
-    /// normally and never appears as invalid.
+    /// An agent the Settings form writes round-trips: it lists normally and
+    /// never appears as invalid.
     #[tokio::test]
-    async fn ui_created_empty_tools_agent_lists_without_invalid() {
+    async fn ui_created_agent_lists_without_invalid() {
         use crate::models::CreateAgentConfig;
 
         let config_dir = tempfile::tempdir().unwrap();
@@ -429,11 +421,9 @@ mod tests {
             name: "My Agent".to_string(),
             description: "desc".to_string(),
             prompt: "prompt".to_string(),
-            tools: vec![],
             models: vec![cairn_config::allotment::AllotmentEntry::Pool("xl".into())],
             workspace_id: Some("default".to_string()),
             project_id: None,
-            disallowed_tools: None,
             skills: None,
             fence: None,
             on_escape: None,
@@ -445,15 +435,14 @@ mod tests {
         let valid = orch.list_agent_configs(None, None).unwrap();
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].id, "my-agent");
-        assert!(valid[0].tools.is_empty());
 
         let invalid = orch.list_invalid_configs(None, None, None).unwrap();
         assert!(invalid.is_empty(), "UI-created agent must not be invalid");
     }
 
     /// The editor's exact save payload for a pin-only change: every field the
-    /// form round-trips (trimmed prompt, explicit default fence, unchanged
-    /// tools) plus the one key the user touched.
+    /// form round-trips (trimmed prompt, explicit default fence) plus the one
+    /// key the user touched.
     fn editor_pin_update(
         agent: &crate::models::AgentConfig,
         models: &str,
@@ -463,11 +452,9 @@ mod tests {
             name: Some(agent.name.clone()),
             description: Some(agent.description.trim().to_string()),
             prompt: Some(agent.prompt.trim().to_string()),
-            tools: Some(agent.tools.clone()),
             models: Some(vec![
                 cairn_config::allotment::AllotmentEntry::parse(models).unwrap()
             ]),
-            disallowed_tools: None,
             skills: None,
             workspace_id: Some(Some("default".to_string())),
             project_id: Some(None),

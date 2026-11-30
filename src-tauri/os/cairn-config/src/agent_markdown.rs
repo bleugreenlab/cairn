@@ -7,7 +7,12 @@ use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
 use crate::models::{Fence, LegacyOnEscape, LegacySandbox};
 use serde::{Deserialize, Serialize};
 
-/// Agent frontmatter from markdown files (Claude Code compatible)
+/// Agent frontmatter from markdown files (Claude Code compatible).
+///
+/// Unknown keys are ignored rather than refused. That is how the retired
+/// `tools` and `disallowedTools` keys still load: every agent is granted the
+/// three Cairn verbs and nothing else is grantable, but files imported from
+/// Claude Code plugins and older workspace files still carry them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFrontmatter {
@@ -15,15 +20,6 @@ pub struct AgentFrontmatter {
     id: Option<String>,
     name: String,
     description: String,
-    /// Comma-separated list of tools (Claude Code format) or YAML array.
-    ///
-    /// Optional. A missing or empty `tools` field means "the default surface":
-    /// the three core verbs (`read`/`write`/`run`) are always ensured at runtime
-    /// via `ensure_core_verbs`, so an empty list is a valid, runnable agent. The
-    /// UI agent form has no tools editor and legitimately writes empty tools, so
-    /// the loader must accept what the form writes rather than reject it.
-    #[serde(default, deserialize_with = "deserialize_tools")]
-    tools: String,
     /// The pools and `provider/model` pairs this agent selects within.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     models: Option<Vec<String>>,
@@ -48,9 +44,6 @@ pub struct AgentFrontmatter {
     on_escape: Option<LegacyOnEscape>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hooks: Option<serde_json::Value>,
-    /// Tools to disallow (added to blocked list)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    disallowed_tools: Option<Vec<String>>,
     /// Skills to inject into the prompt
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Vec<String>>,
@@ -66,52 +59,6 @@ pub struct AgentFrontmatter {
     seed_eras: Option<i32>,
 }
 
-/// Custom deserializer that handles both comma-separated string and YAML array
-fn deserialize_tools<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de;
-
-    struct ToolsVisitor;
-
-    impl<'de> de::Visitor<'de> for ToolsVisitor {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a comma-separated string or array of strings")
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<String, E>
-        where
-            E: de::Error,
-        {
-            Ok(value.to_string())
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<String, A::Error>
-        where
-            A: de::SeqAccess<'de>,
-        {
-            let mut tools = Vec::new();
-            while let Some(tool) = seq.next_element::<String>()? {
-                tools.push(tool);
-            }
-            Ok(tools.join(", "))
-        }
-
-        // YAML null (`tools:` with no value) and absent fields resolve to the
-        // empty list — a valid "default surface" agent, not a parse error.
-        fn visit_unit<E>(self) -> Result<String, E>
-        where
-            E: de::Error,
-        {
-            Ok(String::new())
-        }
-    }
-    deserializer.deserialize_any(ToolsVisitor)
-}
-
 /// Parsed agent with inference metadata
 #[derive(Debug, Clone)]
 pub struct ParsedAgent {
@@ -120,12 +67,10 @@ pub struct ParsedAgent {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    pub tools: Vec<String>,
     /// Empty when the file names no `models`: the workspace default applies.
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
     pub hooks: Option<serde_json::Value>,
-    pub disallowed_tools: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
     pub icon: Option<String>,
     pub bundles: Vec<String>,
@@ -152,15 +97,12 @@ fn slugify(name: &str) -> String {
 /// ---
 /// name: Agent Name
 /// description: Description
-/// tools: Read, Grep, Glob
 /// models: [md]
 /// onEscape: allow
 /// ---
 ///
 /// # Agent prompt content in markdown
 /// ```
-///
-/// Also supports legacy Cairn format with YAML array tools.
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
     let (frontmatter_str, prompt) = crate::markdown_frontmatter::split_yaml_frontmatter(content)?;
 
@@ -190,17 +132,6 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         None => Vec::new(),
     };
 
-    // Parse tools from comma-separated string. An empty list is valid: it means
-    // "the default surface" (the three core verbs are ensured at runtime). The UI
-    // agent form has no tools editor and writes empty tools, so rejecting empty
-    // here is exactly the save/load asymmetry that makes new agents invisible.
-    let tools: Vec<String> = frontmatter
-        .tools
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
     // Generate ID if not provided
     let (id, id_generated) = if let Some(id) = frontmatter.id {
         if id.is_empty() {
@@ -224,11 +155,9 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         name: frontmatter.name,
         description: frontmatter.description,
         prompt,
-        tools,
         models,
         fence,
         hooks: frontmatter.hooks,
-        disallowed_tools: frontmatter.disallowed_tools,
         skills: frontmatter.skills,
         icon: frontmatter.icon,
         bundles: frontmatter.bundles,
@@ -243,11 +172,9 @@ pub struct AgentExportData<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub description: &'a str,
-    pub tools: &'a [String],
     pub models: &'a [AllotmentEntry],
     pub prompt: &'a str,
     pub fence: Option<Fence>,
-    pub disallowed_tools: Option<&'a [String]>,
     pub skills: Option<&'a [String]>,
     pub hooks: Option<&'a serde_json::Value>,
     /// Optional lucide icon name; an `icon:` line is emitted only when set.
@@ -263,11 +190,9 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         id: _,
         name,
         description,
-        tools,
         models,
         prompt,
         fence,
-        disallowed_tools,
         skills,
         hooks,
         icon,
@@ -277,14 +202,6 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
     } = data;
 
     let mut frontmatter = format!("---\nname: {}\ndescription: {}\n", name, description);
-
-    // Only emit a `tools:` line when there are tools. An empty value serializes
-    // to YAML null, which the loader would otherwise have to special-case;
-    // omitting the line keeps the file clean and round-trips through the
-    // optional, defaulted `tools` field.
-    if !tools.is_empty() {
-        frontmatter.push_str(&format!("tools: {}\n", tools.join(", ")));
-    }
 
     if !bundles.is_empty() {
         frontmatter.push_str(&format!("bundles: [{}]\n", bundles.join(", ")));
@@ -312,16 +229,6 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         if f != Fence::Ask {
             let val = serde_json::to_string(&f).unwrap_or_default();
             frontmatter.push_str(&format!("fence: {}\n", val.trim_matches('"')));
-        }
-    }
-
-    // Export disallowedTools if present
-    if let Some(disallowed) = disallowed_tools {
-        if !disallowed.is_empty() {
-            frontmatter.push_str("disallowedTools:\n");
-            for tool in disallowed {
-                frontmatter.push_str(&format!("  - {}\n", tool));
-            }
         }
     }
 
@@ -365,16 +272,14 @@ mod tests {
     use super::*;
 
     /// An export with every optional field unset, for tests to override.
-    fn export<'a>(name: &'a str, tools: &'a [String], prompt: &'a str) -> AgentExportData<'a> {
+    fn export<'a>(name: &'a str, prompt: &'a str) -> AgentExportData<'a> {
         AgentExportData {
             id: "agent",
             name,
             description: "desc",
-            tools,
             models: &[],
             prompt,
             fence: None,
-            disallowed_tools: None,
             skills: None,
             hooks: None,
             icon: None,
@@ -395,11 +300,10 @@ mod tests {
         ];
         let markdown = agent_to_markdown(AgentExportData {
             models: &models,
-            ..export("My Agent", &[], "prompt")
+            ..export("My Agent", "prompt")
         });
         let parsed = parse_agent_markdown(&markdown).expect("empty-tools agent must reload");
         assert_eq!(parsed.name, "My Agent");
-        assert!(parsed.tools.is_empty());
         assert_eq!(parsed.models, models);
     }
 
@@ -411,7 +315,6 @@ mod tests {
             "---\nname: Legacy\ndescription: legacy agent\ntools: \nmodels: [md]\n---\n\nprompt";
         let parsed = parse_agent_markdown(content).expect("null tools must parse");
         assert_eq!(parsed.name, "Legacy");
-        assert!(parsed.tools.is_empty());
     }
 
     #[test]
@@ -419,7 +322,6 @@ mod tests {
         let content = "---\r\nname: Windows Agent\r\ndescription: A bundled agent with CRLF line endings\r\ntools: Read, Grep\r\n---\r\n\r\nPrompt";
         let parsed = parse_agent_markdown(content).expect("CRLF frontmatter must parse");
         assert_eq!(parsed.name, "Windows Agent");
-        assert_eq!(parsed.tools, vec!["Read", "Grep"]);
         assert_eq!(parsed.prompt, "Prompt");
     }
 
@@ -466,7 +368,6 @@ This is the agent's system prompt.
         assert_eq!(agent.name, "Test Agent");
         assert_eq!(agent.id, "test-agent");
         assert!(agent.id_generated);
-        assert_eq!(agent.tools.len(), 3);
         assert_eq!(
             agent.models,
             vec![
@@ -499,7 +400,6 @@ This is the agent's system prompt.
         assert_eq!(agent.id, "test-agent");
         assert!(!agent.id_generated);
         assert_eq!(agent.name, "Test Agent");
-        assert_eq!(agent.tools.len(), 2);
     }
 
     #[test]
@@ -514,20 +414,16 @@ This is the agent's system prompt.
     }
 
     #[test]
-    fn test_agent_to_markdown_with_disallowed_tools_and_skills() {
-        let tools = vec!["Read".to_string(), "Task".to_string()];
-        let disallowed = vec!["Bash".to_string(), "WebFetch".to_string()];
+    fn test_agent_to_markdown_with_skills() {
         let skills = vec!["api-conventions".to_string(), "error-handling".to_string()];
         let markdown = agent_to_markdown(AgentExportData {
             description: "Creates plans",
             fence: Some(Fence::Allow),
-            disallowed_tools: Some(&disallowed),
             skills: Some(&skills),
-            ..export("Planner", &tools, "Plan stuff.")
+            ..export("Planner", "Plan stuff.")
         });
 
-        assert!(markdown.contains("disallowedTools:"));
-        assert!(markdown.contains("  - Bash"));
+        assert!(!markdown.contains("ools"), "{markdown}");
         assert!(markdown.contains("skills:"));
         assert!(markdown.contains("  - api-conventions"));
         assert!(markdown.contains("fence: allow"));
@@ -550,25 +446,27 @@ Prompt
         assert_eq!(agent.fence, Some(Fence::Allow));
     }
 
+    /// Files imported from Claude Code plugins and older workspace files still
+    /// carry `tools` and `disallowedTools`. Every agent gets the three Cairn
+    /// verbs and nothing else is grantable, so both keys load and are ignored,
+    /// in either the comma-separated or the YAML-list form, and a re-export
+    /// drops them.
     #[test]
-    fn test_disallowed_tools_parsing() {
-        let content = r#"---
-name: Planner
-description: Creates plans
-tools: Read, Task
-disallowedTools:
-  - Bash
-  - WebFetch
----
-
-Plan stuff.
-"#;
-
-        let agent = parse_agent_markdown(content).unwrap();
-        assert_eq!(
-            agent.disallowed_tools,
-            Some(vec!["Bash".to_string(), "WebFetch".to_string()])
-        );
+    fn retired_tool_list_keys_are_ignored() {
+        for keys in [
+            "tools: Read, Write, Edit, WebFetch\ndisallowedTools: Bash",
+            "tools:\n  - Read\n  - mcp__deck__draw\ndisallowedTools:\n  - mcp__cairn__run",
+            "tools:\ndisallowedTools:",
+        ] {
+            let content =
+                format!("---\nname: Imported\ndescription: from a plugin\n{keys}\n---\n\nPrompt");
+            let agent = parse_agent_markdown(&content)
+                .unwrap_or_else(|error| panic!("{keys:?} must parse: {error}"));
+            assert_eq!(agent.name, "Imported");
+            assert_eq!(agent.prompt, "Prompt");
+            let markdown = agent_to_markdown(export(&agent.name, &agent.prompt));
+            assert!(!markdown.contains("ools"), "{keys:?}: {markdown}");
+        }
     }
 
     #[test]
@@ -595,7 +493,7 @@ Build stuff.
         let markdown = agent_to_markdown(AgentExportData {
             description: &agent.description,
             hooks: agent.hooks.as_ref(),
-            ..export(&agent.name, &agent.tools, &agent.prompt)
+            ..export(&agent.name, &agent.prompt)
         });
 
         assert!(markdown.contains("hooks:"));
@@ -622,7 +520,7 @@ Build stuff.
             description: &agent.description,
             icon: agent.icon.as_deref(),
             bundles: &agent.bundles,
-            ..export(&agent.name, &agent.tools, &agent.prompt)
+            ..export(&agent.name, &agent.prompt)
         });
 
         let reparsed = parse_agent_markdown(&markdown).unwrap();
@@ -633,8 +531,7 @@ Build stuff.
     fn test_icon_omitted_when_absent() {
         // An agent with no icon must not emit an `icon:` line and must reload
         // with `icon == None` — no save/load asymmetry for the optional field.
-        let tools = ["Read".to_string()];
-        let markdown = agent_to_markdown(export("Plain", &tools, "Do stuff."));
+        let markdown = agent_to_markdown(export("Plain", "Do stuff."));
 
         let parsed = parse_agent_markdown(&markdown).unwrap();
         assert!(parsed.icon.is_none());

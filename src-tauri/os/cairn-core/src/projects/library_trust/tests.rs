@@ -21,8 +21,8 @@ fn operator() -> PrincipalRef {
     }
 }
 
-fn agent(tools: &str, prompt: &str) -> String {
-    format!("---\nname: helper\ndescription: d\ntools: {tools}\n---\n\n{prompt}")
+fn agent(models: &str, prompt: &str) -> String {
+    format!("---\nname: helper\ndescription: d\nmodels: [{models}]\n---\n\n{prompt}")
 }
 
 async fn fixture() -> Fixture {
@@ -55,12 +55,12 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn write_agent(&self, tools: &str, prompt: &str) {
+    fn write_agent(&self, models: &str, prompt: &str) {
         test_support::write_item(
             &test_support::project_root(&self.repo),
             LibraryKind::Agent,
             "helper",
-            &agent(tools, prompt),
+            &agent(models, prompt),
         );
     }
 
@@ -93,7 +93,7 @@ impl Fixture {
 #[tokio::test]
 async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too() {
     let fx = fixture().await;
-    fx.write_agent("Read", "Help.");
+    fx.write_agent("md", "Help.");
     refresh(&fx.dbs, None).await.unwrap();
 
     // An agent-created or freshly cloned project is untrusted.
@@ -102,7 +102,7 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
     assert!(!untrusted.trusted);
     assert_eq!(untrusted.definitions[0].status, "untrusted");
 
-    // One act: the definition, tool grant and all, is in force.
+    // One act: the definition, allotment and all, is in force.
     let trusted = trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
         .unwrap();
@@ -111,11 +111,11 @@ async fn trusting_a_project_puts_every_definition_in_force_and_later_changes_too
     assert!(trusted.definitions[0]
         .authority
         .as_ref()
-        .is_some_and(|authority| authority.contains_key("tools")));
+        .is_some_and(|authority| authority.contains_key("models")));
     assert!(fx.resolve().unwrap().origin.is_project());
 
-    // A widened tool grant takes effect without asking.
-    fx.write_agent("Read, Bash", "Help, more kindly.");
+    // A widened allotment takes effect without asking.
+    fx.write_agent("md, lg", "Help, more kindly.");
     let resolved = fx.resolve().unwrap();
     assert!(resolved.origin.is_project());
     assert!(resolved.item.prompt.contains("more kindly"));
@@ -182,7 +182,7 @@ async fn a_recipe_pinning_models_resolves_once_its_project_is_trusted() {
 #[tokio::test]
 async fn repointing_a_project_clears_its_trust_and_journals_both_paths() {
     let fx = fixture().await;
-    fx.write_agent("Read", "Help.");
+    fx.write_agent("md", "Help.");
     trust(&fx.dbs, &fx.workspace, PROJECT, &operator())
         .await
         .unwrap();

@@ -29,7 +29,7 @@ mod tests;
 
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
-    CompletionShape, ResolvedTools, SessionConfig,
+    CompletionShape, SessionConfig,
 };
 use crate::credentials::{
     ApiProvider, CustomEmbeddingModel, CustomModelPolicy, CustomProtocol, CustomSampling,
@@ -473,16 +473,6 @@ impl AgentBackend for CustomBackend {
 
     fn completion_shape(&self) -> CompletionShape {
         CompletionShape::InProcess
-    }
-
-    fn resolve_tools(&self, agent_tools: &[String], _agent_disallowed: &[String]) -> ResolvedTools {
-        use crate::agent_process::toolkits;
-        let mut allowed = toolkits::resolve_tools(agent_tools);
-        toolkits::ensure_core_verbs(&mut allowed);
-        ResolvedTools {
-            allowed,
-            disallowed: Vec::new(),
-        }
     }
 
     fn start_session(

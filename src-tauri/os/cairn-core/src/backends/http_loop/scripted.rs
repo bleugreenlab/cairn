@@ -166,8 +166,6 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
         session_start: SessionStart::New {
             session_id: SESSION_ID.to_string(),
         },
-        allowed_tools: Vec::new(),
-        disallowed_tools: Vec::new(),
         mcp: crate::config::mcp_setup::stdio_attachment(
             "cairn-cmd",
             3849,

@@ -4,6 +4,7 @@
 //! including model selection, tool permissions, session resumption, and reasoning effort.
 
 use crate::interface::session::SessionStart;
+use crate::wire::claude_stream::init::CORE_VERBS;
 use cairn_domain::Model;
 use std::path::PathBuf;
 
@@ -17,8 +18,6 @@ pub struct ClaudeArgsConfig {
     pub model: Option<String>,
     pub session_start: SessionStart,
     pub effort: Option<String>, // Reasoning effort: low|medium|high|xhigh (None = CLI default)
-    pub allowed_tools: Vec<String>,
-    pub disallowed_tools: Vec<String>,
     pub system_prompt_file: Option<PathBuf>, // Path to file replacing Claude's default system prompt via --system-prompt-file
     pub settings_path: Option<PathBuf>,      // Path to additional settings JSON via --settings
     pub bidirectional: bool, // Enable stdin streaming with --input-format stream-json
@@ -114,16 +113,15 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
     }
 
     // Which tools run without a permission prompt. This governs permission
-    // only; which tools exist at all is `--tools` below.
+    // only; which tools exist at all is `--tools` below. Every agent is granted
+    // exactly the three Cairn verbs and nothing else is grantable, so the list
+    // is fixed; a tool-free launch has no Cairn server and names nothing.
     args.push("--allowedTools".to_string());
-    args.push(config.allowed_tools.join(","));
-
-    // Built-ins are already off, so a disallow list only ever names MCP tools
-    // an agent is denied.
-    if !config.disallowed_tools.is_empty() {
-        args.push("--disallowedTools".to_string());
-        args.push(config.disallowed_tools.join(","));
-    }
+    args.push(if config.tool_free {
+        String::new()
+    } else {
+        CORE_VERBS.join(",")
+    });
 
     // Constrain output to a JSON Schema via the CLI's built-in StructuredOutput
     // tool. The schema-valid object comes back on the terminal `result` event as
@@ -191,8 +189,6 @@ mod tests {
                 session_id: "cairn-uuid".to_string(),
             },
             effort: None,
-            allowed_tools: vec!["Read".to_string()],
-            disallowed_tools: vec![],
             system_prompt_file: None,
             settings_path: None,
             bidirectional: false,
@@ -260,23 +256,23 @@ mod tests {
         }
     }
 
-    /// With built-ins off by `--tools`, the disallow list only ever names an
-    /// agent's own MCP denials, and is left off entirely when there are none.
+    /// Every launch with Cairn's server allows exactly the three verbs without
+    /// a prompt and disallows nothing by name; a tool-free launch allows none.
     #[test]
-    fn disallowed_tools_are_passed_only_when_some_are_named() {
-        let none = build_claude_args(&base_config());
-        assert!(!none.contains(&"--disallowedTools".to_string()), "{none:?}");
-        let named = build_claude_args(&ClaudeArgsConfig {
-            disallowed_tools: vec![
-                "mcp__cairn__update_issue".to_string(),
-                "mcp__deck__draw".to_string(),
-            ],
+    fn the_allow_list_is_the_fixed_three_verb_floor() {
+        let with_mcp = build_claude_args(&base_config());
+        assert_eq!(
+            flag_value(&with_mcp, "--allowedTools"),
+            Some("mcp__cairn__read,mcp__cairn__write,mcp__cairn__run")
+        );
+        assert!(!with_mcp.contains(&"--disallowedTools".to_string()));
+        let tool_free = build_claude_args(&ClaudeArgsConfig {
+            tool_free: true,
             ..base_config()
         });
-        assert_eq!(
-            flag_value(&named, "--disallowedTools"),
-            Some("mcp__cairn__update_issue,mcp__deck__draw")
-        );
+        assert_eq!(flag_value(&tool_free, "--allowedTools"), Some(""));
+        assert!(!tool_free.contains(&"--disallowedTools".to_string()));
+        assert_eq!(flag_value(&tool_free, "--tools"), Some(""));
     }
 
     fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -291,11 +287,6 @@ mod tests {
         let mut new_config = base_config();
         new_config.mcp_config =
             r#"{"mcpServers":{"cairn":{"command":"cairn-cmd","args":["mcp"]}}}"#.to_string();
-        new_config.allowed_tools = vec![
-            "mcp__cairn__read".to_string(),
-            "mcp__cairn__write".to_string(),
-            "mcp__cairn__run".to_string(),
-        ];
         let mut resume_config = new_config.clone();
         resume_config.session_start = SessionStart::Resume {
             backend_id: "claude-thread".to_string(),

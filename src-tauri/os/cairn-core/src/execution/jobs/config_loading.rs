@@ -72,8 +72,9 @@ fn load_agent_definition(
         if let Some(agent) = snapshot_data.agent {
             if !agent.prompt.is_empty() {
                 log::info!(
-                    "load_agent_config: loaded agent '{}' from snapshot (prompt len={}, tools={:?})",
-                    aid, agent.prompt.len(), agent.tools
+                    "load_agent_config: loaded agent '{}' from snapshot (prompt len={})",
+                    aid,
+                    agent.prompt.len()
                 );
                 return Ok(Some(agent));
             }
@@ -112,7 +113,6 @@ fn load_agent_definition(
                     name: snapshot.name,
                     description: snapshot.description,
                     prompt: snapshot.prompt,
-                    tools: snapshot.tools,
                     models: snapshot_models.clone().unwrap_or(snapshot.models),
                     workspace_id: if fa.is_project_scoped() {
                         None
@@ -126,7 +126,6 @@ fn load_agent_definition(
                     },
                     created_at: 0,
                     updated_at: 0,
-                    disallowed_tools: snapshot.disallowed_tools,
                     skills: snapshot.skills,
                     fence: snapshot.fence,
                     icon: fa.icon.clone(),

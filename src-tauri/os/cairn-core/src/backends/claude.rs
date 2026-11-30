@@ -43,7 +43,7 @@ use std::thread;
 
 use super::{
     AgentBackend, BackendFailure, CompletionError, CompletionFailure, CompletionOutcome,
-    CompletionRequest, ResolvedTools, SessionConfig,
+    CompletionRequest, SessionConfig,
 };
 use cairn_models::types::catalog::DiscoveredModel;
 
@@ -1452,36 +1452,6 @@ impl AgentBackend for ClaudeBackend {
         }]
     }
 
-    fn resolve_tools(&self, agent_tools: &[String], agent_disallowed: &[String]) -> ResolvedTools {
-        use crate::agent_process::toolkits;
-
-        // Resolve agent tool names to the Cairn allow-list (friendly verbs
-        // aliased to Cairn verbs; every other bare name and dead names
-        // dropped).
-        let mut allowed = toolkits::resolve_tools(agent_tools);
-
-        // Temporary permissions floor: the three core verbs are always allowed
-        // for every agent (CAIRN-1172). Without this a read-only agent's
-        // `write cairn:~/return` trips the permission prompt and wedges the run.
-        toolkits::ensure_core_verbs(&mut allowed);
-
-        // The retired `mcp__cairn__return` tool is no longer injected: returning
-        // is `write cairn:~/return`, and schema-constrained calls capture the
-        // native structured output server-side (CAIRN-2505). No MCP handler ever
-        // dispatched a `return` tool, so it was dead weight on the allow-list.
-
-        // Built-ins are off for every launch (`--tools ""`), so the disallow
-        // list is only the MCP tools this agent is denied.
-        let mut disallowed = agent_disallowed.to_vec();
-        disallowed.sort();
-        disallowed.dedup();
-
-        ResolvedTools {
-            allowed,
-            disallowed,
-        }
-    }
-
     /// Every launch passes `--tools ""`, the CLI's allowlist of built-ins
     /// (`cairn_models::session::claude::args`), so no built-in shell or edit
     /// tool is declared to the model, including one a later CLI adds; the
@@ -1641,8 +1611,6 @@ impl AgentBackend for ClaudeBackend {
                 hook_settings: Some(crate::memories::hooks::hook_settings_file(
                     orch.mcp_callback_port,
                 )),
-                allowed_tools: config.allowed_tools,
-                disallowed_tools: config.disallowed_tools,
                 mode: if bidirectional {
                     ClaudeMode::Interactive
                 } else {
@@ -2063,8 +2031,6 @@ fn serve_one_shot(
                 contents: instructions(request),
             },
             hook_settings: None,
-            allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
             mode: ClaudeMode::OneShot {
                 prompt: request.single_prompt(),
             },
@@ -2231,11 +2197,6 @@ mod launch_contract_tests {
                     contents: "PROMPT".to_string(),
                 },
                 hook_settings: None,
-                allowed_tools: vec![
-                    "mcp__cairn__read".to_string(),
-                    "mcp__cairn__write".to_string(),
-                ],
-                disallowed_tools: vec!["mcp__cairn__update_issue".to_string()],
                 mode,
             }),
         }
@@ -2346,9 +2307,7 @@ mod launch_contract_tests {
                 "/home/.cairn/hook-settings.json",
                 "--dangerously-skip-permissions",
                 "--allowedTools",
-                "mcp__cairn__read,mcp__cairn__write",
-                "--disallowedTools",
-                "mcp__cairn__update_issue",
+                "mcp__cairn__read,mcp__cairn__write,mcp__cairn__run",
                 "--session-id",
                 "session-1",
                 "--print",
@@ -3844,7 +3803,7 @@ mod native_tools_tests {
             },
         ];
         for start in starts {
-            for flags in 0u8..16 {
+            for flags in 0u8..8 {
                 let bit = |n: u8| flags & (1 << n) != 0;
                 let config = ClaudeArgsConfig {
                     mcp_config: "{}".into(),
@@ -3852,17 +3811,11 @@ mod native_tools_tests {
                     model: Some("opus".into()),
                     session_start: start.clone(),
                     effort: Some("high".into()),
-                    allowed_tools: vec!["mcp__cairn__read".into()],
-                    disallowed_tools: if bit(1) {
-                        vec!["mcp__cairn__run".into()]
-                    } else {
-                        vec![]
-                    },
                     system_prompt_file: None,
                     settings_path: None,
-                    bidirectional: bit(2),
+                    bidirectional: bit(1),
                     json_schema: None,
-                    tool_free: bit(3),
+                    tool_free: bit(2),
                 };
                 let args = build_claude_args(&config);
                 let at: Vec<usize> = args

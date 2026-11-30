@@ -171,18 +171,14 @@ async fn seed_answering_parent(db: &LocalDb) {
     .unwrap();
 }
 
-/// Native Codex approval names are not configurable MCP tools. Establish their
-/// reusable authority through a real operator session approval for the parent.
-async fn grant_parent_codex_tool(orch: &cairn_core::internal::orchestrator::Orchestrator) {
+/// An authenticated desktop operator's approval.
+fn operator_approval() -> cairn_core::internal::mcp::handlers::permission::OperatorApproval {
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
         PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus,
         VerificationStrength,
     };
-    use cairn_core::internal::mcp::handlers::permission::{
-        resolve_permission_request, OperatorApproval, PermissionAnswer, PermissionDecision,
-        PermissionScope,
-    };
+    use cairn_core::internal::mcp::handlers::permission::OperatorApproval;
 
     let actor = PrincipalRef::Machine {
         device_id: "test-device".to_string(),
@@ -209,26 +205,7 @@ async fn grant_parent_codex_tool(orch: &cairn_core::internal::orchestrator::Orch
     )
     .unwrap();
     let appearance = AppearanceSnapshot::new(actor.clone(), evidence, vec![], None).unwrap();
-    let approval = OperatorApproval::authenticated(actor, appearance).unwrap();
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO permission_requests
-             (id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at, uri_segment)
-             VALUES ('parent-perm', 'run-parent', 'job-parent', 'parent-tool',
-                     'codex/commandExecution', '{}', 'pending', 1, 'perm-1')",
-            (),
-        )
-        .await
-        .unwrap();
-    resolve_permission_request(
-        orch,
-        "parent-perm",
-        PermissionAnswer::from_operator(PermissionDecision::Allow, approval)
-            .with_containment_scope(PermissionScope::Session),
-    )
-    .await
-    .expect("the parent has an operator-approved native Codex tool grant");
+    OperatorApproval::authenticated(actor, appearance).unwrap()
 }
 
 fn parent_answer(
@@ -508,7 +485,7 @@ async fn null_turn_request_recovers_predecessor_and_mints_pending_successor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_answer_with_open_provider_turn_broadcasts_and_mints_nothing() {
     use cairn_core::internal::mcp::handlers::permission::{
-        resolve_permission_request, PermissionDecision,
+        resolve_permission_request, PermissionAnswer, PermissionDecision,
     };
 
     let (temp, db) = common::migrated_db().await;
@@ -536,15 +513,15 @@ async fn codex_answer_with_open_provider_turn_broadcasts_and_mints_nothing() {
     )
     .await
     .unwrap();
-    seed_answering_parent(&db).await;
     let (orch, responses) = common::orchestrator_with_permission_responses(&temp, db.clone());
-    grant_parent_codex_tool(&orch).await;
     let mut responses = responses.subscribe();
 
+    // A native Codex approval names no fence crossing, so it is the operator's
+    // to answer; no ancestor may allow it.
     resolve_permission_request(
         &orch,
         "perm-row-1",
-        parent_answer("trs", PermissionDecision::Allow),
+        PermissionAnswer::from_operator(PermissionDecision::Allow, operator_approval()),
     )
     .await
     .expect("a Codex approval with an open provider turn resolves");

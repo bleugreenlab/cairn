@@ -246,19 +246,6 @@ impl AgentPermissions {
     }
 }
 
-// ============================================================================
-// Tool resolution
-// ============================================================================
-
-/// Backend-resolved tool configuration.
-#[derive(Debug, Clone)]
-pub struct ResolvedTools {
-    /// Tools the backend's native runtime should allow.
-    pub allowed: Vec<String>,
-    /// Tools the backend's native runtime should disallow.
-    pub disallowed: Vec<String>,
-}
-
 /// Trait for agent execution backends.
 ///
 /// Backends are responsible for spawning the agent process, registering it

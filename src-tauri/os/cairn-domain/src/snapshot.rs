@@ -192,7 +192,6 @@ pub struct AgentSnapshot {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    pub tools: Vec<String>,
     /// The agent's allotment: the pools and models a node running it selects
     /// within at its own launch. Empty means the workspace's default allotment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -206,7 +205,6 @@ pub struct AgentSnapshot {
     /// Account policy for the next provider session; absent means automatic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_account: Option<ProviderAccountPolicy>,
-    pub disallowed_tools: Option<Vec<String>>,
     /// Skill IDs attached to this agent (None = inherit all available skills)
     pub skills: Option<Vec<String>>,
     /// Per-agent override for the thread seed token budget.
@@ -511,12 +509,10 @@ mod tests {
                     name: "Build Agent".to_string(),
                     description: "Builds things".to_string(),
                     prompt: "You are a build agent".to_string(),
-                    tools: vec!["Read".to_string(), "Write".to_string()],
                     models: vec![AllotmentEntry::Pool("md".to_string())],
                     selection: None,
                     provider_account: None,
                     model: Some(Model::new(Model::SONNET)),
-                    disallowed_tools: Some(vec!["Bash".to_string()]),
                     skills: Some(vec!["data-fetching".to_string()]),
                     fence: None,
                     sandbox: None,
@@ -636,6 +632,39 @@ mod tests {
         // A preset round-trips back to a bare string.
         let reser = serde_json::to_string(&preset).unwrap();
         assert!(reser.contains(r#""schemaType":"return""#), "{reser}");
+    }
+
+    /// A snapshot frozen while agents still carried `tools` and
+    /// `disallowedTools` keeps loading: the retired keys are ignored on read
+    /// and gone from what is written back, so an in-flight execution resumes.
+    #[test]
+    fn a_snapshot_with_retired_tool_lists_still_loads() {
+        let legacy = serde_json::json!({
+            "recipe": {"id": "r", "name": "R", "description": null, "trigger": "manual",
+                       "nodes": [], "edges": []},
+            "agents": {"build": {
+                "id": "build", "name": "Build", "description": "", "prompt": "p",
+                "tools": ["Read", "mcp__deck__draw"],
+                "disallowedTools": ["mcp__cairn__run"],
+                "skills": null, "fence": "deny"
+            }},
+            "skills": {},
+            "triggerContext": {"issueId": null, "projectId": "p", "triggerType": "manual"},
+            "createdAt": 1
+        });
+        let snapshot: ExecutionSnapshot = serde_json::from_value(legacy).unwrap();
+        let agent = &snapshot.agents["build"];
+        assert_eq!(agent.prompt, "p");
+        assert_eq!(agent.fence, Some(Fence::Deny));
+
+        let written: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let written = &written["agents"]["build"];
+        assert!(written.get("tools").is_none(), "{written}");
+        assert!(written.get("disallowedTools").is_none(), "{written}");
+        let reloaded: ExecutionSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(reloaded.agents["build"].prompt, "p");
     }
 
     #[test]

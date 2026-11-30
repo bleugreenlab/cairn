@@ -33,7 +33,7 @@ pub use usage::collect_opencode_usage_snapshot;
 
 use crate::backends::{
     AgentBackend, CompletionError, CompletionFailure, CompletionOutcome, CompletionRequest,
-    CompletionRole, CompletionShape, ResolvedTools, SessionConfig,
+    CompletionRole, CompletionShape, SessionConfig,
 };
 use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::orchestrator::Orchestrator;
@@ -474,16 +474,6 @@ impl AgentBackend for OpenCodeBackend {
                 .collect(),
             default: None,
         }]
-    }
-
-    fn resolve_tools(&self, agent_tools: &[String], _agent_disallowed: &[String]) -> ResolvedTools {
-        use crate::agent_process::toolkits;
-        let mut allowed = toolkits::resolve_tools(agent_tools);
-        toolkits::ensure_core_verbs(&mut allowed);
-        ResolvedTools {
-            allowed,
-            disallowed: Vec::new(),
-        }
     }
 
     fn start_session(

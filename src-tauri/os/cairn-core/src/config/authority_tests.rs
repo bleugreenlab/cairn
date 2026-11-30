@@ -110,8 +110,6 @@ fn agent_authority_fields_change_the_projection_and_prose_does_not() {
         kind: LibraryKind::Agent,
         name: "helper",
         authority: vec![
-            ("tools", edit(&base, P, "tools: Read", "tools: Read, Bash")),
-            ("disallowedTools", add("disallowedTools: [Bash]")),
             ("skills", add("skills: [testing]")),
             ("hooks", add("hooks:\n  Stop: []")),
             ("models", add("models: [sm]")),
@@ -123,6 +121,10 @@ fn agent_authority_fields_change_the_projection_and_prose_does_not() {
             ("prompt", edit(&base, P, "\nHelp.", "\nHelp kindly.")),
             ("name", edit(&base, P, "name: helper", "name: Helper")),
             ("icon", add("icon: star")),
+            // Retired keys an older or imported file still carries grant
+            // nothing: every agent holds exactly read, write and run.
+            ("tools", edit(&base, P, "tools: Read", "tools: Read, Bash")),
+            ("disallowedTools", add("disallowedTools: [Bash]")),
         ],
         base: base.clone(),
     });

@@ -1159,7 +1159,6 @@ fn render_execution_snapshot(
         };
         output.push_str(&format!("selection: {}\n", selection));
         output.push_str(&format!("fence: {:?}\n", agent.fence.unwrap_or_default()));
-        output.push_str(&format!("tools: {}\n", agent.tools.len()));
         let skills = match &agent.skills {
             Some(skills) if !skills.is_empty() => skills.join(", "),
             Some(_) => "(none)".to_string(),
@@ -1357,14 +1356,12 @@ mod execution_snapshot_read_tests {
             name: "Builder".to_string(),
             description: String::new(),
             prompt: "p".to_string(),
-            tools: vec!["read".to_string(), "write".to_string()],
             models: Vec::new(),
             selection: Some(ModelSelection {
                 backend: "claude".to_string(),
                 model: Model::new(Model::SONNET),
             }),
             provider_account: None,
-            disallowed_tools: None,
             skills: None,
             fence: Some(Fence::Ask),
             sandbox: None,

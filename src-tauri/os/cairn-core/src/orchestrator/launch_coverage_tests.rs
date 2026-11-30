@@ -344,14 +344,6 @@ impl SessionProvider for RecordingClaude {
                 claude.mode,
                 cairn_models::interface::session::ClaudeMode::OneShot { .. }
             ));
-            assert!(
-                claude.allowed_tools.is_empty(),
-                "a tool-free session allows nothing"
-            );
-            assert!(
-                claude.disallowed_tools.is_empty(),
-                "a tool-free session has no MCP tool to deny"
-            );
             assert!(claude.hook_settings.is_none());
             self.0.record("claude:tool_free");
             self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
@@ -900,8 +892,6 @@ pub(crate) fn config(
         session_start: SessionStart::New {
             session_id: session_id.to_string(),
         },
-        allowed_tools: Vec::new(),
-        disallowed_tools: Vec::new(),
         mcp: crate::config::mcp_setup::stdio_attachment(
             "cairn-cmd",
             3849,

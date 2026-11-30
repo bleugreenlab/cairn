@@ -2095,7 +2095,7 @@ mod tests {
     }
 
     use super::run_db;
-    use crate::backends::{AgentBackend, ResolvedTools, SessionConfig};
+    use crate::backends::{AgentBackend, SessionConfig};
     use crate::db::DbState;
     use crate::orchestrator::Orchestrator;
     use crate::services::testing::TestServicesBuilder;
@@ -2122,12 +2122,6 @@ mod tests {
             _: Option<&str>,
         ) -> Vec<cairn_models::types::catalog::ServedVerb> {
             Vec::new()
-        }
-        fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-            ResolvedTools {
-                allowed: Vec::new(),
-                disallowed: Vec::new(),
-            }
         }
         fn start_session(
             &self,
@@ -2187,12 +2181,6 @@ mod tests {
             _: Option<&str>,
         ) -> Vec<cairn_models::types::catalog::ServedVerb> {
             Vec::new()
-        }
-        fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-            ResolvedTools {
-                allowed: Vec::new(),
-                disallowed: Vec::new(),
-            }
         }
         fn start_session(
             &self,
@@ -2416,12 +2404,6 @@ mod tests {
             _: Option<&str>,
         ) -> Vec<cairn_models::types::catalog::ServedVerb> {
             Vec::new()
-        }
-        fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-            ResolvedTools {
-                allowed: Vec::new(),
-                disallowed: Vec::new(),
-            }
         }
         fn start_session(
             &self,
@@ -4432,12 +4414,6 @@ mod tests {
         ) -> Vec<cairn_models::types::catalog::ServedVerb> {
             Vec::new()
         }
-        fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-            ResolvedTools {
-                allowed: Vec::new(),
-                disallowed: Vec::new(),
-            }
-        }
         fn start_session(
             &self,
             config: SessionConfig,
@@ -5086,13 +5062,11 @@ mod tests {
                     name: "Explore".into(),
                     description: String::new(),
                     prompt: String::new(),
-                    tools: Vec::new(),
                     models: Vec::new(),
                     workspace_id: None,
                     project_id: None,
                     created_at: 0,
                     updated_at: 0,
-                    disallowed_tools: None,
                     skills: None,
                     fence: None,
                     icon: None,

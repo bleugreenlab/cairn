@@ -4125,6 +4125,18 @@ pub(crate) mod tests {
     async fn persisted_resource_permission_claim_is_executed_once_by_direct_retry() {
         let orch = test_orchestrator().await;
         seed_allow_all_permission(&orch).await;
+        let crossing = || {
+            super::super::fence::Crossing::shell_path(
+                std::path::Path::new("/tmp/outside.txt"),
+                "touch /tmp/outside.txt",
+            )
+        };
+        let session_key = parse_crossing_detail(&crossing().stored_tool_input_for_test())
+            .unwrap()
+            .session_key()
+            .unwrap()
+            .to_string();
+        store_crossing(&orch, crossing()).await;
         let winner_actor = serde_json::to_string(
             agent_resource_answer(PermissionDecision::Allow)
                 .decision_attribution()
@@ -4172,10 +4184,10 @@ pub(crate) mod tests {
         );
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
         assert!(
-            orch.session_allowed_tools
+            orch.session_allowed_crossings
                 .lock()
                 .unwrap()
-                .contains("mcp__cairn__read"),
+                .contains(&session_key),
             "a retry that executes a persisted session winner must install its session grant"
         );
         assert_eq!(
@@ -4649,35 +4661,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Only a fence crossing is delegable to an ancestor. A tool prompt is the
+    /// operator's to answer on every backend, even when a Codex session
+    /// approval already covers the very tool.
     #[tokio::test]
-    async fn reusable_codex_approvals_do_not_override_claude_exclusions() {
+    async fn an_ancestor_cannot_allow_a_tool_prompt() {
         for backend in ["claude", "codex"] {
             let orch = test_orchestrator().await;
             seed_allow_all_permission(&orch).await;
-            let snapshot = orch
-                .db
-                .local
-                .query_opt_text(
-                    "SELECT snapshot FROM executions WHERE id = 'execution-1'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let mut snapshot = crate::config::snapshot_migrate::load(&snapshot).unwrap();
-            snapshot
-                .agents
-                .get_mut("agent-parent")
-                .unwrap()
-                .disallowed_tools = Some(vec!["mcp__cairn__read".to_string()]);
-            orch.db
-                .local
-                .execute(
-                    "UPDATE executions SET snapshot = ?1 WHERE id = 'execution-1'",
-                    params![snapshot.to_json().unwrap()],
-                )
-                .await
-                .unwrap();
             orch.db
                 .local
                 .execute(
@@ -4691,26 +4682,29 @@ pub(crate) mod tests {
                 .unwrap()
                 .insert("mcp__cairn__read".to_string());
 
-            let result = resolve_permission_request(
+            let refusal = resolve_permission_request(
                 &orch,
                 "perm-request-1",
                 agent_resource_answer(PermissionDecision::Allow),
             )
-            .await;
-            if backend == "claude" {
-                assert!(result.unwrap_err().contains("own effective grants"));
-                assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
-                assert!(crate::channels::ledger::resolution_for_action(
-                    &orch.db.local,
-                    "perm-request-1",
-                )
-                .await
-                .unwrap()
-                .is_none());
-            } else {
-                result.expect("Codex uses its existing reusable tool approval");
-                assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
-            }
+            .await
+            .expect_err("a tool prompt is the operator's to allow");
+            assert!(
+                refusal.contains("own effective grants"),
+                "{backend}: {refusal}"
+            );
+            assert_eq!(
+                perm_status(&orch).await.as_deref(),
+                Some("pending"),
+                "{backend}"
+            );
+            assert!(crate::channels::ledger::resolution_for_action(
+                &orch.db.local,
+                "perm-request-1",
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
     }
 

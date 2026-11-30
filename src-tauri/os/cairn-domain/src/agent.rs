@@ -44,7 +44,6 @@ pub struct AgentConfig {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    pub tools: Vec<String>,
     /// The pools and models this agent selects within; empty means the
     /// workspace's default allotment.
     #[serde(default)]
@@ -53,8 +52,6 @@ pub struct AgentConfig {
     pub project_id: Option<String>,
     pub created_at: i32,
     pub updated_at: i32,
-    /// Tools to disallow (added to blocked list)
-    pub disallowed_tools: Option<Vec<String>>,
     /// Skills to inject into the prompt
     pub skills: Option<Vec<String>>,
     /// Worktree fence behavior for sandbox escapes.
@@ -82,12 +79,10 @@ pub struct CreateAgentConfig {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    pub tools: Vec<String>,
     #[serde(default)]
     pub models: Vec<AllotmentEntry>,
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
-    pub disallowed_tools: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
     pub fence: Option<Fence>,
     #[serde(default, skip_serializing)]
@@ -105,9 +100,7 @@ pub struct UpdateAgentConfig {
     pub name: Option<String>,
     pub description: Option<String>,
     pub prompt: Option<String>,
-    pub tools: Option<Vec<String>>,
     pub models: Option<Vec<AllotmentEntry>>,
-    pub disallowed_tools: Option<Option<Vec<String>>>,
     pub skills: Option<Option<Vec<String>>>,
     /// New scope: workspace_id = Some("default") for workspace, None for project
     pub workspace_id: Option<Option<String>>,

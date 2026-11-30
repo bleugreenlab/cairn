@@ -187,7 +187,6 @@ async fn agent_workspace_create_read_patch_delete_roundtrip() {
                 "name": "Deploy Helper",
                 "description": "Helps with deploys",
                 "prompt": "# Deploy\n\nDo the thing.",
-                "tools": ["Read", "Grep"],
                 "models": ["md"]
             }
         }]),
@@ -233,7 +232,7 @@ async fn agent_project_scope_does_not_bleed_into_workspace() {
         json!([{
             "target": "cairn://agents",
             "mode": "create",
-            "payload": { "name": "Shared", "description": "ws", "prompt": "p", "tools": ["Read"] }
+            "payload": { "name": "Shared", "description": "ws", "prompt": "p" }
         }]),
     )
     .await;
@@ -257,7 +256,7 @@ async fn agent_project_scope_create_read_roundtrip() {
         json!([{
             "target": "cairn://p/proj/agents",
             "mode": "create",
-            "payload": { "name": "Builder Helper", "description": "proj", "prompt": "p", "tools": ["Read"] }
+            "payload": { "name": "Builder Helper", "description": "proj", "prompt": "p" }
         }]),
     )
     .await;
@@ -266,12 +265,11 @@ async fn agent_project_scope_create_read_roundtrip() {
         repo.join(".cairn/agents/builder-helper.md").exists(),
         "project agent file"
     );
-    // In a trusted project a new agent is in force at once, tool grant and all.
+    // In a trusted project a new agent is in force at once.
     assert!(!created.contains("Not in force"), "create: {created}");
 
     let item = read(&orch, "cairn://p/proj/agents/builder-helper").await;
     assert!(item.contains("Origin: @"), "read: {item}");
-    assert!(item.contains("- tools: Read"), "read: {item}");
 
     // Rewording keeps it in force with no note.
     let reworded = change(
@@ -282,16 +280,16 @@ async fn agent_project_scope_create_read_roundtrip() {
     assert!(reworded.contains("\"applied\""), "reword: {reworded}");
     assert!(!reworded.contains("Not in force"), "reword: {reworded}");
 
-    // Widening the grant in a trusted project takes effect without asking.
+    // Widening the allotment in a trusted project takes effect without asking.
     let widened = change(
         &orch,
-        json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "tools": ["Read", "Bash"] } }]),
+        json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "models": ["md", "lg"] } }]),
     )
     .await;
     assert!(widened.contains("\"applied\""), "widen: {widened}");
     assert!(!widened.contains("Not in force"), "widen: {widened}");
     let item = read(&orch, "cairn://p/proj/agents/builder-helper").await;
-    assert!(item.contains("Bash"), "read: {item}");
+    assert!(item.contains("- models: [md, lg]"), "read: {item}");
 }
 
 #[tokio::test]
@@ -310,7 +308,7 @@ async fn agent_project_scope_create_while_untrusted_says_not_in_force() {
         json!([{
             "target": "cairn://p/proj/agents",
             "mode": "create",
-            "payload": { "name": "Builder Helper", "description": "proj", "prompt": "Untrusted helper prompt", "tools": ["Read"] }
+            "payload": { "name": "Builder Helper", "description": "proj", "prompt": "Untrusted helper prompt" }
         }]),
     )
     .await;

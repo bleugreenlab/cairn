@@ -68,9 +68,6 @@ fn apply_fields(agent: &mut FileAgent, payload: &serde_json::Value) -> Result<()
     if let Some(prompt) = super::payload_str(payload, "prompt", &[]) {
         agent.prompt = prompt.to_string();
     }
-    if let Some(tools) = payload_string_array(payload, "tools", None)? {
-        agent.tools = tools;
-    }
     if let Some(models) = payload_string_array(payload, "models", None)? {
         agent.models = cairn_config::allotment::parse_allotment(&models)
             .map_err(|e| format!("payload.models is invalid: {e}"))?;
@@ -87,11 +84,6 @@ fn apply_fields(agent: &mut FileAgent, payload: &serde_json::Value) -> Result<()
         if legacy_sandbox.is_some() || legacy_on_escape.is_some() {
             agent.fence = Some(Fence::from_legacy(legacy_sandbox, legacy_on_escape));
         }
-    }
-    if let Some(disallowed) =
-        payload_string_array(payload, "disallowedTools", Some("disallowed_tools"))?
-    {
-        agent.disallowed_tools = Some(disallowed);
     }
     if let Some(skills) = payload_string_array(payload, "skills", None)? {
         agent.skills = Some(skills);
@@ -110,11 +102,9 @@ fn validate_roundtrip(agent: &FileAgent) -> Result<(), String> {
         id: &agent.id,
         name: &agent.name,
         description: &agent.description,
-        tools: &agent.tools,
         models: &agent.models,
         prompt: &agent.prompt,
         fence: agent.fence,
-        disallowed_tools: agent.disallowed_tools.as_deref(),
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -174,10 +164,8 @@ pub(super) async fn apply_agent_create(
         name: name.to_string(),
         description: String::new(),
         prompt: String::new(),
-        tools: Vec::new(),
         models: Vec::new(),
         fence: None,
-        disallowed_tools: None,
         skills: None,
         hooks: None,
         icon: None,

@@ -228,7 +228,7 @@ mod tests {
 
     use super::*;
     use crate::backends::CompletionError;
-    use crate::backends::{CompletionMessage, CompletionRole, ResolvedTools};
+    use crate::backends::{CompletionMessage, CompletionRole};
     use crate::orchestrator::launch_coverage_tests::config;
     use crate::orchestrator::models::tests::bare_orchestrator;
 
@@ -287,12 +287,6 @@ mod tests {
         }
         fn serves(&self, _: &Orchestrator, _: Option<&str>) -> Vec<ServedVerb> {
             Vec::new()
-        }
-        fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-            ResolvedTools {
-                allowed: Vec::new(),
-                disallowed: Vec::new(),
-            }
         }
         fn start_session(
             &self,

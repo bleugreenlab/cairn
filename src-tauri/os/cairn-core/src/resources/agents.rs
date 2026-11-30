@@ -119,7 +119,6 @@ pub(crate) fn render_agent(resolved: &library::Resolved<FileAgent>) -> String {
         let entries: Vec<String> = agent.models.iter().map(ToString::to_string).collect();
         out.push_str(&format!("- models: [{}]\n", entries.join(", ")));
     }
-    out.push_str(&format!("- tools: {}\n", agent.tools.join(", ")));
     if let Some(skills) = agent.skills.as_ref().filter(|s| !s.is_empty()) {
         out.push_str(&format!("- skills: {}\n", skills.join(", ")));
     }

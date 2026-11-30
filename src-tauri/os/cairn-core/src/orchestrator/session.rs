@@ -2510,8 +2510,6 @@ pub fn start_agent_session(
     // Resolve tools, model, prompt, permissions, and select backend.
     // All operations that need agent_config + DB access are grouped here.
     let (
-        allowed_tools,
-        disallowed_tools,
         effective_model,
         final_prompt,
         system_prompt_content,
@@ -2595,8 +2593,7 @@ pub fn start_agent_session(
         let available_threads_for_prompt = db_context.available_threads.clone();
 
         // ================================================================
-        // Backend selection (moved before tool resolution so the backend
-        // can control which tools are allowed/disallowed).
+        // Backend selection
         // ================================================================
 
         // Runtime model should already be resolved before session start.
@@ -2648,30 +2645,10 @@ pub fn start_agent_session(
                 .unwrap_or_default(),
         );
 
-        // ================================================================
-        // Tool resolution via backend adapter
-        // ================================================================
-
-        let agent_tools: Vec<String> = agent_config
-            .as_ref()
-            .map(|a| a.tools.clone())
-            .unwrap_or_default();
-
-        let agent_disallowed: Vec<String> = agent_config
-            .as_ref()
-            .and_then(|a| a.disallowed_tools.clone())
-            .unwrap_or_default();
-
-        let resolved = backend.resolve_tools(&agent_tools, &agent_disallowed);
-        let allowed = resolved.allowed;
-        let disallowed = resolved.disallowed;
-
-        // No per-scope tool stripping: the three verbs are always allow-listed.
-        // Logical namespace crossings and explicit host capabilities are adjudicated
-        // by the verb handlers rather than by removing tools from the allow-list.
-
-        // The agent submits its output by writing its artifact via `write`
-        // (cairn:~/<name>); there is no dedicated submission tool to allow.
+        // Every agent is granted the three Cairn verbs and nothing else; each
+        // backend expresses that fixed floor itself, so nothing about tools is
+        // read from the agent's config. Logical namespace crossings and host
+        // capabilities are adjudicated by the verb handlers.
 
         // Build system prompt content from agent prompt + context. Also yields the
         // per-run dynamic tail (the orientation block + wrapper close) so archival
@@ -2700,10 +2677,9 @@ pub fn start_agent_session(
                 content.push_str(&instruction);
             }
 
-            // Append available agents list if the change tool is available.
             // Sub-agents are spawned by appending to the node's tasks collection
-            // (`cairn:~/tasks`) via `write`, so the roster is gated on `write`.
-            if allowed.contains(&"mcp__cairn__write".to_string()) && !available_agents.is_empty() {
+            // (`cairn:~/tasks`) via `write`, which every agent holds.
+            if !available_agents.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
                 }
@@ -2716,10 +2692,7 @@ pub fn start_agent_session(
                 }
             }
 
-            // Append skills resource pointer if the read tool is available
-            if allowed.contains(&"mcp__cairn__read".to_string())
-                && !available_skills_for_prompt.is_empty()
-            {
+            if !available_skills_for_prompt.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
                 }
@@ -2732,9 +2705,7 @@ pub fn start_agent_session(
                 }
             }
 
-            if allowed.contains(&"mcp__cairn__read".to_string())
-                && !available_threads_for_prompt.is_empty()
-            {
+            if !available_threads_for_prompt.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
                 }
@@ -2758,20 +2729,18 @@ pub fn start_agent_session(
             // Only locally configured server identity belongs in the trusted
             // prompt. Remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
-            if allowed.contains(&"mcp__cairn__read".to_string()) {
-                let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
-                    &orch.config_dir,
-                    project_path_for_prompt.as_deref(),
-                    &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
-                );
-                if let Some(section) =
-                    crate::mcp::handlers::mcp_resources::render_mcp_affordance_block(&mcp_servers)
-                {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&section);
+            let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
+                &orch.config_dir,
+                project_path_for_prompt.as_deref(),
+                &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
+            );
+            if let Some(section) =
+                crate::mcp::handlers::mcp_resources::render_mcp_affordance_block(&mcp_servers)
+            {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
                 }
+                content.push_str(&section);
             }
 
             // Inject project-config-derived sections: available terminals and
@@ -2790,17 +2759,13 @@ pub fn start_agent_session(
                 }
 
                 // Available Terminals: the project's named terminal shortcuts.
-                // Terminals are created via `write`, so gate on it (mirroring
-                // the Available Agents gate). Absent when none are configured.
-                if allowed.contains(&"mcp__cairn__write".to_string()) {
-                    if let Some(ref terminal_commands) = proj_config.terminal_commands {
-                        if let Some(section) = build_available_terminals_section(terminal_commands)
-                        {
-                            if !content.is_empty() {
-                                content.push_str("\n\n");
-                            }
-                            content.push_str(&section);
+                // Absent when none are configured.
+                if let Some(ref terminal_commands) = proj_config.terminal_commands {
+                    if let Some(section) = build_available_terminals_section(terminal_commands) {
+                        if !content.is_empty() {
+                            content.push_str("\n\n");
                         }
+                        content.push_str(&section);
                     }
                 }
 
@@ -2929,8 +2894,6 @@ pub fn start_agent_session(
         let resolved_prompt = compose_user_message(prompt, &messaging_section);
 
         (
-            allowed,
-            disallowed,
             resolved_model,
             resolved_prompt,
             system_prompt_content,
@@ -3069,8 +3032,6 @@ pub fn start_agent_session(
         system_prompt_dynamic_tail,
         model: effective_model,
         session_start,
-        allowed_tools,
-        disallowed_tools,
         mcp,
         mcp_bearer,
         home_uri: home_uri.clone(),
@@ -3129,20 +3090,6 @@ mod tests {
             _: Option<&str>,
         ) -> Vec<cairn_models::types::catalog::ServedVerb> {
             Vec::new()
-        }
-        fn resolve_tools(
-            &self,
-            _tools: &[String],
-            _disallowed: &[String],
-        ) -> crate::backends::ResolvedTools {
-            crate::backends::ResolvedTools {
-                allowed: if self.prompts.is_some() {
-                    vec!["mcp__cairn__read".to_string()]
-                } else {
-                    Vec::new()
-                },
-                disallowed: Vec::new(),
-            }
         }
         fn start_session(
             &self,

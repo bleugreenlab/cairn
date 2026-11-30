@@ -1548,83 +1548,56 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
     }
 }
 
-async fn check_claude_ancestor_core_tool_grants(mcp_prompt: bool) {
-    for excluded in [false, true] {
-        let (temp, db) = common::migrated_db().await;
-        let db = Arc::new(db);
-        insert_filed_permission_fixture(&db, None, THREAD_FILED).await;
-        fixture_sql(
-            &db,
-            "UPDATE sessions SET backend = 'claude' WHERE id = 'other-session'",
-        )
-        .await;
-        let snapshot = db
-            .query_opt_text("SELECT snapshot FROM executions WHERE id = 'exec-1'", ())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
-        snapshot["agents"]["permission-agent"]["disallowedTools"] = if excluded {
-            json!(["mcp__cairn__run"])
+/// An ancestor may delegate only a fence crossing. A tool prompt, whichever
+/// form it arrives in, is the operator's: every agent holds exactly the three
+/// Cairn verbs, so any tool a prompt names is outside the ancestor's grants.
+async fn check_ancestor_cannot_allow_a_tool_prompt(mcp_prompt: bool) {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_filed_permission_fixture(&db, None, THREAD_FILED).await;
+    fixture_sql(
+        &db,
+        "UPDATE sessions SET backend = 'claude' WHERE id = 'other-session'",
+    )
+    .await;
+    let input = if mcp_prompt {
+            json!({"serverName": "cairn", "toolName": "run", "_meta": {"codex_approval_kind": "mcp_tool_call"}})
         } else {
-            json!([])
-        };
-        let typed: ExecutionSnapshot = serde_json::from_value(snapshot).unwrap();
-        assert_eq!(
-            typed.agents["permission-agent"]
-                .disallowed_tools
-                .clone()
-                .unwrap(),
-            if excluded {
-                vec!["mcp__cairn__run".to_string()]
-            } else {
-                vec![]
-            }
-        );
-        let snapshot = typed.to_json().unwrap();
-        let input = if mcp_prompt {
-                json!({"serverName": "cairn", "toolName": "run", "_meta": {"codex_approval_kind": "mcp_tool_call"}})
-            } else {
-                json!({"commands": [{"command": "echo permission-test"}]})
-            }.to_string();
-        db.write(move |conn| {
-                let snapshot = snapshot.clone();
-                let input = input.clone();
-                Box::pin(async move {
-                    // The answering thread's agent config lives in its own host execution.
-                    conn.execute("UPDATE executions SET snapshot = ?1 WHERE id IN ('exec-1', 'other-exec')", params![snapshot]).await?;
-                    conn.execute("UPDATE permission_requests SET tool_name = 'mcp__cairn__run', tool_input = ?1 WHERE id = 'perm-row-1'", params![input]).await?;
-                    Ok(())
-                })
-            }).await.unwrap();
-        let orch = orchestrator(&temp, db.clone());
-        handle_write(
-            &orch,
-            &change_request_as(
-                "run-other",
-                permission_patch(
-                    "cairn://p/tpa/1/1/builder/permissions/perm-1",
-                    json!({"decision": "allow", "scope": "session"}),
-                ),
+            json!({"commands": [{"command": "echo permission-test"}]})
+        }.to_string();
+    db.write(move |conn| {
+            let input = input.clone();
+            Box::pin(async move {
+                conn.execute("UPDATE permission_requests SET tool_name = 'mcp__cairn__run', tool_input = ?1 WHERE id = 'perm-row-1'", params![input]).await?;
+                Ok(())
+            })
+        }).await.unwrap();
+    let orch = orchestrator(&temp, db.clone());
+    let result = handle_write(
+        &orch,
+        &change_request_as(
+            "run-other",
+            permission_patch(
+                "cairn://p/tpa/1/1/builder/permissions/perm-1",
+                json!({"decision": "allow", "scope": "session"}),
             ),
-        )
-        .await;
-        if excluded {
-            assert_pending_without_resolution(&db, "perm-row-1").await;
-            assert_eq!(refusal_journal_count(&db, "perm-row-1").await, 1);
-        } else {
-            assert_eq!(perm_status(&db).await.as_deref(), Some("allowed"));
-            assert_resolution_actor(&db, "perm-row-1", "cairn://p/tpa/other", "run-other").await;
-        }
-    }
+        ),
+    )
+    .await;
+    assert!(
+        result.contains("own effective grants"),
+        "mcp={mcp_prompt}: {result}"
+    );
+    assert_pending_without_resolution(&db, "perm-row-1").await;
+    assert_eq!(refusal_journal_count(&db, "perm-row-1").await, 1);
 }
 
 #[tokio::test]
-async fn claude_ancestor_cannot_delegate_an_excluded_core_tool_from_legacy_prompt() {
-    check_claude_ancestor_core_tool_grants(false).await;
+async fn an_ancestor_cannot_allow_a_tool_from_a_legacy_prompt() {
+    check_ancestor_cannot_allow_a_tool_prompt(false).await;
 }
 
 #[tokio::test]
-async fn claude_ancestor_cannot_delegate_an_excluded_core_tool_from_mcp_prompt() {
-    check_claude_ancestor_core_tool_grants(true).await;
+async fn an_ancestor_cannot_allow_a_tool_from_an_mcp_prompt() {
+    check_ancestor_cannot_allow_a_tool_prompt(true).await;
 }

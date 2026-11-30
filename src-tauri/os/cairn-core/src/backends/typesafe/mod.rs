@@ -39,7 +39,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 
-use crate::backends::{AgentBackend, ResolvedTools, SessionConfig};
+use crate::backends::{AgentBackend, SessionConfig};
 use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::orchestrator::Orchestrator;
 use cairn_models::interface::decide::DecisionRoute;
@@ -324,17 +324,6 @@ impl AgentBackend for TypeSafeBackend {
         _project_id: Option<&str>,
     ) -> Result<(), String> {
         Err(DECIDES_ONLY.to_string())
-    }
-
-    fn resolve_tools(
-        &self,
-        _agent_tools: &[String],
-        _agent_disallowed: &[String],
-    ) -> ResolvedTools {
-        ResolvedTools {
-            allowed: Vec::new(),
-            disallowed: Vec::new(),
-        }
     }
 
     fn start_session(

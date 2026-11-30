@@ -162,11 +162,10 @@ pub(crate) const AGENTS_CONTRACT: ResourceContract =
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
             mode: ChangeMode::Create,
-            required: &[AGENT_NAME, DESCRIPTION, AGENT_PROMPT, AGENT_TOOLS],
+            required: &[AGENT_NAME, DESCRIPTION, AGENT_PROMPT],
             optional: &[
                 AGENT_MODELS,
                 AGENT_FENCE,
-                AGENT_DISALLOWED,
                 AGENT_SKILLS,
                 AGENT_ICON,
                 AGENT_HOOKS,
@@ -174,7 +173,7 @@ pub(crate) const AGENTS_CONTRACT: ResourceContract =
                 AGENT_ON_ESCAPE,
             ],
             label: "create agent",
-            example: "write({changes:[{target:\"cairn://agents\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\",tools:[\"Read\"]}}]})",
+            example: "write({changes:[{target:\"cairn://agents\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})",
         }],
     };
 
@@ -195,10 +194,8 @@ pub(crate) const AGENT_CONTRACT: ResourceContract =
                     AGENT_NAME,
                     DESCRIPTION,
                     AGENT_PROMPT,
-                    AGENT_TOOLS,
                     AGENT_MODELS,
                     AGENT_FENCE,
-                    AGENT_DISALLOWED,
                     AGENT_SKILLS,
                     AGENT_ICON,
                     AGENT_HOOKS,
@@ -229,11 +226,10 @@ pub(crate) const PROJECT_AGENTS_CONTRACT: ResourceContract =
         cross_actions: NO_CROSS_ACTIONS,
         mutations: &[MutationSpec {
             mode: ChangeMode::Create,
-            required: &[AGENT_NAME, DESCRIPTION, AGENT_PROMPT, AGENT_TOOLS],
+            required: &[AGENT_NAME, DESCRIPTION, AGENT_PROMPT],
             optional: &[
                 AGENT_MODELS,
                 AGENT_FENCE,
-                AGENT_DISALLOWED,
                 AGENT_SKILLS,
                 AGENT_ICON,
                 AGENT_HOOKS,
@@ -241,7 +237,7 @@ pub(crate) const PROJECT_AGENTS_CONTRACT: ResourceContract =
                 AGENT_ON_ESCAPE,
             ],
             label: "create agent",
-            example: "write({changes:[{target:\"cairn://p/PROJECT/agents\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\",tools:[\"Read\"]}}]})",
+            example: "write({changes:[{target:\"cairn://p/PROJECT/agents\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})",
         }],
     };
 
@@ -262,10 +258,8 @@ pub(crate) const PROJECT_AGENT_CONTRACT: ResourceContract =
                     AGENT_NAME,
                     DESCRIPTION,
                     AGENT_PROMPT,
-                    AGENT_TOOLS,
                     AGENT_MODELS,
                     AGENT_FENCE,
-                    AGENT_DISALLOWED,
                     AGENT_SKILLS,
                     AGENT_ICON,
                     AGENT_HOOKS,

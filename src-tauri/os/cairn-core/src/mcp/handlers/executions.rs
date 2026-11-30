@@ -1047,7 +1047,6 @@ mod snapshot_edit_guard_tests {
             name: id.to_string(),
             description: String::new(),
             prompt: prompt.to_string(),
-            tools: vec![],
             models: Vec::new(),
             // Concrete selection so the canonical pipeline stores verbatim and
             // skips preset resolution (no config files needed in tests).
@@ -1056,7 +1055,6 @@ mod snapshot_edit_guard_tests {
                 model: Model::new(Model::SONNET),
             }),
             provider_account: None,
-            disallowed_tools: None,
             skills: None,
             fence: Some(fence),
             sandbox: None,

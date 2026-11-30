@@ -2,7 +2,7 @@
 //!
 //! This module defines the `AgentBackend` trait that abstracts over different
 //! agent runtimes (Claude, Codex, etc.). The orchestrator resolves session
-//! configuration (tools, model, prompt, MCP config) and then delegates to a
+//! configuration (model, prompt, MCP config) and then delegates to a
 //! backend for process spawning and event streaming.
 //!
 //! ## Permission model
@@ -12,11 +12,13 @@
 //! fields directly; each backend translates them into its own CLI flags
 //! or protocol fields.
 //!
-//! ## Tool resolution
+//! ## Tool surface
 //!
-//! [`ResolvedTools`] is produced by [`AgentBackend::resolve_tools`] — each
-//! backend maps agent-declared tool names into backend-specific allowed and
-//! disallowed lists.
+//! Every agent is granted exactly the three Cairn verbs
+//! ([`crate::agent_process::toolkits::CORE_VERBS`]) and nothing else is
+//! grantable, so no tool list travels in [`SessionConfig`]. Each backend
+//! expresses that fixed floor in its own terms (Claude: `--allowedTools` of
+//! the three verbs and `--tools ""`) and keeps provider built-ins off.
 
 pub mod actual;
 mod anthropic_messages;
@@ -135,7 +137,7 @@ pub use cairn_session::config::*;
 
 /// Configuration for starting a session (backend-agnostic).
 ///
-/// All complex resolution (tools, model, prompt, MCP config) is done by the
+/// All complex resolution (model, prompt, MCP config) is done by the
 /// caller in `session.rs`. The backend receives a clean config struct with
 /// everything pre-resolved.
 #[derive(Debug, Clone)]
@@ -170,10 +172,6 @@ pub struct SessionConfig {
     pub(crate) model: Option<Model>,
     /// Explicit session start semantics for this backend invocation.
     pub(crate) session_start: SessionStart,
-    /// Resolved allowed tools list
-    pub(crate) allowed_tools: Vec<String>,
-    /// Resolved disallowed tools list
-    pub(crate) disallowed_tools: Vec<String>,
     /// How the agent's CLI reaches Cairn's MCP server: the stdio `cairn-cmd`
     /// shim or the streamable-HTTP endpoint. Built per run, never shared on
     /// disk; each backend gives it as the session's one server
@@ -334,10 +332,6 @@ pub trait AgentBackend: Send + Sync {
     fn option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {
         Vec::new()
     }
-
-    /// Resolve agent tool names into backend-specific allowed/disallowed lists.
-    /// Called after backend selection, before prompt building.
-    fn resolve_tools(&self, agent_tools: &[String], agent_disallowed: &[String]) -> ResolvedTools;
 
     /// Whether an agent session on this backend, with Cairn's server attached,
     /// runs with every provider-native shell and file-edit tool removed, so
@@ -631,78 +625,6 @@ pub(crate) mod tests {
         assert_eq!(backend_for_model("gpt-6.2-sol"), Some("codex"));
         assert_eq!(backend_for_model("openai/gpt-6.2-sol"), Some("openrouter"));
         assert_eq!(backend_for_model("GPT-6-ASTRA"), Some("codex"));
-    }
-
-    // =========================================================================
-    // resolve_tools (backend-level)
-    // =========================================================================
-
-    /// No bare name reaches `allowed`, whether a planning or todo tool a stale
-    /// config still lists (native `TodoWrite` would silently store nothing), a
-    /// known host-harness built-in, or one no list has ever named. The
-    /// disallow list is exactly the agent's own MCP denials, sorted and
-    /// deduped, since `--tools ""` already keeps every built-in off.
-    #[test]
-    fn claude_resolve_tools_never_allows_a_bare_name_and_disallows_only_the_agents_list() {
-        let backend = claude::ClaudeBackend;
-        let agent_tools: Vec<String> = [
-            "Read",
-            "TodoWrite",
-            "EnterPlanMode",
-            "Monitor",
-            "SendMessage",
-            "FutureBuiltin",
-            "mcp__cairn__create_pr",
-        ]
-        .map(String::from)
-        .to_vec();
-        let agent_disallowed: Vec<String> = [
-            "mcp__cairn__update_issue",
-            "mcp__axon__look",
-            "mcp__cairn__update_issue",
-        ]
-        .map(String::from)
-        .to_vec();
-        let rt = backend.resolve_tools(&agent_tools, &agent_disallowed);
-        assert!(
-            rt.allowed.iter().all(|tool| tool.starts_with("mcp__")),
-            "{:?}",
-            rt.allowed
-        );
-        assert!(rt.allowed.contains(&"mcp__cairn__create_pr".into()));
-        assert_eq!(
-            rt.disallowed,
-            vec![
-                "mcp__axon__look".to_string(),
-                "mcp__cairn__update_issue".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn claude_resolve_tools_drops_dead_cairn_names() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(
-            &[
-                "mcp__cairn__task".into(),
-                "mcp__cairn__batch_tasks".into(),
-                "mcp__cairn__ask_user".into(),
-                "mcp__cairn__web_fetch".into(),
-                "mcp__cairn__web_search".into(),
-            ],
-            &[],
-        );
-        // None of the dead names survive; only the always-on core-verb floor
-        // (CAIRN-1172) remains (the dead `return` tool is no longer auto-added
-        // — CAIRN-2505).
-        assert_eq!(
-            rt.allowed,
-            vec![
-                "mcp__cairn__read".to_string(),
-                "mcp__cairn__write".to_string(),
-                "mcp__cairn__run".to_string(),
-            ]
-        );
     }
 }
 

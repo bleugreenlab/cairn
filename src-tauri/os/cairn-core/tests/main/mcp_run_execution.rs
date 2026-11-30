@@ -346,12 +346,10 @@ fn agent_snapshot() -> AgentSnapshot {
         name: "Builder".to_string(),
         description: String::new(),
         prompt: String::new(),
-        tools: Vec::new(),
         models: Vec::new(),
         selection: None,
         provider_account: None,
         model: None,
-        disallowed_tools: None,
         skills: None,
         // An Allow fence means no OS confinement is applied, keeping these tests
         // platform-independent while still exercising the run_context-driven

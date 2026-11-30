@@ -27,13 +27,11 @@ pub struct FileAgent {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    pub tools: Vec<String>,
     /// The pools and models this agent selects within; empty means the
     /// workspace's default allotment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
-    pub disallowed_tools: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
     pub hooks: Option<serde_json::Value>,
     /// Optional lucide icon name (kebab-case) for the agent's visual identity.
@@ -67,10 +65,8 @@ impl LibraryItem for FileAgent {
             name: _,
             description: _,
             prompt: _,
-            tools,
             models,
             fence,
-            disallowed_tools,
             skills,
             hooks,
             // Its picture in the UI.
@@ -83,10 +79,6 @@ impl LibraryItem for FileAgent {
             file_path: _,
         } = self;
         let mut fields = Map::new();
-        fields.insert("tools".into(), json!(tools));
-        if let Some(denied) = disallowed_tools {
-            fields.insert("disallowedTools".into(), json!(denied));
-        }
         if let Some(fence) = fence {
             fields.insert(
                 "fence".into(),
@@ -129,13 +121,11 @@ impl FileAgent {
             name: self.name.clone(),
             description: self.description.clone(),
             prompt: self.prompt.clone(),
-            tools: self.tools.clone(),
             models: self.models.clone(),
             workspace_id: (!self.origin.is_project()).then(|| "workspace".to_string()),
             project_id: self.origin.is_project().then(|| project_id.to_string()),
             created_at: 0,
             updated_at: 0,
-            disallowed_tools: self.disallowed_tools.clone(),
             skills: self.skills.clone(),
             fence: self.fence,
             icon: self.icon.clone(),
@@ -154,11 +144,9 @@ impl FileAgent {
             name: self.name.clone(),
             description: self.description.clone(),
             prompt: self.prompt.clone(),
-            tools: self.tools.clone(),
             models: self.models.clone(),
             selection: None,
             provider_account: None,
-            disallowed_tools: self.disallowed_tools.clone(),
             skills: self.skills.clone(),
             seed_budget_tokens: self.seed_budget_tokens,
             seed_eras: self.seed_eras,
@@ -403,17 +391,14 @@ fn split_pins(desired: &FileAgent, on_disk: &FileAgent) -> (FileAgent, AgentPin)
 }
 
 /// Whether two agents define the same thing, ignoring formatting the editors
-/// normalize away (surrounding whitespace, an explicit default fence, an empty
-/// versus absent deny-list). Anything this calls different is more than a pin.
+/// normalize away (surrounding whitespace, an explicit default fence). Anything
+/// this calls different is more than a pin.
 fn same_definition(a: &FileAgent, b: &FileAgent) -> bool {
-    let denied = |agent: &FileAgent| agent.disallowed_tools.clone().unwrap_or_default();
     a.name == b.name
         && a.description.trim() == b.description.trim()
         && a.prompt.trim() == b.prompt.trim()
-        && a.tools == b.tools
         && a.models == b.models
         && a.fence.unwrap_or_default() == b.fence.unwrap_or_default()
-        && denied(a) == denied(b)
         && a.skills == b.skills
         && a.hooks == b.hooks
         && a.icon == b.icon
@@ -427,11 +412,9 @@ fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
         id: &agent.id,
         name: &agent.name,
         description: &agent.description,
-        tools: &agent.tools,
         models: &agent.models,
         prompt: &agent.prompt,
         fence: agent.fence,
-        disallowed_tools: agent.disallowed_tools.as_deref(),
         skills: agent.skills.as_deref(),
         hooks: agent.hooks.as_ref(),
         icon: agent.icon.as_deref(),
@@ -516,10 +499,8 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
             name: parsed.name,
             description: parsed.description,
             prompt: parsed.prompt,
-            tools: parsed.tools,
             models: parsed.models,
             fence: parsed.fence,
-            disallowed_tools: parsed.disallowed_tools,
             skills: parsed.skills,
             hooks: parsed.hooks,
             icon: parsed.icon,
@@ -542,8 +523,8 @@ mod tests {
     use crate::library::test_support::*;
     use tempfile::tempdir;
 
-    fn agent_body(name: &str, tools: &str) -> String {
-        format!("---\nname: {name}\ndescription: d\ntools: {tools}\n---\n\n{name} prompt.")
+    fn agent_body(name: &str) -> String {
+        format!("---\nname: {name}\ndescription: d\n---\n\n{name} prompt.")
     }
 
     #[test]
@@ -556,19 +537,19 @@ mod tests {
             &config_dir,
             LibraryKind::Agent,
             "shared",
-            &agent_body("Workspace", "Read"),
+            &agent_body("Workspace"),
         );
         write_item(
             &project_root(&project_dir),
             LibraryKind::Agent,
             "shared",
-            &agent_body("Project", "Read"),
+            &agent_body("Project"),
         );
         write_item(
             &config_dir,
             LibraryKind::Agent,
             "workspace-only",
-            &agent_body("Workspace Only", "Read"),
+            &agent_body("Workspace Only"),
         );
         let roots = LibraryRoots::workspace(&config_dir).with_project(project(
             &project_dir,
@@ -593,12 +574,7 @@ mod tests {
     fn a_workspace_agent_keeps_its_pins_in_the_file() {
         let temp = tempdir().unwrap();
         let config_dir = temp.path();
-        write_item(
-            config_dir,
-            LibraryKind::Agent,
-            "mine",
-            &agent_body("Mine", "Read"),
-        );
+        write_item(config_dir, LibraryKind::Agent, "mine", &agent_body("Mine"));
         let mut stale = agent_pins::AgentPins::default();
         stale.set(
             "mine",
@@ -639,7 +615,7 @@ mod tests {
             &pack_root(config_dir, "core"),
             LibraryKind::Agent,
             "build",
-            &agent_body("Build", "Read"),
+            &agent_body("Build"),
         );
         let before = std::fs::read(&shipped).unwrap();
         let roots = LibraryRoots::workspace(config_dir);

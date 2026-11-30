@@ -223,73 +223,31 @@ pub(crate) async fn is_ancestor(
     .map_err(|error| error.to_string())
 }
 
+/// Whether an ancestor's allow stays within its own effective grants. Only a
+/// fence crossing is delegable. A tool prompt is the operator's to answer: every
+/// agent holds exactly the three Cairn verbs, and no backend raises a tool
+/// prompt for them (Claude allow-lists them, Codex auto-accepts their
+/// elicitations), so any tool a prompt names is outside every ancestor's grants.
 async fn owns_effect(
     orch: &Orchestrator,
     record: &PermissionRequestRecord,
     run_id: &str,
 ) -> Result<bool, String> {
-    if let Some(detail) = parse_crossing_detail(&record.tool_input) {
-        // The operator-only stored-prompt checks run before this check. A
-        // parent cannot manufacture a grant by answering its child's prompt.
-        if detail.names_no_path() {
-            return Ok(false);
-        }
-        match fence_policy_for_run(orch, run_id).await? {
-            Fence::Allow => return Ok(true),
-            Fence::Deny => return Ok(false),
-            Fence::Ask => {}
-        }
-        return Ok(detail.session_key().is_some_and(|key| {
+    let Some(detail) = parse_crossing_detail(&record.tool_input) else {
+        return Ok(false);
+    };
+    // The operator-only stored-prompt checks run before this check. A parent
+    // cannot manufacture a grant by answering its child's prompt.
+    if detail.names_no_path() {
+        return Ok(false);
+    }
+    match fence_policy_for_run(orch, run_id).await? {
+        Fence::Allow => Ok(true),
+        Fence::Deny => Ok(false),
+        Fence::Ask => Ok(detail.session_key().is_some_and(|key| {
             orch.session_allowed_crossings
                 .lock()
                 .is_ok_and(|allowed| allowed.contains(key))
-        }));
+        })),
     }
-    let Some(tool) = permission_request_granted_tool_name(record) else {
-        return Ok(false);
-    };
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let run_id = run_id.to_string();
-    let config = db
-        .read(move |conn| {
-            let run_id = run_id.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT j.agent_config_id, e.snapshot, s.backend FROM runs r
-                 JOIN jobs j ON j.id = r.job_id JOIN executions e ON e.id = j.execution_id
-                 LEFT JOIN sessions s ON s.id = r.session_id
-                 WHERE r.id = ?1",
-                        params![run_id.as_str()],
-                    )
-                    .await?;
-                rows.next()
-                    .await?
-                    .map(|row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)))
-                    .transpose()
-            })
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some((Some(agent_id), Some(snapshot), Some(backend))) = config else {
-        return Ok(false);
-    };
-    let snapshot = crate::config::snapshot_migrate::load(&snapshot)?;
-    let Some(agent) = snapshot.agents.get(&agent_id) else {
-        return Ok(false);
-    };
-    let tools = crate::backends::backend_for_name(Some(&backend)).resolve_tools(
-        &agent.tools,
-        agent.disallowed_tools.as_deref().unwrap_or_default(),
-    );
-    // Only Codex consults the reusable approval set. It must not override
-    // another backend's explicit exclusions or grant that backend native tools.
-    let approved = backend == "codex"
-        && orch
-            .session_allowed_tools
-            .lock()
-            .is_ok_and(|allowed| allowed.contains(&tool));
-    Ok((tools.allowed.contains(&tool) || approved) && !tools.disallowed.contains(&tool))
 }

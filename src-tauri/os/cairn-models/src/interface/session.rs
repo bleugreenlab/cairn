@@ -355,8 +355,6 @@ pub struct ClaudeSpec {
     /// Hook settings delivered as `--settings`. A failure to place them
     /// leaves the flag off rather than failing the launch.
     pub hook_settings: Option<PlacedFile>,
-    pub allowed_tools: Vec<String>,
-    pub disallowed_tools: Vec<String>,
     pub mode: ClaudeMode,
 }
 

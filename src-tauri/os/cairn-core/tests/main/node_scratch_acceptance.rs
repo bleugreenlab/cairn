@@ -369,12 +369,10 @@ fn agent_snapshot() -> AgentSnapshot {
         name: "Builder".to_string(),
         description: String::new(),
         prompt: String::new(),
-        tools: Vec::new(),
         models: Vec::new(),
         selection: None,
         provider_account: None,
         model: None,
-        disallowed_tools: None,
         skills: None,
         // Unconfined, so these tests observe the scratch rather than OS policy.
         fence: None,

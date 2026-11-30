@@ -312,7 +312,7 @@ pub(crate) const AFTER_GATES: KeySpec = KeySpec::new(
 pub(crate) const LAUNCH_OVERRIDES: KeySpec = KeySpec::new(
     "overrides",
     KeyType::Object,
-    "ad-hoc adjustments to THIS launch only, never to the recipe others run. `without:[node,...]` removes nodes and splices their edges through, e.g. {without:[\"review\"]} to skip review on a tiny fix; `nodes:{node:{agent}}` rebinds one node to a different agent and re-resolves its snapshot from that agent's config, e.g. {nodes:{\"builder\":{\"agent\":\"coordinator\"}}}; `agents:{agentId:{...}}` merges agent-snapshot fields (prompt, models, selection, tools, disallowedTools, skills, extras, description), e.g. {agents:{\"builder\":{\"models\":[\"lg\"]}}} to give this launch's builder the lg pool, using the same grammar as the post-create snapshot patch. Address a node by its name or by the agent id it runs — recipe-file node ids are not stable and a token matching no node is refused, never skipped. Removing the trigger, the last agent node, or anything that would strand a node from the trigger is refused; a fence is not settable here",
+    "ad-hoc adjustments to THIS launch only, never to the recipe others run. `without:[node,...]` removes nodes and splices their edges through, e.g. {without:[\"review\"]} to skip review on a tiny fix; `nodes:{node:{agent}}` rebinds one node to a different agent and re-resolves its snapshot from that agent's config, e.g. {nodes:{\"builder\":{\"agent\":\"coordinator\"}}}; `agents:{agentId:{...}}` merges agent-snapshot fields (prompt, models, selection, skills, extras, description), e.g. {agents:{\"builder\":{\"models\":[\"lg\"]}}} to give this launch's builder the lg pool, using the same grammar as the post-create snapshot patch. Address a node by its name or by the agent id it runs — recipe-file node ids are not stable and a token matching no node is refused, never skipped. Removing the trigger, the last agent node, or anything that would strand a node from the trigger is refused; a fence is not settable here",
 );
 pub(crate) const PARENT: KeySpec = KeySpec::new(
     "parent",
@@ -634,8 +634,6 @@ pub(crate) const AGENT_PROMPT: KeySpec = KeySpec::new(
     KeyType::Str,
     "agent system prompt (markdown body)",
 );
-pub(crate) const AGENT_TOOLS: KeySpec =
-    KeySpec::new("tools", KeyType::Array, "tool names; at least one required");
 pub(crate) const AGENT_MODELS: KeySpec = KeySpec::new(
     "models",
     KeyType::Array,
@@ -643,12 +641,6 @@ pub(crate) const AGENT_MODELS: KeySpec = KeySpec::new(
 );
 pub(crate) const AGENT_FENCE: KeySpec =
     KeySpec::new("fence", KeyType::Str, "deny | ask (default) | allow");
-pub(crate) const AGENT_DISALLOWED: KeySpec = KeySpec::with_aliases(
-    "disallowedTools",
-    &["disallowed_tools"],
-    KeyType::Array,
-    "tools to block",
-);
 pub(crate) const AGENT_SKILLS: KeySpec =
     KeySpec::new("skills", KeyType::Array, "skill ids to inject");
 pub(crate) const AGENT_ICON: KeySpec =

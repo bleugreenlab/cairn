@@ -49,7 +49,6 @@ use cairn_models::session::mcp::{
 /// The variable the contract's HTTP MCP server reads its bearer from. A
 /// fixture name: Cairn attaches its own agents over stdio, never this way.
 const FIXTURE_MCP_TOKEN_ENV: &str = "FIXTURE_MCP_TOKEN";
-use cairn_models::wire::claude_stream::init::CORE_VERBS;
 use cairn_models::wire::claude_stream::{parse_event, ClaudeEvent, Init};
 use cairn_models::wire::MessageContent;
 use cairn_platform::services::process::{
@@ -1083,12 +1082,6 @@ impl ContractEnv {
                     name: "settings.json".to_string(),
                     contents,
                 }),
-                allowed_tools: if mcp.is_some() {
-                    CORE_VERBS.map(str::to_string).to_vec()
-                } else {
-                    Vec::new()
-                },
-                disallowed_tools: Vec::new(),
                 mode: launch.mode,
             }),
         };

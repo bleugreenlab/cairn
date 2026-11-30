@@ -64,12 +64,6 @@ impl crate::backends::AgentBackend for RecordingBackend {
     ) -> Vec<cairn_models::types::catalog::ServedVerb> {
         Vec::new()
     }
-    fn resolve_tools(&self, _: &[String], _: &[String]) -> crate::backends::ResolvedTools {
-        crate::backends::ResolvedTools {
-            allowed: Vec::new(),
-            disallowed: Vec::new(),
-        }
-    }
     fn supports_resume(&self) -> bool {
         true
     }

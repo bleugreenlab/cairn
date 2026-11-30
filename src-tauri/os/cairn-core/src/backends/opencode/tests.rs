@@ -366,8 +366,6 @@ fn config_with(
         session_start: SessionStart::New {
             session_id: "session-1".to_string(),
         },
-        allowed_tools: Vec::new(),
-        disallowed_tools: Vec::new(),
         mcp: crate::config::mcp_setup::stdio_attachment(
             "cairn-cmd",
             3849,

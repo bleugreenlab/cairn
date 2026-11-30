@@ -1,13 +1,11 @@
-use super::{CodexBackend, CODEX_BACKEND_NAME};
+use super::CODEX_BACKEND_NAME;
+use crate::agent_process::toolkits::CORE_VERBS;
 use crate::backends::run_state::run_backend_db;
-use crate::backends::AgentBackend;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, LocalDb, RowExt};
-use cairn_config::library::LibraryRoots;
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::codex::app_server::AppServerClient;
 use serde_json::Value;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -64,7 +62,7 @@ fn codex_mcp_elicitation_preflight_response(
         return Ok(None);
     };
 
-    if codex_mcp_tool_is_allowed(orch, run_db, run_id, &tool_name)? {
+    if codex_mcp_tool_is_allowed(orch, &tool_name) {
         log::info!(
             "Auto-accepting Codex MCP elicitation for already-allowed tool {}",
             tool_name
@@ -78,161 +76,14 @@ fn codex_mcp_elicitation_preflight_response(
     Ok(Some(response))
 }
 
-fn codex_mcp_tool_is_allowed(
-    orch: &Orchestrator,
-    run_db: &Arc<LocalDb>,
-    run_id: &str,
-    tool_name: &str,
-) -> Result<bool, String> {
-    if let Ok(allowed) = orch.session_allowed_tools.lock() {
-        if allowed.contains(tool_name) {
-            return Ok(true);
-        }
-    }
-
-    Ok(load_codex_allowed_tools_for_run(orch, run_db, run_id)?.contains(tool_name))
-}
-
-fn load_codex_allowed_tools_for_run(
-    orch: &Orchestrator,
-    run_db: &Arc<LocalDb>,
-    run_id: &str,
-) -> Result<HashSet<String>, String> {
-    use crate::config::agents as config_agents;
-
-    let db = run_db.clone();
-    let run_id = run_id.to_string();
-    let lookup = run_backend_db(CODEX_BACKEND_NAME, async move {
-        db.read(|conn| {
-            let run_id = run_id.clone();
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT job_id, project_id
-                         FROM runs
-                         WHERE id = ?1",
-                        params![run_id.as_str()],
-                    )
-                    .await?;
-                let row = rows.next().await?.ok_or_else(|| {
-                    DbError::internal(format!(
-                        "Failed to load run for Codex MCP approval: {}",
-                        run_id
-                    ))
-                })?;
-                let job_id = row.opt_text(0)?;
-                let project_id = row.opt_text(1)?;
-                let (Some(job_id), Some(project_id)) = (job_id, project_id) else {
-                    return Ok::<_, DbError>(None);
-                };
-
-                let mut rows = conn
-                    .query(
-                        "SELECT agent_config_id, execution_id
-                         FROM jobs
-                         WHERE id = ?1",
-                        params![job_id.as_str()],
-                    )
-                    .await?;
-                let row = rows.next().await?.ok_or_else(|| {
-                    DbError::internal(format!(
-                        "Failed to load job for Codex MCP approval: {}",
-                        job_id
-                    ))
-                })?;
-                let agent_config_id = row.opt_text(0)?;
-                let execution_id = row.opt_text(1)?;
-                let Some(agent_config_id) = agent_config_id else {
-                    return Ok::<_, DbError>(None);
-                };
-
-                let mut rows = conn
-                    .query(
-                        "SELECT repo_path
-                         FROM projects
-                         WHERE id = ?1",
-                        params![project_id.as_str()],
-                    )
-                    .await?;
-                let project_path = rows
-                    .next()
-                    .await?
-                    .map(|row| row.text(0))
-                    .transpose()?
-                    .map(std::path::PathBuf::from);
-
-                let snapshot_json = if let Some(execution_id) = execution_id {
-                    let mut rows = conn
-                        .query(
-                            "SELECT snapshot
-                             FROM executions
-                             WHERE id = ?1",
-                            params![execution_id.as_str()],
-                        )
-                        .await?;
-                    rows.next()
-                        .await?
-                        .map(|row| row.opt_text(0))
-                        .transpose()?
-                        .flatten()
-                } else {
-                    None
-                };
-
-                Ok::<_, DbError>(Some((agent_config_id, project_path, snapshot_json)))
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())
-    })?;
-
-    let Some((agent_config_id, project_path, snapshot_json)) = lookup else {
-        return Ok(HashSet::new());
-    };
-
-    let tool_config = if let Some(snapshot_json) = snapshot_json.as_deref() {
-        load_codex_tool_config_from_snapshot(snapshot_json, &agent_config_id)?
-    } else {
-        None
-    }
-    .or_else(|| {
-        config_agents::get_agent(
-            &LibraryRoots::at(&orch.config_dir, project_path.as_deref()),
-            &agent_config_id,
-        )
-        .ok()
-        .flatten()
-        .map(|agent| (agent.tools, agent.disallowed_tools.unwrap_or_default()))
-    });
-
-    let Some((tools, disallowed_tools)) = tool_config else {
-        return Ok(HashSet::new());
-    };
-
-    let resolved = CodexBackend.resolve_tools(&tools, &disallowed_tools);
-    Ok(resolved.allowed.into_iter().collect())
-}
-
-type CodexToolConfig = (Vec<String>, Vec<String>);
-
-fn load_codex_tool_config_from_snapshot(
-    snapshot_json: &str,
-    agent_config_id: &str,
-) -> Result<Option<CodexToolConfig>, String> {
-    let snapshot: crate::models::ExecutionSnapshot =
-        serde_json::from_str(snapshot_json).map_err(|e| {
-            format!(
-                "Failed to parse execution snapshot for Codex approval: {}",
-                e
-            )
-        })?;
-
-    Ok(snapshot.agents.get(agent_config_id).map(|agent| {
-        (
-            agent.tools.clone(),
-            agent.disallowed_tools.clone().unwrap_or_default(),
-        )
-    }))
+/// Every agent holds exactly the three Cairn verbs; a tool the operator
+/// allowed for the session ("Allow for Session") is approved too.
+fn codex_mcp_tool_is_allowed(orch: &Orchestrator, tool_name: &str) -> bool {
+    CORE_VERBS.contains(&tool_name)
+        || orch
+            .session_allowed_tools
+            .lock()
+            .is_ok_and(|allowed| allowed.contains(tool_name))
 }
 
 #[allow(clippy::too_many_arguments)]
