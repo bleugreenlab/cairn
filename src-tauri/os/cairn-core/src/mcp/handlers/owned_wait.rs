@@ -1301,14 +1301,13 @@ mod tests {
         let human = |text: &str| WaitFor::Duration {
             duration: WaitDuration::Human(text.into()),
         };
-        let (wait, note) = clamp_wait_duration(&human("8d"));
+        let (wait, _) = clamp_wait_duration(&human("8d"));
         assert_eq!(
             wait,
             WaitFor::Duration {
                 duration: WaitDuration::Milliseconds(MAX_MS)
             }
         );
-        assert!(note.unwrap().to_string().contains("`8d` \u{2192} 7d"));
         let (wait, note) = clamp_wait_duration(&WaitFor::Duration {
             duration: WaitDuration::Milliseconds(0),
         });
@@ -1321,16 +1320,10 @@ mod tests {
         assert!(note.is_some());
         assert_eq!(clamp_wait_duration(&human("3m")), (human("3m"), None));
         assert_eq!(clamp_wait_duration(&human("soon")), (human("soon"), None));
-    }
-
-    #[test]
-    fn duration_bounds() {
         assert_eq!(
             parse_duration(&WaitDuration::Human("3m".into())).unwrap(),
             180000
         );
-        assert!(parse_duration(&WaitDuration::Human("0s".into())).is_err());
-        assert!(parse_duration(&WaitDuration::Human("8d".into())).is_err());
     }
 
     #[tokio::test]

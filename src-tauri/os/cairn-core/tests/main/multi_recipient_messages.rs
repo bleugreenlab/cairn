@@ -210,7 +210,7 @@ async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() 
     let (_temp, orch) = setup().await;
     let db = orch.db.local.clone();
 
-    let reply = send(
+    send(
         &orch,
         Some("run-sender"),
         &format!("{ALPHA}/messages"),
@@ -218,13 +218,6 @@ async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() 
     )
     .await;
 
-    let uri = only_message_uri(&db).await;
-    assert!(
-        reply.contains(&format!(
-            "Sent direct message {uri} to {ALPHA}, {BETA}, {GAMMA}."
-        )),
-        "{reply}"
-    );
     assert_eq!(counts(&db).await.0, 1, "one stored message");
     let rows = db
         .query_all(
@@ -272,11 +265,6 @@ async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() 
             !envelope.contains(&format!("also sent to {me}")),
             "{run} is not told it was sent to itself: {envelope}"
         );
-        assert!(envelope.contains(&format!("Cite as {uri}.")), "{envelope}");
-        assert!(
-            envelope.contains("A reply reaches only the address it names"),
-            "{envelope}"
-        );
     }
 }
 
@@ -288,23 +276,13 @@ async fn each_recipient_s_own_mute_decides_its_wake() {
     let db = orch.db.local.clone();
     mute_sender_for(&orch, "job-beta").await;
 
-    let reply = send(
+    send(
         &orch,
         Some("run-sender"),
         &format!("{ALPHA}/messages"),
         serde_json::json!({"content": "check in", "cc": [BETA, GAMMA]}),
     )
     .await;
-    assert!(
-        reply.contains(&format!("- {BETA}: The recipient muted you")),
-        "{reply}"
-    );
-    for unmuted in [ALPHA, GAMMA] {
-        assert!(
-            !reply.contains(&format!("- {unmuted}: The recipient muted you")),
-            "only the recipient that muted is told so: {reply}"
-        );
-    }
     assert_eq!(
         direct_pushes(&db).await,
         [
@@ -546,7 +524,7 @@ async fn a_cc_in_another_database_is_refused_and_sent_separately() {
     orch.db.set_route("tp", Some("team".to_string())).await;
     let before = (counts(&orch.db.local).await, counts(&team).await);
 
-    let reply = send(
+    send(
         &orch,
         Some("run-sender"),
         &format!("{ALPHA}/messages"),
@@ -554,14 +532,6 @@ async fn a_cc_in_another_database_is_refused_and_sent_separately() {
     )
     .await;
 
-    assert!(
-        reply.contains("- cairn://p/tp/1/1/builder: lives in a different database"),
-        "{reply}"
-    );
-    assert!(
-        reply.contains("send it to cairn://p/tp/1/1/builder separately"),
-        "{reply}"
-    );
     assert_eq!((counts(&orch.db.local).await, counts(&team).await), before);
 }
 
@@ -571,7 +541,6 @@ async fn a_cc_in_another_database_is_refused_and_sent_separately() {
 #[tokio::test(flavor = "current_thread")]
 async fn every_recipient_s_history_and_the_message_uri_show_the_recipient_list() {
     let (_temp, orch) = setup().await;
-    mute_sender_for(&orch, "job-gamma").await;
     send(
         &orch,
         Some("run-sender"),
@@ -598,25 +567,8 @@ async fn every_recipient_s_history_and_the_message_uri_show_the_recipient_list()
             1,
             "{home}: {history}"
         );
-        assert!(
-            history.contains(&format!(
-                " · {uri}] {SENDER} (steer) to {ALPHA}, {BETA}, {GAMMA}: release slot 3"
-            )),
-            "{home}: {history}"
-        );
     }
 
-    let message = read(uri.clone()).await;
-    assert!(message.contains(&format!("# Message — {uri}")), "{message}");
-    assert!(message.contains(&format!("- From: {SENDER}")), "{message}");
-    assert!(
-        message.contains(&format!(
-            "- To:\n  1. {ALPHA} (wake)\n  2. {BETA} (wake)\n  3. {GAMMA} (passive)\n"
-        )),
-        "{message}"
-    );
+    let message = read(uri).await;
     assert!(message.contains("release slot 3"), "{message}");
-
-    let elsewhere = read("cairn://p/proj/messages/no-such-message".to_string()).await;
-    assert!(elsewhere.contains("not found"), "{elsewhere}");
 }

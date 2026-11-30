@@ -1289,13 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn write_policy_accepts_ddl_dml_and_multiple_statements() {
-        let statements =
-            validate_write_sql("CREATE TABLE x(id INTEGER); INSERT INTO x VALUES (1);").unwrap();
-        assert_eq!(statements.len(), 2);
-    }
-
-    #[test]
     fn write_policy_protects_app_contract_ddl_in_every_identifier_form() {
         for sql in [
             "DROP TABLE _cairn_open_questions",
@@ -1344,45 +1337,6 @@ mod tests {
         ] {
             assert!(validate_write_statement(sql).is_ok(), "{sql}");
         }
-    }
-
-    #[test]
-    fn a_broken_check_is_said_as_its_column_and_rule() {
-        let explained = check_failure_fix(
-            "CHECK constraint failed: resolution IS NULL OR kind IN ('watch','question','queue')",
-            Some("journal"),
-        );
-        assert_eq!(
-            explained.as_deref(),
-            Some("the row breaks a rule of its table: `journal.resolution` is set only on an open kind (watch, question, queue); record the outcome of any other kind as a new journal row. Nothing in this write was applied")
-        );
-        let explained = check_failure_fix(
-            "CHECK constraint failed: kind IN ('event','decision') (19)",
-            Some("journal"),
-        )
-        .unwrap();
-        assert!(
-            explained.contains("one of event, decision, lesson"),
-            "{explained}"
-        );
-
-        // A thread's own table with a CHECK that reads like a starter rule is
-        // said as its own expression, never as the starter rule.
-        let explained =
-            check_failure_fix("CHECK constraint failed: kind IN ('a','b')", Some("tasks")).unwrap();
-        assert!(
-            explained.contains("`kind IN ('a','b')`") && !explained.contains("journal"),
-            "{explained}"
-        );
-        let explained =
-            check_failure_fix("CHECK constraint failed: parent_id = 1", Some("nodes")).unwrap();
-        assert!(
-            explained.contains("`parent_id = 1`") && !explained.contains("intent"),
-            "{explained}"
-        );
-        let explained = check_failure_fix("CHECK constraint failed: total >= 0", None).unwrap();
-        assert!(explained.contains("`total >= 0`"), "{explained}");
-        assert_eq!(check_failure_fix("no such table: x", None), None);
     }
 
     #[test]

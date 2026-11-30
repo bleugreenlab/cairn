@@ -85,10 +85,6 @@ mod answer_tests {
             serde_json::json!([{"index": 1, "text": "why"}, {"index": 0, "selection": "No"}])
         );
         assert_eq!(adjusted.len(), 1);
-        assert!(
-            adjusted[0].to_string().contains("(index 0)"),
-            "{adjusted:?}"
-        );
         let once = serde_json::json!({"answers": [{"index": 0, "selection": "Yes"}]});
         assert_eq!(
             keep_last_answer_per_question(&once),

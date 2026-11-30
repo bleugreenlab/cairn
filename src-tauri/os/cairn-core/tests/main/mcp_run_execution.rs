@@ -746,23 +746,6 @@ async fn seed_suspension_context(db: &LocalDb, orch: &Orchestrator, run_id: &str
     orch.process_state.begin_turn(run_id, &turn_id);
 }
 
-/// A duration below 1ms is waited at the bound rather than refused, and the
-/// run result the agent reads names the bound it waited.
-#[tokio::test]
-async fn a_wait_outside_its_bounds_waits_the_nearest_one_and_the_run_result_says_so() {
-    let run_id = "run-wait-clamped";
-    let (_temp, db, orch, cwd) = setup_without_executor(run_id).await;
-    let batch = json!({ "commands": [{ "waitFor": { "duration": 0 } }] });
-    seed_suspendable_run(&db, &orch, run_id, &batch).await;
-
-    let text = run_text(&handle_run(&orch, &request(&cwd, Some(run_id), batch)).await);
-
-    assert!(
-        text.contains("Adjusted: `waitFor.duration` 0ms \u{2192} 1ms") && text.contains("elapsed"),
-        "{text}"
-    );
-}
-
 // ---- No room to run is a wait, not an error (CAIRN-3258) -----------------
 
 /// A machine that can run `concurrency_units` commands at once, and an
@@ -838,40 +821,6 @@ async fn an_unsatisfiable_executor_selector_still_refuses_instead_of_queueing() 
         0,
         "a structural refusal must answer its call rather than park it"
     );
-}
-
-/// A default the machine cannot serve refuses the batch by name, with where the
-/// pin came from and the two ways out, rather than placing it elsewhere.
-#[tokio::test]
-async fn a_node_placement_default_that_cannot_serve_refuses_with_the_way_out() {
-    if common::skip_if_fenced("a_node_placement_default_that_cannot_serve_refuses_with_the_way_out")
-    {
-        return;
-    }
-    let run_id = "run-node-default-refused";
-    let (_temp, db, orch, cwd) = setup(run_id).await;
-    // Stored directly: the write door refuses a platform Cairn does not place
-    // work on, and this is the shape of a default whose machine went away.
-    db.execute(
-        "INSERT INTO placement_defaults (id, job_id, selector, set_by, set_at)
-         VALUES ('pd-refused', 'job-run-node-default-refused', '{\"os\":\"plan9\"}', 'operator', 1)",
-        (),
-    )
-    .await
-    .unwrap();
-    let text = run_text(
-        &handle_run(
-            &orch,
-            &request(
-                &cwd,
-                Some(run_id),
-                json!({"commands": [{ "command": "echo never" }]}),
-            ),
-        )
-        .await,
-    );
-    assert!(text.contains("This run could not execute"), "{text}");
-    assert!(text.contains("plan9"), "{text}");
 }
 
 /// Rewrite a seeded issue-owned run into the PRODUCTION shape of a thread

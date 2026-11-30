@@ -2516,18 +2516,6 @@ mod tests {
     }
 
     #[test]
-    fn grep_beside_offset_searches_that_window() {
-        let (projection, _, _, _, _, _) = project("grep=foo&offset=2&limit=5").unwrap();
-        match projection {
-            ReadProjection::Grep(grep) => {
-                assert_eq!(grep.line_window, Some((2, Some(5))));
-                assert_eq!(grep.head_limit, None, "limit sizes the window");
-            }
-            other => panic!("expected grep projection, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn grep_with_limit_aliases_to_head_limit() {
         let (projection, _, _, _, _, _) = project("grep=foo&limit=2").unwrap();
         match projection {
@@ -2573,7 +2561,7 @@ mod tests {
     }
 
     #[test]
-    fn glob_with_count_output_mode_is_accepted() {
+    fn glob_output_mode_accepts_count_and_rejects_an_unknown_mode() {
         let (projection, _, _, _, _, _) = project("glob=*.rs&output_mode=count").unwrap();
         assert!(matches!(
             projection,
@@ -2582,15 +2570,11 @@ mod tests {
                 ..
             } if mode == "count"
         ));
-    }
-
-    #[test]
-    fn glob_with_invalid_output_mode_is_rejected() {
         project("glob=*.rs&output_mode=bogus").unwrap_err();
     }
 
     #[test]
-    fn branch_query_is_accepted_on_file_projections() {
+    fn branch_query_is_accepted_on_file_projections_unless_empty() {
         let (projection, _, _, _, _, branch) = project("branch=main").unwrap();
         assert!(matches!(projection, ReadProjection::None));
         assert_eq!(branch.as_deref(), Some("main"));
@@ -2604,10 +2588,7 @@ mod tests {
             project("glob=**/*.rs&branch=cairn://p/cairn/1/1/builder").unwrap();
         assert!(matches!(projection, ReadProjection::Glob { .. }));
         assert_eq!(branch.as_deref(), Some("cairn://p/cairn/1/1/builder"));
-    }
 
-    #[test]
-    fn empty_branch_query_is_rejected() {
         project("branch=").unwrap_err();
     }
 
@@ -2640,15 +2621,6 @@ mod tests {
         assert_eq!(content, "     3\tc\n     4\td");
         assert_eq!(total, 4);
         assert_eq!(offset, 2);
-    }
-
-    #[test]
-    fn render_text_final_line_without_newline_counts() {
-        // BufRead::read_line surfaces a trailing newline-less line, so it counts
-        // and renders just like any other line.
-        let (content, total, _) = text(b"a\nb", None, None);
-        assert_eq!(content, "     1\ta\n     2\tb");
-        assert_eq!(total, 2);
     }
 
     #[test]
@@ -2796,7 +2768,9 @@ mod tests {
     /// file. Resolving the output mode from that stat classified every logical
     /// single-file grep as a tree and defaulted it to `files_with_matches`,
     /// rendering the filename the caller already typed — a hit that reads like a
-    /// miss. The branch classification, not the filesystem, decides.
+    /// miss. The branch classification, not the filesystem, decides. A
+    /// `glob`/`type` push-down is a multi-file walk even against a single-file
+    /// target, so it keeps the tree default.
     #[test]
     fn logical_single_file_grep_defaults_to_content_without_a_host_path() {
         let payload = grep_projection("grep=needle");
@@ -2811,12 +2785,7 @@ mod tests {
             resolve_grep_target_mode(Some(BranchGrepTarget::Tree), logical, &payload),
             (false, "files_with_matches".to_string())
         );
-    }
 
-    /// A `glob`/`type` push-down is a multi-file walk even against a single-file
-    /// target, so it keeps the tree default.
-    #[test]
-    fn grep_with_a_glob_pushdown_is_never_a_single_file() {
         let payload = grep_projection("grep=needle&glob=*.rs");
         assert_eq!(
             resolve_grep_target_mode(

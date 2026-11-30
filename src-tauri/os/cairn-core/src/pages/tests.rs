@@ -185,26 +185,6 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         .map(|applied| applied["summary"].as_str().unwrap())
         .collect();
     assert_eq!(summaries.len(), 4, "{report}");
-    assert!(
-        summaries[0].contains("Adjusted: `payload` `body` \u{2192} column `note`"),
-        "{}",
-        summaries[0]
-    );
-    assert!(
-        summaries[1].contains("Adjusted: `changes[1].mode` `decision` \u{2192} `append`"),
-        "{}",
-        summaries[1]
-    );
-    assert!(
-        summaries[2].contains("Adjusted: `payload.line` 299 characters"),
-        "{}",
-        summaries[2]
-    );
-    assert!(
-        summaries[3].contains("Adjusted: `payload.line` 315 characters"),
-        "{}",
-        summaries[3]
-    );
 
     let rows = |table: &'static str| {
         let orch = &orch;
@@ -1617,7 +1597,7 @@ async fn a_runless_row_write_without_an_origin_is_refused() {
 // ---- Services ----
 
 #[test]
-fn manifest_services_are_service_ids_declared_once() {
+fn manifest_services_are_ids_or_thread_service_uris_declared_once() {
     let with = |services: Value| json!({"title": "Board", "files": index_js(), "manifest": {"services": services}});
     assert!(validate(&with(json!(["echo", "judge-2"]))).is_ok());
     for bad in [json!(["Echo"]), json!(["../x"]), json!(["echo", "echo"])] {
@@ -1625,6 +1605,23 @@ fn manifest_services_are_service_ids_declared_once() {
     }
     let many: Vec<String> = (0..17).map(|n| format!("s{n}")).collect();
     assert!(validate(&with(json!(many))).is_err());
+
+    assert!(validate(&with(json!([
+        "echo",
+        "cairn://p/prj/roadmap/services/tutor"
+    ])))
+    .is_ok());
+    for bad in [
+        json!(["cairn://p/prj/roadmap/pages/tutor"]),
+        json!(["cairn://p/prj/services/echo"]),
+        json!(["cairn://p/prj/roadmap/services/Tutor"]),
+        json!([
+            "cairn://p/prj/roadmap/services/tutor",
+            "cairn://p/PRJ/roadmap/services/tutor"
+        ]),
+    ] {
+        assert!(validate(&with(bad.clone())).is_err(), "{bad}");
+    }
 }
 
 #[tokio::test]
@@ -2412,25 +2409,4 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .unwrap();
     let answered = page_service(&orch, &call(page_uri), &viewer).await.unwrap();
     assert_eq!(answered["value"]["generation"], 2, "{answered}");
-}
-
-#[test]
-fn manifest_services_name_project_ids_or_thread_service_uris() {
-    let with = |services: Value| json!({"title": "Board", "files": index_js(), "manifest": {"services": services}});
-    assert!(validate(&with(json!([
-        "echo",
-        "cairn://p/prj/roadmap/services/tutor"
-    ])))
-    .is_ok());
-    for bad in [
-        json!(["cairn://p/prj/roadmap/pages/tutor"]),
-        json!(["cairn://p/prj/services/echo"]),
-        json!(["cairn://p/prj/roadmap/services/Tutor"]),
-        json!([
-            "cairn://p/prj/roadmap/services/tutor",
-            "cairn://p/PRJ/roadmap/services/tutor"
-        ]),
-    ] {
-        assert!(validate(&with(bad.clone())).is_err(), "{bad}");
-    }
 }

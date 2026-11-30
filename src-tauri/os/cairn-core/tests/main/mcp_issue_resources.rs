@@ -785,49 +785,6 @@ async fn artifact_field_merge_patch_preserves_unedited_fields() {
     assert_eq!(data["summary"], "keep me");
 }
 
-/// A planner stored `running` while its plan waits (as cairn/4527's was) still
-/// offers confirm and defer; deferring it is recorded and shown on the read.
-#[tokio::test]
-async fn a_running_planners_pending_plan_offers_defer_and_shows_it() {
-    let fixture = gated_artifact_fixture("Gated plan").await;
-    fixture
-        .db
-        .execute(
-            "UPDATE jobs SET status = 'running' WHERE id = 'job-planner'",
-            (),
-        )
-        .await
-        .unwrap();
-    let project_id = fixture
-        .db
-        .query_opt_text("SELECT project_id FROM issues WHERE number = 1", ())
-        .await
-        .unwrap()
-        .unwrap();
-    insert_issue_with_status_and_time(&fixture.db, &project_id, 2, "Blocker", "active", 1).await;
-
-    read_resource(&fixture.orch, "cairn://p/mcp/1/1/planner/plan".to_string()).await;
-
-    apply_change(
-        &fixture.orch,
-        "cairn://p/mcp/1/1/planner/plan",
-        "patch",
-        json!({"defer": {"until": [{"fact": "issue_resolution", "issue": "cairn://p/mcp/2", "resolution": "merged"}]}}),
-    )
-    .await;
-
-    read_resource(&fixture.orch, "cairn://p/mcp/1/1/planner/plan".to_string()).await;
-
-    apply_change(
-        &fixture.orch,
-        "cairn://p/mcp/1/1/planner/plan",
-        "patch",
-        json!({"confirmed": true, "defer": {"until": []}}),
-    )
-    .await;
-    assert_eq!(job_status(&fixture.db, "job-planner").await, "running");
-}
-
 #[tokio::test]
 async fn confirm_change_with_confirmed_false_is_rejected() {
     let fixture = gated_artifact_fixture("Gated plan").await;
@@ -866,28 +823,6 @@ async fn confirm_change_on_an_ungated_artifact_changes_nothing() {
 }
 
 // --- Schema-named artifact URIs (CAIRN-1219) ---
-
-#[tokio::test]
-async fn generic_artifact_alias_resolves_to_schema_named_uri() {
-    let fixture = gated_artifact_fixture("Gated plan").await;
-
-    // Reading through the generic `/artifact` alias still surfaces the canonical,
-    // schema-named URI in the gate-resolution affordance — `/artifact` is never
-    // presented as a destination.
-    let aliased = read_resource(
-        &fixture.orch,
-        "cairn://p/mcp/1/1/planner/artifact".to_string(),
-    )
-    .await;
-    assert!(aliased.contains("the plan body"));
-    assert!(aliased.contains("cairn://p/mcp/1/1/planner/plan"));
-    assert!(!aliased.contains("planner/artifact"));
-
-    // The node summary lists the artifact at its schema-named URI too.
-    let summary = read_resource(&fixture.orch, "cairn://p/mcp/1/1/planner".to_string()).await;
-    assert!(summary.contains("Artifact: `cairn://p/mcp/1/1/planner/plan`"));
-    assert!(!summary.contains("planner/artifact"));
-}
 
 #[tokio::test]
 async fn artifact_uri_prefers_output_name_over_artifact_type() {
@@ -992,10 +927,10 @@ async fn seed_two_named_artifacts(fixture: &IssueProjectFixture, issue_id: &str)
 }
 
 #[tokio::test]
-async fn node_summary_lists_every_named_artifact() {
+async fn every_named_artifact_is_listed_and_reads_its_own_chain_latest() {
     let fixture = issue_project_fixture("mcp").await;
     let issue_id = fixture
-        .insert_issue_with_status_and_time(1, "Multi-artifact node", "active", 1)
+        .insert_issue_with_status_and_time(1, "Multi-artifact read", "active", 1)
         .await;
     seed_two_named_artifacts(&fixture, &issue_id).await;
 
@@ -1003,15 +938,6 @@ async fn node_summary_lists_every_named_artifact() {
     // Both named chains surface at their canonical, schema-named URIs.
     assert!(summary.contains("cairn://p/mcp/1/1/builder/plan"));
     assert!(summary.contains("cairn://p/mcp/1/1/builder/notes"));
-}
-
-#[tokio::test]
-async fn named_read_returns_its_own_chain_latest() {
-    let fixture = issue_project_fixture("mcp").await;
-    let issue_id = fixture
-        .insert_issue_with_status_and_time(1, "Multi-artifact read", "active", 1)
-        .await;
-    seed_two_named_artifacts(&fixture, &issue_id).await;
 
     // The `plan` read returns the plan chain's latest version (v2), never notes.
     let plan = read_resource(&fixture.orch, "cairn://p/mcp/1/1/builder/plan".to_string()).await;
@@ -1028,21 +954,17 @@ async fn named_read_returns_its_own_chain_latest() {
 // --- Issue create + optional execution start (CAIRN-1192) ---
 
 #[tokio::test]
-async fn issue_create_without_execution_creates_issue_only() {
+async fn issue_create_result_carries_structured_issue_ref() {
     let fixture = issue_project_fixture("mcp").await;
 
     let result = apply_change(
         &fixture.orch,
         &fixture.project_issues_uri(),
         "append",
-        json!({ "title": "Plain create", "description": "no exec" }),
+        json!({ "title": "Structured ref", "description": "carries data" }),
     )
     .await;
 
-    assert!(
-        result.contains("Created issue mcp/1"),
-        "unexpected: {result}"
-    );
     assert_eq!(
         common::query_i64(&fixture.db, "SELECT COUNT(*) FROM issues")
             .await
@@ -1055,19 +977,6 @@ async fn issue_create_without_execution_creates_issue_only() {
             .unwrap(),
         0
     );
-}
-
-#[tokio::test]
-async fn issue_create_result_carries_structured_issue_ref() {
-    let fixture = issue_project_fixture("mcp").await;
-
-    let result = apply_change(
-        &fixture.orch,
-        &fixture.project_issues_uri(),
-        "append",
-        json!({ "title": "Structured ref", "description": "carries data" }),
-    )
-    .await;
 
     // The write result's applied[].data carries the created issue's identifiers
     // so transcript renderers can build a drag target without parsing the

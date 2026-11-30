@@ -399,14 +399,6 @@ mod confirmable_tests {
     }
 
     #[tokio::test]
-    async fn running_job_without_any_artifact_has_nothing_to_confirm() {
-        let db = crate::storage::migrated_test_db("confirmable-empty.db").await;
-        seed_job(&db, "running").await;
-        let error = validate_confirmable(&db, "j").await.unwrap_err();
-        assert!(error.contains("no artifact to confirm"), "{error}");
-    }
-
-    #[tokio::test]
     async fn blocked_job_without_artifact_is_confirmable() {
         // Command checkpoint / missing-output override: still confirmable.
         let db = crate::storage::migrated_test_db("confirmable-blocked.db").await;

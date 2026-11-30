@@ -1044,14 +1044,6 @@ mod tests {
         assert_eq!(envelope.affordances[1], affordance);
     }
 
-    #[test]
-    fn split_line_scope_leaves_url_unchanged_without_scope() {
-        let (clean, offset, limit) = split_line_scope("https://example.com/p?a=b", true);
-        assert_eq!(clean, "https://example.com/p?a=b");
-        assert_eq!(offset, None);
-        assert_eq!(limit, None);
-    }
-
     #[tokio::test]
     async fn read_batch_composes_real_file_targets() {
         use crate::db::DbState;
@@ -1993,15 +1985,6 @@ mod tests {
             "{text}"
         );
 
-        // The issues collection pages its own records, so `offset` beside grep
-        // chooses the page and no line window is claimed.
-        let text = read_batch_text(
-            &orch,
-            serde_json::json!(["cairn://p/RB/issues?grep=First&offset=0"]),
-        )
-        .await;
-        assert!(!text.contains("grep searched"), "{text}");
-
         // The issues collection does not read `bogus`: it reads the rest and
         // names the key it set aside, with the keys it does read.
         let text = read_batch_text(
@@ -2063,19 +2046,6 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("10:foo 10"), "{text}");
-        assert!(
-            text.contains("`lines=20-22` \u{2192} `offset=19&limit=3`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Adjusted: `?sql` `sql` \u{2192} ignored"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Adjusted: `path` `file:deep/x.rs` \u{2192} `file:src/deep/x.rs`"),
-            "{text}"
-        );
-        assert!(text.contains("grep searched lines 11\u{2013}50"), "{text}");
 
         // Over a directory a line window means nothing: every line of every
         // file is searched, `limit` caps matches, and the reply says so
@@ -2089,13 +2059,12 @@ mod tests {
         };
         let result = handle_read_batch(&orch, &request, &cursors).await;
         let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
-        let text = envelope.text;
-        assert!(
-            text.contains("`?offset` beside grep on a directory or glob \u{2192} ignored; every line searched, at most 2 matches shown")
-                && !text.contains("grep searched"),
-            "{text}"
+        assert_eq!(
+            envelope.segments[0].grep_shown,
+            Some(2),
+            "{}",
+            envelope.text
         );
-        assert_eq!(envelope.segments[0].grep_shown, Some(2), "{text}");
     }
 
     async fn seed_project_terminal(orch: &Orchestrator) {

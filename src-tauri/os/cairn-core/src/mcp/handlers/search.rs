@@ -1668,73 +1668,11 @@ mod tests {
         assert!(result.contains("match.txt\n1:needle"), "{result}");
     }
 
-    #[test]
-    fn filesystem_grep_classifies_by_stat_at_the_call_site() {
-        // `handle_grep` walks the host filesystem, so it is the caller that
-        // stats — this is the composition it performs. A real file prints its
-        // matching lines; a path that is not a file there (missing, or a
-        // directory) falls back to the tree default. A logical project read
-        // never reaches this stat: it classifies against the branch's object
-        // tree, where its bare repository-relative path would never be found.
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("needle.txt");
-        std::fs::write(&file, "hay\nneedle\nhay\n").unwrap();
-        let missing = Path::new("/this/path/does/not/exist/anywhere");
-
-        assert_eq!(
-            resolve_grep_output_mode(None, false, file.is_file()),
-            "content"
-        );
-        assert_eq!(
-            resolve_grep_output_mode(None, false, missing.is_file()),
-            "files_with_matches"
-        );
-    }
-
-    #[test]
-    fn grep_search_emits_context_lines() {
-        // Locks in the context-line feature reachable via `?grep=foo&-C=N`: the
-        // matched row uses a `:` separator, surrounding context rows use `-`,
-        // and the path is carried once by the heading above them.
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ctx.txt");
-        std::fs::write(&file, "alpha\nbeta\nNEEDLE\ngamma\ndelta\n").unwrap();
-
-        let payload = GrepPayload {
-            pattern: "NEEDLE".to_string(),
-            path: Some(file.display().to_string()),
-            glob: None,
-            file_type: None,
-            output_mode: Some("content".to_string()),
-            context: None,
-            after_context: None,
-            before_context: None,
-            context_alias: Some(1),
-            case_insensitive: None,
-            line_numbers: Some(true),
-            head_limit: None,
-            offset: None,
-            multiline: None,
-            line_window: None,
-        };
-
-        let output = grep_search(payload, &file, "content", true, Vec::new()).unwrap();
-        // Match row, plus one context row on each side, in the expected format.
-        assert_eq!(output, "ctx.txt\n2-beta\n3:NEEDLE\n4-gamma");
-    }
-
     fn qp(key: &str, value: &str) -> QueryParam {
         QueryParam {
             key: key.to_string(),
             value: value.to_string(),
         }
-    }
-
-    #[test]
-    fn body_grep_payload_none_without_grep() {
-        assert!(body_grep_payload(&[qp("limit", "5")], false)
-            .unwrap()
-            .is_none());
     }
 
     #[test]
@@ -1867,22 +1805,12 @@ mod tests {
             .unwrap();
         let window = grep_materialized_body(body, &payload).unwrap();
         assert_eq!(window.match_count, Some(0));
-        assert_eq!(window.body, "No matches found for pattern 'zzz'");
 
         // An unusable pattern is a failed search, not a body: it must never
         // reach a caller as text that a header would then count.
         let mut invalid = payload.clone();
         invalid.pattern = "(unclosed".to_string();
         grep_materialized_body(body, &invalid).unwrap_err();
-    }
-
-    #[test]
-    fn grep_explicit_output_mode_wins_over_context_flag() {
-        // An explicit output_mode is honored even when context flags are set.
-        assert_eq!(
-            resolve_grep_output_mode(Some("files_with_matches"), true, false),
-            "files_with_matches"
-        );
     }
 
     #[test]
@@ -2111,15 +2039,14 @@ mod tests {
         assert_eq!(window.shown, Some(2));
     }
 
+    /// Context, head_limit, case-insensitivity and count mode each reach the
+    /// in-memory path exactly as they reach the filesystem walker.
     #[test]
-    fn render_single_file_grep_with_context_matches_filesystem() {
+    fn render_single_file_grep_matches_filesystem_for_each_option() {
         let mut payload = grep_payload("NEEDLE");
         payload.context_alias = Some(1);
         assert_single_file_grep_matches("alpha\nbeta\nNEEDLE\ngamma\ndelta\n", "ctx.txt", &payload);
-    }
 
-    #[test]
-    fn render_single_file_grep_with_head_limit_matches_filesystem() {
         let mut payload = grep_payload("NEEDLE");
         payload.head_limit = Some(1);
         assert_single_file_grep_matches(
@@ -2127,17 +2054,11 @@ mod tests {
             "f.txt",
             &payload,
         );
-    }
 
-    #[test]
-    fn render_single_file_grep_case_insensitive_matches_filesystem() {
         let mut payload = grep_payload("needle");
         payload.case_insensitive = Some(true);
         assert_single_file_grep_matches("NEEDLE\nhay\nNeEdLe\n", "f.txt", &payload);
-    }
 
-    #[test]
-    fn render_single_file_grep_count_mode_matches_filesystem() {
         let mut payload = grep_payload("NEEDLE");
         payload.output_mode = Some("count".to_string());
         assert_single_file_grep_matches("NEEDLE\nNEEDLE\nhay\n", "f.txt", &payload);

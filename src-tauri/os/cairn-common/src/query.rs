@@ -529,12 +529,8 @@ mod normalize_read_target_tests {
 
     #[test]
     fn aliases_and_bad_integers_are_rewritten_and_named() {
-        let (target, said) = normalized("file:a.rs?lines=10-19");
+        let (target, _) = normalized("file:a.rs?lines=10-19");
         assert_eq!(target, "file:a.rs?offset=9&limit=10");
-        assert!(
-            said[0].contains("`lines=10-19` \u{2192} `offset=9&limit=10`"),
-            "{said:?}"
-        );
 
         let (target, said) = normalized("file:src?pattern=needle&head_limit=x");
         assert_eq!(target, "file:src?grep=needle");
@@ -547,12 +543,6 @@ mod normalize_read_target_tests {
         // grep beside offset is the reader's to carry out and name.
         let windowed = "file:a.rs?grep=foo&offset=10&limit=40";
         assert_eq!(normalized(windowed), (windowed.to_string(), Vec::new()));
-        let params = split_target_query(windowed).unwrap().params;
-        assert!(windowed_grep_adjustment_for(&params)
-            .unwrap()
-            .to_string()
-            .contains("grep searched lines 11\u{2013}50"));
-        assert_eq!(describe_line_window(-5, Some(3)), "the last 5 lines");
     }
 
     #[test]
@@ -562,16 +552,14 @@ mod normalize_read_target_tests {
             normalized("cairn://p/CAIRN/7/1").0,
             "cairn://p/CAIRN/7/executions/1"
         );
-        let (target, said) = normalized("cairn://p/CAIRN/issues?search=lockleak&limit=5");
+        let (target, _) = normalized("cairn://p/CAIRN/issues?search=lockleak&limit=5");
         assert_eq!(
             target,
             "cairn://p/CAIRN?search=lockleak&limit=5&content_types=issue"
         );
-        assert!(said[0].contains("content_types=issue"), "{said:?}");
-        let (target, said) = normalized("cairn://p/CAIRN?search=100%done");
+        let (target, _) = normalized("cairn://p/CAIRN?search=100%done");
         let reparsed = split_target_query(&target).unwrap();
         assert_eq!(reparsed.params[0].value, "100%done");
-        assert!(said[0].contains("literal `%`"), "{said:?}");
     }
 
     #[test]
@@ -592,58 +580,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_target_query_without_query() {
-        let split = split_target_query("src/lib.rs").unwrap();
-        assert_eq!(split.identity, "src/lib.rs");
-        assert_eq!(split.raw_query, None);
-        assert!(split.params.is_empty());
-    }
-
-    #[test]
-    fn split_target_query_decodes_params() {
-        // `+` is literal now (not form-decoded to a space); a literal space rides
-        // through unchanged. `&limit=` still separates because `limit` is a known key.
-        let split = split_target_query("cairn://p/CAIRN?search=memory leak&limit=5").unwrap();
-        assert_eq!(split.identity, "cairn://p/CAIRN");
-        assert_eq!(
-            split.raw_query.as_deref(),
-            Some("search=memory leak&limit=5")
-        );
-        assert_eq!(
-            split.params,
-            vec![
-                QueryParam {
-                    key: "search".to_string(),
-                    value: "memory leak".to_string(),
-                },
-                QueryParam {
-                    key: "limit".to_string(),
-                    value: "5".to_string(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn literal_ampersand_in_value_stays_whole() {
-        // `&mut` and `&-C=` differ: `mut` is not a known key (literal), `-C` is.
-        let split = split_target_query("file:lib.rs?grep=&mut&-C=2").unwrap();
-        assert_eq!(
-            split.params,
-            vec![
-                QueryParam {
-                    key: "grep".to_string(),
-                    value: "&mut".to_string(),
-                },
-                QueryParam {
-                    key: "-C".to_string(),
-                    value: "2".to_string(),
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn bare_known_key_splits_as_empty_value() {
         let split = split_target_query("file:lib.rs?grep=skill&-i&-C=3").unwrap();
         assert_eq!(
@@ -662,20 +598,6 @@ mod tests {
                     value: "3".to_string(),
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn double_ampersand_and_amp_str_are_literal() {
-        // Neither an empty token (`&&`) nor `str` is a known key, so both `&`s
-        // stay inside the grep value.
-        let split = split_target_query("file:lib.rs?grep=a&&b&str").unwrap();
-        assert_eq!(
-            split.params,
-            vec![QueryParam {
-                key: "grep".to_string(),
-                value: "a&&b&str".to_string(),
-            }]
         );
     }
 

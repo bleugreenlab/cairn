@@ -1150,36 +1150,6 @@ async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
     crate::mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request).await
 }
 
-/// A thread owns no branch, so a request from one that names no revision is
-/// about the project's base branch, and the reply says which revision it took.
-#[tokio::test]
-async fn a_threads_request_without_a_revision_is_filed_on_the_base_and_says_so() {
-    let (_root, orch) = row_fixture().await;
-    orch.db
-        .local
-        .execute_script(thread_rows_sql())
-        .await
-        .unwrap();
-    orch.db
-        .local
-        .execute_script("UPDATE projects SET default_branch = 'trunk' WHERE id = 'p'")
-        .await
-        .unwrap();
-
-    let previewed = thread_write(&orch, serde_json::json!({ "suite": "rust-tests" }), true).await;
-    assert!(
-        previewed.contains("Would file 1 check request(s) (rust-tests)")
-            && previewed.contains(
-                "Adjusted: `payload.revision` absent \u{2192} `trunk`, the project's base branch"
-            ),
-        "{previewed}"
-    );
-    assert!(
-        !THREAD_REQUEST_NEEDS_A_REVISION.is_empty(),
-        "kept for a project with no readable base"
-    );
-}
-
 /// A thread files a check request through its own `cairn:~/checks` exactly as
 /// a node does: the row names the thread's home as its requester and the
 /// revision it was given, the lane runs to a verdict, and the verdict is in

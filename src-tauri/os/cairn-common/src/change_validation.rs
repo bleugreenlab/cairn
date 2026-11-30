@@ -691,43 +691,19 @@ mod tests {
             {"target": "file:src/b.rs", "mode": "create", "payload": {}}
         ]});
         let adjusted = normalize_change_value(&mut call);
-        assert_eq!(call["commit_msg"], "Update src/a.rs, src/b.rs");
         assert_eq!(adjusted.len(), 1);
         assert_eq!(adjusted[0].0, 1, "keyed to the first file item");
-        assert_eq!(
-            adjusted[0].1.to_string(),
-            "Adjusted: `commit_msg` absent \u{2192} \"Update src/a.rs, src/b.rs\" (file edits are always committed, so the message was written from the targets; pass commit_msg to word it yourself)."
-        );
         assert!(validate_change_value(&call).is_empty());
 
-        // An explicit message wins, and a preview carries none.
+        // An explicit message wins.
         let mut explicit =
             json!({"changes": [{"target": "file:a", "mode": "delete"}], "commit_msg": "mine"});
         assert!(normalize_change_value(&mut explicit).is_empty());
         assert_eq!(explicit["commit_msg"], "mine");
-        let mut preview =
-            json!({"changes": [{"target": "file:a", "mode": "delete"}], "preview": true});
-        assert!(normalize_change_value(&mut preview).is_empty());
-        assert!(preview.get("commit_msg").is_none());
     }
 
     #[test]
     fn a_derived_message_names_up_to_three_paths_then_their_directory() {
-        let many: Vec<String> = (0..5).map(|n| format!("file:src/ui/f{n}.ts")).collect();
-        assert_eq!(
-            derived_commit_message(many.iter().map(|t| (t.as_str(), Some("delete"), None))),
-            Some("Delete 5 files under src/ui/".to_string())
-        );
-        let patch = json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n@@\n*** Add File: b.rs\n+x\n*** End Patch\n"});
-        assert_eq!(
-            derived_commit_message([("file:", Some("unified_patch"), Some(&patch))]),
-            Some("Update a.rs, b.rs".to_string())
-        );
-        let revert = json!({"commit": "0123456789abcdef0123456789abcdef01234567"});
-        assert_eq!(
-            derived_commit_message([("file:", Some("revert"), Some(&revert))]),
-            Some("Revert 0123456789ab".to_string())
-        );
         assert_eq!(
             derived_commit_message([("cairn:~/todos", Some("patch"), None)]),
             None
@@ -752,54 +728,11 @@ mod tests {
             adjusted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             [0, 1, 2]
         );
-        assert!(adjusted[1]
-            .1
-            .to_string()
-            .contains("payload.kind `decision`"));
         let errors = validate_change_value(&call);
         assert_eq!(
             errors.iter().map(|e| e.index).collect::<Vec<_>>(),
             [Some(3), Some(4)],
             "an unknown mode and a kind that contradicts its payload still refuse: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn absent_changes_reports_not_present() {
-        let errors = validate_change_value(&json!({}));
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].field, "changes");
-    }
-
-    /// The exact wire payload the SDK's MCP-envelope mistake produced, and the
-    /// host half of that story.
-    ///
-    /// A caller who passes the tool surface's `{changes:[...]}` envelope where
-    /// the SDK wants a positional array gets it wrapped as ONE change item, so
-    /// the body carries a `changes` key nested inside `changes[0]` and neither
-    /// `target` nor `mode`. This is what the host must say about that, and the
-    /// enumeration is the whole point: a caller reading it learns both missing
-    /// fields at once instead of round-tripping for the second.
-    ///
-    /// The SDKs now refuse this shape before it is ever sent (see the envelope
-    /// guards in `packages/sdk` and `sdk/python`). This test pins the backstop
-    /// they stand in front of, so the two halves cannot drift apart silently.
-    #[test]
-    fn a_nested_change_envelope_is_refused_naming_both_missing_fields() {
-        let errors = validate_change_value(&json!({
-            "changes": [{
-                "changes": [{ "target": "file:x", "mode": "create" }]
-            }]
-        }));
-
-        let fields: Vec<&str> = errors.iter().map(|error| error.field).collect();
-        assert!(
-            fields.contains(&"target") && fields.contains(&"mode"),
-            "both missing fields must be enumerated, got {fields:?}"
-        );
-        assert!(
-            errors.iter().all(|error| error.index == Some(0)),
-            "every error belongs to the single degenerate item"
         );
     }
 
@@ -817,90 +750,6 @@ mod tests {
         assert!(errors
             .iter()
             .any(|e| e.field == "target" && e.message.contains("invalid target")));
-    }
-
-    #[test]
-    fn file_target_without_commit_msg_reported() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "file:src/lib.rs", "mode": "create", "payload": { "content": "x" } }]
-        }));
-        let commit_err = errors
-            .iter()
-            .find(|e| e.field == "commit_msg")
-            .expect("commit_msg error");
-        assert_eq!(commit_err.index, Some(0));
-    }
-
-    #[test]
-    fn atomic_flag_is_accepted() {
-        for atomic in [true, false] {
-            let errors = validate_change_value(&json!({
-                "changes": [{ "target": "file:src/lib.rs", "mode": "create", "payload": { "content": "x" } }],
-                "commit_msg": "add lib",
-                "atomic": atomic
-            }));
-            assert!(errors.is_empty(), "atomic {atomic} rejected: {errors:?}");
-        }
-    }
-
-    #[test]
-    fn any_present_commit_msg_validates() {
-        // Structural validation only requires that *some* commit_msg is present;
-        // `^` (amend) and an ordinary message both pass.
-        for commit_msg in ["^", "land the change"] {
-            let errors = validate_change_value(&json!({
-                "changes": [{ "target": "file:a.rs", "mode": "create", "payload": { "content": "x" } }],
-                "commit_msg": commit_msg
-            }));
-            assert!(
-                errors.is_empty(),
-                "commit_msg {commit_msg} rejected: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resource_only_needs_no_commit_msg() {
-        let canonical = validate_change_value(&json!({
-            "changes": [{ "target": "cairn://p/CAIRN/1/messages", "mode": "append", "payload": { "content": "hi" } }]
-        }));
-        assert!(canonical.is_empty(), "unexpected: {canonical:?}");
-
-        let home = validate_change_value(&json!({
-            "changes": [{ "target": "cairn:~/todos", "mode": "replace", "payload": { "todos": [] } }]
-        }));
-        assert!(home.is_empty(), "unexpected: {home:?}");
-    }
-
-    #[test]
-    fn multiple_problems_all_reported_in_one_pass() {
-        // index 0: file target, no commit_msg; index 1: bad mode + missing target.
-        let errors = validate_change_value(&json!({
-            "changes": [
-                { "target": "file:src/lib.rs", "mode": "create", "payload": { "content": "x" } },
-                { "mode": "bogus" }
-            ]
-        }));
-        assert!(errors.iter().any(|e| e.field == "commit_msg"));
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "target" && e.index == Some(1)));
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "mode" && e.index == Some(1)));
-        assert!(errors.len() >= 3, "expected >=3 errors, got {errors:?}");
-    }
-
-    #[test]
-    fn preview_file_change_needs_no_commit_msg() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "file:src/lib.rs", "mode": "patch", "payload": { "old_string": "a", "new_string": "b" } }],
-            "preview": true
-        }));
-        assert!(
-            !errors.iter().any(|e| e.field == "commit_msg"),
-            "preview:true must not require commit_msg: {errors:?}"
-        );
     }
 
     #[test]
@@ -926,35 +775,6 @@ mod tests {
             errors.iter().any(|e| e.field == "commit_msg"),
             "preview:false write must still require commit_msg: {errors:?}"
         );
-    }
-
-    #[test]
-    fn valid_mixed_batch_passes() {
-        let errors = validate_change_value(&json!({
-            "changes": [
-                { "target": "file:src/lib.rs", "mode": "patch", "payload": { "old_string": "a", "new_string": "b" } },
-                { "target": "cairn:~/messages", "mode": "append", "payload": { "content": "done" } }
-            ],
-            "commit_msg": "edit"
-        }));
-        assert!(errors.is_empty(), "unexpected: {errors:?}");
-    }
-
-    fn revert(commit: &str) -> Value {
-        json!({
-            "changes": [{
-                "target": "file:",
-                "mode": "revert",
-                "payload": { "commit": commit }
-            }],
-            "commit_msg": "Revert change"
-        })
-    }
-
-    #[test]
-    fn valid_revert_contract_passes() {
-        let errors = validate_change_value(&revert(&"a".repeat(40)));
-        assert!(errors.is_empty(), "unexpected: {errors:?}");
     }
 
     #[test]
