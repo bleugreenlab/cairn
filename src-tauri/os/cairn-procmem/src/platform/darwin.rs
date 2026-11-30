@@ -530,9 +530,27 @@ mod tests {
     /// (waiting = runnable less CPU) depends on.
     #[test]
     fn own_scheduling_reads_runnable_covering_cpu() {
-        let started = std::time::Instant::now();
+        // Spin until this thread has consumed 200 ms of CPU by the kernel's
+        // thread CPU clock, an accounting path independent of the rusage
+        // counters under test. Spinning by wall time instead lets a loaded
+        // host deschedule the thread and starve the CPU floor below.
+        let thread_cpu_ms = || {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+            assert_eq!(rc, 0, "thread cpu clock");
+            now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+        };
+        let wall_cap = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let spin_from = thread_cpu_ms();
         let mut spin = 0_u64;
-        while started.elapsed() < std::time::Duration::from_millis(200) {
+        while thread_cpu_ms() - spin_from < 200 {
+            assert!(
+                std::time::Instant::now() < wall_cap,
+                "200 ms of thread CPU not reached within 10 s of wall time"
+            );
             spin = std::hint::black_box(spin.wrapping_add(1));
         }
         let usage = macos_rusage(std::process::id() as i32).expect("own rusage");
