@@ -210,14 +210,26 @@ pub(crate) async fn render_pool_hardware(
     for machine in &facts.machines {
         let _ = writeln!(
             out,
-            "## {}\n\n- GPU: {} ({}){}\n- memory: {} {}, of which an engine may take {}\n- CPU: {:?}\n- address: {}{}\n{}",
+            "## {}\n\n- GPU: {} ({}){}\n- memory: {} {}, {}\n- CPU: {:?}\n- address: {}{}\n{}",
             machine.name,
-            if machine.gpu.is_empty() { "unnamed" } else { &machine.gpu },
+            if machine.gpu.is_empty() {
+                "unnamed"
+            } else {
+                &machine.gpu
+            },
             machine.family.as_str(),
-            if machine.blackwell { ", Blackwell (FP4 kernels)" } else { "" },
+            if machine.blackwell {
+                ", Blackwell (FP4 kernels)"
+            } else {
+                ""
+            },
             gib(machine.memory_bytes),
             machine.memory,
-            gib(machine.usable_bytes),
+            match (machine.usable_bytes, &machine.usable_unknown) {
+                (Some(usable), _) => format!("of which an engine may take {}", gib(usable)),
+                (None, Some(why)) => format!("of which what an engine may take is unknown: {why}"),
+                (None, None) => "of which what an engine may take is unknown".into(),
+            },
             machine.arch,
             machine.address.as_deref().unwrap_or("unknown"),
             machine
@@ -225,7 +237,11 @@ pub(crate) async fn render_pool_hardware(
                 .as_deref()
                 .map(|link| format!("; link address {link}"))
                 .unwrap_or_default(),
-            if machine.stated { "- stated by the operator, not reported\n" } else { "" },
+            if machine.stated {
+                "- stated by the operator, not reported\n"
+            } else {
+                ""
+            },
         );
     }
     out

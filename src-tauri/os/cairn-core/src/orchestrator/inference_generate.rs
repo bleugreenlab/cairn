@@ -12,8 +12,7 @@
 use std::collections::BTreeMap;
 
 use cairn_common::executor_protocol::{
-    model_gpus, ExecutorHealthSnapshot, GpuDevice, GpuMemory, GpuVendor, GpuWiredLimit,
-    MachineMemory,
+    model_gpus, ExecutorHealthSnapshot, GpuDevice, GpuMemory, GpuVendor, MachineMemory,
 };
 use cairn_common::wire_vocabulary::MeasurementReading;
 use cairn_inference::fit::{self, Arch, HwMemory, MachineHw, PoolHw, Predicted};
@@ -204,19 +203,16 @@ fn hardware_from(
             return Err(format!("{name} has not reported its GPU's memory"))
         }
     };
-    // Only a ceiling the operator set is a number. macOS's default, a gap, and
-    // an executor that predates the reading all leave the fit its fixed share.
+    // A gap and an executor that predates the reading both leave it unknown,
+    // which the fit refuses on Apple rather than guess.
     let wired_limit = match &device.memory {
         MeasurementReading::Measured {
             value:
                 GpuMemory::Unified {
-                    wired_limit:
-                        Some(MeasurementReading::Measured {
-                            value: GpuWiredLimit::Configured { bytes },
-                        }),
+                    wired_limit_bytes: Some(MeasurementReading::Measured { value }),
                     ..
                 },
-        } => Some(*bytes),
+        } => Some(*value),
         _ => None,
     };
     Ok(MachineHw {
@@ -275,11 +271,16 @@ pub struct MachineFacts {
     /// `unified` (the machine's memory is the GPU's) or `discrete`.
     pub memory: &'static str,
     pub memory_bytes: u64,
-    /// What [`fit::fit`] lets an engine take here.
-    pub usable_bytes: u64,
-    /// On Apple silicon, the ceiling the operator set on what Metal lets the
-    /// GPU wire (`iogpu.wired_limit_mb`), which `usable_bytes` is then bounded
-    /// by. Absent where macOS's default share applies.
+    /// What [`fit::fit`] lets an engine take here, absent where it is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_bytes: Option<u64>,
+    /// Why `usable_bytes` is unknown, which is why every fit here is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_unknown: Option<String>,
+    /// On Apple silicon, what Metal lets the GPU wire of the machine's memory
+    /// (`recommendedMaxWorkingSetSize`) as its executor reported it, which
+    /// `usable_bytes` is. Absent on every other family and where none was
+    /// reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wired_limit_bytes: Option<u64>,
     pub arch: Arch,
@@ -334,7 +335,8 @@ pub fn pool_facts(
                         HwMemory::Discrete { .. } => "discrete",
                     },
                     memory_bytes: machine.memory_bytes(),
-                    usable_bytes: machine.usable_bytes(),
+                    usable_bytes: machine.usable_bytes().ok(),
+                    usable_unknown: machine.usable_bytes().err(),
                     wired_limit_bytes: machine.wired_limit,
                     arch: machine.arch,
                     blackwell: machine.blackwell(),
@@ -505,9 +507,7 @@ pub fn starting_profile(
         None if needs_projector(model) => files.projector_for(source),
         None => None,
     };
-    Ok(fit::starting_profile(
-        template, source, model, hardware, &predicted, projector,
-    ))
+    fit::starting_profile(template, source, model, hardware, &predicted, projector)
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,7 +1332,7 @@ requirements:
                         value: UnifiedPool::HostMemory,
                     },
                     apertures: None,
-                    wired_limit: None,
+                    wired_limit_bytes: None,
                 },
             },
             utilization_millis: MeasurementReading::Measured { value: 0 },
@@ -1508,7 +1508,7 @@ requirements:
         assert_eq!(facts.machines[0].memory, "discrete");
         assert_eq!(
             facts.machines[0].usable_bytes,
-            bbs_hw().machines[0].usable_bytes()
+            bbs_hw().machines[0].usable_bytes().ok()
         );
         assert!(!facts.machines[0].blackwell);
     }

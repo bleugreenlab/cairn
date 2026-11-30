@@ -10132,7 +10132,7 @@ pub struct LearnedResourceEstimate {
 /// read rather than a refusal, so the number moves (tenet 541).
 ///
 /// cairn/7564 does not move the number. [`GpuMemory::Unified`] gains a
-/// defaulted `wiredLimit` ([`GpuWiredLimit`]): an Apple silicon executor reads
+/// defaulted `wiredLimit` (`GpuWiredLimit`): an Apple silicon executor reads
 /// `iogpu.wired_limit_mb` and reports the operator's ceiling on what Metal lets
 /// the GPU wire, macOS's default when it reads 0, or a named gap. The
 /// inference fit bounds an Apple machine by a configured ceiling and keeps its
@@ -10164,7 +10164,21 @@ pub struct LearnedResourceEstimate {
 /// `cairn-exec/src/storage.rs`. No
 /// frame, field, default, or code path changes, so an older executor sends and
 /// reads exactly what a newer one does.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 179;
+///
+/// Version 180 (cairn/7845) reports what Metal lets an Apple silicon GPU wire
+/// as a number. [`GpuMemory::Unified`]'s `wiredLimit`, the `iogpu.wired_limit_mb`
+/// sysctl read as macOS's default or the operator's ceiling, is replaced by
+/// `wiredLimitBytes`, the system default Metal device's
+/// `recommendedMaxWorkingSetSize`, which states macOS's default (it grows with
+/// the memory installed) and already reflects a ceiling the operator set. The
+/// `GpuWiredLimit` vocabulary is gone. The inference fit bounds an Apple
+/// machine by that figure alone and no longer assumes a fixed share. What a
+/// runner gets wrong talking to an older executor: it reads that executor's
+/// `wiredLimit` as no figure at all, so an operator's configured ceiling is
+/// dropped and every fit on that Mac is refused until its executor is updated.
+/// An older runner ignores `wiredLimitBytes` and keeps the share it always
+/// used.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 180;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -20045,29 +20059,16 @@ pub enum GpuMemory {
         /// and from an executor that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         apertures: Option<GpuApertures>,
-        /// What Metal lets this GPU wire of the pool, on Apple silicon. `None`
-        /// from every other reader and from an executor that predates it.
+        /// The most of the pool this GPU may wire, on Apple silicon: Metal's
+        /// `recommendedMaxWorkingSetSize`, which is macOS's default share (it
+        /// grows with the memory installed) or the ceiling the operator set
+        /// with `iogpu.wired_limit_mb`. A load past it fails rather than
+        /// pages, so it is the budget a model on such a machine has, not the
+        /// pool. `None` from every other reader and from an executor that
+        /// predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wired_limit: Option<MeasurementReading<GpuWiredLimit>>,
+        wired_limit_bytes: Option<MeasurementReading<u64>>,
     },
-}
-
-/// The ceiling `iogpu.wired_limit_mb` puts on the system memory an Apple
-/// silicon GPU may wire, which Metal reports as `recommendedMaxWorkingSetSize`.
-/// A load past it fails rather than pages, so it is the budget a model on
-/// such a machine has, not the pool.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum GpuWiredLimit {
-    /// The sysctl reads 0: macOS's own default, a share of memory that grows
-    /// with the memory installed and that the sysctl does not state.
-    OsDefault,
-    /// The operator set the sysctl: the GPU may wire at most this much.
-    Configured { bytes: u64 },
 }
 
 /// An integrated GPU's other memory figures, carried for diagnosis and never
@@ -31563,7 +31564,7 @@ mod tests {
                                     value: UnifiedPool::CgroupLimited { limit_bytes: 4 },
                                 },
                                 apertures: None,
-                                wired_limit: None,
+                                wired_limit_bytes: None,
                             },
                         },
                         utilization_millis: MeasurementReading::Unavailable {
@@ -31584,7 +31585,7 @@ mod tests {
                                 pool: MeasurementReading::Measured {
                                     value: UnifiedPool::HostMemory,
                                 },
-                                wired_limit: None,
+                                wired_limit_bytes: None,
                                 apertures: Some(GpuApertures {
                                     carve_out: MeasurementReading::Measured {
                                         value: GpuCarveOut {
@@ -34299,7 +34300,7 @@ mod tests {
                                 value: UnifiedPool::HostMemory,
                             },
                             apertures: None,
-                            wired_limit: None,
+                            wired_limit_bytes: None,
                         },
                     },
                     utilization_millis: MeasurementReading::Measured { value: 350 },
@@ -34319,7 +34320,7 @@ mod tests {
                             pool: MeasurementReading::Measured {
                                 value: UnifiedPool::HostMemory,
                             },
-                            wired_limit: None,
+                            wired_limit_bytes: None,
                             apertures: Some(GpuApertures {
                                 carve_out: MeasurementReading::Measured {
                                     value: GpuCarveOut {
@@ -34348,22 +34349,25 @@ mod tests {
         assert_eq!(decoded.gpus, gpus);
     }
 
-    /// What a runner reads from an executor that predates the apertures: the
-    /// same unified device, with nothing more said about it.
+    /// What a runner reads from an executor that predates the apertures and
+    /// the wired limit: the same unified device, with nothing more said about
+    /// it. A protocol 179 Apple executor's sysctl reading (`wiredLimit`) is no
+    /// figure, and decoding it must not fail the device.
     #[test]
-    fn a_unified_device_without_apertures_decodes_as_none() {
+    fn a_unified_device_from_an_older_executor_decodes_as_none() {
         let memory: GpuMemory = serde_json::from_value(serde_json::json!({
             "kind": "unified",
             "gpuAllocatedBytes": { "kind": "measured", "value": 3 },
-            "source": "nvmlComputeProcesses",
+            "source": "appleDriverInUse",
             "pool": { "kind": "measured", "value": { "kind": "hostMemory" } },
+            "wiredLimit": { "kind": "measured", "value": { "kind": "osDefault" } },
         }))
         .unwrap();
         assert!(matches!(
             memory,
             GpuMemory::Unified {
                 apertures: None,
-                wired_limit: None,
+                wired_limit_bytes: None,
                 ..
             }
         ));
@@ -34404,7 +34408,7 @@ mod tests {
                         value: UnifiedPool::HostMemory,
                     },
                     apertures: None,
-                    wired_limit: None,
+                    wired_limit_bytes: None,
                 },
             },
         );

@@ -576,6 +576,13 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             // token, which `the_usage_probe_never_hands_codex_a_refresh_token`
             // pins beside it.
             "cairn-models-subscriptions/src/usage/codex.rs",
+            // An inference deployment's key: put in the engine's environment
+            // when the executor launches it, sent as the bearer on Cairn's
+            // embed and chat requests to the deployment, and held in the
+            // keychain (and registered for redaction) by the key registry.
+            "cairn-exec/src/deployment.rs",
+            "backends/inference/adapter.rs",
+            "orchestrator/inference_keys.rs",
         ],
         "brokered plaintext must be unwrapped only at a transport boundary",
     );

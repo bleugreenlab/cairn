@@ -217,7 +217,7 @@ use cairn_common::executor_protocol::{
     RetirementOutcome, RetirementPhase, WorkloadSurvivor,
 };
 use cairn_common::executor_protocol::{
-    GpuDevice, GpuMemory, GpuWiredLimit, MachineMemory, UnifiedAllocationSource, UnifiedPool,
+    GpuDevice, GpuMemory, MachineMemory, UnifiedAllocationSource, UnifiedPool,
 };
 
 use crate::fleet::management::{EnrollmentCleanup, EnrollmentOperation};
@@ -7050,7 +7050,7 @@ fn render_gpu_memory(
             source,
             pool,
             apertures,
-            wired_limit,
+            wired_limit_bytes,
         } => {
             // The Memory reading is quoted as the pool only where the executor
             // says it measures the host. Under a cgroup limit it is the limit,
@@ -7114,18 +7114,13 @@ fn render_gpu_memory(
                     )),
                 )
             });
-            let wired_limit = wired_limit.as_ref().map_or(String::new(), |reading| {
+            let wired_limit = wired_limit_bytes.as_ref().map_or(String::new(), |reading| {
                 format!(
                     "; {}",
-                    gpu_field("Metal wired limit", reading, |limit| match limit {
-                        GpuWiredLimit::OsDefault =>
-                            "Metal wired limit macOS's default (iogpu.wired_limit_mb is 0)"
-                                .to_string(),
-                        GpuWiredLimit::Configured { bytes: limit } => format!(
-                            "Metal wired limit {} (iogpu.wired_limit_mb), the most of the pool the GPU may hold",
-                            bytes(*limit)
-                        ),
-                    })
+                    gpu_field("Metal wired limit", reading, |limit| format!(
+                        "Metal wired limit {} (recommendedMaxWorkingSetSize), the most of the pool the GPU may hold",
+                        bytes(*limit)
+                    ))
                 )
             });
             format!(
@@ -11459,7 +11454,7 @@ mod tests {
                 source: UnifiedAllocationSource::NvmlComputeProcesses,
                 pool,
                 apertures: None,
-                wired_limit: None,
+                wired_limit_bytes: None,
             },
             MeasurementReading::Measured { value: 350 },
         )
@@ -11553,7 +11548,7 @@ mod tests {
                     source: UnifiedAllocationSource::AppleDriverInUse,
                     pool: host_pool(),
                     apertures: None,
-                    wired_limit: None,
+                    wired_limit_bytes: None,
                 },
                 MeasurementReading::Unavailable {
                     reason: MeasurementGap::SamplingFailed,

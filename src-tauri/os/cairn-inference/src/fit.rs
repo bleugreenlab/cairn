@@ -13,9 +13,10 @@
 //!   machines carries `weights / k × 1.05` plus a reserve for activations, in
 //!   the memory an engine may use there: 0.90 of a discrete card's VRAM, 0.85
 //!   of a unified machine's memory, or on Apple silicon what Metal lets its GPU
-//!   wire: the ceiling the operator set (`iogpu.wired_limit_mb`, which the
-//!   executor reports as [`MachineHw::wired_limit`]), else [`APPLE_USABLE`].
-//!   That is a bound, never a claim: an engine that
+//!   wire, its `recommendedMaxWorkingSetSize` as the executor reports it
+//!   ([`MachineHw::wired_limit`]). macOS's default share grows with the
+//!   memory installed, so an Apple machine that reports no figure is refused,
+//!   never given a guessed share. That is a bound, never a claim: an engine that
 //!   sizes itself (llama.cpp, MLX) needs only its weights, KV cache and the
 //!   reserve, on unified memory as anywhere (tenet 1363). More than one machine needs a linked
 //!   pool, and `k` must divide the attention heads. The context is the
@@ -54,23 +55,6 @@ const GIB: u64 = 1 << 30;
 pub const RESERVE_BYTES: u64 = 2 * GIB;
 pub const DISCRETE_USABLE: f64 = 0.90;
 pub const UNIFIED_USABLE: f64 = 0.85;
-/// What Metal lets an Apple silicon GPU wire of the machine's memory by
-/// default, its `recommendedMaxWorkingSetSize`, for a machine whose executor
-/// reports no ceiling the operator set. A load past it fails rather than
-/// pages. Raising it (`iogpu.wired_limit_mb`) is the operator's call, never
-/// Cairn's.
-///
-/// macOS's default is no one fraction: it grows with the memory installed.
-/// 0.84 is 110100 MiB of a 128 GiB M4 Max on macOS 26 (llama.cpp b12283's
-/// `--list-devices`, 11-11). A 256 GB M5 Ultra Mac Studio on macOS 27.0 reads
-/// 222.7 GiB, 0.87 (iolaSay, "Mac Studio M5 Ultra 本地大模型与 Splash 改造实测",
-/// 2026-11-11), matching the 239.1 GB a 256 GB M3 Ultra reports
-/// (Augustas11/macprovider#2226). A 48 GB M5 Pro on macOS 27.0 reads 0.78
-/// (searoom.app, "One pool, two ceilings", 2026-09-03). So 0.84 understates
-/// the larger machines, which keeps the fit a bound there, and overstates the
-/// smaller ones. The "75% above 36 GB" figure repeated widely is not what
-/// these machines measure.
-pub const APPLE_USABLE: f64 = 0.84;
 pub const WEIGHT_OVERHEAD: f64 = 1.05;
 pub const MIN_CONTEXT: u64 = 8_192;
 
@@ -236,10 +220,12 @@ pub struct MachineHw {
     pub gpu: String,
     pub memory: HwMemory,
     pub arch: Arch,
-    /// On Apple silicon, the ceiling the operator set on what Metal lets the
-    /// GPU wire (`iogpu.wired_limit_mb`), as the executor read it. `None` for
-    /// macOS's default, an executor that does not report it, and every other
-    /// family.
+    /// On Apple silicon, what Metal lets the GPU wire of the machine's memory
+    /// (`recommendedMaxWorkingSetSize`), as the executor read it: macOS's
+    /// default share, or the ceiling the operator set with
+    /// `iogpu.wired_limit_mb`. A load past it fails rather than pages.
+    /// `None` from an executor that predates the reading, a hardware
+    /// statement, and every other family.
     pub wired_limit: Option<u64>,
 }
 
@@ -255,22 +241,21 @@ pub enum HwMemory {
 }
 
 impl MachineHw {
-    /// What an engine may take on this machine.
-    pub fn usable_bytes(&self) -> u64 {
-        match self.apple_wired_limit() {
-            Some(limit) => limit,
-            None => (self.memory_bytes() as f64 * self.usable_fraction()) as u64,
-        }
-    }
-
-    /// The wired ceiling an Apple machine's operator set, never more than its
-    /// memory: a sysctl above the RAM installed does not add any.
-    fn apple_wired_limit(&self) -> Option<u64> {
+    /// What an engine may take on this machine, or why that is unknown. On
+    /// Apple silicon it is the wired limit, never more than the machine's
+    /// memory (a sysctl above the RAM installed does not add any), and with
+    /// no limit reported it is unknown: macOS's default is no one fraction,
+    /// and a guessed one overstates a small Mac, whose load then fails.
+    pub fn usable_bytes(&self) -> Result<u64, String> {
         match self.family {
-            AcceleratorFamily::Apple => {
-                self.wired_limit.map(|limit| limit.min(self.memory_bytes()))
-            }
-            _ => None,
+            AcceleratorFamily::Apple => match self.wired_limit {
+                Some(limit) => Ok(limit.min(self.memory_bytes())),
+                None => Err(format!(
+                    "{name} reports no Metal working set (recommendedMaxWorkingSetSize), so how much of its memory its GPU may wire is unknown and the fit does not guess it; update {name}'s executor so it reports one, then try again",
+                    name = self.name
+                )),
+            },
+            _ => Ok((self.memory_bytes() as f64 * self.usable_fraction()?) as u64),
         }
     }
 
@@ -283,15 +268,19 @@ impl MachineHw {
         }
     }
 
-    /// The share of [`Self::memory_bytes`] an engine may take.
-    pub fn usable_fraction(&self) -> f64 {
+    /// The share of [`Self::memory_bytes`] an engine may take, or why it is
+    /// unknown ([`Self::usable_bytes`]).
+    pub fn usable_fraction(&self) -> Result<f64, String> {
         match (self.family, self.memory) {
-            (AcceleratorFamily::Apple, _) => match self.apple_wired_limit() {
-                Some(limit) if self.memory_bytes() > 0 => limit as f64 / self.memory_bytes() as f64,
-                _ => APPLE_USABLE,
-            },
-            (_, HwMemory::Unified { .. }) => UNIFIED_USABLE,
-            (_, HwMemory::Discrete { .. }) => DISCRETE_USABLE,
+            (AcceleratorFamily::Apple, _) => {
+                let usable = self.usable_bytes()?;
+                Ok(match self.memory_bytes() {
+                    0 => 0.0,
+                    memory => usable as f64 / memory as f64,
+                })
+            }
+            (_, HwMemory::Unified { .. }) => Ok(UNIFIED_USABLE),
+            (_, HwMemory::Discrete { .. }) => Ok(DISCRETE_USABLE),
         }
     }
 
@@ -463,6 +452,8 @@ pub fn fit(model: &Model, weight_bytes: u64, pool: &PoolHw) -> Result<Predicted,
         .machines
         .iter()
         .map(MachineHw::usable_bytes)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .min()
         .unwrap_or(0);
     let max_k = if pool.linked {
@@ -521,7 +512,8 @@ fn embeds(model: &Model) -> bool {
 /// alone. Every shard of a split source is pinned and `-m` names the first,
 /// which llama.cpp loads the rest beside. A native template makes a native
 /// profile, which reads the pinned files from the machine's own Hugging Face
-/// cache (`{cache}`); a container template mounts them.
+/// cache (`{cache}`); a container template mounts them. Refused only where
+/// the machine's usable memory is unknown ([`MachineHw::usable_bytes`]).
 pub fn starting_profile(
     template: &Template,
     source: &WeightSource,
@@ -529,7 +521,7 @@ pub fn starting_profile(
     pool: &PoolHw,
     predicted: &Predicted,
     projector: Option<&AuxiliaryFile>,
-) -> InferenceProfile {
+) -> Result<InferenceProfile, String> {
     let k = predicted.machines;
     let machine = &pool.machines[0];
     let mut command = template.command.clone();
@@ -557,7 +549,7 @@ pub fn starting_profile(
                 "--max-model-len".into(),
                 predicted.context.to_string(),
                 "--gpu-memory-utilization".into(),
-                format!("{:.2}", machine.usable_fraction()),
+                format!("{:.2}", machine.usable_fraction()?),
             ]);
             if embed {
                 command.extend(["--runner".into(), "pooling".into()]);
@@ -591,7 +583,7 @@ pub fn starting_profile(
     }
     let need = match template.server {
         // vLLM takes its whole memory share up front.
-        Server::Vllm => machine.usable_bytes(),
+        Server::Vllm => machine.usable_bytes()?,
         Server::LlamaCpp | Server::MlxLm | Server::Omlx => {
             predicted.per_machine_bytes
                 + projector.map_or(0, |p| p.file.size)
@@ -631,7 +623,7 @@ pub fn starting_profile(
         }
         None => container_engine(template, command, k, mount_to),
     };
-    InferenceProfile {
+    Ok(InferenceProfile {
         id: profile_id(
             &model.name,
             Some(&source.quantization),
@@ -682,7 +674,7 @@ pub fn starting_profile(
             memory: Some(memory),
         },
         notes: template.notes.clone(),
-    }
+    })
 }
 
 /// A container template's engine running `command`, with the rendezvous of a
@@ -1129,7 +1121,8 @@ mod tests {
         profile.engine.args()
     }
 
-    /// A Mac Studio: an M5 Ultra's 256 GiB, all of it the GPU's to share.
+    /// A Mac Studio: an M5 Ultra's 256 GiB, of which Metal lets the GPU wire
+    /// 222.7 GiB at macOS's default (iolaSay, 2026-11-11).
     fn studio() -> PoolHw {
         PoolHw {
             machines: vec![MachineHw {
@@ -1138,10 +1131,56 @@ mod tests {
                 gpu: "Apple M5 Ultra".into(),
                 memory: HwMemory::Unified { total: 256 * GIB },
                 arch: Arch::Aarch64,
-                wired_limit: None,
+                wired_limit: Some(2227 * GIB / 10),
             }],
             linked: false,
         }
+    }
+
+    /// bgsrv-mac: an M4 Pro's 24 GiB, of which Metal recommends
+    /// 19,069,665,280 bytes (0.74) with `iogpu.wired_limit_mb` at 0 on macOS
+    /// 26.6, read through its executor on 11-30.
+    fn mini(wired_limit: Option<u64>) -> PoolHw {
+        PoolHw {
+            machines: vec![MachineHw {
+                name: "bgsrv-mac".into(),
+                family: AcceleratorFamily::Apple,
+                gpu: "Apple M4 Pro".into(),
+                memory: HwMemory::Unified { total: 24 * GIB },
+                arch: Arch::Aarch64,
+                wired_limit,
+            }],
+            linked: false,
+        }
+    }
+
+    /// 16 GiB of weights need 18.8 GiB with overhead and the reserve: under
+    /// the 20.2 GiB a fixed 0.84 would have claimed of 24 GiB, over the
+    /// 17.8 GiB Metal actually lets the M4 Pro wire.
+    #[test]
+    fn an_apple_fit_is_bounded_by_the_working_set_metal_reports() {
+        let model = Model::named("m");
+        let pool = mini(Some(19_069_665_280));
+        assert_eq!(pool.machines[0].usable_bytes(), Ok(19_069_665_280));
+        let why = fit(&model, 16 * GIB, &pool).unwrap_err();
+        assert!(why.contains("17.8 GiB to give"), "{why}");
+        let predicted = fit(&model, 14 * GIB, &pool).unwrap();
+        assert_eq!(predicted.machines, 1);
+        assert!(predicted.per_machine_bytes <= 19_069_665_280);
+    }
+
+    /// An executor that predates the reading says nothing of the working set,
+    /// and the fit refuses rather than taking a share that overstates a small
+    /// Mac.
+    #[test]
+    fn an_apple_machine_without_a_working_set_is_refused_not_guessed() {
+        let why = fit(&Model::named("m"), GIB, &mini(None)).unwrap_err();
+        assert!(
+            why.starts_with("bgsrv-mac reports no Metal working set")
+                && why.contains("update bgsrv-mac's executor"),
+            "{why}"
+        );
+        assert_eq!(mini(None).machines[0].usable_fraction(), Err(why));
     }
 
     #[test]
@@ -1174,7 +1213,7 @@ mod tests {
         assert_eq!(predicted.machines, 1);
         let metal = template("llamacpp-metal");
         metal.reads(q8.format).unwrap();
-        let profile = starting_profile(metal, q8, &model, &studio(), &predicted, None);
+        let profile = starting_profile(metal, q8, &model, &studio(), &predicted, None).unwrap();
         assert_eq!(profile.problems(), vec![]);
         let Some(MemoryPerMachine::Unified { system }) = profile.requirements.memory else {
             panic!("{:?}", profile.requirements.memory)
@@ -1231,7 +1270,8 @@ mod tests {
             &studio(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(profile.problems(), vec![]);
         assert_eq!(profile.quantization.as_deref(), Some("4bit"));
         assert!(
@@ -1247,14 +1287,17 @@ mod tests {
             kv: Some((tokens, _)),
             ..
         } = predict_need(
-            &unstated(starting_profile(
-                template("mlxlm-metal"),
-                source,
-                &model,
-                &studio(),
-                &predicted,
-                None,
-            )),
+            &unstated(
+                starting_profile(
+                    template("mlxlm-metal"),
+                    source,
+                    &model,
+                    &studio(),
+                    &predicted,
+                    None,
+                )
+                .unwrap(),
+            ),
             Some(&model),
         )
         .unwrap()
@@ -1281,7 +1324,8 @@ mod tests {
             &studio(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(profile.problems(), vec![]);
         assert_eq!(profile.served_name, "Qwen3.6-35B-A3B");
         assert!(!profile.model.config_files.is_empty());
@@ -1306,7 +1350,8 @@ mod tests {
             &studio(),
             &predicted,
             files.projector_for(q8),
-        );
+        )
+        .unwrap();
         assert_eq!(profile.problems(), vec![]);
         let mmproj = args(&profile)
             .windows(2)
@@ -1388,7 +1433,7 @@ mod tests {
         let predicted = fit(&model, q8.bytes(), &halo()).unwrap();
         let rocm = template("llamacpp-rocm");
         rocm.serves(&halo()).unwrap();
-        let profile = starting_profile(rocm, q8, &model, &halo(), &predicted, None);
+        let profile = starting_profile(rocm, q8, &model, &halo(), &predicted, None).unwrap();
         assert_eq!(profile.problems(), vec![]);
         assert!(
             matches!(
@@ -1451,7 +1496,8 @@ mod tests {
             &sparks(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(profile.problems(), vec![]);
         let Engine::Container(container) = &profile.engine else {
             unreachable!()
@@ -1487,7 +1533,8 @@ mod tests {
             &halo(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(llama.problems(), vec![]);
         assert_eq!(
             llama.origin,
@@ -1539,7 +1586,8 @@ mod tests {
             &one_spark,
             &predicted,
             projector,
-        );
+        )
+        .unwrap();
         assert_eq!(with.problems(), vec![]);
         assert_eq!(with.model.weights.len(), 2);
         assert_eq!(with.model.weights[0].path, "Qwen3.6-35B-A3B-BF16.gguf");
@@ -1562,7 +1610,8 @@ mod tests {
             &one_spark,
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(
             without.modalities.unwrap().input,
             vec![Modality::Text],
@@ -1626,7 +1675,8 @@ mod tests {
             &sparks(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         let stated = match profile.requirements.memory {
             Some(MemoryPerMachine::Unified { system }) => system.0,
             ref other => panic!("{other:?}"),
@@ -1647,7 +1697,7 @@ mod tests {
         );
         assert_eq!(
             format!("{fraction:.2}"),
-            format!("{:.2}", sparks().machines[0].usable_fraction())
+            format!("{:.2}", sparks().machines[0].usable_fraction().unwrap())
         );
         assert_eq!(
             need.bytes_on(Some(128 * GIB)),
@@ -1672,7 +1722,8 @@ mod tests {
             &bbs(),
             &predicted,
             None,
-        );
+        )
+        .unwrap();
         let stated = profile.requirements.memory;
         let PredictedNeed::Sized {
             bytes,

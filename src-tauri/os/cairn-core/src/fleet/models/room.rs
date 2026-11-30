@@ -536,7 +536,7 @@ mod tests {
                     value: UnifiedPool::HostMemory,
                 },
                 apertures: None,
-                wired_limit: None,
+                wired_limit_bytes: None,
             },
         );
         let host = |devices| HostHealth {
