@@ -1512,7 +1512,7 @@ mod execution_snapshot_read_tests {
                 id: "ui".to_string(),
                 name: "UI Skill".to_string(),
                 description: String::new(),
-                prompt: String::new(),
+                prompt: crate::models::SkillPrompt::inline(""),
                 allowed_tools: None,
             },
         );

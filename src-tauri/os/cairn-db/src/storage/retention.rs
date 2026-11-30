@@ -215,11 +215,18 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("camps", SKELETON),
     keep("merge_requests", SKELETON),
     keep("pack_catalog", SKELETON),
+    // About 0.15 GB once snapshots name their skills' prompts by sha256
+    // (cairn/7805); 1.66 GB on the 11-29 store before the sharing walk.
     keep(
         "executions",
-        "skeleton; delegated packets live in their own table (cairn/5597)",
+        "skeleton; delegated packets live in their own table (cairn/5597) and skill prompts in snapshot_skill_prompts (cairn/7805)",
     )
     .budget(1_200),
+    keep(
+        "snapshot_skill_prompts",
+        "one row per distinct skill prompt text execution snapshots name: bounded by skill revisions, about 1 MB for the 11-29 store's newest 1,500 executions",
+    )
+    .budget(32),
     keep("workspaces", "structural root"),
     keep("teams", "structural root"),
     keep("project_routes", "structural root: the project router"),
@@ -726,6 +733,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     keep("delegated_packet_backfill_state", MARKER),
     keep("cached_result_slimming_state", MARKER),
+    keep("skill_prompt_sharing_state", MARKER),
     keep("attention_push_retirement_backfill", MARKER),
     keep("embedding_state", MARKER),
     keep("integrity_sweep_state", MARKER),

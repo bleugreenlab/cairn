@@ -1039,9 +1039,23 @@ async fn copy_project_graph(
             // of the copy, the team's insert trigger mints the next team number.
             columns.retain(|column| column != "number");
         }
-        let rows = load_rows(source, spec.table, copy_where_sql, project_id, &columns).await?;
+        let mut rows = load_rows(source, spec.table, copy_where_sql, project_id, &columns).await?;
         if rows.is_empty() {
             continue;
+        }
+        if spec.table == "executions" {
+            // A team replica has no prompt table, so its snapshots carry their
+            // skills' prompts inline.
+            if let Some(at) = columns.iter().position(|column| column == "snapshot") {
+                for values in &mut rows {
+                    if let Value::Text(json) = &values[at] {
+                        let inline =
+                            crate::storage::skill_prompts::inline_snapshot_text(source, json)
+                                .await?;
+                        values[at] = Value::Text(inline);
+                    }
+                }
+            }
         }
         let id_columns = manifests.get(spec.table).ok_or_else(|| {
             MoveProjectError::Internal(format!("missing re-key manifest for {}", spec.table))

@@ -1477,7 +1477,10 @@ async fn export_table(
                         written.rows += writer.drain(owning_db, &mut sink, events).await?;
                     }
                 }
-                (PageRow::Plain(object), _) => {
+                (PageRow::Plain(mut object), _) => {
+                    if name == "executions" {
+                        inline_snapshot(db, &mut object).await?;
+                    }
                     sink.push(&object).await?;
                     written.rows += 1;
                 }
@@ -1536,6 +1539,17 @@ async fn export_table(
 }
 
 /// One non-event row as a JSON object, observing its timestamp columns.
+/// An exported execution's snapshot with its skills' prompts inline, so the
+/// export stands without this database's `snapshot_skill_prompts`.
+async fn inline_snapshot(db: &LocalDb, object: &mut Json) -> Result<(), String> {
+    if let Some(Json::String(snapshot)) = object.get_mut("snapshot") {
+        *snapshot = crate::storage::skill_prompts::inline_snapshot_text(db, snapshot)
+            .await
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
 fn plain_object(
     row: &Row,
     columns: &[Column],

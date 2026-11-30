@@ -76,7 +76,11 @@
 //!                              folds, and wall time, and what remains eligible.
 //!                              Admitted through scripts/db-census-window.ts
 //!                              `--kind retention-archive`, which passes the
-//!                              clone directory for `{clone}`
+//!                              clone directory for `{clone}`. Before the
+//!                              passes, walks the skill prompt sharing to the
+//!                              end and reports it under `skill_prompts`: used
+//!                              pages before and after, pages, rows rewritten,
+//!                              the longest write and the folds
 //!   qosprobe                   the QoS class a plain `std::thread` gets when a
 //!                              user-initiated thread spawns it, which is how a
 //!                              production runtime worker spawns the checkpoint
@@ -425,6 +429,7 @@ async fn archive(
         return Err("a content store was already installed".into());
     }
     let inherited = quiet_fold(&db).await?;
+    let skill_prompts = share_skill_prompts(&db).await?;
 
     let cutoff = now - EvictorState::default().history_window_secs();
     let used_before = used_bytes(&db).await.map_err(|e| e.to_string())?;
@@ -535,6 +540,7 @@ async fn archive(
         "migrations_applied": applied,
         "migrate_s": migrate_s,
         "inherited_fold": inherited,
+        "skill_prompts": skill_prompts,
         "clock": now,
         "window_cutoff": cutoff,
         "ended": ended,
@@ -577,6 +583,88 @@ async fn archive(
     std::fs::write(out, serde_json::to_string_pretty(&doc).unwrap())
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     Ok(doc)
+}
+
+/// The skill prompt sharing walk (`storage::skill_prompts::share_page`) to
+/// the end, folding the log at the production threshold as the boot walk
+/// does: used pages before and after a final fold, pages, rows rewritten and
+/// their bytes, write and read times, folds, and wall time.
+async fn share_skill_prompts(db: &LocalDb) -> Res<Json> {
+    use cairn_db::storage::history_pack::budget::used_bytes;
+    use cairn_db::storage::skill_prompts::{share_page, sharing_state};
+    use cairn_db::storage::FOLD_AT_LOG_BYTES;
+
+    let used_before = used_bytes(db).await.map_err(|e| e.to_string())?;
+    let (mut cursor, completed) = sharing_state(db).await.map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let (mut pages, mut rows, mut rewritten, mut contended) = (0usize, 0usize, 0usize, 0usize);
+    let (mut before, mut after) = (0u64, 0u64);
+    let (mut read_ms, mut write_ms, mut fold_ms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut log_peak = db.logical_log_bytes();
+    while !completed {
+        let (page, next) = share_page(db, cursor).await.map_err(|e| e.to_string())?;
+        pages += 1;
+        rows += page.rows_read;
+        rewritten += page.rewritten;
+        contended += page.contended;
+        before += page.bytes_before;
+        after += page.bytes_after;
+        read_ms.push(page.read.as_millis() as u64);
+        write_ms.push(page.write.as_millis() as u64);
+        cursor = next;
+        log_peak = log_peak.max(db.logical_log_bytes());
+        if page.done {
+            break;
+        }
+        if db.logical_log_bytes() >= FOLD_AT_LOG_BYTES {
+            let folding = Instant::now();
+            db.checkpoint(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
+                .await
+                .map_err(|e| e.to_string())?;
+            fold_ms.push(folding.elapsed().as_millis() as u64);
+        }
+    }
+    let wall_s = started.elapsed().as_secs_f64();
+    let final_fold = quiet_fold(db).await?;
+    let used_after = used_bytes(db).await.map_err(|e| e.to_string())?;
+    let prompts = db
+        .query_one(
+            "SELECT COUNT(*), COALESCE(SUM(length(prompt)), 0) FROM snapshot_skill_prompts",
+            (),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let stats = |values: &[u64]| {
+        json!({
+            "p50": quantile(values, 0.5),
+            "p99": quantile(values, 0.99),
+            "max": values.iter().max().copied().unwrap_or(0),
+        })
+    };
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    Ok(json!({
+        "already_complete": completed,
+        "wall_s": wall_s,
+        "pages": pages,
+        "rows_read": rows,
+        "rewritten": rewritten,
+        "contended": contended,
+        "snapshot_gb_before": gb(before),
+        "snapshot_gb_after": gb(after),
+        "distinct_prompts": prompts.0,
+        "prompt_mb": prompts.1 as f64 / 1e6,
+        "read_ms": stats(&read_ms),
+        "write_ms": stats(&write_ms),
+        "writes_over_1s": write_ms.iter().filter(|ms| **ms > 1000).count(),
+        "fold_count": fold_ms.len(),
+        "fold_ms": stats(&fold_ms),
+        "log_mib_peak": log_peak as f64 / 1048576.0,
+        "final_fold": final_fold,
+        "used_gb_before": gb(used_before),
+        "used_gb_after": gb(used_after),
+        "freed_gb": gb(used_before.saturating_sub(used_after)),
+    }))
 }
 
 async fn archive_eligible(db: &LocalDb, cutoff: i64) -> Res<Json> {

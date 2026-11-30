@@ -434,7 +434,7 @@ async fn launch_recipe_execution(
         }
     }
 
-    let (recipe, snapshot) = compose_launch_snapshot(
+    let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
         &db,
         issue_id,
@@ -447,6 +447,9 @@ async fn launch_recipe_execution(
         trigger_type.clone(),
     )
     .await?;
+    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
     // Gates whose evidence is already in wait on nothing, so the cycle refusal
@@ -777,6 +780,9 @@ pub async fn start_manual_execution_impl(
         branch_target,
         &recipe.branch_targets,
     )?;
+    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
     // Create execution
@@ -847,7 +853,7 @@ pub(crate) async fn start_event_triggered_execution(
 
     // Build execution snapshot with event payload.
     let project_path = project_path_for_recipe(&db, project_id).await?;
-    let snapshot = build_execution_snapshot_from_files(
+    let mut snapshot = build_execution_snapshot_from_files(
         orch,
         Some(&project_path),
         recipe,
@@ -856,6 +862,9 @@ pub(crate) async fn start_event_triggered_execution(
         trigger_type,
         Some(event_payload),
     )?;
+    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+        .await
+        .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
     // An event-triggered launch carrying an issue goes through the same atomic
@@ -1884,7 +1893,7 @@ fn load_all_skills(
                         id: skill.id,
                         name: skill.name,
                         description: skill.description,
-                        prompt: skill.prompt,
+                        prompt: crate::models::SkillPrompt::inline(skill.prompt),
                         allowed_tools: skill.allowed_tools,
                     });
             }

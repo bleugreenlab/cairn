@@ -290,6 +290,9 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     snapshot
         .agents
         .insert(agent_config_id.to_string(), resolved);
+    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+        .await
+        .map_err(|e| db_error("Failed to store skill prompts", e))?;
     let snapshot_json = snapshot.to_json()?;
     write_execution_snapshot(&db, execution_id, snapshot_json).await
 }
@@ -359,7 +362,7 @@ async fn create_host_execution(
         agents.insert(agent_config_id.to_string(), agent);
     }
     let now = chrono::Utc::now().timestamp();
-    let snapshot = ExecutionSnapshot {
+    let mut snapshot = ExecutionSnapshot {
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: format!("host-{}", job.id),
@@ -382,6 +385,9 @@ async fn create_host_execution(
         branch_target: Default::default(),
         created_at: now,
     };
+    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+        .await
+        .map_err(|e| db_error("Failed to store skill prompts", e))?;
     let snapshot_json = snapshot.to_json()?;
 
     let seq = match job.issue_id.as_deref() {
@@ -472,7 +478,7 @@ fn host_skill_snapshots(
                 id: skill.id,
                 name: skill.name,
                 description: skill.description,
-                prompt: skill.prompt,
+                prompt: crate::models::SkillPrompt::inline(skill.prompt),
                 allowed_tools: skill.allowed_tools,
             });
     }

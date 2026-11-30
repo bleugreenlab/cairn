@@ -156,8 +156,8 @@ pub use workflow::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 pub use snapshot::{
     merge_agent_patch, AgentSnapshot, DelegatedOutputContract, DelegatedOwnershipScope,
     DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus, DelegatedWorkPacket,
-    DelegationOrigin, ExecutionSnapshot, RecipeSnapshot, SkillSnapshot, SnapshotOverrides,
-    TriggerContext,
+    DelegationOrigin, ExecutionSnapshot, RecipeSnapshot, SkillPrompt, SkillSnapshot,
+    SnapshotOverrides, TriggerContext, SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
 };
 
 // Launch-time snapshot deltas (the agent-side grammar for SnapshotOverrides)

@@ -3700,6 +3700,39 @@ impl Orchestrator {
         cairn_common::task::spawn(async move { orch.run_cached_result_slimming().await });
     }
 
+    /// Store the skill prompts execution snapshots copied inline once, by
+    /// sha256 (cairn/7805), resuming wherever the last start stopped. Gated by
+    /// `skill_prompt_sharing_state`, so once the walk has finished every later
+    /// start pays one read. Nothing waits on it: an unshared snapshot reads as
+    /// before.
+    pub async fn run_skill_prompt_sharing(&self) {
+        use crate::execution::skill_prompt_sharing::{share_snapshot_skill_prompts, PAGE_PAUSE};
+        match share_snapshot_skill_prompts(&self.db.local, PAGE_PAUSE).await {
+            Ok(report) if report.rows_read > 0 => log::info!(
+                "skill prompt sharing: read {} snapshots in {} pages, rewrote {} ({} -> {} bytes), \
+                 {} changed under the walk, longest write {} ms, {} fold(s){}",
+                report.rows_read,
+                report.pages,
+                report.rewritten,
+                report.bytes_before,
+                report.bytes_after,
+                report.contended,
+                report.longest_write.as_millis(),
+                report.folds,
+                if report.completed { "; complete" } else { "" },
+            ),
+            Ok(_) => {}
+            Err(e) => log::warn!("skill prompt sharing failed: {e}"),
+        }
+    }
+
+    /// [`Self::run_skill_prompt_sharing`] on its own task: its first walk
+    /// reads every execution snapshot, gigabytes on a long-lived store.
+    pub fn spawn_skill_prompt_sharing(&self) {
+        let orch = self.clone();
+        cairn_common::task::spawn(async move { orch.run_skill_prompt_sharing().await });
+    }
+
     /// Spawn the live recipe scheduler: a detached loop that fires
     /// schedule-triggered recipes. Each fire creates a fresh issue and starts the
     /// recipe as that issue's execution, stamped `triggered_by = schedule`, so a

@@ -260,9 +260,44 @@ pub struct SkillSnapshot {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub prompt: String,
+    #[serde(flatten)]
+    pub prompt: SkillPrompt,
     pub allowed_tools: Option<Vec<String>>,
 }
+
+/// A snapshotted skill's prompt: its text, or the sha256 of a text the
+/// private database stores once for every snapshot that names it
+/// (`cairn-db` `storage::skill_prompts`).
+///
+/// The same few dozen skill bodies were copied into every execution's
+/// snapshot, about 92% of the column. A snapshot is written with the text and
+/// stored by reference, so the inline form stays valid forever: a snapshot a
+/// writer never shared, or one in a team replica (which has no prompt table),
+/// reads exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SkillPrompt {
+    Inline {
+        prompt: String,
+    },
+    Shared {
+        #[serde(rename = "promptSha256")]
+        prompt_sha256: String,
+    },
+}
+
+impl SkillPrompt {
+    pub fn inline(prompt: impl Into<String>) -> Self {
+        SkillPrompt::Inline {
+            prompt: prompt.into(),
+        }
+    }
+}
+
+/// The key a skill's [`SkillPrompt::Inline`] text is stored under.
+pub const SKILL_PROMPT_KEY: &str = "prompt";
+/// The key a skill's [`SkillPrompt::Shared`] reference is stored under.
+pub const SKILL_PROMPT_SHA256_KEY: &str = "promptSha256";
 
 /// Context about what triggered the execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,7 +533,7 @@ mod tests {
                     id: "data-fetching".to_string(),
                     name: "Data Fetching".to_string(),
                     description: "React Query patterns".to_string(),
-                    prompt: "Use React Query...".to_string(),
+                    prompt: SkillPrompt::inline("Use React Query..."),
                     allowed_tools: Some(vec!["Read".to_string()]),
                 },
             )]),
@@ -559,6 +594,28 @@ mod tests {
                 .artifact_name(),
             "return"
         );
+    }
+
+    /// A skill's prompt reads in either stored form and writes back in the form
+    /// it was read in; the inline form is the shape every snapshot had before.
+    #[test]
+    fn a_skill_prompt_round_trips_inline_or_shared() {
+        let inline =
+            r#"{"id":"s","name":"S","description":"d","prompt":"body","allowedTools":null}"#;
+        let skill: SkillSnapshot = serde_json::from_str(inline).unwrap();
+        assert_eq!(skill.prompt, SkillPrompt::inline("body"));
+        assert_eq!(serde_json::to_string(&skill).unwrap(), inline);
+
+        let shared = r#"{"id":"s","name":"S","description":"d","promptSha256":"ab","allowedTools":["Read"]}"#;
+        let skill: SkillSnapshot = serde_json::from_str(shared).unwrap();
+        assert_eq!(
+            skill.prompt,
+            SkillPrompt::Shared {
+                prompt_sha256: "ab".into()
+            }
+        );
+        assert_eq!(skill.allowed_tools, Some(vec!["Read".to_string()]));
+        assert_eq!(serde_json::to_string(&skill).unwrap(), shared);
     }
 
     #[test]

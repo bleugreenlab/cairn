@@ -2969,6 +2969,19 @@ pub const TABLE_SCOPES: &[(&str, TableScope)] = &[
         TableScope::Private(PrivateReason::RunnerTransient),
     ),
     (
+        "skill_prompt_sharing_state",
+        TableScope::Private(PrivateReason::RunnerTransient),
+    ),
+    // The only copy of a prompt text a private snapshot names by sha256. A team
+    // replica has no such table: its snapshots, and a project moved into one,
+    // carry their prompts inline.
+    (
+        "snapshot_skill_prompts",
+        TableScope::Private(PrivateReason::AuthoritativeContent {
+            owner: "cairn/7805",
+        }),
+    ),
+    (
         "effect_outbox",
         TableScope::Private(PrivateReason::RunnerTransient),
     ),
