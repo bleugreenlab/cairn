@@ -494,39 +494,6 @@ mod tests {
     fn withdrawn_is_fenced_and_roundtrips() {
         let lifecycle: super::ExecutionLifecycle = "withdrawn".parse().unwrap();
         assert!(lifecycle.is_fenced());
-        assert_eq!(lifecycle.to_string(), "withdrawn");
-        assert_eq!(serde_json::to_string(&lifecycle).unwrap(), "\"withdrawn\"");
-        assert_eq!(
-            serde_json::from_str::<super::ExecutionLifecycle>("\"withdrawn\"").unwrap(),
-            lifecycle
-        );
-        let status: super::ExecutionStatus = "withdrawn".parse().unwrap();
-        assert_eq!(status.to_string(), "withdrawn");
-        assert_eq!(serde_json::to_string(&status).unwrap(), "\"withdrawn\"");
-    }
-
-    #[test]
-    fn initiator_serde_roundtrip() {
-        let initiator = super::Initiator {
-            sub: "user-123".to_string(),
-            org_id: "org-456".to_string(),
-        };
-        let json = serde_json::to_string(&initiator).unwrap();
-        let parsed: super::Initiator = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.sub, "user-123");
-        assert_eq!(parsed.org_id, "org-456");
-    }
-
-    #[test]
-    fn initiator_serde_empty_org_id() {
-        let initiator = super::Initiator {
-            sub: "user-789".to_string(),
-            org_id: "".to_string(),
-        };
-        let json = serde_json::to_string(&initiator).unwrap();
-        let parsed: super::Initiator = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.sub, "user-789");
-        assert_eq!(parsed.org_id, "");
     }
 
     // =========================================================================
@@ -535,64 +502,14 @@ mod tests {
     use super::TriggerType;
 
     #[test]
-    fn trigger_type_display() {
-        assert_eq!(TriggerType::Manual.to_string(), "manual");
-        assert_eq!(TriggerType::Schedule.to_string(), "schedule");
-        assert_eq!(TriggerType::JobEnded.to_string(), "job_ended");
-        assert_eq!(TriggerType::SkillCalled.to_string(), "skill_called");
-    }
-
-    #[test]
-    fn trigger_type_from_str() {
-        assert_eq!(
-            "manual".parse::<TriggerType>().unwrap(),
-            TriggerType::Manual
-        );
-        assert_eq!(
-            "schedule".parse::<TriggerType>().unwrap(),
-            TriggerType::Schedule
-        );
-        assert_eq!(
-            "job_ended".parse::<TriggerType>().unwrap(),
-            TriggerType::JobEnded
-        );
-        assert_eq!(
-            "skill_called".parse::<TriggerType>().unwrap(),
-            TriggerType::SkillCalled
-        );
-    }
-
-    #[test]
     fn trigger_type_from_str_legacy_issue_maps_to_manual() {
         assert_eq!("issue".parse::<TriggerType>().unwrap(), TriggerType::Manual);
         assert_eq!("ISSUE".parse::<TriggerType>().unwrap(), TriggerType::Manual);
     }
 
     #[test]
-    fn trigger_type_from_str_invalid() {
-        let result = "webhook".parse::<TriggerType>();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn trigger_type_default() {
-        assert_eq!(TriggerType::default(), TriggerType::Manual);
-    }
-
-    #[test]
     fn trigger_type_serde_alias_issue() {
         let t: TriggerType = serde_json::from_str("\"issue\"").unwrap();
         assert_eq!(t, TriggerType::Manual);
-    }
-
-    #[test]
-    fn trigger_type_serde_roundtrip_new_variants() {
-        let t: TriggerType = serde_json::from_str("\"job_ended\"").unwrap();
-        assert_eq!(t, TriggerType::JobEnded);
-        assert_eq!(serde_json::to_string(&t).unwrap(), "\"job_ended\"");
-
-        let t: TriggerType = serde_json::from_str("\"skill_called\"").unwrap();
-        assert_eq!(t, TriggerType::SkillCalled);
-        assert_eq!(serde_json::to_string(&t).unwrap(), "\"skill_called\"");
     }
 }

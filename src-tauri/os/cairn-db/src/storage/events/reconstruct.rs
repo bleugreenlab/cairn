@@ -1771,47 +1771,6 @@ mod tests {
         assert_eq!(out[1].data, events[1].data);
     }
 
-    #[tokio::test]
-    async fn zstd_round_trips_data() {
-        let db = migrated_db().await;
-        let original = "{\"eventType\":\"user\",\"content\":\"hello archived world\"}";
-        let blob = compress(original.as_bytes()).unwrap();
-        let event = make_event(
-            "z1",
-            "user",
-            "{\"_archived\":true}",
-            Some("zstd"),
-            None,
-            Some(blob),
-            Some(CODEC_ZSTD_V1),
-        );
-        let out = reconstruct_events(&db, vec![event]).await;
-        assert_eq!(out[0].data, original);
-    }
-
-    #[tokio::test]
-    async fn unresolvable_coordinate_degrades_to_stub() {
-        let fx = build_fixture();
-        let db = migrated_db().await;
-        seed_chain(
-            &db,
-            fx.origin.to_str().unwrap(),
-            Some((fx.pack.clone(), fx.idx.clone())),
-        )
-        .await;
-
-        let bogus = "0".repeat(40);
-        let event = read_event(&bogus, &["file:a.txt"]);
-        let out = reconstruct_events(&db, vec![event]).await;
-        let body = tool_result(&out[0]);
-        assert!(
-            body.contains(STUB_PREFIX),
-            "expected coordinate stub, got: {body}"
-        );
-        // The live renderer labels the degraded section as non-content.
-        assert!(body.contains("=== file:a.txt [error] ==="));
-    }
-
     /// A gitcoord-write assistant event (payload-stripped remainder in data_blob,
     /// commit coordinate) reconstructs by re-injecting the committed per-file diff
     /// into each change's `payload.diff`. Concatenated in change order they

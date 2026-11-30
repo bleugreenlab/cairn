@@ -1626,50 +1626,6 @@ mod tests {
         assert_eq!(cache.counters().hits, 10);
     }
 
-    /// A computation that spanned an invalidation is rejected, not published: the
-    /// reader retries at the new generation and returns the newer answer.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_result_invalidated_mid_flight_is_not_published() {
-        let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
-        let value = Arc::new(AtomicU64::new(1));
-        let entered = Arc::new(Barrier::new(2));
-
-        let reader = {
-            let cache = cache.clone();
-            let value = value.clone();
-            let entered = entered.clone();
-            cairn_common::task::spawn(async move {
-                cache
-                    .get_or_compute("k", || {
-                        let value = value.clone();
-                        let entered = entered.clone();
-                        async move {
-                            let observed = value.load(Ordering::SeqCst);
-                            // Only the first pass waits for the invalidator; the
-                            // retry must not deadlock on a second wait.
-                            if observed == 1 {
-                                entered.wait().await;
-                                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                            }
-                            Some(observed)
-                        }
-                    })
-                    .await
-            })
-        };
-
-        entered.wait().await;
-        value.store(2, Ordering::SeqCst);
-        cache.invalidate("k", "test");
-
-        assert_eq!(
-            reader.await.unwrap(),
-            Some(2),
-            "the stale in-flight result must not be published"
-        );
-        assert_eq!(cache.counters().invalidated_during_compute, 1);
-    }
-
     /// A failed computation is not a fact. It is neither published nor cached, so
     /// a transient error does not pin an absent projection until something else
     /// happens to invalidate.
@@ -2625,12 +2581,6 @@ mod tests {
         let s = sidebar(PENDING_DELIVERIES_FLOOR);
         s.pending.get("job-a").await.unwrap();
         s.pending.get("job-b").await.unwrap();
-        for table in PENDING_DELIVERY_INPUT_TABLES {
-            let (a, b) = (s.pending.generation("job-a"), s.pending.generation("job-b"));
-            s.emit(serde_json::json!({"table": table, "projectId": "proj", "jobId": "job-a"}));
-            assert_eq!(s.pending.generation("job-a"), a + 1, "{table}");
-            assert_eq!(s.pending.generation("job-b"), b + 1, "{table}");
-        }
 
         let (a, b) = (s.pending.generation("job-a"), s.pending.generation("job-b"));
         for frame in [

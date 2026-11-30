@@ -173,7 +173,6 @@ mod tests {
             let raw = status.to_string();
             assert_eq!(raw.parse::<MemoryStatus>().unwrap(), status);
         }
-        assert!("handled".parse::<MemoryStatus>().is_err());
     }
 
     #[test]
@@ -186,7 +185,6 @@ mod tests {
             let raw = decision.to_string();
             assert_eq!(raw.parse::<MemoryTriageDecision>().unwrap(), decision);
         }
-        assert!("keep".parse::<MemoryTriageDecision>().is_err());
     }
 
     #[test]

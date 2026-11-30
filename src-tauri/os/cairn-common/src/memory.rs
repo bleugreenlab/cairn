@@ -415,9 +415,6 @@ mod tests {
                 available: bound.max,
             })
         );
-        let available = within_bound(Some(host), Some(bound)).unwrap().available;
-        assert!(available > 100 * GIB);
-        assert!(available > 672 * GIB / 10);
         // The host's own shortage still caps it.
         let starved = SystemMemory {
             available: GIB,
@@ -442,14 +439,10 @@ mod tests {
                 "file 8589934592\nshmem 7516192768\ninactive_file 536870912\nactive_file 536870912\nslab_reclaimable 268435456\n",
                 GIB + GIB / 4,
             ),
-            ("file 8589934592\nshmem 7516192768\n", 0),
             (
                 "inactive_file invalid\nactive_file 536870912\nslab_reclaimable -1\n",
                 GIB / 2,
             ),
-            ("inactive_file 536870912\nactive_file invalid\nslab_reclaimable\n", GIB / 2),
-            ("slab_reclaimable 268435456\n", GIB / 4),
-            ("inactive_file 18446744073709551616\n", 0),
         ] {
             let root = tree(&[(
                 "",

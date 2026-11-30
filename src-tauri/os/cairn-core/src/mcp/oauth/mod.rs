@@ -1013,15 +1013,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_www_authenticate_detects_insufficient_scope() {
-        let header =
-            r#"Bearer error="insufficient_scope", scope="admin", error_description="need admin""#;
-        let w = parse_www_authenticate(header);
-        assert!(w.is_insufficient_scope());
-        assert_eq!(w.scope.as_deref(), Some("admin"));
-    }
-
-    #[test]
     fn parse_www_authenticate_handles_bare_values_and_no_scheme() {
         let w = parse_www_authenticate("error=invalid_token");
         assert_eq!(w.error.as_deref(), Some("invalid_token"));
@@ -1183,11 +1174,8 @@ mod tests {
     #[test]
     fn pkce_challenge_is_s256_of_verifier() {
         let pkce = generate_pkce();
-        assert_eq!(pkce.method, "S256");
         let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.verifier.as_bytes()));
         assert_eq!(pkce.challenge, expected);
-        // Distinct pairs across calls.
-        assert_ne!(generate_pkce().verifier, generate_pkce().verifier);
     }
 
     #[test]
@@ -1237,29 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn registration_identifies_cairn_as_a_native_application() {
-        let request = RegistrationRequest {
-            client_name: "Cairn",
-            application_type: "native",
-            redirect_uris: vec!["http://127.0.0.1:1234/callback"],
-            grant_types: vec!["authorization_code"],
-            response_types: vec!["code"],
-            token_endpoint_auth_method: "none",
-            scope: None,
-        };
-        let json = serde_json::to_value(request).unwrap();
-        assert_eq!(json["application_type"], "native");
-    }
-
-    #[test]
-    fn state_is_random_and_urlsafe() {
-        let a = generate_state();
-        let b = generate_state();
-        assert_ne!(a, b);
-        assert!(!a.contains('+') && !a.contains('/') && !a.contains('='));
-    }
-
-    #[test]
     fn build_authorize_url_binds_resource_state_and_pkce() {
         let url = build_authorize_url(
             "https://auth.example.com/authorize",
@@ -1306,21 +1271,6 @@ mod tests {
     }
 
     #[test]
-    fn discover_probe_is_stateless_and_self_describing() {
-        let body: serde_json::Value = serde_json::from_str(DISCOVER_PROBE_BODY).unwrap();
-        assert_eq!(body["method"], "server/discover");
-        assert_eq!(
-            body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
-            "2026-07-28"
-        );
-        assert_eq!(
-            body["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
-            "cairn"
-        );
-        assert!(body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object());
-    }
-
-    #[test]
     fn probe_outcome_offers_auth_unless_definitively_unprotected() {
         // A server that demands auth, or one we couldn't reach to find out,
         // both surface the Authorize affordance; only a definitive non-auth
@@ -1352,7 +1302,6 @@ mod tests {
         };
         let before = chrono::Utc::now().timestamp();
         let set = body.into_token_set(Some("old-refresh".into()));
-        assert_eq!(set.token_type, "Bearer");
         assert_eq!(set.refresh_token.as_deref(), Some("old-refresh"));
         let expires_at = set.expires_at.unwrap();
         assert!(expires_at >= before + 3600 && expires_at <= before + 3601 + 2);

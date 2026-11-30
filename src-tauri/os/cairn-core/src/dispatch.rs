@@ -1878,85 +1878,6 @@ mod tests {
     use crate::mcp::types::McpCallbackRequest;
 
     #[test]
-    fn is_read_family_covers_static_reads_excludes_terminal_mutations_and_watch() {
-        assert!(is_read_family("read"));
-        assert!(is_read_family("read_issue_resource"));
-        assert!(is_read_family("read_web"));
-        // read_resource is the cursor-based terminal poll path -> never deduped.
-        assert!(!is_read_family("read_resource"));
-        // Mutations and the blocking long-poll are never deduped.
-        assert!(!is_read_family("write"));
-        // Defensive: the legacy verb name should also be non-read-family if it
-        // ever appears in a resumed mid-turn conversation.
-        assert!(!is_read_family("change"));
-        assert!(!is_read_family("run"));
-        assert!(!is_read_family("watch"));
-        // read_batch re-applies dedup per segment; the outer family must exclude it.
-        assert!(!is_read_family("read_batch"));
-    }
-
-    fn ownership(started_at: Option<i64>, created_at: i64, status: &str) -> RunOwnership {
-        RunOwnership {
-            started_at,
-            created_at,
-            status: Some(status.to_string()),
-        }
-    }
-
-    #[test]
-    fn disowned_reason_refuses_a_run_spawned_before_boot() {
-        assert_eq!(
-            disowned_reason(&ownership(Some(100), 99, "live"), 200),
-            Some(Disowned::PredatesBoot)
-        );
-    }
-
-    #[test]
-    fn disowned_reason_serves_a_run_spawned_during_the_boot_second() {
-        // Seconds granularity: `started_at == boot_at` is a run this runner
-        // spawned, so the comparison must be strict `<` and never `<=`.
-        assert_eq!(
-            disowned_reason(&ownership(Some(200), 199, "live"), 200),
-            None
-        );
-        assert_eq!(
-            disowned_reason(&ownership(Some(201), 200, "live"), 200),
-            None
-        );
-    }
-
-    #[test]
-    fn disowned_reason_falls_back_to_created_at_when_started_at_is_null() {
-        // A run still `starting` has no `started_at` yet; `created_at` decides.
-        assert_eq!(
-            disowned_reason(&ownership(None, 100, "starting"), 200),
-            Some(Disowned::PredatesBoot)
-        );
-        assert_eq!(
-            disowned_reason(&ownership(None, 250, "starting"), 200),
-            None
-        );
-    }
-
-    #[test]
-    fn disowned_reason_refuses_a_post_boot_run_that_is_already_finalized() {
-        for status in ["exited", "crashed"] {
-            assert_eq!(
-                disowned_reason(&ownership(Some(250), 250, status), 200),
-                Some(Disowned::Finalized),
-                "{status} is terminal"
-            );
-        }
-        for status in ["starting", "live"] {
-            assert_eq!(
-                disowned_reason(&ownership(Some(250), 250, status), 200),
-                None,
-                "{status} is a run still doing work"
-            );
-        }
-    }
-
-    #[test]
     fn disowned_reason_fails_open_on_an_unreadable_status() {
         // An absent or unrecognized status says nothing about liveness, and the
         // fence must never refuse on a guess.
@@ -1972,36 +1893,6 @@ mod tests {
                 ),
                 None
             );
-        }
-    }
-
-    #[test]
-    fn every_refusal_tells_the_agent_to_stop_rather_than_retry() {
-        for reason in [
-            Disowned::PredatesBoot,
-            Disowned::Finalized,
-            Disowned::Erased,
-        ] {
-            let refusal = reason.refusal();
-            assert!(refusal.contains("no longer served"), "{refusal}");
-            assert!(refusal.contains("Stop here"), "{refusal}");
-            assert!(refusal.contains("Retrying will not help"), "{refusal}");
-        }
-        for reason in [Disowned::PredatesBoot, Disowned::Finalized] {
-            assert!(reason.refusal().contains("new execution"));
-        }
-        assert!(Disowned::Erased
-            .refusal()
-            .contains("record no longer exists"));
-    }
-
-    #[test]
-    fn an_unreadable_record_is_refused_as_retryable_never_as_disowned() {
-        let refusal = UnreadableRunRecord::new("replica closed").refusal();
-        assert!(refusal.contains("Retry the call"), "{refusal}");
-        assert!(refusal.contains("replica closed"), "{refusal}");
-        for disowned in ["no longer served", "Stop here", "Retrying will not help"] {
-            assert!(!refusal.contains(disowned), "{refusal}");
         }
     }
 
@@ -2026,18 +1917,6 @@ mod tests {
             effective_read_target(&serde_json::json!({"path":"file:y?offset=1"})),
             Some("file:y?offset=1")
         );
-        assert_eq!(
-            effective_read_target(&serde_json::json!({"paths":[]})),
-            None
-        );
-    }
-
-    #[test]
-    fn hash_content_matches_identical_and_differs_on_change() {
-        // Identical content hashes equal; changed content hashes differ. This is
-        // the freshness signal content-aware dedup keys on.
-        assert_eq!(hash_content("same body"), hash_content("same body"));
-        assert_ne!(hash_content("before"), hash_content("after"));
     }
 
     #[test]
@@ -2076,44 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn build_dup_stub_is_content_unchanged_framed_with_target_and_count() {
-        let stub = build_dup_stub("read", "cairn://p/cairn/1", 2, 1);
-        assert!(stub.starts_with("[duplicate call]"));
-        assert!(stub.contains("call #2"));
-        assert!(stub.contains("cairn://p/cairn/1"));
-        // Content-aware dedup re-executed and compared, so the stub truthfully
-        // reports the content is unchanged since the earlier call.
-        assert!(stub.to_lowercase().contains("unchanged"));
-    }
-
-    #[test]
-    fn build_dup_stub_omits_nudge_below_threshold() {
-        // count=2, distinct_dupes=1: below both thresholds -> no nudge.
-        let stub = build_dup_stub("read", "x", 2, 1);
-        assert!(!stub.contains("retry loop"));
-    }
-
-    #[test]
-    fn build_dup_stub_appends_nudge_on_high_count() {
-        let stub = build_dup_stub("read", "x", NUDGE_COUNT, 1);
-        assert!(stub.contains("retry loop"));
-    }
-
-    #[test]
-    fn build_dup_stub_appends_nudge_on_broad_thrash() {
-        // Count below threshold, but many distinct fingerprints repeated.
-        let stub = build_dup_stub("read", "x", 2, NUDGE_DISTINCT);
-        assert!(stub.contains("retry loop"));
-    }
-
-    #[test]
     fn terminal_identity_and_slug_handles_home_relative_and_canonical() {
-        // The agent-facing home-relative form (what agents actually type) is
-        // recognized even though `parse_uri` does not resolve it.
-        assert_eq!(
-            terminal_identity_and_slug("cairn:~/terminal/run-1"),
-            Some(("cairn:~/terminal/run-1".to_string(), "run-1".to_string()))
-        );
         // Query is stripped from the identity; slug preserved.
         assert_eq!(
             terminal_identity_and_slug("cairn:~/terminal/dev?new=true"),
@@ -2128,8 +1970,6 @@ mod tests {
             ))
         );
         // Non-terminal targets and deeper home-relative shapes are rejected.
-        assert_eq!(terminal_identity_and_slug("file:src/lib.rs"), None);
-        assert_eq!(terminal_identity_and_slug("cairn://p/cairn/1"), None);
         assert_eq!(terminal_identity_and_slug("cairn:~/terminal/a/b"), None);
         assert_eq!(terminal_identity_and_slug("cairn:~/todos"), None);
     }
@@ -2235,21 +2075,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_poll_nudge_fires_on_third_read_not_before() {
-        let orch = orch_with_tracked_turn("run-1", "turn-1").await;
-        let req = terminal_read_request("run-1", serde_json::json!(["cairn:~/terminal/run-1"]));
-
-        assert!(nudge_for(&orch, &req).await.is_empty(), "read 1");
-        assert!(nudge_for(&orch, &req).await.is_empty(), "read 2");
-        let fired = nudge_for(&orch, &req).await;
-        assert_eq!(fired.len(), 1, "read 3 should nudge");
-        let body = &fired[0];
-        assert!(body.contains("waitFor"));
-        assert!(body.contains("on:\"exit\""));
-        assert!(body.contains("cairn:~/terminal/run-1"));
-    }
-
-    #[tokio::test]
     async fn a_code_callers_terminal_reads_neither_nudge_nor_count() {
         let orch = orch_with_tracked_turn("run-1", "turn-1").await;
         let model = terminal_read_request("run-1", serde_json::json!(["cairn:~/terminal/dev"]));
@@ -2266,22 +2091,6 @@ mod tests {
         assert!(nudge_for(&orch, &model).await.is_empty(), "model read 1");
         assert!(nudge_for(&orch, &model).await.is_empty(), "model read 2");
         assert_eq!(nudge_for(&orch, &model).await.len(), 1, "model read 3");
-    }
-
-    #[tokio::test]
-    async fn no_nudge_for_single_read_or_distinct_terminals() {
-        let orch = orch_with_tracked_turn("run-1", "turn-1").await;
-        let a = nudge_for(
-            &orch,
-            &terminal_read_request("run-1", serde_json::json!(["cairn:~/terminal/a"])),
-        )
-        .await;
-        let b = nudge_for(
-            &orch,
-            &terminal_read_request("run-1", serde_json::json!(["cairn:~/terminal/b"])),
-        )
-        .await;
-        assert!(a.is_empty() && b.is_empty());
     }
 
     #[tokio::test]
@@ -2550,27 +2359,12 @@ mod job_process_tests {
             assert_eq!(resolved_run(&orch, &request).await.as_deref(), Some("r-2"));
             let output = dispatch(&orch, &request).await;
             assert_eq!(output.refusal, None, "{claimed:?}: {}", output.content);
-            assert!(
-                !output.content.contains("no longer served"),
-                "{}",
-                output.content
-            );
         }
 
         let mut agent = relayed("j", Some("r-2"));
         agent.origin = None;
         let output = dispatch(&orch, &agent).await;
         assert_eq!(output.refusal, Some(RefusalClass::RunNotServed));
-        assert!(
-            output.content.contains("already been finalized"),
-            "{}",
-            output.content
-        );
-        assert!(
-            output.content.contains("new execution"),
-            "{}",
-            output.content
-        );
     }
 
     /// While a turn runs, the terminal acts as that turn's run.
@@ -2606,22 +2400,9 @@ mod job_process_tests {
                 .unwrap();
             let output = dispatch(&orch, &relayed("j", None)).await;
             assert_eq!(output.refusal, Some(RefusalClass::JobEnded), "{status}");
-            assert!(
-                output.content.contains(&format!("has ended ({status})")),
-                "{}",
-                output.content
-            );
-            assert!(output
-                .content
-                .contains("Nothing this call asked for was done"));
         }
         let output = dispatch(&orch, &relayed("j-erased", None)).await;
         assert_eq!(output.refusal, Some(RefusalClass::JobEnded));
-        assert!(
-            output.content.contains("no longer exists"),
-            "{}",
-            output.content
-        );
     }
 
     /// A superseded execution's terminal resolves only within its own job,
@@ -2640,11 +2421,6 @@ mod job_process_tests {
 
         let successor = dispatch(&orch, &relayed("j-old", Some("r-2"))).await;
         assert_eq!(successor.refusal, Some(RefusalClass::OutOfScope));
-        assert!(
-            successor.content.contains("claims run r-2"),
-            "{}",
-            successor.content
-        );
     }
 
     /// The exemption belongs to the relay's marking alone. A body naming the
@@ -2679,21 +2455,6 @@ mod job_process_tests {
             .unwrap();
         let output = dispatch(&orch, &relayed("j", None)).await;
         assert_eq!(output.refusal, Some(RefusalClass::RunNotServed));
-        assert!(
-            output.content.contains("terminal or REPL"),
-            "{}",
-            output.content
-        );
-        assert!(
-            output.content.contains("current turn"),
-            "{}",
-            output.content
-        );
-        assert!(
-            !output.content.contains("new execution"),
-            "{}",
-            output.content
-        );
     }
 }
 

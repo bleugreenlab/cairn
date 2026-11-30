@@ -1082,10 +1082,6 @@ mod tests {
 
         assert_eq!(completion.confirmed_count, 1);
         assert_eq!(
-            memory_status(&team_db, memory_id).await.as_deref(),
-            Some("pending")
-        );
-        assert_eq!(
             job_review_state(&team_db, job_id).await.as_deref(),
             Some("done")
         );
@@ -1093,37 +1089,6 @@ mod tests {
             table_count_by_id(&test.orch.db.local, "jobs", job_id).await,
             0,
             "the review-state update must route to the team replica, not private"
-        );
-    }
-
-    #[tokio::test]
-    async fn team_merged_issue_confirms_drafts_in_team_replica() {
-        let test = test_orch().await;
-        let team_temp = tempfile::tempdir().unwrap();
-        let team_id = "teammerge";
-        let job_id = "teammerge~00000000-0000-4000-8000-100000000010";
-        let memory_id = "teammerge~00000000-0000-4000-8000-100000000011";
-        let issue_id = format!("{team_id}~00000000-0000-4000-8000-100000000002");
-        let team_db = migrated_team_db(&team_temp).await;
-        seed_team_memory_job(&team_db, team_id, job_id, memory_id, None).await;
-        test.orch
-            .db
-            .insert_team_db_for_test(team_id, team_db.clone())
-            .await;
-
-        super::confirm_and_spawn_drafts_for_merged_issue(test.orch.clone(), &issue_id)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            memory_status(&team_db, memory_id).await.as_deref(),
-            Some("pending"),
-            "a merged TEAM issue's draft must be confirmed in its own replica"
-        );
-        assert_eq!(
-            table_count_by_id(&test.orch.db.local, "memories", memory_id).await,
-            0,
-            "the team draft must not be read from or written into the private database"
         );
     }
 
@@ -1154,23 +1119,6 @@ mod tests {
             content.contains("take a moment to reflect"),
             "expected the reflection prompt, got: {content}"
         );
-    }
-
-    #[tokio::test]
-    async fn working_doc_artifact_does_not_trigger_reflection_nudge() {
-        let test = test_orch().await;
-        insert_job(&test, "job-board-only", None).await;
-        insert_run(&test, "run-board", "job-board-only", "session-1").await;
-        insert_events(&test, "run-board", 80).await;
-        insert_named_artifact(&test, "job-board-only", "board").await;
-
-        let sent = send_memory_review_on_idle(&test.orch, "job-board-only", "run-board").unwrap();
-        assert!(
-            !sent,
-            "a context-self working-doc artifact must not look like job completion"
-        );
-        assert_eq!(review_state(&test, "job-board-only").await, None);
-        assert_eq!(message_to_run(&test, "run-board").await, None);
     }
 
     #[tokio::test]

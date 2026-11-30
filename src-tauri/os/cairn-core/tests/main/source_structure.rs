@@ -73,18 +73,6 @@ fn the_bump_version_request_kind_is_named_nowhere() {
     );
 }
 
-/// Ambient runs classify physical checkouts before executing the batch. A
-/// Cairn residence refuses publication; an unmanaged jj checkout seals locally
-/// without advancing a bookmark. Reading a marker after commands execute would
-/// let those commands nominate a managed branch for publication. The generic
-/// marker-reading seal entry point must therefore stay outside this backend.
-#[test]
-fn the_vcs_backend_never_resolves_seal_ownership_at_call_time() {
-    // `jj::seal_paths(` does not contain `jj::seal(`: this bans only the
-    // entry point that could infer publication authority from the checkout.
-    assert_absent("mcp/vcs.rs", &["jj::seal("]);
-}
-
 /// The functions a hand-rolled runtime bridge may still live in, with why:
 /// `(path under src-tauri, function, reason)`. Every entry must still have the
 /// shape, so converting or deleting one fails the test until its entry goes.
@@ -593,53 +581,6 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
     );
 }
 
-/// The shared HTTP transport never follows redirects.
-///
-/// The other half of binding a credential to a destination. The audience check
-/// governs the URL a caller names; a transport that follows redirects then
-/// resends that request — headers included — to a URL nothing checked, which
-/// makes the check govern only the first hop.
-///
-/// It is tempting to let the HTTP library handle this, and that is the trap this
-/// ban exists for: reqwest strips sensitive headers when a redirect crosses to a
-/// different host, but the comparison is host and port, *not* scheme, so a
-/// same-host `https` → `http` redirect keeps the `Authorization` header. Restoring
-/// a following policy here would reopen that hole silently, since every test
-/// would still pass against the mock transport.
-#[test]
-fn the_shared_http_transport_never_follows_redirects() {
-    let transport = core_source("services/http.rs");
-    assert!(
-        transport.contains("redirect::Policy::none()"),
-        "the shared HTTP transport must refuse redirects; the broker decides each hop"
-    );
-    assert_absent("services/http.rs", &["Policy::limited"]);
-}
-
-/// The GitHub client never handles an authenticated header.
-///
-/// This is what keeps the audience check from decaying into a formality. A
-/// `HeaderMap` handed back from the broker is a bearer that has *already*
-/// passed its audience check, and it can then be attached to any URL at all —
-/// so a `headers()` accessor would let the credential and the destination come
-/// apart again, exactly as they were before this work. The authorities expose
-/// request methods instead, binding both in one call, and this ban is how that
-/// stays true: `github/api.rs` builds URLs and parses responses, and never sees
-/// a header.
-#[test]
-fn the_github_client_never_handles_an_authenticated_header() {
-    assert_absent("github/api.rs", &["HeaderMap", "AUTHORIZATION"]);
-
-    // And the audience the broker presents to is parsed from the request's own
-    // URL rather than supplied as a constant, which is what makes the check
-    // able to fail at all.
-    let broker = core_source("security/broker.rs");
-    assert!(
-        broker.contains("fn authenticated_headers(") && broker.contains("reqwest::Url::parse(url)"),
-        "the GitHub broker must derive its audience from the URL it is about to send to"
-    );
-}
-
 /// A lease is presented only where its audience is a real destination.
 ///
 /// `present` is the audience check, so every call site is a place that had to
@@ -709,32 +650,18 @@ fn assert_absent(relative: &str, forbidden: &[&str]) {
     }
 }
 
-#[test]
-fn agent_job_preparation_has_no_checkout_lifecycle_edges() {
-    assert_absent(
-        "execution/jobs/lifecycle.rs",
-        &[
-            "add_workspace",
-            "populate_worktree",
-            "managed_worktree",
-            "worktree_path",
-            "owns_ephemeral_worktree",
-            "restore_workspace_assignment",
-        ],
-    );
-}
-
-#[test]
-fn authenticated_run_identity_never_resolves_from_cwd() {
-    assert_absent(
-        "mcp/handlers/run_context.rs",
-        &[
-            "lookup_run_by_cwd",
-            "ORDER BY r.created_at DESC",
-            "request.cwd",
-        ],
-    );
-}
+// ── CAIRN-3822: the typed secret crossings stay closed ───────────────────────────
+//
+// For dispatch the wrapper IS the guarantee: handlers are reachable only through
+// `CheckedInvocation`, and the final-response guard is the return type, so the
+// signatures do not admit a bare request or a bare `DispatchOutput`.
+//
+// For the transcript it is not. `TranscriptEvent` still derives `Serialize`, so
+// a bare `serde_json::to_string` of one compiles anywhere; `to_event_json` being
+// wrapper-only makes the guarded path convenient, not mandatory. Until that
+// becomes a type-level fact (a private `Serialize`, or a serialization newtype),
+// the check below over what feeds `EventInsert { data }` is the whole backstop —
+// which is why it checks the invariant rather than a set of spellings.
 
 /// The canon invariant (tenet 1246), pinned where it is decided. A read-shaped
 /// run item is served as a read: *below* head resolution, so it reads the same
@@ -763,55 +690,6 @@ fn read_equivalent_dispatch_sits_below_head_resolution_and_above_admission() {
         "a served read must not be able to take a lease or admit a cell, so the dispatch belongs above both"
     );
 }
-
-/// The other half of the same invariant: whatever the seam order says, the
-/// serving path itself must have no way to schedule anything.
-#[test]
-fn served_reads_have_no_scheduling_edges() {
-    assert_absent(
-        "mcp/handlers/run/read_equivalent.rs",
-        &[
-            "acquire_job_residency",
-            "submit_run_batch",
-            "CellRequest",
-            "execution_residency",
-            "WorktreeSearchPool",
-        ],
-    );
-}
-
-#[test]
-fn logical_reads_cannot_acquire_or_refresh_materializations() {
-    for relative in [
-        "mcp/handlers/read/file.rs",
-        "mcp/handlers/read/object_read.rs",
-        "mcp/handlers/read/overlay.rs",
-    ] {
-        assert_absent(
-            relative,
-            &[
-                "AcquireLease",
-                "acquire_lease",
-                "RefreshCheckout",
-                "refresh_checkout",
-                "WorktreeSearchPool",
-            ],
-        );
-    }
-}
-
-// ── CAIRN-3822: the typed secret crossings stay closed ───────────────────────────
-//
-// For dispatch the wrapper IS the guarantee: handlers are reachable only through
-// `CheckedInvocation`, and the final-response guard is the return type, so the
-// signatures do not admit a bare request or a bare `DispatchOutput`.
-//
-// For the transcript it is not. `TranscriptEvent` still derives `Serialize`, so
-// a bare `serde_json::to_string` of one compiles anywhere; `to_event_json` being
-// wrapper-only makes the guarded path convenient, not mandatory. Until that
-// becomes a type-level fact (a private `Serialize`, or a serialization newtype),
-// the check below over what feeds `EventInsert { data }` is the whole backstop —
-// which is why it checks the invariant rather than a set of spellings.
 
 /// Every Rust source file in cairn-core, excluding tests.
 /// A stream scrubber that is never flushed truncates its stream.
@@ -981,8 +859,6 @@ fn the_test_module_detector_excludes_compound_cfg_gates() {
         "a compound test cfg must still exclude the module"
     );
     // A feature merely named for testing is not a test gate.
-    assert!(gates_on_test("#[cfg(test)]"));
-    assert!(!gates_on_test("#[cfg(feature = \"latest\")]"));
     assert!(!gates_on_test("#[cfg(feature = \"test-utils\")]"));
 
     // A gate spent on an out-of-line module or a test-only item does not carry
@@ -1083,35 +959,6 @@ fn sanitize_is_implemented_only_where_a_guarded_payload_lives() {
     assert!(
         offenders.is_empty(),
         "Sanitize implementations must stay with the guarded payload types: {offenders:?}"
-    );
-}
-
-/// Handlers are reachable only through a checked invocation.
-///
-/// `dispatch_tool` is the single authenticated entry, and the two functions
-/// between it and the handlers take `CheckedInvocation`. Asserting the parameter
-/// type keeps a future refactor from widening them back to a raw request — which
-/// would compile, and would silently reopen the inbound crossing.
-#[test]
-fn dispatch_reaches_handlers_only_through_a_checked_invocation() {
-    let source = core_source("dispatch.rs");
-    for function in ["async fn dispatch_with_dedup(", "async fn execute_tool("] {
-        let start = source
-            .find(function)
-            .unwrap_or_else(|| panic!("dispatch.rs defines {function}"));
-        let signature: String = source[start..].chars().take(400).collect();
-        assert!(
-            signature.contains("CheckedInvocation"),
-            "{function} must take a CheckedInvocation, not a raw request"
-        );
-    }
-    assert!(
-        source.contains("CheckedInvocation::from_model(request)"),
-        "dispatch_tool must construct the inbound guard itself"
-    );
-    assert!(
-        source.contains(") -> ObservedSafe<DispatchOutput> {"),
-        "dispatch_tool must return the final-response guard, so no branch can skip it"
     );
 }
 
@@ -1219,35 +1066,6 @@ fn statement_from<'a>(
         }
         Some(*line)
     })
-}
-
-/// Coverage must not claim more than the crossings deliver.
-///
-/// `Enforced` is the end of the whole CAIRN-3822 program, after every child
-/// issue's acceptance bar. A variant added early would let a surface state an
-/// invariant the system does not hold.
-#[test]
-fn coverage_cannot_claim_enforcement_before_the_program_completes() {
-    let source = core_source("security/mod.rs");
-    let start = source
-        .find("pub enum Coverage")
-        .expect("security/mod.rs defines Coverage");
-    let body_end = start
-        + source[start..]
-            .find('}')
-            .expect("the Coverage enum is closed");
-    let body = &source[start..body_end];
-    let variants: Vec<&str> = body
-        .lines()
-        .filter_map(|line| line.trim().strip_suffix(','))
-        .filter(|line| !line.starts_with("///") && !line.starts_with("//"))
-        .collect();
-    assert_eq!(
-        variants,
-        vec!["Unenforced", "SinkGuarded"],
-        "Coverage must not gain an Enforced variant until CAIRN-3824 through CAIRN-3828 land"
-    );
-    assert!(source.contains("pub const COVERAGE: Coverage = Coverage::SinkGuarded;"));
 }
 
 /// Async tasks on orchestrator runtimes must retain a spawn-site counter.

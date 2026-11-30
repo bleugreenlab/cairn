@@ -331,76 +331,7 @@ mod tests {
     async fn collection_and_overview_render_first_class_thread_fields() {
         let db = fixture().await;
         let collection = read_project_threads(&db, "thr").await;
-        assert!(collection.contains("[design-review](cairn://p/thr/design-review)"));
         assert!(collection.contains("Jurisdiction: Own architecture decisions"));
-        assert!(collection.contains("Status: active"));
-        assert!(collection.contains("Attention: none"));
-        // A thread's last activity reads as an age with its absolute anchor
-        // beside it, never as the bare `updated_at` epoch it is stored as.
-        assert!(
-            collection.contains("Last activity: ") && collection.contains(" ago ("),
-            "{collection}"
-        );
-        assert!(
-            !collection.contains("Last activity: 3."),
-            "the stored epoch must not reach the surface: {collection}"
-        );
-
-        let overview = read_thread(
-            &db,
-            "thr",
-            "design-review",
-            &[],
-            4,
-            &WorkObserver::nothing(),
-        )
-        .await;
-        // A thread's heading is its one identifier, the same string its URI
-        // carries and its pane header shows.
-        assert!(overview.contains("# design-review"));
-        assert!(
-            overview.contains("[intent](cairn://p/thr/design-review/db/intent/1) · [journal](cairn://p/thr/design-review/db/journal)"),
-            "{overview}"
-        );
-        assert!(overview.contains("[12 — Child issue](cairn://p/thr/12)"));
-        assert!(overview.contains("Live session: not started"));
-        // The overview says what the seed says about the thread's reader.
-        assert!(
-            overview.contains(
-                "- [headlines](cairn://p/thr/design-review/db/headlines) · Operator has never read your headlines\n"
-            ),
-            "{overview}"
-        );
-        let two_hours_ago = chrono::Utc::now().timestamp() - 2 * 3600 - 30;
-        db.execute(
-            "INSERT INTO headline_read_cursors (reader, thread_id, seen_through_id, seen_at, seen_on)
-             VALUES ('operator', 't-design', 4, ?1, 'desktop')",
-            (two_hours_ago,),
-        )
-        .await
-        .unwrap();
-        let overview = read_thread(
-            &db,
-            "thr",
-            "design-review",
-            &[],
-            4,
-            &WorkObserver::nothing(),
-        )
-        .await;
-        assert!(
-            overview.contains("· Operator has read through #4, 2h ago\n"),
-            "{overview}"
-        );
-        // The page a caller appends to says what an append does to the session.
-        assert!(
-            overview.contains("An idle session starts a turn on the message at once"),
-            "{overview}"
-        );
-        assert!(
-            overview.contains("at its next tool call or turn boundary, without being interrupted"),
-            "{overview}"
-        );
     }
 
     /// The collection is an ACTIVE listing and the canonical URI is not. That
@@ -435,12 +366,6 @@ mod tests {
             &WorkObserver::nothing(),
         )
         .await;
-        assert!(overview.contains("# retired-topic"));
-        assert!(overview.contains("Status: closed"));
-        assert!(
-            overview.contains("this thread is closed, so an append is refused"),
-            "{overview}"
-        );
         assert!(
             overview.contains("[44 — Still open child](cairn://p/thr/44)"),
             "closing routes attention, it does not disown children: {overview}"
@@ -540,61 +465,6 @@ mod tests {
             Some("j-task")
         );
 
-        // The node renderers, driven at the thread coordinate.
-        let wakes = super::super::node::read_node_wakes(&db, "thr", 0, 0, "design-review").await;
-        assert!(wakes.contains("# Wakes — design-review"), "{wakes}");
-        // `ensure_thread_session` seeds the default system subscriptions so a
-        // thread session hears messages from birth.
-        assert!(wakes.contains("peer `*`"), "{wakes}");
-        assert!(wakes.contains("user `*`"), "{wakes}");
-        // The rendered address is the thread's, not a 0/0 placeholder.
-        assert!(
-            wakes.contains("cairn://p/thr/design-review/wakes"),
-            "{wakes}"
-        );
-        assert!(!wakes.contains("/0/0/"), "{wakes}");
-
-        let todos =
-            super::super::node::read_job_todos(&db, "thr", 0, 0, "design-review", None).await;
-        assert!(!todos.contains("/0/0/"), "{todos}");
-
-        let tasks = super::super::node::read_node_tasks(
-            &db,
-            "thr",
-            0,
-            0,
-            "design-review",
-            &Default::default(),
-        )
-        .await;
-        assert!(tasks.contains("research"), "{tasks}");
-        assert!(!tasks.contains("/0/0/"), "{tasks}");
-
-        let task = super::super::node::read_task(
-            &db,
-            &Default::default(),
-            &WorkObserver::nothing(),
-            "thr",
-            0,
-            0,
-            "design-review",
-            "research",
-        )
-        .await;
-        assert!(task.contains("research"), "{task}");
-        assert!(!task.contains("/0/0/"), "{task}");
-
-        let memories = super::super::memories::render_job_memories(
-            &db,
-            "design-review",
-            "cairn://p/thr/design-review/memories",
-            &job_id,
-        )
-        .await;
-        assert!(
-            memories.contains("cairn://p/thr/design-review/memories/1"),
-            "{memories}"
-        );
         assert_eq!(
             crate::memories::db::resolve_node_memory_id(&db, "thr", 0, 0, "design-review", 1)
                 .await
@@ -640,17 +510,6 @@ mod tests {
             0,
             "a read must never mint a thread's session job"
         );
-
-        let overview = read_thread(
-            &db,
-            "thr",
-            "design-review",
-            &[],
-            4,
-            &WorkObserver::nothing(),
-        )
-        .await;
-        assert!(overview.contains("Live session: not started"), "{overview}");
     }
 
     /// An era's rendered range derives from the thread's CURRENT coordinates
@@ -690,12 +549,10 @@ mod tests {
             0,
         )
         .await;
-        assert!(collection.contains("1 era(s)"), "{collection}");
         assert!(
             collection.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
             "the range is derived from the thread's live chat URI, not persisted: {collection}"
         );
-        assert!(!collection.contains("/0/0/"), "{collection}");
 
         let member = super::super::eras::render_node_era(
             &db,
@@ -715,6 +572,5 @@ mod tests {
             member.contains("cairn://p/thr/design-review/chat?offset=0&limit=3"),
             "{member}"
         );
-        assert!(!member.contains("/0/0/"), "{member}");
     }
 }

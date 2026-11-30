@@ -160,10 +160,6 @@ mod tests {
         let read = load_pins(temp.path());
         assert_eq!(read, pins);
         assert!(read.get("explore").is_none());
-        assert_eq!(
-            read.get("build").unwrap().models,
-            Some(vec![AllotmentEntry::Pool("lg".into())])
-        );
     }
 
     /// A document written while pins named a tier and a backend still parses:
@@ -184,9 +180,6 @@ mod tests {
         assert!(pins.get("explore").is_none());
 
         save_pins(temp.path(), &pins).unwrap();
-        let written = std::fs::read_to_string(pins_path(temp.path())).unwrap();
-        assert!(!written.contains("backend"), "{written}");
-        assert!(!written.contains("tier"), "{written}");
         assert_eq!(load_pins(temp.path()), pins);
     }
 

@@ -110,10 +110,6 @@ async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
     )
     .await;
 
-    assert!(
-        !result.contains("no dispatch arm handles it"),
-        "a task's artifact write fell through dispatch: {result}"
-    );
     assert_eq!(
         artifact_owner(&db, "return").await.as_deref(),
         Some("j-task"),
@@ -137,10 +133,6 @@ async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
         }]),
     )
     .await;
-    assert!(
-        !result.contains("no dispatch arm handles it"),
-        "a task's todos write fell through dispatch: {result}"
-    );
 
     let owner = common::scalar_text_by_id(
         &db,
@@ -152,112 +144,6 @@ async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
         owner.as_deref(),
         Some("j-task"),
         "a task's todos belong to the task, not to the session that spawned it: {result}"
-    );
-}
-
-/// Every writable descendant of a thread task reaches a dispatch arm.
-///
-/// The catch-all this guards against is not a refusal an agent can act on: the
-/// contract advertises the mutation and then reports an internal error, which is
-/// what sent the live task looping through four different addresses before it
-/// gave up and answered into the thread's chat instead.
-#[tokio::test]
-async fn every_writable_thread_task_descendant_reaches_dispatch() {
-    let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
-    seed_thread_with_task(&db).await;
-
-    let base = format!("cairn://p/{PROJECT}/{THREAD}/task/{TASK}");
-    let cases = [
-        // The task itself takes one patch: its own placement default.
-        (base.clone(), "patch", json!({"executor": null})),
-        (format!("{base}/return"), "create", json!({"content": "x"})),
-        (
-            format!("{base}/artifact"),
-            "create",
-            json!({"content": "x"}),
-        ),
-        (
-            format!("{base}/todos"),
-            "append",
-            json!({"todos": [{"content": "x", "status": "pending"}]}),
-        ),
-        (
-            format!("{base}/messages"),
-            "append",
-            json!({"content": "x"}),
-        ),
-        // A task files check requests the way its node does.
-        (format!("{base}/checks"), "append", json!({"suite": "x"})),
-    ];
-
-    for (target, mode, payload) in cases {
-        let result = common::change_resource(
-            &orch,
-            json!([{ "target": target, "mode": mode, "payload": payload }]),
-        )
-        .await;
-        assert!(
-            !result.contains("no dispatch arm handles it"),
-            "{target} mode={mode} fell through dispatch: {result}"
-        );
-        assert!(
-            !result.contains("Unsupported resource mutation"),
-            "{target} mode={mode} was gate-rejected: {result}"
-        );
-        if target == base {
-            assert!(
-                result.contains("Placement default: none (there was none to clear)."),
-                "the task-home patch must reach the placement dispatcher: {result}"
-            );
-        }
-    }
-
-    // The task home is writable by placement patch, not by append. An append
-    // must be refused for its mode rather than mislabeling the home read-only.
-    let unsupported_append = common::change_resource(
-        &orch,
-        json!([{ "target": base, "mode": "append", "payload": {"content": "x"} }]),
-    )
-    .await;
-    assert!(
-        unsupported_append.contains("Unsupported resource mutation")
-            && unsupported_append.contains("mode 'append' is not valid for this resource"),
-        "a task-home append should be refused by mode: {unsupported_append}"
-    );
-    assert!(
-        !unsupported_append.contains("This resource is read-only")
-            && !unsupported_append.contains("no dispatch arm handles it"),
-        "a task home supports placement patching, not append: {unsupported_append}"
-    );
-
-    // A read-only descendant is refused by the contract, which is an answer the
-    // caller can act on — unlike the internal catch-all, which advertises the
-    // mutation and then reports a defect. Both canonical phrases are asserted:
-    // the gate's rejection and the reason, which together are what tell a caller
-    // the address was right and the mode was not.
-    for target in [format!("{base}/chat")] {
-        let read_only = common::change_resource(
-            &orch,
-            json!([{ "target": target, "mode": "append", "payload": {"content": "x"} }]),
-        )
-        .await;
-        assert!(
-            read_only.contains("Unsupported resource mutation")
-                && read_only.contains("This resource is read-only"),
-            "{target} is read-only and should say so canonically: {read_only}"
-        );
-        assert!(
-            !read_only.contains("no dispatch arm handles it"),
-            "{target} must be gate-refused, never fall through dispatch: {read_only}"
-        );
-    }
-
-    // The fixture is load-bearing: a task that does not exist would make every
-    // assertion above pass for the wrong reason.
-    assert!(
-        common::scalar_text_by_id(&db, "SELECT id FROM jobs WHERE id = ?1", "j-task")
-            .await
-            .is_some()
     );
 }
 

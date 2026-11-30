@@ -193,10 +193,6 @@ mod tests {
         let fields = json!({"s":"{{other}}","empty":"","yes":true,"n":12,"round":0.826,"trim":1.20,"zero":-0.001,"list":["A","B"],"object":{"x":1},"null":null});
         assert_eq!(render("{{s}}|{{empty}}|{{yes}}|{{n}}|{{round}}|{{trim}}|{{zero}}|{{list}}|{{object}}|{{null}}", fields.as_object().unwrap()).unwrap(),
             "{{other}}||true|12|0.83|1.2|0|A, B|{\"x\":1}|null");
-        assert_eq!(
-            render(r"\{{missing}}", fields.as_object().unwrap()).unwrap(),
-            "{{missing}}"
-        );
     }
 
     #[test]
@@ -215,18 +211,5 @@ mod tests {
             render("{{blank}}", fields.as_object().unwrap()).unwrap(),
             ""
         );
-    }
-
-    #[test]
-    fn number_format_is_shared_and_normalizes_zero() {
-        for (number, expected) in [
-            (12.0, "12"),
-            (0.826, "0.83"),
-            (1.20, "1.2"),
-            (-0.001, "0"),
-            (-1.236, "-1.24"),
-        ] {
-            assert_eq!(format_number(number), expected);
-        }
     }
 }

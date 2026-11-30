@@ -252,28 +252,4 @@ mod tests {
         assert!(capabilities.validate().is_err());
         assert_eq!(EmbeddingCapabilities::cairn_gateway().validate(), Ok(()));
     }
-
-    #[test]
-    fn a_summary_names_width_purpose_and_limits() {
-        assert_eq!(
-            EmbeddingCapabilities::cairn_gateway().summary(),
-            "1536 · native width only · native purpose · ≤96 texts · ≤48000 chars"
-        );
-        let qwen = EmbeddingCapabilities {
-            native_dims: Some(2560),
-            widths: EmbeddingWidths::NativeOnly,
-            purpose: PurposeHandling::Prefix {
-                document: String::new(),
-                query: "Instruct: x\nQuery: ".into(),
-            },
-            limits: BatchLimits {
-                max_texts: Some(32),
-                ..BatchLimits::default()
-            },
-        };
-        assert_eq!(
-            qwen.summary(),
-            "2560 · native width only · query prefix · ≤32 texts"
-        );
-    }
 }

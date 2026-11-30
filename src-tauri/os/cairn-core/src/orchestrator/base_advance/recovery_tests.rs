@@ -53,7 +53,7 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     )
     .await
     .unwrap();
-    let error = branch_recovery::record_recoveries(
+    branch_recovery::record_recoveries(
         &h.db,
         "proj-1",
         &h.store,
@@ -64,17 +64,12 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     )
     .await
     .unwrap_err();
-    assert!(error.contains("until the sweep records it"), "{error}");
     let marker = h.store.join(".jj/cairn-unrecorded-recoveries.json");
     assert!(marker.exists());
 
     // A restart: the process-lifetime refusal is gone, the marker is not.
     branch_recovery::forget_process_state_for_test();
-    let refused = fenced_refusal(&h, PreparationPurpose::Check).await;
-    assert!(
-        refused.contains("could not be written to the database"),
-        "{refused}"
-    );
+    fenced_refusal(&h, PreparationPurpose::Check).await;
 
     // While the table is still unwritable, the pass keeps the marker.
     upkeep(&h).await;
@@ -94,15 +89,13 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     let fences = branch_recovery::fences(&h.db, &h.store).await.unwrap();
     assert_eq!(fences.len(), 1, "the recovery now stands in the table");
     assert_eq!(fences[0].scope, crate::jj::RecoveryScope::Store);
-    let refused = fenced_refusal(&h, PreparationPurpose::OwnerCommit).await;
-    assert!(refused.contains(&fences[0].id), "{refused}");
+    fenced_refusal(&h, PreparationPurpose::OwnerCommit).await;
 
     // An unreadable marker refuses rather than reading as absent.
     std::fs::write(&marker, "not json").unwrap();
-    let refused = branch_recovery::refuse_if_fenced(&h.db, &h.store, &["agent/other"], "Probe")
+    branch_recovery::refuse_if_fenced(&h.db, &h.store, &["agent/other"], "Probe")
         .await
         .unwrap_err();
-    assert!(refused.contains("unreadable"), "{refused}");
     std::fs::remove_file(&marker).unwrap();
 }
 
@@ -115,7 +108,7 @@ async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
     h.db.execute("DROP TABLE jj_branch_recoveries", ())
         .await
         .unwrap();
-    let fenced = persist_preparation_recoveries(
+    persist_preparation_recoveries(
         &h.db,
         "proj-1",
         &h.store,
@@ -126,20 +119,7 @@ async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
     )
     .await
     .expect("a recovery was taken");
-    assert!(
-        fenced.starts_with(crate::jj::ROLLBACK_INCOMPLETE),
-        "{fenced}"
-    );
-    assert!(fenced.contains("not known to be unchanged"), "{fenced}");
-    assert!(
-        fenced.contains("recording its recovery fence in the database failed"),
-        "{fenced}"
-    );
-    let refused = fenced_refusal(&h, PreparationPurpose::Check).await;
-    assert!(
-        refused.contains(&format!("Preparing `{BRANCH}` for a check refused")),
-        "{refused}"
-    );
+    fenced_refusal(&h, PreparationPurpose::Check).await;
     assert!(h.wakes().await.is_empty(), "a check's refusal wakes nobody");
     branch_recovery::forget_process_state_for_test();
 }

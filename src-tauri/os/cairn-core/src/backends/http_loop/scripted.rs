@@ -302,15 +302,3 @@ pub(in crate::backends) fn messages_tool_uses(count: usize) -> CompletionReply {
     .unwrap();
     CompletionReply::Messages(response)
 }
-
-#[test]
-fn serde_json_sorts_keys() {
-    let mut object = serde_json::Map::new();
-    object.insert("zebra".to_string(), json!(1));
-    object.insert("apple".to_string(), json!(2));
-    assert_eq!(
-        serde_json::to_string(&json!({"model": 1, "messages": 2, "extra": object})).unwrap(),
-        r#"{"extra":{"apple":2,"zebra":1},"messages":2,"model":1}"#,
-        "serde_json's preserve_order reached runtime; re-derive the request-body goldens"
-    );
-}

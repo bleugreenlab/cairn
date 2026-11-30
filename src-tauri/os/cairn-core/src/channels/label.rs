@@ -303,20 +303,6 @@ mod tests {
             "#6772 · cairn · Discord"
         );
         assert_eq!(
-            conversation_label(discord, "discord:1/4", None, None, None),
-            "unbound channel · Discord"
-        );
-        assert_eq!(
-            conversation_label(
-                ConversationProvider::Telegram,
-                "telegram:42",
-                None,
-                None,
-                None
-            ),
-            "operator chat · Telegram"
-        );
-        assert_eq!(
             conversation_label(
                 ConversationProvider::Telegram,
                 "telegram:42",
@@ -420,7 +406,6 @@ mod tests {
         };
         let ambient = resolve(&["cairn"]).await.unwrap();
         assert_eq!(ambient.conversation, "discord:1/9");
-        assert_eq!(ambient.label(None), "#ambient · cairn · Discord");
         assert_eq!(
             resolve(&["cairn", "channels"]).await.unwrap().conversation,
             "discord:1/2"

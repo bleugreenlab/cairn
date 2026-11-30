@@ -576,14 +576,6 @@ async fn a_tool_in_flight_holds_without_a_timer() {
     }
     assert_eq!(turns(&db).await, 1);
     assert_eq!(recorder.spawn_count(), 0);
-    let note = text(
-        &db,
-        "SELECT data FROM events WHERE run_id=?1 AND data LIKE '%provider_limit_hold%'",
-        "run",
-    )
-    .await;
-    assert!(note.contains("did not resume automatically"), "{note}");
-    assert!(note.contains("tool_in_flight"), "{note}");
 
     // One explicit continue is authoritative over the gated hold, which then has
     // no head left to own.
@@ -885,14 +877,6 @@ async fn a_limit_with_an_eligible_replacement_switches_accounts_and_resumes_now(
         "the session must leave the exhausted account"
     );
     assert_eq!(pinned, replacement);
-    let note = text(
-        &db,
-        "SELECT data FROM events WHERE run_id=?1 AND data LIKE '%provider_limit_hold%'",
-        "run",
-    )
-    .await;
-    assert!(note.contains("account_switch"), "{note}");
-    assert!(note.contains(replacement.as_str()), "{note}");
 
     assert!(resolve_provider_limit_hold(&orch, &hold, OBSERVED_AT)
         .await

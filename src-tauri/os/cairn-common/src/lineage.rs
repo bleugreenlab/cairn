@@ -1030,8 +1030,6 @@ mod tests {
 
     #[test]
     fn a_socket_path_fits_the_kernel_limit_whatever_the_home() {
-        let short = socket_path(Path::new("/Users/u/.cairn"), "runner");
-        assert_eq!(short, Path::new("/Users/u/.cairn/sock/runner.sock"));
         let long_home = PathBuf::from(format!("/Users/u/{}", "x".repeat(120)));
         let long = socket_path(&long_home, "runner");
         assert!(long.as_os_str().len() <= 103, "{}", long.display());

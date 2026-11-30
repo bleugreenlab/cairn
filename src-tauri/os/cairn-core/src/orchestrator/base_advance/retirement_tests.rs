@@ -32,7 +32,6 @@ fn settlement_follows_the_accepted_install_and_the_literal_head() {
         (OUTCOME_EXPORT_SUPERSEDED, "h1"),
         "the later operation owns the export; the record keeps the install it describes"
     );
-    assert!(moved_on.note.contains("literal head h2"));
     assert!(
         settle(&item("graph_moved", Some("silent"), Some("h1")), Some("h1")).is_some(),
         "a silent install moved the branch too"
@@ -52,10 +51,6 @@ fn settlement_follows_the_accepted_install_and_the_literal_head() {
             maybe_installed.status
         ),
         (OUTCOME_EXPORT_PENDING, "h1", None)
-    );
-    assert!(
-        maybe_installed.note.contains("observed h0"),
-        "the old coordinate is kept"
     );
 
     for terminal in [

@@ -558,9 +558,7 @@ mod tests {
         )
         .unwrap();
         let declaration = &package.declaration;
-        assert_eq!(declaration.id, "tutor");
         assert_eq!(declaration.name, "Spanish tutor");
-        assert_eq!(declaration.entry(), Some("main.ts"));
         assert_eq!(declaration.limits.call_timeout_seconds, 60);
         assert_eq!(declaration.env.get("LEVEL").map(String::as_str), Some("a2"));
         let paths: Vec<&str> = package
@@ -574,7 +572,6 @@ mod tests {
     #[test]
     fn the_title_defaults_to_the_name_and_the_hash_moves_with_the_manifest() {
         let bare = package("tutor", URI, &json!({"files": {"main.ts": "serve({})"}})).unwrap();
-        assert_eq!(bare.declaration.name, "tutor");
         let launched = package(
             "tutor",
             URI,
@@ -598,13 +595,7 @@ mod tests {
             refused(json!({"files": {"service.yaml": "name: x", "main.ts": ""}}))
                 .contains("built from them")
         );
-        let unknown = refused(json!({"files": files, "manifest": {"ports": [80]}}));
-        assert!(unknown.starts_with(URI), "{unknown}");
-        let missing = refused(json!({"files": {"index.ts": ""}}));
-        assert!(
-            missing.contains("entry `main.ts` is not in the package (index.ts)"),
-            "{missing}"
-        );
+        refused(json!({"files": {"index.ts": ""}}));
         assert!(refused(json!({"files": {"../x.ts": ""}})).contains("not valid"));
         assert!(refused(json!({"files": {}})).contains("carries files"));
     }

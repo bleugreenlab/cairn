@@ -17,9 +17,3 @@ pub(crate) use return_followup::{settle_missing_return, MissingReturn};
 pub(crate) use spawn::{
     spawn_call_packets, spawn_task_packets, spawn_workflow_packets, TaskSpawnOutcome,
 };
-
-// Delegation's two suspension hand-off markers stay with the client that writes
-// them; this reach-through exists so the crate-wide property test over EVERY
-// hand-off marker (`mcp::handlers::suspension_markers`) can see them too.
-#[cfg(test)]
-pub(crate) use spawn::{DELEGATED_TASKS_SUSPENDED_PARENT_SUFFIX, DELEGATED_TASKS_SUSPENDED_SUFFIX};

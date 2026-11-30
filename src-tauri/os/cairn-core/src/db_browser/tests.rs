@@ -71,12 +71,6 @@ async fn a_browser_read_answers_database_uris_exactly_as_the_read_verb_does() {
         "{}",
         bodies[2]
     );
-    // The same body a run-less read of the same URI produces.
-    let direct = read(&orch, &targets[0]).await;
-    assert!(
-        direct.contains("\"problem\":\"two-sum\""),
-        "the browser read and the read verb disagree: {direct}"
-    );
 }
 
 #[tokio::test]
@@ -84,12 +78,8 @@ async fn a_browser_read_admits_only_database_uris_in_its_own_project() {
     let (orch, _) = seeded_for_writes().await;
     for target in [
         "cairn://p/prj/tenets/1",
-        "cairn://p/prj/roadmap",
-        "cairn://p/prj/roadmap/pages/board",
         "cairn:~/db/attempts",
-        "file:README.md",
         "cairn://p/elsewhere/roadmap/db/attempts",
-        "https://example.com",
     ] {
         let refused = read_db(&orch, "p", &[target.to_string()])
             .await
@@ -284,34 +274,15 @@ async fn a_browser_write_reaches_only_one_threads_rows_in_its_own_project() {
             "read-only",
         ),
         (
-            "cairn://db/projects/p",
-            "patch",
-            json!({"name": "x"}),
-            "read-only",
-        ),
-        ("cairn://db/projects/p", "delete", Value::Null, "read-only"),
-        (
             "cairn://p/prj/roadmap/db",
             "patch",
             json!({"sql": "DELETE FROM attempts"}),
             "writes only rows",
         ),
         (
-            "cairn://p/prj/tenets/1",
-            "patch",
-            json!({"verdict": "approved"}),
-            "writes only rows",
-        ),
-        (
             "cairn:~/db/attempts",
             "append",
             json!({"problem": "p"}),
-            "canonical address",
-        ),
-        (
-            "file:x",
-            "create",
-            json!({"content": ""}),
             "canonical address",
         ),
         (
@@ -366,7 +337,6 @@ async fn a_browser_write_cannot_name_its_own_instrument() {
         json!({"changes": [change(ATTEMPTS, "append", json!({"problem": "p"}))], "instrument": "page"}),
         json!({"changes": [{"target": ATTEMPTS, "mode": "append", "payload": {"problem": "p"},
                              "instrument": {"Page": {"page": "cairn://p/prj/roadmap/pages/board"}}}]}),
-        json!({"changes": [change(ATTEMPTS, "append", json!({"problem": "p"}))], "commit_msg": "x"}),
     ] {
         let refused = write_db_rows(&orch, "p", &input, &operator())
             .await

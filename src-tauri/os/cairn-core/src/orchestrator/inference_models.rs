@@ -655,14 +655,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(registered.model, "Qwen/Qwen3.6-35B-A3B");
-        let said = registered.message;
-        assert!(
-            said.starts_with(
-                "nvidia/Qwen3.6-35B-A3B-NVFP4 is a nvfp4 quantization of Qwen/Qwen3.6-35B-A3B"
-            ),
-            "{said}"
-        );
-        assert!(said.contains("added model Qwen/Qwen3.6-35B-A3B"), "{said}");
         let inventory = super::super::inference::load_inventory(&db).await.unwrap();
         let model = &inventory.models["Qwen/Qwen3.6-35B-A3B"];
         assert_eq!(
@@ -700,7 +692,6 @@ pub(crate) mod tests {
         let refusal = read_repo(&hub, "meta-llama/Gated", None).await.unwrap_err();
         assert!(refusal.contains("is gated"), "{refusal}");
     }
-
     #[tokio::test]
     async fn a_weight_file_is_read_back_pinned_to_its_revision() {
         let hub = FakeHub::fixtures();

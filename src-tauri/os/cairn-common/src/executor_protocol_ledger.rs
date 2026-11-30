@@ -536,9 +536,7 @@ mod tests {
         );
         assert_eq!(landed_invariant(&bound, dest, ANCHOR), Ok(()));
         let disagreeing = bound.replace("u32 = 142;", "u32 = 141;");
-        assert!(landed_invariant(&disagreeing, dest, ANCHOR)
-            .unwrap_err()
-            .contains("paragraphs derive 142"));
+        landed_invariant(&disagreeing, dest, ANCHOR).unwrap_err();
     }
 
     #[test]

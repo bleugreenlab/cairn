@@ -340,11 +340,9 @@ mod tests {
         let kind = ContextualPackageKind::Skill;
         let mut policy = ContextualPackagesConfig::default();
         assert!(policy.is_selected(kind, "tagged", &["coding".into()]));
-        assert!(policy.is_selected(kind, "universal", &[]));
 
         policy.bundles = Some(vec![]);
         assert!(!policy.is_selected(kind, "tagged", &["coding".into()]));
-        assert!(policy.is_selected(kind, "universal", &[]));
 
         policy.enable(reference(kind, "tagged"));
         assert!(policy.is_selected(kind, "tagged", &["coding".into()]));

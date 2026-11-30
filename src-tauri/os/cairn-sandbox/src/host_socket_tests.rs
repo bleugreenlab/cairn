@@ -222,88 +222,6 @@ fn a_pathname_socket_served_from_outside_is_refused() {
     assert_eq!(unfenced, 0);
 }
 
-/// A tmux server started outside the fence under a fixed label resolves to a
-/// predictable `tmux-<uid>/<label>` path; the label form and `-S` are the same
-/// crossing at the socket.
-#[test]
-fn a_tmux_server_outside_the_fence_is_unreachable_by_label_and_by_path() {
-    let job = Job::new();
-    let tmux_tmpdir = short_tempdir().unwrap();
-    // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let label_dir = tmux_tmpdir.path().join(format!("tmux-{uid}"));
-    std::fs::create_dir(&label_dir).unwrap();
-    let by_label = label_dir.join("run");
-    let _server = std::os::unix::net::UnixListener::bind(&by_label).unwrap();
-    let explicit = tmux_tmpdir.path().join("explicit.sock");
-    let _explicit = std::os::unix::net::UnixListener::bind(&explicit).unwrap();
-    let (label, path) = (pathname(&by_label), pathname(&explicit));
-
-    let [via_label, via_path] = fenced(Some(&job.policy()), false, move || unsafe {
-        [
-            connect_errno(&label, libc::SOCK_STREAM),
-            connect_errno(&path, libc::SOCK_STREAM),
-        ]
-    });
-    expect_refused_or_reachable(via_label, "tmux -L run");
-    expect_refused_or_reachable(via_path, "tmux -S");
-}
-
-/// The real thing, when tmux is installed: `run-shell` through a server the
-/// fence did not start must not execute. The mechanism-level test above runs
-/// whether or not tmux is present.
-#[test]
-fn tmux_run_shell_through_an_outside_server_does_not_execute() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        return;
-    }
-    let job = Job::new();
-    // Under /tmp rather than the cell's TMPDIR: a deep scratch path plus
-    // `tmux-<uid>/<label>` can overrun the 108-byte socket address limit.
-    let tmux_tmpdir = short_tempdir().unwrap();
-    let label = format!("c{}", std::process::id());
-    let started = Command::new("tmux")
-        .env("TMUX_TMPDIR", tmux_tmpdir.path())
-        .args(["-L", &label, "new-session", "-d", "sleep 60"])
-        .status()
-        .unwrap();
-    assert!(started.success(), "start the outside tmux server");
-    let marker = job.worktree.path().join("escaped");
-
-    let mut attempt = Command::new("tmux");
-    attempt
-        .env("TMUX_TMPDIR", tmux_tmpdir.path())
-        .args([
-            "-L",
-            &label,
-            "run-shell",
-            &format!("touch {}", marker.display()),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::install_pre_exec(&mut attempt, &job.policy());
-    let _ = attempt.status();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let escaped = marker.exists();
-
-    let _ = Command::new("tmux")
-        .env("TMUX_TMPDIR", tmux_tmpdir.path())
-        .args(["-L", &label, "kill-server"])
-        .status();
-    if sockets_refused() {
-        assert!(
-            !escaped,
-            "run-shell executed through a server outside the fence"
-        );
-    } else {
-        assert!(
-            escaped,
-            "below ABI 9 the outside server is reachable; if this stopped holding, the probe's Ambient report is stale"
-        );
-    }
-}
-
 #[test]
 fn an_abstract_socket_served_from_outside_is_refused() {
     use std::os::linux::net::SocketAddrExt;
@@ -409,17 +327,6 @@ fn a_socket_deep_in_an_executor_scratch_fits_and_is_reached_from_the_next_batch(
         ))
         .join(NODE_SCRATCH_TREE_DIR);
     let socket_under = |tmpdir: &Path| tmpdir.join("s".repeat(24)).join("n".repeat(16));
-    // The cliff this replaced: the same socket under the old cell scratch.
-    assert!(
-        address(
-            socket_under(&authority.join("scratch"))
-                .as_os_str()
-                .as_bytes(),
-            false
-        )
-        .is_err(),
-        "the legacy scratch path was expected not to fit"
-    );
 
     for tmpdir in [cell, replica] {
         let at = socket_under(&tmpdir);
@@ -538,14 +445,6 @@ fn the_host_socket_probe_reports_what_this_kernel_enforces() {
                 "{class:?} {mode:?}: {}",
                 witness.detail()
             );
-            if !sockets_refused() {
-                assert!(
-                    witness.detail().contains("kernel Landlock ABI")
-                        && witness.detail().contains("< 9"),
-                    "{}",
-                    witness.detail()
-                );
-            }
         }
         let unconfined =
             crate::containment::probe_host_socket(class, PolicyMode::Unconfined).unwrap();

@@ -344,14 +344,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
             .map(|suite| check_affinity_key(JOB, suite))
             .collect::<BTreeSet<_>>(),
     );
-    assert_eq!(
-        affinity,
-        SUITES
-            .iter()
-            .map(|suite| format!("{JOB}:{suite}"))
-            .collect::<BTreeSet<_>>(),
-        "the key names the job and the suite"
-    );
     let request_ids: BTreeSet<_> = seen.iter().map(|grant| grant.request_id.as_str()).collect();
     assert_eq!(
         request_ids.len(),

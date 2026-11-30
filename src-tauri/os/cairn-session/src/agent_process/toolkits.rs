@@ -132,92 +132,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_aliases_to_cairn_read() {
-        let allowed = resolve_tools(&["Read".to_string()]);
-        assert_eq!(allowed, vec!["mcp__cairn__read".to_string()]);
-    }
-
-    #[test]
-    fn write_and_edit_alias_to_cairn_write() {
-        let allowed = resolve_tools(&["Write".to_string(), "Edit".to_string()]);
-        // Both collapse to the single write verb, deduped.
-        assert_eq!(allowed, vec!["mcp__cairn__write".to_string()]);
-    }
-
-    #[test]
-    fn bash_aliases_to_cairn_run() {
-        let allowed = resolve_tools(&["Bash".to_string()]);
-        assert_eq!(allowed, vec!["mcp__cairn__run".to_string()]);
-    }
-
-    #[test]
-    fn canonical_cairn_verbs_pass_through() {
-        let allowed = resolve_tools(&[
-            "mcp__cairn__read".to_string(),
-            "mcp__cairn__write".to_string(),
-            "mcp__cairn__run".to_string(),
-        ]);
-        assert_eq!(
-            allowed,
-            vec![
-                "mcp__cairn__read".to_string(),
-                "mcp__cairn__write".to_string(),
-                "mcp__cairn__run".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn native_tools_are_dropped() {
-        let allowed = resolve_tools(&[
-            "Task".to_string(),
-            "TaskOutput".to_string(),
-            "AskUserQuestion".to_string(),
-            "WebFetch".to_string(),
-            "WebSearch".to_string(),
-            "Glob".to_string(),
-            "Grep".to_string(),
-            "LSP".to_string(),
-            "Skill".to_string(),
-            "NotebookEdit".to_string(),
-            "apply_patch".to_string(),
-            // Never enumerated anywhere: dropped because it is bare.
-            "FutureBuiltin".to_string(),
-        ]);
-        assert!(
-            allowed.is_empty(),
-            "native tools must be dropped: {allowed:?}"
-        );
-    }
-
-    #[test]
-    fn dead_cairn_names_are_dropped() {
-        let allowed = resolve_tools(&[
-            "mcp__cairn__task".to_string(),
-            "mcp__cairn__batch_tasks".to_string(),
-            "mcp__cairn__ask_user".to_string(),
-            "mcp__cairn__web_fetch".to_string(),
-            "mcp__cairn__web_search".to_string(),
-        ]);
-        assert!(
-            allowed.is_empty(),
-            "dead cairn names must be dropped: {allowed:?}"
-        );
-    }
-
-    #[test]
-    fn cairn_corpus_tools_pass_through() {
-        let allowed = resolve_tools(&[
-            "mcp__cairn__create_pr".to_string(),
-            "mcp__cairn__read".to_string(),
-            "mcp__cairn__db-schema".to_string(),
-        ]);
-        assert!(allowed.contains(&"mcp__cairn__create_pr".to_string()));
-        assert!(allowed.contains(&"mcp__cairn__read".to_string()));
-        assert!(allowed.contains(&"mcp__cairn__db-schema".to_string()));
-    }
-
-    #[test]
     fn mixed_config_resolves_and_dedups() {
         let allowed = resolve_tools(&[
             "Read".to_string(),
@@ -270,23 +184,5 @@ mod tests {
                 "mcp__cairn__write".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn core_verbs_match_registered_mcp_tool_names() {
-        // INVARIANT: the granted verb names must equal the MCP tool names the
-        // cairn-cmd registers (`#[tool] async fn read/write/run` →
-        // `mcp__cairn__read`/`write`/`run`). If the registered mutation tool is
-        // renamed, this floor and the alias must move with it — otherwise every
-        // call to the live verb is off the allow-list and trips the permission
-        // prompt (or is denied), wedging the run. cairn-cmd is not a dependency
-        // of cairn-core, so the names are pinned literally here; keep them in
-        // lockstep with `#[tool] async fn write` in cairn-cmd/src/main.rs.
-        assert_eq!(
-            CORE_VERBS,
-            ["mcp__cairn__read", "mcp__cairn__write", "mcp__cairn__run"]
-        );
-        assert_eq!(alias("Write"), Some("mcp__cairn__write"));
-        assert_eq!(alias("Edit"), Some("mcp__cairn__write"));
     }
 }

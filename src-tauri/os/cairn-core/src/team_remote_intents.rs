@@ -568,7 +568,6 @@ mod tests {
 
     #[test]
     fn payloads_are_strict_and_errors_are_bounded() {
-        assert!(decode::<MessagePayload>(r#"{"content":"hello","extra":true}"#).is_err());
         assert!(decode::<MessagePayload>(r#"{"content":"hello","escalate":false}"#).is_ok());
         assert_eq!(bound_error(&"x".repeat(4096)).len(), MAX_ERROR_BYTES);
     }

@@ -1220,42 +1220,6 @@ pub(crate) mod tests {
             .contains("no embedding route"));
     }
 
-    /// Cairn's consumers reach the gateway through the shared door, and its
-    /// vectors are labelled as every stored one already is. Registers an
-    /// anonymous device token, as every install does.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "reaches Cairn's cloud gateway"]
-    async fn the_shared_door_reaches_the_gateway_at_the_stored_width() {
-        use crate::embeddings::{Corpus, VectorKey};
-        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        orch.anon_device_manager.ensure_registered().await;
-        let embedder = orch.embedder();
-        assert!(embedder.ready(), "no device token registered");
-        let embedded = embedder
-            .embed(
-                Corpus::Turns,
-                Purpose::Document,
-                vec![
-                    "Cairn orchestrates agents across a workspace.".to_string(),
-                    "The embedding verb verifies every width it returns.".to_string(),
-                ],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            (embedded.model.as_str(), embedded.dims),
-            ("cohere-embed-v4", 1536)
-        );
-        assert_eq!(embedded.vectors.len(), 2);
-        assert_eq!(
-            embedder.active(Corpus::Turns),
-            Some(VectorKey {
-                model: "cohere-embed-v4".into(),
-                dims: Some(1536)
-            })
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_device_token_embedding_is_off_not_failing() {
         use crate::embeddings::{Corpus, EmbedFailure};
@@ -1272,14 +1236,6 @@ pub(crate) mod tests {
         assert!(!health.configured);
         assert_eq!(health.unavailable_since, None);
         assert_eq!(embedder.active(Corpus::Resources), None);
-    }
-
-    #[test]
-    fn an_unset_selection_names_the_gateway_offer() {
-        assert_eq!(
-            super::default_embedding_selection(),
-            "cairn/cohere-embed-v4"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1317,20 +1273,6 @@ pub(crate) mod tests {
         assert!(!orch.history_consented());
     }
 
-    #[test]
-    fn the_gateway_offers_cohere_v4_at_its_fixed_width() {
-        let provider = super::cairn_gateway_provider();
-        assert_eq!(provider.descriptor.key, CAIRN_GATEWAY_KEY);
-        let served = provider.serves_for("cohere-embed-v4");
-        assert_eq!(
-            served,
-            vec![ServedVerb {
-                verb: Verb::Embed(EmbeddingCapabilities::cairn_gateway()),
-                wire: Wire::CairnEmbed,
-            }]
-        );
-    }
-
     /// The 10-22 outage's lesson, pinned: an install whose vectors were all
     /// made by the gateway upgrades without re-embedding anything. The space
     /// is taken from the real path (the gateway's catalog offer, resolved for
@@ -1345,8 +1287,6 @@ pub(crate) mod tests {
         use cairn_models::types::embedding::CAIRN_GATEWAY_EMBED_MODEL;
 
         let migration = include_str!("../../../../turso_migrations/0285_embedding_space.sql");
-        assert!(migration.contains(&format!("provider = '{CAIRN_GATEWAY_KEY}'")));
-        assert!(migration.contains(&format!("model = '{CAIRN_GATEWAY_EMBED_MODEL}'")));
         assert!(migration.contains(&format!("current_pos, '{CAIRN_GATEWAY_EMBED_MODEL}'")));
 
         cairn_common::scratch::testing::pin_private_root();

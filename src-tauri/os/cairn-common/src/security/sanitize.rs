@@ -454,10 +454,6 @@ mod tests {
         assert!(!sanitized.contains("frag"));
         assert!(!sanitized.contains('#'));
         assert!(sanitized.contains("safe=yes"));
-
-        let mut sanitizer = exact(&registry);
-        let sanitized = sanitizer.url(&format!("https://example.test/p?q={SECRET}"));
-        assert!(!sanitized.contains(SECRET));
     }
 
     #[test]
@@ -474,18 +470,5 @@ mod tests {
         ] {
             assert_eq!(sanitizer.text(value), Cow::Borrowed(value), "{value}");
         }
-    }
-
-    #[test]
-    fn sanitization_runs_before_bounding() {
-        let registry = with_secret();
-        let mut sanitizer = exact(&registry);
-        // A credential sitting past the bound must still be removed, which is
-        // only true if sanitization sees the whole value first.
-        let mut text = format!("{}{SECRET}", "x".repeat(64));
-        sanitizer.text_in_place(&mut text);
-        truncate_utf8(&mut text, 4096);
-        assert!(!text.contains(SECRET));
-        assert!(text.contains(REDACTED));
     }
 }

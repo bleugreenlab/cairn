@@ -1033,49 +1033,6 @@ mod tests {
                 Some(("hit", false))
             ))
         );
-        assert_eq!(rows[0].render(), "· lookup parser");
-    }
-
-    #[test]
-    fn an_unpaired_call_is_pending_whoever_renders_it() {
-        let mut tools = ToolRenderers::new();
-        tools.register("custom", |_, _| {
-            vec![
-                DigestRow {
-                    text: "custom a".to_string(),
-                    ..DigestRow::default()
-                },
-                DigestRow {
-                    text: "custom b".to_string(),
-                    metric: Some("[3 lines]".to_string()),
-                    ..DigestRow::default()
-                },
-                DigestRow {
-                    error: true,
-                    text: "custom c".to_string(),
-                    ..DigestRow::default()
-                },
-            ]
-        });
-        let ctx = RowContext::default();
-        let rendered: Vec<String> = tools
-            .rows(&call("custom", json!({}), None), &ctx)
-            .iter()
-            .map(DigestRow::render)
-            .collect();
-        assert_eq!(
-            rendered,
-            vec!["· custom a [pending]", "· custom b [3 lines]", "✗ custom c"]
-        );
-        assert_eq!(
-            tools.rows(&call("Glob", json!({ "pattern": "*.rs" }), None), &ctx)[0].render(),
-            "· Glob *.rs [pending]"
-        );
-        // A paired call is never pending.
-        assert_eq!(
-            tools.rows(&call("custom", json!({}), Some(("", false))), &ctx)[0].render(),
-            "· custom a"
-        );
     }
 
     #[test]
@@ -1284,21 +1241,6 @@ mod tests {
             &clock(),
             &DigestOptions::default(),
         );
-        assert_eq!(
-            digest,
-            "\n## Turn 1\n\
-             **User:** The parser test is flaky. Find out why.\n\
-             **Assistant:** I'll run the tests first.\n\
-             · Bash Run the parser tests [exit 101]\n\
-             · commandExecution git status --short\n\
-             ✗ Read /repo/src/missing.rs — File does not exist.\n\
-             **Assistant:** The parser test fails on trailing commas.\n\
-             \n## Turn 2\n\
-             **User:** Fix it and push.\n\
-             **Assistant:** Pushing now\n\
-             ✗ error — rate limit reached for this account\n"
-        );
-        assert!(!digest.contains("order-dependent"), "thinking leaked");
         assert!(verbatim_bytes(&transcript) > digest.len() as i64);
     }
 

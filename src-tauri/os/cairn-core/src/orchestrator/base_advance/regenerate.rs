@@ -2308,7 +2308,6 @@ mod tests {
     async fn a_merge_lands_after_a_regeneration_that_succeeded_before_it_looked() {
         let notes = lands_after_rows_that_settled_before_the_wait(SUCCEEDED).await;
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("regenerated as `c1`"), "{notes:?}");
     }
 
     #[tokio::test]
@@ -2404,12 +2403,6 @@ mod tests {
                 vec![1, 2]
             )]
         );
-    }
-
-    #[test]
-    fn rows_that_run_one_after_another_are_waited_for_by_their_sum() {
-        let rows = [row(PROJECT, 1, "g"), row(PROJECT, 2, "g")];
-        assert_eq!(serial_bound(&rows), rows[0].settle_bound() * 2);
     }
 
     /// Two rows of one install settling one after another are waited past

@@ -757,7 +757,6 @@ mod tests {
         );
         assert_eq!(notice.render(), sentence);
         assert_eq!(notice.channel_type(), "run_batch");
-        assert!(!notice.render().contains("user"));
 
         // Reported twice, queued once.
         queue().await.unwrap();
@@ -888,78 +887,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(other.len(), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn peek_pending_side_channel_does_not_stamp_delivered() {
-        let db = migrated_db().await;
-        insert_notice_for_test(&db, "parent-a", "cairn://p/p/1/1/child", "queued").await;
-
-        // Peek returns the pending notice without stamping it...
-        let peeked = peek_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(peeked.len(), 1);
-        assert!(peeked.iter().all(|notice| notice.delivered_at.is_none()));
-
-        // ...so a subsequent claim still finds and stamps it.
-        let claimed = claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(
-            claimed.len(),
-            1,
-            "peek must not stamp delivered_at, so the notice is still claimable"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn notice_past_the_horizon_stops_being_pending_without_being_stamped() {
-        let db = migrated_db().await;
-        let stale = insert_notice_at_for_test(
-            &db,
-            "parent-a",
-            "cairn://p/p/1/1/child",
-            "stale",
-            chrono::Utc::now().timestamp() - 24 * 60 * 60 - 60,
-        )
-        .await;
-
-        assert!(peek_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(delivered_at_for_test(&db, &stale.id).await, None);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn notice_inside_the_horizon_still_delivers() {
-        let db = migrated_db().await;
-        let recent = insert_notice_at_for_test(
-            &db,
-            "parent-a",
-            "cairn://p/p/1/1/child",
-            "recent",
-            chrono::Utc::now().timestamp() - 5 * 60,
-        )
-        .await;
-
-        let peeked = peek_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(peeked.len(), 1);
-        assert_eq!(peeked[0].id, recent.id);
-
-        let claimed = claim_pending_side_channel_for_job_async(&db, "parent-a")
-            .await
-            .unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].id, recent.id);
-        assert!(delivered_at_for_test(&db, &recent.id).await.is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

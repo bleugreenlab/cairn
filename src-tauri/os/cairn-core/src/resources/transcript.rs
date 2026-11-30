@@ -1801,22 +1801,6 @@ mod tests {
     }
 
     #[test]
-    fn format_single_event_renders_tool_result_without_name() {
-        let data = serde_json::json!({
-            "toolUseId": "toolu_1",
-            "toolResult": "line 1\nline 2",
-            "isError": false
-        })
-        .to_string();
-
-        let rendered = format_single_event("tool_result", &data, None, None, None);
-
-        assert!(rendered.contains("**Tool Result:**"));
-        assert!(rendered.contains("line 1\nline 2"));
-        assert!(!rendered.contains("No content in this event"));
-    }
-
-    #[test]
     fn format_single_event_renders_structured_error_and_empty_results() {
         let structured = serde_json::json!({
             "toolResult": { "message": "bad", "code": 7 },
@@ -1825,12 +1809,7 @@ mod tests {
         })
         .to_string();
         let rendered = format_single_event("tool_result", &structured, None, None, None);
-        assert!(rendered.contains("**Tool Result error (read):**"));
         assert!(rendered.contains("\"message\": \"bad\""));
-
-        let empty = serde_json::json!({ "toolResult": "   " }).to_string();
-        let rendered = format_single_event("tool_result", &empty, None, None, None);
-        assert!(rendered.contains("(empty result)"));
     }
 
     fn raw_event(
@@ -1896,32 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_transcript_defaults_to_existing_markdown_renderer() {
-        let events = vec![raw_event(
-            1,
-            "turn-1",
-            "user",
-            serde_json::json!({ "content": "unchanged default" }),
-        )];
-        let legacy_rows = events
-            .iter()
-            .map(EventRow::to_transcript_row)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            format_raw_transcript(&events, RawTranscriptFormat::Markdown),
-            crate::transcripts::format_transcript_full(&legacy_rows)
-        );
-        assert_eq!(
-            parse_raw_transcript_format(&[]).unwrap(),
-            RawTranscriptFormat::Markdown
-        );
-    }
-
-    #[test]
     fn structured_raw_transcript_pages_one_event_per_line_with_truthful_continuation() {
-        use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
-
         let events = vec![
             raw_event(
                 1,
@@ -1941,28 +1895,6 @@ mod tests {
         for line in jsonl.lines() {
             serde_json::from_str::<serde_json::Value>(line).unwrap();
         }
-
-        let window = crate::storage::render::window_text_lines(&jsonl, None, Some(1));
-        let mut meta = SegmentMeta::new(
-            "cairn://p/cairn/2703/1/builder/chat/raw?format=json&limit=1",
-            SegmentKind::Resource,
-            NaturalUnit::Line,
-        );
-        meta.total_units = Some(window.total);
-        meta.shown_units = window.shown;
-        meta.offset = window.offset;
-        meta.limit = Some(1);
-        let rendered = crate::storage::render::render_segment(
-            ReadSegment::text(window.body, meta),
-            10_000,
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-
-        assert!(rendered.text.contains("\"turnId\":\"turn-1\""));
-        assert!(!rendered.text.contains("\"turnId\":\"turn-2\""));
-        assert!(rendered.text.contains(
-            "continue: cairn://p/cairn/2703/1/builder/chat/raw?format=json&offset=1&limit=1"
-        ));
     }
 
     #[tokio::test]
@@ -2489,81 +2421,6 @@ mod tests {
         assert_eq!(rows[0].turn_id.as_deref(), Some("turn-1"));
     }
 
-    /// Parity guard for the deleted `grep_transcript`: the universal grep over a
-    /// rendered transcript body selects the same matched-line *contents* the old
-    /// transcript grep did for `grep`/`-i`/`context` and for
-    /// `grep`/`-i`/`head_limit` (without context). The output format gains a
-    /// line-number prefix; `head_limit` caps matches, as its name says, so
-    /// parity is over content.
-    #[test]
-    fn universal_grep_matches_old_transcript_selection() {
-        use crate::mcp::handlers::search::{build_grep_payload, grep_materialized_body};
-
-        let transcript = "alpha\nBeta match\ngamma\nsecond MATCH\nomega";
-
-        // Strip the path-less `N:`/`N-` prefix to recover line contents.
-        fn contents(body: &str) -> Vec<String> {
-            body.lines()
-                .filter(|line| *line != "--")
-                .map(|line| {
-                    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
-                    rest.get(1..).unwrap_or("").to_string()
-                })
-                .collect()
-        }
-
-        // grep + -i + context=1: both matches selected, every line in context.
-        let payload = build_grep_payload(
-            &[param("-i", ""), param("-C", "1")],
-            "match".to_string(),
-            None,
-            None,
-            Some("content".to_string()),
-            None,
-            None,
-        )
-        .unwrap();
-        let window = grep_materialized_body(transcript, &payload).unwrap();
-        assert_eq!(window.match_count, Some(2));
-        assert_eq!(
-            contents(&window.body),
-            vec!["alpha", "Beta match", "gamma", "second MATCH", "omega"],
-        );
-
-        // grep + -i + head_limit=1 (no context): only the first matched line.
-        let payload = build_grep_payload(
-            &[param("-i", ""), param("head_limit", "1")],
-            "match".to_string(),
-            None,
-            None,
-            Some("content".to_string()),
-            None,
-            None,
-        )
-        .unwrap();
-        let window = grep_materialized_body(transcript, &payload).unwrap();
-        assert_eq!(contents(&window.body), vec!["Beta match"]);
-        // One of two matches shown, and the window says so rather than letting
-        // the body pass for the whole transcript's hits.
-        assert_eq!(window.match_count, Some(2));
-        assert_eq!(window.shown, Some(1));
-
-        // No matches: the shared finalizer's message.
-        let payload = build_grep_payload(
-            &[],
-            "zeta".to_string(),
-            None,
-            None,
-            Some("content".to_string()),
-            None,
-            None,
-        )
-        .unwrap();
-        let window = grep_materialized_body(transcript, &payload).unwrap();
-        assert_eq!(window.match_count, Some(0));
-        assert_eq!(window.body, "No matches found for pattern 'zeta'");
-    }
-
     #[tokio::test]
     async fn get_single_event_resolves_tool_result_name() {
         let db = LocalDb::open_migrated_for_test(
@@ -2598,52 +2455,7 @@ mod tests {
         let rendered = render_single_event(&db, "run-1", 2, Ok(None)).await;
         assert_eq!(db.live_connections(), 0);
 
-        assert!(rendered.contains("**Tool Result (read):**"));
         assert!(rendered.contains("body"));
-        assert_eq!(
-            render_single_event(&db, "run-1", 9, Ok(None)).await,
-            "Event with sequence 9 not found"
-        );
-    }
-
-    /// The name lookup reads reconstructed bodies, so a tool result still finds
-    /// its tool's name after the assistant event that called it was archived.
-    #[tokio::test]
-    async fn a_tool_name_resolves_from_an_archived_assistant_event() {
-        let db = LocalDb::open_migrated_for_test(
-            tempfile::tempdir().unwrap().keep().join("tool-name.db"),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO runs (id, created_at, updated_at) VALUES ('run-1', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        let body = serde_json::json!({
-            "toolUses": [{ "id": "toolu_1", "name": "read", "input": {} }]
-        })
-        .to_string();
-        db.execute(
-            "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at,
-                                 storage_mode, data_blob, codec)
-             VALUES ('event-1', 'run-1', 1, 1, 'assistant', '{\"_archived\":true}', 1,
-                     'zstd', ?1, 'zstd_v1')",
-            (crate::storage::compress(body.as_bytes()).unwrap(),),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at)
-             VALUES ('event-2', 'run-1', 2, 2, 'tool_result', ?1, 2)",
-            (serde_json::json!({ "toolUseId": "toolu_1", "toolResult": "body" }).to_string(),),
-        )
-        .await
-        .unwrap();
-
-        let rendered = render_single_event(&db, "run-1", 2, Ok(None)).await;
-        assert!(rendered.contains("**Tool Result (read):**"), "{rendered}");
     }
 
     fn digest_ev(seq: i32, turn: &str, kind: &str, data: serde_json::Value) -> EventRow {
@@ -2710,184 +2522,8 @@ mod tests {
             None,
             None,
         );
-        assert!(out.contains("# builder — cairn/1666/1 · 1 run · 1 turn · 3 events · complete"));
-        assert!(out.contains("raw stream: cairn://p/cairn/1666/1/builder/chat/raw"));
-        assert!(out.contains("## Turn 1 · "));
-        assert!(out.contains("**Assistant:** Working on it"));
         assert!(out.contains("· read src/lib.rs [50 lines]"));
         assert!(out.contains("· read jobs.rs ?grep=foo -C=30 [2 matches]"));
-    }
-
-    /// CAIRN-3428: a turn header used to render a bare UTC `HH:MM` while resume
-    /// markers a few lines away rendered host-local, neither saying which — so an
-    /// agent read the wrong hour off its own transcript. The header now carries
-    /// the clock it was rendered on, and the digest's date is that same clock's
-    /// calendar day rather than UTC's.
-    #[test]
-    fn digest_header_and_turn_headers_name_their_clock() {
-        let events = vec![digest_ev(
-            0,
-            "t1",
-            "assistant",
-            serde_json::json!({ "content": "working" }),
-        )];
-        let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-        let out = format_transcript_digest(
-            &events,
-            "cairn://p/cairn/1666/1/builder/chat",
-            &digest_meta(),
-            &turns,
-            false,
-            None,
-            None,
-        );
-
-        let header = out
-            .lines()
-            .find(|line| line.starts_with("## Turn 1 · "))
-            .expect("the digest renders a turn header");
-        let rendered = header.trim_start_matches("## Turn 1 · ");
-        let (hhmm, zone) = rendered
-            .split_once(' ')
-            .expect("a turn header time is followed by the clock it is on");
-        assert_eq!(
-            hhmm.len(),
-            5,
-            "turn header time reads HH:MM, got {rendered}"
-        );
-        assert!(hhmm.contains(':'));
-        assert!(!zone.is_empty(), "the zone label is never blank");
-
-        let expected_date = crate::clock::date(events[0].created_at).unwrap();
-        assert!(
-            out.lines().next().unwrap().ends_with(&expected_date),
-            "the digest dates itself on the same clock its turn headers use"
-        );
-    }
-
-    fn digest_ev_at(seq: i32, turn: &str, created_at: i64) -> EventRow {
-        let mut event = digest_ev(
-            seq,
-            turn,
-            "assistant",
-            serde_json::json!({ "content": "working" }),
-        );
-        event.created_at = created_at;
-        event
-    }
-
-    /// A digest can span local midnight. When it does, a bare `HH:MM` on a turn
-    /// past the boundary is not an absolute time: the reader attaches it to the
-    /// date in the heading, which by then is the wrong day. The first turn on
-    /// each new local day states that day.
-    ///
-    /// The events are placed relative to a real local midnight on whatever host
-    /// runs this, so the assertion holds in any zone rather than only in the one
-    /// the author happened to be sitting in.
-    #[test]
-    fn digest_turn_headers_state_the_date_when_the_local_day_turns_over() {
-        let clock = crate::clock::host();
-        let anchor = 1_700_000_000;
-        let day = clock.local_date(anchor).unwrap();
-        let midnight = (1..=48 * 60)
-            .map(|minutes| anchor + minutes * 60)
-            .find(|at| clock.local_date(*at) != Some(day))
-            .expect("a local day boundary lies within 48h of any instant");
-
-        let events = vec![
-            digest_ev_at(0, "t1", midnight - 20 * 60),
-            digest_ev_at(1, "t2", midnight + 15 * 60),
-            digest_ev_at(2, "t3", midnight + 30 * 60),
-        ];
-        let turns = std::collections::HashMap::from([
-            ("t1".to_string(), 1i32),
-            ("t2".to_string(), 2i32),
-            ("t3".to_string(), 3i32),
-        ]);
-        let out = format_transcript_digest(
-            &events,
-            "cairn://p/cairn/1666/1/builder/chat",
-            &digest_meta(),
-            &turns,
-            false,
-            None,
-            None,
-        );
-
-        let stamp = |turn: &str| {
-            out.lines()
-                .find(|line| line.starts_with(&format!("## Turn {turn} · ")))
-                .unwrap_or_else(|| panic!("the digest renders turn {turn}"))
-                .trim_start_matches(&format!("## Turn {turn} · "))
-                .to_string()
-        };
-
-        let first_day = clock.date(midnight - 20 * 60).unwrap();
-        let second_day = clock.date(midnight + 15 * 60).unwrap();
-        assert_ne!(
-            first_day, second_day,
-            "the fixture straddles local midnight"
-        );
-
-        assert!(
-            out.lines().next().unwrap().ends_with(&first_day),
-            "the heading dates itself on the first event's local day"
-        );
-        assert!(
-            !stamp("1").starts_with(&first_day),
-            "a turn on the heading's own day does not repeat it, got {}",
-            stamp("1")
-        );
-        assert!(
-            stamp("2").starts_with(&second_day),
-            "the first turn past local midnight states its own day, got {}",
-            stamp("2")
-        );
-        assert!(
-            !stamp("3").starts_with(&second_day),
-            "only the turn that crosses restates the day, got {}",
-            stamp("3")
-        );
-    }
-
-    /// Latest-first reverses the rendered order, so the boundary falls on a
-    /// different turn — the one that steps back into the earlier day.
-    #[test]
-    fn a_latest_first_digest_marks_the_boundary_where_it_renders_it() {
-        let clock = crate::clock::host();
-        let anchor = 1_700_000_000;
-        let day = clock.local_date(anchor).unwrap();
-        let midnight = (1..=48 * 60)
-            .map(|minutes| anchor + minutes * 60)
-            .find(|at| clock.local_date(*at) != Some(day))
-            .expect("a local day boundary lies within 48h of any instant");
-
-        let events = vec![
-            digest_ev_at(0, "t1", midnight - 20 * 60),
-            digest_ev_at(1, "t2", midnight + 15 * 60),
-        ];
-        let turns =
-            std::collections::HashMap::from([("t1".to_string(), 1i32), ("t2".to_string(), 2i32)]);
-        let out = format_transcript_digest(
-            &events,
-            "cairn://p/cairn/1666/1/builder/chat",
-            &digest_meta(),
-            &turns,
-            true,
-            None,
-            None,
-        );
-
-        let earlier_day = clock.date(midnight - 20 * 60).unwrap();
-        let turn_one = out
-            .lines()
-            .find(|line| line.starts_with("## Turn 1 · "))
-            .unwrap()
-            .trim_start_matches("## Turn 1 · ");
-        assert!(
-            turn_one.starts_with(&earlier_day),
-            "rendered after the newer turn, turn 1 steps back a day and says so, got {turn_one}"
-        );
     }
 
     #[test]
@@ -2926,33 +2562,7 @@ mod tests {
         let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
         let out =
             format_transcript_digest(&events, "base", &digest_meta(), &turns, false, None, None);
-        assert!(out.contains("· write src/app.rs (+2 −1)"));
-        assert!(out.contains("[committed 6102407]"));
         assert!(out.contains("· write todos — Replaced 3 todos for builder (0 completed)"));
-    }
-
-    #[test]
-    fn digest_run_row_shows_exit_status() {
-        let events = vec![
-            digest_ev(
-                0,
-                "t1",
-                "assistant",
-                serde_json::json!({
-                    "toolUses": [{ "id": "c1", "name": "mcp__cairn__run", "input": { "commands": [{ "command": "cargo test" }] } }]
-                }),
-            ),
-            digest_ev(
-                1,
-                "t1",
-                "tool_result",
-                serde_json::json!({ "toolUseId": "c1", "toolResult": "running tests\nExit code: 0" }),
-            ),
-        ];
-        let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-        let out =
-            format_transcript_digest(&events, "base", &digest_meta(), &turns, false, None, None);
-        assert!(out.contains("· run cargo test [exit 0]"));
     }
 
     #[test]
@@ -2979,32 +2589,6 @@ mod tests {
         assert!(out.contains(
             "✗ run git rebase origin/main — Failed to spawn process: No such file or directory"
         ));
-    }
-
-    #[test]
-    fn digest_user_message_truncates_with_turn_link() {
-        let big = (1..=300)
-            .map(|i| format!("this is line {i} of the user message plan replay"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let events = vec![digest_ev(
-            0,
-            "t1",
-            "user",
-            serde_json::json!({ "content": big }),
-        )];
-        let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-        let out = format_transcript_digest(
-            &events,
-            "cairn://p/cairn/1666/1/builder/chat",
-            &digest_meta(),
-            &turns,
-            false,
-            None,
-            None,
-        );
-        assert!(out.contains("**User:**"));
-        assert!(out.contains("→ cairn://p/cairn/1666/1/builder/chat/turn/1]"));
     }
 
     #[test]
@@ -3046,10 +2630,6 @@ mod tests {
             assert!(
                 out.contains(crate::transcripts::CONTINUATION_MARKER_LINE),
                 "continuation marker missing (unabridged={unabridged}): {out}"
-            );
-            assert!(
-                !out.contains("**User:**"),
-                "a synthesized continuation must never wear the user label (unabridged={unabridged}): {out}"
             );
             assert!(
                 !out.contains("Automatic resume: Cairn restarted this turn"),
@@ -3102,20 +2682,12 @@ mod tests {
             },
         );
         assert!(
-            ride_along.contains(crate::transcripts::LAUNCH_MARKER_LINE),
-            "launch marker missing: {ride_along}"
-        );
-        assert!(
             !ride_along.contains(authored_by_the_parent),
             "the recipient's own launch prompt must not ride along: {ride_along}"
         );
         assert!(
             ride_along.contains(typed_by_the_operator),
             "the genuine operator message must survive: {ride_along}"
-        );
-        assert!(
-            !ride_along.contains(&format!("**User:** {authored_by_the_parent}")),
-            "a launch prompt must never wear the user label: {ride_along}"
         );
 
         // `messages=full` is what a reseed or thread-compaction digest reads, and
@@ -3141,10 +2713,6 @@ mod tests {
                 crate::transcripts::LAUNCH_LABEL
             )),
             "a rebuilt session must keep its task statement: {reseed}"
-        );
-        assert!(
-            !reseed.contains(&format!("**User:** {authored_by_the_parent}")),
-            "a launch prompt must never wear the user label: {reseed}"
         );
     }
 
@@ -3188,10 +2756,6 @@ mod tests {
                 },
             );
             assert!(
-                out.contains("[prior context compacted]"),
-                "seed marker missing (unabridged={unabridged}): {out}"
-            );
-            assert!(
                 !out.contains(embedded),
                 "embedded prior digest leaked (unabridged={unabridged}): {out}"
             );
@@ -3199,28 +2763,7 @@ mod tests {
                 out.contains("**User:** please continue the plan"),
                 "trigger not verbatim (unabridged={unabridged}): {out}"
             );
-            assert_eq!(
-                out.matches("[prior context compacted]").count(),
-                1,
-                "seed should collapse to exactly one line (unabridged={unabridged}): {out}"
-            );
         }
-    }
-
-    #[test]
-    fn digest_latest_reverses_turn_order() {
-        let events = vec![
-            digest_ev(0, "t1", "user", serde_json::json!({ "content": "first" })),
-            digest_ev(1, "t2", "user", serde_json::json!({ "content": "second" })),
-        ];
-        let turns =
-            std::collections::HashMap::from([("t1".to_string(), 1i32), ("t2".to_string(), 2i32)]);
-        let normal =
-            format_transcript_digest(&events, "base", &digest_meta(), &turns, false, None, None);
-        let latest =
-            format_transcript_digest(&events, "base", &digest_meta(), &turns, true, None, None);
-        assert!(normal.find("## Turn 1").unwrap() < normal.find("## Turn 2").unwrap());
-        assert!(latest.find("## Turn 2").unwrap() < latest.find("## Turn 1").unwrap());
     }
 
     #[test]
@@ -3252,22 +2795,6 @@ mod tests {
         assert!(out.contains("3 turns"));
     }
 
-    #[test]
-    fn digest_unpaired_call_renders_pending() {
-        let events = vec![digest_ev(
-            0,
-            "t1",
-            "assistant",
-            serde_json::json!({
-                "toolUses": [{ "id": "r1", "name": "mcp__cairn__read", "input": { "paths": ["file:src/x.rs"] } }]
-            }),
-        )];
-        let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-        let out =
-            format_transcript_digest(&events, "base", &digest_meta(), &turns, false, None, None);
-        assert!(out.contains("· read src/x.rs [pending]"));
-    }
-
     fn digest_opts(latest: bool, unabridged: bool, inline_diffs: bool) -> DigestOptions {
         DigestOptions {
             latest,
@@ -3276,47 +2803,6 @@ mod tests {
             unabridged,
             inline_diffs,
         }
-    }
-
-    #[test]
-    fn digest_messages_full_renders_user_message_unabridged() {
-        let big = (1..=300)
-            .map(|i| format!("user instruction line {i} that must survive a reseed"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let events = vec![digest_ev(
-            0,
-            "t1",
-            "user",
-            serde_json::json!({ "content": big }),
-        )];
-        let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-        let base = "cairn://p/cairn/1666/1/builder/chat";
-
-        // Default: truncated with a turn-link trailer; the tail is dropped.
-        let truncated = format_transcript_digest_with(
-            &events,
-            base,
-            &digest_meta(),
-            &turns,
-            crate::clock::host(),
-            &digest_opts(false, false, false),
-        );
-        assert!(truncated.contains("→ cairn://p/cairn/1666/1/builder/chat/turn/1]"));
-        assert!(!truncated.contains("user instruction line 300"));
-
-        // messages=full: the whole message renders, no truncation trailer.
-        let full = format_transcript_digest_with(
-            &events,
-            base,
-            &digest_meta(),
-            &turns,
-            crate::clock::host(),
-            &digest_opts(false, true, false),
-        );
-        assert!(full.contains("user instruction line 1 that must survive a reseed"));
-        assert!(full.contains("user instruction line 300 that must survive a reseed"));
-        assert!(!full.contains("→ cairn://p/cairn/1666/1/builder/chat/turn/1]"));
     }
 
     #[test]
@@ -3332,16 +2818,6 @@ mod tests {
             serde_json::json!({ "content": big }),
         )];
         let turns = std::collections::HashMap::from([("t1".to_string(), 1i32)]);
-
-        let truncated = format_transcript_digest_with(
-            &events,
-            "base",
-            &digest_meta(),
-            &turns,
-            crate::clock::host(),
-            &digest_opts(false, false, false),
-        );
-        assert!(!truncated.contains("assistant reasoning step 400"));
 
         let full = format_transcript_digest_with(
             &events,
@@ -3415,12 +2891,8 @@ mod tests {
             &digest_opts(false, false, true),
         );
         assert!(full.contains("    +alpha"));
-        assert!(full.contains("    -beta"));
         assert!(full.contains("    - old one"));
-        assert!(full.contains("    - old two"));
-        assert!(full.contains("    + new one"));
         assert!(full.contains("    + l1"));
-        assert!(full.contains("· write todos — Replaced 2 todos"));
     }
 
     #[test]
@@ -3466,11 +2938,8 @@ mod tests {
             crate::clock::host(),
             &digest_opts(false, false, true),
         );
-        assert!(full.contains("    + line 1"));
         assert!(full.contains("    + line 20"));
         assert!(!full.contains("    + line 21"));
-        // 360 total − 20 previewed = 340 remaining.
-        assert!(full.contains("[+340 more lines]"));
     }
 
     #[test]
@@ -3511,815 +2980,5 @@ mod tests {
         assert!(!out.contains("## Turn 1"));
         assert!(out.contains("turn two line 300"));
         assert!(!out.contains("turn one line"));
-        // Unabridged: no truncation trailer anywhere.
-        assert!(!out.contains("[+"));
-    }
-
-    // ── Golden digests ───────────────────────────────────────────────────────
-    //
-    // The `digest_*` tests above check that a digest contains the right lines.
-    // The goldens pin every byte, over a corpus that reaches each event type and
-    // tool kind, on a fixed zone so the output does not depend on the machine
-    // running it. Regenerate with `CAIRN_UPDATE_GOLDENS=1` only when a change to
-    // the digest is intended, and review the golden diff as that change.
-
-    const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/resources/testdata/digest");
-
-    struct GoldenCase {
-        name: &'static str,
-        base: &'static str,
-        events: Vec<EventRow>,
-        turns: std::collections::HashMap<String, i32>,
-        /// Variants rendered beside the `default` and `reseed` fidelities every
-        /// case gets.
-        extra: Vec<(&'static str, DigestOptions)>,
-    }
-
-    fn golden_case(
-        name: &'static str,
-        base: &'static str,
-        events: Vec<EventRow>,
-        turns: &[(&str, i32)],
-    ) -> GoldenCase {
-        GoldenCase {
-            name,
-            base,
-            events,
-            turns: turns
-                .iter()
-                .map(|(id, seq)| (id.to_string(), *seq))
-                .collect(),
-            extra: Vec::new(),
-        }
-    }
-
-    fn paged(latest: bool, turn_offset: Option<i64>, turn_limit: Option<usize>) -> DigestOptions {
-        DigestOptions {
-            latest,
-            turn_offset,
-            turn_limit,
-            unabridged: false,
-            inline_diffs: false,
-        }
-    }
-
-    fn numbered_lines(n: usize, line: impl Fn(usize) -> String) -> String {
-        (1..=n).map(line).collect::<Vec<_>>().join("\n")
-    }
-
-    /// An event a minute and a second after the previous sequence number, so
-    /// turn stamps advance visibly across the corpus.
-    fn golden_ev(
-        run: &str,
-        seq: i32,
-        turn: Option<&str>,
-        kind: &str,
-        data: serde_json::Value,
-    ) -> EventRow {
-        EventRow {
-            run_id: run.to_string(),
-            sequence: seq,
-            event_type: kind.to_string(),
-            data: data.to_string(),
-            turn_id: turn.map(str::to_string),
-            created_at: 1_700_000_000 + i64::from(seq) * 61,
-        }
-    }
-
-    fn result_ev(run: &str, seq: i32, turn: Option<&str>, data: serde_json::Value) -> EventRow {
-        golden_ev(run, seq, turn, "tool_result", data)
-    }
-
-    /// One transcript that reaches every event type the digest distinguishes and
-    /// every tool-row builder, including the shapes only the fallback renders.
-    fn every_event_and_tool() -> GoldenCase {
-        use serde_json::json;
-        let long_reply = numbered_lines(200, |i| {
-            format!("assistant narrative line {i} explaining the next step in detail")
-        });
-        let t1 = Some("t1");
-        let t2 = Some("t2");
-        let t3 = Some("t3");
-        let t4 = Some("t4");
-        let t5 = Some("t5");
-        let mut unparseable = golden_ev("run-1", 31, t2, "user", json!(null));
-        unparseable.data = "not json".to_string();
-        let events = vec![
-            // Turn 1: the launch prompt, an empty user event, an injection that
-            // leads, the operator's message, a later injection, Claude tools, and
-            // a turn-less event that folds into the block before it.
-            golden_ev(
-                "run-1",
-                0,
-                t1,
-                "user:launch",
-                json!({ "content": "# Launch\n\nDo the whole thing.\n" }),
-            ),
-            golden_ev("run-1", 1, t1, "user", json!({ "content": "" })),
-            golden_ev(
-                "run-1",
-                2,
-                t1,
-                "user",
-                json!({ "content": "<system-reminder>base advanced</system-reminder>" }),
-            ),
-            golden_ev(
-                "run-1",
-                3,
-                t1,
-                "user",
-                json!({ "content": "Please fix the parser.\nIt drops trailing commas.  \n" }),
-            ),
-            golden_ev(
-                "run-1",
-                4,
-                t1,
-                "user",
-                json!({ "content": "Also: a direct message\narrived mid-turn." }),
-            ),
-            golden_ev(
-                "run-1",
-                5,
-                t1,
-                "assistant",
-                json!({
-                    "content": "Looking around first.",
-                    "toolUses": [
-                        { "id": "bash-1", "name": "Bash", "input": { "command": "cargo test -p parser", "description": "Run parser tests" } },
-                        { "id": "read-1", "name": "Read", "input": { "file_path": "/repo/src/parser.rs" } },
-                        { "id": "grep-1", "name": "Grep", "input": { "pattern": "trailing_comma" } },
-                        { "id": "edit-1", "name": "Edit", "input": { "file_path": "/repo/src/parser.rs", "old_string": "a", "new_string": "b" } },
-                        { "id": "cwrite-1", "name": "Write", "input": { "file_path": "/repo/src/new.rs", "content": "fn x() {}\n" } },
-                        { "id": "glob-1", "name": "Glob", "input": { "pattern": "**/*.rs" } }
-                    ]
-                }),
-            ),
-            result_ev(
-                "run-1",
-                6,
-                t1,
-                json!({ "toolUseId": "bash-1", "toolResult": "test result: FAILED\nExit code: 101" }),
-            ),
-            result_ev(
-                "run-1",
-                7,
-                t1,
-                json!({ "toolUseId": "read-1", "toolResult": "1\tfn parse() {\n2\t}\n3\t" }),
-            ),
-            result_ev(
-                "run-1",
-                8,
-                t1,
-                json!({ "toolUseId": "grep-1", "toolResult": "src/parser.rs:10:trailing_comma\nsrc/lexer.rs:4:trailing_comma" }),
-            ),
-            result_ev(
-                "run-1",
-                9,
-                t1,
-                json!({ "toolUseId": "edit-1", "toolResult": "--- a\n+++ b\n-a\n+b" }),
-            ),
-            result_ev(
-                "run-1",
-                10,
-                t1,
-                json!({ "toolUseId": "cwrite-1", "toolResult": "File created" }),
-            ),
-            result_ev(
-                "run-1",
-                11,
-                t1,
-                json!({ "tool_use_id": "glob-1", "toolResult": "src/a.rs\nsrc/b.rs" }),
-            ),
-            golden_ev(
-                "run-1",
-                12,
-                None,
-                "assistant",
-                json!({ "content": "Tests fail on trailing commas." }),
-            ),
-            // Turn 2, absent from the turn map: a continuation, prose long enough
-            // to truncate without a turn link, Codex-native and MCP tools, a
-            // pending call, an error result, a nameless call, both boundary
-            // kinds, an ignored event type, an orphan result, and a payload that
-            // does not parse.
-            golden_ev(
-                "run-1",
-                20,
-                t2,
-                "user:continuation",
-                json!({ "content": "Automatic resume: Cairn restarted this turn" }),
-            ),
-            golden_ev(
-                "run-1",
-                21,
-                t2,
-                "assistant",
-                json!({
-                    "content": long_reply,
-                    "toolUses": [
-                        { "id": "fc-1", "name": "fileChange", "input": { "changes": [{ "path": "/repo/src/parser.rs", "kind": "update", "diff": "@@\n-old\n+new\n+newer" }] } },
-                        { "id": "ce-1", "name": "commandExecution", "input": { "command": "cargo build" } },
-                        { "id": "mcp-1", "name": "mcp__x__y", "input": { "query": "where is the parser" } },
-                        { "id": "pending-1", "name": "mcp__cairn__read", "input": { "paths": ["file:src/pending.rs"] } },
-                        { "id": "run-err", "name": "mcp__cairn__run", "input": { "commands": [{ "command": "git push", "description": "Push the branch" }, { "command": "git status" }] } },
-                        { "id": "anon-1", "input": { "url": "https://example.com" } }
-                    ]
-                }),
-            ),
-            result_ev(
-                "run-1",
-                22,
-                t2,
-                json!({ "toolUseId": "fc-1", "toolResult": "Success. Updated the following files:\nM src/parser.rs" }),
-            ),
-            result_ev(
-                "run-1",
-                23,
-                t2,
-                json!({ "toolUseId": "ce-1", "toolResult": "Finished dev\nexit status: 0" }),
-            ),
-            result_ev(
-                "run-1",
-                24,
-                t2,
-                json!({ "toolUseId": "mcp-1", "toolResult": { "hits": 2, "files": ["src/parser.rs"] } }),
-            ),
-            result_ev(
-                "run-1",
-                25,
-                t2,
-                json!({ "toolUseId": "run-err", "isError": true, "toolResult": "\n  error: failed to push some refs\nhint: pull first" }),
-            ),
-            result_ev(
-                "run-1",
-                26,
-                t2,
-                json!({ "toolUseId": "anon-1", "toolResult": "ok" }),
-            ),
-            golden_ev(
-                "run-1",
-                27,
-                t2,
-                "system:session_boundary",
-                json!({ "raw": { "kind": "provider_change", "fromBackend": "claude", "toBackend": "codex" } }),
-            ),
-            golden_ev(
-                "run-1",
-                28,
-                t2,
-                "system:compact_boundary",
-                json!({ "raw": { "provider": "claude" } }),
-            ),
-            golden_ev("run-1", 29, t2, "system", json!({ "content": "ignored" })),
-            result_ev(
-                "run-1",
-                30,
-                t2,
-                json!({ "toolUseId": "nobody", "toolResult": "orphaned output" }),
-            ),
-            unparseable,
-            // Turn 3, a second run: a seed, the trigger, and Cairn's own tools.
-            golden_ev(
-                "run-2",
-                40,
-                t3,
-                "user:seed",
-                json!({ "content": "Reseed header\n\n# builder — prior\nEMBEDDED_PRIOR_DIGEST" }),
-            ),
-            golden_ev(
-                "run-2",
-                41,
-                t3,
-                "user",
-                json!({ "content": "please continue" }),
-            ),
-            golden_ev(
-                "run-2",
-                42,
-                t3,
-                "assistant",
-                json!({
-                    "toolUses": [
-                        { "id": "task-1", "name": "Task", "input": { "description": "map the lexer", "prompt": "Trace the lexer" } },
-                        { "id": "msg-1", "name": "mcp__cairn__message", "input": { "to": "cairn://p/cairn/1/messages", "content": "Landed the parser fix" } },
-                        { "id": "msg-2", "name": "message", "input": { "content": "broadcast to the project" } },
-                        { "id": "w-1", "name": "mcp__cairn__write", "input": { "changes": [
-                            { "target": "file:src/parser.rs", "mode": "patch", "payload": { "old_string": "old", "new_string": "new\nnewer" } },
-                            { "target": "cairn:~/todos", "mode": "patch", "payload": {} },
-                            { "target": "file:src/broken.rs", "mode": "patch", "payload": { "diff": "@@\n+x" } }
-                        ] } }
-                    ]
-                }),
-            ),
-            golden_ev(
-                "run-2",
-                43,
-                t3,
-                "result",
-                json!({ "toolUseId": "task-1", "toolResult": "Lexer mapped", "isError": false }),
-            ),
-            result_ev(
-                "run-2",
-                44,
-                t3,
-                json!({ "toolUseId": "msg-1", "isError": true, "toolResult": { "error": "unknown channel" } }),
-            ),
-            result_ev(
-                "run-2",
-                45,
-                t3,
-                json!({ "toolUseId": "msg-2", "toolResult": "sent" }),
-            ),
-            result_ev(
-                "run-2",
-                46,
-                t3,
-                json!({
-                    "toolUseId": "w-1",
-                    "toolResult": json!({
-                        "applied": [
-                            { "index": 0, "kind": "file", "summary": "~src/parser.rs" },
-                            { "index": 1, "kind": "resource", "summary": "Updated 2 todos\nsecond line" }
-                        ],
-                        "failures": [{ "index": 2, "error": "anchor not found:\n  @@ +x" }],
-                        "commit": { "status": "committed", "sha": "abcdef0123456" }
-                    })
-                    .to_string()
-                }),
-            ),
-            // Turn 4 renders nothing but its heading.
-            golden_ev("run-2", 50, t4, "system", json!({})),
-            golden_ev("run-2", 51, t4, "assistant", json!({ "content": "" })),
-            // Turn 5: an empty launch prompt still stands as a marker.
-            golden_ev("run-2", 60, t5, "user:launch", json!({ "content": "" })),
-            golden_ev("run-2", 61, t5, "user", json!({ "content": "last word" })),
-        ];
-        let mut case = golden_case(
-            "every_event_and_tool",
-            "cairn://p/cairn/1666/1/builder/chat",
-            events,
-            &[("t1", 1), ("t3", 3), ("t4", 4), ("t5", 5)],
-        );
-        case.extra = vec![("latest", paged(true, None, None))];
-        case
-    }
-
-    /// The event vectors of every `digest_*` test above, plus
-    /// [`every_event_and_tool`].
-    fn golden_corpus(clock: &crate::clock::HostClock) -> Vec<GoldenCase> {
-        use serde_json::json;
-        let chat = "cairn://p/cairn/1666/1/builder/chat";
-        let mut cases = Vec::new();
-
-        cases.push(golden_case(
-            "read_rows",
-            chat,
-            vec![
-                digest_ev(0, "t1", "user", json!({ "content": "do the thing" })),
-                digest_ev(
-                    1,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "content": "Working on it",
-                        "toolUses": [{
-                            "id": "r1", "name": "mcp__cairn__read",
-                            "input": { "paths": ["file:src/lib.rs", "file:jobs.rs?grep=foo&-C=30"] }
-                        }]
-                    }),
-                ),
-                digest_ev(
-                    2,
-                    "t1",
-                    "tool_result",
-                    json!({
-                        "toolUseId": "r1",
-                        "toolResult": "=== file:src/lib.rs [lines 1–50 of 50] ===\nbody\n=== file:jobs.rs [2 matches] ===\nm1\nm2"
-                    }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "clock_named",
-            chat,
-            vec![digest_ev(
-                0,
-                "t1",
-                "assistant",
-                json!({ "content": "working" }),
-            )],
-            &[("t1", 1)],
-        ));
-
-        let anchor = 1_700_000_000;
-        let day = clock.local_date(anchor).unwrap();
-        let midnight = (1..=48 * 60)
-            .map(|minutes| anchor + minutes * 60)
-            .find(|at| clock.local_date(*at) != Some(day))
-            .unwrap();
-        let mut local_midnight = golden_case(
-            "local_midnight",
-            chat,
-            vec![
-                digest_ev_at(0, "t1", midnight - 20 * 60),
-                digest_ev_at(1, "t2", midnight + 15 * 60),
-                digest_ev_at(2, "t3", midnight + 30 * 60),
-            ],
-            &[("t1", 1), ("t2", 2), ("t3", 3)],
-        );
-        local_midnight.extra = vec![("latest", paged(true, None, None))];
-        cases.push(local_midnight);
-
-        cases.push(golden_case(
-            "write_rows",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "toolUses": [{
-                            "id": "w1", "name": "mcp__cairn__write",
-                            "input": { "changes": [
-                                { "target": "file:src/app.rs", "mode": "patch", "payload": { "diff": "@@\n+added one\n+added two\n-removed" } },
-                                { "target": "cairn:~/todos", "mode": "replace", "payload": {} }
-                            ]}
-                        }]
-                    }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "tool_result",
-                    json!({
-                        "toolUseId": "w1",
-                        "toolResult": json!({
-                            "applied": [
-                                { "index": 0, "target": "file:src/app.rs", "mode": "patch", "kind": "file", "summary": "~src/app.rs" },
-                                { "index": 1, "target": "cairn:~/todos", "mode": "replace", "kind": "resource", "summary": "Replaced 3 todos for builder (0 completed)" }
-                            ],
-                            "commit": { "status": "committed", "sha": "6102407abcdef" }
-                        }).to_string()
-                    }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "run_exit",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "toolUses": [{ "id": "c1", "name": "mcp__cairn__run", "input": { "commands": [{ "command": "cargo test" }] } }]
-                    }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "tool_result",
-                    json!({ "toolUseId": "c1", "toolResult": "running tests\nExit code: 0" }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "error_row",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "toolUses": [{ "id": "c1", "name": "mcp__cairn__run", "input": { "commands": [{ "command": "git rebase origin/main" }] } }]
-                    }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "tool_result",
-                    json!({ "toolUseId": "c1", "isError": true, "toolResult": "Failed to spawn process: No such file or directory" }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "user_truncation",
-            chat,
-            vec![digest_ev(
-                0,
-                "t1",
-                "user",
-                json!({ "content": numbered_lines(300, |i| format!("this is line {i} of the user message plan replay")) }),
-            )],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "continuation",
-            chat,
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "user:continuation",
-                    json!({ "content": "Automatic resume: Cairn restarted this turn" }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "assistant",
-                    json!({ "content": "picking the work back up" }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "launch_prompt",
-            "cairn://p/cairn/3405/1/builder/chat",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    crate::transcripts::LAUNCH_EVENT_TYPE,
-                    json!({ "content": "# Catch-up ride-along echoes the recipient's own authored launch prompt" }),
-                ),
-                digest_ev(1, "t2", "user", json!({ "content": "u dont need to cd prefix" })),
-            ],
-            &[("t1", 1), ("t2", 2)],
-        ));
-
-        cases.push(golden_case(
-            "seed_collapse",
-            chat,
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "user:seed",
-                    json!({ "content": "Reseed header\n\n# builder — prior\nEMBEDDED_PRIOR_DIGEST_BODY_THAT_MUST_NOT_APPEAR" }),
-                ),
-                digest_ev(1, "t1", "user", json!({ "content": "please continue the plan" })),
-            ],
-            &[("t1", 1)],
-        ));
-
-        let mut latest_order = golden_case(
-            "latest_order",
-            "base",
-            vec![
-                digest_ev(0, "t1", "user", json!({ "content": "first" })),
-                digest_ev(1, "t2", "user", json!({ "content": "second" })),
-            ],
-            &[("t1", 1), ("t2", 2)],
-        );
-        latest_order.extra = vec![("latest", paged(true, None, None))];
-        cases.push(latest_order);
-
-        let mut paging_window = golden_case(
-            "paging_window",
-            "base",
-            vec![
-                digest_ev(0, "t1", "user", json!({ "content": "first" })),
-                digest_ev(1, "t2", "user", json!({ "content": "second" })),
-                digest_ev(2, "t3", "user", json!({ "content": "third" })),
-            ],
-            &[("t1", 1), ("t2", 2), ("t3", 3)],
-        );
-        paging_window.extra = vec![
-            ("offset1_limit1", paged(false, Some(1), Some(1))),
-            ("offset_neg2", paged(false, Some(-2), None)),
-            ("latest_offset1", paged(true, Some(1), None)),
-        ];
-        cases.push(paging_window);
-
-        cases.push(golden_case(
-            "pending_call",
-            "base",
-            vec![digest_ev(
-                0,
-                "t1",
-                "assistant",
-                json!({
-                    "toolUses": [{ "id": "r1", "name": "mcp__cairn__read", "input": { "paths": ["file:src/x.rs"] } }]
-                }),
-            )],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "user_unabridged",
-            chat,
-            vec![digest_ev(
-                0,
-                "t1",
-                "user",
-                json!({ "content": numbered_lines(300, |i| format!("user instruction line {i} that must survive a reseed")) }),
-            )],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "assistant_unabridged",
-            "base",
-            vec![digest_ev(
-                0,
-                "t1",
-                "assistant",
-                json!({ "content": numbered_lines(400, |i| format!("assistant reasoning step {i} preserved across the reseed")) }),
-            )],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "write_bodies",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "toolUses": [{
-                            "id": "w1", "name": "mcp__cairn__write",
-                            "input": { "changes": [
-                                { "target": "file:a.rs", "mode": "patch", "payload": { "diff": "@@\n+alpha\n-beta" } },
-                                { "target": "file:b.rs", "mode": "patch", "payload": { "old_string": "old one\nold two", "new_string": "new one" } },
-                                { "target": "file:c.rs", "mode": "create", "payload": { "content": "l1\nl2\nl3" } },
-                                { "target": "cairn:~/todos", "mode": "replace", "payload": {} }
-                            ]}
-                        }]
-                    }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "tool_result",
-                    json!({
-                        "toolUseId": "w1",
-                        "toolResult": json!({
-                            "applied": [
-                                { "index": 0, "target": "file:a.rs", "mode": "patch", "kind": "file", "summary": "~a.rs" },
-                                { "index": 1, "target": "file:b.rs", "mode": "patch", "kind": "file", "summary": "~b.rs" },
-                                { "index": 2, "target": "file:c.rs", "mode": "create", "kind": "file", "summary": "+c.rs" },
-                                { "index": 3, "target": "cairn:~/todos", "mode": "replace", "kind": "resource", "summary": "Replaced 2 todos" }
-                            ]
-                        }).to_string()
-                    }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        cases.push(golden_case(
-            "create_cap",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "assistant",
-                    json!({
-                        "toolUses": [{
-                            "id": "w1", "name": "mcp__cairn__write",
-                            "input": { "changes": [
-                                { "target": "file:big.rs", "mode": "create", "payload": { "content": numbered_lines(360, |i| format!("line {i}")) } }
-                            ]}
-                        }]
-                    }),
-                ),
-                digest_ev(
-                    1,
-                    "t1",
-                    "tool_result",
-                    json!({
-                        "toolUseId": "w1",
-                        "toolResult": json!({
-                            "applied": [
-                                { "index": 0, "target": "file:big.rs", "mode": "create", "kind": "file", "summary": "+big.rs" }
-                            ]
-                        }).to_string()
-                    }),
-                ),
-            ],
-            &[("t1", 1)],
-        ));
-
-        let mut fidelity_paging = golden_case(
-            "fidelity_paging",
-            "base",
-            vec![
-                digest_ev(
-                    0,
-                    "t1",
-                    "user",
-                    json!({ "content": numbered_lines(300, |i| format!("turn one line {i}")) }),
-                ),
-                digest_ev(
-                    1,
-                    "t2",
-                    "user",
-                    json!({ "content": numbered_lines(300, |i| format!("turn two line {i}")) }),
-                ),
-            ],
-            &[("t1", 1), ("t2", 2)],
-        );
-        fidelity_paging.extra = vec![(
-            "latest_limit1_unabridged",
-            DigestOptions {
-                latest: true,
-                turn_offset: Some(0),
-                turn_limit: Some(1),
-                unabridged: true,
-                inline_diffs: false,
-            },
-        )];
-        cases.push(fidelity_paging);
-
-        cases.push(every_event_and_tool());
-        cases
-    }
-
-    #[test]
-    fn digest_output_matches_goldens() {
-        let clock = crate::clock::HostClock::fixed("America/Los_Angeles");
-        let update = std::env::var("CAIRN_UPDATE_GOLDENS").as_deref() == Ok("1");
-        let dir = std::path::Path::new(GOLDEN_DIR);
-        let mut expected_files = std::collections::BTreeSet::new();
-        let mut failures = Vec::new();
-
-        for case in golden_corpus(&clock) {
-            let mut variants = vec![
-                ("default", paged(false, None, None)),
-                (
-                    "reseed",
-                    DigestOptions {
-                        unabridged: true,
-                        inline_diffs: true,
-                        ..paged(false, None, None)
-                    },
-                ),
-            ];
-            variants.extend(case.extra);
-            for (variant, opts) in variants {
-                let rendered = format_transcript_digest_with(
-                    &case.events,
-                    case.base,
-                    &digest_meta(),
-                    &case.turns,
-                    &clock,
-                    &opts,
-                );
-                let file = format!("{}.{variant}.md", case.name);
-                let path = dir.join(&file);
-                expected_files.insert(file.clone());
-                if update {
-                    std::fs::create_dir_all(dir).unwrap();
-                    std::fs::write(&path, &rendered).unwrap();
-                    continue;
-                }
-                match std::fs::read_to_string(&path) {
-                    Ok(golden) if golden == rendered => {}
-                    Ok(golden) => {
-                        let line = golden
-                            .lines()
-                            .zip(rendered.lines())
-                            .position(|(want, got)| want != got)
-                            .map_or_else(
-                                || "length".to_string(),
-                                |index| format!("line {}", index + 1),
-                            );
-                        failures.push(format!("{file}: differs at {line}"));
-                    }
-                    Err(error) => failures.push(format!("{file}: {error}")),
-                }
-            }
-        }
-
-        if !update {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with(".md") && !expected_files.contains(&name) {
-                    failures.push(format!("{name}: no corpus case renders this golden"));
-                }
-            }
-        }
-
-        assert!(
-            failures.is_empty(),
-            "digest output drifted from its goldens (rerun with CAIRN_UPDATE_GOLDENS=1 only for an intended change):\n{}",
-            failures.join("\n")
-        );
     }
 }

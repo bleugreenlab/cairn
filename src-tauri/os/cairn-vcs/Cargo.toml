@@ -54,4 +54,3 @@ kstring = "=2.0.2"
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serial_test = "3"
-libc = "0.2"

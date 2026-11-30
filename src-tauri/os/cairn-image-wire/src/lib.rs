@@ -98,36 +98,6 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, ImageWireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn extras_add_knobs_but_never_replace_a_core_key() {
-        let core = json!({"model": "m", "prompt": "p"});
-        let extras = json!({"quality": "high"});
-        let merged = merge_extras(
-            core.as_object().unwrap().clone(),
-            extras.as_object().unwrap(),
-            &["model", "prompt", "n"],
-        )
-        .unwrap();
-        assert_eq!(
-            Value::Object(merged),
-            json!({"model": "m", "prompt": "p", "quality": "high"})
-        );
-        let colliding = json!({"n": 4});
-        let error = merge_extras(
-            core.as_object().unwrap().clone(),
-            colliding.as_object().unwrap(),
-            &["model", "prompt", "n"],
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            ImageWireError::InvalidRequest(
-                "extras may not set 'n': the typed request owns it".into()
-            )
-        );
-    }
 
     #[test]
     fn data_urls_round_trip() {

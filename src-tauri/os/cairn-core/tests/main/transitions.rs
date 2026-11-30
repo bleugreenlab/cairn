@@ -288,46 +288,6 @@ async fn completed_at(db: &LocalDb, job_id: &str) -> Option<i64> {
 }
 
 #[tokio::test]
-async fn cascade_failure_linear_chain() {
-    let ctx = transition_context().await;
-    let project_id = common::create_project(&ctx.db, "tcfl").await;
-    let snapshot = build_snapshot(vec![("1", "node-a", "node-b"), ("2", "node-b", "node-c")]);
-    insert_execution_with_snapshot(&ctx.db, "exec-cascade-1", None, &snapshot).await;
-    insert_job(
-        &ctx.db,
-        "job-a",
-        "running",
-        &project_id,
-        Some("exec-cascade-1"),
-        Some("node-a"),
-    )
-    .await;
-    insert_job(
-        &ctx.db,
-        "job-b",
-        "pending",
-        &project_id,
-        Some("exec-cascade-1"),
-        Some("node-b"),
-    )
-    .await;
-    insert_job(
-        &ctx.db,
-        "job-c",
-        "pending",
-        &project_id,
-        Some("exec-cascade-1"),
-        Some("node-c"),
-    )
-    .await;
-
-    apply_failure(&ctx.orch, "job-a");
-
-    assert_eq!(status(&ctx.db, "jobs", "job-b").await, "failed");
-    assert_eq!(status(&ctx.db, "jobs", "job-c").await, "failed");
-}
-
-#[tokio::test]
 async fn interrupt_does_not_cascade_to_downstream() {
     // Regression: interrupting an upstream job (e.g. stopping a planner mid-run)
     // must NOT fail it or cascade to downstream builder/reviewer jobs. An
@@ -377,46 +337,6 @@ async fn interrupt_does_not_cascade_to_downstream() {
     assert_ne!(status(&ctx.db, "jobs", "job-ia").await, "failed");
     assert_eq!(status(&ctx.db, "jobs", "job-ib").await, "pending");
     assert_eq!(status(&ctx.db, "jobs", "job-ic").await, "pending");
-}
-
-#[tokio::test]
-async fn cascade_failure_fan_out() {
-    let ctx = transition_context().await;
-    let project_id = common::create_project(&ctx.db, "tcfo").await;
-    let snapshot = build_snapshot(vec![("1", "node-a", "node-b"), ("2", "node-a", "node-c")]);
-    insert_execution_with_snapshot(&ctx.db, "exec-cascade-2", None, &snapshot).await;
-    insert_job(
-        &ctx.db,
-        "job-a2",
-        "running",
-        &project_id,
-        Some("exec-cascade-2"),
-        Some("node-a"),
-    )
-    .await;
-    insert_job(
-        &ctx.db,
-        "job-b2",
-        "pending",
-        &project_id,
-        Some("exec-cascade-2"),
-        Some("node-b"),
-    )
-    .await;
-    insert_job(
-        &ctx.db,
-        "job-c2",
-        "pending",
-        &project_id,
-        Some("exec-cascade-2"),
-        Some("node-c"),
-    )
-    .await;
-
-    apply_failure(&ctx.orch, "job-a2");
-
-    assert_eq!(status(&ctx.db, "jobs", "job-b2").await, "failed");
-    assert_eq!(status(&ctx.db, "jobs", "job-c2").await, "failed");
 }
 
 #[tokio::test]

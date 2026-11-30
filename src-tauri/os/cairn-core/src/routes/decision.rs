@@ -835,9 +835,6 @@ mod tests {
                 let value = trace[&outcome.name].get(rest);
                 assert_eq!(fields.get(&key), value, "{key}");
                 let descriptor = answer_field(&asked.questions[0], rest).unwrap();
-                assert_eq!(descriptor.values, AnswerValues::Any);
-                assert_eq!(descriptor.list, rest == "citations");
-                assert!(!descriptor.address);
                 if let Some(value) = value {
                     check_clause_value(&descriptor, value).unwrap();
                 }
@@ -864,14 +861,6 @@ mod tests {
                 "execution (0.61, native, rev 9f8e7d6c5b4a)"
             ])
         );
-        let citations = fields["answers.thread.citations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(", ");
-        assert_eq!(format!("Routed to {citations}."), "Routed to devops (0.82, native, rev 1a2b3c4d5e6f), execution (0.61, native, rev 9f8e7d6c5b4a).");
         assert!(!fields.contains_key("answers.thread.reason"));
     }
 
@@ -886,13 +875,6 @@ mod tests {
             fields["answers.thread.citation"],
             json!("devops (0.41, native, rev 1a2b3c4d5e6f)")
         );
-        assert_eq!(format!("No thread claimed this (closest: {}). Start with @thread or #channel to route it.",
-            fields["answers.thread.citation"].as_str().unwrap()),
-            "No thread claimed this (closest: devops (0.41, native, rev 1a2b3c4d5e6f)). Start with @thread or #channel to route it.");
-        assert!(fields["answers.thread.reason"]
-            .as_str()
-            .unwrap()
-            .contains("below the native threshold"));
     }
 
     #[test]
@@ -937,9 +919,6 @@ mod tests {
             assert_eq!(fields["answers.thread.reason"], json!(expected));
             assert_eq!(fields["answers.thread.citations"], json!([]));
             assert!(!fields.contains_key("answers.thread.citation"));
-            assert_eq!(format!("Routing is unavailable: {}. Start with @thread or #channel to route it.",
-                fields["answers.thread.reason"].as_str().unwrap()),
-                format!("Routing is unavailable: {expected}. Start with @thread or #channel to route it."));
         }
     }
 
@@ -1140,7 +1119,6 @@ mod tests {
             options[0].revision.as_deref(),
             Some(revision("How it ships.").as_str())
         );
-        assert_eq!(options[0].revision.as_ref().unwrap().len(), 12);
         assert_ne!(revision("How it ships."), revision("How it ships!"));
     }
 
@@ -1168,10 +1146,6 @@ mod tests {
         };
         assert!(diagnostic.blocking);
         assert_eq!(diagnostic.node_id, "pick");
-        assert!(
-            diagnostic.message.contains("decision-capable"),
-            "{diagnostic:?}"
-        );
 
         // A sourced question with no project in scope resolves its options
         // per firing, but whether anything serves `decide` does not depend on

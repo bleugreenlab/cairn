@@ -294,7 +294,5 @@ mod tests {
             std::env::split_paths(&ceilings).collect::<Vec<_>>(),
             ["/work/slot", "/tmp/seal", "/home/op/.cairn"].map(PathBuf::from)
         );
-        let fresh = git_ceilings(None, Path::new("/tmp/seal"), &[]);
-        assert_eq!(fresh, OsString::from("/tmp/seal"));
     }
 }

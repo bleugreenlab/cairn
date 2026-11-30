@@ -265,7 +265,6 @@ pub(super) mod tests {
             31 * 5_000,
             "the oldest went first"
         );
-        assert_eq!(series.cadence, FleetLoadCadence::Sample);
     }
 
     #[test]

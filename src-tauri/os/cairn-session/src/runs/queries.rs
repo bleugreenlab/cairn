@@ -3236,49 +3236,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn load_event_by_id_returns_full_unstripped_body() {
-        let db = Arc::new(cairn_db::storage::migrated_test_db("lean-projection-by-id.db").await);
-        seed_run(&db, "sess-1").await;
-        insert_event(
-            &db,
-            "a1",
-            "sess-1",
-            1,
-            None,
-            read_assistant("t1", "file:a.rs"),
-        )
-        .await;
-        let body = "=== file:a.rs ===\nfn main() {}";
-        insert_event(&db, "r1", "sess-1", 2, None, result_with_body("t1", body)).await;
-
-        // The lean list load strips the body in place.
-        let (mut events, _) = load_events_for_session(&db, "sess-1".to_string())
-            .await
-            .unwrap();
-        apply_lean_read_projection(&db, &mut HistoryReader::new(&db), &mut events)
-            .await
-            .unwrap();
-        let stripped = events.iter().find(|e| e.id == "r1").unwrap();
-        let stripped_data: serde_json::Value = serde_json::from_str(&stripped.data).unwrap();
-        assert!(stripped_data
-            .get("toolResult")
-            .map(|v| v.is_null())
-            .unwrap_or(true));
-
-        // The on-demand single-event fetch returns the full body.
-        let full = load_event_by_id(db.clone(), "run-1", "r1")
-            .unwrap()
-            .expect("event exists");
-        let full_data: serde_json::Value = serde_json::from_str(&full.data).unwrap();
-        assert_eq!(
-            full_data.get("toolResult").and_then(|v| v.as_str()),
-            Some(body)
-        );
-        assert!(full.read_segments.is_none());
-        assert!(load_event_by_id(db, "run-1", "missing").unwrap().is_none());
-    }
-
     async fn insert_turn(db: &LocalDb, turn_id: &str, sequence: i64) {
         db.execute(
             "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)

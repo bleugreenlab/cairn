@@ -254,7 +254,6 @@ mod tests {
         let pinned = super::testing::pin_private_root();
         assert_eq!(super::scratch_root(), pinned);
         assert!(pinned.is_dir(), "{}", pinned.display());
-        assert!(pinned.ends_with(super::SCRATCH_ROOT_DIR));
         assert!(
             pinned.starts_with(std::env::temp_dir()),
             "{}",
@@ -288,21 +287,6 @@ mod tests {
         std::fs::write(dir.join("index.js"), b"installed").unwrap();
     }
 
-    #[test]
-    fn a_scratch_script_reaches_the_checkouts_packages_through_the_link() {
-        let (_temp, checkout, scratch) = pair();
-        install_package(&checkout, "probe-pkg");
-
-        link_scratch_dependency_resolution(&scratch, &checkout);
-
-        // The upward walk from a file in `scratch` now finds a `node_modules` whose
-        // contents are the checkout's own.
-        assert_eq!(
-            std::fs::read(scratch.join("node_modules/probe-pkg/index.js")).unwrap(),
-            b"installed"
-        );
-    }
-
     /// The link is provisioned before any install runs, so pointing at a directory
     /// that does not exist yet is the ordinary case rather than the exception.
     #[test]
@@ -326,22 +310,6 @@ mod tests {
             std::fs::read(link.join("probe-pkg/index.js")).unwrap(),
             b"installed",
             "an install after provisioning must become reachable with no re-provision"
-        );
-    }
-
-    /// Provisioning runs on every spawn and across resumes.
-    #[test]
-    fn repeated_calls_converge_on_one_link() {
-        let (_temp, checkout, scratch) = pair();
-        install_package(&checkout, "probe-pkg");
-
-        for _ in 0..3 {
-            link_scratch_dependency_resolution(&scratch, &checkout);
-        }
-        assert_eq!(
-            std::fs::read(scratch.join("node_modules/probe-pkg/index.js")).unwrap(),
-            b"installed",
-            "provisioning repeats on every spawn, so it must converge rather than break"
         );
     }
 

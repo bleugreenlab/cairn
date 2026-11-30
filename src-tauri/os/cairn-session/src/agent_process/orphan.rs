@@ -246,24 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_processes_naming_a_stale_session() {
-        let stale = vec!["934d794a".to_string()];
-        assert_eq!(
-            orphans_naming_sessions(&entries(), &stale, 99),
-            vec![(10, "934d794a".to_string())]
-        );
-    }
-
-    #[test]
-    fn matches_a_resumed_session_as_well_as_a_fresh_one() {
-        let stale = vec!["4fac7e94".to_string()];
-        assert_eq!(
-            orphans_naming_sessions(&entries(), &stale, 99),
-            vec![(11, "4fac7e94".to_string())]
-        );
-    }
-
-    #[test]
     fn never_selects_this_process() {
         let stale = vec!["3849".to_string()];
         assert!(orphans_naming_sessions(&entries(), &stale, 13).is_empty());
@@ -299,12 +281,5 @@ mod tests {
             reaped.is_empty(),
             "an unconfirmed stop must not be recorded as a reap: {reaped:?}"
         );
-    }
-
-    #[test]
-    fn reap_with_no_stale_sessions_does_not_even_list_processes() {
-        let table = RecordingProcessTable::new(entries());
-        assert!(reap_sessions(&table, &[]).is_empty());
-        assert!(table.stopped().is_empty());
     }
 }

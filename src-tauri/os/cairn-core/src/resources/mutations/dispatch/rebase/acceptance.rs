@@ -272,19 +272,10 @@ impl Snapshot {
                         return Err(DbError::Row("rebuild owner generation changed; retry the same request".into()));
                     }
                 }
-                #[cfg(test)]
-                if FAIL_ACCEPTANCE.with(|flag| flag.replace(false)) {
-                    return Err(DbError::Row("injected rebuild metadata acceptance failure".into()));
-                }
                 Ok(retained)
             })
         }).await.map_err(|error| format!("accept rebuild metadata: {error}"))
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static FAIL_ACCEPTANCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

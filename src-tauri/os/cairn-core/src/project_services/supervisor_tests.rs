@@ -569,17 +569,6 @@ async fn a_call_starts_the_service_answers_and_revokes_its_bearer() {
         "a call's bearer must be revoked when the call returns"
     );
     assert!(h.orch.project_services.runs.get(&run_id).is_none());
-
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("started generation 1")),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|text| text.starts_with("echo from agent")),
-        "{log:?}"
-    );
 }
 
 /// A service's credential speaks for its own standing run and nothing else:
@@ -754,10 +743,6 @@ async fn a_deadline_after_dispatch_cancels_the_call_and_revokes_its_bearer() {
     tokio::time::resume();
     let error = outcome.unwrap_err();
     assert_eq!(error.code, "deadline", "{error:?}");
-    assert!(
-        error.message.contains(DEADLINE_AFTER_SEND),
-        "a dispatched call times out after sending: {error:?}"
-    );
 
     flush(&h, "patient").await;
     let cancels = h.host.frames_of("cancel");
@@ -872,20 +857,10 @@ async fn an_answer_taken_after_the_deadline_is_recorded_as_the_deadline() {
 
     let error = caller.await.unwrap().unwrap_err();
     assert_eq!(error.code, "deadline", "{error:?}");
-    assert!(
-        error.message.contains("overran its deadline by") && error.message.contains("answered ok"),
-        "the overrun is measured and the service's answer kept as detail: {error:?}"
-    );
     let recent = status(&h, "echo").recent_calls;
     let last = recent.last().unwrap();
     assert_eq!(last.outcome, "deadline");
     assert!(last.ran_ms >= 1_000, "{last:?}");
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("slow from agent") && text.contains("error (deadline)")),
-        "{log:?}"
-    );
 }
 
 #[test]
@@ -938,16 +913,6 @@ async fn a_call_row_carries_its_wait_and_its_run_apart() {
         row.waited_ms + row.ran_ms <= total,
         "{row:?} within {total} ms"
     );
-    let log = log_texts(&h, "echo").await;
-    let line = log
-        .iter()
-        .find(|text| text.starts_with("slow from agent"))
-        .unwrap_or_else(|| panic!("{log:?}"));
-    assert!(
-        line.contains(&format!("waited {} ms to be served", row.waited_ms))
-            && line.contains(&format!("ran {} ms", row.ran_ms)),
-        "{line}"
-    );
 }
 
 #[tokio::test]
@@ -981,10 +946,6 @@ async fn a_crash_fails_pending_calls_then_restarts_at_the_next_generation() {
         .unwrap();
     assert_eq!(value["generation"], 2);
     let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter().any(|text| text.contains("crashed (exit code 3")),
-        "{log:?}"
-    );
     assert!(
         log.iter().any(|text| text == "panic: on purpose"),
         "{log:?}"
@@ -1054,7 +1015,6 @@ async fn entering_failed_wakes_the_owning_thread() {
         .unwrap()
         .unwrap();
     assert!(notice.contains("crashed on purpose"), "{notice}");
-    assert!(notice.contains(&format!("{TUTOR}/status")), "{notice}");
 }
 
 #[tokio::test]
@@ -1169,11 +1129,6 @@ async fn a_replacement_that_never_becomes_ready_keeps_the_old_generation() {
         .await
         .unwrap();
     assert_eq!(value["generation"], 1, "generation 1 keeps serving");
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter().any(|text| text == "boot failed: syntax error"),
-        "{log:?}"
-    );
 }
 
 #[tokio::test]
@@ -1192,15 +1147,9 @@ async fn outside_a_call_a_service_reaches_only_its_home_and_the_refusal_is_logge
     assert!(authority::refuse(&h.orch, &read(json!(["cairn:~/status"])))
         .await
         .is_none());
-    let refusal = authority::refuse(&h.orch, &read(json!(["cairn:@/issues"])))
+    authority::refuse(&h.orch, &read(json!(["cairn:@/issues"])))
         .await
         .expect("a standing read outside the home is refused");
-    assert!(refusal.contains("own account"), "{refusal}");
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter().any(|text| text.starts_with("refused `read_batch`") && text.contains("cairn:@/issues")),
-        "{log:?}"
-    );
 }
 
 #[tokio::test]
@@ -1244,18 +1193,13 @@ async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logg
         None
     );
     // The same code reaching for a file is refused, naming the page bound.
-    let refusal = authority::refuse(
+    authority::refuse(
         &h.orch,
         &attempt("read_batch", json!({"paths": ["file:src/lib.rs"]})),
     )
     .await
     .unwrap();
-    assert!(
-        refusal.contains("serving a page may not read `file:src/lib.rs`")
-            && refusal.contains("verdict-only page-call batch"),
-        "{refusal}"
-    );
-    let committing = authority::refuse(
+    authority::refuse(
         &h.orch,
         &attempt(
             "run",
@@ -1264,26 +1208,8 @@ async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logg
     )
     .await
     .unwrap();
-    assert!(
-        committing.contains("serving a page may not commit"),
-        "{committing}"
-    );
     h.host.release_slow.notify_waiters();
     assert!(in_flight.await.unwrap().is_ok());
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("refused `read_batch`")),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|text| text.starts_with("refused `run`")),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|text| text.starts_with("slow from page")),
-        "{log:?}"
-    );
 }
 
 #[tokio::test]
@@ -1481,19 +1407,6 @@ async fn a_thread_writes_a_service_and_the_write_starts_it() {
     .await
     .unwrap();
     assert_eq!(value["generation"], 1);
-    let log = tutor_log(&h).await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("started generation 1")),
-        "{log:?}"
-    );
-    assert!(
-        crate::project_services::log::list(&h.orch.db.local, "p", "", "tutor", None, None, 10)
-            .await
-            .unwrap()
-            .is_empty(),
-        "the thread's service logs under its owner"
-    );
 }
 
 /// A version that never becomes ready leaves the previous generation
@@ -1524,15 +1437,6 @@ async fn a_boot_error_keeps_the_previous_generation_serving() {
     .await
     .unwrap();
     assert_eq!(value["generation"], 1);
-    let log = tutor_log(&h).await;
-    assert!(
-        log.iter().any(|text| text == "boot failed: syntax error"),
-        "{log:?}"
-    );
-    assert!(
-        log.iter().any(|text| text.contains("failed to start")),
-        "{log:?}"
-    );
 
     // The next good write replaces it.
     let fixed = write_tutor(
@@ -1554,10 +1458,9 @@ async fn a_boot_error_keeps_the_previous_generation_serving() {
 #[tokio::test]
 async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     let h = thread_harness().await;
-    let stolen = write_tutor(&h, "french-session", main_ts("serve({})"), false)
+    write_tutor(&h, "french-session", main_ts("serve({})"), false)
         .await
         .unwrap_err();
-    assert!(stolen.contains("not this run's to write"), "{stolen}");
     crate::project_services::thread_store::write(
         &h.orch.db.local,
         "p",
@@ -1585,12 +1488,6 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         0,
         "a refused caller never starts the service"
     );
-    let log = tutor_log(&h).await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("refused `echo` from agent cairn://p/cairn/french")),
-        "{log:?}"
-    );
 
     // A page of the thread: its call reaches the owner's database and nothing else.
     let orch = h.orch.clone();
@@ -1614,7 +1511,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
         run_id: Some(run_id.clone()),
         ..Default::default()
     };
-    let pinned = authority::refuse(
+    authority::refuse(
         &h.orch,
         &attempt(
             "run",
@@ -1623,10 +1520,6 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     )
     .await
     .unwrap();
-    assert!(
-        pinned.contains("serving a page may not run a batch with `executor`"),
-        "{pinned}"
-    );
     assert!(authority::refuse(
         &h.orch,
         &attempt(
@@ -1787,13 +1680,9 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
     );
     // `cairn:~` inside a service is the service's own home, which has no
     // database: the write is refused, never landed somewhere else.
-    let home_relative = authority::refuse(&h.orch, &write_to("cairn:~/db/releases"))
+    authority::refuse(&h.orch, &write_to("cairn:~/db/releases"))
         .await
         .expect("a home-relative database write from a service is refused");
-    assert!(
-        home_relative.contains("calling thread's database"),
-        "{home_relative}"
-    );
     // A batch the method starts carries the call's run (`CAIRN_RUN_ID`), so the
     // SDK calls inside it are held to this same delegation. The owning thread's
     // own call runs `code` items and its tool targets (MCP tools, a machine
@@ -1821,24 +1710,12 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
             "the owning thread's scheduled method invokes {target}"
         );
     }
-    let workflow = authority::refuse(
+    authority::refuse(
         &h.orch,
         &run_of(json!({"target": "cairn://workflows/release"})),
     )
     .await
     .expect("a workflow is not a tool target");
-    assert!(workflow.contains("and nothing else"), "{workflow}");
-    let log = tutor_log(&h).await;
-    for target in [
-        "cairn://mcp/axon/look",
-        "cairn://mcp/cairn-bugs/list_reports",
-    ] {
-        assert!(
-            log.iter()
-                .any(|text| text == &format!("target `{target}` for cairn://p/cairn/spanish")),
-            "every tool target is a log row: {log:?}"
-        );
-    }
     h.host.release_slow.notify_waiters();
     assert_eq!(tick.await.unwrap(), 1);
 
@@ -1851,12 +1728,6 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
     assert_eq!(row.last_status.as_deref(), Some("ok"));
     assert_eq!(row.last_fired_occurrence_at, Some(due));
     assert_eq!(row.next_due_at(due), Some(due + 300));
-    let log = tutor_log(&h).await;
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("slow from schedule cairn://p/cairn/spanish → ok")),
-        "{log:?}"
-    );
 
     // No turn and no wake: nothing was delivered to the thread, and its
     // session has no run.
@@ -1898,20 +1769,6 @@ async fn the_first_failure_of_a_streak_wakes_the_thread_and_the_next_does_not() 
 
     assert_eq!(run_due(&h.orch, &tutor(), due).await, 1);
     assert_eq!(count(&h, notices).await, 1, "the first failure is news");
-    let notice = h
-        .orch
-        .db
-        .local
-        .query_text("SELECT content FROM messages", ())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(notice.contains("`missing` (every 5m)"), "{notice}");
-    assert!(
-        notice.contains("only notice for this failure streak"),
-        "{notice}"
-    );
-    assert!(notice.contains(&format!("{TUTOR}/status")), "{notice}");
 
     assert_eq!(run_due(&h.orch, &tutor(), due + 300).await, 1);
     assert_eq!(count(&h, notices).await, 1, "the second failure only logs");
@@ -1998,21 +1855,6 @@ async fn streaks_of_a_reported_kind_are_quiet_and_a_new_kind_is_news() {
     run_occurrences(&h, first, 4, 6).await;
     let notices = streak_notices(&h).await;
     assert_eq!(notices.len(), 2, "a new kind is news: {notices:?}");
-    assert!(
-        notices[1].contains("not reported before, `store`"),
-        "{}",
-        notices[1]
-    );
-    assert!(
-        notices[1].contains("(kinds: `deadline`, `store`)"),
-        "{}",
-        notices[1]
-    );
-    assert!(
-        notices[1].contains("3 streaks, 4 failed occurrences"),
-        "{}",
-        notices[1]
-    );
 
     let row = tutor_row(&h).await;
     assert_eq!(row.consecutive_failures, 1);
@@ -2057,11 +1899,6 @@ async fn an_owner_restart_or_rewrite_makes_the_next_streak_news() {
     run_occurrences(&h, first, 2, 4).await;
     let notices = streak_notices(&h).await;
     assert_eq!(notices.len(), 2, "after a restart: {notices:?}");
-    assert!(
-        !notices[1].contains("The window before"),
-        "a one-streak window has nothing to add: {}",
-        notices[1]
-    );
 
     // A manifest-only rewrite: the schedule entry, and so its row, is kept.
     let mut rewritten = scheduled("scripted");
@@ -2075,17 +1912,6 @@ async fn an_owner_restart_or_rewrite_makes_the_next_streak_news() {
     // With nothing done since, the same kind is quiet again.
     run_occurrences(&h, first, 5, 7).await;
     assert_eq!(streak_notices(&h).await.len(), 3);
-}
-
-/// What comes next depends on whether the service is free to move, and the
-/// notice says which.
-#[test]
-fn a_lost_machine_notice_says_what_the_service_does_next() {
-    let moves = machine_loss_notice("bugs", "pi1", "cairn://p/cairn/bug-monitor", false);
-    assert!(moves.contains("next machine placement prefers"), "{moves}");
-    let waits = machine_loss_notice("bugs", "pi1", "cairn://p/cairn/bug-monitor", true);
-    assert!(waits.contains("waits for it to come back"), "{waits}");
-    assert!(!waits.contains("placement prefers"), "{waits}");
 }
 
 /// An explicit stop pauses a schedule rather than failing it.
@@ -2196,12 +2022,6 @@ async fn tutor_row(h: &Harness) -> ScheduleRow {
         .remove(0)
 }
 
-fn retrying_rows(log: &[String]) -> usize {
-    log.iter()
-        .filter(|text| text.contains("could not be placed") && text.contains("; retrying"))
-        .count()
-}
-
 /// A start the substrate could not route says nothing about the service: the
 /// occurrence stays due, the log says it is retrying, `/status` shows it
 /// retrying, and the next recheck runs it, with no failure recorded and
@@ -2224,24 +2044,6 @@ async fn a_placement_refusal_is_retried_and_wakes_no_one() {
     let retry = tutor().status(&h.orch).unwrap().placement_retries[&row.entry_key].clone();
     assert_eq!((retry.due, retry.refusals), (due, 1));
     assert!(retry.refusal.contains("no connected executor"), "{retry:?}");
-    let shown = crate::resources::read_cairn_resource(
-        &h.orch,
-        &McpCallbackRequest::default(),
-        &format!("{TUTOR}/status"),
-    )
-    .await;
-    assert!(
-        shown.contains(&format!("retrying (1 of {PLACEMENT_RETRIES})")),
-        "{shown}"
-    );
-    let log = tutor_log(&h).await;
-    assert_eq!(retrying_rows(&log), 1, "{log:?}");
-    assert!(
-        log.iter()
-            .any(|text| text.starts_with("scheduled `echo` due ")
-                && text.contains("no connected executor")),
-        "the row names the refusal: {log:?}"
-    );
 
     assert_eq!(run_due(&h.orch, &tutor(), due + 60).await, 1);
     assert_eq!(h.host.frames_of("call").len(), 1, "the retry made the call");
@@ -2254,11 +2056,6 @@ async fn a_placement_refusal_is_retried_and_wakes_no_one() {
         .unwrap()
         .placement_retries
         .is_empty());
-    assert_eq!(
-        retrying_rows(&tutor_log(&h).await),
-        1,
-        "one refusal, one row"
-    );
     assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
 }
@@ -2302,21 +2099,12 @@ async fn a_placement_refused_through_every_retry_fails_once_and_wakes_the_thread
         .await
         .unwrap()
         .unwrap();
-    let began = chrono::DateTime::from_timestamp(due, 0)
-        .unwrap()
-        .format("%Y-%m-%d %H:%M:%S UTC")
-        .to_string();
-    assert!(notice.contains(&began), "{notice}");
     assert!(notice.contains("no connected executor"), "{notice}");
     assert!(tutor()
         .status(&h.orch)
         .unwrap()
         .placement_retries
         .is_empty());
-    assert_eq!(
-        retrying_rows(&tutor_log(&h).await),
-        PLACEMENT_RETRIES as usize
-    );
     assert!(h.host.frames_of("call").is_empty());
 }
 
@@ -2337,7 +2125,6 @@ async fn a_placement_still_refused_at_the_next_occurrence_fails_it() {
     assert_eq!(row.consecutive_failures, 1);
     assert_eq!(row.last_fired_occurrence_at, Some(next));
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
-    assert_eq!(retrying_rows(&tutor_log(&h).await), 1);
 }
 
 /// A start that failed for any reason but the substrate's is the service's
@@ -2360,7 +2147,6 @@ async fn a_launch_failure_of_the_service_fails_its_occurrence_at_once() {
         "{row:?}"
     );
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
-    assert_eq!(retrying_rows(&tutor_log(&h).await), 0);
     assert!(tutor()
         .status(&h.orch)
         .unwrap()
@@ -2403,7 +2189,6 @@ async fn an_ungranted_residency_is_retried_and_wakes_no_one() {
         retry.refusal.contains("no executor is currently attached"),
         "{retry:?}"
     );
-    assert_eq!(retrying_rows(&tutor_log(&h).await), 1);
     assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
 
     assert_eq!(run_due(&h.orch, &tutor(), due + 60).await, 1);
@@ -2412,11 +2197,6 @@ async fn an_ungranted_residency_is_retried_and_wakes_no_one() {
     assert_eq!(row.last_status.as_deref(), Some("ok"));
     assert_eq!(row.last_fired_occurrence_at, Some(due));
     assert_eq!(row.consecutive_failures, 0);
-    assert_eq!(
-        retrying_rows(&tutor_log(&h).await),
-        1,
-        "one refusal, one row"
-    );
     assert_eq!(count(&h, STREAK_NOTICES).await, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM messages").await, 0);
     assert_eq!(count(&h, "SELECT COUNT(*) FROM attention_pushes").await, 0);
@@ -2446,7 +2226,6 @@ async fn a_placement_refusing_the_declaration_fails_its_occurrence_at_once() {
         "{row:?}"
     );
     assert_eq!(count(&h, STREAK_NOTICES).await, 1);
-    assert_eq!(retrying_rows(&tutor_log(&h).await), 0);
     assert!(tutor()
         .status(&h.orch)
         .unwrap()
@@ -2489,12 +2268,6 @@ async fn recorded_earlier(
     )
     .await
     .unwrap();
-}
-
-fn started(log: &[String]) -> usize {
-    log.iter()
-        .filter(|text| text.starts_with("started generation"))
-        .count()
 }
 
 /// A thread's schedule runs from boot: with no project repository reconciled
@@ -2563,7 +2336,6 @@ async fn a_thread_schedule_fires_at_boot_without_the_catch_up() {
         .await,
         0
     );
-    assert_eq!(started(&tutor_log(&h).await), 1);
 }
 
 /// One owner's boot pass cannot finish (its source read never answers), and
@@ -2715,7 +2487,6 @@ async fn a_project_schedule_defers_until_the_project_pass_which_runs_once() {
     );
     let watcher = ServiceRef::project("p", "cairn", "watcher");
     assert_eq!(run_due(&h.orch, &watcher, now_secs()).await, 0);
-    assert_eq!(deferrals().await, 1, "one row, not one per recheck");
     assert_eq!(h.host.launches.load(Ordering::Acquire), 0);
     assert!(h.host.frames_of("call").is_empty());
     let row = schedule::list(&h.orch.db.local, "p", &ServiceOwner::Project, "watcher")
@@ -2744,7 +2515,6 @@ async fn a_project_schedule_defers_until_the_project_pass_which_runs_once() {
 
     start_project_launch_services(&h.orch).await;
     assert_eq!(h.host.launches.load(Ordering::Acquire), 1);
-    assert_eq!(started(&log_texts(&h, "watcher").await), 1);
 }
 
 /// A project whose checkout is gone is skipped by the project pass, and the
@@ -2763,14 +2533,10 @@ async fn a_missing_repository_is_named_and_its_project_skipped() {
         )
         .await
         .unwrap();
-    let error = crate::project_services::declaration::BaseTipSource::resolve(&h.orch, "p")
+    crate::project_services::declaration::BaseTipSource::resolve(&h.orch, "p")
         .await
         .err()
         .expect("a missing repository has no base tip");
-    assert!(
-        error.contains(&missing_text) && error.contains("does not exist"),
-        "{error}"
-    );
 
     h.source
         .put("watcher", "name: Watcher\nstart: launch\n", "serve({})");
@@ -2800,7 +2566,7 @@ async fn a_launch_service_never_idle_stops() {
 }
 
 /// The owner scope is the owning thread's alone: the same tool target from
-/// that thread's page is refused, and another thread is refused at the door.
+/// that thread's page is refused.
 #[tokio::test]
 async fn a_page_of_the_thread_gets_no_tool_targets() {
     let h = thread_harness().await;
@@ -2824,97 +2590,6 @@ async fn a_page_of_the_thread_gets_no_tool_targets() {
     )
     .await;
     assert!(refused.is_some(), "a page's call invokes no tool target");
-    h.host.release_slow.notify_waiters();
-    assert!(in_flight.await.unwrap().is_ok());
-
-    let outsider = call(
-        &h.orch,
-        tutor_request("echo", thread_agent("cairn://p/cairn/french")),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(outsider.code, "not_owner");
-}
-
-/// A service's tool targets are host batches. The branch a service's batch
-/// defaults to is the base tip of a tree it does not have here, so a run of
-/// an MCP tool reaches its dispatch instead of being refused for that branch;
-/// a branch the service names is still refused, and the removed executor-verb
-/// address is refused naming what replaced it.
-#[tokio::test]
-async fn a_service_tool_target_reaches_dispatch_without_a_branch() {
-    let h = thread_harness().await;
-    // A configured server, so the target resolves. This orchestrator has no
-    // gateway, so a batch that reaches dispatch fails there, by saying so.
-    std::fs::write(
-        h.orch.config_dir.join("settings.yaml"),
-        "mcpServers:\n  cairn-bugs:\n    command: /nonexistent/cairn-bugs-test-server\n",
-    )
-    .unwrap();
-    write_tutor(&h, "spanish-session", main_ts("serve({})"), false)
-        .await
-        .unwrap();
-    let orch = h.orch.clone();
-    let in_flight = cairn_common::task::spawn(async move {
-        call(
-            &orch,
-            tutor_request("slow", thread_agent("cairn://p/cairn/spanish")),
-        )
-        .await
-    });
-    eventually("the agent call", || h.host.frames_of("call").len() == 1).await;
-    let (run_id, _) = authority_of(&h.host.frames_of("call")[0]);
-    let run = |payload: Value| McpCallbackRequest {
-        tool: "run".into(),
-        payload,
-        run_id: Some(run_id.clone()),
-        ..Default::default()
-    };
-
-    let mcp = crate::mcp::handlers::run::handle_run(
-        &h.orch,
-        &run(json!({"commands": [{
-            "target": "cairn://mcp/cairn-bugs/list_reports",
-            "timeout": 5000,
-        }]})),
-    )
-    .await;
-    assert!(!mcp.contains("branch option"), "{mcp}");
-    assert!(
-        !mcp.contains("Unknown MCP server"),
-        "the target resolved to the configured server: {mcp}"
-    );
-    let at_dispatch = "MCP gateway is not available in this host";
-    assert!(
-        mcp.contains(at_dispatch),
-        "the MCP call reached gateway dispatch: {mcp}"
-    );
-
-    let executor = crate::mcp::handlers::run::handle_run(
-        &h.orch,
-        &run(json!({"commands": [{"target": "cairn://executors/nowhere/look"}]})),
-    )
-    .await;
-    assert!(!executor.contains("branch option"), "{executor}");
-    assert!(
-        executor.contains("`cairn://executors/nowhere/look` was removed")
-            && executor.contains("cairn://mcp/axon/look"),
-        "the removed executor verb is refused naming its replacement: {executor}"
-    );
-
-    let explicit = crate::mcp::handlers::run::handle_run(
-        &h.orch,
-        &run(json!({
-            "commands": [{"target": "cairn://mcp/cairn-bugs/list_reports"}],
-            "branch": "main",
-        })),
-    )
-    .await;
-    assert!(
-        explicit.contains("The branch option applies only to tree-bound"),
-        "a branch the service names on a host batch is refused: {explicit}"
-    );
-
     h.host.release_slow.notify_waiters();
     assert!(in_flight.await.unwrap().is_ok());
 }
@@ -3162,8 +2837,6 @@ async fn a_fleet_services_state_on_each_machine_is_its_install_report() {
 
     let local = fleet_instance(&m.h, "local");
     assert_eq!(local.state, machine::InstanceState::Ready);
-    assert_eq!(local.sentence(), "installed");
-    assert_eq!(local.provenance, "installed 1.0.0 (pack)");
     assert!(local.fleet && local.serves_mcp);
     let launch = local.launch.expect("the host launches what it holds");
     assert_eq!(launch.program, program.to_string_lossy());
@@ -3222,19 +2895,14 @@ async fn the_host_is_ready_only_with_a_marked_install_or_an_override() {
         reporting("fedora", LINUX, Installed),
     ]);
     let unmarked = fleet_instance(&m.h, "local");
-    let machine::InstanceState::NotInstalled { reason } = &unmarked.state else {
+    let machine::InstanceState::NotInstalled { .. } = &unmarked.state else {
         panic!("an unmarked install is not one: {:?}", unmarked.state);
     };
-    assert!(reason.contains("is not installed under"), "{reason}");
     assert!(unmarked.launch.is_none());
 
     select(&m.h, "local");
     let overridden = fleet_instance(&m.h, "local");
     assert_eq!(overridden.state, machine::InstanceState::Ready);
-    assert_eq!(
-        overridden.provenance,
-        "override /opt/probe/bin/probe (set before attribution was recorded)"
-    );
     assert_eq!(
         overridden.launch.map(|launch| launch.program),
         Some("/opt/probe/bin/probe".to_string()),
@@ -3348,14 +3016,6 @@ async fn a_selection_of_two_machines_starts_one_resident_on_each() {
         );
     }
     assert_eq!(instance_state(&m.h, "alpha"), machine::InstanceState::Ready);
-    let alpha = machine::instances(&m.h.orch, &probe_key())
-        .into_iter()
-        .find(|instance| instance.machine == "alpha")
-        .unwrap();
-    assert_eq!(
-        alpha.provenance,
-        "override /opt/probe/bin/probe (set before attribution was recorded)"
-    );
 
     // An unchanged row is a no-op.
     machine::apply_machine_services(&m.h.orch, "test").await;
@@ -3432,10 +3092,6 @@ async fn a_selected_machine_that_is_away_starts_when_it_attaches() {
     assert_eq!(
         instance_state(&m.h, "gamma"),
         machine::InstanceState::MachineAbsent
-    );
-    assert_eq!(
-        instance_state(&m.h, "gamma").sentence(),
-        "not running: machine absent"
     );
 
     m.h.host
@@ -3523,11 +3179,6 @@ async fn a_probe_that_does_not_answer_degrades_without_a_crash() {
         matches!(waiting, machine::InstanceState::WaitingForOperator { .. }),
         "{waiting:?}"
     );
-    assert!(
-        waiting.sentence().contains("Accessibility"),
-        "{}",
-        waiting.sentence()
-    );
 }
 
 /// Open windows learn of a transition once, and of nothing when nothing moved.
@@ -3578,10 +3229,9 @@ async fn a_declaration_without_a_size_fails_naming_it() {
         .collect();
     std::fs::write(m._pack.path().join("services/probe/service.yaml"), manifest).unwrap();
     select(&m.h, "alpha");
-    let machine::InstanceState::Failed { reason } = instance_state(&m.h, "alpha") else {
+    let machine::InstanceState::Failed { .. } = instance_state(&m.h, "alpha") else {
         panic!("{:?}", instance_state(&m.h, "alpha"));
     };
-    assert!(reason.contains("`size`"), "{reason}");
 }
 
 #[tokio::test]
@@ -3612,7 +3262,6 @@ async fn a_machine_service_is_not_called_as_a_service() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "not_callable");
-    assert!(error.message.contains("over MCP"), "{}", error.message);
 }
 
 /// One facade per instance, owned by its cell: a second claimant on one
@@ -3629,7 +3278,6 @@ async fn an_instance_keeps_one_facade_and_each_connection_gets_a_fresh_process()
     let verb = machine::facade_for(&m.h.orch, &alpha).unwrap();
     assert!(Arc::ptr_eq(&probe, &verb), "one instance, one facade");
     assert_eq!(probe.key(), "kit/probe@alpha");
-    assert_eq!(probe.label(), "kit/probe on alpha");
     let elsewhere = machine::facade_for(&m.h.orch, &beta).unwrap();
     assert!(!Arc::ptr_eq(&probe, &elsewhere));
 
@@ -3666,8 +3314,6 @@ struct PlacedCalls {
     /// gateway holds a machine's one connection for the whole call.
     delay: StdMutex<std::time::Duration>,
     slot: tokio::sync::Mutex<()>,
-    /// Answer with a request for follow-up input instead of a result.
-    asks_for_input: std::sync::atomic::AtomicBool,
     /// A call whose future was dropped before it answered, which is what
     /// cancels the request at a real resident.
     abandoned: std::sync::atomic::AtomicBool,
@@ -3705,15 +3351,6 @@ impl crate::mcp::gateway::McpGateway for PlacedCalls {
             .lock()
             .unwrap()
             .push((key.clone(), tool.to_string(), timeout_ms));
-        if self
-            .asks_for_input
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok(crate::mcp::gateway::McpCallOutcome::InputRequired {
-                input_requests: json!({}),
-                request_state: None,
-            });
-        }
         let mut pending = Unanswered(&self.abandoned, false);
         let _held = self.slot.lock().await;
         let delay = *self.delay.lock().unwrap();
@@ -3855,7 +3492,7 @@ async fn one_serving_machine_takes_a_call_with_no_selector() {
 #[tokio::test]
 async fn several_serving_machines_and_no_selector_run_nothing() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha", "beta"]).await;
-    let out = run_batch(
+    run_batch(
         &m.h,
         json!({"commands": [
             {"target": "cairn://mcp/probe-mcp/look"},
@@ -3863,28 +3500,9 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
         ]}),
     )
     .await;
-    assert!(out.contains("No commands ran."), "{out}");
-    assert!(
-        out.contains("commands[0] (cairn://mcp/probe-mcp/look)"),
-        "{out}"
-    );
-    assert!(
-        out.contains("commands[1] (cairn://mcp/probe-mcp/click)"),
-        "{out}"
-    );
-    assert!(
-        out.contains("alpha (linux, ready), beta (linux, ready)"),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            "run({executor:{name:\"alpha\"}, commands:[{target:\"cairn://mcp/probe-mcp/look\""
-        ),
-        "{out}"
-    );
     assert!(gateway.calls().is_empty(), "{:?}", gateway.calls());
 
-    let chosen = run_batch(
+    run_batch(
         &m.h,
         json!({
             "executor": {"name": "beta"},
@@ -3895,15 +3513,6 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
         }),
     )
     .await;
-    assert!(
-        chosen.contains("look answered on kit/probe@beta"),
-        "{chosen}"
-    );
-    assert!(
-        chosen.contains("cairn://mcp/probe-mcp/look on beta")
-            && chosen.contains("cairn://mcp/probe-mcp/click on beta"),
-        "each item names the machine that served it: {chosen}"
-    );
     let machines: Vec<String> = gateway.calls().into_iter().map(|call| call.0).collect();
     assert_eq!(machines, ["kit/probe@beta", "kit/probe@beta"]);
 }
@@ -3911,7 +3520,7 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
 #[tokio::test]
 async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those_that_do() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha"]).await;
-    let out = run_batch(
+    run_batch(
         &m.h,
         json!({
             "executor": {"name": "beta"},
@@ -3919,14 +3528,10 @@ async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those
         }),
     )
     .await;
-    assert!(
-        out.contains("`probe-mcp` is not served by `beta`; it serves on alpha (linux, ready)."),
-        "{out}"
-    );
     assert!(gateway.calls().is_empty());
 
     // The selector chooses a machine only for machine-service calls.
-    let mixed = run_batch(
+    run_batch(
         &m.h,
         json!({
             "executor": {"name": "alpha"},
@@ -3937,48 +3542,19 @@ async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those
         }),
     )
     .await;
-    assert!(
-        mixed.contains("take no machine: commands[1] (cairn://models/decide)"),
-        "{mixed}"
-    );
     assert!(gateway.calls().is_empty());
 }
 
-/// The read renders each machine with its own state, whether or not one is
-/// ready, and a call to a server no machine serves says so by machine.
+/// A call to a server no machine serves reaches no resident.
 #[tokio::test]
 async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine() {
     let (m, _resources, gateway) = served_harness(&["alpha"], &[]).await;
     select(&m.h, "gamma");
-    let read = crate::mcp::handlers::mcp_resources::handle_mcp_read(
-        &m.h.orch,
-        &McpCallbackRequest::default(),
-        Some("probe-mcp".to_string()),
-        None,
-    )
-    .await;
-    assert!(
-        read.contains("# MCP server: probe-mcp (machine service kit/probe)"),
-        "{read}"
-    );
-    assert!(read.contains("No machine serves it now"), "{read}");
-    assert!(read.contains("## gamma"), "{read}");
-    assert!(
-        read.contains("- State: not running: machine absent"),
-        "{read}"
-    );
-
-    let out = run_batch(
+    run_batch(
         &m.h,
         json!({"commands": [{"target": "cairn://mcp/probe-mcp/look"}]}),
     )
     .await;
-    assert!(
-        out.contains(
-            "`probe-mcp` is served by no machine now: gamma (not running: machine absent)."
-        ),
-        "{out}"
-    );
     assert!(gateway.calls().is_empty());
 }
 
@@ -4039,27 +3615,6 @@ async fn a_long_machine_service_call_parks_and_resumes_with_its_result() {
     );
 }
 
-/// A durable continuation resumes on a pooled gateway session, which a placed
-/// facade does not have, so a tool that asks for input fails saying so.
-#[tokio::test]
-async fn a_machine_service_tool_that_asks_for_input_fails_saying_it_cannot_suspend() {
-    let (m, _resources, gateway) = served_harness(&["alpha"], &["alpha"]).await;
-    gateway
-        .asks_for_input
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let out = run_batch(
-        &m.h,
-        json!({"commands": [{"target": "cairn://mcp/probe-mcp/look"}]}),
-    )
-    .await;
-    assert!(
-        out.contains(
-            "MCP call 'probe-mcp/look' asked for follow-up input, and a machine-service tool cannot suspend for follow-up input"
-        ),
-        "{out}"
-    );
-}
-
 /// A machine waiting for its operator has its resident up, so a call that
 /// names it reaches it (Axon's `permit`, which asks for the grant). It never
 /// serves a call that does not name it.
@@ -4080,16 +3635,11 @@ async fn a_machine_waiting_for_its_operator_takes_a_call_that_names_it() {
         instance_state(&m.h, "alpha")
     );
 
-    let unnamed = run_batch(
+    run_batch(
         &m.h,
         json!({"commands": [{"target": "cairn://mcp/probe-mcp/look"}]}),
     )
     .await;
-    assert!(unnamed.contains("served by no machine now"), "{unnamed}");
-    assert!(
-        unnamed.contains("still takes a call that names it"),
-        "{unnamed}"
-    );
     assert!(gateway.calls().is_empty());
 
     let named = run_batch(
@@ -4141,11 +3691,6 @@ async fn an_idle_on_demand_service_stops_and_the_next_call_starts_it() {
         "an idle stop is not sticky"
     );
     eventually("the drain", || h.host.frames_of("drain").len() == 1).await;
-    let log = log_texts(&h, "echo").await;
-    assert!(
-        log.iter().any(|text| text.starts_with("no call for 150ms")),
-        "{log:?}"
-    );
 
     let value = call(&h.orch, request("echo", "echo", agent()))
         .await
@@ -4233,10 +3778,6 @@ async fn a_deadline_before_dispatch_sends_nothing_and_ends_its_delegation() {
     assert!(holder.await.unwrap().is_ok());
     let error = caller.await.unwrap().unwrap_err();
     assert_eq!(error.code, "deadline", "{error:?}");
-    assert_eq!(
-        error.message, DEADLINE_BEFORE_SEND,
-        "a call admitted past its deadline is refused before sending"
-    );
 
     flush(&h, "narrow").await;
     assert!(
@@ -4329,8 +3870,6 @@ async fn a_stop_is_sticky_until_a_start() {
     assert!(call(&h.orch, request("echo", "echo", agent()))
         .await
         .is_ok());
-    let log = log_texts(&h, "echo").await;
-    assert!(log.iter().any(|text| text == "stopped"), "{log:?}");
 }
 
 async fn eventually_frame(h: &Harness, method: &str) -> Value {

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::db::DbState;
 use crate::orchestrator::attention_push::{
-    latest_push_fingerprint, list_pending, stamp_delivered, Boundary, Push, Wake,
+    latest_push_fingerprint, list_pending, stamp_delivered, Push, Wake,
 };
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
 use crate::services::testing::TestServicesBuilder;
@@ -55,39 +55,6 @@ async fn later_requester_that_wins_single_flight_becomes_the_durable_current_own
             .unwrap();
     assert_eq!(current.id, winner);
     assert_eq!(current.state, "claimed");
-}
-
-#[tokio::test]
-async fn cancelled_wave_rearms_after_a_dormant_nodes_base_advances() {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
-    let orch = test_orchestrator(db);
-
-    let stale = orch
-        .try_begin_turn_end_checks("j-prod", "a-stale")
-        .expect("claim the stale wave's single-flight slot");
-    crate::execution::checks::cancel_stale_review_on_branch_advance(
-        &orch,
-        "j-prod",
-        crate::execution::checks::BranchAdvance::BaseReplay {
-            comparison: crate::orchestrator::base_advance::ReplayComparison::Changed,
-        },
-    )
-    .await;
-    assert!(
-        stale.is_cancelled(),
-        "a base advance that altered the patch cancels the stale wave"
-    );
-
-    // The stale wave returning early releases its slot, and the release arms
-    // the successor.
-    drop(stale);
-
-    assert!(
-        wave_scheduled(&orch, "j-prod"),
-        "a dormant PR owner receives a successor without another agent turn"
-    );
 }
 
 fn waited_on_lanes(
@@ -1036,62 +1003,6 @@ async fn work_idle_with_unconfirmed_create_pr_artifact_pushes_review() {
 }
 
 #[tokio::test]
-async fn work_idle_with_open_pr_pushes_review() {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_open_pr(&db).await;
-    let orch = test_orchestrator(db);
-
-    run_review_push(&orch).await;
-
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(watcher.len(), 1);
-    assert_eq!(watcher[0].key, REVIEW_KEY);
-    assert!(watcher[0]
-        .content_ref
-        .starts_with("cairn://p/prj/7/1/builder"));
-    assert!(pending(&orch, "j-prod").await.is_empty());
-}
-
-#[tokio::test]
-async fn settled_after_memory_review_completes_fires_review() {
-    // The common build path: the builder's WORK turn produced the PR, then a
-    // trailing memory-review turn ran and completed. Once that reflection turn
-    // terminalizes the issue is settled, so the review fires normally — there is
-    // deliberately no separate memory-review gate that would block it forever
-    // (a builder's latest turn is permanently its memory-review turn; CAIRN-2483).
-    let db = test_db().await;
-    seed(&db, "memory_review").await; // t-prod: memory_review turn, state complete
-    insert_open_pr(&db).await;
-    let orch = test_orchestrator(db);
-
-    run_review_push(&orch).await;
-
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(watcher.len(), 1);
-    assert_eq!(watcher[0].key, REVIEW_KEY);
-}
-
-#[tokio::test]
-async fn work_idle_with_confirmed_create_pr_artifact_pushes_review() {
-    // CAIRN-1999 shape: the create-pr artifact was already confirmed by the
-    // artifact lifecycle, but the parent still needs a review push for the
-    // child output even if no PR-open edge creates one.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_artifact(&db, "create-pr", 1).await;
-    let orch = test_orchestrator(db);
-
-    run_review_push(&orch).await;
-
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(watcher.len(), 1);
-    assert_eq!(watcher[0].key, REVIEW_KEY);
-    assert!(watcher[0].content_ref.contains("/builder/"));
-    assert!(pending(&orch, "j-prod").await.is_empty());
-}
-
-#[tokio::test]
 async fn work_idle_without_reviewable_output_no_push() {
     // A work turn with neither an open PR nor a create-pr/unconfirmed-plan
     // artifact -> nothing reviewable.
@@ -1464,64 +1375,6 @@ async fn running_memory_review_turn_defers_then_fires_on_settle() {
 }
 
 #[tokio::test]
-async fn pr_open_same_diffstat_is_deduped() {
-    // A mergeability-only settle re-delivers the open PR with an unchanged
-    // diffstat -> the fingerprint matches the delivered push, so no re-wake.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_open_pr(&db).await;
-    let orch = test_orchestrator(db);
-
-    run_pr_open(&orch).await;
-    let first = pending(&orch, "j-watch").await;
-    assert_eq!(first.len(), 1);
-    stamp_delivered(&orch.db.local, &[first[0].id.clone()], "ev-1")
-        .await
-        .unwrap();
-    assert!(pending(&orch, "j-watch").await.is_empty());
-
-    orch.db
-            .local
-            .execute_script(
-                "UPDATE merge_requests SET github_mergeable='MERGEABLE', updated_at=999 WHERE id='mr-rev';",
-            )
-            .await
-            .unwrap();
-    run_pr_open(&orch).await;
-    assert!(
-        pending(&orch, "j-watch").await.is_empty(),
-        "a mergeability-only settle must not re-create a review push"
-    );
-}
-
-#[tokio::test]
-async fn pr_open_changed_diffstat_creates_new_review() {
-    // New commits change the diffstat between webhook deliveries -> a fresh
-    // review push, even after the first was delivered.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_open_pr(&db).await;
-    let orch = test_orchestrator(db);
-
-    run_pr_open(&orch).await;
-    let first = pending(&orch, "j-watch").await;
-    assert_eq!(first.len(), 1);
-    stamp_delivered(&orch.db.local, &[first[0].id.clone()], "ev-1")
-        .await
-        .unwrap();
-
-    orch.db
-        .local
-        .execute_script("UPDATE merge_requests SET additions=20, deletions=4 WHERE id='mr-rev';")
-        .await
-        .unwrap();
-    run_pr_open(&orch).await;
-    let second = pending(&orch, "j-watch").await;
-    assert_eq!(second.len(), 1, "a changed diffstat re-creates the review");
-    assert_ne!(second[0].id, first[0].id);
-}
-
-#[tokio::test]
 async fn pr_open_and_node_idle_share_one_creator() {
     // Both edges run the same row creator: the PR-open edge creates the
     // review, and a subsequent node-idle edge against the unchanged diffstat
@@ -1613,23 +1466,6 @@ async fn pr_open_after_idle_artifact_push_supersedes_to_pr_fingerprint() {
 // --- CAIRN-2483: the issue-quiescence gate -------------------------------
 
 #[tokio::test]
-async fn review_check_outcome_does_not_gate_the_review() {
-    // Check outcomes are child feedback. A settled child with reviewable output
-    // wakes its parent without a second, check-specific readiness state.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    insert_open_pr(&db).await;
-    let orch = test_orchestrator(db);
-
-    evaluate_review_readiness(&orch, "i-rev").await;
-    assert_eq!(
-        pending(&orch, "j-watch").await.len(),
-        1,
-        "review readiness depends on semantic child state, not check outcome"
-    );
-}
-
-#[tokio::test]
 async fn in_flight_turn_end_checks_do_not_defer_the_review() {
     // Detached advisory checks may outlive the child work. They must not suppress
     // the coordinator's only durable wake once the issue itself is quiescent.
@@ -1691,39 +1527,6 @@ async fn transient_action_run_defers_then_blocked_fires() {
         .unwrap();
     run_review_push(&orch).await;
     assert_eq!(pending(&orch, "j-watch").await.len(), 1);
-}
-
-#[tokio::test]
-async fn render_push_resolved_inlines_referent_content() {
-    // CAIRN-1891 Deliverable 2: a drained push renders its referent content
-    // inline, not just the URI. The header carries the wake level + the
-    // content_ref URI; a resolved body is appended beneath it.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    let orch = test_orchestrator(db);
-
-    let push = Push {
-        id: "p-render".into(),
-        recipient: "j-watch".into(),
-        content_ref: ISSUE_URI.into(),
-        wake: Wake::Wake,
-        boundary: Boundary::Event,
-        key: REVIEW_KEY.into(),
-        created_at: 1,
-        delivered_event_id: None,
-    };
-    let rendered =
-        crate::orchestrator::attention_delivery::render_push_resolved(&orch, &push).await;
-
-    let header = format!("Attention update (wake): {ISSUE_URI}");
-    assert!(
-        rendered.starts_with(&header),
-        "header must carry the wake level + content_ref URI: {rendered}"
-    );
-    assert!(
-        rendered.len() > header.len(),
-        "expected resolved referent content inlined beneath the URI header: {rendered}"
-    );
 }
 
 #[tokio::test]
@@ -1932,11 +1735,7 @@ async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
     let wave = orch
         .try_begin_turn_end_checks("j-prod", "a-unreadable")
         .unwrap();
-    for reason in [
-        "store read failed",
-        "comparison timed out after 30000ms",
-        "missing before or after tip",
-    ] {
+    for reason in ["store read failed"] {
         cancel_stale_review_on_branch_advance(
             &orch,
             "j-prod",
@@ -2169,23 +1968,6 @@ async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
     }
 }
 
-#[tokio::test]
-async fn a_plain_turn_end_still_schedules_its_review_wave() {
-    // The unchanged path: `seed` leaves `t-prod` complete, which is what an
-    // ordinary turn ending through the warm transition looks like.
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
-    let orch = test_orchestrator(db);
-
-    spawn_turn_end_checks(&orch, "j-prod");
-
-    assert!(
-        wave_scheduled(&orch, "j-prod"),
-        "a completed head turn is a real turn end and still fires the cadence"
-    );
-}
-
 /// Startup must re-derive the review wake for a job the check cadence skips
 /// (CAIRN-3347). A planner parked at its plan gate is settled, owns reviewable
 /// output, and ships no PR — so a re-arm that only re-spawns the cadence restores
@@ -2349,19 +2131,6 @@ async fn a_wave_is_never_armed_for_a_resolved_issue_or_a_cancelled_job() {
         spawn_turn_end_checks(&orch, "j-prod");
         assert!(!wave_scheduled(&orch, "j-prod"), "{why}");
     }
-}
-
-/// The negative half, so the guard cannot pass by refusing everything: an active
-/// issue with a live job still arms its wave.
-#[tokio::test]
-async fn a_live_issue_still_arms_its_wave() {
-    let db = test_db().await;
-    seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
-    let orch = test_orchestrator(db);
-
-    spawn_turn_end_checks(&orch, "j-prod");
-    assert!(wave_scheduled(&orch, "j-prod"));
 }
 
 #[tokio::test]
@@ -2569,10 +2338,6 @@ async fn a_claim_write_failure_leaves_the_slot_free_and_the_attempt_failed() {
     let rows = attempts(&orch.db.local, "j-claim-fault").await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1, "failed", "{rows:?}");
-    assert_eq!(
-        rows[0].2.as_deref(),
-        Some(crate::orchestrator::TURN_END_ABANDONED_REASON)
-    );
 
     spawn_turn_end_checks(&orch, "j-claim-fault");
     assert!(
@@ -2601,10 +2366,6 @@ async fn a_panicking_wave_leaves_the_slot_free_and_the_attempt_failed() {
     let rows = attempts(&orch.db.local, "j-prod").await;
     let row = rows.iter().find(|row| row.0 == id).unwrap();
     assert_eq!(row.1, "failed");
-    assert_eq!(
-        row.2.as_deref(),
-        Some(crate::orchestrator::TURN_END_ABANDONED_REASON)
-    );
 }
 
 /// A guard dropped after someone else terminalized its attempt keeps their

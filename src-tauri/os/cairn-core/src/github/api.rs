@@ -1024,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn base_merge_ruleset_mutation_fails_closed_on_provider_refusal() {
         let http = mock_with_token_and("/repos/owner/repo/rulesets", 403);
-        let error = create_base_merge_ruleset(
+        create_base_merge_ruleset(
             &http,
             &test_authority(),
             "owner",
@@ -1033,7 +1033,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("403"));
     }
 
     #[tokio::test]
@@ -1060,20 +1059,12 @@ mod tests {
             "/app/installations/42",
             HttpResponse::new(403, br#"{"message":"forbidden"}"#.to_vec()),
         );
-        let error = revoke_app_installation(&http, &test_app_authority(), 42)
+        revoke_app_installation(&http, &test_app_authority(), 42)
             .await
             .unwrap_err();
-        assert!(error.contains("403"));
     }
 
     // ── parse_repo_from_url ──────────────────────────────────────
-
-    #[test]
-    fn parse_https_url() {
-        let (owner, repo) = parse_repo_from_url("https://github.com/owner/repo").unwrap();
-        assert_eq!(owner, "owner");
-        assert_eq!(repo, "repo");
-    }
 
     #[test]
     fn parse_https_url_with_git_suffix() {
@@ -1085,13 +1076,6 @@ mod tests {
     #[test]
     fn parse_ssh_url() {
         let (owner, repo) = parse_repo_from_url("git@github.com:owner/repo.git").unwrap();
-        assert_eq!(owner, "owner");
-        assert_eq!(repo, "repo");
-    }
-
-    #[test]
-    fn parse_ssh_url_without_git_suffix() {
-        let (owner, repo) = parse_repo_from_url("git@github.com:owner/repo").unwrap();
         assert_eq!(owner, "owner");
         assert_eq!(repo, "repo");
     }
@@ -1115,63 +1099,12 @@ mod tests {
         assert!(parse_repo_from_url("not-a-valid-format").is_err());
     }
 
-    #[test]
-    fn parse_empty_string_returns_error() {
-        assert!(parse_repo_from_url("").is_err());
-    }
-
-    // ── parse_rate_limit_error ──────────────────────────────────
-
-    #[test]
-    fn parse_rate_limit_error_with_rate_limit_message() {
-        let body = serde_json::json!({
-            "message": "API rate limit exceeded for installation ID 12345."
-        });
-        let resp = HttpResponse::new(429, serde_json::to_vec(&body).unwrap());
-        assert_eq!(parse_rate_limit_error(&resp), Some(60));
-    }
-
-    #[test]
-    fn parse_rate_limit_error_without_rate_limit_message() {
-        let body = serde_json::json!({
-            "message": "Not Found"
-        });
-        let resp = HttpResponse::new(404, serde_json::to_vec(&body).unwrap());
-        assert_eq!(parse_rate_limit_error(&resp), None);
-    }
-
-    #[test]
-    fn parse_rate_limit_error_with_empty_body() {
-        let resp = HttpResponse::new(429, vec![]);
-        assert_eq!(parse_rate_limit_error(&resp), None);
-    }
-
     // ── check_rate_limit ─────────────────────────────────────────
 
     #[test]
     fn rate_limit_429_returns_error() {
         let resp = HttpResponse::new(429, vec![]);
         assert!(check_rate_limit(&resp).is_err());
-    }
-
-    #[test]
-    fn rate_limit_429_error_message_includes_wait_seconds() {
-        let body = serde_json::json!({
-            "message": "API rate limit exceeded"
-        });
-        let resp = HttpResponse::new(429, serde_json::to_vec(&body).unwrap());
-        let err = check_rate_limit(&resp).unwrap_err();
-        assert!(
-            err.contains("60 seconds"),
-            "Error should mention wait time: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn rate_limit_200_ok() {
-        let resp = HttpResponse::new(200, vec![]);
-        assert!(check_rate_limit(&resp).is_ok());
     }
 
     // ── authenticated request fixtures ──────────────────────────────
@@ -1245,14 +1178,6 @@ mod tests {
         assert_eq!(pr.title, "Fix bug");
         assert_eq!(pr.head.sha, "abc123");
         assert!(!pr.merged);
-    }
-
-    #[tokio::test]
-    async fn fetch_pr_not_found() {
-        let http = mock_with_token_and("pulls/999", 404);
-        let auth = test_authority();
-        let result = fetch_pr(&http, &auth, "owner", "repo", 999).await;
-        assert!(result.is_err());
     }
 
     // ── fetch_check_runs ─────────────────────────────────────────

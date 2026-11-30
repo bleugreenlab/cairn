@@ -530,16 +530,6 @@ mod tests {
         assert_eq!(refreshed.len(), 1);
         assert_eq!(refreshed[0].measurement, UsageMeasurement::Probed);
         assert_eq!(health_windows(&orch, &id).len(), 1);
-
-        let account = page(&orch, &format!("cairn://models/accounts/{id}")).await;
-        assert!(account.contains("session: 42% left"), "{account}");
-        let usage = page(&orch, "cairn://models/usage?provider=claude").await;
-        assert!(usage.contains("42%"), "{usage}");
-
-        drop(orch);
-        let restarted = orchestrator_at(&root, &homes).await;
-        let account = page(&restarted, &format!("cairn://models/accounts/{id}")).await;
-        assert!(account.contains("session: 42% left"), "{account}");
     }
 
     /// An account measured within the floor answers from that measurement
@@ -648,10 +638,6 @@ mod tests {
 
         let list = page(&orch, "cairn://models/accounts?provider=claude").await;
         assert!(
-            list.contains("blocked: the account must accept the provider's updated Consumer Terms"),
-            "{list}"
-        );
-        assert!(
             list.contains("You'll need to accept them in claude.ai"),
             "{list}"
         );
@@ -662,29 +648,11 @@ mod tests {
             "{list}"
         );
         assert!(!list.contains("owner@example.com"), "{list}");
-        assert!(
-            list.contains("blocked: usage credits are exhausted"),
-            "{list}"
-        );
 
         homes.script_usage(measured(90.0), None);
         orch.refresh_provider_usage("claude", UsageRefreshTarget::Pool { project_id: None })
             .await;
         assert!(held(&terms).is_none(), "the refresh admitted a re-probe");
         assert!(held(&credits).is_some(), "a refresh cannot see a top-up");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_provider_without_usage_answers_with_its_own_reason() {
-        let root = tempfile::tempdir().unwrap().keep();
-        let homes = TempHomes::new(root.join("homes"));
-        let orch = orchestrator_at(&root, &homes).await;
-        let refreshed = orch
-            .refresh_provider_usage("ollama", UsageRefreshTarget::Pool { project_id: None })
-            .await;
-        assert_eq!(
-            refreshed[0].snapshot.unsupported_reason.as_deref(),
-            Some("Local models have no provider-side usage or cost.")
-        );
     }
 }

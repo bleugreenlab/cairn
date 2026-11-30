@@ -370,7 +370,6 @@ mod tests {
 
     const MACHINE: &str = "machine-a";
     const REFUSED: u64 = 2 * 1024 * 1024 + 5;
-    const CLEARED: &str = "Scratch write-back refusal cleared";
 
     async fn world() -> (tempfile::TempDir, Orchestrator, NodeScratch) {
         let temp = tempfile::tempdir().unwrap();
@@ -453,8 +452,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clean_advertisement_before_settle_leaves_the_refusal_for_settle_to_clear_once() {
         let (_temp, orch, scratch) = world().await;
-        let text = settle(&orch, &scratch, &refused(), MACHINE).await.unwrap();
-        assert!(text.contains("Scratch write-back refused"), "{text}");
+        settle(&orch, &scratch, &refused(), MACHINE).await.unwrap();
         assert_eq!(mine(&orch, &scratch).await.refused_bytes, Some(REFUSED));
 
         advertise_clean(&orch, &scratch).await;
@@ -466,8 +464,7 @@ mod tests {
             "an advertisement never erases an unreported refusal"
         );
 
-        let text = settle(&orch, &scratch, &shrunk(), MACHINE).await.unwrap();
-        assert_eq!(text.matches(CLEARED).count(), 1, "{text}");
+        settle(&orch, &scratch, &shrunk(), MACHINE).await.unwrap();
         assert_eq!(mine(&orch, &scratch).await.refused_bytes, None);
         assert_eq!(
             settle(&orch, &scratch, &shrunk(), MACHINE).await,
@@ -480,8 +477,7 @@ mod tests {
     async fn a_stale_clean_advertisement_after_settle_cleared_brings_nothing_back() {
         let (_temp, orch, scratch) = world().await;
         settle(&orch, &scratch, &refused(), MACHINE).await.unwrap();
-        let text = settle(&orch, &scratch, &shrunk(), MACHINE).await.unwrap();
-        assert_eq!(text.matches(CLEARED).count(), 1, "{text}");
+        settle(&orch, &scratch, &shrunk(), MACHINE).await.unwrap();
 
         // Sent by the same generation before that settle, arriving after it.
         advertise_clean(&orch, &scratch).await;

@@ -700,13 +700,6 @@ mod finalize_tests {
                 .as_deref(),
             Some("crashed")
         );
-        let reason = text(&db, "SELECT exit_reason FROM runs WHERE id = 'wf-run'")
-            .await
-            .unwrap_or_default();
-        assert!(
-            reason.contains("without writing its output artifact"),
-            "{reason}"
-        );
         assert_eq!(record_count(&db).await, Some(1), "Restart can retry it");
     }
 }

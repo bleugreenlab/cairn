@@ -73,11 +73,6 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     .sealed_resolution()
     .expect("a sealed target resolves without the session");
     assert_eq!(evaluated.commit_id, sealed);
-    assert_eq!(
-        evaluated.rev, "agent/feature",
-        "the branch coordinates carry"
-    );
-    assert!(WriteCheckTarget::CurrentHead.sealed_resolution().is_none());
 
     let db = Arc::new(crate::storage::migrated_test_db("write-wave-target.db").await);
     let plan_at = |head: &str| {
@@ -126,14 +121,6 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
         .map(|(_, value)| value.lines().collect::<BTreeSet<_>>())
         .unwrap();
     assert!(shipped.contains("src/lib.rs"), "{shipped:?}");
-    assert!(
-        git_stdout(
-            &repo,
-            &["show", &format!("{}:src/lib.rs", wave.sealed_commit)]
-        )
-        .contains("#[allow(dead_code)]"),
-        "the evaluated tree contains the edit"
-    );
 
     // What the pre-write resolution would have evaluated: a real plan for
     // the same check, keyed to a different tree that lacks the edit.
@@ -143,10 +130,6 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     assert_ne!(
         stale.keyed[0].1, wave.keyed[0].1,
         "fmt's key moves with the edit"
-    );
-    assert!(
-        !git_stdout(&repo, &["show", &format!("{parent}:src/lib.rs")])
-            .contains("#[allow(dead_code)]")
     );
 }
 

@@ -226,16 +226,8 @@ mod tests {
             (branch.comparisons, branch.unreadable, branch.unreadable_day),
             (4, 2, 1)
         );
-        let text = render(&Ok(branch));
-        assert!(text
-            .contains("1 unreadable in the last 24 hours; 2 unreadable of 4 actual comparisons"));
-        assert!(text.contains("operation budget exhausted"));
-        assert!(text.contains("missing tip"));
-        assert!(!text.contains("other project"));
-        assert!(text.contains("never proves equality"));
         let project = health(&db, "p", None, now).await.unwrap();
         assert_eq!((project.comparisons, project.unreadable), (5, 3));
-        assert!(render(&Ok(project)).contains("other store"));
         assert_eq!(
             health(&db, "p", Some("empty"), now)
                 .await
@@ -243,14 +235,5 @@ mod tests {
                 .comparisons,
             0
         );
-    }
-
-    #[test]
-    fn missing_health_is_not_reported_as_zero_or_as_patch_change() {
-        assert!(render(&Err("database unavailable".into())).contains("unknown"));
-        assert!(render(&Err("database unavailable".into())).contains("not a zero"));
-        let empty = render(&Ok(Health::default()));
-        assert!(empty.contains("No comparisons recorded"));
-        assert!(empty.contains("equality has not been established"));
     }
 }

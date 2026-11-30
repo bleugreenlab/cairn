@@ -531,31 +531,10 @@ mod tests {
         assert_eq!(ctx.mr.job_id, "owner-job");
     }
 
-    /// The owner-aware resolution the PR actions and the live PR section depend on:
-    /// a build recipe's child PR is opened by the `pr` action_run but durably owned
-    /// by the producing builder job, so direct lookup succeeds and the snapshot
-    /// fallback remains available for legacy action-run-keyed rows.
-    #[tokio::test(flavor = "current_thread")]
-    async fn try_resolve_mr_context_follows_pr_node_owner() {
-        let db = migrated_db().await;
-        seed_pr_node_merge_request_for_artifact_job(&db).await;
-
-        let ctx = try_resolve_mr_context_for_job(&db, "builder-job")
-            .await
-            .unwrap()
-            .expect("the pr-node-owned MR resolves from the builder job id");
-        assert_eq!(ctx.mr_id, "mr-pr-node");
-        assert_eq!(
-            ctx.job_id, "builder-job",
-            "the resolved owner is the persisted builder job"
-        );
-    }
-
     /// The node surface (`write .../pr {action:merge}`) resolves the `pr` node to
     /// the `pr` action_run id, whose `parent_job_id` owns the builder-job-keyed
-    /// row. This mirrors `try_resolve_mr_context_follows_pr_node_owner` but starts
-    /// from the action_run id, reproducing the reported `node pr has no PR yet`
-    /// failure without the parent-job fallback.
+    /// row. Starting from the action_run id reproduces the reported `node pr has
+    /// no PR yet` failure without the parent-job fallback.
     #[tokio::test(flavor = "current_thread")]
     async fn try_resolve_mr_context_from_pr_action_run() {
         let db = migrated_db().await;

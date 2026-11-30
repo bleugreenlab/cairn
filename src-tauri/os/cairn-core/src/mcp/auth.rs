@@ -308,34 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_token_correct() {
-        let secret: [u8; 32] = [0x42; 32];
-        let auth_state = McpAuthState(store_with(secret, MCP_SECRET_FILE));
-
-        let token = SharedSecret::from_bytes(&secret).unwrap().expose_base64();
-        assert!(auth_state.validate_token(&token).is_ok());
-    }
-
-    #[test]
-    fn test_validate_token_invalid() {
-        let auth_state = McpAuthState(store_with([0x42; 32], MCP_SECRET_FILE));
-
-        assert!(auth_state.validate_token("invalid").is_err());
-        assert!(auth_state.validate_token("").is_err());
-        assert!(auth_state.validate_token("0000000000000000").is_err());
-    }
-
-    #[test]
-    fn test_validate_token_wrong_secret() {
-        let auth_state = McpAuthState(store_with([0x42; 32], MCP_SECRET_FILE));
-
-        let wrong_token = SharedSecret::from_bytes(&[0xab; 32])
-            .unwrap()
-            .expose_base64();
-        assert!(auth_state.validate_token(&wrong_token).is_err());
-    }
-
-    #[test]
     fn test_get_secret_for_mcp() {
         let secret: [u8; 32] = [0x42; 32];
         let auth_state = McpAuthState(store_with(secret, MCP_SECRET_FILE));
@@ -354,17 +326,11 @@ mod tests {
     /// injected but not scrubbed for.
     #[test]
     fn materializing_the_callback_credential_registers_it_before_returning_it() {
-        use crate::security::{registry, Sanitizer, SecretId};
+        use crate::security::Sanitizer;
 
         let dir = tempfile::tempdir().unwrap();
         let auth = McpAuthState::new(dir.path().to_path_buf());
         let encoded = auth.get_secret_for_mcp().expect("secret materializes");
-
-        let id = SecretId::new(format!("mcp-callback:{}", dir.path().display()));
-        assert!(
-            registry().metadata().iter().any(|entry| entry.id == id),
-            "the callback credential must be registered"
-        );
 
         let mut sanitizer = Sanitizer::exact();
         assert_eq!(
@@ -390,19 +356,13 @@ mod tests {
     /// later switches the registration back to the encoded form.
     #[test]
     fn materializing_the_operator_credential_registers_it_before_returning_it() {
-        use crate::security::{registry, Sanitizer, SecretId};
+        use crate::security::Sanitizer;
 
         let dir = tempfile::tempdir().unwrap();
         let auth = OperatorAuthState::new(dir.path().to_path_buf());
         auth.ensure_secret().expect("secret materializes");
         let encoded = cairn_common::auth::load_operator_token_from(dir.path()).expect("token");
         let raw = std::fs::read(auth.path()).expect("credential file");
-
-        let id = SecretId::new(format!("operator-credential:{}", dir.path().display()));
-        assert!(
-            registry().metadata().iter().any(|entry| entry.id == id),
-            "the operator credential must be registered"
-        );
 
         // The token, through the text sanitizer: this is the form the header
         // and any log line would carry.

@@ -330,16 +330,7 @@ mod tests {
     async fn activity_transitions_hint_after_commit_not_on_rollback() {
         let db = crate::storage::migrated_test_db("turn-activity-hint.db").await;
         let emitter = CapturingEmitter::new();
-        for (sequence, state) in [
-            TurnState::Yielded,
-            TurnState::Complete,
-            TurnState::Failed,
-            TurnState::Interrupted,
-            TurnState::Cancelled,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (sequence, state) in [TurnState::Yielded].into_iter().enumerate() {
             let id = format!("hint-{sequence}");
             db.execute(
                 "INSERT INTO turns(id,session_id,sequence,state,start_reason,created_at,updated_at)

@@ -260,21 +260,6 @@ pub fn attach_test_executor(orch: &Orchestrator) {
     );
 }
 
-/// Attach the colocated test executor and keep a handle on its pool, so a test
-/// can put the machine into a state through its own admission path (holding a
-/// project's provisioning ticket, say) and later take it out again.
-pub fn attach_test_executor_pool(orch: &Orchestrator) -> ExecutorPool {
-    attach_executor(
-        orch,
-        attached_executor_home(orch),
-        None,
-        true,
-        "test-executor",
-        Vec::new(),
-        AdmissionLimits::default(),
-    )
-}
-
 /// Attach an executor with room for only `concurrency_units` commands at once
 /// and `max_queue_entries` waiting behind them, so a test can genuinely fill the
 /// machine and watch what a batch with nowhere to run does about it.
@@ -1941,43 +1926,6 @@ pub fn provision_jj_workspace(
         store_dir: std::fs::canonicalize(store).unwrap(),
         workspace: std::fs::canonicalize(ws).unwrap(),
     }
-}
-
-/// Drive `primary_ws` into the OP-LOG stale state that reproduces the commit
-/// barrier's data-loss bug. A sibling workspace over the same store seals a
-/// commit, then the primary branch is rebased onto it from the store
-/// (`--ignore-working-copy`, WITHOUT an `update_stale`) — rewriting the primary
-/// workspace's own `@` out from under it. This is the production shape where BOTH
-/// the seal and the restore are blocked by staleness, distinct from a mere
-/// bookmark advance (which leaves `jj restore` working). The primary workspace
-/// must already exist (via [`provision_jj_workspace`]); the sibling is created
-/// next to it, coupled only through the shared store.
-pub fn stale_sibling_advance(
-    config_dir: &Path,
-    project_repo: &Path,
-    primary_ws: &Path,
-    primary_branch: &str,
-) {
-    let jj = jj::environment_with_binary(pinned_jj_bin().to_string_lossy(), config_dir);
-    let store = jj::project_store_dir(config_dir, project_repo);
-    let primary_name = primary_ws
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("primary");
-    let sibling_ws = primary_ws
-        .parent()
-        .unwrap()
-        .join(format!("{primary_name}-sibling-advance-ws"));
-    let sibling_branch = "agent/SIB-advance-0";
-    let base = head_sha(project_repo);
-    jj::add_workspace(&jj, &store, &sibling_ws, sibling_branch, &base, None).unwrap();
-    std::fs::write(sibling_ws.join("sibling-advance.txt"), "sibling advance\n").unwrap();
-    jj::seal(&jj, &sibling_ws, "sibling advance", None).unwrap();
-    // Rebase the whole primary branch (its working-copy commit included) onto the
-    // sibling tip from the store. Rewriting `@` from outside is what makes the
-    // primary workspace stale; we deliberately skip the `update_stale` that
-    // `advance_workspace_onto` would normally run, leaving it stale for the test.
-    jj::rebase_branch_onto(&jj, &store, primary_branch, sibling_branch).unwrap();
 }
 
 /// True when this process carries the Cairn worktree fence's marker

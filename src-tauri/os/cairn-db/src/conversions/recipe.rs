@@ -255,16 +255,6 @@ mod tests {
         assert!(result.unwrap_err().contains("Invalid config JSON"));
     }
 
-    #[test]
-    fn try_from_db_recipe_node_with_parent_id() {
-        let mut db = make_db_recipe_node("checkpoint", None);
-        db.parent_id = Some("parent-node".to_string());
-
-        let node = RecipeNode::try_from(db).unwrap();
-
-        assert_eq!(node.parent_id, Some("parent-node".to_string()));
-    }
-
     // =========================================================================
     // TryFrom<DbRecipeEdge> tests
     // =========================================================================

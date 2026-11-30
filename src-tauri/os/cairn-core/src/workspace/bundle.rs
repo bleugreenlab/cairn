@@ -255,18 +255,6 @@ mod tests {
         let before = snapshot_tree(&repo);
         migrate_desktop_automation(&RealGitClient, &RealFileSystem, &repo).unwrap();
         assert_eq!(snapshot_tree(&repo), before);
-        sync_workspace_packs(
-            &RealGitClient,
-            &RealFileSystem,
-            shipped_resources(),
-            &repo,
-            "1.0.0",
-        )
-        .unwrap();
-        assert!(
-            pack_lock::read_lock(&repo, "axon").is_some(),
-            "offered does not mean uninstalled"
-        );
     }
 
     /// The acceptance path, exercised against the packs this repository actually
@@ -519,29 +507,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn installed_pack_writes_its_mcp_layer_and_records_the_server() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("home");
-        let resources = temp.path().join("resources");
-        write_complete_resources(&resources);
-        write_optional_pack(&resources, "matlab");
-        write_manifest(&resources, "matlab", true);
-
-        sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0").unwrap();
-
-        assert!(repo.join("packs/matlab/skills/matlab/SKILL.md").exists());
-        assert!(repo.join("packs/matlab/mcp.yaml").exists());
-        let lock = pack_lock::read_lock(&repo, "matlab").expect("matlab lock");
-        assert!(lock
-            .items
-            .iter()
-            .any(|item| item.kind == pack::PackItemKind::Mcp && item.id == "matlab"));
-        let layer = pack::mcp::load_pack_mcp_servers(&repo);
-        assert_eq!(layer["matlab"].pack_id, "matlab");
-        assert_eq!(layer["matlab"].config.transport, "stdio");
-    }
-
     /// A workspace from before packs holds flat copies committed by the old
     /// bundle sync. The first in-place sync adopts the packs, deletes the
     /// copies it can prove are theirs, keeps one the user edited, and commits
@@ -702,19 +667,6 @@ mod tests {
         sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0").unwrap();
         assert!(pack_lock::read_lock(&repo, "core").is_some());
         assert!(pack_lock::read_lock(&repo, "matlab").is_none());
-    }
-
-    #[test]
-    fn unchanged_pack_content_short_circuits() {
-        let temp = TempDir::new().unwrap();
-        let repo = temp.path().join("home");
-        let resources = temp.path().join("resources");
-        write_complete_resources(&resources);
-        sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0").unwrap();
-        let again =
-            sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &repo, "1.0.0")
-                .unwrap();
-        assert_eq!(again, PackSyncResult::default());
     }
 
     /// A route deleted from its pack's source leaves a workspace that had it

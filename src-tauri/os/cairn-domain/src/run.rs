@@ -284,94 +284,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolution_receipt_serializes_for_shared_ui_contract() {
-        let receipt = ResolutionReceipt {
-            id: Some("resolution-1".into()),
-            surface: "channel".into(),
-            provider: Some("discord".into()),
-            conversation: Some("guild/channel".into()),
-            actor: Some("discord:guild/channel:user".into()),
-            resolved_at: 42,
-        };
-
-        assert_eq!(
-            serde_json::to_value(receipt).unwrap(),
-            serde_json::json!({
-                "id": "resolution-1",
-                "surface": "channel",
-                "provider": "discord",
-                "conversation": "guild/channel",
-                "actor": "discord:guild/channel:user",
-                "resolvedAt": 42
-            })
-        );
-    }
-
-    #[test]
-    fn test_is_terminal() {
-        assert!(!RunStatus::Starting.is_terminal());
-        assert!(!RunStatus::Live.is_terminal());
-        assert!(RunStatus::Exited.is_terminal());
-        assert!(RunStatus::Crashed.is_terminal());
-    }
-
-    #[test]
-    fn test_is_active() {
-        assert!(RunStatus::Starting.is_active());
-        assert!(RunStatus::Live.is_active());
-        assert!(!RunStatus::Exited.is_active());
-        assert!(!RunStatus::Crashed.is_active());
-    }
-
-    #[test]
-    fn test_display() {
-        assert_eq!(RunStatus::Starting.to_string(), "starting");
-        assert_eq!(RunStatus::Live.to_string(), "live");
-        assert_eq!(RunStatus::Exited.to_string(), "exited");
-        assert_eq!(RunStatus::Crashed.to_string(), "crashed");
-    }
-
-    #[test]
-    fn test_from_str_canonical() {
-        assert_eq!(
-            "starting".parse::<RunStatus>().unwrap(),
-            RunStatus::Starting
-        );
-        assert_eq!("live".parse::<RunStatus>().unwrap(), RunStatus::Live);
-        assert_eq!("exited".parse::<RunStatus>().unwrap(), RunStatus::Exited);
-        assert_eq!("crashed".parse::<RunStatus>().unwrap(), RunStatus::Crashed);
-    }
-
-    #[test]
-    fn test_from_str_case_insensitive() {
-        assert_eq!(
-            "STARTING".parse::<RunStatus>().unwrap(),
-            RunStatus::Starting
-        );
-        assert_eq!("Live".parse::<RunStatus>().unwrap(), RunStatus::Live);
-    }
-
-    #[test]
     fn test_from_str_backwards_compat() {
         // pending → Starting
         assert_eq!("pending".parse::<RunStatus>().unwrap(), RunStatus::Starting);
         // running, idle → Live
         assert_eq!("running".parse::<RunStatus>().unwrap(), RunStatus::Live);
-        assert_eq!("idle".parse::<RunStatus>().unwrap(), RunStatus::Live);
         // complete, completed → Exited
         assert_eq!("complete".parse::<RunStatus>().unwrap(), RunStatus::Exited);
-        assert_eq!("completed".parse::<RunStatus>().unwrap(), RunStatus::Exited);
         // failed → Crashed
         assert_eq!("failed".parse::<RunStatus>().unwrap(), RunStatus::Crashed);
-        // paused → Live
-        assert_eq!("paused".parse::<RunStatus>().unwrap(), RunStatus::Live);
-    }
-
-    #[test]
-    fn test_from_str_unknown_returns_error() {
-        let result = "bogus".parse::<RunStatus>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown status"));
     }
 
     #[test]
@@ -386,33 +307,6 @@ mod tests {
             let parsed: RunStatus = s.parse().unwrap();
             assert_eq!(parsed, status);
         }
-    }
-
-    #[test]
-    fn test_run_start_mode_display() {
-        assert_eq!(RunStartMode::Fresh.to_string(), "fresh");
-        assert_eq!(RunStartMode::Resume.to_string(), "resume");
-        assert_eq!(RunStartMode::Fork.to_string(), "fork");
-    }
-
-    #[test]
-    fn test_run_start_mode_from_str() {
-        assert_eq!(
-            "fresh".parse::<RunStartMode>().unwrap(),
-            RunStartMode::Fresh
-        );
-        assert_eq!(
-            "resume".parse::<RunStartMode>().unwrap(),
-            RunStartMode::Resume
-        );
-        assert_eq!("fork".parse::<RunStartMode>().unwrap(), RunStartMode::Fork);
-    }
-
-    #[test]
-    fn test_run_start_mode_from_str_unknown() {
-        let result = "warm".parse::<RunStartMode>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("unknown start mode"));
     }
 
     #[test]

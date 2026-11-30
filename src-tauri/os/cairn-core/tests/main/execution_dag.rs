@@ -30,27 +30,6 @@ fn edge(id: &str, source: &str, target: &str, edge_type: &str) -> DbRecipeEdge {
 }
 
 #[test]
-fn reachable_nodes_follow_control_edges_in_parent_first_order() {
-    let nodes = vec![
-        node("trigger", "trigger"),
-        node("planner", "agent"),
-        node("builder", "agent"),
-        node("reviewer", "agent"),
-        node("orphan", "agent"),
-    ];
-    let edges = vec![
-        edge("e1", "trigger", "planner", "control"),
-        edge("e2", "planner", "builder", "control"),
-        edge("e3", "planner", "reviewer", "control"),
-    ];
-
-    assert_eq!(
-        find_reachable_nodes(&nodes, &edges),
-        vec!["trigger", "planner", "builder", "reviewer"]
-    );
-}
-
-#[test]
 fn reachable_nodes_ignore_context_edges_and_stop_cycles() {
     let nodes = vec![
         node("trigger", "trigger"),

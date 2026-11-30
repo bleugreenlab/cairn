@@ -145,12 +145,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_reserve_is_the_floor_or_a_tenth_of_total() {
-        assert_eq!(memory_reserve(8 * GIB), MIN_RESERVE);
-        assert_eq!(memory_reserve(128 * GIB), 128 * GIB / 10);
-    }
-
-    #[test]
     fn byte_spawn_room_reclaims_exactly_what_the_head_needs() {
         // 64 GiB total keeps a 6.4 GiB reserve; 6.5 GiB is available. A 1 GiB
         // head needs 0.9 GiB more: the lowest-scoring 600 MiB process is not

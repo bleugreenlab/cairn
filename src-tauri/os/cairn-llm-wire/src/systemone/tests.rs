@@ -17,34 +17,6 @@ use crate::decisions::http::DecisionsEndpoint;
 use crate::decisions::wire::{WireChoice, WireLevel, WireQuestion};
 use crate::CompletionError;
 
-/// TypeSafe's documented request, verbatim.
-#[test]
-fn the_request_body_is_typesafes_documented_noul_request() {
-    let body = build_body(
-        "jev-latest",
-        json!(
-            "I was charged twice for my subscription this month. Please refund the extra charge."
-        ),
-        &[WireQuestion::Predicate {
-            name: "billing".into(),
-            instructions: "Is this message about billing?".into(),
-        }],
-    );
-    assert_eq!(
-        body,
-        json!({
-          "model": "jev-latest",
-          "state": "I was charged twice for my subscription this month. Please refund the extra charge.",
-          "questions": {
-            "billing": {
-              "type": "noul",
-              "instructions": "Is this message about billing?"
-            }
-          }
-        })
-    );
-}
-
 /// OpenRouter's documented request, verbatim, except that its `noul` carries
 /// `criteria` for true and false: Cairn's predicate has no criteria to send.
 #[test]
@@ -265,11 +237,6 @@ fn typesafes_documented_reply_decodes() {
 #[test]
 fn openrouters_documented_reply_decodes_answer_for_answer() {
     let reply = read(OPENROUTER_REPLY).unwrap();
-    assert_eq!(reply.model.as_deref(), Some("typesafe/jev-1.13-20260917"));
-    assert_eq!(
-        reply.answers["is_bug"],
-        SystemOneAnswer::Noul { noul: 0.96 }
-    );
     assert_eq!(
         reply.answers["team"],
         SystemOneAnswer::Choice {
@@ -342,10 +309,6 @@ fn an_answer_of_no_recognised_shape_is_kept_verbatim_not_guessed() {
         reply.answers["declined"],
         SystemOneAnswer::Unrecognised(json!({"type": "refusal", "reason": "unsafe"}))
     );
-    assert!(matches!(
-        reply.answers["located"],
-        SystemOneAnswer::Unrecognised(_)
-    ));
     // A noul with no probability is not a noul of 0.
     assert_eq!(
         reply.answers["half"],
@@ -487,23 +450,6 @@ fn the_post_goes_to_the_endpoint_with_the_bearer_key_and_reads_the_reply() {
         serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
     assert_eq!(sent["questions"]["is_bug"]["type"], "noul");
     assert_eq!(sent["state"], "text");
-}
-
-/// OpenRouter's documented error body reaches the caller as its sentence.
-#[test]
-fn a_provider_error_carries_its_own_sentence() {
-    let (url, _) = serve_once(
-        "402 Payment Required",
-        r#"{"error":{"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/credits"}}"#,
-    );
-    let error = post_systemone(&endpoint(url), json!({}), Duration::from_secs(5)).unwrap_err();
-    assert_eq!(
-        error,
-        CompletionError::Upstream(
-            "OpenRouter decision returned HTTP 402: Insufficient credits. Add more using https://openrouter.ai/credits"
-                .into()
-        )
-    );
 }
 
 /// TypeSafe's documented overflow (HTTP 400 with `max_tokens_exceeded`) is

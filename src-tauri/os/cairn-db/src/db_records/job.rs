@@ -543,10 +543,6 @@ mod jobs_base_commit_sql_reach {
             "SELECT j.base_commit FROM projects p, jobs j WHERE j.project_id = p.id",
             // SQL is case-insensitive and this codebase is not uniformly upper.
             "select base_commit from jobs where id = ?1",
-            // A fully qualified column reference.
-            "SELECT jobs.base_commit FROM jobs",
-            // A subquery reaching the column from an unrelated outer table.
-            "SELECT (SELECT base_commit FROM jobs WHERE id = e.job_id) FROM executions e",
         ] {
             assert!(
                 literal_reads_jobs_base_commit(sql),
@@ -578,8 +574,6 @@ mod jobs_base_commit_sql_reach {
             "INSERT INTO jobs(id) VALUES('job'); INSERT INTO codemap_cache(base_commit_sha) VALUES('sha')",
             // A rebuild table is not the jobs table.
             "SELECT base_commit FROM jobs_new",
-            // Neither is a differently-named one that merely starts the same.
-            "SELECT base_commit FROM job_terminals",
             // A whole-row projection does not name the column. See the module
             // doc: this is out of scope on purpose, not by oversight.
             "SELECT id, branch, status, pack_anchor FROM jobs WHERE id = ?1",

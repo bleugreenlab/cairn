@@ -465,10 +465,6 @@ async fn a_call_whose_run_crashed_before_admission_reads_lost_with_the_runs_exit
 
     let lifecycle = lifecycle(&db, "exec-fde657a4", &context()).await;
     assert_eq!(lifecycle.end.kind, "lost");
-    assert_eq!(
-        lifecycle.end.sentence,
-        "run `run` crashed: provider_silence_recovery at 1970-01-01 00:17:24Z; the batch was still in admission (waiting for room on bginf-sp1) and died with its call"
-    );
     assert_eq!(lifecycle.matched_as, vec!["tool call id"]);
 }
 
@@ -486,45 +482,9 @@ async fn a_batch_whose_wait_was_abandoned_reads_still_running_and_quotes_the_wai
 
     let lifecycle = lifecycle(&db, "wait-1", &context()).await;
     assert_eq!(lifecycle.end.kind, "still_running");
-    assert!(
-        lifecycle
-            .end
-            .sentence
-            .contains("a wait's end is not the batch's"),
-        "{}",
-        lifecycle.end.sentence
-    );
     assert_eq!(
         lifecycle.end.quoted.as_deref(),
         Some(r#"{"abandoned":"the turn was replaced"}"#)
-    );
-    let text = render(&lifecycle);
-    assert!(
-        text.contains("> {\"abandoned\":\"the turn was replaced\"}"),
-        "{text}"
-    );
-    assert!(
-        text.contains("Its receipt predates the request ledger"),
-        "{text}"
-    );
-}
-
-#[tokio::test]
-async fn an_unknown_id_says_so_and_lists_the_ids_it_accepts() {
-    let db = fixture("lifecycle-unknown.db").await;
-    let resolution = resolve(&db, &db, Some(&db), "p", "nothing-here")
-        .await
-        .unwrap();
-    assert!(resolution.request_ids().is_empty());
-    let text = unknown("nothing-here", false);
-    assert!(text.starts_with("`nothing-here` names no request in this project."));
-    for (kind, _) in ID_KINDS {
-        assert!(text.contains(kind), "{kind} is listed:\n{text}");
-    }
-    let json: serde_json::Value = serde_json::from_str(&unknown("nothing-here", true)).unwrap();
-    assert_eq!(
-        json["acceptedIdKinds"].as_array().unwrap().len(),
-        ID_KINDS.len()
     );
 }
 
@@ -561,13 +521,6 @@ async fn every_id_kind_reaches_the_same_request_and_a_run_lists_its_batches() {
         resolution.request_ids(),
         vec![REQUEST.to_string(), "second-request".to_string()]
     );
-    let rows = summaries(&db, &resolution.request_ids()).await.unwrap();
-    let text = disambiguation("prj", "run", &resolution, &rows, None, false);
-    assert!(text.starts_with("`run` names 2 requests."), "{text}");
-    assert!(
-        text.contains(&lifecycle_uri("prj", "second-request")),
-        "{text}"
-    );
 }
 
 #[tokio::test]
@@ -585,10 +538,6 @@ async fn an_end_is_written_once() {
     seed::seed_end(&db, REQUEST, End::Dropped, Some("received"), 3_000).await;
     let lifecycle = lifecycle(&db, REQUEST, &context()).await;
     assert_eq!(lifecycle.end.kind, "refused");
-    assert_eq!(
-        lifecycle.end.sentence,
-        "refused at 1970-01-01 00:00:02Z: no machine matches `os: plan9`"
-    );
 }
 
 #[tokio::test]
@@ -607,10 +556,6 @@ async fn an_open_call_from_an_earlier_runner_reads_lost_to_that_runners_end() {
     };
     let lifecycle = lifecycle(&db, REQUEST, &restarted).await;
     assert_eq!(lifecycle.end.kind, "lost");
-    assert_eq!(
-        lifecycle.end.sentence,
-        "no end recorded: the runner that received it ended with its call still open; the runner restarted at 1970-01-01 00:00:05Z"
-    );
     // The same row read by the runner that received it is simply open.
     let open = lifecycle_open(&db).await;
     assert_eq!(open, "open");

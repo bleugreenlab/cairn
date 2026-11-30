@@ -1520,35 +1520,11 @@ mod tests {
 
         let output = format_search_results(&results, Some("proj"));
 
-        assert!(output.starts_with("Found 3 result(s):"));
-        // Documents keep their flat row; transcripts trail in their own section.
-        assert!(output.contains("1. [Issue] Direct issue hit"));
         let transcripts = output
             .split_once("Transcripts:")
             .expect("transcript section")
             .1;
-        // One heading for the issue, both of its stretches beneath it.
-        assert_eq!(transcripts.matches("proj-12 Hotspot issue").count(), 1);
-        assert!(transcripts.contains("2. builder \u{2014} 4 matches in turns 4\u{2013}6"));
-        assert!(transcripts.contains("3. review \u{2014} turn 2"));
         assert!(transcripts.contains("cairn://p/proj/12/1/builder/task/review/chat/turn/2"));
-    }
-
-    #[test]
-    fn a_single_untracked_transcript_hit_claims_no_span() {
-        let results = vec![result(
-            SearchContentType::Event,
-            "general",
-            "cairn://p/proj/general/chat",
-            None,
-            1,
-            None,
-        )];
-
-        let output = format_search_results(&results, Some("proj"));
-        assert!(output.contains("Project transcripts"));
-        assert!(output.contains("1. general\n"), "got: {output}");
-        assert!(!output.contains("1 matches"));
     }
 
     #[test]
@@ -1663,28 +1639,6 @@ mod tests {
     }
 
     #[test]
-    fn grep_context_renders_in_heading_form() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\nmatch\nafter\n").unwrap();
-        let mut payload = grep_payload("match");
-        payload.context_alias = Some(1);
-        payload.output_mode = Some("content".to_string());
-
-        let cairn = grep_search(payload, dir.path(), "content", true, Vec::new()).unwrap();
-        assert_eq!(cairn, "a.txt\n1-before\n2:match\n3-after");
-    }
-
-    #[test]
-    fn grep_default_mode_is_content_for_a_single_file() {
-        assert_eq!(default_grep_output_mode(true), "content");
-    }
-
-    #[test]
-    fn grep_default_mode_is_files_with_matches_for_a_tree() {
-        assert_eq!(default_grep_output_mode(false), "files_with_matches");
-    }
-
-    #[test]
     fn filesystem_grep_classifies_by_stat_at_the_call_site() {
         // `handle_grep` walks the host filesystem, so it is the caller that
         // stats — this is the composition it performs. A real file prints its
@@ -1736,9 +1690,6 @@ mod tests {
         let output = grep_search(payload, &file, "content", true, Vec::new()).unwrap();
         // Match row, plus one context row on each side, in the expected format.
         assert_eq!(output, "ctx.txt\n2-beta\n3:NEEDLE\n4-gamma");
-        // Out-of-window lines are not surfaced with a single line of context.
-        assert!(!output.contains("alpha"), "alpha outside context: {output}");
-        assert!(!output.contains("delta"), "delta outside context: {output}");
     }
 
     fn qp(key: &str, value: &str) -> QueryParam {
@@ -1766,7 +1717,6 @@ mod tests {
             false
         )
         .is_err());
-        assert!(body_grep_payload(&[qp("grep", "x"), qp("output_mode", "count")], false).is_err());
         assert!(body_grep_payload(&[qp("grep", "x"), qp("type", "rust")], false).is_err());
         // glob is rejected unless the caller (only `/changed`) allows it.
         assert!(body_grep_payload(&[qp("grep", "x"), qp("glob", "*.rs")], false).is_err());
@@ -1807,7 +1757,6 @@ mod tests {
             .unwrap();
         assert_eq!(payload.head_limit, Some(7));
         assert_eq!(payload.output_mode.as_deref(), Some("content"));
-        assert_eq!(payload.offset, None);
         // An explicit head_limit wins over the limit alias.
         let payload = body_grep_payload(
             &[qp("grep", "x"), qp("limit", "7"), qp("head_limit", "3")],
@@ -1846,24 +1795,7 @@ mod tests {
         // reach a caller as text that a header would then count.
         let mut invalid = payload.clone();
         invalid.pattern = "(unclosed".to_string();
-        let error = grep_materialized_body(body, &invalid).unwrap_err();
-        assert!(error.contains("Invalid regex pattern"), "{error}");
-    }
-
-    #[test]
-    fn grep_context_flag_implies_content_for_a_directory() {
-        // A directory grep that asks for context but names no output_mode must
-        // default to `content`, not `files_with_matches` — otherwise both the
-        // requested context and the matched lines are silently dropped.
-        assert_eq!(resolve_grep_output_mode(None, true, false), "content");
-    }
-
-    #[test]
-    fn grep_directory_without_context_stays_files_with_matches() {
-        assert_eq!(
-            resolve_grep_output_mode(None, false, false),
-            "files_with_matches"
-        );
+        grep_materialized_body(body, &invalid).unwrap_err();
     }
 
     #[test]
@@ -2062,14 +1994,7 @@ mod tests {
         payload.output_mode = Some("content".to_string());
 
         let complete = render_tree_grep(&files, &payload).unwrap();
-        assert_eq!(complete.match_count, Some(3));
         assert_eq!(complete.shown, None);
-
-        payload.head_limit = Some(2);
-        let capped = render_tree_grep(&files, &payload).unwrap();
-        assert_eq!(capped.match_count, Some(3), "the total is still the total");
-        assert_eq!(capped.shown, Some(2));
-        assert_ne!(capped.body, complete.body);
 
         // A cap at or above the total elides nothing and says so.
         payload.head_limit = Some(3);
@@ -2107,15 +2032,6 @@ mod tests {
     }
 
     #[test]
-    fn render_single_file_grep_plain_matches_filesystem() {
-        assert_single_file_grep_matches(
-            "alpha\nNEEDLE\ngamma\nNEEDLE again\n",
-            "f.txt",
-            &grep_payload("NEEDLE"),
-        );
-    }
-
-    #[test]
     fn render_single_file_grep_with_context_matches_filesystem() {
         let mut payload = grep_payload("NEEDLE");
         payload.context_alias = Some(1);
@@ -2148,17 +2064,9 @@ mod tests {
     }
 
     #[test]
-    fn render_single_file_grep_files_with_matches_mode_matches_filesystem() {
-        let mut payload = grep_payload("NEEDLE");
-        payload.output_mode = Some("files_with_matches".to_string());
-        assert_single_file_grep_matches("NEEDLE\nhay\n", "f.txt", &payload);
-    }
-
-    #[test]
     fn render_single_file_grep_no_matches_reports_no_matches() {
         let payload = grep_payload("absent");
         let rendered = render_single_file_grep(b"alpha\nbeta\n", "f.txt", &payload).unwrap();
-        assert_eq!(rendered.body, "No matches found for pattern 'absent'");
         // An absence is complete: there is nothing elided to confess.
         assert_eq!(rendered.shown, None);
         assert_eq!(

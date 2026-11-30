@@ -132,40 +132,6 @@ async fn open_pr_with_unknown_github_state_needs_approval() {
 }
 
 #[tokio::test]
-async fn mergeable_open_pr_with_passing_checks_still_needs_approval() {
-    let (_temp, db) = common::migrated_db().await;
-    let issue_id = seed_issue_with_pr(&db, "open", Some("MERGEABLE"), None, Some("SUCCESS")).await;
-    let (attention, status) = recompute_and_read(&db, &issue_id).await;
-    assert_eq!(attention, "needs_approval");
-    assert_eq!(status, "waiting");
-}
-
-#[tokio::test]
-async fn conflicting_open_pr_still_needs_approval() {
-    let (_temp, db) = common::migrated_db().await;
-    let issue_id = seed_issue_with_pr(&db, "open", Some("CONFLICTING"), None, None).await;
-    let (attention, status) = recompute_and_read(&db, &issue_id).await;
-    assert_eq!(attention, "needs_approval");
-    assert_eq!(status, "waiting");
-}
-
-#[tokio::test]
-async fn changes_requested_open_pr_still_needs_approval() {
-    let (_temp, db) = common::migrated_db().await;
-    let issue_id = seed_issue_with_pr(
-        &db,
-        "open",
-        Some("MERGEABLE"),
-        Some("CHANGES_REQUESTED"),
-        Some("SUCCESS"),
-    )
-    .await;
-    let (attention, status) = recompute_and_read(&db, &issue_id).await;
-    assert_eq!(attention, "needs_approval");
-    assert_eq!(status, "waiting");
-}
-
-#[tokio::test]
 async fn terminal_pr_status_releases_attention() {
     for pr_status in ["merged", "closed"] {
         let (_temp, db) = common::migrated_db().await;

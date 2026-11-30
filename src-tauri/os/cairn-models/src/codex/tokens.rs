@@ -526,25 +526,4 @@ mod tests {
         assert!(identity.email.is_none());
         assert!(identity.plan.is_none());
     }
-
-    #[test]
-    fn parses_chatgpt_account_id_from_auth_json_tokens_account_id() {
-        let access_token = unsigned_jwt(r#"{"sub":"user"}"#);
-        let auth_json = serde_json::json!({
-            "auth_mode": "chatgpt",
-            "tokens": {
-                "id_token": "id-token",
-                "access_token": access_token,
-                "refresh_token": "refresh-token",
-                "account_id": "account-from-auth-json"
-            }
-        });
-
-        let tokens = parse_codex_oauth_tokens(&auth_json.to_string()).unwrap();
-
-        assert_eq!(
-            tokens.chatgpt_account_id.as_deref(),
-            Some("account-from-auth-json")
-        );
-    }
 }

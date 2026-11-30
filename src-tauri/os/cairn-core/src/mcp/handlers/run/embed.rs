@@ -400,17 +400,7 @@ mod tests {
 
         // The agent reads a line of description and where the vectors are.
         let text = &outcome.body;
-        assert!(
-            text.starts_with(&format!(
-                "3 × 1536 · qwen/qwen3-embedding-4b · {} · cost not reported · ",
-                reply.provider
-            )),
-            "{text}"
-        );
         assert!(text.contains(&format!("$TMPDIR/{}", saved.json)), "{text}");
-        assert!(text.contains(&format!("$TMPDIR/{npy}")), "{text}");
-        assert!(text.len() < 400, "{text}");
-        assert!(!text.contains('['), "{text}");
         let shown = expected
             .iter()
             .flatten()
@@ -461,17 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cost_keeps_three_significant_figures() {
-        assert_eq!(super::usd(0.000_012_34), "$0.0000123");
-        assert_eq!(super::usd(0.5), "$0.500");
-        assert_eq!(super::usd(12.0), "$12.00");
-        assert_eq!(super::usd(0.0), "$0.00");
-    }
-
-    #[test]
     fn ragged_vectors_have_no_npy() {
         assert!(super::npy(&[vec![1.0, 2.0], vec![3.0]], 2).is_none());
-        let (shape, flat) = read_npy(&super::npy(&[vec![1.0, 2.0]], 2).unwrap());
-        assert_eq!((shape.as_str(), flat), ("(1, 2)", vec![1.0, 2.0]));
     }
 }

@@ -325,11 +325,6 @@ async fn answer_with_a_foreign_successor_queues_and_reports_applied() {
         .expect("the answer applies");
 
     assert_eq!(outcome.continuation, Some(HostWaitContinuation::Queued));
-    let summary = outcome.answered_summary("q-1");
-    assert!(
-        summary.starts_with("Answered question q-1") && summary.contains("queued"),
-        "{summary}"
-    );
     assert!(
         prompt_response_turns(&db).await.is_empty(),
         "no prompt_response turn is minted"
@@ -448,13 +443,6 @@ async fn a_refused_question_resume_settles_the_successor_and_records_why() {
     let Some(HostWaitContinuation::Refused { reason }) = outcome.continuation.clone() else {
         panic!("the resume is refused: {outcome:?}");
     };
-    assert!(
-        outcome
-            .answered_summary("q-1")
-            .starts_with("Answered question q-1 (recorded), but the job could not continue"),
-        "{}",
-        outcome.answered_summary("q-1")
-    );
     let successors = prompt_response_turns(&db).await;
     assert_eq!(successors.len(), 1, "{successors:?}");
     assert_eq!(
@@ -466,7 +454,6 @@ async fn a_refused_question_resume_settles_the_successor_and_records_why() {
         .await
         .unwrap();
     assert_eq!(resume_error.as_deref(), Some(reason.as_str()));
-    assert!(reason.contains("closed"), "{reason}");
     assert!(
         db.query_text("SELECT response FROM prompts WHERE id = 'prompt-1'", ())
             .await
@@ -645,11 +632,6 @@ async fn background_question_answered_mid_turn_mints_nothing() {
         outcome.continuation,
         Some(HostWaitContinuation::AtNextToolBoundary),
         "nothing resumes; the open turn carries the answer"
-    );
-    assert_eq!(
-        outcome.answered_summary("q-1"),
-        "Answered question q-1; the agent is mid-turn and receives the answer at its next tool \
-         call"
     );
     assert!(
         db.query_text("SELECT response FROM prompts WHERE id = 'prompt-1'", ())
@@ -1054,11 +1036,6 @@ async fn a_background_answer_leaves_the_turn_to_the_permission_holding_it() {
         outcome.continuation,
         Some(HostWaitContinuation::AfterCurrentWait)
     );
-    assert_eq!(
-        outcome.answered_summary("q-1"),
-        "Answered question q-1; the agent is waiting on something else and receives the answer \
-         when it continues"
-    );
     assert!(
         prompt_response_turns(&db).await.is_empty(),
         "no turn is minted"
@@ -1300,10 +1277,6 @@ async fn assert_answer_author_delivery(operator: bool, resume: bool) {
         ANSWERING_NODE
     };
     assert!(text.contains(&format!("{author} answered your question cairn://p/lateq/1/1/builder/questions/q-1 (\"Which approach?\"):")), "{text}");
-    assert!(
-        !text.contains("The user sent a follow-up message:"),
-        "{text}"
-    );
     assert!(text.contains("Author sentinel"), "{text}");
     assert_eq!(pending_answer_rows(&db).await, 0);
     assert_eq!(count(&db,

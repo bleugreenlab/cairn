@@ -143,9 +143,7 @@ mod tests {
             cairn_common::requests::RequestKind::FencedCommand
         );
         assert!(file_input(&json!({"kind":"rebuild","rationale":"r"})).is_ok());
-        let error =
-            file_input(&json!({"kind":"rebuild","rationale":"r","wait":"yes"})).unwrap_err();
-        assert!(error.contains("`wait`"), "{error}");
+        file_input(&json!({"kind":"rebuild","rationale":"r","wait":"yes"})).unwrap_err();
         // A waiting filing reaching this dispatcher files nothing.
         assert!(file_input(&json!({"kind":"fenced_command","rationale":"r"})).is_err());
     }

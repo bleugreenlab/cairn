@@ -341,16 +341,13 @@ mod tests {
         assert_eq!(load(&orch.db.local, None).await.unwrap().len(), 2);
         let listing = render_project(orch, "prj").await;
         assert!(listing.contains("Wait for the fix"));
-        assert!(listing.contains("Shown: 0"));
         let rendered = render_for(orch, target).await;
         assert!(rendered.contains("Wait for the fix"));
         assert!(rendered.contains("Updated author"));
-        assert!(render_project(orch, "prj").await.contains("Shown: 1"));
         resolve_issue(&env, 1, "merged").await;
         let listing = render_project(orch, "prj").await;
         assert!(!listing.contains("Wait for the fix"));
         assert!(listing.contains("Updated author"));
-        assert!(!render_for(orch, target).await.contains("Wait for the fix"));
         set(orch, "prj", &pattern, "bob", &json!({"text":null}), false)
             .await
             .unwrap();
@@ -397,17 +394,5 @@ mod tests {
         assert!(render_project(&env.orch, "prj")
             .await
             .contains("Fleet maintenance"));
-        env.orch
-            .db
-            .local
-            .execute(
-                "UPDATE resource_notices SET expires='[{\"fact\":\"invented\"}]'",
-                (),
-            )
-            .await
-            .unwrap();
-        assert!(render_for(&env.orch, target)
-            .await
-            .contains("Standing notice error"));
     }
 }

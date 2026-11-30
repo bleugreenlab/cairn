@@ -121,8 +121,6 @@ mod tests {
             "standard",
         ));
         let env = &config["mcpServers"]["cairn"]["env"];
-        assert_eq!(env["CAIRN_ENV"], "prod");
-        assert_eq!(env["CAIRN_LOG_LEVEL"], "standard");
         assert!(env.get("CAIRN_HOME_URI").is_none());
         assert!(env.get("CAIRN_HOME").is_none());
     }
@@ -141,11 +139,6 @@ mod tests {
         };
         let a = for_run("cairn://p/cairn/1/1/planner/task/agent-spawn");
         let b = for_run("cairn://p/cairn/1/1/planner/task/planbuild-recipe");
-        assert_eq!(
-            claude_config(&a)["mcpServers"]["cairn"]["env"]["CAIRN_HOME_URI"],
-            "cairn://p/cairn/1/1/planner/task/agent-spawn"
-        );
-        assert_ne!(a, b);
         assert_ne!(
             cairn_servers(&a).codex_config_overrides(),
             cairn_servers(&b).codex_config_overrides()

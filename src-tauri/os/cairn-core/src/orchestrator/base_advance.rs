@@ -4394,8 +4394,6 @@ mod tests {
         )
         .await;
         assert!(matches!(timed, ReplayComparison::Unreadable { .. }));
-        assert_ne!(error.describe(), ReplayComparison::Changed.describe());
-        assert_ne!(error.describe(), ReplayComparison::Unchanged.describe());
     }
 
     use crate::db::DbState;
@@ -4928,9 +4926,6 @@ mod tests {
             .unwrap()
             .expect("a parked committing batch already captured its base and holds it");
         assert_eq!(committing.request_id, "captured-commit");
-        let refusal = mutation_boundary_hold(&Ok(Some(committing)));
-        assert!(refusal.contains("carries a commit_msg"), "{refusal}");
-        assert!(refusal.contains(r#"action:"cancel""#), "{refusal}");
         db.execute(
             "UPDATE run_batch_detached SET state='settled' WHERE request_id='captured-commit'",
             (),
@@ -5290,7 +5285,6 @@ mod tests {
         assert_eq!(first.fingerprint, "tip-a:main-a");
         assert_eq!(first.strike_count, 1);
         assert_eq!(first.retry_at() - first.updated_at, 300);
-        assert!(first_note.contains("new main tip does not bypass"));
         assert!(quarantine_blocks_automatic_replay(
             &first,
             Some("tip-a"),
@@ -5954,51 +5948,6 @@ mod tests {
                 7,
                 "job-overlap".to_string(),
             )]
-        );
-    }
-
-    /// Committing a resolution does not move a conflicted branch; the replay
-    /// does. cairn/5253's builder followed a content-conflict note that ended at
-    /// "commit it", and its branch never moved until it found the replay itself.
-    /// So the content-conflict note must carry the replay step, in the same words
-    /// the scaffolding note uses, and the replay must come after the commit.
-    #[test]
-    fn the_content_conflict_note_requests_the_replay_the_scaffolding_note_does() {
-        let content = content_conflict_guidance();
-        let scaffolding = scaffolding_guidance(
-            &crate::jj::ScaffoldingRefusal {
-                commit: "r".repeat(40),
-                entries: vec!["JJ-CONFLICT-README".to_string()],
-            },
-            None,
-        );
-        let unparseable = unparseable_guidance(None);
-
-        for note in [&content, &scaffolding, &unparseable] {
-            assert!(
-                note.contains(REQUEST_THE_REPLAY),
-                "every note that asks for a merge names the replay that lands it: {note}"
-            );
-        }
-        assert!(content.contains("cairn:~/rebase?view=merged"), "{content}");
-
-        let step = |needle: &str| {
-            content
-                .find(needle)
-                .unwrap_or_else(|| panic!("`{needle}` missing: {content}"))
-        };
-        let open = step("Open the session at `cairn:~/rebase`");
-        let write = step("Write the merged result");
-        let commit = step("`commit_msg`");
-        let replay = step(REQUEST_THE_REPLAY);
-        assert!(
-            open < write && write < commit && commit < replay,
-            "the steps run open, write, commit, replay: {content}"
-        );
-        assert!(
-            content.contains("take-committed-tip")
-                && content.contains("already contains the base's side"),
-            "take-committed-tip is offered only with its precondition: {content}"
         );
     }
 

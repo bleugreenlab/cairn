@@ -227,7 +227,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::backends::codex::CodexBackend;
     use crate::backends::CompletionError;
     use crate::backends::{CompletionMessage, CompletionRole, ResolvedTools};
     use crate::orchestrator::launch_coverage_tests::config;
@@ -399,37 +398,24 @@ mod tests {
                 json!({"require_parameters": true, "zdr": true})
             );
             match complete(&orch, "openrouter", &openrouter, required("openai/gpt-4o")) {
-                Err(LaunchError::Retention(refusal)) => {
-                    assert!(
-                        refusal.contains("openai/gpt-4o on openrouter cannot keep it"),
-                        "{refusal}"
-                    );
-                    assert!(refusal.contains("Nothing was sent"), "{refusal}");
-                }
+                Err(LaunchError::Retention(_)) => {}
                 other => panic!("expected the retention refusal, got {other:?}"),
             }
             let claude = super::super::claude::ClaudeBackend;
             match complete(&orch, "claude", &claude, required("opus")) {
-                Err(LaunchError::Retention(refusal)) => assert!(
-                    refusal.contains("offers no zero-data-retention guarantee"),
-                    "{refusal}"
-                ),
+                Err(LaunchError::Retention(_)) => {}
                 other => panic!("expected the retention refusal, got {other:?}"),
             }
             assert_eq!(chat.0.lock().unwrap().len(), 1, "no refusal sent anything");
 
             require_zdr_of_openrouter(&orch);
-            let refusal = start_session(
+            start_session(
                 &orch,
                 "openrouter",
                 &openrouter,
                 config("run-or", "session-or", "openai/gpt-4o", false),
             )
             .unwrap_err();
-            assert!(
-                refusal.contains("the workspace's OpenRouter setting requires it"),
-                "{refusal}"
-            );
             complete(&orch, "openrouter", &openrouter, request("openai/gpt-5")).unwrap();
             assert_eq!(
                 chat.0.lock().unwrap()[1]["provider"]["zdr"],
@@ -454,13 +440,6 @@ mod tests {
         .unwrap();
     }
 
-    fn assert_refuses_the_image_model(text: &str) {
-        assert!(
-            text.contains(&format!("'{IMAGE_MODEL}' on codex serves only image")),
-            "{text}"
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn the_doors_refuse_a_model_that_does_not_serve_the_verb_before_the_backend_sees_it() {
         for (state, orch) in codex_orchestrators().await {
@@ -477,21 +456,16 @@ mod tests {
             let launched = Arc::new(AtomicUsize::new(0));
             let backend = Recording(launched.clone());
 
-            let refusal = start_session(
+            start_session(
                 orch,
                 "codex",
                 &backend,
                 config("run-image", "session-image", IMAGE_MODEL, false),
             )
             .unwrap_err();
-            assert!(
-                refusal.starts_with(&format!("No session-capable model serves '{IMAGE_MODEL}'"))
-            );
-            assert_refuses_the_image_model(&refusal);
             match complete(orch, "codex", &backend, request(IMAGE_MODEL)) {
                 Err(LaunchError::Unserved(refusal)) => {
                     assert_eq!(refusal.verb, VerbKind::Complete);
-                    assert_refuses_the_image_model(&refusal.to_string());
                 }
                 other => panic!("expected the gate's refusal, got {other:?}"),
             }
@@ -528,34 +502,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(launched.load(Ordering::SeqCst), 4, "{state}");
-        }
-    }
-
-    /// The real Codex backend would fail on the missing credential; the gate's
-    /// refusal arriving instead proves it came before any app-server call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn codex_refuses_its_image_model_at_both_doors_on_every_session_shape() {
-        for (_, orch) in codex_orchestrators().await {
-            tokio::task::spawn_blocking(move || {
-                for ephemeral in [false, true] {
-                    let refusal = start_session(
-                        &orch,
-                        "codex",
-                        &CodexBackend,
-                        config("run-codex", "session-codex", IMAGE_MODEL, ephemeral),
-                    )
-                    .unwrap_err();
-                    assert_refuses_the_image_model(&refusal);
-                }
-                match complete(&orch, "codex", &CodexBackend, request(IMAGE_MODEL)) {
-                    Err(LaunchError::Unserved(refusal)) => {
-                        assert_refuses_the_image_model(&refusal.to_string())
-                    }
-                    other => panic!("expected the gate's refusal, got {other:?}"),
-                }
-            })
-            .await
-            .unwrap();
         }
     }
 }

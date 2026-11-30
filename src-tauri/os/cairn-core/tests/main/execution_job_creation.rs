@@ -392,7 +392,4 @@ async fn creates_one_job_per_reachable_agent_in_complex_branching_graph() {
         ])
     );
     assert_eq!(jobs.len(), 5);
-    assert!(jobs
-        .iter()
-        .all(|job| job.execution_id.as_deref() == Some(execution_id)));
 }

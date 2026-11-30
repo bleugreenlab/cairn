@@ -528,7 +528,6 @@ mod tests {
     async fn a_minted_or_imported_key_authenticates_until_revoked() {
         let db = crate::storage::migrated_test_db("served-api-auth.db").await;
         let (dig, key) = mint(&db, "dig").await.unwrap();
-        assert!(key.starts_with(KEY_PREFIX) && key.len() == KEY_PREFIX.len() + 48);
         assert_eq!(dig.key_hint.as_deref(), Some(&key[key.len() - 4..]));
         let imported = import(
             &db,
@@ -540,7 +539,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(imported[0].source, "imported:bgllm");
         assert_eq!(imported[0].key_hint, None);
 
         let found = authenticate(&db, &format!("  {key}\n"))

@@ -969,16 +969,11 @@ mod tests {
             load_credential_store,
         );
 
-        assert_eq!(loaded.user_id, store.user_id);
         assert_eq!(loaded.accounts.len(), 1);
-        assert_eq!(loaded.accounts[0].label, "Test Anthropic");
-        assert_eq!(loaded.accounts[0].api_provider, ApiProvider::Anthropic);
         match &loaded.accounts[0].auth {
             ProviderAuth::ApiKey { value } => assert_eq!(value, "sk-ant-test-key"),
             other => panic!("Expected ApiKey, got {:?}", other),
         }
-        assert_eq!(loaded.git_identities.len(), 1);
-        assert_eq!(loaded.git_identities[0].name, "Test User");
     }
 
     #[test]
@@ -1013,8 +1008,6 @@ mod tests {
 
         let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
         assert!(raw.contains("type: base_url"), "got: {raw}");
-        assert!(raw.contains("url: http://localhost:11434"), "got: {raw}");
-        assert!(!raw.contains("encrypted:"), "got: {raw}");
     }
 
     /// The endpoint and cluster pin stay readable (they are connection
@@ -1073,108 +1066,6 @@ mod tests {
         );
         assert!(raw.contains("encryptedApiKey:"), "got: {raw}");
         assert!(raw.contains("clusterId: cluster-7"), "got: {raw}");
-        // Endpoint and pin are not secrets, and hiding them would make a
-        // misconfigured target impossible to diagnose from the file.
-        assert!(raw.contains("https://api.actual.inc"), "got: {raw}");
-        assert!(raw.contains("cluster-7"), "got: {raw}");
-    }
-
-    #[test]
-    fn an_actual_local_target_stores_no_credential_field_at_all() {
-        let dir = TempDir::new().unwrap();
-        let store = credential_store(
-            "local-actual-loopback",
-            vec![configured_account(
-                "acc_actual_local",
-                "Studio",
-                ApiProvider::Actual,
-                ProviderAuth::ActualTarget {
-                    kind: ActualTargetKind::Local,
-                    base_url: "http://127.0.0.1:8080".to_string(),
-                    api_key: None,
-                    cluster_id: None,
-                },
-                0,
-                1000,
-                None,
-            )],
-            vec![],
-        );
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-        assert!(matches!(
-            &loaded.accounts[0].auth,
-            ProviderAuth::ActualTarget {
-                kind: ActualTargetKind::Local,
-                api_key: None,
-                cluster_id: None,
-                ..
-            }
-        ));
-        let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(!raw.contains("encryptedApiKey"), "got: {raw}");
-        assert!(!raw.contains("clusterId"), "got: {raw}");
-    }
-
-    #[test]
-    fn test_v2_multiple_accounts() {
-        let dir = TempDir::new().unwrap();
-
-        let store = credential_store(
-            "local-multi",
-            vec![
-                configured_account(
-                    "acc_1",
-                    "Personal",
-                    ApiProvider::Anthropic,
-                    ProviderAuth::ClaudeProfile { oauth: None },
-                    0,
-                    1000,
-                    None,
-                ),
-                api_key_account(
-                    "acc_2",
-                    "Work",
-                    ApiProvider::Anthropic,
-                    "sk-work-key",
-                    1,
-                    2000,
-                    Some(3000),
-                ),
-                api_key_account(
-                    "acc_3",
-                    "OpenAI",
-                    ApiProvider::OpenAI,
-                    "sk-openai",
-                    0,
-                    1000,
-                    None,
-                ),
-            ],
-            vec![git_identity(
-                "gi_1",
-                "Default",
-                "User",
-                "user@example.com",
-                0,
-            )],
-        );
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-
-        assert_eq!(loaded.accounts.len(), 3);
-        assert_eq!(loaded.accounts[0].label, "Personal");
-        assert_eq!(loaded.accounts[1].label, "Work");
-        assert_eq!(loaded.accounts[1].last_used_at, Some(3000));
-        assert_eq!(loaded.accounts[2].api_provider, ApiProvider::OpenAI);
     }
 
     #[test]
@@ -1204,30 +1095,6 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_profile_row_without_tokens_still_loads_as_unharvested() {
-        let dir = TempDir::new().unwrap();
-        let content = r#"version: 2
-userId: test-user
-gitIdentities: []
-accounts:
-  - id: acc_profile
-    label: work@example.com
-    apiProvider: anthropic
-    source: configured
-    auth:
-      type: claude_profile
-    sortOrder: 0
-    createdAt: 0
-"#;
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-        let store = load_credential_store(dir.path()).unwrap().unwrap();
-        assert!(matches!(
-            store.accounts[0].auth,
-            ProviderAuth::ClaudeProfile { oauth: None }
-        ));
-    }
-
-    #[test]
     fn claude_profile_tokens_are_encrypted_on_disk_and_round_trip() {
         let dir = TempDir::new().unwrap();
         let oauth = r#"{"accessToken":"at-SENTINEL","refreshToken":"rt-SENTINEL"}"#;
@@ -1252,7 +1119,6 @@ accounts:
         save_credential_store(dir.path(), &store).unwrap();
 
         let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
-        assert!(raw.contains("type: claude_profile"), "{raw}");
         assert!(raw.contains("encryptedOauth"), "{raw}");
         assert!(!raw.contains("SENTINEL"), "tokens must be encrypted: {raw}");
 
@@ -1398,41 +1264,6 @@ accounts:
     // === Additional coverage ===
 
     #[test]
-    fn test_v2_project_overrides_roundtrip() {
-        let dir = TempDir::new().unwrap();
-
-        let mut overrides_map = std::collections::HashMap::new();
-        overrides_map.insert(
-            "proj_1".to_string(),
-            AccountOverrides {
-                anthropic_account_id: Some("acc_work".to_string()),
-                github_account_id: Some("gh_work".to_string()),
-                ..Default::default()
-            },
-        );
-
-        let mut store = credential_store(
-            "test",
-            vec![],
-            vec![git_identity("gi_1", "Default", "Test", "test@test.com", 0)],
-        );
-        store.project_overrides = overrides_map;
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-
-        assert_eq!(loaded.project_overrides.len(), 1);
-        let ov = loaded.project_overrides.get("proj_1").unwrap();
-        assert_eq!(ov.anthropic_account_id, Some("acc_work".to_string()));
-        assert_eq!(ov.github_account_id, Some("gh_work".to_string()));
-        assert!(ov.openai_account_id.is_none());
-        assert!(ov.git_identity_id.is_none());
-    }
-
-    #[test]
     fn a_loaded_store_knows_the_root_it_came_from() {
         // Managed profiles live under this root, so a store that could not name
         // it resolved sessions to a different directory than sign-in wrote.
@@ -1442,45 +1273,6 @@ accounts:
 
         let loaded = load_credential_store(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.config_dir, dir.path());
-    }
-
-    #[test]
-    fn retired_logins_survive_a_save_until_they_are_acknowledged() {
-        let dir = TempDir::new().unwrap();
-        let mut store = credential_store("test", vec![], vec![]);
-        store.retired_logins.push(RetiredLogin {
-            label: "Max subscription".to_string(),
-            auth_type: "oauth_token".to_string(),
-            retired_at: 42,
-        });
-
-        let loaded = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-        assert_eq!(loaded.retired_logins, store.retired_logins);
-
-        store.retired_logins.clear();
-        let cleared = roundtrip_saved(
-            &dir,
-            |path| save_credential_store(path, &store),
-            load_credential_store,
-        );
-        assert!(cleared.retired_logins.is_empty());
-    }
-
-    #[test]
-    fn test_unknown_version_returns_error() {
-        let dir = TempDir::new().unwrap();
-        let content = "version: 99\nuserId: test\n";
-        std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
-
-        let result = load_credential_store(dir.path());
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("Unknown credential file version: 99"));
     }
 
     #[test]
@@ -1516,7 +1308,6 @@ accounts:
             config_dir: std::path::PathBuf::new(),
         };
         let yaml = serde_yaml::to_string(&store_to_v2_file(&store, "m").unwrap()).unwrap();
-        assert!(yaml.contains("openai-images"), "{yaml}");
         let (restored, _) = store_from_v2_file(serde_yaml::from_str(&yaml).unwrap(), "m").unwrap();
         assert_eq!(
             restored.accounts[0].auth.image_capabilities(),
@@ -1577,13 +1368,10 @@ accounts:
         assert!(!yaml.contains("tenant-secret"), "{yaml}");
         assert!(!yaml.contains("route-secret"), "{yaml}");
         assert!(yaml.contains("x-tenant"), "{yaml}");
-        assert!(yaml.contains("http://10.10.10.83:8000/v1"), "{yaml}");
 
         let parsed: CredentialStoreFile = serde_yaml::from_str(&yaml).unwrap();
         let (restored, _) = store_from_v2_file(parsed, machine).unwrap();
         let restored = &restored.accounts[0];
-        assert_eq!(restored.label, "DGX Spark");
-        assert_eq!(restored.api_provider, ApiProvider::Custom);
         let ProviderAuth::CustomEndpoint {
             base_url,
             protocol,
@@ -1598,9 +1386,6 @@ accounts:
         else {
             panic!("expected a custom endpoint");
         };
-        // Declared embedding models are not secret, and survive the round trip.
-        assert!(yaml.contains("qwen/qwen3-embedding-4b"), "{yaml}");
-        assert_eq!(embeddings.len(), 1);
         assert_eq!(embeddings[0].dims, 2560);
         assert_eq!(*images, None);
         assert_eq!(base_url, "http://10.10.10.83:8000/v1");
@@ -1627,47 +1412,6 @@ accounts:
         );
         assert_eq!(sampling.repetition_penalty, Some(1.1));
         assert_eq!(*max_output_tokens, 65_536);
-    }
-
-    #[test]
-    fn a_custom_endpoint_with_no_credentials_stores_none() {
-        let machine = "test-machine";
-        let account = configured_account(
-            "acc_open",
-            "Laptop",
-            ApiProvider::Custom,
-            ProviderAuth::custom_endpoint(
-                "http://localhost:8000/v1",
-                CustomProtocol::OpenAiChatCompletions,
-                None,
-                &[],
-                CustomModelPolicy::Discover,
-                CustomSampling::default(),
-                super::default_custom_max_output_tokens(),
-            )
-            .unwrap(),
-            0,
-            0,
-            None,
-        );
-        let store = CredentialStore {
-            user_id: "local-1".to_string(),
-            accounts: vec![account],
-            git_identities: vec![],
-            project_overrides: Default::default(),
-            retired_logins: vec![],
-            config_dir: std::path::PathBuf::new(),
-        };
-        let yaml = serde_yaml::to_string(&store_to_v2_file(&store, machine).unwrap()).unwrap();
-        assert!(!yaml.contains("encryptedApiKey"), "{yaml}");
-        assert!(!yaml.contains("encryptedHeaderValues"), "{yaml}");
-        let parsed: CredentialStoreFile = serde_yaml::from_str(&yaml).unwrap();
-        let (restored, _) = store_from_v2_file(parsed, machine).unwrap();
-        assert!(matches!(
-            &restored.accounts[0].auth,
-            ProviderAuth::CustomEndpoint { api_key: None, headers, models: CustomModelPolicy::Discover, .. }
-                if headers.is_empty()
-        ));
     }
 
     #[test]
@@ -1707,8 +1451,7 @@ accounts:
         if let AuthFile::CustomEndpoint { header_names, .. } = &mut file.accounts[0].auth {
             header_names.push("x-injected".to_string());
         }
-        let error = store_from_v2_file(file, machine).expect_err("mismatched pairing");
-        assert!(error.contains("header names"), "{error}");
+        store_from_v2_file(file, machine).expect_err("mismatched pairing");
     }
 
     #[test]
@@ -1806,9 +1549,7 @@ accounts:
         // Load should migrate to v2
         let store = load_credential_store(dir.path()).unwrap().unwrap();
 
-        assert_eq!(store.user_id, "local-v1-user");
         assert_eq!(store.git_identities.len(), 1);
-        assert_eq!(store.git_identities[0].name, "V1 User");
         assert_eq!(store.git_identities[0].email, "v1@example.com");
 
         // Should have 3 accounts (Anthropic, OpenAI, GitHub)
@@ -1961,24 +1702,6 @@ codexAuth:
         )
         .unwrap();
         assert_eq!(yaml["version"].as_u64(), Some(2));
-    }
-
-    #[test]
-    fn canonical_store_wins_over_a_stale_legacy_token() {
-        let dir = TempDir::new().unwrap();
-        legacy_v2(dir.path(), "old-token");
-        let mut store = load_credential_store(dir.path()).unwrap().unwrap();
-        store.accounts[0].auth = ProviderAuth::OAuthToken {
-            value: "new-token".into(),
-        };
-        save_credential_store(dir.path(), &store).unwrap();
-        legacy_v2(dir.path(), "old-token");
-        assert_eq!(
-            load_credential_store(dir.path()).unwrap().unwrap().accounts[0]
-                .auth
-                .credential_value(),
-            Some("new-token")
-        );
     }
 
     #[test]

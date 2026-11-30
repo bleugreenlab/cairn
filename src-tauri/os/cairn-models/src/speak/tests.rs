@@ -454,7 +454,6 @@ fn never_more_than_two_requests_are_in_flight() {
     let segments: Vec<u32> = audio.iter().map(|(segment, _)| *segment).collect();
     assert_eq!(segments, vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
     assert_eq!(log.clip_inputs().len(), 5);
-    assert!(log.max_live.load(Ordering::SeqCst) <= 2);
     assert_eq!(
         log.max_live.load(Ordering::SeqCst),
         2,

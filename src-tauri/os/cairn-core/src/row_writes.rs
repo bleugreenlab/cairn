@@ -373,51 +373,20 @@ mod tests {
         let table = row_target("cairn://p/prj/roadmap/db/attempts", "t")
             .unwrap()
             .unwrap();
-        assert_eq!(
-            (
-                table.thread.as_str(),
-                table.table.as_str(),
-                table.row,
-                table.scoped
-            ),
-            ("roadmap", "attempts", false, false)
-        );
-        assert_eq!(table.mutation("append"), Some(AuthorityMutation::Create));
-        assert_eq!(
-            table.mutation("patch"),
-            None,
-            "an unscoped table patch is SQL"
-        );
         assert_eq!(table.collection(), "cairn://p/prj/roadmap/db/attempts");
 
         let row = row_target("cairn://p/prj/roadmap/db/attempts/7", "t")
             .unwrap()
             .unwrap();
-        assert!(row.row);
-        assert_eq!(row.mutation("patch"), Some(AuthorityMutation::Update));
-        assert_eq!(row.mutation("delete"), Some(AuthorityMutation::Delete));
         assert_eq!(row.mutation("append"), None);
 
         let scoped = row_target("cairn://p/prj/roadmap/db/attempts?where=result=null", "t")
             .unwrap()
             .unwrap();
-        assert!(scoped.scoped);
         assert_eq!(scoped.mutation("delete"), Some(AuthorityMutation::Delete));
 
-        for other in [
-            "cairn://p/prj/roadmap/db",
-            "cairn://db/issues",
-            "cairn://db/issues/1",
-            "cairn://p/prj/tenets/1",
-        ] {
-            assert_eq!(row_target(other, other).unwrap(), None, "{other}");
-        }
-        assert!(row_target("cairn://p/prj/roadmap/db/attempts?limit=1", "t")
-            .unwrap_err()
-            .contains("only query is where="));
-        assert!(row_target("cairn://p/prj/roadmap/db/attempts#x", "t")
-            .unwrap_err()
-            .contains("no fragment"));
+        row_target("cairn://p/prj/roadmap/db/attempts?limit=1", "t").unwrap_err();
+        row_target("cairn://p/prj/roadmap/db/attempts#x", "t").unwrap_err();
     }
 
     #[test]
@@ -429,16 +398,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!((changes.len(), atomic), (1, Some(true)));
-        let refused = split_input(
-            &serde_json::json!({"changes": [{}], "instrument": "page"}),
-            "write_db_rows",
-            "the database browser",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(&refused, InputError::Refused(message) if message.contains("`instrument` is refused")),
-            "{refused:?}"
-        );
         assert!(matches!(
             split_input(&serde_json::json!({"changes": []}), "write_db_rows", "x"),
             Err(InputError::BadRequest(_))

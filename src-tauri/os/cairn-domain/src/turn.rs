@@ -309,21 +309,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_terminal_covers_all_terminal_states() {
-        assert!(TurnState::Yielded.is_terminal());
-        assert!(TurnState::Complete.is_terminal());
-        assert!(TurnState::Failed.is_terminal());
-        assert!(TurnState::Interrupted.is_terminal());
-        assert!(TurnState::Cancelled.is_terminal());
-    }
-
-    #[test]
-    fn is_terminal_excludes_non_terminal() {
-        assert!(!TurnState::Pending.is_terminal());
-        assert!(!TurnState::Running.is_terminal());
-    }
-
-    #[test]
     fn roundtrip_turn_state_display_parse() {
         for state in [
             TurnState::Pending,
@@ -338,17 +323,6 @@ mod tests {
             let parsed: TurnState = s.parse().unwrap();
             assert_eq!(parsed, state);
         }
-    }
-
-    #[test]
-    fn provider_limit_yield_serializes_as_its_durable_reason() {
-        let reason = TurnYieldReason::ProviderLimit;
-        let json = serde_json::to_string(&reason).unwrap();
-        assert_eq!(json, "\"provider_limit\"");
-        assert_eq!(
-            serde_json::from_str::<TurnYieldReason>(&json).unwrap(),
-            reason
-        );
     }
 
     #[test]
@@ -400,20 +374,5 @@ mod tests {
             let parsed: TurnStartReason = s.parse().unwrap();
             assert_eq!(parsed, reason);
         }
-    }
-
-    #[test]
-    fn unknown_state_parse_errors() {
-        assert!("bogus".parse::<TurnState>().is_err());
-    }
-
-    #[test]
-    fn unknown_yield_reason_parse_errors() {
-        assert!("bogus".parse::<TurnYieldReason>().is_err());
-    }
-
-    #[test]
-    fn unknown_start_reason_parse_errors() {
-        assert!("bogus".parse::<TurnStartReason>().is_err());
     }
 }

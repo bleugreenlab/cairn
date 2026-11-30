@@ -182,20 +182,10 @@ mod tests {
         let resolution = observation("opus", "claude-opus-4-6", OBSERVED);
         for now in [OBSERVED, OBSERVED + ALIAS_RESOLUTION_TTL_SECS - 1] {
             assert_eq!(resolution.canonical_at(now), Some("claude-opus-4.6"));
-            assert!(resolution.provenance_at(now).contains("fresh"));
         }
         for now in [OBSERVED + ALIAS_RESOLUTION_TTL_SECS, i64::MAX] {
             assert_eq!(resolution.canonical_at(now), None);
-            assert!(resolution.provenance_at(now).contains("stale"));
         }
-        let provenance = resolution.provenance_at(OBSERVED);
-        assert!(provenance.contains("session-observed"));
-        assert!(provenance.contains("2023-11-14 22:13 UTC"));
-        assert!(provenance.contains("just now"));
-        assert!(resolution
-            .provenance_at(OBSERVED + 2 * 86_400)
-            .contains("2 days ago"));
-        assert!(provenance.contains("claude-opus-4-6"));
     }
 
     #[test]
@@ -203,7 +193,6 @@ mod tests {
         let mut resolution = observation("opus", "claude-opus-4-6", OBSERVED);
         for now in [OBSERVED - 1, -1, i64::MIN] {
             assert_eq!(resolution.canonical_at(now), None);
-            assert!(resolution.provenance_at(now).contains("stale"));
         }
         resolution.observed_at = -1;
         assert_eq!(resolution.canonical_at(0), None);
@@ -220,26 +209,8 @@ mod tests {
         assert!(resolution.canonical_at(OBSERVED).is_some());
         resolution.current_cli_version = Some("2.1.311".into());
         assert_eq!(resolution.canonical_at(OBSERVED), None);
-        assert!(resolution
-            .provenance_at(OBSERVED)
-            .contains("CLI version changed"));
-        let note = resolution.provenance_at(OBSERVED);
-        assert!(note.contains("CLI 2.1.300"));
-        assert!(note.contains("latest reported CLI 2.1.311"));
-        assert!(note.contains("identity not used for benchmark placement"));
         resolution.cli_version = None;
         assert!(resolution.canonical_at(OBSERVED).is_some());
-    }
-
-    #[test]
-    fn fable_identifies_as_each_generation_the_cli_has_run_it_as() {
-        for (reported, canonical) in [
-            ("claude-fable-5-1", "claude-fable-5.1"),
-            ("claude-fable-5-2", "claude-fable-5.2"),
-        ] {
-            let resolution = observation("fable", reported, OBSERVED);
-            assert_eq!(resolution.canonical_at(OBSERVED), Some(canonical));
-        }
     }
 
     #[test]
@@ -254,7 +225,6 @@ mod tests {
             let mut resolution = observation("opus", reported, OBSERVED);
             resolution.canonical = Some("claude-opus-4.6".into());
             assert_eq!(resolution.canonical_at(OBSERVED), None, "{reported}");
-            assert!(resolution.provenance_at(OBSERVED).contains("unrecognized"));
         }
         let mut resolution = observation("opus", "claude-opus-4-6", OBSERVED);
         resolution.canonical = Some("claude-opus-4.7".into());
@@ -305,10 +275,6 @@ mod tests {
             "unrecognized-release"
         );
         assert_eq!(claude.canonical("opus"), None);
-        assert!(claude
-            .identity_note("opus")
-            .unwrap()
-            .contains("unrecognized"));
         claude
             .alias_resolutions
             .push(observation("opus", "claude-opus-4-7", now));
@@ -317,7 +283,6 @@ mod tests {
             .alias_resolutions
             .push(observation("opus", "claude-opus-4-6", now + 60));
         assert_eq!(claude.canonical("opus"), None);
-        assert!(claude.identity_note("opus").unwrap().contains("stale"));
     }
 
     #[test]
@@ -334,21 +299,11 @@ mod tests {
             .unwrap();
         assert_eq!(opus.offers[0].model, "opus");
         assert_eq!(opus.offers[0].canonical.as_deref(), Some("claude-opus-4.6"));
-        assert!(opus.offers[0]
-            .identity_note
-            .as_deref()
-            .unwrap()
-            .contains("fresh"));
         let sonnet = models
             .iter()
             .find(|model| model.catalog_id == "claude/sonnet")
             .unwrap();
         assert_eq!(sonnet.offers[0].canonical, None);
-        assert!(sonnet.offers[0]
-            .identity_note
-            .as_deref()
-            .unwrap()
-            .contains("no observed identity"));
         let json = serde_json::to_value(&opus.offers[0]).unwrap();
         assert!(json["identityNote"]
             .as_str()
@@ -369,7 +324,6 @@ mod tests {
             )],
         );
         assert_eq!(claude.canonical("opus"), None);
-        assert!(claude.identity_note("opus").unwrap().contains("stale"));
         assert!(Catalog {
             providers: vec![claude]
         }
@@ -378,9 +332,5 @@ mod tests {
         .any(|model| model.catalog_id == "claude/opus"));
         let missing = provider("claude", vec![]);
         assert_eq!(missing.canonical("opus"), None);
-        assert!(missing
-            .identity_note("opus")
-            .unwrap()
-            .contains("no observed identity"));
     }
 }

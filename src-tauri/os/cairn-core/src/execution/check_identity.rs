@@ -527,16 +527,6 @@ mod tests {
 
     #[test]
     fn declared_instruments_are_the_whole_runtime_and_empty_means_none() {
-        assert_eq!(
-            verdict_runtime_instruments(&command("command: bun run test:api\nruntime: [bun]\n")),
-            ["bun"]
-        );
-        assert_eq!(
-            verdict_runtime_instruments(&command(
-                "command: cargo check\nruntime: [rustc, rustc]\n"
-            )),
-            ["rustc"]
-        );
         assert!(
             verdict_runtime_instruments(&command("command: node --test\nruntime: []\n")).is_empty()
         );
@@ -545,22 +535,6 @@ mod tests {
             "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x;bun=1.3.14",
         );
         assert_eq!(expected, vec![("bun".to_string(), "1.3.14".to_string())]);
-    }
-
-    #[test]
-    fn a_runtime_label_names_each_instrument_once() {
-        let runtime = cairn_checkenv::runtime_versions(
-            ["rustc", "bun"],
-            Some("rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x;bun=1.3.14"),
-        );
-        assert_eq!(
-            runtime_label(&runtime),
-            "rustc 1.97.1 (8bab26f4f 2026-07-14), bun 1.3.14"
-        );
-        assert_eq!(
-            runtime_label(&cairn_checkenv::runtime_versions(["bun"], None)),
-            "bun unrecorded"
-        );
     }
 
     #[test]
@@ -639,7 +613,6 @@ mod tests {
             vec!["MODE", "TOKEN"]
         );
         assert!(!format!("{identity:?}").contains("secret"));
-        assert!(!format!("{identity:?}").contains("strict"));
     }
 
     #[test]

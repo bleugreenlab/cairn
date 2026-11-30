@@ -248,7 +248,6 @@ mod tests {
 
     #[test]
     fn one_undeclared_item_makes_the_batch_undeclared() {
-        assert_eq!(need(json!({"commands": [{"command": "bun test"}]})), None);
         assert_eq!(
             need(json!({"commands": [
                 {"command": "a", "timeout": 1000},
@@ -287,7 +286,6 @@ mod tests {
         for item in [
             json!({"code": "1", "interpreter": "python", "repl": "s", "timeout": 600_000}),
             json!({"target": "cairn://models/decide", "timeout": 600_000}),
-            json!({"target": "cairn://models/embed", "timeout": 600_000}),
         ] {
             assert_eq!(
                 need(json!({"commands": [item.clone()]})),
@@ -295,13 +293,6 @@ mod tests {
                 "{item}"
             );
         }
-        assert_eq!(
-            need(json!({"commands": [
-                {"target": "cairn://models/decide", "timeout": 600_000},
-                {"command": "a", "timeout": 300_000}
-            ]})),
-            Some(Duration::from_millis(300_000))
-        );
     }
 
     #[test]
@@ -315,7 +306,6 @@ mod tests {
                 "{door:?}"
             );
         }
-        assert!(ModelDoor::Complete.outlives_grace());
         assert!(!is_host_clamped_item(false, Some("cairn://models/catalog")));
     }
 

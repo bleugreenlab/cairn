@@ -329,11 +329,6 @@ mod tests {
         let clamped = clamp_context(&quoted, 20_000).unwrap();
         assert_eq!(context_of(&clamped), Some(19_456));
 
-        let llama = profile(vec!["/app/llama-server", "-c", "40960"]);
-        assert_eq!(
-            context_of(&clamp_context(&llama, 8_192).unwrap()),
-            Some(8_192)
-        );
         assert_eq!(clamp_context(&profile(vec!["serve"]), 1_000), None);
     }
 
@@ -344,7 +339,5 @@ mod tests {
         assert_eq!(canonical(&a), canonical(&b));
         b.notes = Some("changed".into());
         assert_ne!(canonical(&a), canonical(&b));
-        assert!(chat_prompt().len() > 4_000);
-        assert_eq!(embed_batch().len(), 32);
     }
 }

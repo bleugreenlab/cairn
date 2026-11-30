@@ -13,14 +13,6 @@ pub struct ManualCheckCacheContext {
     pub(super) entry: Option<crate::execution::cache::CheckResultCacheEntry>,
 }
 
-impl ManualCheckCacheContext {
-    pub fn require_cacheable(&self) -> Result<(), String> {
-        self.cacheable.then_some(()).ok_or_else(|| {
-            "the run coordinate cannot be stored as sealed-tree evidence".to_string()
-        })
-    }
-}
-
 pub(super) const UNCACHED_RETRY_PREFIX: &str = "export CAIRN_BUILD_SERVICE_UNFIT=1\n";
 
 pub(super) fn uncached_retry_command(command: &str) -> String {

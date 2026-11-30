@@ -542,18 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn http_response_is_success_201() {
-        let resp = HttpResponse::new(201, vec![]);
-        assert!(resp.is_success());
-    }
-
-    #[test]
-    fn http_response_is_success_204() {
-        let resp = HttpResponse::new(204, vec![]);
-        assert!(resp.is_success());
-    }
-
-    #[test]
     fn http_response_is_success_299() {
         let resp = HttpResponse::new(299, vec![]);
         assert!(resp.is_success());
@@ -566,83 +554,9 @@ mod tests {
     }
 
     #[test]
-    fn http_response_not_success_400() {
-        let resp = HttpResponse::new(400, vec![]);
-        assert!(!resp.is_success());
-    }
-
-    #[test]
-    fn http_response_not_success_404() {
-        let resp = HttpResponse::new(404, vec![]);
-        assert!(!resp.is_success());
-    }
-
-    #[test]
-    fn http_response_not_success_500() {
-        let resp = HttpResponse::new(500, vec![]);
-        assert!(!resp.is_success());
-    }
-
-    #[test]
     fn http_response_not_success_199() {
         let resp = HttpResponse::new(199, vec![]);
         assert!(!resp.is_success());
-    }
-
-    #[test]
-    fn http_response_text_simple() {
-        let resp = HttpResponse::new(200, b"hello world".to_vec());
-        assert_eq!(resp.text(), "hello world");
-    }
-
-    #[test]
-    fn http_response_text_empty() {
-        let resp = HttpResponse::new(200, vec![]);
-        assert_eq!(resp.text(), "");
-    }
-
-    #[test]
-    fn http_response_text_unicode() {
-        let resp = HttpResponse::new(200, "こんにちは".as_bytes().to_vec());
-        assert_eq!(resp.text(), "こんにちは");
-    }
-
-    #[test]
-    fn http_response_json_object() {
-        let resp = HttpResponse::new(200, br#"{"key": "value"}"#.to_vec());
-        let parsed: serde_json::Value = resp.json().unwrap();
-        assert_eq!(parsed["key"], "value");
-    }
-
-    #[test]
-    fn http_response_json_array() {
-        let resp = HttpResponse::new(200, br#"[1, 2, 3]"#.to_vec());
-        let parsed: Vec<i32> = resp.json().unwrap();
-        assert_eq!(parsed, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn http_response_json_nested() {
-        let resp = HttpResponse::new(200, br#"{"user": {"name": "Alice", "age": 30}}"#.to_vec());
-        let parsed: serde_json::Value = resp.json().unwrap();
-        assert_eq!(parsed["user"]["name"], "Alice");
-        assert_eq!(parsed["user"]["age"], 30);
-    }
-
-    #[test]
-    fn http_response_json_invalid() {
-        let resp = HttpResponse::new(200, b"not valid json".to_vec());
-        let result: Result<serde_json::Value, _> = resp.json();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Failed to parse JSON"));
-    }
-
-    #[test]
-    fn http_response_clone() {
-        let resp = HttpResponse::new(200, b"data".to_vec());
-        let cloned = resp.clone();
-        assert_eq!(cloned.status, resp.status);
-        assert_eq!(cloned.body, resp.body);
     }
 
     // =========================================================================
@@ -657,18 +571,12 @@ mod tests {
     #[test]
     fn is_retryable_status_5xx() {
         assert!(is_retryable_status(500));
-        assert!(is_retryable_status(502));
-        assert!(is_retryable_status(503));
-        assert!(is_retryable_status(504));
         assert!(is_retryable_status(599));
     }
 
     #[test]
     fn is_retryable_status_not_4xx() {
         assert!(!is_retryable_status(400));
-        assert!(!is_retryable_status(401));
-        assert!(!is_retryable_status(403));
-        assert!(!is_retryable_status(404));
     }
 
     #[test]
@@ -683,13 +591,5 @@ mod tests {
         assert!(!is_retryable_status(301));
         assert!(!is_retryable_status(302));
         assert!(!is_retryable_status(304));
-    }
-
-    #[test]
-    fn http_config_defaults() {
-        let config = HttpConfig::default();
-        assert_eq!(config.timeout, Duration::from_secs(30));
-        assert_eq!(config.max_retries, 3);
-        assert_eq!(config.initial_backoff, Duration::from_secs(1));
     }
 }

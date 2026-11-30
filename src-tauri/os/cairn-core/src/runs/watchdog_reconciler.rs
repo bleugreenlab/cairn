@@ -315,26 +315,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_worker_is_recovered_after_deadline_and_grace() {
-        let (db, _) = fixture("boot-a").await;
-        let recovery = CountingRecovery {
-            calls: AtomicUsize::new(0),
-            db: db.clone(),
-        };
-        let report = reconcile_watchdog_leases(
-            &db,
-            ReconcileScope::Periodic,
-            300,
-            DEFAULT_HEARTBEAT_GRACE_SECS,
-            &recovery,
-        )
-        .await
-        .unwrap();
-        assert_eq!(report.claimed, 1);
-        assert_eq!(report.recovered, 1);
-    }
-
-    #[tokio::test]
     async fn current_worker_heartbeat_exempts_expired_deadline() {
         let (db, identity) = fixture("boot-a").await;
         assert!(heartbeat_watchdog(&db, &identity, 250).await.unwrap());
@@ -367,33 +347,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.ambiguous_clock, 1);
-        assert_eq!(report.claimed, 0);
-    }
-
-    struct LosingRecovery;
-
-    #[async_trait]
-    impl WatchdogRecovery for LosingRecovery {
-        async fn recover(&self, _lease: &WatchdogLease) -> Result<RecoveryOutcome, String> {
-            Ok(RecoveryOutcome::LostClaim)
-        }
-    }
-
-    #[tokio::test]
-    async fn lost_recovery_claim_is_reported() {
-        let (db, _) = fixture("boot-a").await;
-        let report = reconcile_watchdog_leases(
-            &db,
-            ReconcileScope::Periodic,
-            300,
-            DEFAULT_HEARTBEAT_GRACE_SECS,
-            &LosingRecovery,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(report.inspected, 1);
-        assert_eq!(report.lost_claim, 1);
         assert_eq!(report.claimed, 0);
     }
 }

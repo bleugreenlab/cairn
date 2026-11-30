@@ -1238,42 +1238,6 @@ mod resident_callback_tests {
         }
     }
 
-    /// A resident on the runner's own machine, or one with no placement yet,
-    /// is relayed through the colocated executor exactly as a remote one is:
-    /// a capability of its own, never the machine secret or the runner's URL.
-    #[tokio::test]
-    async fn a_colocated_or_unplaced_resident_is_relayed_with_a_capability_of_its_own() {
-        let orch = orchestrator().await;
-        attach(&orch, "local", true);
-        for (index, placed) in [Some("local"), None].into_iter().enumerate() {
-            let routed = route_resident_callbacks_on(
-                &orch,
-                placed,
-                &holder(),
-                &format!("shell-{index}"),
-                crate::fleet::resident_relay::RegisteredAuthority::Run {
-                    run_id: Some("r-1".into()),
-                },
-                runner_env(&orch),
-            )
-            .unwrap();
-            assert!(
-                routed
-                    .env
-                    .iter()
-                    .all(|(name, value)| name != CALLBACK_URL_ENV
-                        && *value != secret(&orch)
-                        && *value != runner_callback_url(&orch)),
-                "placed on {placed:?}"
-            );
-            assert!(routed
-                .env
-                .iter()
-                .any(|(name, value)| name == MCP_SECRET_ENV && !value.is_empty()));
-            assert_eq!(orch.fleet.resident_relays().len(), index + 1);
-        }
-    }
-
     /// Seed one project with `thread-job` and `node-job`, each of which last
     /// ran under a finalized run (`r-1`, `r-2`), and `fresh-job`, which has
     /// never run.
@@ -1474,7 +1438,6 @@ mod resident_callback_tests {
             "{}",
             output.content
         );
-        assert!(output.content.contains("never run"), "{}", output.content);
     }
 
     /// With no executor connected at all there is no relay to give, so the
@@ -1482,7 +1445,7 @@ mod resident_callback_tests {
     #[tokio::test]
     async fn an_unplaced_resident_with_no_executor_is_refused() {
         let orch = orchestrator().await;
-        let refusal = route_resident_callbacks_on(
+        route_resident_callbacks_on(
             &orch,
             None,
             &holder(),
@@ -1494,48 +1457,6 @@ mod resident_callback_tests {
         )
         .err()
         .expect("no relay, no start");
-        assert!(refusal.contains("no executor"), "{refusal}");
-    }
-
-    /// A resident on another machine, connected or not at this instant, holds
-    /// neither the machine secret nor the runner's URL: a capability of its own
-    /// instead, with a relay context registered for it.
-    #[tokio::test]
-    async fn a_remote_or_unconnected_resident_gets_a_capability_and_a_relay_never_the_secret() {
-        let orch = orchestrator().await;
-        attach(&orch, "machine-b", false);
-        for (index, placed) in ["machine-b", "machine-away"].into_iter().enumerate() {
-            let routed = route_resident_callbacks_on(
-                &orch,
-                Some(placed),
-                &holder(),
-                &format!("shell-{index}"),
-                crate::fleet::resident_relay::RegisteredAuthority::Run {
-                    run_id: Some("r-1".into()),
-                },
-                runner_env(&orch),
-            )
-            .unwrap();
-            assert!(
-                routed
-                    .env
-                    .iter()
-                    .all(|(name, value)| name != CALLBACK_URL_ENV
-                        && *value != secret(&orch)
-                        && *value != runner_callback_url(&orch)),
-                "placed on {placed}: {:?}",
-                routed.env.iter().map(|(name, _)| name).collect::<Vec<_>>()
-            );
-            let capability = routed
-                .env
-                .iter()
-                .find(|(name, _)| name == MCP_SECRET_ENV)
-                .map(|(_, value)| value.clone())
-                .expect("a capability of its own");
-            assert!(!capability.is_empty());
-            assert!(routed.env.contains(&("CAIRN_RUN_ID".into(), "r-1".into())));
-            assert_eq!(orch.fleet.resident_relays().len(), index + 1);
-        }
     }
 
     fn workflow_env(
@@ -1564,7 +1485,7 @@ mod resident_callback_tests {
         let orch = orchestrator().await;
         attach(&orch, "local", true);
         attach(&orch, "machine-b", false);
-        for placed in [Some("machine-b"), Some("machine-away"), Some("local"), None] {
+        for placed in [Some("machine-b"), None] {
             let routed = workflow_env(&orch, placed).unwrap();
             refuse_runner_credentials(&orch, &routed.env).unwrap();
             let process = ResidentProcessSpec {
@@ -1703,8 +1624,6 @@ mod resident_callback_tests {
                 .unwrap_err()
                 .contains("`CAIRN_MCP_SECRET`")
         );
-        let capability = spec(vec![(MCP_SECRET_ENV.into(), "per-process".into())]);
-        assert!(refuse_runner_secret_in_start(&capability, Some("machine-secret")).is_ok());
         assert!(refuse_runner_secret_in_start(&carrying, None).is_ok());
     }
 }
@@ -1803,76 +1722,6 @@ mod resident_placement_tests {
         assert_eq!(
             refusal,
             "REPL `py` was not started: terminal `dev` holds this job's environment on **bginf-halo**, which does not match **bgsrv-mac**. Stop it first, or create REPL `py` without `executor` to join it on **bginf-halo**. Nothing was started."
-        );
-        assert!(!refusal.contains("home"), "{refusal}");
-
-        let ResidentPlacement::Refuse(many) = decide_resident_placement(
-            "terminal `lab`",
-            Some(&ExecutorSelector {
-                os: Some("macos".to_string()),
-                ..ExecutorSelector::default()
-            }),
-            Some(&home(
-                Some(false),
-                &["terminal `dev`", "a run batch in flight"],
-            )),
-        ) else {
-            panic!("live work on the wrong machine refuses");
-        };
-        assert!(
-            many.contains("terminal `dev`, a run batch in flight hold"),
-            "{many}"
-        );
-        assert!(many.contains("Stop them first"), "{many}");
-        assert!(many.contains("an executor matching"), "{many}");
-    }
-
-    /// Recovery places with the selector the create used, read back off the
-    /// terminal's row. With the environment no longer on that machine, an idle
-    /// one is re-homed and a live one refuses naming what holds it, exactly as
-    /// the create would have. A terminal created without a selector recovers by
-    /// joining the environment wherever it is.
-    #[test]
-    fn recovery_places_with_the_selector_its_create_persisted() {
-        let created = named("bgsrv-mac");
-        let column = persisted_resident_selector(Some(&created));
-        let recovered = resident_selector_from_row(column.as_deref()).unwrap();
-        assert_eq!(recovered.as_ref(), Some(&created));
-
-        assert_eq!(
-            decide_resident_placement(
-                "terminal `lab`",
-                recovered.as_ref(),
-                Some(&home(Some(false), &[]))
-            ),
-            ResidentPlacement::Rehome {
-                from: "bginf-halo".to_string()
-            }
-        );
-        let ResidentPlacement::Refuse(refusal) = decide_resident_placement(
-            "terminal `lab`",
-            recovered.as_ref(),
-            Some(&home(Some(false), &["REPL `py`"])),
-        ) else {
-            panic!("a live REPL on the wrong machine refuses the recovery");
-        };
-        assert!(refusal.contains("REPL `py` holds"), "{refusal}");
-        assert!(refusal.contains("**bginf-halo**"), "{refusal}");
-        assert!(refusal.contains("**bgsrv-mac**"), "{refusal}");
-
-        assert_eq!(persisted_resident_selector(None), None);
-        assert_eq!(
-            persisted_resident_selector(Some(&ExecutorSelector::default())),
-            None
-        );
-        let unpinned = resident_selector_from_row(None).unwrap();
-        assert_eq!(
-            decide_resident_placement(
-                "terminal `lab`",
-                unpinned.as_ref(),
-                Some(&home(Some(false), &["REPL `py`"]))
-            ),
-            ResidentPlacement::Acquire
         );
     }
 

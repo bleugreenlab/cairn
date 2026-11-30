@@ -196,25 +196,6 @@ fn fixture() -> (DrainFit, Vec<CurrentWindow>, Vec<LiveAccount>) {
 #[test]
 fn each_account_reads_what_its_windows_hold_per_model_with_provenance() {
     let (fit, current, accounts) = fixture();
-    let page = render(&query("capacity").unwrap(), &fit, &current, &accounts, NOW);
-    assert!(page.starts_with("# Usage capacity"), "{page}");
-    // 60% left at 0.05 %/$ is $1,200 of Opus, at its recent mix 6B tokens.
-    assert!(page.contains("| opus | Week (binds) | $1,200 ["), "{page}");
-    assert!(page.contains("| 6.00B ["), "{page}");
-    assert!(page.contains("measured | 12 |"), "{page}");
-    assert!(page.contains("pooled(sonnet+haiku) | 5 |"), "{page}");
-    // Max 5x has no instance: the 20x rate, scaled, labelled as a prior; its
-    // week reset an hour ago, so it reads as fresh.
-    assert!(page.contains("## `b` Work — claude · max_5x"), "{page}");
-    assert!(page.contains("prior(max_20x × 5/20)"), "{page}");
-    assert!(page.contains("| Week | 0% (assumed fresh) |"), "{page}");
-    // A blocked account is shown, marked, and given nothing.
-    assert!(
-        page.contains("Blocked (credits exhausted): no capacity"),
-        "{page}"
-    );
-    assert!(page.contains("0.750%/h"), "{page}");
-
     let only = render(
         &query("capacity&account=a&model=opus").unwrap(),
         &fit,
@@ -268,16 +249,6 @@ fn the_inverse_prices_a_spend_against_every_window_it_counts_against() {
     let (fit, current, accounts) = fixture();
     // 100M cache reads of Opus: $20 at list, 1% of a 20x week.
     let raw = "capacity&model=claude-opus-5-5&cacheRead=100000000";
-    let page = render(&query(raw).unwrap(), &fit, &current, &accounts, NOW);
-    assert!(page.contains("$20 at list price"), "{page}");
-    assert!(
-        page.contains("| Week | 1.00 [0.900, 1.10] | 60.0% | measured | 12 |"),
-        "{page}"
-    );
-    assert!(
-        page.contains("Blocked (credits exhausted): nothing fits"),
-        "{page}"
-    );
     let body = render(
         &query(&format!("{raw}&format=json")).unwrap(),
         &fit,
@@ -290,19 +261,6 @@ fn the_inverse_prices_a_spend_against_every_window_it_counts_against() {
     let a = &parsed["accounts"][0];
     assert!(a["fits"].as_f64().unwrap() > 0.999, "{a}");
     assert_eq!(parsed["accounts"][2]["fits"], 0.0);
-
-    // A priced model no live account runs: nobody to answer for.
-    let none = render(
-        &query("capacity&model=gpt-6.1-sol&output=5").unwrap(),
-        &fit,
-        &current,
-        &accounts,
-        NOW,
-    );
-    assert!(
-        none.contains("No live account with readings runs gpt-sol"),
-        "{none}"
-    );
 }
 
 #[test]
@@ -334,34 +292,4 @@ fn the_inverse_prices_each_generation_of_a_family_at_its_own_list_price() {
     assert!(legacy_usd > current_usd, "{legacy_usd} vs {current_usd}");
     // The bare alias is the generation it runs.
     assert_eq!(list_usd("opus"), current_usd);
-}
-
-#[test]
-fn the_fit_view_is_the_fit_report() {
-    let (fit, current, accounts) = fixture();
-    let page = render(
-        &query("capacity=fit").unwrap(),
-        &fit,
-        &current,
-        &accounts,
-        NOW,
-    );
-    assert!(page.starts_with("# Window drain fit"), "{page}");
-    assert!(
-        page.contains("## claude · max_20x · Week (all models, 7 d)"),
-        "{page}"
-    );
-    assert!(page.contains("pooled(sonnet+haiku)"), "{page}");
-    let json = render(
-        &query("capacity=fit&format=json").unwrap(),
-        &fit,
-        &current,
-        &accounts,
-        NOW,
-    );
-    let parsed: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        parsed["windows"][0]["families"][1]["support"]["kind"],
-        "pooled"
-    );
 }

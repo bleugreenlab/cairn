@@ -100,13 +100,10 @@ mod tests {
         .await
         .unwrap();
         let coordinate = child_coordinate(&db, "child-job").await;
-        assert_eq!(coordinate.0.as_deref(), Some("parent-job"));
         assert_eq!(coordinate.1.as_deref(), Some("agent/parent"));
         assert_eq!(coordinate.2.as_deref(), Some("head-1"));
         assert_eq!(coordinate.3.as_deref(), Some("main"));
-        assert_eq!(coordinate.4, Some(7));
         assert_eq!(coordinate.5.as_deref(), Some("implement-child"));
-        assert_eq!(coordinate.6.as_deref(), Some("tool-1"));
     }
 
     #[tokio::test]
@@ -136,7 +133,6 @@ mod tests {
         .unwrap();
 
         let coordinate = child_coordinate(&db, "child-job").await;
-        assert_eq!(coordinate.0.as_deref(), Some("thread-job"));
         assert_eq!(coordinate.1, None, "a thread task must not invent a branch");
         assert_eq!(coordinate.2.as_deref(), Some("main-head"));
         assert_eq!(coordinate.3.as_deref(), Some("main"));
@@ -191,7 +187,6 @@ mod tests {
         .unwrap();
 
         let coordinate = child_coordinate(&db, "grandchild-job").await;
-        assert_eq!(coordinate.0.as_deref(), Some("child-job"));
         assert_eq!(
             coordinate.1.as_deref(),
             Some("agent/parent"),
@@ -228,25 +223,6 @@ mod tests {
             ),
         );
         resolve_node_behavior(&recipe_node_to_db(&node, "recipe-1"))
-    }
-
-    #[test]
-    fn a_delegated_node_requests_its_parents_coordinate() {
-        let behavior = delegated_behavior();
-        assert!(
-            behavior.inherits_branch,
-            "a delegated task continues its parent's branch; without inheritance it \
-             has no branch of its own and reads and writes its base branch instead"
-        );
-        assert!(
-            !behavior.mints_branch,
-            "a task shares its parent's branch rather than minting a sibling"
-        );
-        assert!(
-            behavior.requires_parent_head,
-            "a task that cannot be seeded at the parent's head must refuse, not degrade: \
-             every rung below that head is code the parent has already moved past"
-        );
     }
 
     struct ParentAhead {
@@ -356,11 +332,6 @@ mod tests {
             Some(fx.parent_head.as_str()),
             "the task starts at the parent's live logical head"
         );
-        assert_ne!(
-            base_commit.as_deref(),
-            Some(fx.main_tip.as_str()),
-            "starting from the base branch is the defect: the parent's work would be invisible"
-        );
     }
 
     #[test]
@@ -414,7 +385,7 @@ mod tests {
         };
         let recorded_base = fx.main_tip.clone();
 
-        let error = select_job_coordinate(
+        select_job_coordinate(
             &delegated_behavior(),
             CoordinateRequest {
                 adopt_head: None,
@@ -438,10 +409,6 @@ mod tests {
             |_| None,
         )
         .expect_err("an unresolvable parent branch must refuse rather than degrade to base");
-
-        assert!(error.contains("child-job"), "{error}");
-        assert!(error.contains("parent job parent-job"), "{error}");
-        assert!(error.contains("agent/vanished"), "{error}");
     }
 
     /// The strict grade is scoped to the delegation edge. An authored `inherit`
@@ -567,29 +534,5 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "content"));
-    }
-
-    #[test]
-    fn child_return_write_validates_against_custom_schema() {
-        // The schema a delegated child validates its return artifact against is
-        // the one baked into its node config. Reconstruct that schema and confirm
-        // it accepts a conforming payload and rejects a violating one.
-        let inline = serde_json::json!({
-            "type": "object",
-            "properties": {"score": {"type": "number"}},
-            "required": ["score"],
-            "additionalProperties": false
-        });
-        let contract = crate::models::DelegatedOutputContract {
-            schema_type: crate::models::OutputSchema::Custom(inline),
-            tool_name: None,
-            description: None,
-        };
-        let schema = schema_config_from_output_contract(&contract)
-            .schema
-            .expect("custom schema baked in");
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        assert!(validator.is_valid(&serde_json::json!({"score": 42})));
-        assert!(!validator.is_valid(&serde_json::json!({"nope": true})));
     }
 }

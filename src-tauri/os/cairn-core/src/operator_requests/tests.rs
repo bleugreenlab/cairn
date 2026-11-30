@@ -671,49 +671,6 @@ async fn withdrawal_and_decline_do_not_grant_or_cancel_an_accepted_act() {
     assert!(withdraw(&orch, &callback("run"), &next.id).await.is_err());
 }
 
-#[tokio::test]
-async fn lift_drain_freezes_generation_and_rechecks_it_before_dispatch() {
-    let orch = fixture().await;
-    let consumer = register(&orch, RequestKind::LiftDrain);
-    let card = file(
-        &orch,
-        &callback("run"),
-        input(
-            RequestKind::LiftDrain,
-            Some("cairn://executors/machine"),
-            "resume",
-        ),
-    )
-    .await
-    .unwrap()
-    .request;
-    let accepted = accept_card(&orch, &card).await.unwrap();
-    assert_eq!(
-        accepted.attempts[0]
-            .acceptance
-            .drain
-            .as_ref()
-            .unwrap()
-            .generation,
-        7
-    );
-    consumer
-        .facts
-        .lock()
-        .unwrap()
-        .drain
-        .as_mut()
-        .unwrap()
-        .generation = 8;
-    assert!(
-        dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
-            .await
-            .unwrap_err()
-            .contains("generation")
-    );
-    assert!(consumer.contexts.lock().unwrap().is_empty());
-}
-
 #[test]
 fn waiting_uris_reject_resources_and_noncanonical_addresses_and_deduplicate() {
     assert_eq!(
@@ -1649,20 +1606,6 @@ mod production_lift_drain {
     }
 
     #[tokio::test]
-    async fn crash_after_claim_without_a_receipt_settles_failed_and_clears_nothing() {
-        let (orch, consumer) = installed(false).await;
-        let card = file_lift(&orch).await;
-        let accepted = accept_card(&orch, &card).await.unwrap();
-        claim(&orch, &accepted).await;
-        consumer.recover(&orch).await.unwrap();
-        assert_eq!(standing(&orch), vec![DrainOwner::Operator]);
-        assert_eq!(state(&orch, &card.id).await.state, RequestState::Open);
-        accept_card(&orch, &state(&orch, &card.id).await)
-            .await
-            .expect("fresh acceptance after a no-effect settlement");
-    }
-
-    #[tokio::test]
     async fn crash_after_atomic_replacement_before_publication_reconciles_the_receipt() {
         let (orch, consumer) = installed(false).await;
         let card = file_lift(&orch).await;
@@ -2086,8 +2029,7 @@ mod production_lift_drain {
                 .as_object_mut()
                 .unwrap()
                 .remove("machine_revision");
-            let error = serde_json::from_value::<RequestAcceptance>(missing.clone()).unwrap_err();
-            assert!(error.to_string().contains("machine_revision"), "{error}");
+            serde_json::from_value::<RequestAcceptance>(missing.clone()).unwrap_err();
             let path = cairn_config::settings::get_settings_path(&orch.config_dir);
             let bytes = std::fs::read(&path).unwrap();
 

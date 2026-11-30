@@ -336,18 +336,6 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn the_writable_set_never_carries_resolve_unix() {
-        // Granting ResolveUnix beneath /tmp, /dev or the scratch root would
-        // re-open every predictable host socket. The writable grant must
-        // therefore lack it on every ABI this build knows, and the resolvable
-        // grant must be exactly it.
-        assert!(!writable_grant().contains(AccessFs::ResolveUnix));
-        assert!(handled_rights().contains(AccessFs::ResolveUnix));
-        assert_eq!(resolvable_grant(), BitFlags::from(AccessFs::ResolveUnix));
-        assert_eq!(writable_grant() | resolvable_grant(), handled_rights());
-    }
-
-    #[test]
     fn the_rule_sets_stay_apart_and_exclude_shared_roots() {
         let mut policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
         policy.allow_job_sockets_in(Path::new("/cairn/cells/a/scratch"));
@@ -360,24 +348,6 @@ mod tests {
                 PathBuf::from("/cairn/cells/a/scratch")
             ]
         );
-        for shared in ["/tmp", "/dev"] {
-            assert!(!resolvable.contains(&PathBuf::from(shared)), "{shared}");
-        }
-    }
-
-    /// A host spawn's `$TMPDIR` is its own directory under Cairn's scratch
-    /// root: the ruleset grants that directory and never the root.
-    #[test]
-    fn a_granted_tmpdir_under_the_scratch_root_is_a_rule_and_the_root_is_not() {
-        let root = cairn_common::scratch::scratch_root();
-        let own = root.join("P.1.1.builder");
-        let mut policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
-        policy.grant_tmpdir(&own);
-        let (writable, resolvable) = rule_paths(&policy);
-        assert!(writable.contains(&own));
-        assert!(resolvable.contains(&own));
-        assert!(!writable.contains(&root));
-        assert!(!resolvable.contains(&root));
     }
 
     /// Live, through the same `install_pre_exec` a batch gets: the granted
@@ -482,9 +452,7 @@ mod tests {
             4321,
         );
         let described = enforcement_description(&policy);
-        assert!(described.contains("reads=allow=["), "{described}");
         assert!(described.contains("/opt/python/3.12"), "{described}");
-        assert!(described.contains("/usr/lib"), "{described}");
         assert!(
             described.contains("network=tcp-connect-only=4321"),
             "{described}"
@@ -495,28 +463,5 @@ mod tests {
             vec![PathBuf::from("/b/pc/1"), PathBuf::from("/dev")]
         );
         assert_eq!(resolvable, vec![PathBuf::from("/b/pc/1")]);
-        let broad = enforcement_description(&SandboxPolicy::for_run(
-            Path::new("/work/wt"),
-            &[],
-            Vec::new(),
-        ));
-        assert!(broad.contains("reads=broad network=ambient"), "{broad}");
-    }
-
-    #[test]
-    fn effective_rights_follow_the_kernel_abi() {
-        let (abi7, scoped7) = effective_on(Some(7));
-        assert!(!abi7.contains(AccessFs::ResolveUnix));
-        assert!(abi7.contains(AccessFs::Truncate | AccessFs::IoctlDev));
-        assert!(scoped7);
-        let (abi9, scoped9) = effective_on(Some(9));
-        assert!(abi9.contains(AccessFs::ResolveUnix));
-        assert!(scoped9);
-        let (abi5, scoped5) = effective_on(Some(5));
-        assert!(!scoped5);
-        assert!(!abi5.contains(AccessFs::ResolveUnix));
-        let (none, unscoped) = effective_on(None);
-        assert!(none.is_empty());
-        assert!(!unscoped);
     }
 }

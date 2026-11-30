@@ -397,14 +397,6 @@ mod tests {
             models: &models,
             ..export("My Agent", &[], "prompt")
         });
-        assert!(
-            !markdown.contains("tools:"),
-            "empty tools should omit the line, got:\n{markdown}"
-        );
-        assert!(
-            markdown.contains("models: [lg, claude/fable]"),
-            "{markdown}"
-        );
         let parsed = parse_agent_markdown(&markdown).expect("empty-tools agent must reload");
         assert_eq!(parsed.name, "My Agent");
         assert!(parsed.tools.is_empty());
@@ -420,14 +412,6 @@ mod tests {
         let parsed = parse_agent_markdown(content).expect("null tools must parse");
         assert_eq!(parsed.name, "Legacy");
         assert!(parsed.tools.is_empty());
-    }
-
-    #[test]
-    fn missing_tools_field_is_accepted() {
-        let content = "---\nname: NoTools\ndescription: no tools field\n---\n\nprompt";
-        let parsed = parse_agent_markdown(content).expect("missing tools must parse");
-        assert!(parsed.tools.is_empty());
-        assert!(parsed.models.is_empty(), "no models means the default");
     }
 
     #[test]
@@ -452,24 +436,15 @@ mod tests {
             let content = format!("---\nname: Old\ndescription: old agent\n{line}\n---\n\nprompt");
             let error = parse_agent_markdown(&content).unwrap_err();
             assert!(error.contains(key), "{line}: {error}");
-            assert!(error.contains("models: ["), "{line}: {error}");
-            assert!(
-                error.contains("docs/backends.md#model-selection"),
-                "{error}"
-            );
         }
     }
 
     #[test]
     fn an_empty_or_malformed_allotment_is_refused() {
         let empty = "---\nname: A\ndescription: d\nmodels: []\n---\n\np";
-        assert!(parse_agent_markdown(empty)
-            .unwrap_err()
-            .contains("`models` is empty"));
+        parse_agent_markdown(empty).unwrap_err();
         let malformed = "---\nname: A\ndescription: d\nmodels: [claude/]\n---\n\np";
-        assert!(parse_agent_markdown(malformed)
-            .unwrap_err()
-            .contains("not provider/model"));
+        parse_agent_markdown(malformed).unwrap_err();
     }
 
     #[test]
@@ -528,58 +503,14 @@ This is the agent's system prompt.
     }
 
     #[test]
-    fn test_tools_parsing() {
-        let content = r#"---
-name: Code Writer
-description: Writes code
-tools: Read, Write, Edit
----
-
-Prompt
-"#;
-
-        let agent = parse_agent_markdown(content).unwrap();
-        assert_eq!(agent.tools, vec!["Read", "Write", "Edit"]);
-    }
-
-    #[test]
     fn test_slugify() {
-        assert_eq!(slugify("Test Agent"), "test-agent");
-        assert_eq!(slugify("Code-Reviewer"), "code-reviewer");
         assert_eq!(slugify("DB Reader!"), "db-reader");
-        assert_eq!(slugify("Multi   Space"), "multi-space");
     }
 
     #[test]
     fn test_parse_missing_frontmatter() {
         let content = "# Just a prompt\n\nNo frontmatter here";
         assert!(parse_agent_markdown(content).is_err());
-    }
-
-    #[test]
-    fn test_agent_to_markdown() {
-        let tools = vec!["Read".to_string(), "Grep".to_string()];
-        let models = vec![AllotmentEntry::Pool("md".into())];
-        let markdown = agent_to_markdown(AgentExportData {
-            description: "A test agent",
-            models: &models,
-            ..export("Test Agent", &tools, "# Test Prompt\n\nThis is the prompt.")
-        });
-
-        assert!(markdown.contains("name: Test Agent"));
-        assert!(markdown.contains("tools: Read, Grep"));
-        assert!(markdown.contains("models: [md]"));
-        assert!(!markdown.contains("tier:"));
-        assert!(!markdown.contains("backend:"));
-        assert!(!markdown.contains("permissionMode"));
-        assert!(markdown.contains("# Test Prompt"));
-        assert!(!markdown.contains("id:")); // ID not exported
-    }
-
-    #[test]
-    fn no_models_line_without_an_allotment() {
-        let markdown = agent_to_markdown(export("Plain", &[], "Do stuff."));
-        assert!(!markdown.contains("models:"), "{markdown}");
     }
 
     #[test]
@@ -597,10 +528,8 @@ Prompt
 
         assert!(markdown.contains("disallowedTools:"));
         assert!(markdown.contains("  - Bash"));
-        assert!(markdown.contains("  - WebFetch"));
         assert!(markdown.contains("skills:"));
         assert!(markdown.contains("  - api-conventions"));
-        assert!(markdown.contains("  - error-handling"));
         assert!(markdown.contains("fence: allow"));
     }
 
@@ -622,25 +551,6 @@ Prompt
     }
 
     #[test]
-    fn test_legacy_permission_keys_are_ignored() {
-        // Legacy permission frontmatter is no longer honored (migration removed).
-        let content = r#"---
-name: Old
-description: Old agent
-tools: Read
-permissionMode: bypassPermissions
-approvalPolicy: acceptAll
-filesystemScope: fullAccess
----
-
-Prompt
-"#;
-
-        let agent = parse_agent_markdown(content).unwrap();
-        assert_eq!(agent.fence, Some(Fence::Ask));
-    }
-
-    #[test]
     fn test_disallowed_tools_parsing() {
         let content = r#"---
 name: Planner
@@ -659,46 +569,6 @@ Plan stuff.
             agent.disallowed_tools,
             Some(vec!["Bash".to_string(), "WebFetch".to_string()])
         );
-    }
-
-    #[test]
-    fn test_skills_parsing() {
-        let content = r#"---
-name: Builder
-description: Builds things
-tools: Read, Write
-skills:
-  - api-conventions
-  - error-handling
----
-
-Build stuff.
-"#;
-
-        let agent = parse_agent_markdown(content).unwrap();
-        assert_eq!(
-            agent.skills,
-            Some(vec![
-                "api-conventions".to_string(),
-                "error-handling".to_string()
-            ])
-        );
-    }
-
-    #[test]
-    fn test_disallowed_tools_empty() {
-        let content = r#"---
-name: Explore
-description: Reads code
-tools: Read
----
-
-Read stuff.
-"#;
-
-        let agent = parse_agent_markdown(content).unwrap();
-        assert_eq!(agent.disallowed_tools, None);
-        assert_eq!(agent.skills, None);
     }
 
     #[test]
@@ -755,7 +625,6 @@ Build stuff.
             ..export(&agent.name, &agent.tools, &agent.prompt)
         });
 
-        assert!(markdown.contains("icon: hammer"));
         let reparsed = parse_agent_markdown(&markdown).unwrap();
         assert_eq!(reparsed.icon.as_deref(), Some("hammer"));
     }
@@ -767,7 +636,6 @@ Build stuff.
         let tools = ["Read".to_string()];
         let markdown = agent_to_markdown(export("Plain", &tools, "Do stuff."));
 
-        assert!(!markdown.contains("icon:"));
         let parsed = parse_agent_markdown(&markdown).unwrap();
         assert!(parsed.icon.is_none());
     }

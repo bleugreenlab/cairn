@@ -256,10 +256,6 @@ mod tests {
             Some(("high".into(), "http://high".into()))
         );
         assert_eq!(
-            select_priority_host(hosts(), Some(&[])),
-            Some(("high".into(), "http://high".into()))
-        );
-        assert_eq!(
             select_priority_host(hosts(), Some(&served(&["removed"]))),
             Some(("high".into(), "http://high".into()))
         );

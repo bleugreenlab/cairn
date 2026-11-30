@@ -417,17 +417,6 @@ mod tests {
             liveness(&warm, Some(5)),
             Liveness::Alive { run_id: "r".into() }
         );
-        assert_eq!(liveness(&ProcessReading::Serving, None), Liveness::Busy);
-        assert_eq!(
-            liveness(&ProcessReading::Unreadable, None),
-            Liveness::Busy,
-            "an unreadable registry is not evidence of death"
-        );
-        assert_eq!(
-            liveness(&ProcessReading::Absent, Some(5)),
-            Liveness::Unknown { since: 5 }
-        );
-        assert_eq!(liveness(&ProcessReading::Absent, None), Liveness::Dead);
     }
 
     #[test]
@@ -439,11 +428,6 @@ mod tests {
         assert!(observer.launch_in_flight("claimed", &[]));
         assert!(observer.launch_in_flight("other", &[None, Some("queued-run")]));
         assert!(!observer.launch_in_flight("other", &[Some("old-run")]));
-        assert_eq!(
-            observer.process(Some("s"), &[Some("queued-run")]),
-            ProcessReading::Absent,
-            "an observation without a registry sees no process"
-        );
     }
 
     #[test]

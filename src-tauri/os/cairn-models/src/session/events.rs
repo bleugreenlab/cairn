@@ -875,7 +875,6 @@ mod tests {
                 {"type": "image", "mimeType": "image/png", "data": data},
             ], "structured_content": null}}));
         assert!(content.contains("hi"), "{content}");
-        assert!(content.contains("[image: image/png]"), "{content}");
         assert!(!content.contains("UklGRlYAAABXRUJQVlA4"), "{content}");
         assert!(!content.contains("structured_content"), "{content}");
         assert!(

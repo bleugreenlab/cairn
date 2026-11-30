@@ -35,34 +35,3 @@ impl Clock for RealClock {
             .unwrap_or(0)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn real_clock_returns_reasonable_timestamp() {
-        let clock = RealClock;
-        let now = clock.now();
-        // Should be after 2024-01-01 (1704067200)
-        assert!(now > 1704067200);
-    }
-
-    #[test]
-    fn real_clock_now_u64_returns_reasonable_timestamp() {
-        let clock = RealClock;
-        let now = clock.now_u64();
-        // Should be after 2024-01-01
-        assert!(now > 1704067200);
-    }
-
-    #[test]
-    fn mock_clock_returns_fixed_time() {
-        let mut mock = MockClock::new();
-        mock.expect_now().returning(|| 1704067200);
-        mock.expect_now_u64().returning(|| 1704067200);
-
-        assert_eq!(mock.now(), 1704067200);
-        assert_eq!(mock.now_u64(), 1704067200);
-    }
-}

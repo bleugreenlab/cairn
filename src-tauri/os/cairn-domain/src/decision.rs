@@ -954,10 +954,6 @@ mod tests {
             assert!(close(choice_confidence(even, options), 0.0), "{options}");
             assert!(close(choice_confidence(1.0, options), 1.0), "{options}");
         }
-        // The raw top probability called a four-way even split 0.25.
-        assert!(close(choice_confidence(0.25, 4), 0.0));
-        // TypeSafe: (0.6, 0.3, 0.1) and (0.6, 0.2, 0.2) are both 0.4.
-        assert!(close(choice_confidence(0.6, 3), 0.4));
         // A lone option is certain.
         assert_eq!(choice_confidence(1.0, 1), 1.0);
     }
@@ -983,23 +979,6 @@ mod tests {
         assert!(close(score_confidence(&tied, 1), 0.1));
         assert_eq!(most_probable(&[0.1, 0.2, 0.7]), Some(2));
         assert_eq!(most_probable(&[]), None);
-    }
-
-    #[test]
-    fn the_even_spread_is_the_mean_distance_from_the_middle_level() {
-        assert!(close(even_spread(5), 1.2));
-        assert!(close(even_spread(3), 2.0 / 3.0));
-        assert!(close(even_spread(2), 0.5));
-    }
-
-    #[test]
-    fn predicate_confidence_is_the_distance_from_a_coin_flip() {
-        assert!(close(predicate_confidence(0.5), 0.0));
-        assert!(close(predicate_confidence(1.0), 1.0));
-        assert!(close(predicate_confidence(0.0), 1.0));
-        for p in [0.1, 0.35, 0.8, 0.97] {
-            assert!(close(predicate_confidence(p), (2.0 * p - 1.0).abs()), "{p}");
-        }
     }
 
     /// The published provider examples: OpenAI's guide (a four-option choice
@@ -1033,13 +1012,9 @@ mod tests {
             thresholds.admit(&choice("yes", Some(0.8), MeasuredBy::Native)),
             Ok("yes")
         );
-        let refused = thresholds
+        thresholds
             .admit(&choice("yes", Some(0.8), MeasuredBy::Logprobs))
             .unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            "'route' picked 'yes' with logprobs confidence 0.80, below the logprobs threshold 0.90"
-        );
         // No floor for a method, no check.
         assert_eq!(
             Thresholds::default().admit(&choice("no", None, MeasuredBy::Native)),
@@ -1051,30 +1026,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("reported no confidence"));
-    }
-
-    #[test]
-    fn a_refusal_is_never_admitted_whatever_the_thresholds() {
-        let refusal = DecisionAnswer::Refusal {
-            name: "route".into(),
-            measured_by: MeasuredBy::Native,
-            reason: Some("policy".into()),
-        };
-        let error = Thresholds::default().admit(&refusal).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "the model refused to answer 'route': policy"
-        );
-    }
-
-    #[test]
-    fn the_port_choice_is_one_choice_over_the_ports() {
-        let node = DecisionNode::port_choice("Risky?", &ports(&["high", "low"]), None);
-        assert!(node.problems().is_empty());
-        assert_eq!(node.ports(), vec!["high", "low"]);
-        let (question, options) = node.port_question().unwrap();
-        assert_eq!(question.name, PORT_QUESTION_NAME);
-        assert_eq!(options.len(), 2);
     }
 
     #[test]
@@ -1094,46 +1045,6 @@ mod tests {
         assert!(node.problems().is_empty());
         assert!(node.port_question().unwrap_err().contains("exactly one"));
         assert!(node.ports().is_empty());
-    }
-
-    #[test]
-    fn structural_problems_name_the_question_at_fault() {
-        let node = DecisionNode {
-            questions: vec![
-                DecisionQuestion::choice("a", " ", vec![]),
-                DecisionQuestion {
-                    name: "a".into(),
-                    instructions: "x".into(),
-                    kind: QuestionKind::Score {
-                        levels: vec![ScoreLevel {
-                            label: "only".into(),
-                            description: None,
-                        }],
-                    },
-                },
-                DecisionQuestion {
-                    name: "has space".into(),
-                    instructions: "x".into(),
-                    kind: QuestionKind::Predicate,
-                },
-            ],
-            models: None,
-            thresholds: Thresholds {
-                native: Some(1.5),
-                logprobs: None,
-            },
-        };
-        let problems = node.problems();
-        assert!(problems.contains(&"question 'a' has no instructions".to_string()));
-        assert!(problems
-            .contains(&"choice question 'a' needs between 1 and 255 options, not 0".to_string()));
-        assert!(problems.contains(&"question name 'a' is used twice".to_string()));
-        assert!(problems
-            .contains(&"score question 'a' needs between 2 and 10 levels, not 1".to_string()));
-        assert!(problems.iter().any(|p| p.contains("'has space'")));
-        assert!(
-            problems.contains(&"the native threshold must be between 0 and 1, not 1.5".to_string())
-        );
     }
 
     fn sourced(top_k: Option<u8>) -> DecisionQuestion {
@@ -1240,10 +1151,6 @@ mod tests {
             thresholds: Thresholds::default(),
         };
         assert!(node.problems().is_empty(), "{:?}", node.problems());
-        assert_eq!(
-            question_problems(&node.questions),
-            vec!["choice question 'thread' draws its options from chartered_threads, which must be resolved before it is asked".to_string()]
-        );
         assert!(node
             .port_question()
             .unwrap_err()

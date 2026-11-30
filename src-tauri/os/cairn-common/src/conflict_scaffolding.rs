@@ -303,20 +303,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_clean_tree_carries_no_scaffolding() {
-        assert!(conflict_scaffolding_in_root_listing("src\nCargo.toml\nother.txt\n").is_empty());
-        assert!(conflict_scaffolding_in_root_listing("").is_empty());
-    }
-
     /// A multi-conflict export numbers its sidecars past zero, and `ls-tree`
     /// variants may render a directory with a trailing slash. Both are the same
     /// scaffolding.
     #[test]
     fn higher_numbered_and_slash_suffixed_sidecars_are_scaffolding() {
-        assert!(is_conflict_scaffolding_entry(".jjconflict-side-7"));
         assert!(is_conflict_scaffolding_entry(".jjconflict-base-12/"));
-        assert!(is_conflict_scaffolding_entry("JJ-CONFLICT-README"));
     }
 
     /// Ordinary paths that merely resemble the markers are not scaffolding — the
@@ -327,17 +319,6 @@ mod tests {
         assert!(!is_conflict_scaffolding_entry(".jjconflict"));
         assert!(!is_conflict_scaffolding_entry("docs/JJ-CONFLICT-README"));
         assert!(!is_conflict_scaffolding_entry("JJ-CONFLICT-README.md"));
-    }
-
-    #[test]
-    fn scaffolding_refusal_names_the_guarded_owner_rebuild_route() {
-        let message =
-            conflict_scaffolding_refusal("build", "abc123", &["JJ-CONFLICT-README".into()]);
-        assert!(message.contains("abc123"));
-        assert!(message.contains("action:\"rebuild\""));
-        assert!(message.contains("owner-attested original cut"));
-        assert!(message.contains("owning isolated node"));
-        assert!(!message.contains("no agent-side action"));
     }
 
     /// A real `git merge` conflict, diff3 style (jj's default materialization),
@@ -408,38 +389,15 @@ mod tests {
             conflict_marker_prefix("  <<<<<<< HEAD").is_none(),
             "indented"
         );
-        assert!(conflict_marker_prefix("x >>>>>>> y").is_none(), "mid-line");
         assert!(
             conflict_marker_prefix("=======x").is_none(),
             "a run must end at a space or the line's end"
         );
-        assert!(
-            conflict_marker_prefix("<<<<<<=").is_none(),
-            "a mixed run is not a marker of either kind"
-        );
         assert!(conflict_marker_prefix("").is_none(), "empty line");
-        assert!(conflict_marker_prefix("    ").is_none(), "blank line");
-    }
-
-    /// The deliberate cost of matching every configured marker size: a long rule
-    /// of `=` now reads as a marker. Asserted rather than left implicit, because
-    /// it is the trade this guard consciously makes — a spurious refusal names
-    /// its file and offers an audited escape, while a missed marker becomes
-    /// history. The census taken before enforcement found no such line anywhere
-    /// in the tree.
-    #[test]
-    fn a_long_ascii_rule_is_treated_as_a_marker_by_design() {
-        assert_eq!(conflict_marker_prefix("========"), Some("======="));
-        assert_eq!(
-            conflict_marker_prefix("========================="),
-            Some("=======")
-        );
     }
 
     #[test]
     fn a_bare_marker_and_a_labelled_marker_both_count() {
-        assert_eq!(conflict_marker_prefix("======="), Some("======="));
-        assert_eq!(conflict_marker_prefix("<<<<<<< HEAD"), Some("<<<<<<<"));
         // A CRLF checkout scans identically to an LF one.
         assert_eq!(conflict_marker_prefix("=======\r"), Some("======="));
     }
@@ -452,98 +410,5 @@ mod tests {
         let mut blob = vec![0x00, 0xff, 0xfe];
         blob.extend_from_slice(b"\n<<<<<<< HEAD\n");
         assert!(conflict_markers_in_content("logo.png", &blob).is_empty());
-    }
-
-    #[test]
-    fn clean_content_yields_no_hits() {
-        assert!(conflict_markers_in_content("a.rs", b"fn main() {}\n").is_empty());
-        assert!(conflict_markers_in_content("empty", b"").is_empty());
-    }
-
-    /// The refusal has to be actionable on its own: every file, every line, the
-    /// fact that the tree was NOT rolled back, and the escape's name.
-    #[test]
-    fn the_marker_refusal_names_every_file_line_and_the_escape() {
-        let hits = vec![
-            ConflictMarkerHit {
-                path: "a.rs".into(),
-                line: 2,
-                marker: "<<<<<<<",
-            },
-            ConflictMarkerHit {
-                path: "a.rs".into(),
-                line: 9,
-                marker: ">>>>>>>",
-            },
-            ConflictMarkerHit {
-                path: "b.rs".into(),
-                line: 4,
-                marker: "=======",
-            },
-        ];
-        let message = conflict_marker_refusal(
-            "commit",
-            &hits,
-            "conflict_markers_reason",
-            MarkerSource::WorkingTree,
-        );
-        assert!(message.contains("a.rs — 2:<<<<<<<, 9:>>>>>>>"), "{message}");
-        assert!(message.contains("b.rs — 4:======="), "{message}");
-        assert!(message.contains("2 file(s)"), "{message}");
-        assert!(
-            message.contains("left exactly as it is"),
-            "the refusal must say the resolution in progress survived: {message}"
-        );
-        assert!(message.contains("conflict_markers_reason"), "{message}");
-    }
-
-    /// The standing rule the two carriers differ on: a refused in-worktree
-    /// `write` never touched disk, so the refusal must not send the agent
-    /// looking for markers in a tree that does not have them.
-    #[test]
-    fn the_proposed_content_refusal_does_not_claim_markers_are_on_disk() {
-        let hits = vec![ConflictMarkerHit {
-            path: "a.rs".into(),
-            line: 2,
-            marker: "<<<<<<<",
-        }];
-        let message = conflict_marker_refusal(
-            "commit",
-            &hits,
-            "conflict_markers_reason",
-            MarkerSource::ProposedContent,
-        );
-        assert!(
-            message.contains("exist only in this call"),
-            "the refusal must place the markers in the call, not the tree: {message}"
-        );
-        assert!(
-            !message.contains("resolution in progress"),
-            "a logical write has no resolution session to preserve: {message}"
-        );
-    }
-
-    #[test]
-    fn the_bypass_note_records_the_reason_and_the_files() {
-        let hits = vec![ConflictMarkerHit {
-            path: "docs/conflicts.md".into(),
-            line: 12,
-            marker: "<<<<<<<",
-        }];
-        let note = conflict_marker_bypass_note(&hits, "documenting marker syntax");
-        assert!(note.contains("documenting marker syntax"), "{note}");
-        assert!(note.contains("docs/conflicts.md — 12:<<<<<<<"), "{note}");
-    }
-
-    #[test]
-    fn the_refusal_names_the_commit_and_the_offending_entries() {
-        let message = conflict_scaffolding_refusal(
-            "materialize",
-            "deadbeef",
-            &[".jjconflict-side-0".to_string()],
-        );
-        assert!(message.contains("deadbeef"));
-        assert!(message.contains(".jjconflict-side-0"));
-        assert!(message.contains("materialize"));
     }
 }

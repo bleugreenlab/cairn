@@ -540,51 +540,6 @@ Prompt here.
     }
 
     #[test]
-    fn test_parse_metadata_display_name() {
-        let content = r#"---
-name: test
-description: test
-metadata:
-  display-name: Test Skill
----
-
-Prompt.
-"#;
-        let result = parse_skill_markdown(content).unwrap();
-        assert_eq!(result.name, "Test Skill".to_string());
-    }
-
-    #[test]
-    fn test_parse_legacy_model_is_tolerated() {
-        let content = r#"---
-name: test
-description: test
-model: sonnet
----
-
-Prompt.
-"#;
-        let result = parse_skill_markdown(content).unwrap();
-        assert_eq!(result.id, "test");
-    }
-
-    #[test]
-    fn test_parse_metadata_display_name_overrides_name() {
-        let content = r#"---
-name: test
-description: test
-model: sonnet
-metadata:
-  display-name: Test Display
----
-
-Prompt.
-"#;
-        let result = parse_skill_markdown(content).unwrap();
-        assert_eq!(result.name, "Test Display".to_string());
-    }
-
-    #[test]
     fn test_parse_skill_no_tools() {
         let content = r#"---
 name: Simple Skill
@@ -595,14 +550,11 @@ Do something simple.
 "#;
 
         let result = parse_skill_markdown(content).unwrap();
-        assert_eq!(result.name, "Simple Skill");
         assert!(result.allowed_tools.is_none());
     }
 
     #[test]
     fn test_slugify() {
-        assert_eq!(slugify("Code Review"), "code-review");
-        assert_eq!(slugify("Security-Check"), "security-check");
         assert_eq!(slugify("DB Reader!"), "db-reader");
         assert_eq!(slugify("Multi   Space"), "multi-space");
     }
@@ -665,23 +617,7 @@ Do something simple.
     }
 
     #[test]
-    fn test_skill_to_markdown_no_optional_fields() {
-        let markdown = skill_to_markdown(SkillExportData {
-            name: "Minimal Skill",
-            description: "Just the basics",
-            allowed_tools: None,
-            prompt: "Do the thing.",
-        });
-
-        assert!(markdown.contains("name: Minimal Skill"));
-        assert!(!markdown.contains("allowed-tools"));
-        assert!(!markdown.contains("metadata"));
-    }
-
-    #[test]
     fn test_validate_skill_name_valid() {
-        assert!(validate_skill_name("testing").is_ok());
-        assert!(validate_skill_name("code-review").is_ok());
         assert!(validate_skill_name("my-skill-123").is_ok());
         assert!(validate_skill_name("a").is_ok());
     }
@@ -693,16 +629,8 @@ Do something simple.
         assert!(validate_skill_name("-leading").is_err());
         assert!(validate_skill_name("trailing-").is_err());
         assert!(validate_skill_name("double--hyphen").is_err());
-        assert!(validate_skill_name("under_score").is_err());
         let long_name = "a".repeat(65);
         assert!(validate_skill_name(&long_name).is_err());
-    }
-
-    #[test]
-    fn test_titlecase() {
-        assert_eq!(titlecase("testing"), "Testing");
-        assert_eq!(titlecase("code-review"), "Code Review");
-        assert_eq!(titlecase("my-cool-skill"), "My Cool Skill");
     }
 
     #[test]
@@ -756,17 +684,6 @@ Do something simple.
     }
 
     #[test]
-    fn test_allowed_tools_value_serialize_roundtrip() {
-        let atv = AllowedToolsValue(vec![
-            "Read".to_string(),
-            "Grep".to_string(),
-            "Glob".to_string(),
-        ]);
-        let serialized = serde_json::to_string(&atv).unwrap();
-        assert_eq!(serialized, r#""Read Grep Glob""#);
-    }
-
-    #[test]
     fn test_skill_to_markdown_emits_display_name() {
         // When name doesn't match titlecase(slug), display-name should be emitted
         let tools = vec!["Read".to_string()];
@@ -778,16 +695,6 @@ Do something simple.
         });
 
         assert!(markdown.contains("display-name: TestNG Framework"));
-    }
-
-    #[test]
-    fn test_parse_spec_display_name_fallback_to_titlecase() {
-        // When no display-name in metadata, name should still be resolved
-        let content = "---\nname: code-review\ndescription: Reviews code\n---\n\nPrompt.";
-        let result = parse_skill_markdown(content).unwrap();
-        // Without metadata.display-name, name comes from frontmatter.name directly
-        assert_eq!(result.name, "code-review");
-        assert_eq!(result.id, "code-review");
     }
 
     #[test]

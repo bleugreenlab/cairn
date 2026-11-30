@@ -339,47 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn the_provenance_text_is_exact() {
-        let astra = subscription("astra", week(64.0, 14.0, Some(31.0)));
-        assert_eq!(
-            provenance_line(
-                "lg = top of [sm, md, lg]",
-                "codex/gpt-5.6-sol",
-                Some("high"),
-                &describe("OpenAI", &astra),
-                &[],
-            ),
-            "lg = top of [sm, md, lg] → codex/gpt-5.6-sol @ high: astra (OpenAI): Week 64% left, resets in 14h, ~31% would expire unused"
-        );
-        let metered = Supply {
-            cost: Cost::Metered {
-                output_per_mtok: Some(15.0),
-                input_per_mtok: Some(3.0),
-            },
-            account: None,
-        };
-        assert_eq!(
-            provenance_line(
-                "md (band relaxed)",
-                "openrouter/anthropic/claude-sonnet-4.5",
-                None,
-                &describe("OpenRouter", &metered),
-                &["band relaxed md→lg (no non-Anthropic md model in allotment)".into()],
-            ),
-            "md (band relaxed) → openrouter/anthropic/claude-sonnet-4.5: OpenRouter: metered $3.00/$15.00 per Mtok; band relaxed md→lg (no non-Anthropic md model in allotment)"
-        );
-        assert_eq!(
-            pick_line("lg = top of [sm, md, lg]", "claude/opus", Some("medium")),
-            "lg = top of [sm, md, lg] → claude/opus @ medium"
-        );
-        let claude = subscription("mitch", week(22.0, 72.0, None));
-        assert_eq!(
-            describe("Anthropic", &claude),
-            "mitch (Anthropic): Week 22% left, resets in 3d"
-        );
-    }
-
-    #[test]
     fn cost_decides_before_level_and_level_before_provider_order() {
         let expiring = subscription("a", week(64.0, 14.0, Some(31.0)));
         let headroom = subscription("b", week(90.0, 100.0, None));

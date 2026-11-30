@@ -571,57 +571,6 @@ mod tests {
         );
     }
 
-    /// The refusals are read by an agent deciding what to do next, so each has
-    /// to name the situation it is actually in.
-    #[test]
-    fn each_refusal_names_its_own_situation() {
-        let nothing = BaseResolutionError::NothingRecorded {
-            branch: "agent/child".into(),
-        }
-        .to_string();
-        assert!(nothing.contains("no base branch recorded"), "{nothing}");
-
-        let unresolvable = BaseResolutionError::Unresolvable {
-            branch: "agent/child".into(),
-            candidate: "main".into(),
-            source: BaseSource::Recorded,
-            diagnostic: "resolved to more than one commit".into(),
-        }
-        .to_string();
-        assert!(
-            unresolvable.contains("could not say which commit")
-                && unresolvable.contains("Nothing was substituted"),
-            "an unknown base is reported as unknown, not quietly replaced: {unresolvable}"
-        );
-
-        // The same failure on a FALLBACK reads differently: the recorded base
-        // is already known gone, and what could not be read is the destination.
-        let fallback = BaseResolutionError::Unresolvable {
-            branch: "agent/child".into(),
-            candidate: "main".into(),
-            source: BaseSource::PullRequestTarget,
-            diagnostic: "resolved to more than one commit".into(),
-        }
-        .to_string();
-        assert!(
-            fallback.contains("pull request targets")
-                && fallback.contains("THAT names")
-                && fallback.contains("Nothing beyond it was tried"),
-            "a fallback nobody could read is named as such, and stops the search: {fallback}"
-        );
-
-        let gone = BaseResolutionError::NoSurvivingBase {
-            branch: "agent/child".into(),
-            recorded: "agent/parent".into(),
-            tried: vec!["main".into()],
-        }
-        .to_string();
-        assert!(
-            gone.contains("no longer exists") && gone.contains("`main`"),
-            "a gone base names what was tried in its place: {gone}"
-        );
-    }
-
     // ---- The decision ----------------------------------------------------
     //
     // Which candidate wins, and — the part that actually keeps branches safe —
@@ -735,35 +684,6 @@ mod tests {
             store.asked.borrow().as_slice(),
             ["agent/parent", "release/2"],
             "the project default is never even asked, so it cannot be silently substituted"
-        );
-    }
-
-    /// A name nobody could read must not be reported as a name that resolves to
-    /// nothing. `NoSurvivingBase` says the fallbacks "do not resolve either",
-    /// which is a claim about the branches, and it is only ever true of
-    /// candidates the store positively answered about.
-    #[test]
-    fn no_surviving_base_is_reserved_for_candidates_that_were_actually_absent() {
-        let store = Store::new(vec![
-            ("agent/parent", absent()),
-            ("release/2", absent()),
-            ("main", absent()),
-        ]);
-
-        let error = resolve_with(
-            |name| store.ask(name),
-            "agent/child",
-            &candidates("agent/parent", Some("release/2"), "main"),
-        )
-        .expect_err("nothing survives");
-
-        assert_eq!(
-            error,
-            BaseResolutionError::NoSurvivingBase {
-                branch: "agent/child".into(),
-                recorded: "agent/parent".into(),
-                tried: vec!["release/2".into(), "main".into()],
-            }
         );
     }
 

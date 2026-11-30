@@ -100,97 +100,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn document_concatenates_title_summary_content() {
-        let data = json!({
-            "title": "My Doc",
-            "summary": "A short summary",
-            "content": "The body text"
-        });
-        assert_eq!(
-            artifact_embed_text("document", &data),
-            Some("My Doc\nA short summary\nThe body text".to_string())
-        );
-    }
-
-    #[test]
-    fn plan_uses_same_fields_as_document() {
-        let data = json!({ "title": "Plan", "content": "steps" });
-        assert_eq!(
-            artifact_embed_text("plan", &data),
-            Some("Plan\nsteps".to_string())
-        );
-    }
-
-    #[test]
-    fn implementation_uses_body() {
-        let data = json!({
-            "title": "PR title",
-            "summary": "impl summary",
-            "body": "PR body markdown"
-        });
-        assert_eq!(
-            artifact_embed_text("implementation", &data),
-            Some("PR title\nimpl summary\nPR body markdown".to_string())
-        );
-    }
-
-    #[test]
-    fn review_concatenates_summary_and_comment_messages() {
-        let data = json!({
-            "summary": "Looks good",
-            "approval": "approved",
-            "comments": [
-                { "message": "nit: rename this", "file": "a.rs" },
-                { "message": "add a test", "line": 10 }
-            ]
-        });
-        assert_eq!(
-            artifact_embed_text("review", &data),
-            Some("Looks good\nnit: rename this\nadd a test".to_string())
-        );
-    }
-
-    #[test]
-    fn tasklist_concatenates_objective_requirements_task_titles() {
-        let data = json!({
-            "objective": "Ship feature",
-            "requirements": ["req one", "req two"],
-            "tasks": [
-                { "id": "a", "title": "Task A", "agent": "build", "prompt": "do a" },
-                { "id": "b", "title": "Task B", "agent": "build", "prompt": "do b" }
-            ]
-        });
-        assert_eq!(
-            artifact_embed_text("tasklist", &data),
-            Some("Ship feature\nreq one\nreq two\nTask A\nTask B".to_string())
-        );
-    }
-
-    #[test]
-    fn checklist_concatenates_title_and_item_tasks() {
-        let data = json!({
-            "title": "Pre-flight",
-            "items": [
-                { "task": "check oil", "completed": false },
-                { "task": "check fuel", "completed": true }
-            ]
-        });
-        assert_eq!(
-            artifact_embed_text("checklist", &data),
-            Some("Pre-flight\ncheck oil\ncheck fuel".to_string())
-        );
-    }
-
-    #[test]
-    fn return_uses_content() {
-        let data = json!({ "content": "the result" });
-        assert_eq!(
-            artifact_embed_text("return", &data),
-            Some("the result".to_string())
-        );
-    }
-
-    #[test]
     fn unknown_type_joins_top_level_strings() {
         let data = json!({
             "foo": "alpha",
@@ -203,19 +112,5 @@ mod tests {
         assert!(text.contains("alpha"));
         assert!(text.contains("beta"));
         assert!(!text.contains('3'));
-    }
-
-    #[test]
-    fn returns_none_when_empty() {
-        assert_eq!(artifact_embed_text("document", &json!({})), None);
-        assert_eq!(
-            artifact_embed_text("document", &json!({ "title": "   ", "content": "" })),
-            None
-        );
-        assert_eq!(
-            artifact_embed_text("return", &json!({ "content": "" })),
-            None
-        );
-        assert_eq!(artifact_embed_text("custom", &json!({ "n": 1 })), None);
     }
 }

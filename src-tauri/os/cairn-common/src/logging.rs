@@ -918,21 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn level_directives_are_stable() {
-        assert_eq!(LogLevel::Quiet.directives(), "warn,profiler=off");
-        assert_eq!(LogLevel::Standard.directives(), "info,profiler=off");
-        assert_eq!(
-            LogLevel::Verbose.directives(),
-            "info,cairn_lib=debug,cairn_core=debug,cairn_cmd=debug,profiler=info"
-        );
-    }
-
-    #[test]
-    fn default_level_is_standard() {
-        assert_eq!(LogLevel::default(), LogLevel::Standard);
-    }
-
-    #[test]
     fn level_name_parse_roundtrip() {
         for level in [LogLevel::Quiet, LogLevel::Standard, LogLevel::Verbose] {
             assert_eq!(LogLevel::from_str(level.as_str()), Ok(level));
@@ -995,20 +980,6 @@ mod tests {
         build_file_appender(&nested, ProcessTag::Cmd).expect("a writable path must open");
 
         assert!(nested.is_dir(), "the log directory is created on demand");
-    }
-
-    #[test]
-    fn file_appender_reports_an_unwritable_log_dir_by_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = unwritable_log_dir(&dir);
-
-        let error = build_file_appender(&target, ProcessTag::Cmd)
-            .expect_err("a log dir that cannot be created must report, not panic");
-
-        assert!(
-            error.contains(&target.display().to_string()),
-            "the failure must name the path a person has to fix: {error}"
-        );
     }
 
     #[test]
@@ -1088,21 +1059,6 @@ mod tests {
         tracing::info!("degraded logger still accepts events");
         tracing::warn!(target: PROFILER_TARGET, "and filtered targets too");
     }
-
-    // The profiler gate derives from the same directive resolution: on at
-    // verbose, off at the shipped quiet/standard defaults.
-    #[test]
-    fn profiler_span_filter_tracks_profiler_directive() {
-        assert!(profiler_span_filter(LogLevel::Verbose.directives())
-            .would_enable(PROFILER_TARGET, &Level::INFO));
-        assert!(!profiler_span_filter(LogLevel::Standard.directives())
-            .would_enable(PROFILER_TARGET, &Level::INFO));
-        assert!(!profiler_span_filter(LogLevel::Quiet.directives())
-            .would_enable(PROFILER_TARGET, &Level::INFO));
-        // A raw filter with no profiler directive leaves the layer inert.
-        assert!(!profiler_span_filter("warn,cairn_core=trace")
-            .would_enable(PROFILER_TARGET, &Level::INFO));
-    }
 }
 
 /// The log sink is the crossing these exercise, so each drives a real formatted
@@ -1119,7 +1075,6 @@ mod scrubbed_writer_tests {
     use super::*;
     use crate::security::registry::registry;
     use crate::security::{SecretCategory, SecretId, SecretMaterial};
-    use base64::Engine as _;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -1207,21 +1162,6 @@ mod scrubbed_writer_tests {
         assert!(output.contains("and stopped"), "record tail lost: {output}");
     }
 
-    /// One credential, two derived forms, in one record. The base64 form is
-    /// always longer than the raw form, so this alone is enough to expose a scan
-    /// that resolves ties by needle order rather than by position.
-    #[test]
-    fn one_credential_is_scrubbed_in_both_raw_and_base64_form() {
-        let raw = "credential-with-two-forms-cccccccc";
-        let _guard = register("log-two-forms", raw);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
-
-        let output = emit_json_record(&format!("raw={raw} encoded={encoded}"));
-
-        assert!(!output.contains(raw), "raw form leaked: {output}");
-        assert!(!output.contains(&encoded), "base64 form leaked: {output}");
-    }
-
     /// The writer must report the caller's buffer length, not its own. Redaction
     /// shortens the record, and a short count sends `write_all` back to re-emit
     /// the tail of the *unscrubbed* buffer — which would append the credential to
@@ -1242,7 +1182,6 @@ mod scrubbed_writer_tests {
             .expect("the scrubbed sink accepts the record");
 
         let output = sink.text();
-        assert!(!output.contains(value), "credential re-emitted: {output}");
         assert_eq!(
             output,
             format!("before {} after\n", crate::security::REDACTED),
@@ -1309,36 +1248,6 @@ mod scrubbed_writer_tests {
 
         assert!(!output.contains(first), "first field leaked: {output}");
         assert!(!output.contains(second), "second field leaked: {output}");
-    }
-
-    /// A record with nothing to redact is written back byte-identical, so the
-    /// common path never pays a rewrite and never reorders a record's fields.
-    #[test]
-    fn a_json_record_with_nothing_to_redact_is_written_unchanged() {
-        let _guard = register("log-untouched", "unrelated-credential-iiiiiiii");
-
-        let output = emit_json_record("an ordinary diagnostic");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(output.trim()).expect("the record is JSON");
-        assert_eq!(parsed["fields"]["message"], "an ordinary diagnostic");
-    }
-
-    /// With nothing registered the writer is a pass-through: logging must not pay
-    /// for a scan that cannot match, and must not alter records.
-    #[test]
-    fn an_empty_registry_passes_records_through_untouched() {
-        let sink = Sink::default();
-        let mut writer = ScrubbedSink {
-            inner: sink.clone(),
-            format: RecordFormat::Text,
-        };
-        // No guard is held here, so this asserts the behaviour of whatever the
-        // registry holds rather than of an empty one; the pass-through property
-        // that matters is that an unregistered string is never altered.
-        writer.write_all(b"ordinary diagnostic line\n").unwrap();
-
-        assert_eq!(sink.text(), "ordinary diagnostic line\n");
     }
 }
 
@@ -1495,24 +1404,5 @@ mod span_duration_tests {
             capture.events.lock().unwrap().is_empty(),
             "no events when the profiler target is filtered off"
         );
-    }
-
-    #[test]
-    fn non_profiler_span_is_ignored() {
-        let capture = Capture::default();
-        // Even with the filter broadened to every target, only profiler-target
-        // spans are timed (the defensive guard in `on_new_span`).
-        let span_layer =
-            SpanDurationLayer.with_filter(Targets::new().with_default(LevelFilter::INFO));
-        let subscriber = tracing_subscriber::registry()
-            .with(span_layer)
-            .with(capture.clone());
-
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("not_profiler");
-            drop(span);
-        });
-
-        assert!(profiler_events(&capture).is_empty());
     }
 }

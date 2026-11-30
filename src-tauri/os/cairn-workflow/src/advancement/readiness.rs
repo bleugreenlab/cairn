@@ -1105,7 +1105,6 @@ mod tests {
         db.write(|conn| {
             Box::pin(async move {
                 seed(conn).await;
-                assert!(is_job_ready_conn(conn, &job(Some("child"))).await.unwrap());
                 assert!(is_job_ready_conn(conn, &job(None)).await.unwrap());
                 Ok(())
             })

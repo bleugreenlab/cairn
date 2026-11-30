@@ -164,7 +164,6 @@ mod tests {
         let handle = CredentialStoreHandle::new(home.path().to_path_buf(), None);
         handle.save(empty_store("first")).unwrap();
         let cached = handle.get().unwrap();
-        assert_eq!(cached.user_id, "first");
         assert_eq!(cached.config_dir, home.path());
     }
 

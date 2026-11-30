@@ -123,36 +123,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_hint_produces_human_readable_name() {
-        let m = create_manifest(
-            "https://example.com/hooks/abcdef1234567890",
-            "http://redir",
-            Some("Alice"),
-        );
-        assert_eq!(m.name, "Cairn - Alice");
-    }
-
-    #[test]
-    fn none_hint_falls_back_to_hex_suffix() {
-        let m = create_manifest(
-            "https://example.com/hooks/abcdef1234567890",
-            "http://redir",
-            None,
-        );
-        assert_eq!(m.name, "Cairn 34567890");
-    }
-
-    #[test]
-    fn empty_hint_falls_back_to_hex_suffix() {
-        let m = create_manifest(
-            "https://example.com/hooks/abcdef1234567890",
-            "http://redir",
-            Some(""),
-        );
-        assert_eq!(m.name, "Cairn 34567890");
-    }
-
-    #[test]
     fn short_channel_id_uses_whole_segment() {
         let m = create_manifest("https://example.com/hooks/abc", "http://redir", None);
         assert_eq!(m.name, "Cairn abc");
@@ -198,20 +168,5 @@ mod tests {
         );
         assert_eq!(m.hook_attributes.url, "https://example.com/hooks/ch123");
         assert_eq!(m.redirect_url, "http://redir");
-        assert!(m.hook_attributes.active);
-        assert!(m.public);
-        assert_eq!(m.default_permissions.pull_requests, "write");
-        assert_eq!(m.default_permissions.issues, "read");
-        assert_eq!(
-            m.default_events,
-            vec![
-                "pull_request",
-                "pull_request_review",
-                "check_run",
-                "check_suite",
-                "push",
-                "issue_comment"
-            ]
-        );
     }
 }

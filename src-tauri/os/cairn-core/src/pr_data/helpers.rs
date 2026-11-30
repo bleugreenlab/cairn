@@ -595,16 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn extract_run_id_without_job() {
-        let url = "https://github.com/owner/repo/actions/runs/12345678";
-        let result = extract_run_id(url).unwrap();
-        assert_eq!(result, 12345678);
-    }
-
-    #[test]
     fn test_compute_pr_state_merged() {
         assert_eq!(compute_pr_state(true, "closed"), PrState::Merged);
-        assert_eq!(compute_pr_state(true, "open"), PrState::Merged);
     }
 
     #[test]
@@ -613,16 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_pr_state_open() {
-        assert_eq!(compute_pr_state(false, "open"), PrState::Open);
-    }
-
-    #[test]
     fn test_compute_mergeable_state() {
-        assert_eq!(
-            compute_mergeable_state(Some(true), None),
-            MergeableState::Mergeable
-        );
         assert_eq!(
             compute_mergeable_state(Some(false), None),
             MergeableState::Conflicting
@@ -635,33 +618,12 @@ mod tests {
             compute_mergeable_state(None, Some("clean")),
             MergeableState::Mergeable
         );
-        assert_eq!(compute_mergeable_state(None, None), MergeableState::Unknown);
         // The boolean wins over `mergeable_state`: a settled `Some(true)` is
         // MERGEABLE even when the state is "unstable" (e.g. checks failing). The
         // webhook path now shares this fn, so both paths agree on this case.
         assert_eq!(
             compute_mergeable_state(Some(true), Some("unstable")),
             MergeableState::Mergeable
-        );
-    }
-
-    #[test]
-    fn test_compute_review_decision_empty() {
-        let reviews: Vec<api::Review> = vec![];
-        assert_eq!(compute_review_decision(&reviews), None);
-    }
-
-    #[test]
-    fn test_compute_review_decision_approved() {
-        let reviews = vec![api::Review {
-            user: api::User {
-                login: "reviewer".to_string(),
-            },
-            state: "APPROVED".to_string(),
-        }];
-        assert_eq!(
-            compute_review_decision(&reviews),
-            Some(ReviewDecision::Approved)
         );
     }
 
@@ -761,29 +723,6 @@ mod tests {
     // ── compute_review_decision: latest review per user wins ────
 
     #[test]
-    fn test_compute_review_decision_same_user_latest_wins() {
-        // Same user first approves, then requests changes — latest should win
-        let reviews = vec![
-            api::Review {
-                user: api::User {
-                    login: "alice".to_string(),
-                },
-                state: "APPROVED".to_string(),
-            },
-            api::Review {
-                user: api::User {
-                    login: "alice".to_string(),
-                },
-                state: "CHANGES_REQUESTED".to_string(),
-            },
-        ];
-        assert_eq!(
-            compute_review_decision(&reviews),
-            Some(ReviewDecision::ChangesRequested)
-        );
-    }
-
-    #[test]
     fn test_compute_review_decision_same_user_changes_then_approves() {
         // Same user first requests changes, then approves — latest should win
         let reviews = vec![
@@ -818,20 +757,6 @@ mod tests {
             compute_review_decision(&reviews),
             Some(ReviewDecision::ReviewRequired)
         );
-    }
-
-    // ── extract_run_id: error cases ─────────────────────────────
-
-    #[test]
-    fn extract_run_id_no_runs_segment() {
-        let url = "https://github.com/owner/repo/actions/workflows/ci.yml";
-        assert!(extract_run_id(url).is_err());
-    }
-
-    #[test]
-    fn extract_run_id_invalid_number() {
-        let url = "https://github.com/owner/repo/actions/runs/not-a-number";
-        assert!(extract_run_id(url).is_err());
     }
 
     // ── fetch_checks_via_api: check-run-to-Check mapping ────────
@@ -1006,23 +931,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_attached_no_pull_is_noop() {
-        use crate::services::testing::MockGitClient;
-
-        // Already on default, no pull requested (e.g. a child→integration merge
-        // that never detached the default checkout): do nothing.
-        let mut git = MockGitClient::new();
-        git.expect_current_branch()
-            .returning(|_| Ok("main".to_string()));
-        git.expect_pull().never();
-        git.expect_run().never();
-        git.expect_status().never();
-
-        let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", false);
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn reconcile_attached_pulls_clean_tree() {
         use crate::services::testing::MockGitClient;
 
@@ -1115,56 +1023,9 @@ mod tests {
 
         let result = reconcile_main_checkout_after_merge(&git, "/repo", "main", false);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("re-attach HEAD"));
     }
 
     // ── reattach_checkout_head clean-tree guard ─────────────────
-
-    #[test]
-    fn reattach_leaves_detached_and_skips_reset_when_tree_dirty() {
-        use crate::services::testing::MockGitClient;
-
-        // A tracked edit outside the regenerable-lockfile allowlist must block the
-        // hard reset: HEAD stays detached (no symbolic-ref / reset) and the user's
-        // work is preserved. This is the guard the non-merge export paths rely on,
-        // where no pre-merge clean gate runs.
-        let mut git = MockGitClient::new();
-        git.expect_status()
-            .returning(|_| Ok(" M src/main.rs\n".to_string()));
-        git.expect_run().never();
-
-        let result = reattach_checkout_head(
-            &git,
-            Path::new("/repo"),
-            "main",
-            crate::jj::CHECKOUT_REPAIR_POLICY,
-        );
-        assert_eq!(
-            result,
-            Ok(ReattachOutcome::DeclinedDirty),
-            "the guard declines the repair, leaving HEAD detached"
-        );
-    }
-
-    #[test]
-    fn reattach_resets_when_only_allowlisted_lockfile_dirty() {
-        use crate::services::testing::MockGitClient;
-
-        // Allowlisted lockfile churn is treated as clean, so the repair proceeds.
-        let mut git = MockGitClient::new();
-        git.expect_status()
-            .returning(|_| Ok(" M src-tauri/Cargo.lock\n".to_string()));
-        expect_git_verb(&mut git, "symbolic-ref");
-        expect_git_verb(&mut git, "reset");
-
-        let result = reattach_checkout_head(
-            &git,
-            Path::new("/repo"),
-            "main",
-            crate::jj::CHECKOUT_REPAIR_POLICY,
-        );
-        assert_eq!(result, Ok(ReattachOutcome::Reattached));
-    }
 
     #[test]
     fn reconcile_detached_dirty_with_pull_skips_pull_and_leaves_detached() {

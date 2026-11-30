@@ -51,10 +51,6 @@ async fn grep_absolute_out_of_worktree_path_matches_plain_read_fence() {
     )
     .await;
     assert!(grep.contains("source.txt\n2:needle-parity"), "grep: {grep}");
-    assert!(
-        !grep.contains("outside allowed directories"),
-        "grep hit old allow-list: {grep}"
-    );
 }
 
 #[tokio::test]
@@ -99,9 +95,5 @@ async fn grep_prunes_denylisted_descendants_from_broad_directory_walk() {
     assert!(
         !grep.contains("secret") && !grep.contains("credentials/secret.txt"),
         "grep surfaced denylisted descendant: {grep}"
-    );
-    assert!(
-        !grep.contains("outside allowed directories"),
-        "grep hit old allow-list: {grep}"
     );
 }

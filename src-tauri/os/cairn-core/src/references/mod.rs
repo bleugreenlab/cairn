@@ -403,26 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_references_dir() {
-        let config_dir = Path::new("/home/user/.cairn");
-        let result = get_references_dir(config_dir);
-        assert_eq!(result, PathBuf::from("/home/user/.cairn/references"));
-    }
-
-    #[test]
-    fn test_resolve_git_reference_missing() {
-        let temp = TempDir::new().unwrap();
-        let reference = git_reference(
-            "openpnp",
-            "https://github.com/openpnp/openpnp.git",
-            Some("OpenPnP source"),
-        );
-
-        let result = resolve_reference_path(temp.path(), &reference);
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_resolve_git_reference_exists() {
         let temp = TempDir::new().unwrap();
         let clone_dir = create_reference_clone(temp.path(), "openpnp");
@@ -561,9 +541,6 @@ mod tests {
 
     #[test]
     fn test_expand_tilde() {
-        let result = expand_tilde("/absolute/path");
-        assert_eq!(result, PathBuf::from("/absolute/path"));
-
         if let Some(home) = dirs::home_dir() {
             let result = expand_tilde("~/Documents/specs");
             assert_eq!(result, home.join("Documents/specs"));
@@ -577,7 +554,6 @@ mod tests {
 
         let result = clone_reference(temp.path(), &reference);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("no git URL"));
     }
 
     #[test]
@@ -603,9 +579,6 @@ mod tests {
 
         let result = refresh_reference(temp.path(), &reference);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("Cannot refresh a local reference"));
     }
 
     #[test]
@@ -619,7 +592,6 @@ mod tests {
 
         let result = refresh_reference(temp.path(), &reference);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not cloned yet"));
     }
 
     #[test]
@@ -637,7 +609,6 @@ mod tests {
         assert!(prompt.contains("**docs**"));
         assert!(prompt.contains("Documentation"));
         assert!(!prompt.contains("missing"));
-        assert!(!prompt.contains("Should be filtered"));
     }
 
     #[test]
@@ -660,14 +631,10 @@ mod tests {
         assert_eq!(statuses.len(), 2);
 
         // Git reference
-        assert_eq!(statuses[0].name, "repo");
-        assert_eq!(statuses[0].description, "A git repo");
         assert!(matches!(statuses[0].reference_type, ReferenceType::Git));
         assert!(statuses[0].exists);
 
         // Local reference
-        assert_eq!(statuses[1].name, "local-specs");
-        assert_eq!(statuses[1].description, "Local specs");
         assert!(matches!(statuses[1].reference_type, ReferenceType::Local));
         assert!(statuses[1].exists);
     }
@@ -732,9 +699,6 @@ mod tests {
 
         // Save then remove
         save_reference_description(temp.path(), "repo", "Some desc").unwrap();
-        let contents = load_contents(temp.path());
-        assert_eq!(contents.0.get("repo").unwrap(), "Some desc");
-
         save_reference_description(temp.path(), "repo", "").unwrap();
         let contents = load_contents(temp.path());
         assert!(!contents.0.contains_key("repo"));

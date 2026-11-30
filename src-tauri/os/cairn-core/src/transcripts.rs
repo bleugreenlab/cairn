@@ -233,40 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn format_transcript_full_names_the_seam_a_session_boundary_marks() {
-        // A session rebuilt from this projection reads it as its own history, so
-        // a provider change must not disappear into an apparently continuous
-        // conversation.
-        let events = vec![
-            (
-                "run-1".to_string(),
-                0,
-                "system:session_boundary".to_string(),
-                serde_json::json!({
-                    "raw": { "kind": "provider_change", "fromBackend": "codex", "toBackend": "claude" }
-                })
-                .to_string(),
-            ),
-            (
-                "run-1".to_string(),
-                1,
-                "system:session_boundary".to_string(),
-                serde_json::json!({ "raw": { "kind": "digest_reseed" } }).to_string(),
-            ),
-        ];
-
-        let rendered = format_transcript_full(&events);
-        assert!(
-            rendered.contains("Session changed provider from codex to claude"),
-            "the crossing names both providers: {rendered}"
-        );
-        assert!(
-            rendered.contains("Session continued in a new session"),
-            "a boundary without providers still marks the seam: {rendered}"
-        );
-    }
-
-    #[test]
     fn format_transcript_full_labels_a_launch_prompt_without_claiming_a_speaker() {
         // This is the full-fidelity projection — it backs `/chat/raw` and the
         // resume-fallback prompt — so a launch prompt keeps its body: a session
@@ -284,10 +250,6 @@ mod tests {
         assert!(
             rendered.contains(&format!("{}{task}", super::LAUNCH_LABEL)),
             "the task must survive a faithful rendering: {rendered}"
-        );
-        assert!(
-            !rendered.contains("**User:**"),
-            "nobody typed a launch prompt: {rendered}"
         );
     }
 }

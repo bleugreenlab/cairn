@@ -1503,7 +1503,6 @@ dependencies = [
  "gix",
  "jj-lib",
  "kstring",
- "libc",
  "log",
  "proc-macro2",
  "serde",

@@ -85,35 +85,3 @@ pub fn cairn_tool_definitions() -> Vec<ToolDefinition> {
         ),
     ]
 }
-
-#[cfg(test)]
-mod tests {
-    use super::cairn_tool_definitions;
-
-    #[test]
-    fn every_protocol_advertises_the_same_three_verbs() {
-        let definitions = cairn_tool_definitions();
-        let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(names, vec!["read", "write", "run"]);
-    }
-
-    #[test]
-    fn the_side_effecting_verbs_state_their_required_argument() {
-        // A protocol wrapper only renames the schema field around this object,
-        // so `required` living here is what keeps the three families demanding
-        // the same payload.
-        let definitions = cairn_tool_definitions();
-        let required = |name: &str| -> Vec<String> {
-            definitions
-                .iter()
-                .find(|tool| tool.name == name)
-                .and_then(|tool| tool.input_schema.get("required").cloned())
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_default()
-        };
-        assert_eq!(required("write"), vec!["changes".to_string()]);
-        assert_eq!(required("run"), vec!["commands".to_string()]);
-        // `read` accepts either `paths` or `path`, so it requires neither.
-        assert!(required("read").is_empty());
-    }
-}

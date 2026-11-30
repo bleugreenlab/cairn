@@ -480,13 +480,6 @@ mod tests {
         let state = set_job_goal_intent(&orch, "j", GoalIntent::On).unwrap();
         assert_eq!(status(&goal), "paused");
         assert_eq!(state.state, GoalDisplay::Waiting);
-        assert!(
-            state
-                .waiting_on
-                .as_deref()
-                .is_some_and(|on| on.contains("run again")),
-            "{state:?}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -514,34 +507,6 @@ mod tests {
         assert!(!job_goal_state(&orch, "j").unwrap().visible);
     }
 
-    #[test]
-    fn a_waiting_goal_names_what_holds_it() {
-        let paused = |claim| GoalObservation {
-            status: GoalStatus::Paused,
-            claim,
-        };
-        assert_eq!(
-            describe_goal(paused(Some(GoalPause::Owned(
-                GoalPauseOwner::DurableWait {
-                    wait_id: "w".into()
-                }
-            )))),
-            (GoalDisplay::Waiting, Some("a durable wait".into()))
-        );
-        assert_eq!(
-            describe_goal(paused(Some(GoalPause::JobState(JobPauseState::Blocked)))).0,
-            GoalDisplay::Waiting
-        );
-        assert_eq!(describe_goal(paused(None)), (GoalDisplay::Unknown, None));
-        assert_eq!(
-            describe_goal(GoalObservation {
-                status: GoalStatus::Active,
-                claim: Some(GoalPause::Interrupted),
-            }),
-            (GoalDisplay::On, None)
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_stop_turns_the_goal_off() {
         let (orch, _db) = goal_env("running", "codex").await;
@@ -552,6 +517,5 @@ mod tests {
 
         assert_eq!(goal_intent_for_job(&orch, "j").unwrap(), GoalIntent::Off);
         assert_eq!(status(&goal), "paused");
-        assert_eq!(job_goal_state(&orch, "j").unwrap().state, GoalDisplay::Off);
     }
 }

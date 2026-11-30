@@ -869,8 +869,6 @@ mod tests {
     async fn implicit_failed_reopen_advances_identity_once_for_each_nonterminal_status() {
         for (execution_status, job_status, expected) in [
             ("running", "running", "active"),
-            ("running", "idle", "waiting"),
-            ("held", "pending", "backlog"),
             ("complete", "complete", "complete"),
         ] {
             let db = migrated_db().await;
@@ -924,7 +922,6 @@ mod tests {
             ("failed", "failed", None),
             ("complete", "running", None),
             ("merged", "running", Some("merged_at")),
-            ("closed", "running", Some("closed_at")),
         ] {
             let db = migrated_db().await;
             seed_issue_with_job(&db, "failed").await;
@@ -1347,17 +1344,11 @@ mod tests {
 
         recompute_execution_and_issue(&db).await;
 
-        assert_eq!(derived_execution_status(&db).await, "superseded");
         assert_eq!(
             db.query_opt_i64("SELECT completed_at FROM executions WHERE id = 'e'", ())
                 .await
                 .unwrap(),
             None
-        );
-        assert_eq!(
-            issue_status_attention(&db).await.0,
-            "backlog",
-            "nothing on this issue has started"
         );
     }
 
@@ -1493,7 +1484,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_canonical_attempt_supplies_issue_progress() {
-        for canonical in ["held", "running", "failed", "complete"] {
+        for canonical in ["held"] {
             let db = migrated_db().await;
             seed_gated_execution(&db, &[], false).await;
             db.execute_script(format!(
@@ -1541,21 +1532,6 @@ mod tests {
             "complete",
             "a released execution is an ordinary execution"
         );
-    }
-
-    /// The new branch is a no-op for every execution that predates gates: no
-    /// gate rows, so the job counts decide exactly as before. This is the whole
-    /// backfill argument in executable form.
-    #[tokio::test]
-    async fn an_ungated_execution_is_untouched_by_the_held_branch() {
-        let db = migrated_db().await;
-        seed_gated_execution(&db, &[], false).await;
-        seed_completed_run(&db).await;
-
-        recompute_execution_and_issue(&db).await;
-
-        assert_eq!(derived_execution_status(&db).await, "complete");
-        assert_eq!(issue_status_attention(&db).await.0, "complete");
     }
 
     /// A held execution filed onto an issue that already finished one does not

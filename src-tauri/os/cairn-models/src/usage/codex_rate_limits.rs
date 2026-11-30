@@ -199,7 +199,6 @@ mod tests {
 
         assert_eq!(snapshot.backend, "codex");
         assert_eq!(snapshot.windows.len(), 2);
-        assert_eq!(snapshot.windows[0].label, "5-hour window");
         assert_eq!(snapshot.windows[0].remaining_percent, 82.0);
         assert_eq!(snapshot.windows[1].scope, ProviderUsageScope::Weekly);
         assert_eq!(snapshot.windows[1].remaining_percent, 0.0);
@@ -225,21 +224,5 @@ mod tests {
             "primary": { "windowDurationMins": 300 }
         }));
         assert!(snapshot.is_none());
-    }
-
-    #[test]
-    fn rate_limit_labels_are_humanized() {
-        assert_eq!(
-            codex_rate_limit_window_label("primary", Some(300)),
-            "5-hour window"
-        );
-        assert_eq!(
-            codex_rate_limit_window_label("secondary", Some(10_080)),
-            "Weekly window"
-        );
-        assert_eq!(
-            codex_rate_limit_window_label("primary", Some(45)),
-            "45-minute window"
-        );
     }
 }

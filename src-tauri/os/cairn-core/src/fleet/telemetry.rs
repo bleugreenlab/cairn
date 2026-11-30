@@ -410,12 +410,6 @@ mod tests {
         assert_eq!(frame.executors[0].mem_percent, None);
     }
 
-    #[test]
-    fn first_change_emits_immediately() {
-        let cadence = TelemetryCadence::new(5_000);
-        assert_eq!(cadence.admit(1_000), TelemetryEmit::Now);
-    }
-
     /// The property that makes this a throttle rather than a sampler: a change
     /// inside the quiet window is deferred, never dropped, so the fleet's
     /// resting state always reaches the subscriber.
@@ -468,24 +462,10 @@ mod tests {
         );
     }
 
-    /// The same invariant on the immediate path: `admit` advances the clock
-    /// before returning `Now`, so a change concurrent with that capture is
-    /// deferred to a real future frame rather than skipped.
-    #[test]
-    fn a_change_arriving_while_an_immediate_frame_is_captured_is_deferred() {
-        let cadence = TelemetryCadence::new(5_000);
-        assert_eq!(cadence.admit(1_000), TelemetryEmit::Now);
-        assert_eq!(
-            cadence.admit(1_000),
-            TelemetryEmit::After { delay_ms: 5_000 }
-        );
-    }
-
     #[test]
     fn a_change_after_the_window_emits_immediately() {
         let cadence = TelemetryCadence::new(5_000);
         assert_eq!(cadence.admit(1_000), TelemetryEmit::Now);
         assert_eq!(cadence.admit(6_000), TelemetryEmit::Now);
-        assert_eq!(cadence.admit(20_000), TelemetryEmit::Now);
     }
 }

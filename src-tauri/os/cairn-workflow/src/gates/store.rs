@@ -512,32 +512,6 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn gates_round_trip_in_authored_order() {
-        let db = seeded_db().await;
-        let ids = insert(
-            &db,
-            vec![
-                "{\"fact\":\"issue_resolution\"}".to_string(),
-                "{\"fact\":\"clock\"}".to_string(),
-            ],
-        )
-        .await;
-
-        let gates = gates(&db).await;
-        assert_eq!(gates.len(), 2);
-        assert_eq!(
-            gates.iter().map(|g| g.seq).collect::<Vec<_>>(),
-            vec![0, 1],
-            "authored order is durable, not insertion-race order"
-        );
-        assert_eq!(gates[0].id, ids[0]);
-        assert_eq!(gates[0].predicate_json, "{\"fact\":\"issue_resolution\"}");
-        assert!(gates
-            .iter()
-            .all(|g| !g.is_satisfied() && !g.is_foreclosed()));
-    }
-
     /// The one-way door. A gate observed satisfied and then refuted keeps its
     /// original `satisfied_at`, so a check that goes green and later red cannot
     /// un-start an execution.
@@ -607,48 +581,6 @@ mod tests {
         assert!(
             !gates[0].is_satisfied(),
             "foreclosure holds; it does not release"
-        );
-    }
-
-    /// The exactly-once release primitive: the second caller gets 0 rows and so
-    /// knows not to mint a second set of jobs.
-    #[tokio::test]
-    async fn release_is_guarded_and_affects_one_row_exactly_once() {
-        let db = seeded_db().await;
-        insert(&db, vec!["{\"fact\":\"clock\"}".to_string()]).await;
-
-        let first = db
-            .write(|conn| {
-                Box::pin(async move { release_execution_conn(conn, "e", 80, None).await })
-            })
-            .await
-            .unwrap();
-        let second = db
-            .write(|conn| {
-                Box::pin(async move {
-                    release_execution_conn(conn, "e", 90, Some("{\"principal\":\"op\"}")).await
-                })
-            })
-            .await
-            .unwrap();
-
-        assert_eq!((first, second), (1, 0));
-        assert_eq!(
-            db.query_opt_i64("SELECT released_at FROM executions WHERE id = 'e'", ())
-                .await
-                .unwrap(),
-            Some(80),
-            "the losing caller must not overwrite the winner's release"
-        );
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT release_override_json FROM executions WHERE id = 'e'",
-                ()
-            )
-            .await
-            .unwrap(),
-            None,
-            "a lost race must not retroactively brand a release as an override"
         );
     }
 

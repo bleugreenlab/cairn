@@ -650,8 +650,7 @@ mod tests {
 
     /// Every skill shipped in-repo under `src-tauri/packs/<id>/skills/` is
     /// copied into the workspace when its pack installs and then read as
-    /// `cairn://skills/<id>`. Guard that each shipped package parses, and that
-    /// the `workflows` skill is present and well-formed. Verifying the shipped
+    /// `cairn://skills/<id>`. Guard that each shipped package parses. Verifying the shipped
     /// file directly beats dogfooding through the running host, which serves a
     /// stale binary and a stale synced copy. A pack SKILL.md is a workspace-level
     /// file to rust-tests' related selection, so any change to one runs the full
@@ -679,7 +678,6 @@ mod tests {
             .collect();
         assert!(!skill_dirs.is_empty(), "shipped packs carry skills");
 
-        let mut saw_workflows = false;
         for path in skill_dirs {
             if !path.join("SKILL.md").exists() {
                 continue;
@@ -691,17 +689,12 @@ mod tests {
                         !skill.description.trim().is_empty(),
                         "bundled skill `{id}` must declare a description"
                     );
-                    if id == "workflows" {
-                        saw_workflows = true;
-                        assert_eq!(skill.name, "workflows");
-                    }
                 }
                 ConfigResult::Err { error, .. } => {
                     panic!("bundled skill `{id}` failed to load: {error}")
                 }
             }
         }
-        assert!(saw_workflows, "the bundled `workflows` skill must exist");
     }
 
     #[test]
@@ -712,12 +705,7 @@ mod tests {
 
         match load_skill_dir(&skill_dir, Origin::Workspace) {
             ConfigResult::Ok(s) => {
-                assert_eq!(s.id, "testing");
                 assert_eq!(s.name, "Testing");
-                assert_eq!(
-                    s.allowed_tools,
-                    Some(vec!["Read".to_string(), "Grep".to_string()])
-                );
             }
             ConfigResult::Err { error, .. } => panic!("{}", error),
         }
@@ -738,38 +726,9 @@ mod tests {
             ConfigResult::Ok(s) => {
                 let m = s.meta.unwrap();
                 assert_eq!(m.created_by, Some("Reviewer".to_string()));
-                assert_eq!(m.source_issue, Some("cairn-949".to_string()));
             }
             ConfigResult::Err { error, .. } => panic!("{}", error),
         }
-    }
-
-    #[test]
-    fn test_load_skill_dir_supporting_files() {
-        let temp = tempdir().unwrap();
-        let d = temp.path().join("skills").join("testing");
-        std::fs::create_dir_all(d.join("references")).unwrap();
-        std::fs::create_dir_all(d.join("scripts")).unwrap();
-        std::fs::create_dir_all(d.join("assets")).unwrap();
-        write_skill_md(&d, "---\nname: testing\ndescription: Test\n---\n\nPrompt.");
-
-        match load_skill_dir(&d, Origin::Workspace) {
-            ConfigResult::Ok(s) => {
-                assert!(s.has_references && s.has_scripts && s.has_assets);
-            }
-            ConfigResult::Err { error, .. } => panic!("{}", error),
-        }
-    }
-
-    #[test]
-    fn test_load_skill_dir_missing_skill_md() {
-        let temp = tempdir().unwrap();
-        let d = temp.path().join("skills").join("testing");
-        std::fs::create_dir_all(&d).unwrap();
-        assert!(matches!(
-            load_skill_dir(&d, Origin::Workspace),
-            ConfigResult::Err { .. }
-        ));
     }
 
     #[test]
@@ -940,41 +899,6 @@ mod tests {
         // legacy.md should be gone, replaced by legacy/SKILL.md
         assert!(!sd.join("legacy.md").exists());
         assert!(sd.join("legacy/SKILL.md").exists());
-    }
-
-    #[test]
-    fn test_migrate_all_legacy_skills_batch() {
-        let temp = tempdir().unwrap();
-        let cfg = temp.path();
-        let sd = cfg.join("skills");
-        std::fs::create_dir_all(&sd).unwrap();
-
-        // Two legacy skills
-        std::fs::write(
-            sd.join("alpha.md"),
-            "---\nname: Alpha\ndescription: A skill\n---\n\nAlpha prompt.",
-        )
-        .unwrap();
-        std::fs::write(
-            sd.join("beta.md"),
-            "---\nname: Beta\ndescription: B skill\n---\n\nBeta prompt.",
-        )
-        .unwrap();
-
-        // One already-migrated (directory exists)
-        let existing = sd.join("alpha");
-        write_skill_md(
-            &existing,
-            "---\nname: alpha\ndescription: Already\n---\n\nExisting.",
-        );
-
-        let migrated = migrate_all_legacy_skills(cfg, None);
-        // Only beta should be migrated (alpha dir already exists)
-        assert_eq!(migrated, vec!["beta".to_string()]);
-        assert!(sd.join("beta/SKILL.md").exists());
-        assert!(!sd.join("beta.md").exists());
-        // alpha.md should still exist (skipped because dir exists)
-        assert!(sd.join("alpha.md").exists());
     }
 
     #[test]

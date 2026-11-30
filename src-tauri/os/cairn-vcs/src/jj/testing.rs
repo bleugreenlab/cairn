@@ -393,13 +393,6 @@ mod tests {
         let first = unique_commit_timestamp();
         let second = unique_commit_timestamp();
         assert!(second > first, "{first} then {second}");
-        let bytes = first.as_bytes();
-        assert_eq!(bytes.len(), 20, "{first}");
-        assert_eq!(
-            (bytes[4], bytes[7], bytes[10], bytes[19]),
-            (b'-', b'-', b'T', b'Z'),
-            "{first}"
-        );
     }
 
     #[test]

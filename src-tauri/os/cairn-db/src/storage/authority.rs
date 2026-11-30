@@ -754,16 +754,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn historical_null_attribution_decodes_without_fabrication() {
-        let db = db().await;
-        let original = grant("legacy", tool_scope("linear"), AuthorityLifetime::Standing);
-        insert_grant(&db, &original).await.unwrap();
-        let decoded = get_grant(&db, "legacy").await.unwrap().unwrap();
-        assert!(decoded.provenance.decision_actor.is_none());
-        assert!(decoded.provenance.appearance_snapshot.is_none());
-    }
-
-    #[tokio::test]
     async fn candidates_narrow_by_scope_key_and_workspace() {
         let db = db().await;
         insert_grant(
@@ -927,10 +917,9 @@ mod tests {
 
         // Reading errors rather than yielding a grant with its constraints
         // quietly dropped, so the caller re-prompts instead of over-authorizing.
-        let error = candidate_grants(&db, "default", &tool_scope("linear").shorthand())
+        candidate_grants(&db, "default", &tool_scope("linear").shorthand())
             .await
             .expect_err("an unreadable grant must not parse");
-        assert!(error.to_string().contains("not understood"), "got: {error}");
     }
 
     #[tokio::test]

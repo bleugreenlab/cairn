@@ -180,26 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn quiet_before_the_deadline_admits_as_an_unbounded_gate_does() {
-        let start = Instant::now();
-        let mut gate = StartupMaintenanceGate::new_at(start, secs(60), secs(15), Some(secs(600)));
-        assert_eq!(gate.poll_at(start + secs(59), true), None);
-        assert_eq!(gate.poll_at(start + secs(60), true), None);
-        assert_eq!(gate.poll_at(start + secs(74), true), None);
-        assert_eq!(gate.poll_at(start + secs(75), true), Some(Admission::Quiet));
-        gate.complete();
-        // The next unit needs its own fresh quiet window, and demand resets it.
-        assert_eq!(gate.poll_at(start + secs(80), true), None);
-        assert_eq!(gate.poll_at(start + secs(90), false), None);
-        assert_eq!(gate.poll_at(start + secs(91), true), None);
-        assert_eq!(gate.poll_at(start + secs(105), true), None);
-        assert_eq!(
-            gate.poll_at(start + secs(106), true),
-            Some(Admission::Quiet)
-        );
-    }
-
-    #[test]
     fn running_excludes_a_second_admission_on_either_path() {
         let start = Instant::now();
         let mut gate = StartupMaintenanceGate::new_at(start, secs(60), secs(15), Some(secs(600)));

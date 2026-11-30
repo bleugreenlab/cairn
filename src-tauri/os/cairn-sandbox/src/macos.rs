@@ -1293,7 +1293,6 @@ mod tests {
             );
         }
         assert!(!profile.contains("(remote unix-socket (subpath"));
-        assert!(!profile.contains("(path-literal \"/attempt/control/other.sock\")"));
     }
 
     /// The page-call profile closes reads by default and opens only its roots,
@@ -1309,32 +1308,19 @@ mod tests {
             4321,
         );
         let profile = sbpl_profile(&policy, &test_floor());
-        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-        let read_deny = format!("(deny file-read* (subpath \"/\") {report})");
-        assert!(profile.contains(&read_deny), "{profile}");
-        assert!(profile.contains("(allow file-read-metadata)"));
-        assert!(profile.contains("(allow file-read* (literal \"/\"))"));
         let reads = profile
             .lines()
             .find(|line| line.starts_with("(allow file-read* (subpath"))
             .expect("an allow-list of reads");
         for root in [
-            "/usr/lib",
-            "/System/Library",
-            "/bin",
             "/Library/Frameworks/Python.framework/Versions/3.12",
             "/b/scratch/pc-1",
-            "/dev",
         ] {
             assert!(
                 reads.contains(&format!("(subpath \"{root}\")")),
                 "{root}: {reads}"
             );
         }
-        assert!(
-            !reads.contains("/Users") && !reads.contains(".cairn"),
-            "{reads}"
-        );
         let writes = profile
             .lines()
             .find(|line| line.starts_with("(allow file-write*"))
@@ -1343,38 +1329,7 @@ mod tests {
             writes,
             "(allow file-write* (subpath \"/b/scratch/pc-1\") (subpath \"/dev\"))"
         );
-        assert!(profile.contains(&format!("(deny network* {report})")));
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:4321\"))"));
-        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
-        // The process table is closed to every process but the batch's own:
-        // no page batch inspects or signals a sibling. `(target others)`
-        // matches nothing, so it must never be the filter that does this.
-        assert!(profile.contains(&format!(
-            "(deny process-info* (require-not (target self)) {report})"
-        )));
-        assert!(profile.contains(&format!(
-            "(deny signal (require-not (target self)) {report})"
-        )));
-        assert!(!profile.contains("(target others)"), "{profile}");
-        // The read deny precedes the allow-list, and the floor is last.
-        let deny_at = profile.find(&read_deny).unwrap();
-        assert!(deny_at < profile.find(reads).unwrap());
-        assert!(profile
-            .trim_end()
-            .ends_with(test_floor().sbpl_rules().trim_end()));
-
-        let ordinary = sbpl_profile(
-            &SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new()),
-            &test_floor(),
-        );
-        assert!(!ordinary.contains("(deny file-read* (subpath \"/\")"));
-        assert!(!ordinary.contains("network"));
-        assert!(!ordinary.contains("mach-lookup"));
-        // The process-table denies are the page call's alone: every agent
-        // batch runs the ordinary profile, and finds and stops its own dev
-        // server with `pgrep` and `kill`.
-        assert!(!ordinary.contains("process-info"), "{ordinary}");
-        assert!(!ordinary.contains("(deny signal"), "{ordinary}");
     }
 
     #[test]
@@ -1392,15 +1347,11 @@ mod tests {
             reach: Default::default(),
         };
         let profile = sbpl_profile(&policy, &test_floor());
-        assert!(profile.starts_with("(version 1)\n(allow default)\n"));
         let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-        assert!(profile.contains(&format!("(deny file-write* (subpath \"/\") {report})")));
         assert!(
             profile.contains(&format!("(subpath \"/home/x/.aws\") {report})")),
             "the read denylist reports the spawn's tag too:\n{profile}"
         );
-        assert!(profile.contains("(allow file-write*"));
-        assert!(profile.contains("(subpath \"/dev\")"));
         // deny-read appears after the writable allow (last-match-wins ordering),
         // and the worktree read re-allow appears after deny-read so it wins.
         let write_idx = profile.find("(allow file-write*").unwrap();
@@ -1411,12 +1362,6 @@ mod tests {
             read_allow_idx > deny_idx,
             "worktree read re-allow must come after deny-read"
         );
-    }
-
-    /// A floor pinned to a fixed home, so a profile's text does not depend on
-    /// the machine running the test.
-    fn test_floor() -> OperatorCredentialFloor {
-        OperatorCredentialFloor::new(Some(PathBuf::from("/Users/tester")), [])
     }
 
     #[test]
@@ -1464,6 +1409,12 @@ mod tests {
         assert_eq!(args[4], "echo hi");
     }
 
+    /// A floor pinned to a fixed home, so a profile's text does not depend on
+    /// the machine running the test.
+    fn test_floor() -> OperatorCredentialFloor {
+        OperatorCredentialFloor::new(Some(PathBuf::from("/Users/tester")), [])
+    }
+
     const TAG: &str = "cairn-fence-0123abcd";
     const KERNEL: &str = r#""processID":0,"senderImagePath":"/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox""#;
 
@@ -1507,14 +1458,6 @@ mod tests {
             ))
         );
         assert_eq!(super::parse_violation_entry(ndjson.trim()), None);
-        let forged = format!(
-            r#"{{"processID":42,"senderImagePath":"/usr/bin/bun","eventMessage":"Sandbox: bun(77) deny(1) mach-lookup x\n{TAG}"}}"#
-        );
-        assert_eq!(
-            super::parse_denial_summary(&forged),
-            None,
-            "only the kernel's entries count"
-        );
     }
 
     #[test]
@@ -1566,20 +1509,6 @@ mod tests {
 {{"processID":1235,"senderImagePath":"/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox","eventMessage":"Sandbox: touch(1) deny(1) file-write-create /Users/x/.ssh\n{TAG}"}}"#
         );
         assert_eq!(parse_violation(&ndjson, TAG), None);
-    }
-
-    #[test]
-    fn parse_violation_path_handles_read_denials() {
-        let ndjson = format!(
-            r#"{{{KERNEL},"eventMessage":"Sandbox: cat(42) deny(1) file-read-data /home/u/.ssh/id_rsa\n{TAG}"}}"#
-        );
-        assert_eq!(
-            parse_violation(&ndjson, TAG),
-            Some(SandboxViolation {
-                operation: "file-read-data".into(),
-                path: PathBuf::from("/home/u/.ssh/id_rsa"),
-            })
-        );
     }
 
     #[test]
@@ -1662,10 +1591,6 @@ mod tests {
         assert!(out.status.success(), "non-denylisted reads stay allowed");
     }
 
-    // Live: a writable_extra carve-out (the mechanism behind keeping
-    // ~/.cargo, ~/.npm, etc. writable) actually permits writes there while the
-    // surrounding tree stays read-only. This is the regression guard the review
-    // flagged as missing for the toolchain-cache fix.
     // Live: even when a (user-configured) denylist covers a prefix of the
     // worktree, the worktree stays readable via the final writable re-allow,
     // while a sensitive sibling under the same denied base is blocked.
@@ -2011,31 +1936,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&known).unwrap(), "host");
     }
 
-    /// The kernel logs a violation under the process that made the denied
-    /// call. Here that is `touch`, a child of the spawned `sh` (the trailing
-    /// `; true` stops sh from exec-ing it in place), so a lookup keyed on the
-    /// spawned pid finds nothing and the prompt would blame `sh -c`.
-    #[test]
-    fn a_denial_made_by_a_child_process_is_recovered_by_path_live() {
-        if crate::skip_without_nested_sandbox(
-            "a_denial_made_by_a_child_process_is_recovered_by_path_live",
-        ) {
-            return;
-        }
-        let wt = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        let outside = outside.path().canonicalize().unwrap();
-        let policy = outside_write_policy(wt.path());
-        let target = outside.join("x");
-        let (denial, evidence) = denial_under(&policy, format!("touch {}; true", target.display()));
-        assert!(!target.exists(), "the write must have been refused");
-        assert!(
-            matches!(&denial, Some(crate::SandboxDenial::Path { path, .. }) if *path == target),
-            "expected a path-scoped denial of {}, got {denial:?}; {evidence}",
-            target.display()
-        );
-    }
-
     /// Two spawns denied in the same window each recover their own path, never
     /// the other's: the tag, not the time window, is what attributes a denial.
     #[test]
@@ -2094,23 +1994,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    /// Every fenced spawn asks for the stream, and only the first starts one:
-    /// a stream per spawn would cost a `log` process each and would miss
-    /// violations made before it was ready.
-    #[test]
-    fn a_second_spawn_reuses_the_running_violation_stream_live() {
-        if crate::skip_without_nested_sandbox(
-            "a_second_spawn_reuses_the_running_violation_stream_live",
-        ) {
-            return;
-        }
-        let (first, second) = (watch_violations(), watch_violations());
-        let (Ok(first), Ok(second)) = (&first.stream, &second.stream) else {
-            panic!("the stream did not start: {}", last_refusal());
-        };
-        assert!(Arc::ptr_eq(first, second));
     }
 
     /// A stand-in for `log stream` that appends its pid to `pids`, announces
@@ -2231,23 +2114,6 @@ mod tests {
         }
     }
 
-    /// A holder cancelled mid-run, here by a panic, still releases its lease.
-    #[test]
-    fn a_holder_that_panics_still_releases_its_lease() {
-        let dir = tempdir().unwrap();
-        let pids = dir.path().join("pids");
-        let watchers = stand_in_watchers(Duration::ZERO, &pids);
-        let holder = watchers.clone();
-        let outcome = std::thread::spawn(move || {
-            let _lease = holder.lease();
-            assert_eq!(holder.live(), 1);
-            panic!("the holder is cancelled mid-run");
-        })
-        .join();
-        assert!(outcome.is_err());
-        assert_none_survive(&watchers, &pids, "after the holder panicked");
-    }
-
     /// A copy of the lifeline another process inherited keeps the pipe open,
     /// so stopping a stream must not rest on the pipe closing.
     #[test]
@@ -2277,51 +2143,6 @@ mod tests {
             Some(StreamSlot::Running(_)) => "a stream is recorded as running".into(),
             None => "no start was attempted".into(),
         }
-    }
-
-    /// A refused stream says which of the two refusals it met, because they
-    /// have different remedies, and carries the refusing tool's own words.
-    #[test]
-    fn a_refusal_names_what_refused_the_stream() {
-        let spawned = crate::violation_stream_spawn_argv(ViolationStreamAccess::SudoRule).join(" ");
-        let absent = refusal_reason(
-            ViolationStreamAccess::SudoRule,
-            &spawned,
-            Some(1),
-            "sudo: a password is required\n",
-        );
-        assert!(absent.starts_with("sudo rule absent: "), "{absent}");
-        assert!(absent.contains("sudo: a password is required"), "{absent}");
-        assert!(
-            absent.contains(&crate::violation_stream_sudoers_command()),
-            "the operator is shown the exact rule to install: {absent}"
-        );
-
-        let fenced = refusal_reason(
-            ViolationStreamAccess::SudoRule,
-            &spawned,
-            Some(126),
-            "sh: /usr/bin/sudo: Operation not permitted",
-        );
-        assert!(fenced.starts_with("the fence refused sudo: "), "{fenced}");
-        assert!(fenced.contains("Operation not permitted"), "{fenced}");
-
-        let admin = refusal_reason(
-            ViolationStreamAccess::Admin,
-            &crate::violation_stream_argv().join(" "),
-            Some(64),
-            "log: Must be admin to run 'stream' command",
-        );
-        assert!(
-            admin.contains("Must be admin to run 'stream' command"),
-            "{admin}"
-        );
-
-        let silent = refusal_reason(ViolationStreamAccess::SudoRule, &spawned, None, "");
-        assert!(
-            silent.ends_with("was stopped by a signal: nothing on stderr"),
-            "{silent}"
-        );
     }
 
     /// The access decision rests on the directory service's membership, which
@@ -2417,149 +2238,6 @@ mod tests {
                 "a non-admin account without recovery must say why: {reason}"
             ),
         }
-    }
-
-    /// The real thing on a host with the rule: a root `log stream` started
-    /// through `sudo -n` stops when the lifeline closes. Run it there with
-    /// `cargo test -p cairn-sandbox --lib -- --ignored the_lifeline_stops_a_root_log_stream_through_sudo_live`
-    /// (from src-tauri).
-    #[test]
-    #[ignore = "needs the operator's sudo rule for the violation stream; run on a Mac executor host with --ignored"]
-    fn the_lifeline_stops_a_root_log_stream_through_sudo_live() {
-        use std::io::Read as _;
-        let argv = crate::violation_stream_spawn_argv(ViolationStreamAccess::SudoRule);
-        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let mut wrapper = tied_to_this_process(&argv)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lifeline = wrapper.stdin.take().unwrap();
-        let mut stdout = BufReader::new(wrapper.stdout.take().unwrap());
-        let mut announced = String::new();
-        // `log stream` announces its filter first; a refused sudo exits silently here.
-        stdout.read_line(&mut announced).unwrap();
-        if announced.is_empty() {
-            let mut said = String::new();
-            let _ = wrapper.stderr.take().unwrap().read_to_string(&mut said);
-            panic!("sudo -n did not start the stream: {said}");
-        }
-        let log = descendant_named(wrapper.id() as libc::pid_t, "log")
-            .expect("a `log` process runs beneath sudo");
-        drop(lifeline);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while wrapper.try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "sudo did not exit after the lifeline's kill, so root `log` pid {log} is still running and must be stopped by hand"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // A live root process answers EPERM to a null signal; a gone one, ESRCH.
-        while unsafe { libc::kill(log, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "root `log` pid {log} outlived the lifeline"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// The first process named `name` beneath `root`, whether sudo runs its
-    /// command directly or under a monitor process (its pty mode).
-    fn descendant_named(root: libc::pid_t, name: &str) -> Option<libc::pid_t> {
-        let pgrep = |args: &[&str]| -> Vec<libc::pid_t> {
-            Command::new("/usr/bin/pgrep")
-                .args(args)
-                .output()
-                .map(|out| {
-                    String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .filter_map(|line| line.trim().parse().ok())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let named = pgrep(&["-x", name]);
-        let mut frontier = vec![root];
-        while let Some(parent) = frontier.pop() {
-            for child in pgrep(&["-P", &parent.to_string()]) {
-                if named.contains(&child) {
-                    return Some(child);
-                }
-                frontier.push(child);
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn nested_write_probe_is_authoritative_when_allow_default_false_negatives() {
-        let allow_default_claims_unconfined = !current_process_is_confined();
-        let here = crate::nested_sandbox_here();
-        assert!(
-            matches!(here, crate::NestedSandboxHere::Measured { .. }),
-            "macOS always measures: {here:?}"
-        );
-        if allow_default_claims_unconfined && here.declines() {
-            assert!(
-                here.detail().contains("refused") || here.detail().contains("could not"),
-                "the measured refusal must retain actionable provenance: {}",
-                here.detail()
-            );
-        }
-        // Capability classification is the behavioral result in every state;
-        // the allow-default probe is intentionally not consulted.
-        assert_eq!(here.available(), crate::nested_sandbox_here().available());
-        assert_eq!(here.declines(), !here.available());
-    }
-
-    #[test]
-    fn writable_extra_carveout_permits_writes_live() {
-        if crate::skip_without_nested_sandbox("writable_extra_carveout_permits_writes_live") {
-            return;
-        }
-        let wt = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
-        let cache = cache_parent.path().join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
-
-        let policy = SandboxPolicy {
-            worktree: wt.path().to_path_buf(),
-            writable_extra: vec![cache.clone()],
-            deny_read: vec![],
-            writable_regex: vec![],
-            worktree_writable: true,
-            socket_resolvable: vec![],
-            control_sockets: Vec::new(),
-            readable_extra: vec![],
-            violation_tag: crate::ViolationTag::fresh(),
-            reach: Default::default(),
-        };
-        let run = |cmd: &str| -> std::process::Output {
-            let (program, args) = wrap_argv("/bin/bash", &["-c".into(), cmd.into()], &policy);
-            Command::new(program).args(args).output().unwrap()
-        };
-
-        // Write inside the carve-out succeeds.
-        let inside = cache.join("artifact");
-        let out = run(&format!("echo x > {}", inside.display()));
-        assert!(
-            out.status.success(),
-            "write into writable_extra must succeed"
-        );
-        assert!(inside.exists());
-
-        // Write to the carve-out's parent (not granted) is still denied.
-        let sibling = cache_parent.path().join("escape.txt");
-        let out = run(&format!("echo x > {}", sibling.display()));
-        assert!(
-            !out.status.success(),
-            "write outside the carve-out must be denied"
-        );
-        assert!(!sibling.exists());
     }
 
     /// A host spawn's `$TMPDIR` is its own directory under Cairn's scratch

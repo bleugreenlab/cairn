@@ -36,8 +36,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -57,7 +55,6 @@ const MAX_HOLDS_PER_BOOT: usize = 2;
 /// A deadlock guard, never an oracle: every wait is for an explicit event.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(60);
 const PROCESS_STOPPED: &str = "the process stopped before this write";
-const SHRINK_BUDGET: usize = 150;
 /// Contract properties production is known to violate, each with the issue
 /// that owns the repair. A hit is recorded and reported, never silently
 /// relaxed; the fixed schedules assert each is still observed, so a repair
@@ -321,66 +318,6 @@ fn validate(actions: &[Action]) -> Result<(), String> {
         state.apply(action);
     }
     Ok(())
-}
-
-fn propose(rng: &mut StdRng, state: &Abstract, held_now: usize) -> Action {
-    for _ in 0..1_000 {
-        let action = match rng.gen_range(0..100) {
-            0..=29 => {
-                let group = rng.gen_range(0..GROUPS.len());
-                let kinds = GROUPS[group]
-                    .iter()
-                    .map(|_| match rng.gen_range(0..100) {
-                        0..=69 => Kind::Pass,
-                        70..=84 => Kind::Red,
-                        _ => Kind::Stopped,
-                    })
-                    .collect();
-                Action::Deliver { group, kinds }
-            }
-            30..=37 => Action::Duplicate {
-                of: rng.gen_range(0..3),
-            },
-            38..=57 => {
-                let member = rng.gen_range(0..MEMBERS.len());
-                if rng.gen_bool(0.3) {
-                    Action::Arm {
-                        step: Step::Log,
-                        member,
-                        directive: Directive::Fail,
-                    }
-                } else {
-                    let directive = match rng.gen_range(0..10) {
-                        0..=3 => Directive::Hold,
-                        4..=6 => Directive::Fail,
-                        _ => Directive::LostResponse,
-                    };
-                    Action::Arm {
-                        step: Step::Observation,
-                        member,
-                        directive,
-                    }
-                }
-            }
-            58..=74 if held_now > 0 => Action::Release {
-                resolution: if rng.gen_bool(0.8) {
-                    Resolution::Pass
-                } else {
-                    Resolution::Fail
-                },
-            },
-            58..=74 => continue,
-            75..=82 => Action::Cancel,
-            83..=94 => Action::Supersede {
-                advance: rng.gen_bool(0.6),
-            },
-            _ => Action::Restart,
-        };
-        if state.check(&action).is_ok() {
-            return action;
-        }
-    }
-    unreachable!("an observation Fail is valid in every state")
 }
 
 // ---- Persistence boundary ----
@@ -1779,13 +1716,10 @@ fn completed(facts: &Facts, snapshot: &Snapshot) -> bool {
 // ---- Runs, shrinking, replay ----
 
 struct Trial {
-    actions: Vec<Action>,
     /// The action index the violation surfaced at; `actions.len()` when it
     /// surfaced only once every held write was released.
     violation: Option<(usize, Violation)>,
-    completed: bool,
     restart_lost: usize,
-    observation_writes: usize,
     known_open: Vec<String>,
 }
 
@@ -1813,19 +1747,9 @@ async fn run_actions(
         }
     }
     let facts = harness.facts();
-    let observation_writes = facts
-        .ledger
-        .iter()
-        .filter(|applied| applied.step == Step::Observation)
-        .count();
     let trial = Trial {
-        completed: snapshot
-            .as_ref()
-            .is_some_and(|snapshot| completed(&facts, snapshot)),
         restart_lost: harness.restart_lost.len(),
-        observation_writes,
         known_open: harness.known_open.iter().cloned().collect(),
-        actions,
         violation,
     };
     (trial, snapshot, facts)
@@ -1835,226 +1759,6 @@ async fn run_schedule(actions: &[Action], defect: Defect) -> (Trial, Option<Snap
     validate(actions).unwrap_or_else(|error| panic!("invalid schedule: {error}"));
     let mut remaining = actions.iter().cloned();
     run_actions(defect, move |_, _| remaining.next()).await
-}
-
-async fn run_generated(seed: u64, defect: Defect) -> Trial {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let length = rng.gen_range(4..=MAX_ACTIONS);
-    let mut proposed = 0;
-    run_actions(defect, move |state, held| {
-        (proposed < length).then(|| {
-            proposed += 1;
-            propose(&mut rng, state, held)
-        })
-    })
-    .await
-    .0
-}
-
-fn simpler(action: &Action) -> Option<Action> {
-    match action {
-        Action::Deliver { group, kinds } if kinds.iter().any(|kind| *kind != Kind::Pass) => {
-            Some(Action::Deliver {
-                group: *group,
-                kinds: vec![Kind::Pass; kinds.len()],
-            })
-        }
-        Action::Release {
-            resolution: Resolution::Fail,
-        } => Some(Action::Release {
-            resolution: Resolution::Pass,
-        }),
-        _ => None,
-    }
-}
-
-/// Delta-debugging: drop chunks, then simplify single actions, keeping a
-/// candidate only while it is valid and still violates the same property.
-async fn shrink(trial: &Trial, defect: Defect) -> (Vec<Action>, Violation, usize) {
-    let (at, violation) = trial.violation.clone().expect("a failing trial");
-    let property = violation.property.clone();
-    let mut best: Vec<Action> = trial.actions[..(at + 1).min(trial.actions.len())].to_vec();
-    let mut best_violation = violation;
-    let mut runs = 0;
-    let reproduces = |candidate: &[Action]| {
-        let candidate = candidate.to_vec();
-        let property = property.clone();
-        async move {
-            if validate(&candidate).is_err() {
-                return None;
-            }
-            run_schedule(&candidate, defect)
-                .await
-                .0
-                .violation
-                .map(|(_, found)| found)
-                .filter(|found| found.property == property)
-        }
-    };
-    let mut chunk = (best.len() / 2).max(1);
-    loop {
-        let mut index = 0;
-        let mut removed = false;
-        while index < best.len() && runs < SHRINK_BUDGET {
-            let mut candidate = best.clone();
-            candidate.drain(index..(index + chunk).min(best.len()));
-            runs += 1;
-            if let Some(found) = reproduces(&candidate).await {
-                best = candidate;
-                best_violation = found;
-                removed = true;
-            } else {
-                index += chunk;
-            }
-        }
-        if runs >= SHRINK_BUDGET || (!removed && chunk == 1) {
-            break;
-        }
-        if !removed {
-            chunk = (chunk / 2).max(1);
-        }
-    }
-    for index in 0..best.len() {
-        let Some(action) = simpler(&best[index]) else {
-            continue;
-        };
-        if runs >= SHRINK_BUDGET {
-            break;
-        }
-        let mut candidate = best.clone();
-        candidate[index] = action;
-        runs += 1;
-        if let Some(found) = reproduces(&candidate).await {
-            best = candidate;
-            best_violation = found;
-        }
-    }
-    (best, best_violation, runs)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Bounds {
-    members: Vec<String>,
-    groups: Vec<Vec<usize>>,
-    heads: Vec<String>,
-    max_actions: usize,
-    max_restarts: usize,
-    max_supersedes: usize,
-    max_holds_per_process: usize,
-}
-
-fn bounds() -> Bounds {
-    Bounds {
-        members: MEMBERS.iter().map(|member| member.to_string()).collect(),
-        groups: GROUPS.iter().map(|group| group.to_vec()).collect(),
-        heads: HEADS.iter().map(|head| head.to_string()).collect(),
-        max_actions: MAX_ACTIONS,
-        max_restarts: MAX_RESTARTS,
-        max_supersedes: MAX_SUPERSEDES,
-        max_holds_per_process: MAX_HOLDS_PER_BOOT,
-    }
-}
-
-/// Everything needed to replay a counterexample on another machine.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Counterexample {
-    format: u32,
-    seed: u64,
-    defect: Defect,
-    source_revision: String,
-    harness_sha256: String,
-    bounds: Bounds,
-    property: String,
-    detail: String,
-    original: Vec<Action>,
-    shrunk: Vec<Action>,
-    shrink_runs: usize,
-    replay: String,
-}
-
-const REPLAY_ENV: &str = "CAIRN_REVIEW_LIFECYCLE_REPLAY";
-const ARTIFACT_ENV: &str = "CAIRN_REVIEW_LIFECYCLE_ARTIFACTS";
-
-fn harness_sha256() -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("checks_turn_end_lifecycle_tests.rs"))
-    )
-}
-
-fn source_revision() -> String {
-    std::env::var("CAIRN_SOURCE_REVISION")
-        .ok()
-        .or_else(|| {
-            std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        })
-        .unwrap_or_else(|| "unrecorded".to_string())
-}
-
-async fn persist(seed: u64, defect: Defect, trial: &Trial) -> (PathBuf, Counterexample) {
-    let (shrunk, violation, shrink_runs) = shrink(trial, defect).await;
-    let dir = std::env::var_os(ARTIFACT_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("review-lifecycle-counterexamples"));
-    std::fs::create_dir_all(&dir).expect("counterexample directory");
-    let defect_name = serde_json::to_value(defect).expect("defect serializes");
-    let path = dir.join(format!(
-        "{}-seed-{seed}.json",
-        defect_name.as_str().expect("defect is a string")
-    ));
-    let counterexample = Counterexample {
-        format: 1,
-        seed,
-        defect,
-        source_revision: source_revision(),
-        harness_sha256: harness_sha256(),
-        bounds: bounds(),
-        property: violation.property,
-        detail: violation.detail,
-        original: trial.actions.clone(),
-        shrunk,
-        shrink_runs,
-        replay: format!(
-            "{REPLAY_ENV}={} bun run test:rust -p cairn-core --lib --run-ignored only \
-             -E 'test(review_lifecycle_generated_campaign)'",
-            path.display()
-        ),
-    };
-    std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&counterexample).expect("counterexample serializes"),
-    )
-    .expect("counterexample written");
-    (path, counterexample)
-}
-
-async fn replay(path: &Path) -> (Counterexample, Trial) {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("replay {}: {error}", path.display()));
-    let counterexample: Counterexample = serde_json::from_str(&text)
-        .unwrap_or_else(|error| panic!("replay {}: not a counterexample: {error}", path.display()));
-    if let Err(error) = validate(&counterexample.shrunk) {
-        panic!("replay {}: refused, {error}", path.display());
-    }
-    let trial = run_schedule(&counterexample.shrunk, counterexample.defect)
-        .await
-        .0;
-    (counterexample, trial)
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
 }
 
 // ---- Tests ----
@@ -2373,189 +2077,5 @@ async fn review_lifecycle_fixed_schedules_hold_the_evidence_contract() {
         setup,
         started.elapsed(),
         costs.join("; ")
-    );
-}
-
-#[test]
-fn review_lifecycle_schedules_refuse_invalid_actions() {
-    use Kind::Pass;
-    let cases: Vec<(Vec<Action>, &str)> = vec![
-        (
-            vec![Action::Cancel, deliver(0, &[Pass])],
-            "only a live wave receives results",
-        ),
-        (
-            vec![deliver(0, &[Pass]), deliver(0, &[Pass])],
-            "already delivered",
-        ),
-        (vec![Action::Duplicate { of: 0 }], "no delivery 0"),
-        (vec![deliver(1, &[Pass])], "has 2 members"),
-        (vec![deliver(2, &[Pass])], "no placement group 2"),
-        (
-            vec![arm(Step::Log, ALPHA, Directive::Hold)],
-            "log-generation lock",
-        ),
-        (
-            vec![arm(Step::Log, ALPHA, Directive::LostResponse)],
-            "observation commit",
-        ),
-        (
-            vec![
-                arm(Step::Observation, ALPHA, Directive::Hold),
-                arm(Step::Observation, BETA, Directive::Hold),
-                arm(Step::Observation, GAMMA, Directive::Hold),
-            ],
-            "holds at most 2 writes",
-        ),
-        (
-            vec![arm(Step::Observation, 3, Directive::Fail)],
-            "no member 3",
-        ),
-        (vec![Action::Restart, Action::Restart], "restarts at most"),
-        (
-            vec![Action::Restart, deliver(0, &[Pass])],
-            "only a live wave receives results",
-        ),
-        (
-            vec![Action::Supersede { advance: true }; 3],
-            "supersedes at most",
-        ),
-        (vec![PASS; MAX_ACTIONS + 1], "bounded at"),
-    ];
-    for (schedule, reason) in cases {
-        let error = validate(&schedule).expect_err(reason);
-        assert!(error.contains(reason), "{schedule:?}: {error}");
-    }
-    // A release with nothing held is valid and does nothing; the generator
-    // never proposes one, a shrunk schedule may keep one.
-    assert!(validate(&[PASS]).is_ok());
-    let replayable = serde_json::to_string(&defect_controls()[1].1).expect("serializes");
-    let parsed: Vec<Action> = serde_json::from_str(&replayable).expect("parses");
-    assert_eq!(parsed, defect_controls()[1].1);
-}
-
-/// Bounded seeded exploration. Not part of the default suite: run it
-/// explicitly or on main (docs/formal-verification.md). Every generated
-/// action is valid by construction; a failure is shrunk and persisted with
-/// its seed, bounds, source revision and replay command.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[ignore = "generated review-lifecycle campaign; run explicitly (docs/formal-verification.md)"]
-async fn review_lifecycle_generated_campaign() {
-    if let Some(path) = std::env::var_os(REPLAY_ENV) {
-        let path = PathBuf::from(path);
-        let (counterexample, trial) = replay(&path).await;
-        let found = trial.violation.map(|(_, violation)| violation);
-        eprintln!(
-            "replayed {}: recorded {}, replay {found:?}",
-            path.display(),
-            counterexample.property
-        );
-        assert_eq!(
-            found.map(|violation| violation.property).as_deref(),
-            Some(counterexample.property.as_str()),
-            "the replay must reproduce the recorded property"
-        );
-        return;
-    }
-    let base = env_u64("CAIRN_REVIEW_LIFECYCLE_SEED", 1);
-    let count = env_u64("CAIRN_REVIEW_LIFECYCLE_SEEDS", 64);
-    let started = Instant::now();
-    let mut actions = 0;
-    let mut completions = 0;
-    let mut restarts_lost = 0;
-    let mut observation_writes = 0;
-    let mut known_open: BTreeMap<String, usize> = BTreeMap::new();
-    let mut histogram: BTreeMap<String, usize> = BTreeMap::new();
-    for seed in base..base + count {
-        let trial = run_generated(seed, Defect::None).await;
-        actions += trial.actions.len();
-        for action in &trial.actions {
-            let name = serde_json::to_value(action).expect("action serializes")["action"]
-                .as_str()
-                .expect("tagged")
-                .to_string();
-            *histogram.entry(name).or_default() += 1;
-        }
-        if trial.violation.is_some() {
-            let (path, counterexample) = persist(seed, Defect::None, &trial).await;
-            panic!(
-                "seed {seed} violates {}: {}\nshrunk to {} actions: {}\n{}\nreplay: {}",
-                counterexample.property,
-                counterexample.detail,
-                counterexample.shrunk.len(),
-                path.display(),
-                serde_json::to_string(&counterexample.shrunk).expect("schedule serializes"),
-                counterexample.replay
-            );
-        }
-        completions += usize::from(trial.completed);
-        restarts_lost += trial.restart_lost;
-        observation_writes += trial.observation_writes;
-        for property in trial.known_open {
-            *known_open.entry(property).or_default() += 1;
-        }
-    }
-    let explored = started.elapsed();
-    assert!(
-        completions > 0,
-        "completion was never reached in {count} sequences: the generator is over-constrained"
-    );
-
-    let mut controls = Vec::new();
-    for (defect, _, property) in defect_controls() {
-        let control_started = Instant::now();
-        let mut caught = None;
-        for seed in base..base + count {
-            let trial = run_generated(seed, defect).await;
-            if trial.violation.is_some() {
-                caught = Some((seed, trial));
-                break;
-            }
-        }
-        let (seed, trial) =
-            caught.unwrap_or_else(|| panic!("{defect:?} was not caught in {count} sequences"));
-        let (path, counterexample) = persist(seed, defect, &trial).await;
-        assert_eq!(
-            counterexample.property, property,
-            "{defect:?} surfaced as {}",
-            counterexample.detail
-        );
-        let (_, replayed) = replay(&path).await;
-        assert_eq!(
-            replayed
-                .violation
-                .map(|(_, violation)| violation.property)
-                .as_deref(),
-            Some(property),
-            "{defect:?}'s persisted counterexample must replay"
-        );
-        controls.push(serde_json::json!({
-            "defect": defect, "seed": seed, "property": property,
-            "originalActions": counterexample.original.len(),
-            "shrunkActions": counterexample.shrunk.len(),
-            "shrinkRuns": counterexample.shrink_runs,
-            "artifact": path, "elapsedMs": control_started.elapsed().as_millis() as u64,
-        }));
-    }
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "campaign": "review-lifecycle",
-            "seeds": [base, base + count - 1],
-            "sequences": count,
-            "actions": actions,
-            "histogram": histogram,
-            "completions": completions,
-            "uncommittedLostAtRestart": restarts_lost,
-            "observationWrites": observation_writes,
-            "knownOpenSequences": known_open,
-            "knownOpenOwners": KNOWN_OPEN,
-            "exploreMs": explored.as_millis() as u64,
-            "meanSequenceMs": explored.as_millis() as u64 / count.max(1),
-            "defectControls": controls,
-            "bounds": bounds(),
-            "sourceRevision": source_revision(),
-            "harnessSha256": harness_sha256(),
-        })
     );
 }

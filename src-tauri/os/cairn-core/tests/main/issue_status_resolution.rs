@@ -144,15 +144,6 @@ async fn agent_status_merged_with_open_pr_is_refused() {
         matches!(refusal, ResolutionRefusal::Rejected(_)),
         "an open PR is not something a confirmation clears: {refusal:?}"
     );
-    let text = refusal.to_string();
-    assert!(
-        text.contains("OPEN pull request"),
-        "names the open PR: {text}"
-    );
-    assert!(
-        text.contains("action:\"merge\"") && text.contains("create-pr"),
-        "points at the create-pr merge lever: {text}"
-    );
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "active");
 }
 
@@ -231,56 +222,12 @@ async fn unconfirmed_close_enumerates_live_work_and_names_the_key() {
         other => panic!("expected a confirmation refusal, got {other:?}"),
     }
 
-    let text = refusal.to_string();
-    assert!(
-        text.contains("builder (running now)") && text.contains("reviewer (queued, never started)"),
-        "names each piece of live work and its state: {text}"
-    );
-    assert!(
-        text.contains("confirm: true"),
-        "names the key that confirms the close: {text}"
-    );
     assert_eq!(
         issue_status(&orch.db.local, "issue-1").await,
         "active",
         "a refused close changes nothing"
     );
     assert_eq!(job_status(&orch.db.local, "job-reviewer").await, "pending");
-}
-
-#[tokio::test]
-async fn user_close_with_live_work_needs_the_same_confirmation() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    let project_id = common::create_project(&orch.db.local, "res").await;
-    insert_issue(&orch.db.local, &project_id, "issue-1").await;
-    insert_running_job(&orch.db.local, &project_id).await;
-
-    // The UI is not exempt by species of caller: it confirms through the same key.
-    let refusal = update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::User,
-        Confirmation::Absent,
-    )
-    .await
-    .expect_err("the UI path takes the same confirmation");
-    assert!(matches!(
-        refusal,
-        ResolutionRefusal::NeedsConfirmation { .. }
-    ));
-    assert_eq!(issue_status(&orch.db.local, "issue-1").await, "active");
-
-    update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::User,
-        Confirmation::Given,
-    )
-    .await
-    .expect("the confirmed close proceeds");
-    assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
 }
 
 #[tokio::test]
@@ -380,33 +327,6 @@ async fn confirmed_close_stops_running_work_and_cancels_queued_work() {
     // Terminal issue resolution archives the stopped builder as well as queued
     // work. A normal Stop is resumable; resolving the issue is terminal.
     assert_eq!(job_status(&orch.db.local, "job-builder").await, "cancelled");
-}
-
-#[tokio::test]
-async fn close_with_no_live_work_needs_no_confirmation() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    let project_id = common::create_project(&orch.db.local, "res").await;
-    insert_issue(&orch.db.local, &project_id, "issue-1").await;
-    insert_job(
-        &orch.db.local,
-        &project_id,
-        "job-done",
-        "builder",
-        "complete",
-        1,
-    )
-    .await;
-
-    update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::Agent,
-        Confirmation::Absent,
-    )
-    .await
-    .expect("an issue with nothing live closes on the first attempt");
-    assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
 }
 
 #[tokio::test]

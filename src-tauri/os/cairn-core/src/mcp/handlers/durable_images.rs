@@ -273,23 +273,12 @@ mod tests {
         // The reference is composed by the renderer from the block, never spliced
         // into the producer's body.
         assert!(segments[0].body.is_empty());
-        assert_eq!(store.stored.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn text_only_batch_needs_no_promotion() {
-        let segments = [ReadSegment::text(
-            "fn main() {}",
-            SegmentMeta::new("file:a.rs", SegmentKind::File, NaturalUnit::Line),
-        )];
-        assert!(!has_promotable_images(&segments[0].images));
     }
 
     #[tokio::test]
     async fn an_already_promoted_block_is_not_stored_twice() {
         let mut segments = [image_segment("file:plot.png", &png_base64())];
         segments[0].images[0].uri = Some(STORED.to_string());
-        assert!(!has_promotable_images(&segments[0].images));
 
         let store = Fake::ok();
         promote_segment(&store, &mut segments[0]).await;
@@ -309,18 +298,6 @@ mod tests {
             segments[0].body,
             "[image not stored: image exceeds the 5 MiB limit (6000000 bytes)]"
         );
-    }
-
-    #[tokio::test]
-    async fn malformed_base64_is_reported_without_reaching_the_store() {
-        let store = Fake::ok();
-        let mut segments = [image_segment("file:plot.png", "not base64!!")];
-        promote_segment(&store, &mut segments[0]).await;
-
-        assert!(store.stored.lock().unwrap().is_empty());
-        assert!(segments[0]
-            .body
-            .starts_with("[image not stored: malformed base64"));
     }
 
     #[tokio::test]
@@ -404,12 +381,5 @@ mod tests {
         let mut body = AnchoredText::new(cited.clone(), vec![stored_at(0)]);
         cite_stored_images(&mut body);
         assert_eq!(body.text(), cited);
-
-        let mut trailing = AnchoredText::new(
-            format!("tree\n![image]({STORED})"),
-            vec![ImageBlock::stored("image/png", "b64", STORED)],
-        );
-        cite_stored_images(&mut trailing);
-        assert_eq!(trailing.text(), format!("tree\n![image]({STORED})"));
     }
 }

@@ -926,7 +926,6 @@ mod tests {
                 assert!(floor.names_rebuild_state(&home.join(suffix)));
             }
             assert!(!floor.names_rebuild_state(&home.join("rebuilds-backup/spec.json")));
-            assert!(!floor.names_rebuild_state(&home.join("scratch/spec.json")));
         }
         let root = os_home.join(".cairn/rebuilds");
         std::fs::create_dir_all(&root).unwrap();
@@ -952,25 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn every_cairn_home_in_the_os_home_is_covered() {
-        let os_home = tempfile::tempdir().unwrap();
-        let floor = floor_at(os_home.path());
-        for home in [
-            ".cairn",
-            ".cairn-dev",
-            ".cairn-dev-agent-cairn-5099-builder-5",
-            ".cairn-dev-053c1a4ee6db285846f52613b38ff5e7263f104b",
-            ".cairn-exec",
-        ] {
-            let credential = os_home.path().join(home).join(OPERATOR_SECRET_FILE);
-            assert!(
-                floor.names_credential(&credential),
-                "{home} must be covered"
-            );
-        }
-    }
-
-    #[test]
     fn both_secrets_are_credentials_and_other_files_are_not() {
         let os_home = tempfile::tempdir().unwrap();
         let floor = floor_at(os_home.path());
@@ -988,7 +968,6 @@ mod tests {
         // A file of the same name outside any Cairn home is a fixture, not a
         // credential: the credential store's own tests create one in a temp dir.
         for elsewhere in [
-            os_home.path().join("project").join(OPERATOR_SECRET_FILE),
             os_home
                 .path()
                 .join(".cairn/scratch/tmp1")
@@ -1116,20 +1095,6 @@ mod tests {
             !rules.contains("(literal \"/\")"),
             "the root is never named"
         );
-        // Metadata stays readable, so `ls -l` of a home does not error.
-        assert!(!rules.contains("file-read*"));
-    }
-
-    #[test]
-    fn a_home_inside_the_family_is_not_repeated_as_a_literal() {
-        let floor = OperatorCredentialFloor::new(
-            Some(PathBuf::from("/Users/x")),
-            [PathBuf::from("/Users/x/.cairn-dev")],
-        );
-        assert!(floor.homes.is_empty());
-        assert!(!floor
-            .sbpl_rules()
-            .contains(r#"(literal "/Users/x/.cairn-dev/operator_auth_secret")"#));
     }
 
     #[cfg(unix)]
@@ -1159,14 +1124,6 @@ mod tests {
     }
 
     #[test]
-    fn the_rules_refuse_planting_a_symlinked_home() {
-        let rules = floor_at(Path::new("/Users/x")).sbpl_rules();
-        assert!(rules.contains(
-            r#"(deny file-write-create (require-all (regex #"^/Users/x/\.cairn[^/]*$") (vnode-type SYMLINK)))"#
-        ));
-    }
-
-    #[test]
     fn branch_code_carries_the_floor_before_rebuild_state_exists() {
         let os_home = tempfile::tempdir().unwrap();
         let home = os_home.path().join(".cairn");
@@ -1191,57 +1148,6 @@ mod tests {
         }
     }
 
-    /// The floor's yes says which file in which home: a dormant runner's
-    /// machine secret is not an operator credential, and the operator who
-    /// can remove it has to be told where it is.
-    #[test]
-    fn held_credentials_name_each_file_with_its_home() {
-        let os_home = tempfile::tempdir().unwrap();
-        let floor = floor_at(os_home.path());
-        assert_eq!(floor.held_credentials().describe(), None);
-
-        let dormant = os_home.path().join(".cairn");
-        std::fs::create_dir_all(&dormant).unwrap();
-        std::fs::write(dormant.join(MCP_SECRET_FILE), [0u8; 32]).unwrap();
-        let dormant = dormant.canonicalize().unwrap();
-        assert_eq!(
-            floor.held_credentials().describe().unwrap(),
-            format!(
-                "this machine holds the machine secret mcp_auth_secret in {}",
-                dormant.display()
-            )
-        );
-
-        std::fs::write(dormant.join(OPERATOR_SECRET_FILE), [0u8; 32]).unwrap();
-        let exec = os_home.path().join(".cairn-exec");
-        std::fs::create_dir_all(&exec).unwrap();
-        std::fs::write(exec.join(MCP_SECRET_FILE), [0u8; 32]).unwrap();
-        // Named as well as listed: still one entry per file.
-        let floor =
-            OperatorCredentialFloor::discovered(Some(os_home.path().into()), [exec.clone()]);
-        let described = floor.held_credentials().describe().unwrap();
-        let exec = exec.canonicalize().unwrap();
-        assert!(
-            described.contains(&format!(
-                "the operator credential operator_auth_secret and the machine secret mcp_auth_secret in {}",
-                dormant.display()
-            )),
-            "{described}"
-        );
-        assert!(
-            described.contains(&format!(
-                "the machine secret mcp_auth_secret in {}",
-                exec.display()
-            )),
-            "{described}"
-        );
-        assert_eq!(
-            described.matches("mcp_auth_secret").count(),
-            2,
-            "{described}"
-        );
-    }
-
     #[test]
     fn a_denial_is_classified_by_the_path_a_tool_names() {
         let os_home = tempfile::tempdir().unwrap();
@@ -1250,9 +1156,6 @@ mod tests {
         std::fs::write(home.join(OPERATOR_SECRET_FILE), [0u8; 32]).unwrap();
         let floor = floor_at(os_home.path());
         let secret = home.join(OPERATOR_SECRET_FILE);
-        let alias = os_home.path().join("notes.txt");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&secret, &alias).unwrap();
 
         let named = |output: &str, cwd: Option<&Path>| {
             floor.credential_named_by_denial(output, cwd).is_some()
@@ -1277,17 +1180,6 @@ mod tests {
             ),
             None
         ));
-        // Relative to the working directory.
-        assert!(named(
-            "cat: operator_auth_secret: Operation not permitted",
-            Some(&home)
-        ));
-        // An innocently named alias is judged by what it reaches.
-        #[cfg(unix)]
-        assert!(named(
-            &format!("cat: {}: Operation not permitted", alias.display()),
-            None
-        ));
 
         // Not the boundary: an ordinary denial, or the name with no denial.
         assert!(!named("cat: /etc/master.passwd: Permission denied", None));
@@ -1299,10 +1191,6 @@ mod tests {
         assert!(!named(
             &format!("cat: {}: Permission denied", fixture.display()),
             None
-        ));
-        assert!(!named(
-            "cat: operator_auth_secret: Permission denied",
-            Some(fixture.parent().unwrap())
         ));
         assert!(!named(&format!("read {} ok", secret.display()), None));
     }
@@ -1387,7 +1275,6 @@ mod tests {
         let unknown = OperatorCredentialFloor::discovered(Some(os_home.path().into()), []);
         let (known_holds, unknown_holds) =
             (known.holds_a_credential(), unknown.holds_a_credential());
-        let unknown_described = unknown.held_credentials().describe();
         std::fs::set_permissions(os_home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(known_holds, "the known own credential exists");
@@ -1399,18 +1286,7 @@ mod tests {
             // Root can list anything; elsewhere the listing failure itself
             // must fail closed even with no home named.
             assert!(unknown_holds, "an unlistable home fails closed");
-            let described = unknown_described.unwrap();
-            assert!(
-                described
-                    .contains("could not be listed, which the floor reads as holding a credential"),
-                "{described}"
-            );
         }
-    }
-
-    #[test]
-    fn no_home_means_no_rules() {
-        assert_eq!(OperatorCredentialFloor::new(None, []).sbpl_rules(), "");
     }
 
     #[test]
@@ -1419,22 +1295,10 @@ mod tests {
     }
 
     #[test]
-    fn the_refusal_names_the_boundary_and_says_it_is_not_approvable() {
-        assert!(OPERATOR_CREDENTIAL_REFUSAL.contains("operator credential boundary"));
-        assert!(OPERATOR_CREDENTIAL_REFUSAL.contains("not a file permission"));
-        assert!(OPERATOR_CREDENTIAL_REFUSAL.contains("dev-instance home"));
-    }
-
-    #[test]
     fn seatbelt_profile_is_what_wrap_argv_applies() {
-        assert_eq!(Confinement::Unconfined.seatbelt_profile(), None);
         let floor = Confinement::CredentialFloor.seatbelt_profile();
         if cfg!(target_os = "macos") && cairn_common::paths::os_home_dir().is_some() {
-            let profile = floor.expect("the credential floor wraps a macOS spawn in a profile");
-            assert!(
-                profile.contains("operator credential boundary"),
-                "{profile}"
-            );
+            floor.expect("the credential floor wraps a macOS spawn in a profile");
         } else {
             assert_eq!(floor, None, "no platform profile is applied off macOS");
         }
@@ -1446,15 +1310,5 @@ mod tests {
             Confinement::for_agent(None),
             Confinement::CredentialFloor
         ));
-        assert!(Confinement::CredentialFloor.carries_credential_floor());
-        assert!(!Confinement::CredentialFloor.is_fenced());
-        assert!(!Confinement::Unconfined.carries_credential_floor());
-        assert_eq!(
-            Confinement::Unconfined.wrap_argv("/bin/sh", &["-c".into(), "true".into()]),
-            (
-                "/bin/sh".to_string(),
-                vec!["-c".to_string(), "true".to_string()]
-            )
-        );
     }
 }

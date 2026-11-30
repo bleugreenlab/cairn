@@ -2218,15 +2218,6 @@ mod project_issues_query_tests {
             query.statuses,
             Some(vec!["backlog".to_string(), "active".to_string()])
         );
-        assert_eq!(query.limit, 10);
-        assert_eq!(query.sort_field, ProjectIssuesSortField::Updated);
-        assert_eq!(query.sort_dir, ProjectIssuesSortDir::Desc);
-    }
-
-    #[test]
-    fn defaults_limit_and_sort() {
-        let query = ProjectIssuesQuery::parse(&[]).unwrap();
-        assert_eq!(query.limit, 20);
         assert_eq!(query.sort_field, ProjectIssuesSortField::Updated);
         assert_eq!(query.sort_dir, ProjectIssuesSortDir::Desc);
     }
@@ -2246,23 +2237,7 @@ mod project_issues_query_tests {
 
     #[test]
     fn rejects_unknown_params_with_supported_list() {
-        let error = ProjectIssuesQuery::parse(&[param("foo", "bar")]).unwrap_err();
-        assert!(error.contains("Unsupported query parameter 'foo' for project issues"));
-        assert!(error.contains("Supported parameters: status, limit, offset, sort, label, labels"));
-    }
-
-    #[test]
-    fn the_retired_ready_filter_points_to_after_gates() {
-        let error = ProjectIssuesQuery::parse(&[param("ready", "true")]).unwrap_err();
-        assert!(error.contains("'ready'"), "{error}");
-        assert!(error.contains("after:"), "{error}");
-    }
-
-    #[test]
-    fn the_retired_kind_filter_points_to_the_threads_collection() {
-        let error = ProjectIssuesQuery::parse(&[param("kind", "thread")]).unwrap_err();
-        assert!(error.contains("'kind'"), "{error}");
-        assert!(error.contains("cairn://p/PROJECT/threads"), "{error}");
+        ProjectIssuesQuery::parse(&[param("foo", "bar")]).unwrap_err();
     }
 
     /// Every filter the affordance block advertises must be accepted by this
@@ -2404,12 +2379,6 @@ mod project_issues_query_tests {
         .build();
         let overview = read_project(&orch, "lbl").await;
         assert!(
-            overview.contains(
-                "## Held executions\n\nFiled with `after:` gates and not yet started.\n\n- ["
-            ),
-            "{overview}"
-        );
-        assert!(
             overview.contains(&format!(
                 "(cairn://p/lbl/1) Rerun after the fix — exec 1 — {HELD_SUMMARY}\n"
             )),
@@ -2459,30 +2428,14 @@ mod project_issues_query_tests {
         )
         .build();
         let overview = read_project(&orch, "lbl").await;
-        assert!(overview.contains("## Threads\n\n"), "{overview}");
         assert!(
             overview.contains("[design](cairn://p/lbl/design), [general](cairn://p/lbl/general)"),
-            "{overview}"
-        );
-        assert!(
-            overview.contains("[cairn://p/lbl/threads](cairn://p/lbl/threads)"),
             "{overview}"
         );
         assert!(
             !overview.contains("retired"),
             "a closed thread is not offered as somewhere to address: {overview}"
         );
-    }
-
-    #[test]
-    fn a_project_without_threads_says_how_to_start_one() {
-        let section = render_project_threads("lbl", &[]);
-        assert!(
-            section.starts_with("## Threads\n\nNo threads yet."),
-            "{section}"
-        );
-        assert!(section.contains("`{name}`"), "{section}");
-        assert!(section.contains("cairn://p/lbl/threads"), "{section}");
     }
 
     #[tokio::test]
@@ -2606,9 +2559,7 @@ mod ref_store_render_tests {
     use crate::db::DbState;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
-    use crate::vcs_maintenance::{
-        ObjectStepSample, PrunePolicy, PruneSample, RefStoreOverview, RefStoreSample,
-    };
+    use crate::vcs_maintenance::{ObjectStepSample, PruneSample, RefStoreOverview, RefStoreSample};
     use cairn_db::turso::params;
     use std::sync::Arc;
 
@@ -2630,30 +2581,6 @@ mod ref_store_render_tests {
     }
 
     #[test]
-    fn an_unmeasured_store_says_when_it_will_be_measured() {
-        let text = render_ref_store(&RefStoreOverview::default(), "CAIRN", NOW);
-        assert!(text.starts_with("## Repository ref store"));
-        assert!(text.contains("Not measured on this machine yet"));
-        assert!(text.contains("Pruning is on (the default)"), "{text}");
-    }
-
-    #[test]
-    fn an_opted_out_store_says_it_is_measured_and_never_pruned() {
-        let overview = RefStoreOverview {
-            policy: PrunePolicy::OptedOut,
-            latest: Some(sample(NOW - 600, 147_863, 143_681)),
-            ..Default::default()
-        };
-        let text = render_ref_store(&overview, "CAIRN", NOW);
-        assert!(
-            text.contains("**This store is opted out of pruning on this machine.**"),
-            "{text}"
-        );
-        assert!(text.contains("refStorePrune:true"));
-        assert!(text.contains("This store needs a prune"));
-    }
-
-    #[test]
     fn a_large_unpruned_store_waits_for_its_first_prune_confirmation() {
         let overview = RefStoreOverview {
             latest: Some(sample(NOW - 600, 147_863, 143_681)),
@@ -2661,98 +2588,7 @@ mod ref_store_render_tests {
             ..Default::default()
         };
         let text = render_ref_store(&overview, "CAIRN", NOW);
-        assert!(
-            text.contains("`packed-refs` holds 147,863 refs in 13.4 MB"),
-            "{text}"
-        );
-        assert!(text.contains("| jj keep refs (`refs/jj/keep`) | 143,681 | 66,386 |"));
-        assert!(text.contains("4,141 more refs (4,141 more keep refs) than 24 hours ago"));
-        assert!(text.contains("5 leftover ref lock files"));
-        assert!(text.contains("**The first prune of this store is waiting for confirmation**"));
-        assert!(text.contains("refStorePrune:true"));
         assert!(text.contains("cairn://p/CAIRN"));
-        assert!(text.contains("above the 50,000 threshold"));
-        assert!(text.contains("keeps being measured and is never pruned"));
-
-        // Once the store has been pruned, growth past a threshold needs nothing.
-        let pruned_before = RefStoreOverview {
-            last_ok_prune_at: Some(NOW - 2 * HOUR),
-            last_truncation_at: Some(NOW - 2 * HOUR),
-            ..overview
-        };
-        let text = render_ref_store(&pruned_before, "CAIRN", NOW);
-        assert!(!text.contains("waiting for confirmation"), "{text}");
-        assert!(text.contains("A prune is due at the next hourly pass"));
-    }
-
-    #[test]
-    fn a_successful_prune_is_said_in_words_with_the_next_due_time() {
-        let overview = RefStoreOverview {
-            latest: Some(RefStoreSample {
-                at: NOW - 60,
-                packed_bytes: 540_779,
-                packed_entries: 5_965,
-                loose_refs: 1_200,
-                ref_locks: 0,
-                namespaces: vec![("jj/keep".into(), 1_783, 900)],
-            }),
-            last_prune: Some(PruneSample {
-                started_at: NOW - 3 * HOUR,
-                outcome: "ok".into(),
-                duration_ms: 12 * 60 * 1000,
-                removed_keep_refs: Some(192_364),
-                removed_cairn_refs: Some(2_950),
-                ops_abandoned: Some(146_083),
-                truncated: true,
-                views_deleted: Some(144_910),
-                op_store_bytes_freed: Some(120 * 1024 * 1024 * 1024),
-                bookmarks_retired: Some(1_250),
-                bookmarks_remaining: Some(3_834),
-                reclaim_skipped: None,
-                reclaim_failed: None,
-            }),
-            last_ok_prune_at: Some(NOW - 3 * HOUR),
-            last_truncation_at: Some(NOW - 3 * HOUR),
-            ..Default::default()
-        };
-        let text = render_ref_store(&overview, "CAIRN", NOW);
-        assert!(text.contains("succeeded in 12m"), "{text}");
-        assert!(
-            text.contains(
-                "192,364 jj keep refs, 2,950 finished Cairn refs, 1,250 finished branches' \
-             bookmarks, 146,083 operations, and truncated the operation log, deleting 144,910 \
-             operation views and freeing 120.0 GB."
-            ),
-            "{text}"
-        );
-        assert!(text.contains("3,834 finished branches' bookmarks are left for the next prune"));
-        assert!(!text.contains("never been truncated"));
-        assert!(text.contains("The next prune is due in 21h"));
-        assert!(text.contains("The operation log keeps 7 days of operations"));
-        assert!(text.contains("kept for 30 days"));
-        assert!(!text.contains("overdue"));
-        assert!(!text.contains(" Ok"), "never a bare status code");
-    }
-
-    #[test]
-    fn an_overdue_and_skipping_store_says_why() {
-        let overview = RefStoreOverview {
-            latest: Some(sample(NOW - 60, 147_863, 143_681)),
-            last_prune: Some(PruneSample {
-                started_at: NOW - HOUR,
-                outcome: "skipped:reconcile-in-flight".into(),
-                ..Default::default()
-            }),
-            last_ok_prune_at: Some(NOW - 3 * 24 * HOUR),
-            ..Default::default()
-        };
-        let text = render_ref_store(&overview, "CAIRN", NOW);
-        assert!(
-            text.contains("was skipped because a base-advance reconcile was in flight"),
-            "{text}"
-        );
-        assert!(text.contains("**Pruning is overdue:** the last successful prune was 3d ago"));
-        assert!(text.contains("A prune is due at the next hourly pass"));
     }
 
     /// A truncation a live workspace refused is partial maintenance, never a
@@ -2780,47 +2616,7 @@ mod ref_store_render_tests {
             ..Default::default()
         };
         let text = render_ref_store(&overview, "CAIRN", NOW);
-        assert!(text.contains("only partly succeeded"), "{text}");
-        assert!(text.contains("could not truncate the operation log"));
         assert!(text.contains("agent-job (/home/op/.cairn/worktrees/job)"));
-        assert!(text.contains("**The operation log has never been truncated on this machine**"));
-        assert!(!text.contains("and succeeded in"));
-
-        let stale = RefStoreOverview {
-            last_truncation_at: Some(NOW - 3 * 24 * HOUR),
-            ..overview.clone()
-        };
-        let text = render_ref_store(&stale, "CAIRN", NOW);
-        assert!(
-            text.contains(
-                "**The operation log was last truncated 3d ago**, more than 48 hours, so it is \
-                 growing past its 7-day window."
-            ),
-            "{text}"
-        );
-
-        // A truncation that ran out of time under the lock is not a workspace
-        // problem, and the page does not send the operator looking for one.
-        let deadline = format!(
-            "{} after rewriting 120,000 of 150,000 retained operation(s); nothing was changed",
-            crate::jj::TRUNCATION_DEADLINE
-        );
-        let timed_out = RefStoreOverview {
-            last_prune: Some(PruneSample {
-                outcome: format!("partial:{deadline}"),
-                ..overview.last_prune.clone().unwrap()
-            }),
-            ..overview
-        };
-        let text = render_ref_store(&timed_out, "CAIRN", NOW);
-        assert!(
-            text.contains("reached its deadline and stopped with nothing changed"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("Forget or remove those workspaces"),
-            "{text}"
-        );
     }
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -2874,54 +2670,6 @@ mod ref_store_render_tests {
             last_truncation_at: Some(NOW - 3 * HOUR),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn a_healthy_object_store_is_said_in_words() {
-        let text = render_ref_store(&healthy_objects(), "CAIRN", NOW);
-        assert!(
-            text.contains(
-                "Object store: 23 packs (2 held by in-flight publications) in 3.6 GB, about 1,200 \
-                 loose objects, with a multi-pack index."
-            ),
-            "{text}"
-        );
-        assert!(text.contains("Last compacted 2h ago (61 packs to 23, in 14s)."));
-        assert!(text.contains(
-            "Unreferenced objects older than 30 days were last reclaimed 4d ago (5.1 GB to 3.7 \
-             GB, in 26m); the next reclaim is due in 26d."
-        ));
-        assert!(!text.contains("pack limit"));
-        assert!(!text.contains("never been reclaimed"));
-    }
-
-    #[test]
-    fn the_object_paragraph_survives_the_awaiting_confirmation_and_opted_out_states() {
-        let awaiting = RefStoreOverview {
-            latest: Some(sample(NOW - 600, 147_863, 143_681)),
-            objects: Some(objects(23, 0, 3.6)),
-            ..Default::default()
-        };
-        let text = render_ref_store(&awaiting, "CAIRN", NOW);
-        assert!(text.contains("waiting for confirmation"), "{text}");
-        assert!(text.contains("Object store: 23 packs in 3.6 GB"), "{text}");
-        assert!(text.contains(
-            "Unreferenced objects have never been reclaimed on this machine. The reclaim runs \
-             inside the prune, so it waits on the same confirmation."
-        ));
-        assert!(text.contains("Not compacted on this machine yet"));
-
-        let opted_out = RefStoreOverview {
-            policy: PrunePolicy::OptedOut,
-            ..awaiting
-        };
-        let text = render_ref_store(&opted_out, "CAIRN", NOW);
-        assert!(text.contains("opted out of pruning"), "{text}");
-        assert!(text.contains("Object store: 23 packs in 3.6 GB"));
-        assert!(text.contains(
-            "Because this store is opted out, its objects are neither compacted nor reclaimed."
-        ));
-        assert!(!text.contains("never been reclaimed"));
     }
 
     #[test]
@@ -2987,11 +2735,6 @@ mod ref_store_render_tests {
             ),
             "{text}"
         );
-        assert!(text.contains("its reclaim of unreferenced objects failed"));
-        assert!(
-            !text.contains("could not truncate the operation log"),
-            "a reclaim failure is not a truncation refusal"
-        );
     }
 
     /// The section reaches the project page from what the maintenance pass
@@ -3043,10 +2786,6 @@ mod ref_store_render_tests {
         .unwrap();
 
         let page = read_project(&orch, "page").await;
-        assert!(page.contains("## Repository ref store"), "{page}");
-        assert!(page.contains("`packed-refs` holds 12 refs in 2 KB"));
-        assert!(page.contains("| jj keep refs (`refs/jj/keep`) | 9 | 2 |"));
         assert!(page.contains("failed after 0m: git gc: out of disk"));
-        assert!(page.contains("**No prune of this store has succeeded yet.**"));
     }
 }

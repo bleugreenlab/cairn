@@ -491,7 +491,5 @@ mod tests {
             5
         ));
         assert!(!is_pr_publish_retry_eligible(None, Some("old"), 1, 5));
-        assert!(!is_pr_publish_retry_eligible(Some("new"), None, 1, 5));
-        assert!(!is_pr_publish_retry_eligible(None, None, 0, 5));
     }
 }

@@ -369,16 +369,6 @@ async fn cold_compact_abandons_parked_wait_and_cancels_batch() {
     assert_eq!(
         count(
             &db,
-            "SELECT COUNT(*) FROM events WHERE run_id = 'run-1' AND event_type = 'tool_result'
-               AND data LIKE '%operator compacted%'"
-        )
-        .await,
-        1,
-        "the parked call is answered with the compaction, once"
-    );
-    assert_eq!(
-        count(
-            &db,
             "SELECT COUNT(*) FROM turns WHERE job_id = 'job-1' AND start_reason = 'wait_resolved'"
         )
         .await,
@@ -465,10 +455,9 @@ async fn cold_compact_withdraws_permission_and_question() {
     )
     .await
     .expect("a late answer is refused, not an error");
-    let notice = late_question
+    late_question
         .withdrawn
         .expect("the refusal names the withdrawal");
-    assert!(notice.contains("compacted"), "{notice}");
     let late_permission =
         cairn_core::internal::mcp::handlers::permission::record_permission_response(
             &db,

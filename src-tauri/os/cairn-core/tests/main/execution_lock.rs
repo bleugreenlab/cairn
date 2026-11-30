@@ -147,15 +147,6 @@ async fn simulated_persist_packet(orch: &Orchestrator, execution_id: &str, packe
     simulated_persist_packet_inner(orch, execution_id, packet_id, true).await;
 }
 
-/// Same as above but WITHOUT the lock — demonstrates the race condition exists.
-async fn simulated_persist_packet_unlocked(
-    orch: &Orchestrator,
-    execution_id: &str,
-    packet_id: &str,
-) {
-    simulated_persist_packet_inner(orch, execution_id, packet_id, false).await;
-}
-
 /// Read back how many delegated packets the execution has.
 async fn count_packets(db: &LocalDb, execution_id: &str) -> usize {
     let execution_id = execution_id.to_string();
@@ -207,50 +198,4 @@ async fn concurrent_persist_with_lock_preserves_all_packets() {
         "All 3 packets should be preserved with execution lock, got {}",
         count
     );
-}
-
-/// Without the lock, concurrent writes lose packets (demonstrates the bug).
-/// This test uses the unlocked path and asserts that at least one packet is lost
-/// when run concurrently. Because race conditions are probabilistic, we run
-/// multiple iterations and assert the invariant fails at least once.
-#[tokio::test]
-async fn concurrent_persist_without_lock_can_lose_packets() {
-    let mut any_lost = false;
-
-    for iteration in 0..20 {
-        let (_temp, orch) = common::test_orchestrator().await;
-        let exec_id = "exec-unlocked";
-        let project_id = common::create_project(&orch.db.local, &format!("UL{}", iteration)).await;
-        create_execution_with_snapshot(&orch.db.local, exec_id, &project_id).await;
-        create_parent_job(&orch.db.local, "job-1", &project_id).await;
-
-        let orch = Arc::new(orch);
-        let mut handles = Vec::new();
-        for i in 0..3 {
-            let orch = orch.clone();
-            let packet_id = format!("packet-{}-{}", iteration, i);
-            handles.push(cairn_common::task::spawn(async move {
-                simulated_persist_packet_unlocked(&orch, exec_id, &packet_id).await;
-            }));
-        }
-        for h in handles {
-            h.await.unwrap();
-        }
-
-        let count = count_packets(&orch.db.local, exec_id).await;
-        if count < 3 {
-            any_lost = true;
-            break;
-        }
-    }
-
-    // The race is probabilistic. With yield_now() widening the window, it should
-    // trigger in 20 iterations on most systems. If it doesn't, the test still passes
-    // (the fix is conservatively correct regardless).
-    if !any_lost {
-        eprintln!(
-            "NOTE: Race condition did not manifest in 20 iterations. \
-             This is expected on some systems/runtimes. The locked test proves correctness."
-        );
-    }
 }

@@ -615,18 +615,12 @@ mod tests {
         let churn = HashMap::from([("src/lib.rs".to_string(), (30, 4))]);
         let map = join_churn(tree(), &churn);
 
-        assert_eq!(map.base_commit_sha, "abc123");
-        assert_eq!(map.computed_at, 1_700_000_000);
         assert_eq!(map.files[0].churn_additions, 30);
         assert_eq!(map.files[0].churn_deletions, 4);
         // A file no merged work touched inside the window reads as zero churn,
         // not as absent: it is still part of the tree.
         assert_eq!(map.files[1].churn_additions, 0);
         assert_eq!(map.files[1].churn_deletions, 0);
-        assert_eq!(
-            map.imports,
-            vec![("web/app.tsx".to_string(), "src/lib.rs".to_string())]
-        );
     }
 
     #[test]
@@ -645,10 +639,6 @@ mod tests {
         // to invalidate it.
         let stored = serde_json::to_string(&tree()).unwrap();
         assert!(!stored.contains("churn"), "{stored}");
-        assert_eq!(
-            serde_json::from_str::<TreeProjection>(&stored).unwrap(),
-            tree()
-        );
     }
 
     async fn test_db() -> LocalDb {

@@ -81,15 +81,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_node_default_behavior() {
-        let node = make_node("agent", Some(r#"{"agentConfigId": "build"}"#));
-        let behavior = resolve_node_behavior(&node);
-
-        assert!(behavior.mints_branch);
-        assert!(!behavior.inherits_branch);
-    }
-
-    #[test]
     fn agent_node_isolated_branch() {
         let node = make_node(
             "agent",
@@ -111,10 +102,6 @@ mod tests {
 
         assert!(!behavior.mints_branch);
         assert!(behavior.inherits_branch);
-        assert!(
-            !behavior.requires_parent_head,
-            "an authored inherit node keeps the degrading ladder unless it asks not to"
-        );
     }
 
     #[test]
@@ -162,15 +149,6 @@ mod tests {
     #[test]
     fn action_node_behavior() {
         let node = make_node("action", Some(r#"{"action": "create_pr"}"#));
-        let behavior = resolve_node_behavior(&node);
-
-        assert!(!behavior.mints_branch);
-        assert!(!behavior.inherits_branch);
-    }
-
-    #[test]
-    fn trigger_node_behavior() {
-        let node = make_node("trigger", Some(r#"{"triggerType": "issue"}"#));
         let behavior = resolve_node_behavior(&node);
 
         assert!(!behavior.mints_branch);

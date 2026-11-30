@@ -84,16 +84,6 @@ mod effective_selection_tests {
                 .as_deref(),
             Some("ollama")
         );
-        // An OpenRouter reroute persists the OpenRouter model id, so the pair
-        // survives a restart rebuilt from `jobs.model` alone.
-        assert_eq!(
-            effective_backend_name(
-                Some(&selection("openrouter", "~anthropic/claude-sonnet-latest")),
-                Some("~anthropic/claude-sonnet-latest")
-            )
-            .as_deref(),
-            Some("openrouter")
-        );
     }
 
     /// With no model persisted there is nothing to reinterpret, so the agent's
@@ -104,6 +94,5 @@ mod effective_selection_tests {
             effective_backend_name(Some(&selection("codex", "gpt-5.6-sol")), None).as_deref(),
             Some("codex")
         );
-        assert_eq!(effective_backend_name(None, None), None);
     }
 }

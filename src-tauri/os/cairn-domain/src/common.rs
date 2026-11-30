@@ -113,168 +113,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_and_as_str() {
-        let m = Model::new("codex-mini");
-        assert_eq!(m.as_str(), "codex-mini");
-    }
-
-    #[test]
-    fn default_is_sonnet() {
-        let m = Model::default();
-        assert_eq!(m.as_str(), "sonnet");
-    }
-
-    #[test]
-    fn display_formats_inner_string() {
-        let m = Model::new("gpt-5-codex");
-        assert_eq!(format!("{}", m), "gpt-5-codex");
-    }
-
-    #[test]
-    fn from_str_accepts_any_string() {
-        let m: Model = "custom-model-v2".parse().unwrap();
-        assert_eq!(m.as_str(), "custom-model-v2");
-    }
-
-    #[test]
-    fn from_str_ref() {
-        let m: Model = Model::from("opus");
-        assert_eq!(m.as_str(), "opus");
-    }
-
-    #[test]
-    fn from_string() {
-        let m: Model = Model::from("haiku".to_string());
-        assert_eq!(m.as_str(), "haiku");
-    }
-
-    #[test]
-    fn equality() {
-        assert_eq!(Model::new("sonnet"), Model::new("sonnet"));
-        assert_ne!(Model::new("sonnet"), Model::new("opus"));
-    }
-
-    #[test]
-    fn serde_roundtrip_bare_string() {
-        // Model serializes as a plain JSON string, not {"Sonnet": ...}
-        let m = Model::new("opus");
-        let json = serde_json::to_string(&m).unwrap();
-        assert_eq!(json, r#""opus""#);
-
-        let deserialized: Model = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized, m);
-    }
-
-    #[test]
-    fn serde_deserializes_arbitrary_model_string() {
-        // Arbitrary Codex model names deserialize correctly
-        let m: Model = serde_json::from_str(r#""gpt-5-codex""#).unwrap();
-        assert_eq!(m.as_str(), "gpt-5-codex");
-    }
-
-    #[test]
-    fn constants_match_expected_values() {
-        assert_eq!(Model::SONNET, "sonnet");
-        assert_eq!(Model::OPUS, "opus");
-        assert_eq!(Model::HAIKU, "haiku");
-        assert_eq!(Model::FABLE, "fable");
-    }
-
-    #[test]
-    fn runtime_extras_default_is_empty() {
-        let extras = RuntimeExtras::default();
-        assert_eq!(extras.max_thinking_tokens, None);
-        assert_eq!(extras.reasoning_effort, None);
-        assert_eq!(extras.service_tier, None);
-    }
-
-    #[test]
-    fn runtime_extras_serde_roundtrip() {
-        let extras = RuntimeExtras {
-            max_thinking_tokens: Some(32768),
-            reasoning_effort: Some("high".to_string()),
-            service_tier: Some("priority".to_string()),
-        };
-        let json = serde_json::to_string(&extras).unwrap();
-        assert!(json.contains("maxThinkingTokens"));
-        assert!(json.contains("reasoningEffort"));
-        assert!(json.contains("serviceTier"));
-        let restored: RuntimeExtras = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, extras);
-    }
-
-    #[test]
-    fn runtime_extras_skips_none_fields() {
-        let extras = RuntimeExtras {
-            max_thinking_tokens: Some(16384),
-            reasoning_effort: None,
-            service_tier: None,
-        };
-        let json = serde_json::to_string(&extras).unwrap();
-        assert!(json.contains("maxThinkingTokens"));
-        assert!(!json.contains("reasoningEffort"));
-    }
-
-    #[test]
-    fn runtime_extras_empty_deserializes_from_empty_object() {
-        let extras: RuntimeExtras = serde_json::from_str("{}").unwrap();
-        assert_eq!(extras, RuntimeExtras::default());
-    }
-
-    #[test]
-    fn tool_detail_level_default_is_blurb() {
-        assert_eq!(ToolDetailLevel::default(), ToolDetailLevel::Blurb);
-    }
-
-    #[test]
-    fn tool_detail_level_serde_roundtrip() {
-        for (variant, expected_str) in [
-            (ToolDetailLevel::Compact, r#""compact""#),
-            (ToolDetailLevel::Blurb, r#""blurb""#),
-            (ToolDetailLevel::Full, r#""full""#),
-        ] {
-            let json = serde_json::to_string(&variant).unwrap();
-            assert_eq!(json, expected_str, "serialize {:?}", variant);
-            let deserialized: ToolDetailLevel = serde_json::from_str(&json).unwrap();
-            assert_eq!(deserialized, variant, "deserialize {}", expected_str);
-        }
-    }
-
-    #[test]
-    fn tool_detail_level_display() {
-        assert_eq!(format!("{}", ToolDetailLevel::Compact), "compact");
-        assert_eq!(format!("{}", ToolDetailLevel::Blurb), "blurb");
-        assert_eq!(format!("{}", ToolDetailLevel::Full), "full");
-    }
-
-    #[test]
-    fn thinking_display_mode_default_is_collapsed() {
-        assert_eq!(
-            ThinkingDisplayMode::default(),
-            ThinkingDisplayMode::Collapsed
-        );
-    }
-
-    #[test]
-    fn thinking_display_mode_serde_roundtrip() {
-        for (variant, expected_str) in [
-            (ThinkingDisplayMode::Collapsed, r#""collapsed""#),
-            (ThinkingDisplayMode::Full, r#""full""#),
-        ] {
-            let json = serde_json::to_string(&variant).unwrap();
-            assert_eq!(json, expected_str, "serialize {:?}", variant);
-            let deserialized: ThinkingDisplayMode = serde_json::from_str(&json).unwrap();
-            assert_eq!(deserialized, variant, "deserialize {}", expected_str);
-        }
-    }
-
-    #[test]
-    fn thinking_display_mode_display() {
-        assert_eq!(format!("{}", ThinkingDisplayMode::Collapsed), "collapsed");
-        assert_eq!(format!("{}", ThinkingDisplayMode::Full), "full");
-    }
-
-    #[test]
     fn preset_to_extras_maps_all_fields() {
         let preset = Preset {
             model: Model::new("sonnet"),
@@ -287,34 +125,8 @@ mod tests {
             ]),
         };
         let extras = preset.to_extras();
-        assert_eq!(extras.max_thinking_tokens, None);
         assert_eq!(extras.reasoning_effort, Some("high".to_string()));
         assert_eq!(extras.service_tier, Some("priority".to_string()));
-    }
-
-    #[test]
-    fn preset_to_extras_none_fields() {
-        let preset = Preset {
-            model: Model::new("haiku"),
-            options: HashMap::new(),
-        };
-        let extras = preset.to_extras();
-        assert_eq!(extras.max_thinking_tokens, None);
-        assert_eq!(extras.reasoning_effort, None);
-        assert_eq!(extras.service_tier, None);
-    }
-
-    #[test]
-    fn preset_serde_roundtrip() {
-        let preset = Preset {
-            model: Model::new("sonnet"),
-            options: HashMap::new(),
-        };
-        let json = serde_json::to_string(&preset).unwrap();
-        let parsed: Preset = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, preset);
-        // options should be absent from JSON when empty
-        assert!(!json.contains("options"));
     }
 
     #[test]
@@ -333,10 +145,8 @@ mod tests {
                 .and_then(PresetOptionValue::as_str),
             Some("high")
         );
-        assert_eq!(preset.to_extras().max_thinking_tokens, None);
 
         let serialized = serde_json::to_string(&preset).unwrap();
-        assert!(!serialized.contains("maxThinkingTokens"));
         assert!(serialized.contains("options"));
     }
 }

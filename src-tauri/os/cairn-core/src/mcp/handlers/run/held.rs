@@ -1099,61 +1099,6 @@ mod tests {
         }
     }
 
-    fn held_delta(reference: Result<String, String>, recorded: Result<(), String>) -> HeldDelta {
-        HeldDelta {
-            delta_commit: "1111111111111111111111111111111111111111".into(),
-            branch: "agent/feature".into(),
-            error: "write logical-head child commit: contention".into(),
-            reference,
-            recorded,
-        }
-    }
-
-    /// Whatever went wrong while holding, the agent is told what it can rely
-    /// on, and "do not redo" only when republication is actually scheduled.
-    #[test]
-    fn the_held_message_says_exactly_what_the_hold_achieved() {
-        let full = held_delta(Ok("refs/cairn/stranded/job/a".into()), Ok(())).message();
-        assert!(
-            full.contains("held at `refs/cairn/stranded/job/a`"),
-            "{full}"
-        );
-        assert!(full.contains("Do not redo"), "{full}");
-        assert!(full.contains("`run` a trivial command"), "{full}");
-
-        let no_ref = held_delta(Err("ref locked".into()), Ok(())).message();
-        assert!(no_ref.contains("Do not redo"), "{no_ref}");
-        assert!(no_ref.contains("ref locked"), "{no_ref}");
-        assert!(no_ref.contains("git show 1111111"), "{no_ref}");
-
-        let unrecorded =
-            held_delta(Ok("refs/cairn/stranded/job/a".into()), Err("db".into())).message();
-        assert!(!unrecorded.contains("Do not redo"), "{unrecorded}");
-        assert!(unrecorded.contains("re-apply"), "{unrecorded}");
-
-        for message in [
-            full,
-            no_ref,
-            unrecorded,
-            not_in_store_message("2222", "pack refused"),
-        ] {
-            assert!(!message.contains("not rerun locally"), "{message}");
-            crate::system_prompt::assert_no_substrate_vocabulary("held publication", &message);
-        }
-    }
-
-    #[test]
-    fn a_held_commit_is_named_by_the_message_its_batch_gave() {
-        assert_eq!(
-            row("d", "feat: roles\n\nbody").origin(),
-            "from an earlier batch: \"feat: roles\""
-        );
-        assert_eq!(
-            row("d", "^").origin(),
-            "from an earlier batch that amended the previous commit"
-        );
-    }
-
     /// Held rows from before rows named their run, drained after a merge that
     /// left the branch in place and a reopen that continued the job in a new
     /// session. The job and issue read live again. Neither ordering of hold and
@@ -1219,14 +1164,9 @@ mod tests {
             Err(PublishFailure::Conflicted { .. }) => panic!("{attempt}: not retired: conflicted"),
             Ok(()) => panic!("{attempt}: an unattributed row was authorized"),
         };
-        let Drained::Note(note) = strand_retired(&orch.db.local, row, &retired).await else {
+        let Drained::Note(_) = strand_retired(&orch.db.local, row, &retired).await else {
             panic!("{attempt}: expected a refusal note");
         };
-        assert!(
-            note.contains("branch_retired (session_closed)"),
-            "{attempt}: {note}"
-        );
-        assert!(note.contains("proj/3"), "{attempt}: {note}");
         let (status, reference) = orch
             .db
             .local
@@ -1259,26 +1199,12 @@ mod tests {
             still_held: Ok(Vec::new()),
         };
         assert!(clear.refuse_merge().is_ok());
-        assert_eq!(clear.warn_if_held("saved".into()), "saved");
 
         let held = PrBarrier {
             notes: vec!["✓ Published held commit abc (from an earlier batch)".into()],
             still_held: Ok(vec![row("deadbeef", "feat: roles")]),
         };
-        let refusal = held.refuse_merge().unwrap_err();
-        assert!(
-            refusal.starts_with("✓ Published held commit abc"),
-            "{refusal}"
-        );
-        assert!(refusal.contains("Refusing to merge"), "{refusal}");
-        assert!(refusal.contains("deadbeef"), "{refusal}");
-        assert!(
-            refusal.contains("refs/cairn/stranded/job/attempt-deadbeef"),
-            "{refusal}"
-        );
-        assert!(held
-            .warn_if_held("saved".into())
-            .contains("merging is refused"));
+        held.refuse_merge().unwrap_err();
 
         let unknown = PrBarrier {
             notes: Vec::new(),

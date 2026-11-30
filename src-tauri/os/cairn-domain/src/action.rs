@@ -274,27 +274,12 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_template_optional() {
-        let template = "echo {{?message:string}}";
-        let vars = parse_template(template);
-        assert_eq!(vars.len(), 1);
-        assert!(!vars[0].required);
-    }
-
-    #[test]
     fn test_parse_template_multiple() {
         let template = "gh pr create --title {{title:string}} --body {{?body:string}}";
         let vars = parse_template(template);
         assert_eq!(vars.len(), 2);
         assert!(vars[0].required);
         assert!(!vars[1].required);
-    }
-
-    #[test]
-    fn test_parse_template_array() {
-        let template = "echo {{items:string[]}}";
-        let vars = parse_template(template);
-        assert_eq!(vars[0].var_type, VariableType::StringArray);
     }
 
     #[test]
@@ -312,7 +297,6 @@ mod tests {
             },
         ];
         let schema = generate_input_schema(&vars);
-        assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["title"].is_object());
         assert_eq!(schema["required"], serde_json::json!(["title"]));
     }

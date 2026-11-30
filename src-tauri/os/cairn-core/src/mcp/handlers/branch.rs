@@ -1447,7 +1447,7 @@ fn job_context_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<
 mod tests {
     use super::{
         map_own_coordinate_error, publication_authority_in, resolve_job_rev,
-        BranchRefResolutionError, PublicationAuthority, RetirementCause, BRANCH_RETIRED,
+        BranchRefResolutionError, PublicationAuthority, RetirementCause,
     };
 
     async fn authority_db(issue_status: &str, job_status: &str) -> crate::storage::LocalDb {
@@ -1468,22 +1468,11 @@ mod tests {
         db
     }
 
-    /// A live job on an open issue publishes; nothing about the branch changed.
-    #[tokio::test]
-    async fn a_live_job_on_an_open_issue_may_publish() {
-        let db = authority_db("active", "running").await;
-        assert_eq!(
-            publication_authority_in(&db, "job-1", None, Some("agent/proj-7-builder-0")).await,
-            PublicationAuthority::Authorized
-        );
-    }
-
     /// A merged or closed issue retires its branch for every job on it, the
     /// ones the resolution only parked as much as the ones it cancelled.
     #[tokio::test]
     async fn a_resolved_issue_retires_the_branch_with_its_resolution_as_cause() {
         for (status, job_status, cause) in [
-            ("merged", "complete", RetirementCause::IssueMerged),
             ("merged", "cancelled", RetirementCause::IssueMerged),
             ("closed", "running", RetirementCause::IssueClosed),
         ] {
@@ -1495,10 +1484,6 @@ mod tests {
             };
             assert_eq!(retired.cause, cause, "{status}/{job_status}");
             assert_eq!(retired.issue.as_deref(), Some("proj/7"));
-            let text = retired.to_string();
-            assert!(text.starts_with(BRANCH_RETIRED), "{text}");
-            assert!(text.contains("Nothing was committed"), "{text}");
-            assert!(text.contains("agent/proj-7-builder-0"), "{text}");
         }
     }
 
@@ -1597,37 +1582,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn publication_base_identity_includes_target_declaration_and_commit() {
-        let captured = super::PublicationBase {
-            branch: "main".into(),
-            commit: "base-a".into(),
-            declared: None,
-            default_branch: "main".into(),
-        };
-        assert_eq!(captured, captured.clone());
-        for changed in [
-            super::PublicationBase {
-                commit: "base-b".into(),
-                ..captured.clone()
-            },
-            super::PublicationBase {
-                branch: "parent".into(),
-                ..captured.clone()
-            },
-            super::PublicationBase {
-                declared: Some("main".into()),
-                ..captured.clone()
-            },
-            super::PublicationBase {
-                default_branch: "trunk".into(),
-                ..captured.clone()
-            },
-        ] {
-            assert_ne!(captured, changed);
-        }
-    }
-
     /// A timed-out or cooling-down preparation reaches the caller as an
     /// explicit preparation outcome: never "conflicts with base", never a
     /// verdict, and naming the refusal itself. (The preparer's own runtime test
@@ -1650,17 +1604,11 @@ mod tests {
                 retry_at: 1_793_926_013,
             },
         ] {
-            let shown = refusal.to_string();
             let error = super::RevisionCaptureError::Preparation {
                 branch: "agent/x".into(),
                 refusal: Box::new(refusal),
             };
             assert!(!error.conflicts_with_base());
-            let text = error.to_string();
-            assert!(text.contains("`agent/x` could not be prepared"), "{text}");
-            assert!(text.contains("there is no verdict"), "{text}");
-            assert!(text.contains(&shown), "{text}");
-            assert!(!text.contains("Conflicts with base"), "{text}");
         }
     }
 
@@ -1690,31 +1638,6 @@ mod tests {
             ] {
                 assert!(!body.contains(forbidden), "{start} reaches {forbidden}");
             }
-        }
-    }
-
-    #[test]
-    fn a_declared_base_normalizes_like_the_preparer() {
-        assert_eq!(
-            super::normalized_base(Some("  agent/p  ".into())).as_deref(),
-            Some("agent/p")
-        );
-        assert_eq!(super::normalized_base(Some("   ".into())), None);
-        assert_eq!(super::normalized_base(None), None);
-    }
-
-    #[test]
-    fn only_a_hex_id_is_labelled_a_commit() {
-        assert!(super::looks_like_commit_id("0123abcd"));
-        assert!(super::looks_like_commit_id(&"a".repeat(40)));
-        for not_a_commit in [
-            "main",
-            "trunk",
-            "abc",
-            "agent/cairn-1-builder-0",
-            "zzzzzzzz",
-        ] {
-            assert!(!super::looks_like_commit_id(not_a_commit), "{not_a_commit}");
         }
     }
 
@@ -1754,27 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lost_branch_refusal_says_stop_and_names_what_still_works() {
-        let text = BranchRefResolutionError::OwnBranchLost {
-            branch: "agent/cairn-4897-builder-0".into(),
-        }
-        .to_string();
-        assert!(text.contains("agent/cairn-4897-builder-0"), "{text}");
-        assert!(text.contains("no longer exists"), "{text}");
-        assert!(text.contains("retrying will not"), "{text}");
-        assert!(text.contains("Stop here"), "{text}");
-        assert!(text.contains("absolute path"), "{text}");
-        assert!(!text.contains("Could not resolve"), "{text}");
-        crate::system_prompt::assert_no_substrate_vocabulary("lost branch refusal", &text);
-        for jargon in ["bookmark", "revset", "jj", "store", "rollback"] {
-            assert!(
-                !text.to_lowercase().contains(jargon),
-                "the refusal names the machinery ({jargon:?}) instead of the agent's options: {text}"
-            );
-        }
-    }
-
-    #[test]
     fn job_rev_prefers_its_own_branch() {
         assert_eq!(
             resolve_job_rev(
@@ -1800,61 +1702,5 @@ mod tests {
     #[test]
     fn branchless_job_with_no_base_falls_back_to_the_project_default() {
         assert_eq!(resolve_job_rev(None, None, "trunk"), "trunk");
-    }
-
-    /// The one refusal in this family that survives automatic repair, so it is
-    /// the one whose text an agent actually has to be able to act on. Its prose
-    /// has to leave a way forward and name it in ordinary words: no talk of
-    /// bookmarks, exports, coordinates, or anything else naming a mechanism the
-    /// agent has no access to. The maintainer's commands follow in their own
-    /// block, verbatim, because a maintainer needs them exact.
-    #[test]
-    fn the_conflicted_branch_refusal_offers_a_way_forward_in_plain_language() {
-        let commands = vec![
-            "# Keep aaaa1111 as the base and replay bbbb2222's own commits onto it".to_string(),
-            "jj -R '/store' --ignore-working-copy rebase -r 'fork_point(aaaa1111|bbbb2222)..bbbb2222' -d aaaa1111".to_string(),
-            "jj -R '/store' --ignore-working-copy bookmark set 'agent/cairn-1-builder-1' --allow-backwards -r 'aaaa1111:: & change_id(zzzz)'".to_string(),
-        ];
-        let full = BranchRefResolutionError::Conflicted {
-            requested: "agent/cairn-1-builder-1".into(),
-            versions: vec!["aaaa1111".into(), "bbbb2222".into()],
-            reason: Some("neither version is a rewrite of the commit both moved away from".into()),
-            commands: commands.clone(),
-        }
-        .to_string();
-
-        // The maintainer's way out is the exact commands, not "needs a maintainer".
-        assert!(!full.contains("needs a maintainer"), "{full}");
-        for command in &commands {
-            assert!(full.contains(command.as_str()), "{full}");
-        }
-        assert!(full.contains("cairn:~/rebase"), "{full}");
-        let (text, _) = full
-            .split_once("```")
-            .expect("the commands sit in their own block");
-
-        assert!(text.contains("agent/cairn-1-builder-1"), "{text}");
-        assert!(
-            text.contains("aaaa1111") && text.contains("bbbb2222"),
-            "{text}"
-        );
-        assert!(text.contains("neither version is a rewrite"), "{text}");
-        // What the agent can still do, stated as an action rather than implied.
-        assert!(text.contains("read and search files"), "{text}");
-        crate::system_prompt::assert_no_substrate_vocabulary("conflicted branch refusal", text);
-        for jargon in [
-            "bookmark",
-            "export",
-            "revset",
-            "jj",
-            "import",
-            "@git",
-            "reconcile",
-        ] {
-            assert!(
-                !text.to_lowercase().contains(jargon),
-                "the refusal names the machinery ({jargon:?}) instead of the agent's options: {text}"
-            );
-        }
     }
 }

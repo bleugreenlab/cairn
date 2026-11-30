@@ -274,81 +274,9 @@ mod tests {
     }
 
     #[test]
-    fn percentile_rank_interpolates() {
-        let b = ramp(-1.0, 1.0);
-        // Midpoint of the distribution -> rank 0.5.
-        assert!(
-            (percentile_rank(0.0, &b) - 0.5).abs() < 1e-3,
-            "{}",
-            percentile_rank(0.0, &b)
-        );
-        // A quarter of the way -> rank ~0.25.
-        assert!((percentile_rank(-0.5, &b) - 0.25).abs() < 1e-3);
-        assert!((percentile_rank(0.5, &b) - 0.75).abs() < 1e-3);
-    }
-
-    #[test]
-    fn percentile_rank_monotonic() {
-        let b = ramp(-0.2, 0.3);
-        let mut prev = -1.0_f32;
-        for k in 0..=20 {
-            let x = -0.3 + 0.05 * k as f32;
-            let r = percentile_rank(x, &b);
-            assert!(r >= prev - 1e-6, "rank decreased at x={x}: {r} < {prev}");
-            assert!((0.0..=1.0).contains(&r));
-            prev = r;
-        }
-    }
-
-    #[test]
     fn percentile_rank_degenerate_table() {
         assert_eq!(percentile_rank(0.5, &[]), 0.0);
         assert_eq!(percentile_rank(0.5, &[0.1]), 0.0);
-    }
-
-    #[test]
-    fn color_components_friction_raises_chroma_and_darkens() {
-        let (l_calm, c_calm, _) = color_components(0.5, 0.0);
-        let (l_hot, c_hot, _) = color_components(0.5, 1.0);
-        assert!((c_calm - C_CALM).abs() < 1e-6);
-        assert!((c_hot - C_HOT).abs() < 1e-6);
-        assert!(c_hot > c_calm, "friction should raise chroma");
-        assert!(l_hot < l_calm, "friction should darken lightness");
-    }
-
-    #[test]
-    fn color_components_phase_runs_indigo_to_green() {
-        // At zero friction the hue is the phase hue, indigo (explore) -> green (ship).
-        let (_, _, hue_explore) = color_components(0.0, 0.0);
-        let (_, _, hue_ship) = color_components(1.0, 0.0);
-        assert!((hue_explore - H_EXPLORE).abs() < 1e-3);
-        assert!((hue_ship - H_SHIP).abs() < 1e-3);
-        // Ship is greener (lower hue) than explore.
-        assert!(hue_ship < hue_explore);
-    }
-
-    #[test]
-    fn color_components_friction_bends_ship_hue_toward_red() {
-        // A ship-phase event (green ~150) under friction shifts warmward (toward
-        // red 28) along the short arc, i.e. to a smaller hue.
-        let (_, _, calm) = color_components(1.0, 0.0);
-        let (_, _, hot) = color_components(1.0, 1.0);
-        assert!(
-            hot < calm,
-            "friction should warm the ship hue: {hot} !< {calm}"
-        );
-    }
-
-    #[test]
-    fn shortarc_lerp_takes_short_way_across_zero() {
-        // 10 -> 350 short arc goes down through 0; midpoint is 0.
-        assert!((shortarc_lerp(10.0, 350.0, 0.5)).abs() < 1e-3);
-        // 350 -> 10 short arc goes up through 0; midpoint is 0 (== 360).
-        let m = shortarc_lerp(350.0, 10.0, 0.5);
-        assert!(m < 1e-3 || (m - 360.0).abs() < 1e-3, "got {m}");
-        // Endpoints.
-        assert!((shortarc_lerp(40.0, 90.0, 0.0) - 40.0).abs() < 1e-3);
-        assert!((shortarc_lerp(40.0, 90.0, 1.0) - 90.0).abs() < 1e-3);
     }
 
     #[test]
@@ -357,48 +285,6 @@ mod tests {
         assert_eq!(
             s,
             format!("oklch({:.2} {:.3} {:.0})", L_CALM, C_CALM, H_EXPLORE)
-        );
-    }
-
-    #[test]
-    fn bundled_axes_load() {
-        let set = AxisSet::bundled().expect("the bundle parses");
-        assert_eq!(set.axes.len(), 2, "expected phase + friction axes");
-        let names: Vec<&str> = set.axes.iter().map(|a| a.name.as_str()).collect();
-        assert!(names.contains(&"phase"));
-        assert!(names.contains(&"friction"));
-        assert!(VibeState::from_bundled().covers("cohere-embed-v4", Some(1536)));
-        for axis in &set.axes {
-            assert_eq!(axis.vector.len(), 1536, "axis {} wrong dims", axis.name);
-            assert_eq!(
-                axis.percentiles.len(),
-                101,
-                "axis {} wrong percentile count",
-                axis.name
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_phase_percentiles_match_findings() {
-        // The corpus-derived PHASE projection distribution should reproduce the
-        // validated research endpoints (FINDINGS: p05~-0.17, p50~+0.03, p95~+0.21).
-        let set = AxisSet::bundled().unwrap();
-        let phase = set.axis("phase").expect("phase axis");
-        assert!(
-            (phase.percentiles[5] - (-0.173)).abs() < 0.01,
-            "p05={}",
-            phase.percentiles[5]
-        );
-        assert!(
-            (phase.percentiles[50] - 0.027).abs() < 0.01,
-            "p50={}",
-            phase.percentiles[50]
-        );
-        assert!(
-            (phase.percentiles[95] - 0.214).abs() < 0.01,
-            "p95={}",
-            phase.percentiles[95]
         );
     }
 

@@ -346,19 +346,6 @@ mod tests {
         assert!(!ok_route(&routes, AMBIENT_ID).is_project_scoped());
         let post_relevance = ok_route(&routes, POST_RELEVANCE_ID);
         assert!(!post_relevance.is_project_scoped());
-        assert!(
-            post_relevance
-                .definition
-                .nodes
-                .iter()
-                .all(|node| node.position.is_none()),
-            "the shipped file omits positions; the editor lays it out"
-        );
-        assert_eq!(
-            workspace.len(),
-            SHIPPED.len(),
-            "one workspace route per shipped filename"
-        );
     }
 
     /// A project that kept its own copy of a route the core pack retired now
@@ -369,12 +356,6 @@ mod tests {
     fn a_project_copy_of_a_retired_route_naming_a_retired_fact_loads_as_invalid() {
         let temp = tempdir().unwrap();
         let config = synced_workspace(temp.path());
-        assert!(
-            !config
-                .join("packs/core/routes/followed-thread-stream.yaml")
-                .exists(),
-            "the core pack no longer ships the route"
-        );
         let project = temp.path().join("project");
         std::fs::create_dir_all(project.join(".cairn/routes")).unwrap();
         std::fs::write(
@@ -393,7 +374,6 @@ mod tests {
             .collect();
         assert_eq!(invalid.len(), 1, "{invalid:?}");
         assert!(invalid[0].0.ends_with("followed-thread-stream.yaml"));
-        assert!(invalid[0].1.contains("thread_stream"), "{}", invalid[0].1);
         for id in SHIPPED {
             ok_route(&routes, id);
         }

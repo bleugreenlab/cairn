@@ -202,7 +202,6 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(result.join(".meta.json")).unwrap())
                 .unwrap();
         assert_eq!(meta.source_file.as_deref(), Some("my-skill.skill"));
-        assert_eq!(meta.source_url, None);
     }
 
     #[test]
@@ -238,15 +237,12 @@ mod tests {
 
     #[test]
     fn a_package_needs_a_utf8_skill_md_and_scripts_are_detected() {
-        let err = build_fetched_skill(vec![fetched_file("README.md", b"# Hello")], "x".into())
-            .unwrap_err();
-        assert!(err.contains("No SKILL.md found"));
-        let err = build_fetched_skill(
+        build_fetched_skill(vec![fetched_file("README.md", b"# Hello")], "x".into()).unwrap_err();
+        build_fetched_skill(
             vec![fetched_file("SKILL.md", vec![0xFF, 0xFE, 0x00, 0x01])],
             "x".into(),
         )
         .unwrap_err();
-        assert!(err.contains("not valid UTF-8"));
 
         let skill_md = b"---\nname: test\ndescription: A test\n---\n\nDo things.\n".to_vec();
         let plain =

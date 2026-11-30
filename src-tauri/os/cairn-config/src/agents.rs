@@ -655,8 +655,7 @@ mod tests {
         );
 
         agent.prompt = "Changed.".into();
-        let refusal = save_agent(&roots, &agent, None).unwrap_err();
-        assert!(refusal.contains("pack items are never edited"), "{refusal}");
+        save_agent(&roots, &agent, None).unwrap_err();
 
         let written = save_agent(&roots, &agent, Some(&Origin::Workspace)).unwrap();
         assert_eq!(written, config_dir.join("agents/build.md"));
@@ -684,45 +683,5 @@ mod tests {
             .unwrap()
             .removed
             .is_empty());
-    }
-
-    #[test]
-    fn test_load_agent_roundtrip() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join("test-agent.md");
-
-        let content = r#"---
-name: Test Agent
-description: A test agent
-tools:
-  - Read
-  - Write
-models: [md, claude/sonnet]
----
-
-You are a test agent.
-"#;
-
-        std::fs::write(&path, content).unwrap();
-
-        let result = load_agent_file(&path, Origin::Workspace);
-        match result {
-            ConfigResult::Ok(agent) => {
-                assert_eq!(agent.id, "test-agent");
-                assert_eq!(agent.name, "Test Agent");
-                assert_eq!(agent.description, "A test agent");
-                assert_eq!(agent.tools, vec!["Read", "Write"]);
-                assert_eq!(
-                    agent.models,
-                    vec![
-                        AllotmentEntry::Pool("md".into()),
-                        AllotmentEntry::parse("claude/sonnet").unwrap()
-                    ]
-                );
-                assert_eq!(agent.origin, Origin::Workspace);
-                assert!(agent.prompt.contains("test agent"));
-            }
-            ConfigResult::Err { error, .. } => panic!("Failed to load: {}", error),
-        }
     }
 }

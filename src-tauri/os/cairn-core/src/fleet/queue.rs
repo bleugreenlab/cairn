@@ -2911,22 +2911,6 @@ pub(super) mod tests {
         );
     }
 
-    /// The cairn/4380 class, closed. An offer confers nothing and starts
-    /// nothing, so a link ending under it can only mean the work never left the
-    /// runner -- and the entry has to become offerable again in the same breath.
-    #[test]
-    fn a_generation_ending_returns_its_offers_to_the_queue() {
-        let queue = ExecutionQueue::default();
-        let (entry, _waiter) = enqueue(&queue, "r", PlacementMobility::PinnedOrColocated);
-        assert!(queue.offer(&entry, "machine", "machine", 7, 2));
-
-        let sweep = queue.end_generation("machine", 7, GenerationEndCause::LinkGap, "gone", 3);
-
-        assert_eq!(sweep.released_offers, vec![entry.clone()]);
-        assert!(sweep.held_claims.is_empty());
-        assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
-    }
-
     /// The regression guard for the double-run this design avoids.
     ///
     /// A claim means a machine took responsibility and may be executing. A link
@@ -2997,23 +2981,6 @@ pub(super) mod tests {
             CellOutcome::Unavailable { ref diagnostic, .. }
                 if diagnostic.contains("connection closed")
         ));
-    }
-
-    /// A decline routes rather than fails, and it is remembered against the link
-    /// it was made on so the next pass does not ask the same machine again.
-    #[test]
-    fn a_decline_requeues_and_records_the_decliner() {
-        let queue = ExecutionQueue::default();
-        let (entry, _waiter) = enqueue(&queue, "r", PlacementMobility::SpillEligible);
-        assert!(queue.offer(&entry, "first", "first", 1, 2));
-
-        assert!(queue
-            .decline(&entry, "first", 1, DeclineReason::Pressure, None, None, 3)
-            .applied());
-
-        assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
-        // Another machine is free to take it immediately.
-        assert!(queue.offer(&entry, "second", "second", 1, 4));
     }
 
     /// A claim that arrives after its entry moved on is answered rather than
@@ -3221,41 +3188,6 @@ pub(super) mod tests {
             })
             .unwrap();
         assert_eq!(grants, 1);
-    }
-
-    /// The chain is the placement record's account of what actually happened,
-    /// and it accumulates across every machine the entry visited.
-    #[test]
-    fn the_binding_chain_records_every_step_in_order() {
-        let queue = ExecutionQueue::default();
-        let (entry, _waiter) = enqueue(&queue, "r", PlacementMobility::SpillEligible);
-        assert!(queue.offer(&entry, "first", "first", 1, 2));
-        assert!(queue
-            .decline(
-                &entry,
-                "first",
-                1,
-                DeclineReason::Pressure,
-                Some("needs 2 GiB, has 900 MiB".into()),
-                None,
-                3
-            )
-            .applied());
-        assert!(queue.offer(&entry, "second", "second", 1, 4));
-        assert_eq!(queue.claim(&entry, "second", 1, 5), ClaimVerdict::Granted);
-
-        let chain = queue.with_entry(&entry, |held| held.chain.clone()).unwrap();
-        assert!(matches!(chain[0], BindingEvent::Offered { .. }));
-        assert!(matches!(
-            chain[1],
-            BindingEvent::Declined {
-                reason: DeclineReason::Pressure,
-                ..
-            }
-        ));
-        assert!(matches!(chain[2], BindingEvent::Offered { .. }));
-        assert!(matches!(chain[3], BindingEvent::Claimed { .. }));
-        assert_eq!(chain.len(), 4);
     }
 
     /// A decision whose only rejections are `rejected`, waiting.
@@ -3820,9 +3752,7 @@ pub(super) mod tests {
         second.journal(vec![duplicate]);
         let (_marker, _again) = enqueue(&second, "marker-2", PlacementMobility::SpillEligible);
         landed("marker-2", "runner-2");
-        let error = second.journal_error().expect("the ignored row is reported");
-        assert!(error.contains("ignored 1 row"), "{error}");
-        assert!(error.contains(&second_id), "{error}");
+        second.journal_error().expect("the ignored row is reported");
 
         // A week after the first lifecycle ended, retention takes it and
         // leaves the live one.

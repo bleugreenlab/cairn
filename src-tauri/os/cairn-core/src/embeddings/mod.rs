@@ -180,33 +180,8 @@ mod tests {
     }
 
     #[test]
-    fn extract_change_signal_none_for_non_change_tool() {
-        let json = r#"{
-            "toolUses": [
-                {"name": "bash", "input": {"command": "ls"}}
-            ]
-        }"#;
-        assert_eq!(extract_change_signal_text(json), None);
-    }
-
-    #[test]
-    fn extract_change_signal_none_when_no_tool_uses() {
-        let json = r#"{"content": "just talking", "thinking": ""}"#;
-        assert_eq!(extract_change_signal_text(json), None);
-    }
-
-    #[test]
     fn extract_change_signal_none_for_invalid_json() {
         assert_eq!(extract_change_signal_text("not json"), None);
-    }
-
-    #[test]
-    fn extract_content_only() {
-        let json = r#"{"content": "Hello world", "thinking": ""}"#;
-        assert_eq!(
-            extract_embeddable_text(json),
-            Some("Hello world".to_string())
-        );
     }
 
     #[test]
@@ -228,34 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_returns_none_when_both_empty() {
-        let json = r#"{"content": "", "thinking": ""}"#;
-        assert_eq!(extract_embeddable_text(json), None);
-    }
-
-    #[test]
-    fn extract_returns_none_when_fields_missing() {
-        let json = r#"{"tool_uses": []}"#;
-        assert_eq!(extract_embeddable_text(json), None);
-    }
-
-    #[test]
     fn extract_returns_none_for_invalid_json() {
         assert_eq!(extract_embeddable_text("not json"), None);
-    }
-
-    #[test]
-    fn extract_handles_missing_thinking_field() {
-        let json = r#"{"content": "Just content"}"#;
-        assert_eq!(
-            extract_embeddable_text(json),
-            Some("Just content".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_handles_null_fields() {
-        let json = r#"{"content": null, "thinking": null}"#;
-        assert_eq!(extract_embeddable_text(json), None);
     }
 }

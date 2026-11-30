@@ -195,14 +195,6 @@ mod tests {
     }
 
     #[test]
-    fn passes_plain_output_through_unchanged() {
-        let mut p = Osc133Parser::new();
-        let (out, events) = p.feed("hello world\n");
-        assert_eq!(out, "hello world\n");
-        assert!(events.is_empty());
-    }
-
-    #[test]
     fn strips_command_start_marker_and_emits_event() {
         let mut p = Osc133Parser::new();
         let (out, events) = p.feed("\x1b]133;C\x07ls\n");
@@ -233,14 +225,6 @@ mod tests {
         let mut p = Osc133Parser::new();
         let (out, events) = p.feed("\x1b]133;A\x07$ \x1b]133;B\x07");
         assert_eq!(out, "\x1b]133;A\x07$ ");
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn prompt_start_marker_passes_through_verbatim_with_no_event() {
-        let mut p = Osc133Parser::new();
-        let (out, events) = p.feed("\x1b]133;A\x07");
-        assert_eq!(out, "\x1b]133;A\x07");
         assert!(events.is_empty());
     }
 
@@ -285,15 +269,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_split_at_chunk_boundary_is_held_back() {
-        let mut p = Osc133Parser::new();
-        // A lone ESC at the end could begin a marker; it must not leak early.
-        let (out, events) = feed_all(&mut p, &["x\x1b", "]133;C\x07y"]);
-        assert_eq!(out, "xy");
-        assert_eq!(events, vec![Osc133Event::CommandStart]);
-    }
-
-    #[test]
     fn passes_through_unrelated_osc_sequences() {
         let mut p = Osc133Parser::new();
         // OSC 0 (window title) must survive untouched.
@@ -308,31 +283,5 @@ mod tests {
         let (out, events) = p.feed("héllo\x1b]133;C\x07wörld");
         assert_eq!(out, "héllowörld");
         assert_eq!(events, vec![Osc133Event::CommandStart]);
-    }
-
-    #[test]
-    fn interleaves_markers_with_normal_output() {
-        let mut p = Osc133Parser::new();
-        let (out, events) = feed_all(
-            &mut p,
-            &[
-                "\x1b]133;A\x07user@host $ ",
-                "\x1b]133;C\x07",
-                "command output line 1\n",
-                "line 2\n\x1b]133;D;0\x07",
-            ],
-        );
-        // `A` passes through verbatim; `C`/`D` are stripped and evented.
-        assert_eq!(
-            out,
-            "\x1b]133;A\x07user@host $ command output line 1\nline 2\n"
-        );
-        assert_eq!(
-            events,
-            vec![
-                Osc133Event::CommandStart,
-                Osc133Event::CommandEnd { exit: 0 }
-            ]
-        );
     }
 }

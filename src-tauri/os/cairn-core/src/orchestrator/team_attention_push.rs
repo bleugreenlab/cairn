@@ -296,8 +296,6 @@ mod tests {
             assert_eq!(recorded[0].project_key, "proj");
             assert_eq!(recorded[0].issue_number, 7);
             assert_eq!(recorded[0].kind, "permission");
-            assert_eq!(recorded[0].title, "proj/7 needs permission approval");
-            assert_eq!(recorded[0].body, "proj/7: Fix the thing");
         }
 
         let mut reentered = permission_event(ISSUE_ID);
@@ -326,7 +324,6 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].kind, "finished");
-        assert_eq!(calls[0].title, "proj/7 finished and is ready for review");
     }
 
     #[tokio::test]

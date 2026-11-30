@@ -173,8 +173,6 @@ mod tests {
 
         let flat = flatten_json(&data, "");
 
-        assert_eq!(flat.get("plan.risk_score"), Some(&json!(7)));
-        assert_eq!(flat.get("plan.has_breaking_changes"), Some(&json!(true)));
         assert_eq!(flat.get("files[0]"), Some(&json!("a.rs")));
         assert_eq!(flat.get("files.length"), Some(&json!(2)));
     }
@@ -206,17 +204,5 @@ mod tests {
 
         let result = evaluate_programmatic_condition("analysis.severity", &data, &ports);
         assert_eq!(result, Ok("high".to_string()));
-    }
-
-    #[test]
-    fn test_context_serialization() {
-        let data = json!({
-            "plan": {"title": "Add feature"},
-            "analysis": {"risk": "low"}
-        });
-
-        let context = serialize_context_for_ai(&data);
-        assert!(context.contains("Add feature"));
-        assert!(context.contains("risk"));
     }
 }

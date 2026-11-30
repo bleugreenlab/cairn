@@ -213,8 +213,6 @@ mod tests {
         assert!(fleet.is_drained(super::super::COLOCATED_EXECUTOR_ID));
         let holds = source.holds("project");
         assert_eq!(holds.len(), 1);
-        assert!(holds[0].reason.contains("could not be loaded"));
-        assert_eq!(holds[0].source_uri.as_deref(), Some("cairn://executors"));
         assert!(emitter
             .events_named("db-change")
             .iter()

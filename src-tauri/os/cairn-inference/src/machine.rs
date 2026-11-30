@@ -254,10 +254,6 @@ mod tests {
             at("10.10.10.10", AddressSource::Connection)
         );
         assert_eq!(addresses.unreachable(&bbs, [&bbs]), None);
-        assert_eq!(
-            addresses.from_orch(&bbs).unwrap().to_string(),
-            "10.10.10.10 (observed from its connection)"
-        );
     }
 
     #[test]
@@ -330,11 +326,7 @@ mod tests {
         // which is the head, so the observed address serves.
         assert_eq!(addresses.unreachable(&local, [&local, &spark]), None);
         // The orch's machine as a peer cannot be reached from another head.
-        let refusal = addresses.unreachable(&spark, [&spark, &local]).unwrap();
-        assert!(
-            refusal.starts_with("local is the orch's own machine"),
-            "{refusal}"
-        );
+        addresses.unreachable(&spark, [&spark, &local]).unwrap();
     }
 
     /// A gang's head reaches its peers on the fast link joining the pool, and

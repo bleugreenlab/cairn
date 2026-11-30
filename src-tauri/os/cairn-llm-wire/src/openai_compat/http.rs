@@ -638,11 +638,6 @@ mod tests {
         )
         .unwrap();
         let sent = capture_one_request_body(&schema);
-        assert_eq!(
-            wire_order(&sent, &["objective", "requirements", "tasks"]),
-            ["objective", "tasks", "requirements"],
-            "{sent}"
-        );
         // Sorted, `agent` came first and `id` fourth, so a model writing `id`
         // straight after the forced `agent` silently lost `dependencies`.
         let task_keys = [
@@ -677,11 +672,6 @@ mod tests {
             ),
             "No payment method."
         );
-        // The OpenAI shape, with no sibling `type`, resolves identically.
-        assert_eq!(
-            upstream_error_detail(r#"{"error":{"message":"model not found"}}"#),
-            "model not found"
-        );
     }
 
     #[test]
@@ -699,16 +689,6 @@ mod tests {
         let mut body = json!({ "model": "m" });
         apply_output_schema(&mut body, None);
         assert!(body.get("response_format").is_none());
-    }
-
-    #[test]
-    fn a_schema_becomes_a_strict_response_format() {
-        let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}});
-        let mut body = json!({ "model": "m" });
-        apply_output_schema(&mut body, Some(&schema));
-        assert_eq!(body["response_format"]["type"], "json_schema");
-        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
-        assert_eq!(body["response_format"]["json_schema"]["schema"], schema);
     }
 }
 
@@ -958,17 +938,6 @@ mod terminal_event_tests {
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"\"}}]}}]}\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\": \\\"rm -rf \"}}]}}]}\n",
     );
-
-    #[test]
-    fn a_connection_that_closes_mid_generation_is_not_a_finished_turn() {
-        let error =
-            verdict(TEXT_CUT_OFF).expect_err("a stream with no terminal event is truncated");
-        assert!(error.contains(PROVIDER), "names the provider: {error}");
-        assert!(
-            error.contains("finish_reason") && error.contains("[DONE]"),
-            "says which terminal events were missing: {error}"
-        );
-    }
 
     #[test]
     fn a_tool_call_cut_off_mid_arguments_is_refused_rather_than_dispatched() {

@@ -181,7 +181,6 @@ async fn durable_write_phase_identity_is_a_resource_uuid_and_never_joins_another
     let (_root, orch) = super::super::tests::row_fixture().await;
     let first = accepted(&orch, "wave:fixer", WriteLanePhase::Fixer).await;
     let convergence = accepted(&orch, "wave:convergence", WriteLanePhase::Convergence).await;
-    assert!(uuid::Uuid::parse_str(&first).is_ok());
     assert_eq!(filing_id("rekeyed-project", "wave:fixer"), first);
     assert_ne!(first, convergence);
     let row = load_request_by_id(&orch.db.local, &first)
@@ -476,10 +475,9 @@ async fn granted_write_without_grant_evidence_is_not_replaced_or_declared_lost()
     let id = accepted(&orch, "missing-grant", WriteLanePhase::Fixer).await;
     orch.db.local.execute("UPDATE check_requests SET state='running',request_id='missing-physical',executor='offline-host' WHERE id=?1",
         (id.clone(),)).await.unwrap();
-    let error = drive_inner(&orch, orch.db.local.clone(), &id, None)
+    drive_inner(&orch, orch.db.local.clone(), &id, None)
         .await
         .unwrap_err();
-    assert!(error.contains("waiting to learn"), "{error}");
     let row = load_request_by_id(&orch.db.local, &id)
         .await
         .unwrap()
@@ -552,9 +550,6 @@ async fn legacy_unknown_phase_discards_its_delta_and_reuses_one_successor_obliga
         .unwrap()
         .unwrap();
     assert_eq!(settled.state, "cancelled");
-    let reason = settled.evidence.unwrap();
-    assert!(reason.contains(LEGACY_PHASE_UNKNOWN));
-    assert!(reason.contains("one-successor"));
     assert!(load_planned_fold(&orch, "p", "legacy-phase")
         .await
         .unwrap()

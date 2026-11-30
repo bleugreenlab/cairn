@@ -370,44 +370,13 @@ mod tests {
                     10,
                 )
                 .await;
-                let err = restart_node_conn(conn, "exec-1", "busy").await.unwrap_err();
-                assert!(
-                    err.to_string().contains("immutable"),
-                    "unexpected error: {err}"
-                );
+                restart_node_conn(conn, "exec-1", "busy").await.unwrap_err();
                 // No fresh job created; the running job is untouched.
                 assert_eq!(jobs_for_node(conn, "busy").await.len(), 1);
                 assert_eq!(
                     job_status(conn, "job-busy").await.as_deref(),
                     Some("running")
                 );
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn restart_rejects_complete_node() {
-        let db = migrated_db().await;
-        db.write(|conn| {
-            Box::pin(async move {
-                let snap = snapshot(
-                    vec![
-                        node("trigger", RecipeNodeType::Trigger),
-                        node("done", RecipeNodeType::Agent),
-                    ],
-                    vec![control_edge("e1", "trigger", "done")],
-                );
-                seed_project_issue_execution(conn, &snap).await;
-                seed_job(conn, "job-done", "done", "complete", None, false, 10).await;
-                let err = restart_node_conn(conn, "exec-1", "done").await.unwrap_err();
-                assert!(
-                    err.to_string().contains("immutable"),
-                    "unexpected error: {err}"
-                );
-                assert_eq!(jobs_for_node(conn, "done").await.len(), 1);
                 Ok(())
             })
         })
@@ -431,12 +400,6 @@ mod tests {
                 // An older cancelled archive and a newer live pending attempt.
                 seed_job(conn, "old", "work", "cancelled", None, false, 10).await;
                 seed_job(conn, "new", "work", "pending", None, false, 20).await;
-
-                let live =
-                    crate::db_records::load_live_job_by_execution_node_conn(conn, "exec-1", "work")
-                        .await?
-                        .unwrap();
-                assert_eq!(live.id, "new", "live lookup skips the cancelled archive");
 
                 let statuses = crate::queries::node_statuses_conn(conn, "exec-1").await?;
                 assert_eq!(

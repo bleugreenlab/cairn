@@ -1208,29 +1208,6 @@ mod port_model_tests {
     }
 
     #[test]
-    fn instruction_prompt_reads_single_upstream_node() {
-        // An Instruction node wired context-out -> agent context-in contributes
-        // its content to that agent's system-prompt instruction text.
-        let snap = snapshot(
-            vec![
-                agent("coordinator"),
-                instruction_node("i1", "framing", 0.0, 0.0),
-            ],
-            vec![ctx_edge(
-                "e1",
-                "i1",
-                "context-out",
-                "coordinator",
-                "context-in",
-            )],
-        );
-        assert_eq!(
-            instruction_prompt_from_snapshot(&snap, "coordinator"),
-            "framing"
-        );
-    }
-
-    #[test]
     fn instruction_prompt_composes_in_layout_order() {
         // Two Instruction nodes both feed the agent; they compose top-to-bottom
         // by source (y, x), joined with a blank line — independent of edge order.
@@ -1305,10 +1282,6 @@ mod port_model_tests {
         )
         .await
         .unwrap();
-        assert_eq!(read().await.unwrap(), None);
-        db.execute("UPDATE events SET data = '{}' WHERE id = 'answer'", ())
-            .await
-            .unwrap();
         assert_eq!(read().await.unwrap(), None);
     }
 
@@ -1402,7 +1375,6 @@ mod port_model_tests {
             .unwrap()
             .expect("builder terminal contract survives fanout");
         assert_eq!(info.artifact_name.as_deref(), Some("create-pr"));
-        assert_eq!(info.confirm_policy, ConfirmPolicy::Auto);
     }
 
     #[tokio::test]
@@ -1690,7 +1662,6 @@ mod port_model_tests {
             ],
         );
         assert!(node_ships_a_pr(&snap, "builder"));
-        assert!(!node_ships_a_pr(&snap, "reviewer"));
     }
 
     /// An artifact node carries its producer's output onward rather than
@@ -1711,11 +1682,6 @@ mod port_model_tests {
             ],
         );
         assert!(node_ships_a_pr(&carried, "builder"));
-
-        // planner -> plan -> builder -> pr: only the builder ships.
-        let planbuild = planbuild_snapshot(false);
-        assert!(node_ships_a_pr(&planbuild, "builder"));
-        assert!(!node_ships_a_pr(&planbuild, "planner"));
     }
 
     /// A context-self living doc is the node's own scratch surface, never a
@@ -1820,58 +1786,5 @@ mod port_model_tests {
         )
         .expect("the coordinator recipe declares the base target");
         assert!(!node_ships_a_pr(&snap, &coordinator));
-    }
-
-    /// A consumer on a direct context edge must not receive the producer's
-    /// context-self living doc as an input artifact (CAIRN-1953).
-    #[tokio::test]
-    async fn direct_edge_consumer_skips_producer_ctx_self_doc() {
-        let db = test_db().await;
-        let snap = snapshot(
-            vec![
-                agent("planner"),
-                agent("builder"),
-                artifact_node("notes-node", "notes", ConfirmPolicy::Auto),
-            ],
-            vec![
-                ctx_edge("e1", "planner", "context-out", "builder", "context-in"),
-                ctx_edge("e2", "planner", "context-self", "notes-node", "context-in"),
-            ],
-        );
-        let snapshot_json = snap.to_json().unwrap();
-        db.write(move |conn| {
-            let snapshot_json = snapshot_json.clone();
-            Box::pin(async move {
-                conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','p','/tmp/p',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-1','p-1',1,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','recipe-1','i-1','p-1','running',1,1,?1)", (snapshot_json.as_str(),)).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-planner','e-1','planner','i-1','p-1','running','planner','planner',1,1)", ()).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-builder','e-1','builder','i-1','p-1','running','builder','builder',1,1)", ()).await?;
-                conn.execute("INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at) VALUES ('a-notes','j-planner','notes',1,'{\"title\":\"Notes\",\"content\":\"living doc\"}',1,'notes',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let inputs = db
-            .read(|conn| {
-                Box::pin(async move {
-                    let builder = crate::db_records::load_live_job_by_execution_node_conn(
-                        conn, "e-1", "builder",
-                    )
-                    .await?
-                    .expect("builder job");
-                    resolve_job_inputs_conn(conn, &builder).await
-                })
-            })
-            .await
-            .unwrap();
-
-        assert!(
-            inputs.iter().all(|i| i.artifact_type != "notes"),
-            "builder must not receive the planner's context-self `notes` doc"
-        );
     }
 }

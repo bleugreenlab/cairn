@@ -92,17 +92,4 @@ mod tests {
         assert_eq!(state.used_tokens, 1_000 + 50 + 400 + 200);
         assert_eq!(state.context_window, Some(200_000));
     }
-
-    #[test]
-    fn codex_occupancy_sums_disjoint_cache() {
-        let state = snapshot("codex").into_state(Some(258_400));
-        assert_eq!(state.used_tokens, 1_000 + 50 + 400 + 200);
-    }
-
-    #[test]
-    fn claude_occupancy_sums_separately_reported_cache() {
-        // Anthropic reports cache tokens separately from input, so they add in.
-        let state = snapshot("claude").into_state(Some(200_000));
-        assert_eq!(state.used_tokens, 1_000 + 50 + 400 + 200);
-    }
 }

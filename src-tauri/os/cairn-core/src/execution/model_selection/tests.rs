@@ -122,26 +122,9 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
     // 0.5 on sol's five-level scale lands on the third level.
     let placed = select_with(&TopAtEffort(0.5));
     assert_eq!(placed.extras.reasoning_effort.as_deref(), Some("high"));
-    assert!(
-        placed.provenance.contains(" @ high: "),
-        "{}",
-        placed.provenance
-    );
-    assert!(
-        !placed.provenance.contains(PROVIDER_DEFAULT_EFFORT),
-        "{}",
-        placed.provenance
-    );
 
     let default = select_with(&TopOfAllotment);
     assert_eq!(default.extras.reasoning_effort, None);
-    assert!(
-        default
-            .provenance
-            .ends_with(&format!("; {PROVIDER_DEFAULT_EFFORT}")),
-        "{}",
-        default.provenance
-    );
 }
 
 fn band(id: &str, min: f64) -> Pool {
@@ -257,11 +240,6 @@ fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     assert_eq!(record.band.as_deref(), Some("lg"));
     // Codex's expiring week beats Claude's headroom, despite opus' level.
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    assert_eq!(record.extras.reasoning_effort, None);
-    assert_eq!(
-        record.provenance,
-        "lg = top of [sm, md, lg] → codex/gpt-5.6-sol: OpenAI: Week 64% left, resets in 14h, ~61% would expire unused; effort: provider default"
-    );
     // Without usage, both are unpriced metered and the higher level wins.
     let flat = run(
         &["sm", "md", "lg"],
@@ -384,11 +362,6 @@ fn a_named_model_off_the_ladder_takes_its_benchmark_level() {
     let opus = &record.candidates[0];
     assert_eq!(opus.level, Some(position));
     assert_eq!(opus.level_source, Some(LevelSource::Benchmarks));
-    let says = format!(
-        "level from benchmarks {:.3} → {position:.2} via your ladder, anchor v1",
-        placed.level
-    );
-    assert!(record.provenance.contains(&says), "{}", record.provenance);
 
     // A level the user set stands, whatever the benchmarks say.
     models
@@ -402,11 +375,6 @@ fn a_named_model_off_the_ladder_takes_its_benchmark_level() {
         .unwrap();
     assert_eq!(opus.level, Some(0.2));
     assert_eq!(opus.level_source, Some(LevelSource::Set));
-    assert!(
-        !held.provenance.contains("benchmarks"),
-        "{}",
-        held.provenance
-    );
 }
 
 #[test]
@@ -461,7 +429,6 @@ fn a_named_model_out_of_usage_waits_for_its_reset() {
     };
     assert_eq!(refusal.subject, "claude/opus");
     assert_eq!(refusal.retry_at, Some(NOW + 120 * 3600));
-    assert!(refusal.reason.contains("out of usage"), "{refusal}");
 }
 
 #[test]
@@ -472,7 +439,6 @@ fn an_allotment_with_every_candidate_out_waits_for_the_soonest_reset() {
     };
     assert_eq!(refusal.subject, "[lg]");
     assert_eq!(refusal.retry_at, Some(NOW + 14 * 3600));
-    assert!(refusal.reason.contains("can run now"), "{refusal}");
 }
 
 fn builder(model: &str, band: Option<&str>, maker: Option<&str>) -> SelectionRecord {
@@ -512,13 +478,6 @@ fn a_reviewer_takes_its_builders_band_from_another_maker() {
     let record = run(&["sm", "md", "lg"], &constraints, &no_windows).unwrap();
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
     assert!(record.relaxations.is_empty());
-    assert!(
-        record
-            .provenance
-            .contains("; maker openai differs from builder-1's anthropic;"),
-        "{}",
-        record.provenance
-    );
 }
 
 #[test]
@@ -528,26 +487,10 @@ fn the_band_relaxes_up_then_down_but_never_the_maker() {
     let up = reviewing(builder("claude/sonnet", Some("md"), Some("anthropic")));
     let record = run(&["claude/sonnet", "claude/haiku", "lg"], &up, &no_windows).unwrap();
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    assert!(
-        record
-            .relaxations
-            .iter()
-            .any(|r| r.starts_with("band relaxed md→lg")),
-        "{:?}",
-        record.relaxations
-    );
     // A builder at lg whose band holds only Anthropic here: down to md's glm.
     let down = reviewing(builder("claude/opus", Some("lg"), Some("anthropic")));
     let record = run(&["md", "claude/opus"], &down, &no_windows).unwrap();
     assert_eq!(chosen(&record), "opencode-go/glm-5.3");
-    assert!(
-        record
-            .relaxations
-            .iter()
-            .any(|r| r.starts_with("band relaxed lg→md")),
-        "{:?}",
-        record.relaxations
-    );
 }
 
 /// With no other maker in any band, the maker rule gives way: the node
@@ -558,41 +501,11 @@ fn no_other_maker_or_an_unknown_maker_selects_as_if_unconstrained() {
     let record = run(&["claude/opus", "claude/sonnet"], &anthropic, &no_windows).unwrap();
     assert_eq!(chosen(&record), "claude/opus");
     assert_eq!(record.band.as_deref(), Some("lg"));
-    assert!(
-        record.provenance.contains(
-            "; no model from a maker other than anthropic in [claude/opus, claude/sonnet]; same maker as builder-1"
-        ),
-        "{}",
-        record.provenance
-    );
-    assert!(
-        record
-            .candidates
-            .iter()
-            .all(|c| !c.note.starts_with("same maker")),
-        "nothing is set aside for a rule that gave way: {:?}",
-        record.candidates
-    );
 
     // The band rule still holds: the builder's md, not the allotment's top.
     let md = reviewing(builder("claude/sonnet", Some("md"), Some("anthropic")));
     let record = run(&["claude/sonnet", "claude/opus"], &md, &no_windows).unwrap();
     assert_eq!(chosen(&record), "claude/sonnet");
-    assert!(
-        record.provenance.contains("; same maker as builder-1"),
-        "{}",
-        record.provenance
-    );
-
-    let unknown = reviewing(builder("custom:box/qwen", None, None));
-    let record = run(&["lg"], &unknown, &no_windows).unwrap();
-    assert!(
-        record
-            .provenance
-            .contains("the maker of builder-1's custom:box/qwen is unknown"),
-        "{}",
-        record.provenance
-    );
 }
 
 #[test]

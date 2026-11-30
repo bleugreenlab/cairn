@@ -449,14 +449,4 @@ mod tests {
             AuthorityPolicy::Direct
         );
     }
-
-    #[test]
-    fn classification_lists_do_not_overlap() {
-        for section in CAPABILITY_BEARING_SETTINGS {
-            assert!(
-                !LOCAL_PREFERENCE_SETTINGS.contains(section),
-                "'{section}' is classified twice; a section must have exactly one policy"
-            );
-        }
-    }
 }

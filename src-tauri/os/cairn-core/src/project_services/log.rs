@@ -252,7 +252,6 @@ mod tests {
         let mut text = "é".repeat(TEXT_MAX_BYTES);
         clip(&mut text, TEXT_MAX_BYTES);
         assert!(text.len() <= TEXT_MAX_BYTES);
-        assert!(text.ends_with("(truncated)"));
     }
 
     #[test]

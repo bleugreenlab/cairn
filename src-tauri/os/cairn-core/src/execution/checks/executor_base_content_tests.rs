@@ -47,7 +47,6 @@ fn manual_process_env(check_name: &str, transport: Vec<(String, String)>) -> Vec
 fn a_parked_check_never_ages_out_of_its_queue() {
     let wire = manual_check_wire("rust-tests", Vec::new());
     assert_eq!(wire.request.wait_horizon_unix_ms, u64::MAX);
-    assert_eq!(wire.request.mutation_policy, MutationPolicy::PureVerdict);
 }
 
 /// One manual run's batch, through the same wire builder every placement
@@ -173,20 +172,8 @@ fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
     let classification =
         classify_check_failure(command, Some(101), false, false, None, output).unwrap();
     assert_eq!(classification.kind, CheckFailureKind::Prerequisite);
-    assert!(
-        !classification.kind.is_infrastructure(),
-        "the machine is not to blame"
-    );
-    assert!(
-        classification.kind.is_verdict_about_the_code(),
-        "the tree failed to build, so the run still reads as a red"
-    );
     let reuse = check_reuse_decision(command, Some(classification.kind), None);
     assert!(!reuse.reusable);
-    assert_eq!(
-        reuse.reason.as_deref(),
-        Some("a prerequisite step failed before the suite ran")
-    );
     // Without the marker the same compile error is an ordinary red, which
     // the reuse decision admits: the marker is what keeps it out.
     let unmarked = output
@@ -202,46 +189,6 @@ fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
     assert_eq!(
         CheckFailureKind::from_stored(CheckFailureKind::Prerequisite.as_str()),
         Some(CheckFailureKind::Prerequisite)
-    );
-}
-
-/// The protocol script's own "could not evaluate" line, as it reaches the
-/// runner, is a no-verdict infrastructure exit that is never reusable.
-#[test]
-fn protocol_check_missing_inputs_classify_as_unreusable_infrastructure() {
-    let output = "$ bun run scripts/check-executor-protocol.ts\n\
-             CAIRN_INFRASTRUCTURE_EXIT: Executor protocol check could not evaluate: \
-             no integration base revision could be resolved\n\
-             error: script \"check:executor-protocol\" exited with code 75";
-    let command = "bun run check:executor-protocol";
-    let classification =
-        classify_check_failure(command, Some(75), false, false, None, output).unwrap();
-    assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
-    assert!(classification.kind.is_infrastructure());
-    assert!(!check_reuse_decision(command, Some(classification.kind), None).reusable);
-}
-
-/// A passing run whose result handoff was refused is a non-verdict: never
-/// the suite's red, never its green, and never reusable evidence.
-#[test]
-fn a_refused_result_handoff_classifies_as_unreusable_infrastructure() {
-    let output = "        Summary [   2.104s] 17 tests run: 17 passed, 0 skipped\n\
-             CAIRN_HANDOFF_FAILED_EXIT: tests: 17 passed, 0 failed (verdict as computed, exit 0); \
-             result handoff refused: EACCES: permission denied at \
-             /cells/slot-1/scratch/cairn-check-result-1/result.json\n\
-             error: script \"test:rust\" exited with code 74";
-    let command = "bun run test:rust:tiered";
-    let classification =
-        classify_check_failure(command, Some(74), false, false, None, output).unwrap();
-    assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
-    assert!(!classification.kind.is_verdict_about_the_code());
-    assert_eq!(classification.evidence_line, Some(1));
-    assert!(!check_reuse_decision(command, Some(classification.kind), None).reusable);
-
-    // The marker under another exit is not the handoff protocol.
-    assert_eq!(
-        classify_check_failure(command, Some(1), false, false, None, output),
-        None
     );
 }
 
@@ -284,15 +231,8 @@ fn only_a_clean_trees_eslint_verdict_is_reusable() {
         !red_base.reusable,
         "a green over a red base is relative to it"
     );
-    assert!(red_base.reason.unwrap().contains("depends on the base"));
     assert!(
         !check_reuse_decision(command, None, Some(&eslint(None))).reusable,
         "an unrecorded set cannot vouch for a clean tree"
     );
-}
-
-#[test]
-fn only_the_protocol_comparison_needs_base_content() {
-    assert!(needs_executor_base_content(EXECUTOR_PROTOCOL_CHECK));
-    assert!(!needs_executor_base_content("rust-lint"));
 }

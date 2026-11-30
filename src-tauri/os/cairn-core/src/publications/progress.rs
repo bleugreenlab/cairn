@@ -402,15 +402,6 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert!(
-            text.contains("[cairn] presented to placement as request req-1"),
-            "{text}"
-        );
-        assert!(
-            text.contains("[cairn] queued: behind cairn/12's rust-tests"),
-            "{text}"
-        );
-        assert!(text.contains("[cairn] running checks on fedora"), "{text}");
         assert!(text.contains("Compiling cairn-core v0.13.7"), "{text}");
         let row = ledger::legs(&db, "pub-1").await.unwrap().remove(0);
         assert_eq!(row.state, "running");

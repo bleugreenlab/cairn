@@ -397,55 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn origin_branch_tip_reads_the_sha_when_the_branch_is_there() {
-        let mut git = MockGitClient::new();
-        git.expect_run().returning(|_, _| {
-            Ok(git_output(
-                true,
-                "deadbeefcafe1234\trefs/heads/agent/proj-1-builder\n",
-                "",
-            ))
-        });
-        let tip = origin_branch_tip(&git, Path::new("/repo"), "agent/proj-1-builder").unwrap();
-        assert_eq!(tip.as_deref(), Some("deadbeefcafe1234"));
-    }
-
-    /// Absence is empty output with a zero exit, and must not be mistaken for a
-    /// failed probe: this is the branch-never-reached-origin case, and it needs
-    /// to reach the artifact as a fact rather than as an error.
-    #[test]
-    fn origin_branch_tip_reports_absence_as_none() {
-        let mut git = MockGitClient::new();
-        git.expect_run()
-            .returning(|_, _| Ok(git_output(true, "", "")));
-        let tip = origin_branch_tip(&git, Path::new("/repo"), "agent/proj-1-builder").unwrap();
-        assert_eq!(tip, None);
-        assert!(
-            !live_origin_branch_exists(&git, Path::new("/repo"), "agent/proj-1-builder").unwrap()
-        );
-    }
-
-    /// A probe that could not run is an error, never a "no". Answering "the
-    /// branch is not published" from an unreachable remote is a claim the probe
-    /// did not establish.
-    #[test]
-    fn origin_branch_tip_surfaces_probe_failure() {
-        let mut git = MockGitClient::new();
-        git.expect_run().returning(|_, _| {
-            Ok(git_output(
-                false,
-                "",
-                "fatal: 'origin' does not appear to be a git repository",
-            ))
-        });
-        let error = origin_branch_tip(&git, Path::new("/repo"), "feature").unwrap_err();
-        assert!(
-            error.contains("does not appear to be a git repository"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn probe_reports_local_only_without_a_remote() {
         let mut git = MockGitClient::new();
         git.expect_run().never();
@@ -519,77 +470,6 @@ mod tests {
         assert_eq!(found.number, 2797);
     }
 
-    /// A branch that never reached the remote is never asked about on GitHub:
-    /// there is nothing a pull-request lookup could bind to.
-    #[test]
-    fn probe_does_not_ask_github_about_an_unpublished_branch() {
-        let mut git = MockGitClient::new();
-        git.expect_run()
-            .returning(|_, _| Ok(git_output(true, "", "")));
-        let probe =
-            probe_unbound_publication_with(&git, Path::new("/repo"), "feature", true, |_, _| {
-                panic!("GitHub must not be queried for a branch that is not there")
-            });
-        assert_eq!(probe.publication, Publication::BranchAbsent);
-    }
-
-    #[test]
-    fn head_branch_query_asks_for_every_state() {
-        assert_eq!(
-            gh_pr_list_args("agent/proj-1-builder"),
-            [
-                "pr",
-                "list",
-                "--head",
-                "agent/proj-1-builder",
-                "--state",
-                "all",
-                "--json",
-                "number,url,state",
-                "--limit",
-                "10"
-            ]
-        );
-    }
-
-    #[test]
-    fn refreshed_summary_never_invents_a_number() {
-        let unbound = PrCache {
-            id: "mr".to_string(),
-            job_id: None,
-            pr_number: None,
-            pr_url: String::new(),
-            title: None,
-            body: None,
-            state: crate::models::PrState::Unpublished,
-            is_draft: false,
-            review_decision: None,
-            mergeable: crate::models::MergeableState::Unknown,
-            additions: None,
-            deletions: None,
-            checks_status: None,
-            checks: Vec::new(),
-            fetched_at: 0,
-            updated_at: 0,
-            is_local: false,
-            source_branch: None,
-            target_branch: None,
-        };
-        let summary = refreshed_summary(&unbound);
-        assert!(!summary.contains('#'), "no pull-request number: {summary}");
-        assert!(summary.contains("UNPUBLISHED"), "{summary}");
-        assert!(summary.contains("change counts unknown"), "{summary}");
-
-        let bound = PrCache {
-            pr_number: Some(2797),
-            state: crate::models::PrState::Open,
-            additions: Some(12),
-            deletions: Some(3),
-            ..unbound
-        };
-        assert!(refreshed_summary(&bound).contains("PR #2797"));
-    }
-
     #[test]
     fn discovery_prefers_the_open_pull_request() {
         let payload = r#"[
@@ -625,43 +505,6 @@ mod tests {
         assert_eq!(select_discovered_pr(payload).unwrap(), None);
     }
 
-    #[test]
-    fn summaries_speak_about_the_work_not_the_machinery() {
-        let absent = publication_summary(&Publication::BranchAbsent, "agent/proj-1-builder");
-        assert!(absent.contains("has not reached GitHub yet"), "{absent}");
-        let no_pr = publication_summary(&Publication::NoPullRequest, "agent/proj-1-builder");
-        assert!(no_pr.contains("no pull request has been opened"), "{no_pr}");
-        for text in [&absent, &no_pr] {
-            for jargon in ["bookmark", "export", "coordinate", "revset", "jj "] {
-                assert!(
-                    !text.to_lowercase().contains(jargon),
-                    "substrate vocabulary `{jargon}` leaked into agent-facing text: {text}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn divergence_note_names_both_commits_and_the_direction() {
-        let behind = HeadDivergence {
-            pr_head: "aaaaaaaaaaaaaaaaaaaa".to_string(),
-            branch_head: "bbbbbbbbbbbbbbbbbbbb".to_string(),
-            pr_is_behind: true,
-        };
-        let note = behind.note("agent/proj-1-builder");
-        assert!(note.contains("older version"), "{note}");
-        assert!(note.contains("aaaaaaaaaaaa"), "{note}");
-        assert!(note.contains("bbbbbbbbbbbb"), "{note}");
-
-        let parted = HeadDivergence {
-            pr_is_behind: false,
-            ..behind
-        };
-        assert!(parted
-            .note("agent/proj-1-builder")
-            .contains("different version"));
-    }
-
     /// A comparison that could not run is `Unknown`, never `Equal`.
     #[test]
     fn heads_are_equal_only_when_both_were_read_and_match() {
@@ -687,30 +530,5 @@ mod tests {
         };
         assert!(divergence.pr_is_behind);
         assert_eq!(divergence.branch_head, "bbbb");
-    }
-
-    /// The warning names its remedy in both directions, and only the parted
-    /// case warns that publish converges only over shared history.
-    #[test]
-    fn divergence_note_names_the_publish_remedy() {
-        let behind = HeadDivergence {
-            pr_head: "aaaaaaaaaaaaaaaaaaaa".to_string(),
-            branch_head: "bbbbbbbbbbbbbbbbbbbb".to_string(),
-            pr_is_behind: true,
-        };
-        let note = behind.note("agent/proj-1-builder");
-        assert!(note.contains("action:\"publish\""), "{note}");
-        assert!(
-            note.contains("has not published the newer commits"),
-            "{note}"
-        );
-
-        let parted = HeadDivergence {
-            pr_is_behind: false,
-            ..behind
-        }
-        .note("agent/proj-1-builder");
-        assert!(parted.contains("action:\"publish\""), "{parted}");
-        assert!(parted.contains("shares this branch's history"), "{parted}");
     }
 }

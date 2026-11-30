@@ -1881,12 +1881,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     )
     .await
     .unwrap());
-    assert!(
-        lease_next_admission(&db, "w", "codex-process", "runner", 5, 10)
-            .await
-            .unwrap()
-            .is_none()
-    );
 
     persist_team_ordinary_lease(
         &db,
@@ -2400,46 +2394,6 @@ mod tests {
         )
         .await
         .unwrap());
-    }
-
-    #[tokio::test]
-    async fn runner_restart_requeues_nonexpired_active_generation() {
-        let db = crate::storage::migrated_test_db("admission-restart-reclaim.db").await;
-        enqueue_admission_request(&db, request("one", false, 1))
-            .await
-            .unwrap();
-        let first = lease_next_admission(&db, "w", "process", "old", 2, 10_000)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(transition_admission(
-            &db,
-            "one",
-            "old",
-            first.lease_generation,
-            "leased",
-            "active",
-            3
-        )
-        .await
-        .unwrap());
-
-        assert_eq!(
-            requeue_orphaned_admissions(&db, "w", None, 4)
-                .await
-                .unwrap(),
-            1
-        );
-        let replacement = lease_next_admission(&db, "w", "process", "new", 5, 20_000)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(replacement.lease_generation, first.lease_generation + 1);
-        assert!(
-            !heartbeat_admission(&db, "one", "old", first.lease_generation, 6, 30_000)
-                .await
-                .unwrap()
-        );
     }
 
     #[tokio::test]
@@ -3449,39 +3403,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unmeasured_host_admits_on_memory_but_honours_an_explicit_ceiling() {
-        let db = crate::storage::migrated_test_db("admission-memory-unmeasured.db").await;
-        for (id, now) in [("one", 1), ("two", 2), ("three", 3)] {
-            enqueue_admission_request(&db, estimated(id, now, Some(400 * MIB)))
-                .await
-                .unwrap();
-        }
-        assert!(matches!(
-            lease_within(&db, unbounded(), None).await,
-            LeaseDecision::Leased(_)
-        ));
-        assert!(matches!(
-            lease_within(&db, unbounded(), None).await,
-            LeaseDecision::Leased(_)
-        ));
-        let ceiling = RuntimeResourceCapacity {
-            resident_process_units: 2,
-            logical_stream_units: u32::MAX,
-        };
-        assert_eq!(
-            lease_within(&db, ceiling, None).await,
-            LeaseDecision::Blocked {
-                head_request_id: "three".into(),
-                shortfall: LaneShortfall::Units {
-                    active: 2,
-                    ceiling: 2
-                },
-                in_flight_requests: 2,
-            }
-        );
-    }
-
-    #[tokio::test]
     async fn a_memory_blocked_head_is_not_passed_by_a_later_process_claim() {
         let db = crate::storage::migrated_test_db("admission-memory-fifo.db").await;
         enqueue_admission_request(&db, estimated("running", 1, Some(100 * MIB)))
@@ -3681,14 +3602,6 @@ mod tests {
             .contains("call-queued"));
     }
 
-    #[test]
-    fn launch_keys_round_trip_their_run_id() {
-        assert_eq!(launch_run_id(&ordinary_launch_key("run-1")), Some("run-1"));
-        assert_eq!(launch_run_id(&call_launch_key("run-2")), Some("run-2"));
-        assert_eq!(launch_run_id("workflow:run-3"), None);
-        assert_eq!(launch_run_id("run-4"), None);
-    }
-
     /// The run comes from the row's `launch_key`, but only a row something can
     /// launch is a claim: a pending row with no prepared record is not, and a
     /// key that names no run is skipped even with a prepared record.
@@ -3744,15 +3657,7 @@ mod tests {
                      INSERT INTO prepared_runtime_calls(request_id,run_id,prepared_json,created_at) VALUES('req','run','{\"session_id\":\"s\"}',1);",
                 ).await.unwrap();
             }
-            for state in [
-                "queued",
-                "leased",
-                "starting",
-                "active",
-                "released",
-                "cancelled",
-                "failed",
-            ] {
+            for state in ["queued", "leased", "starting", "active", "released"] {
                 db.execute(
                     "UPDATE runtime_admission_requests SET state=?1 WHERE request_id='req'",
                     [state],

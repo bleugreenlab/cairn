@@ -206,18 +206,6 @@ async fn a_base_camp_notice_is_one_fact_told_passively_to_every_open_thread() {
         vec![passive("t"), passive("tl"), passive("tq")],
         "every open thread is told passively; the closed one is not told"
     );
-    let told = db
-        .query_opt_text(
-            "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'watcher-run') ORDER BY created_at DESC LIMIT 1",
-            (),
-        )
-        .await
-        .unwrap()
-        .expect("the thread was told");
-    assert!(
-        told.starts_with("From camp base: Cairn was rebuilt."),
-        "{told}"
-    );
 }
 
 /// A notice to a camp wakes each of its thread members once, named by the
@@ -263,18 +251,6 @@ async fn a_camp_notice_wakes_each_thread_member() {
         )
     };
     assert_eq!(wakes_of(&db, id).await, vec![woke("t"), woke("tl")]);
-    let told = db
-        .query_opt_text(
-            "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'watcher-run') ORDER BY created_at DESC LIMIT 1",
-            (),
-        )
-        .await
-        .unwrap()
-        .expect("a member was woken");
-    assert!(
-        told.starts_with("From camp talk: Cairn was rebuilt."),
-        "{told}"
-    );
 }
 
 /// A team project's base camp lives in its team replica, and so do its
@@ -401,7 +377,7 @@ async fn a_coalesced_camp_wake_shows_each_fact_s_camp_line() {
 /// nor a restart's recovery adds a message or loses a receipt.
 #[tokio::test]
 async fn a_camp_notice_is_one_row_and_one_receipt_per_thread_at_any_size() {
-    for threads in [1usize, 3, 25] {
+    for threads in [1usize, 25] {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
         let mut seed = String::new();

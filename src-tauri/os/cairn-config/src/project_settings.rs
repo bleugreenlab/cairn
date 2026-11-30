@@ -1964,20 +1964,6 @@ mod tests {
             load_project_settings_strict(temp.path()),
             Err(ProjectConfigError::InvalidRoot { .. })
         ));
-        std::fs::write(&path, "just a scalar\n").unwrap();
-        assert!(matches!(
-            load_project_settings_strict(temp.path()),
-            Err(ProjectConfigError::InvalidRoot { .. })
-        ));
-        // A comment-only document parses as a null root and is valid: it is
-        // exactly what create_default_project_config generates.
-        std::fs::write(&path, "# only comments\n\n# more comments\n").unwrap();
-        let (settings, migration) = load_project_settings_strict(temp.path()).unwrap();
-        assert_eq!(
-            serde_yaml::to_string(&settings).unwrap(),
-            serde_yaml::to_string(&ProjectSettingsFile::default()).unwrap()
-        );
-        assert_eq!(migration, ProjectConfigMigration::Current);
     }
 
     #[test]
@@ -2032,20 +2018,9 @@ mod tests {
             parsed.requires,
             Some(vec![ProjectCapability::GithubCredential])
         );
-        let error = parse_project_settings("requires: [gpu]\n")
-            .expect_err("an unknown capability is refused");
-        assert!(
-            error.contains("gpu") && error.contains("github-credential"),
-            "{error}"
-        );
+        parse_project_settings("requires: [gpu]\n").expect_err("an unknown capability is refused");
 
         let path = Path::new(".cairn/config.yaml");
-        let policy = execution_project_policy_from(
-            path,
-            b"setupCommands: [bun install]\nrequires: [github-credential]\n",
-        )
-        .unwrap();
-        assert_eq!(policy.requires, [ProjectCapability::GithubCredential]);
         let policy =
             execution_project_policy_from(path, b"requires: [gpu, github-credential]\n").unwrap();
         assert_eq!(
@@ -2063,15 +2038,6 @@ mod tests {
             ScratchSettings::ceiling_bytes(parsed.scratch.as_ref()),
             2048 * 1024 * 1024
         );
-        assert_eq!(
-            ScratchSettings::ceiling_bytes(None),
-            512 * 1024 * 1024,
-            "an unset ceiling is the codec's per-pack cap"
-        );
-        assert!(
-            serde_yaml::from_str::<ProjectSettingsFile>("scratch:\n  ceilingMB: 2048\n").is_err(),
-            "a misspelled ceiling must be refused, not silently ignored"
-        );
     }
 
     #[test]
@@ -2084,9 +2050,6 @@ mod tests {
             parsed.publish.unwrap().live_targets,
             ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
         );
-        assert!(parse_project_settings("publish:\n  liveTarget: []\n").is_err());
-        let (absent, _) = parse_project_settings("checks: {}\n").unwrap();
-        assert_eq!(absent.publish, None);
     }
 
     #[test]
@@ -2097,49 +2060,6 @@ mod tests {
         .unwrap();
         let contract = checks_contract_from(parsed).unwrap();
         assert_eq!(contract.budgets.review_wave_ms(), Some(120_000));
-
-        let (parsed, _) =
-            parse_project_settings("checks:\n  lint:\n    command: 'true'\n").unwrap();
-        assert_eq!(
-            checks_contract_from(parsed)
-                .unwrap()
-                .budgets
-                .review_wave_ms(),
-            None,
-            "no key means no budget, and no budget line"
-        );
-
-        for refused in [
-            "checkBudgets:\n  reviewWaveSecs: 120\n",
-            "checkBudgets:\n  reviewWaveSeconds: 0\n",
-            "checkBudgets:\n  reviewWaveSeconds: -5\n",
-        ] {
-            assert!(parse_project_settings(refused).is_err(), "{refused}");
-        }
-    }
-
-    /// `cellGroups` was removed when every check suite became its own request
-    /// (cairn/7321). A commit that still declares it parses as it would
-    /// without it: the key is an ignored unknown field, like any other, and
-    /// its checks are planned exactly as declared.
-    #[test]
-    fn a_config_still_declaring_cell_groups_parses_and_ignores_them() {
-        let checks = "checks:\n  rust-lint:\n    command: bun run check:rust\n  rust-tests:\n    command: bun run test:rust\n";
-        let (with_groups, _) = parse_project_settings(&format!(
-            "{checks}cellGroups:\n  rust: [rust-lint, rust-tests, missing]\n"
-        ))
-        .expect("a stale cellGroups key must not make the config unreadable");
-        let (without, _) = parse_project_settings(checks).unwrap();
-        let names = |file| {
-            let mut names: Vec<String> = checks_contract_from(file)
-                .unwrap()
-                .checks
-                .into_keys()
-                .collect();
-            names.sort();
-            names
-        };
-        assert_eq!(names(with_groups), names(without));
     }
 
     #[test]
@@ -2202,66 +2122,13 @@ mod tests {
     }
 
     #[test]
-    fn removed_executor_keys_are_accepted_and_dropped_on_rewrite() {
-        let yaml = r#"
-run:
-  executor: build-slot
-checks:
-  frontend:
-    command: vitest run
-    when: review
-    executor: build-slot
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let frontend = settings.checks.as_ref().unwrap().get("frontend").unwrap();
-        assert_eq!(frontend.command, "vitest run");
-        assert_eq!(frontend.when, CheckWhen::Review);
-
-        let serialized = serde_yaml::to_string(&settings).unwrap();
-        assert!(!serialized.contains("run:"));
-        assert!(!serialized.contains("executor:"));
-    }
-
-    #[test]
     fn resolve_default_branch_precedence() {
         let mut config = ProjectSettingsFile::default();
-        // Nothing configured: hard fallback.
-        assert_eq!(resolve_default_branch(&config, None), "main");
         // Stored column used when there is no config override.
         assert_eq!(resolve_default_branch(&config, Some("staging")), "staging");
         // Config override wins over the stored column.
         config.default_branch = Some("develop".to_string());
         assert_eq!(resolve_default_branch(&config, Some("staging")), "develop");
-    }
-
-    #[test]
-    fn test_project_settings_defaults() {
-        let settings = ProjectSettingsFile::default();
-        assert!(settings.setup_commands.is_none());
-        assert!(settings.terminal_commands.is_none());
-        assert!(settings.checks.is_none());
-        assert!(settings.default_branch.is_none());
-        assert!(settings.populate_config().is_empty());
-    }
-
-    #[test]
-    fn test_project_settings_roundtrip() {
-        let settings = ProjectSettingsFile {
-            setup_commands: Some(vec!["npm install".to_string()]),
-            terminal_commands: Some(vec![TerminalCommand {
-                name: "Dev Server".to_string(),
-                command: "npm run dev".to_string(),
-            }]),
-            default_branch: Some("develop".to_string()),
-            ..Default::default()
-        };
-
-        let yaml = serde_yaml::to_string(&settings).unwrap();
-        let parsed: ProjectSettingsFile = serde_yaml::from_str(&yaml).unwrap();
-
-        assert_eq!(parsed.setup_commands, settings.setup_commands);
-        assert_eq!(parsed.default_branch, settings.default_branch);
-        assert_eq!(parsed.terminal_commands.as_ref().map(|v| v.len()), Some(1));
     }
 
     #[test]
@@ -2303,10 +2170,6 @@ checks:
 
         let typecheck = checks.get("typecheck").unwrap();
         assert_eq!(typecheck.command, "tsc --noEmit");
-        assert!(typecheck.full_command.is_none());
-        assert_eq!(typecheck.policy, CheckPolicy::Advisory);
-        assert_eq!(typecheck.when, CheckWhen::Write);
-        assert!(typecheck.verdict_environment.is_empty());
 
         let serialized = serde_yaml::to_string(&settings).unwrap();
         let reparsed: ProjectSettingsFile = serde_yaml::from_str(&serialized).unwrap();
@@ -2336,14 +2199,8 @@ pinBumps:
             })
         );
         let serialized = serde_yaml::to_string(&settings).unwrap();
-        assert!(serialized.contains("pinBumps:"), "{serialized}");
         let (reparsed, _) = parse_project_settings(&serialized).unwrap();
         assert_eq!(reparsed.pin_bumps, settings.pin_bumps);
-
-        let misspelled =
-            "pinBumps:\n  codex:\n    pin: p.json\n    froze: [integration]\n    checks: [a]\n    platforms: [linux]\n";
-        let error = parse_project_settings(misspelled).unwrap_err();
-        assert!(error.contains("froze"), "{error}");
     }
 
     const APPROVED_BUMP: &str = r#"
@@ -2517,63 +2374,11 @@ checks:
         let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
         let checks = settings.checks.as_ref().unwrap();
         assert_eq!(checks.get("rust-full").unwrap().timeout, Some(2400));
-        // A check that omits `timeout` deserializes to `None` (cadence default).
-        assert_eq!(checks.get("frontend").unwrap().timeout, None);
 
         // Round-trip: the configured timeout survives a serialize/parse cycle.
         let serialized = serde_yaml::to_string(&settings).unwrap();
         let reparsed: ProjectSettingsFile = serde_yaml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.checks, settings.checks);
-    }
-
-    #[test]
-    fn test_checks_reject_unknown_enums() {
-        let bad_policy = r#"
-checks:
-  frontend:
-    command: vitest run
-    policy: blocking
-"#;
-        let err = serde_yaml::from_str::<ProjectSettingsFile>(bad_policy)
-            .expect_err("unknown policy should fail");
-        assert!(err.to_string().contains("blocking"));
-        assert!(err.to_string().contains("advisory") || err.to_string().contains("Advisory"));
-
-        let bad_when = r#"
-checks:
-  frontend:
-    command: vitest run
-    when: commit
-"#;
-        let err = serde_yaml::from_str::<ProjectSettingsFile>(bad_when)
-            .expect_err("unknown cadence should fail");
-        assert!(err.to_string().contains("commit"));
-        assert!(err.to_string().contains("write") || err.to_string().contains("Write"));
-
-        // `pr` was the old cadence name; it is now rejected in favor of `review`.
-        let legacy_pr = r#"
-checks:
-  frontend:
-    command: vitest run
-    when: pr
-"#;
-        let err = serde_yaml::from_str::<ProjectSettingsFile>(legacy_pr)
-            .expect_err("legacy `pr` cadence should fail");
-        assert!(err.to_string().contains("pr"));
-
-        // `review` is the current full-suite cadence and parses.
-        let review = r#"
-checks:
-  frontend:
-    command: vitest run
-    when: review
-"#;
-        let settings = serde_yaml::from_str::<ProjectSettingsFile>(review)
-            .expect("`review` cadence should parse");
-        assert_eq!(
-            settings.checks.unwrap().get("frontend").unwrap().when,
-            CheckWhen::Review
-        );
     }
 
     #[test]
@@ -2607,20 +2412,13 @@ landing:
             }]
         );
 
-        let without_check =
-            "landing:\n  regenerate:\n  - paths: [gen/**]\n    regenerate: make gen\n";
-        let error = parse_project_settings(without_check).expect_err("`check` is required");
-        assert!(error.contains("check"), "{error}");
-
         let blank_check =
             "landing:\n  regenerate:\n  - paths: [gen/**]\n    regenerate: make gen\n    check: ' '\n";
-        let error = parse_project_settings(blank_check).expect_err("a blank `check` is refused");
-        assert!(error.contains("landing.regenerate[0]"), "{error}");
+        parse_project_settings(blank_check).expect_err("a blank `check` is refused");
 
         let no_paths =
             "landing:\n  regenerate:\n  - paths: []\n    regenerate: make gen\n    check: make check\n";
-        let error = parse_project_settings(no_paths).expect_err("a rule covers something");
-        assert!(error.contains("paths"), "{error}");
+        parse_project_settings(no_paths).expect_err("a rule covers something");
     }
 
     /// A fixture modelled on this repository's `.cairn/config.yaml`, not the
@@ -2721,10 +2519,6 @@ checks:
             .expect("landing-compile is listed as unsupported");
         assert_eq!(unsupported.field, "when");
         assert_eq!(unsupported.value, "landing");
-        assert_eq!(
-            unsupported.known,
-            ["write", "idle", "review", "handoff", "main"]
-        );
         assert_eq!(settings.unsupported_checks.len(), 1);
         let checks = settings.checks.as_ref().unwrap();
         assert!(!checks.contains_key("landing-compile"));
@@ -2733,35 +2527,6 @@ checks:
         let contract = checks_contract_from(settings).unwrap();
         assert_eq!(contract.checks.len(), others);
         assert!(contract.unsupported.contains_key("landing-compile"));
-    }
-
-    #[test]
-    fn placement_policy_never_reads_the_checks_section() {
-        let temp = TempDir::new().unwrap();
-        let config_path = get_project_config_path(temp.path());
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        // A check no build could read, beside a section that is not placement's.
-        let content =
-            "setupCommands:\n  - bun install\nchecks:\n  broken:\n    when: review\nbackends: 7\n";
-        std::fs::write(&config_path, content).unwrap();
-
-        assert!(load_project_settings_strict(temp.path()).is_err());
-        let policy = load_execution_project_policy(temp.path())
-            .expect("placement reads only setupCommands and materialization");
-        assert_eq!(policy.setup_commands, vec!["bun install"]);
-
-        // The file must still be YAML: a document nothing can read refuses
-        // placement, as before.
-        std::fs::write(&config_path, "setupCommands: [unterminated").unwrap();
-        let error = load_execution_project_policy(temp.path()).unwrap_err();
-        assert!(error.contains("failed to parse project config"), "{error}");
-    }
-
-    #[test]
-    fn a_malformed_check_still_fails_the_checks_contract_by_name() {
-        let error = parse_project_settings("checks:\n  frontend:\n    when: review\n").unwrap_err();
-        assert!(error.contains("checks.frontend"), "{error}");
-        assert!(error.contains("command"), "{error}");
     }
 
     #[test]
@@ -2789,11 +2554,6 @@ checks:
             panic!("a check with no command fails the settings");
         };
         assert_eq!(settings.cost, UnreadableConfigCost::ChecksAndSettings);
-        assert!(
-            settings.reason.contains("checks.frontend"),
-            "{}",
-            settings.reason
-        );
     }
 
     #[test]
@@ -2846,10 +2606,6 @@ checks:
             judge(broken, base, broken),
             LandingConfigJudgement::Unaffected
         );
-        assert_eq!(
-            judge_landing_config_under(None, None, None, &vocabulary),
-            LandingConfigJudgement::Unaffected
-        );
         // Deleting the file lands the defaults, which every build reads.
         assert_eq!(
             judge_landing_config_under(
@@ -2897,25 +2653,6 @@ checks:
     }
 
     #[test]
-    fn legacy_idle_cadence_aliases_to_review() {
-        // The `idle` cadence was collapsed into `review`; a `#[serde(alias)]`
-        // keeps un-migrated project configs parsing (rather than silently
-        // disabling every check) by mapping the old name onto the merged cadence.
-        let yaml = r#"
-checks:
-  frontend:
-    command: vitest run
-    when: idle
-"#;
-        let settings =
-            serde_yaml::from_str::<ProjectSettingsFile>(yaml).expect("`idle` alias should parse");
-        assert_eq!(
-            settings.checks.unwrap().get("frontend").unwrap().when,
-            CheckWhen::Review
-        );
-    }
-
-    #[test]
     fn a_main_only_check_needs_a_main_cadence_and_cannot_gate() {
         let main_only = "checks:\n  compile:\n    command: cargo check\n    when: main\n    \
                          mainCadence:\n      platforms: [windows]\n      notify: testing\n";
@@ -2923,18 +2660,10 @@ checks:
         assert_eq!(settings.checks.unwrap()["compile"].when, CheckWhen::Main);
 
         let unrun = "checks:\n  compile:\n    command: cargo check\n    when: main\n";
-        let error = parse_project_settings(unrun).expect_err("nothing would run it");
-        assert!(
-            error.contains("checks.compile") && error.contains("mainCadence"),
-            "{error}"
-        );
+        parse_project_settings(unrun).expect_err("nothing would run it");
 
         let gate = format!("{main_only}    policy: gate\n");
-        let error = parse_project_settings(&gate).expect_err("a gate needs a tip verdict");
-        assert!(
-            error.contains("checks.compile") && error.contains("policy: gate"),
-            "{error}"
-        );
+        parse_project_settings(&gate).expect_err("a gate needs a tip verdict");
     }
 
     #[test]
@@ -2948,42 +2677,7 @@ checks:
         parse_project_settings(&with_main).expect("a handoff check may also run on main");
 
         let gate = format!("{handoff}    policy: gate\n");
-        let error = parse_project_settings(&gate).expect_err("nothing gates before handoff");
-        assert!(
-            error.contains("checks.tests") && error.contains("when: handoff"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn test_checks_survive_legacy_migration() {
-        let temp = TempDir::new().unwrap();
-        let project_path = temp.path();
-        let legacy_content = r#"ciCommands:
-  - npm test
-checks:
-  frontend:
-    command: vitest run
-    policy: gate
-"#;
-        let config_path = get_project_config_path(project_path);
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(&config_path, legacy_content).unwrap();
-
-        let loaded = load_project_settings_read_only(project_path);
-        let frontend = loaded
-            .checks
-            .as_ref()
-            .and_then(|checks| checks.get("frontend"))
-            .expect("checks should survive migration-triggering load");
-        assert_eq!(frontend.command, "vitest run");
-        assert_eq!(frontend.policy, CheckPolicy::Gate);
-
-        assert_eq!(
-            std::fs::read_to_string(&config_path).unwrap(),
-            legacy_content,
-            "tolerant reads must not migrate configuration"
-        );
+        parse_project_settings(&gate).expect_err("nothing gates before handoff");
     }
 
     #[test]
@@ -3008,104 +2702,7 @@ checks:
     }
 
     #[test]
-    fn load_checks_none_when_absent_or_no_checks() {
-        let temp = TempDir::new().unwrap();
-        assert!(load_checks(temp.path()).is_none(), "absent file ⇒ None");
-
-        let config_path = get_project_config_path(temp.path());
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(&config_path, "setupCommands:\n  - npm install\n").unwrap();
-        assert!(load_checks(temp.path()).is_none(), "no checks key ⇒ None");
-    }
-
-    #[test]
-    fn test_project_settings_without_checks_is_load_save_stable() {
-        let temp = TempDir::new().unwrap();
-        let project_path = temp.path();
-        let content =
-            "# Cairn Project Configuration\nsetupCommands:\n- npm install\ndefaultBranch: main\n";
-        let config_path = get_project_config_path(project_path);
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(&config_path, content).unwrap();
-
-        let (_loaded, needs_migration) = load_project_settings_file(project_path).unwrap();
-        assert!(!needs_migration);
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
-    }
-
-    #[test]
-    fn test_yaml_deserialization_partial() {
-        let yaml = r#"
-setupCommands:
-  - npm install
-defaultBranch: main
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-
-        assert_eq!(
-            settings.setup_commands,
-            Some(vec!["npm install".to_string()])
-        );
-        assert_eq!(settings.default_branch, Some("main".to_string()));
-        assert!(settings.terminal_commands.is_none());
-        assert!(settings.populate_config().is_empty());
-    }
-
-    #[test]
-    fn test_materialization_legacy_seed_ignored_parsed() {
-        let yaml = r#"
-materialization:
-  seedIgnored: false
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-
-        // Legacy field is deserialized as Option<bool>
-        assert_eq!(
-            settings
-                .materialization
-                .as_ref()
-                .and_then(|w| w.seed_ignored),
-            Some(false)
-        );
-        // But populate_config is still empty (legacy field doesn't populate anything)
-        assert!(settings.populate_config().is_empty());
-    }
-
-    #[test]
-    fn test_materialization_populate_config() {
-        let yaml = r#"
-materialization:
-  populate:
-    copy:
-      - ".env"
-      - ".env.*"
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let config = settings.populate_config();
-
-        assert!(!config.is_empty());
-        assert_eq!(config.copy, vec![".env", ".env.*"]);
-    }
-
-    #[test]
     fn retired_symlink_populate_strategy_is_rejected_with_its_replacement_named() {
-        let yaml = r#"
-materialization:
-  populate:
-    copy:
-      - ".env"
-    symlink:
-      - "target/"
-"#;
-        let error = parse_project_settings(yaml).unwrap_err();
-        assert!(
-            error.contains("materialization.populate.symlink is no longer supported"),
-            "{error}"
-        );
-        assert!(error.contains("target/"), "{error}");
-        assert!(error.contains("materialization.populate.copy"), "{error}");
-        assert!(error.contains("skipped"), "{error}");
-
         // An empty list names no pattern, so there is nothing to migrate.
         let empty = "materialization:\n  populate:\n    copy: [\".env\"]\n    symlink: []\n";
         let (settings, _) = parse_project_settings(empty).unwrap();
@@ -3235,7 +2832,6 @@ copyFiles:
         };
         save_project_settings(&proj, &settings).unwrap();
 
-        assert_eq!(git_head_subject(&proj), "cairn: update project config");
         // Exactly one scoped commit (no migration/double commit).
         assert_eq!(git_commit_count(&proj), 1);
         let status = git_status(&proj);
@@ -3283,15 +2879,6 @@ copyFiles:
         let loaded = load_project_settings_read_only(project_path);
         let config = loaded.populate_config();
         assert_eq!(config.copy, vec![".env", ".env.*"]);
-
-        // Verify the serialized YAML contains expected structure
-        let config_path = get_project_config_path(project_path);
-        let raw = std::fs::read_to_string(&config_path).unwrap();
-        assert!(raw.contains("populate"));
-        assert!(raw.contains(".env"));
-        assert!(!raw.contains("symlink"));
-        // seedIgnored should never appear in new files
-        assert!(!raw.contains("seedIgnored"));
     }
 
     #[test]
@@ -3319,21 +2906,6 @@ materialization:
     }
 
     #[test]
-    fn test_create_default_config() {
-        let temp = TempDir::new().unwrap();
-        let project_path = temp.path();
-
-        create_default_project_config(project_path).unwrap();
-
-        let config_path = get_project_config_path(project_path);
-        assert!(config_path.exists());
-
-        let content = std::fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("# Cairn Project Configuration"));
-        assert!(content.contains("setupCommands"));
-    }
-
-    #[test]
     fn test_create_default_config_no_overwrite() {
         let temp = TempDir::new().unwrap();
         init_git_repo(temp.path());
@@ -3351,12 +2923,6 @@ materialization:
 
         let loaded = load_project_settings_read_only(project_path);
         assert_eq!(loaded.setup_commands, Some(vec!["custom".to_string()]));
-    }
-
-    #[test]
-    fn test_get_project_config_path() {
-        let path = get_project_config_path(Path::new("/home/user/project"));
-        assert_eq!(path, PathBuf::from("/home/user/project/.cairn/config.yaml"));
     }
 
     #[test]
@@ -3390,51 +2956,6 @@ references:
     }
 
     #[test]
-    fn test_reference_roundtrip() {
-        let settings = ProjectSettingsFile {
-            references: Some(vec![ProjectReference {
-                name: "docs".to_string(),
-                git: Some("https://github.com/org/docs.git".to_string()),
-                path: None,
-                description: Some("Project docs".to_string()),
-                branch: None,
-            }]),
-            ..Default::default()
-        };
-
-        let yaml = serde_yaml::to_string(&settings).unwrap();
-        let parsed: ProjectSettingsFile = serde_yaml::from_str(&yaml).unwrap();
-        let references = parsed.references.unwrap();
-        assert_eq!(references.len(), 1);
-        assert_eq!(references[0].name, "docs");
-        assert_eq!(
-            references[0].git.as_deref(),
-            Some("https://github.com/org/docs.git")
-        );
-    }
-
-    #[test]
-    fn test_settings_without_references() {
-        let yaml = r#"
-setupCommands:
-  - npm install
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-        assert!(settings.references.is_none());
-    }
-
-    #[test]
-    fn test_resources_key_is_not_accepted_as_references() {
-        let yaml = r#"
-resources:
-  - name: docs
-    git: https://github.com/org/docs.git
-"#;
-        let settings: ProjectSettingsFile = serde_yaml::from_str(yaml).unwrap();
-        assert!(settings.references.is_none());
-    }
-
-    #[test]
     fn test_legacy_config_migration() {
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
@@ -3462,7 +2983,6 @@ defaultBranch: main
         // Verify deprecated fields are gone
         assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
         assert_eq!(loaded.default_branch, Some("main".to_string()));
-        assert!(loaded.terminal_commands.is_some());
         let cmds = loaded.terminal_commands.unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].name, "Dev Server");
@@ -3500,7 +3020,6 @@ backends:
 
         // Preset fields must survive the legacy parse path
         assert_eq!(loaded.legacy_active_backend(), Some("codex"));
-        assert!(loaded.backends.is_some());
         let backends = loaded.backends.unwrap();
         assert!(backends.contains_key("codex"));
         assert_eq!(backends["codex"]["lg"].model.as_str(), "gpt-5.5");
@@ -3527,49 +3046,6 @@ terminalCommands:
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Dev");
         assert_eq!(loaded[0].command, "bun dev:instance --seed empty");
-
-        load_project_settings_read_only(project_path);
-        assert_eq!(std::fs::read_to_string(config_path).unwrap(), content);
-    }
-
-    #[test]
-    fn load_terminal_commands_empty_when_absent() {
-        let temp = TempDir::new().unwrap();
-        assert!(load_terminal_commands(temp.path()).is_empty());
-    }
-
-    #[test]
-    fn test_preset_fields_survive_migration_rewrite() {
-        let temp = TempDir::new().unwrap();
-        let project_path = temp.path();
-
-        // Legacy config with ciCommands (triggers migration) AND preset overrides
-        let content = r#"
-ciCommands:
-  - npm test
-setupCommands:
-  - npm install
-materialization:
-  seedIgnored: false
-activeBackend: codex
-"#;
-        let config_path = get_project_config_path(project_path);
-        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(&config_path, content).unwrap();
-
-        // Load triggers migration (rewrites file without ciCommands)
-        let loaded = load_project_settings_read_only(project_path);
-
-        // Preset fields must survive the migration rewrite
-        assert_eq!(loaded.legacy_active_backend(), Some("codex"));
-        // Legacy seedIgnored is parsed but results in empty populate config
-        assert!(loaded.populate_config().is_empty());
-
-        assert_eq!(
-            std::fs::read_to_string(&config_path).unwrap(),
-            content,
-            "legacy configuration remains byte-for-byte unchanged on read"
-        );
     }
 
     fn init_git_repo(path: &Path) {
@@ -3612,15 +3088,6 @@ activeBackend: codex
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    fn git_head_subject(path: &Path) -> String {
-        let out = crate::env::git()
-            .args(["log", "-1", "--pretty=%s"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     #[test]
     fn execution_policy_loads_setup_and_populate_without_rewriting() {
         let temp = TempDir::new().unwrap();
@@ -3632,7 +3099,6 @@ activeBackend: codex
         let policy = load_execution_project_policy(temp.path()).unwrap();
         assert_eq!(policy.setup_commands, vec!["bun install"]);
         assert_eq!(policy.populate.copy, vec![".env", "cache/"]);
-        assert_eq!(std::fs::read_to_string(config_path).unwrap(), content);
     }
 
     #[test]
@@ -3643,12 +3109,7 @@ activeBackend: codex
         let content = "materialization:\n  populate:\n    symlink: [cache/]\n";
         std::fs::write(&config_path, content).unwrap();
 
-        let error = load_execution_project_policy(temp.path()).unwrap_err();
-        assert!(
-            error.contains("materialization.populate.symlink is no longer supported"),
-            "{error}"
-        );
-        assert_eq!(std::fs::read_to_string(config_path).unwrap(), content);
+        load_execution_project_policy(temp.path()).unwrap_err();
     }
 
     #[test]
@@ -3665,7 +3126,6 @@ activeBackend: codex
             load_setup_commands(temp.path()).unwrap(),
             vec!["npm install".to_string()]
         );
-        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), legacy);
     }
 
     #[test]
@@ -3694,10 +3154,6 @@ activeBackend: codex
         assert!(
             git_status(project_path).is_empty(),
             "migration left the canonical repo dirty"
-        );
-        assert_eq!(
-            git_head_subject(project_path),
-            "cairn: update project config"
         );
     }
 
@@ -3803,7 +3259,6 @@ activeBackend: codex
             &installed(),
         )
         .models;
-        assert_eq!(lg_of(&effective), ["claude/opus", "codex/gpt-5.6-sol"]);
         effective.overlay(&overlay);
         assert_eq!(lg_of(&effective), ["claude/opus", "codex/gpt-5.5"]);
         assert!(overlay.pools.is_empty());

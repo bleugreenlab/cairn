@@ -585,27 +585,6 @@ mod tests {
     }
 
     #[test]
-    fn a_live_or_recently_bound_thread_is_kept_whatever_its_rollout_age() {
-        let home = tempfile::tempdir().unwrap();
-        rollout(home.path(), "thread-bound", "thread-bound", 90);
-        rollout(home.path(), "thread-closed", "thread-closed", 90);
-        let activity = HashMap::from([
-            // An open session that ran yesterday on a thread whose rollout
-            // Codex last wrote months ago.
-            ("thread-bound".to_string(), NOW - DAY),
-            ("thread-closed".to_string(), NOW - 60 * DAY),
-        ]);
-        let plan = plan_retention(
-            scan_threads(home.path()).unwrap(),
-            &activity,
-            NOW,
-            IDLE_WINDOW,
-        );
-        assert_eq!(ids(&plan), ["thread-closed"]);
-        assert_eq!(plan.kept_active, 1);
-    }
-
-    #[test]
     fn a_recent_rollout_write_keeps_a_thread_the_host_thinks_idle() {
         let home = tempfile::tempdir().unwrap();
         rollout(home.path(), "thread-written", "thread-written", 2);

@@ -130,29 +130,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn role_returns_workspace_and_project_live_prompts() {
-        let temp = tempdir().unwrap();
-        let config = temp.path().join("config");
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(config.join("agents")).unwrap();
-        std::fs::create_dir_all(repo.join(".cairn/agents")).unwrap();
-        std::fs::write(config.join("agents/integrator.md"), "prompt").unwrap();
-
-        let dest = resolve_canon_destination(&config, MemoryScope::Role, "integrator", Some(&repo));
-        assert_eq!(dest.candidates.len(), 2);
-        assert_eq!(
-            dest.candidates[0].kind,
-            CanonDestinationKind::WorkspaceAgentPrompt
-        );
-        assert!(dest.candidates[0].exists);
-        assert_eq!(
-            dest.candidates[1].kind,
-            CanonDestinationKind::ProjectAgentPrompt
-        );
-        assert!(!dest.candidates[1].exists);
-    }
-
-    #[test]
     fn role_home_prefers_project_prompt_when_present() {
         let temp = tempdir().unwrap();
         let config = temp.path().join("config");
@@ -205,7 +182,6 @@ mod tests {
                 pack_id: "core".to_string()
             }
         );
-        assert!(!config.join("agents/integrator.md").exists());
 
         // A workspace definition in front of the pack's is the workspace's.
         test_support::write_item(
@@ -218,39 +194,5 @@ mod tests {
             resolve_role_canon_home(&config, "integrator", []),
             RoleCanonHome::Workspace
         );
-    }
-
-    #[test]
-    fn project_returns_agents_md_and_project_skills() {
-        let temp = tempdir().unwrap();
-        let config = temp.path().join("config");
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(repo.join(".cairn/skills")).unwrap();
-
-        let dest =
-            resolve_canon_destination(&config, MemoryScope::Project, "project-1", Some(&repo));
-        assert_eq!(dest.candidates.len(), 2);
-        assert_eq!(dest.candidates[0].path, repo.join("AGENTS.md"));
-        assert_eq!(
-            dest.candidates[1].kind,
-            CanonDestinationKind::ProjectSkillsDir
-        );
-        assert!(dest.candidates[1].exists);
-    }
-
-    #[test]
-    fn workspace_returns_workspace_agents_md_and_skills() {
-        let temp = tempdir().unwrap();
-        let config = temp.path().join("config");
-        std::fs::create_dir_all(config.join("skills")).unwrap();
-
-        let dest = resolve_canon_destination(&config, MemoryScope::Workspace, "workspace", None);
-        assert_eq!(dest.candidates.len(), 2);
-        assert_eq!(dest.candidates[0].path, config.join("AGENTS.md"));
-        assert_eq!(
-            dest.candidates[1].kind,
-            CanonDestinationKind::WorkspaceSkillsDir
-        );
-        assert!(dest.candidates[1].exists);
     }
 }

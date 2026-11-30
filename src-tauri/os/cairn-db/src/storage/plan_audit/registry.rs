@@ -33,8 +33,7 @@ const fn wide(
     }
 }
 
-/// Every table a statement must not walk. `wide_row_list_matches_the_clone`
-/// checks it against a production clone's payload census.
+/// Every table a statement must not walk.
 pub const WIDE_ROW_TABLES: &[WideRowTable] = &[
     wide(
         "executions",

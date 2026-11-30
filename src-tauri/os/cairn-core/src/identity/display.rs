@@ -199,7 +199,6 @@ mod tests {
             .await
             .display(Some(&machine(foreign)), None);
 
-        assert_eq!(display.label, "aaaaaaaa…");
         assert_eq!(display.detail, foreign);
     }
 

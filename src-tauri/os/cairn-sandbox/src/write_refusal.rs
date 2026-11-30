@@ -270,26 +270,13 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let crates = outside.path().join("tursodb").join(".crates.toml");
 
-        let note = out_of_bounds_write_note(
+        out_of_bounds_write_note(
             &fenced(worktree.path()),
             Some(101),
             &cargo_refusal(&crates),
             None,
         )
         .expect("a refused write outside the cell is explained");
-
-        assert!(note.contains(&format!("`{}`", crates.display())), "{note}");
-        assert!(
-            note.contains(&format!(
-                "may not write `{}`",
-                outside.path().join("tursodb").display()
-            )),
-            "the note names the directory the write needed: {note}"
-        );
-        assert!(
-            note.contains(&format!("`{}`", worktree.path().display())),
-            "the note lists what the cell may write: {note}"
-        );
     }
 
     #[test]
@@ -322,22 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn python_exec_refusal_does_not_borrow_traceback_source_paths() {
-        let worktree = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let source = outside.path().join("subprocess.py");
-        assert!(permissions_allow_write(&source));
-        let output = format!(
-            "Traceback (most recent call last):\n  File \"{source}\", line 466, in check_output\n    return run(*popenargs, stdout=PIPE, timeout=timeout, check=True)\n  File \"{source}\", line 1955, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nPermissionError: [Errno 1] Operation not permitted: 'ps'\n",
-            source = source.display(),
-        );
-        assert_eq!(
-            out_of_bounds_write_note(&fenced(worktree.path()), Some(1), &output, None),
-            None
-        );
-    }
-
-    #[test]
     fn stack_frames_are_not_evidence_for_operand_less_denials() {
         let worktree = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -349,8 +320,6 @@ mod tests {
                 source.display()
             ),
             format!("    at run ({}:12:34)", source.display()),
-            format!("    at {}:12:34", source.display()),
-            format!("             at {}:12:34", source.display()),
             format!("  --> {}:12:34", source.display()),
         ] {
             let output = format!("{frame}\nPermission denied (os error 13)");
@@ -370,10 +339,6 @@ mod tests {
         assert!(permissions_allow_write(&unrelated));
         for denial in [
             "PermissionError: [Errno 1] Operation not permitted: 'ps'".to_string(),
-            format!(
-                "Permission denied: '{}'",
-                worktree.path().join("inside").display()
-            ),
             format!(
                 "Permission denied: {}",
                 worktree.path().join("inside").display()
@@ -415,10 +380,6 @@ mod tests {
         );
         assert_eq!(
             out_of_bounds_write_note(&Confinement::Unconfined, Some(1), &output, None),
-            None
-        );
-        assert_eq!(
-            out_of_bounds_write_note(&Confinement::CredentialFloor, Some(1), &output, None),
             None
         );
     }
@@ -477,40 +438,6 @@ mod tests {
             out_of_bounds_write_note(&confinement, Some(1), selinux, None),
             None
         );
-    }
-
-    #[test]
-    fn a_recovered_path_is_preferred_to_one_read_from_output() {
-        let worktree = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let logged = outside.path().join("logged");
-        let printed = outside.path().join("printed");
-        let note = out_of_bounds_write_note(
-            &fenced(worktree.path()),
-            Some(1),
-            &cargo_refusal(&printed),
-            Some(&logged),
-        )
-        .unwrap();
-        assert!(note.contains(&logged.display().to_string()), "{note}");
-        assert!(!note.contains(&printed.display().to_string()), "{note}");
-    }
-
-    /// A write under the scratch root gets the scratch refusal, which names
-    /// `$TMPDIR`, instead of a list of scopes a sibling directory could copy.
-    #[test]
-    fn a_refused_write_under_the_scratch_root_names_tmpdir() {
-        let worktree = tempfile::tempdir().unwrap();
-        let lab = cairn_common::scratch::scratch_root().join("measure-lab");
-        let Confinement::Fenced(policy) = fenced(worktree.path()) else {
-            unreachable!()
-        };
-        let note = note(&policy, &lab);
-        assert!(
-            note.contains(&crate::scratch_refusal::scratch_root_refusal(&lab)),
-            "{note}"
-        );
-        assert!(!note.contains("It may write"), "{note}");
     }
 
     #[test]

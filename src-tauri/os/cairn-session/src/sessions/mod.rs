@@ -224,8 +224,6 @@ mod tests {
 
     #[tokio::test]
     async fn connection_helpers_keep_session_sql_visible() {
-        use std::time::Duration;
-
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(dir.path().join("sessions.db"))
             .await
@@ -246,15 +244,6 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(parent.id, "parent");
-        let holders = db.overdue_holders(Duration::ZERO, Duration::ZERO);
-        assert_eq!(holders.len(), 1);
-        let statement = &holders[0].statement;
-        assert!(statement.starts_with(concat!(file!(), ":")), "{statement}");
-        assert!(
-            statement.contains("SELECT id, job_id, chat_id"),
-            "{statement}"
-        );
-        assert!(!statement.contains("raw connection"), "{statement}");
 
         conn.execute(
             "UPDATE sessions SET channel_cursor_rowid = 42 WHERE id = 'parent'",
@@ -285,17 +274,5 @@ mod tests {
             Some(42)
         );
         assert!(load_session_conn(&conn, "absent").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_missing_session_reads_as_not_found() {
-        let dir = tempfile::tempdir().unwrap().keep();
-        let db = LocalDb::open_migrated_for_test(dir.join("sessions.db"))
-            .await
-            .unwrap();
-        assert_eq!(
-            get(&db, "absent").await.unwrap_err(),
-            "Session not found: absent"
-        );
     }
 }

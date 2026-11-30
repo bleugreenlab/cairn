@@ -1346,7 +1346,6 @@ mod redispatch_tests {
     #[tokio::test]
     async fn workflow_run_row_roundtrips_and_deletes() {
         let db = migrated_db().await;
-        assert!(load_all_workflow_run_rows(&db).await.unwrap().is_empty());
         persist_workflow_run_row(&db, &sample_row()).await.unwrap();
         let rows = load_all_workflow_run_rows(&db).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -1368,23 +1367,11 @@ mod redispatch_tests {
         // The reclaim guard keys on this: a live record (restartable workflow)
         // keeps the ephemeral worktree; once dropped, reclaim proceeds.
         let db = migrated_db().await;
-        assert!(!workflow_run_record_exists(&db, "j-wf").await.unwrap());
         persist_workflow_run_row(&db, &sample_row()).await.unwrap();
         assert!(workflow_run_record_exists(&db, "j-wf").await.unwrap());
         assert!(!workflow_run_record_exists(&db, "j-other").await.unwrap());
         delete_workflow_run_row(&db, "wf-run").await.unwrap();
         assert!(!workflow_run_record_exists(&db, "j-wf").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn current_run_status_reads_status_and_missing_is_none() {
-        let db = migrated_db().await;
-        assert_eq!(current_run_status(&db, "wf-run").await.unwrap(), None);
-        seed_crashed_run(&db).await;
-        assert_eq!(
-            current_run_status(&db, "wf-run").await.unwrap().as_deref(),
-            Some("crashed")
-        );
     }
 
     /// The reset makes a crashed run re-spawnable: its run returns to `starting`

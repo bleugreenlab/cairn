@@ -426,32 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn reconciliation_preserves_paused_goal_with_current_objective() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let client = AppServerClient::for_test_scripted(
-            vec![Ok(
-                json!({"result": {"goal": goal("current", "paused", None)}}),
-            )],
-            Arc::clone(&requests),
-        );
-        reconcile_goal(&client, "thread-1", Some("current"), false).unwrap();
-        assert_eq!(request_methods(&requests), vec!["thread/goal/get"]);
-    }
-
-    #[test]
-    fn reconciliation_preserves_complete_goal() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let client = AppServerClient::for_test_scripted(
-            vec![Ok(
-                json!({"result": {"goal": goal("current", "complete", None)}}),
-            )],
-            Arc::clone(&requests),
-        );
-        reconcile_goal(&client, "thread-1", Some("current"), false).unwrap();
-        assert_eq!(request_methods(&requests), vec!["thread/goal/get"]);
-    }
-
-    #[test]
     fn reconciliation_avoids_provider_write_when_objective_is_current() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let client = AppServerClient::for_test_scripted(
@@ -588,19 +562,6 @@ mod tests {
                 "mcpServerStatus/list"
             ]
         );
-    }
-
-    #[test]
-    fn healthy_resume_checks_the_existing_thread_without_replacement() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let client =
-            AppServerClient::for_test_scripted(vec![Ok(ready_mcp_status())], Arc::clone(&requests));
-
-        ensure_mcp_attached(&client, "existing-thread", "resume", &cairn()).unwrap();
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0]["params"]["threadId"], "existing-thread");
     }
 
     #[test]

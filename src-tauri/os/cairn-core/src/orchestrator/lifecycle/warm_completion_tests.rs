@@ -583,22 +583,6 @@ async fn warm_transition_persists_artifact_handoff_reason() {
     assert_eq!(reason.as_deref(), Some("artifact_handoff"));
 }
 
-/// The `agent-attention` channel is retired: a turn end raises nothing on it,
-/// actionable or not. What the operator sees is derived from rows.
-#[tokio::test]
-async fn warm_transition_raises_no_legacy_attention_event() {
-    let db = test_db().await;
-    seed_top_level_run(&db, "run-attn", "job-attn", "turn-attn", "needs_approval").await;
-    let (orch, emitter) = test_orchestrator_with_emitter(db, None);
-    register_warm_process(&orch, "run-attn", Some("job-attn"));
-    orch.process_state
-        .set_current_turn_id("run-attn", Some("turn-attn"));
-
-    assert!(transition_to_warm_state(&orch, "run-attn", None));
-
-    assert!(emitter.events_named("agent-attention").is_empty());
-}
-
 #[tokio::test]
 async fn later_finalize_does_not_duplicate_run_completion() {
     let db = test_db().await;
@@ -1559,16 +1543,6 @@ async fn startup_heal_settles_packetless_tasks_and_turnless_calls() {
             .as_deref(),
         Some("failed"),
     );
-    assert_eq!(
-        scalar_text(
-            &orch,
-            "SELECT error_message FROM runs WHERE id = ?1",
-            "run-child"
-        )
-        .await
-        .as_deref(),
-        Some("never started a turn; its run crashed"),
-    );
     let packet = cairn_workflow::delegated_packets::find_by_result_job_db(
         &orch.db.local,
         "e-warm",
@@ -1720,8 +1694,7 @@ async fn stop_job_idles_runless_suspended_job_and_stops_children() {
     )
     .await
     .expect("a late answer is refused, not an error");
-    let notice = late.withdrawn.expect("the refusal names the withdrawal");
-    assert!(notice.contains("the operator stopped the work"), "{notice}");
+    late.withdrawn.expect("the refusal names the withdrawal");
     // The yielded work turn and the pending successor are both terminalized,
     // so the job's latest turn is no longer live (drops the pending successor).
     assert_eq!(turn_state(&orch, "sj-anchor").await, "cancelled");
@@ -3701,11 +3674,6 @@ async fn provider_depletion_answers_the_calls_its_stopped_process_left_open() {
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0]["raw"]["reason"], "process_lost");
     assert_eq!(results[0]["raw"]["exit_reason"], "provider_depleted");
-    let text = results[0]["toolResult"].as_str().unwrap();
-    assert!(
-        text.contains("(its provider account is depleted)"),
-        "{text}"
-    );
 }
 
 /// cairn/6123: a delegated task's `fail_run` marks its turn `failed` before

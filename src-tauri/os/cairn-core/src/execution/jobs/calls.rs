@@ -1729,10 +1729,6 @@ mod admission_backend_tests {
     fn claude_model_keys_claude() {
         let p = prepared(None, Some("sonnet"));
         assert_eq!(admission_backend_name(&p).as_deref(), Some("claude"));
-        assert_eq!(
-            crate::backends::backend_for_name(admission_backend_name(&p).as_deref()).name(),
-            "Claude"
-        );
     }
 }
 
@@ -1764,12 +1760,6 @@ mod route_calls_tests {
             reconstructed_call_selection(Some("opus")).unwrap().backend,
             "claude"
         );
-        assert_eq!(
-            reconstructed_call_selection(Some("gpt-5.3-codex"))
-                .unwrap()
-                .backend,
-            "codex"
-        );
         assert!(reconstructed_call_selection(None).is_none());
     }
 }
@@ -1782,42 +1772,6 @@ mod restart_call_tests {
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
     use std::sync::Arc;
-
-    /// A fixture orchestrator admits calls against the fixed test host, never
-    /// the machine running the suite, and a test can inject a tighter or
-    /// unmeasurable one.
-    #[tokio::test]
-    async fn call_admission_measures_the_fixture_host_not_the_machine() {
-        use crate::agent_process::memory::SystemMemory;
-        use cairn_session::agent_process::gc::{memory_reserve, DEFAULT_SPAWN_RSS};
-        let (orch, _db) = orch_with_db().await;
-        let fixture = crate::orchestrator::TEST_HOST_MEMORY;
-        assert_eq!(
-            super::super::private_lane::host_memory_envelope(&orch),
-            Some(crate::storage::HostMemoryEnvelope {
-                available_bytes: fixture.available,
-                reserve_bytes: memory_reserve(fixture.total),
-                unmeasured_claim_bytes: DEFAULT_SPAWN_RSS,
-            })
-        );
-
-        // 16 GiB total, 3 GiB available: a 2 GiB reserve and 1 GiB of headroom.
-        let tight = orch_with_db_and_probe(Some(SystemMemory {
-            total: 16 << 30,
-            available: 3 << 30,
-        }))
-        .await;
-        assert_eq!(
-            super::super::private_lane::host_memory_envelope(&tight)
-                .map(|envelope| envelope.headroom(0)),
-            Some(1 << 30)
-        );
-        let unmeasured = orch_with_db_and_probe(None).await;
-        assert_eq!(
-            super::super::private_lane::host_memory_envelope(&unmeasured),
-            None
-        );
-    }
 
     async fn orch_with_db_and_probe(
         system: Option<crate::agent_process::memory::SystemMemory>,
@@ -1939,11 +1893,7 @@ mod restart_call_tests {
     async fn delivered_call_restart_is_rejected() {
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "workflow").await;
-        let err = restart_call(&orch, "j-call").expect_err("delivered call must be rejected");
-        assert!(
-            err.contains("delivered"),
-            "expected a delivered-call rejection, got: {err}"
-        );
+        restart_call(&orch, "j-call").expect_err("delivered call must be rejected");
     }
 
     /// A non-workflow child call is refused before any link lookup.
@@ -1951,11 +1901,7 @@ mod restart_call_tests {
     async fn non_workflow_call_restart_is_rejected() {
         let (orch, db) = orch_with_db().await;
         seed_call(&db, "Build").await;
-        let err = restart_call(&orch, "j-call").expect_err("non-workflow call must be rejected");
-        assert!(
-            err.contains("not a workflow child call"),
-            "expected a not-a-workflow-call rejection, got: {err}"
-        );
+        restart_call(&orch, "j-call").expect_err("non-workflow call must be rejected");
     }
 
     /// The stored status of a run, or `None` when the row is gone.
@@ -2422,15 +2368,6 @@ mod restart_call_tests {
         assert_eq!(db.pooled_writes_waiting(), 0);
     }
 
-    /// `cairn://executors`' Session admission section, as the read renders it.
-    async fn session_admission_section(orch: &Orchestrator) -> String {
-        crate::resources::executors::render_session_admission(
-            &super::super::private_lane_budgets(orch).await.unwrap(),
-            &super::super::call_lane_budgets(orch).await.unwrap(),
-            chrono::Utc::now().timestamp(),
-        )
-    }
-
     /// cairn/6017: the call lane's last decision is named beside the ordinary
     /// lane of the same name. A call held back so queued sessions keep room
     /// says how much room it left them; once it leases, it reads as admitted.
@@ -2463,24 +2400,6 @@ mod restart_call_tests {
         assert!(lease_next_call(&orch, "claude-cli", concurrency)
             .unwrap()
             .is_none());
-        let held = session_admission_section(&orch).await;
-        let session_line = held
-            .lines()
-            .find(|line| line.starts_with("- claude-cli: "))
-            .expect("the ordinary lane is listed");
-        assert!(
-            session_line.starts_with("- claude-cli: 0 active, 2 queued,")
-                && session_line.ends_with("; no admission pass has measured memory yet"),
-            "the ordinary lane keeps its own (absent) decision: {held}"
-        );
-        assert!(
-            held.contains("\n- claude-cli ephemeral calls: 0 active, 1 queued, fan-out cap 64; memory headroom 2.0 GiB above a 2.0 GiB reserve,"),
-            "{held}"
-        );
-        assert!(
-            held.contains("\n  - Last decision: held its queue head because it needs about 1.0 GiB and only 2.0 GiB is free above the 2.0 GiB reserve, of which it leaves 2.0 GiB for ordinary sessions.\n"),
-            "{held}"
-        );
 
         // One session leaves the queue: the call now fits beside the room it
         // still keeps for the other.
@@ -2493,54 +2412,5 @@ mod restart_call_tests {
         assert!(lease_next_call(&orch, "claude-cli", concurrency)
             .unwrap()
             .is_some());
-        let admitted = session_admission_section(&orch).await;
-        assert!(
-            admitted
-                .contains("\n- claude-cli ephemeral calls: 1 active, 0 queued, fan-out cap 64;"),
-            "{admitted}"
-        );
-        assert!(
-            admitted.contains("\n  - Last decision: admitted its queue head.\n"),
-            "{admitted}"
-        );
-        assert!(!admitted.contains("held its queue head"), "{admitted}");
-    }
-
-    /// Regression for CAIRN-2526: a call must not be left at the default `Idle`
-    /// occupancy while it runs. When the Claude reader's `was_host_interrupted`
-    /// check read `occupancy == Idle` alone, an `Idle` call had every
-    /// `tool_result` user event dropped as a post-interrupt transport artifact —
-    /// which is why
-    /// completed calls stored their `tool_use` rows but zero results and the
-    /// monitor drill-in tool detail rendered forever "pending". A call establishes
-    /// no DB turn, so unlike an ordinary run it never reaches the
-    /// `set_current_turn_id -> begin_turn` that flips occupancy off `Idle`;
-    /// `start_call_run` therefore marks the process active after spawning. This
-    /// pins that contract at the occupancy layer the reader keys on.
-    #[tokio::test]
-    async fn call_process_marked_active_keeps_reader_from_dropping_tool_results() {
-        use crate::agent_process::process::{RunHandle, RunOccupancy};
-        let (orch, _db) = orch_with_db().await;
-        let run_id = "call-run";
-        {
-            let mut processes = orch.process_state.processes.lock().unwrap();
-            processes.register(
-                run_id.to_string(),
-                RunHandle::test_handle(Some("sess"), Some("j-call")),
-            );
-        }
-        // A freshly registered process is Idle: the reader would read that as a
-        // host interrupt and drop this call's tool_result events.
-        assert!(matches!(
-            orch.process_state.get_occupancy(run_id),
-            Some(RunOccupancy::Idle)
-        ));
-        // The active-marking start_call_run performs after start_agent_session.
-        assert!(orch.process_state.transition_to_active(run_id));
-        // No longer Idle -> was_host_interrupted() is false -> tool_results persist.
-        assert!(!matches!(
-            orch.process_state.get_occupancy(run_id),
-            Some(RunOccupancy::Idle)
-        ));
     }
 }

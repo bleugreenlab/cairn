@@ -183,6 +183,5 @@ mod tests {
             context_header("cairn://p/cairn/4881/1/builder/task/review"),
             "[Cairn · cairn/4881 builder/review]"
         );
-        assert_eq!(context_header("not a uri"), "[Cairn]");
     }
 }

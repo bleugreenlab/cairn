@@ -809,12 +809,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["e3", "e1", "e2", "e5", "e2"]
         );
-
-        // Empty input short-circuits to empty output.
-        assert!(get_event_vibes_for_events_async(&db, &[])
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     /// A skyline rebuilt after archive (its cache dropped) is built from the

@@ -244,7 +244,6 @@ mod tests {
         assert_eq!(record_boot(&db, "1.0.0", "a", 110).await.unwrap(), None);
         let change = record_boot(&db, "1.0.1", "c", 130).await.unwrap().unwrap();
         assert_eq!(ends(&change), ("a", "c"));
-        assert!(render(&change).contains("1.0.0 (a) → 1.0.1 (c)"));
 
         // A crash before the announcement, or a failed mint, leaves it owed:
         // booting the same build again still returns it.

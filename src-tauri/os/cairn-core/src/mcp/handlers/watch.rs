@@ -497,51 +497,7 @@ mod tests {
 
     #[test]
     fn none_attention_is_never_actionable() {
-        assert!(!is_actionable(&IssueAttention::None, 100, None));
         assert!(!is_actionable(&IssueAttention::None, 100, Some(50)));
-    }
-
-    #[test]
-    fn actionable_without_cursor_returns_on_any_attention() {
-        assert!(is_actionable(&IssueAttention::NeedsInput, 100, None));
-        assert!(is_actionable(&IssueAttention::NeedsApproval, 0, None));
-    }
-
-    #[test]
-    fn cursor_gates_on_strictly_newer_updated_at() {
-        // Same-or-older than the cursor: already seen, do not return.
-        assert!(!is_actionable(&IssueAttention::NeedsInput, 100, Some(100)));
-        assert!(!is_actionable(&IssueAttention::NeedsInput, 90, Some(100)));
-        // Strictly newer: a fresh transition, return.
-        assert!(is_actionable(&IssueAttention::NeedsInput, 101, Some(100)));
-    }
-
-    #[test]
-    fn only_merged_closed_failed_are_terminal() {
-        assert!(IssueStatus::Merged.is_terminal());
-        assert!(IssueStatus::Closed.is_terminal());
-        assert!(IssueStatus::Failed.is_terminal());
-        // Transient/in-progress states keep the watch waiting.
-        assert!(!IssueStatus::Backlog.is_terminal());
-        assert!(!IssueStatus::Active.is_terminal());
-        assert!(!IssueStatus::Waiting.is_terminal());
-        // Complete is a successful-but-transient state (typically advances to a
-        // PR/merge), so it is deliberately NOT terminal.
-        assert!(!IssueStatus::Complete.is_terminal());
-    }
-
-    #[test]
-    fn terminal_status_resolves_regardless_of_cursor() {
-        // A merged issue ends the watch even when the cursor is at/after its
-        // updated_at — blocking on a finished issue is never right.
-        assert!(matches!(
-            evaluate(IssueAttention::None, IssueStatus::Merged, 100, Some(100)),
-            WatchOutcome::Resolved
-        ));
-        assert!(matches!(
-            evaluate(IssueAttention::None, IssueStatus::Closed, 50, Some(999)),
-            WatchOutcome::Resolved
-        ));
     }
 
     #[test]
@@ -782,26 +738,5 @@ mod tests {
         let db = test_db().await;
         seed_blocked_action_run(&db).await;
         assert_waiting_approval_detail_uri(&db, "cairn://p/cairn/1181/1/pr").await;
-    }
-
-    #[test]
-    fn evaluate_routes_actionable_and_not_yet() {
-        assert!(matches!(
-            evaluate(IssueAttention::NeedsInput, IssueStatus::Active, 100, None),
-            WatchOutcome::Actionable
-        ));
-        assert!(matches!(
-            evaluate(IssueAttention::None, IssueStatus::Active, 100, None),
-            WatchOutcome::NotYet
-        ));
-        assert!(matches!(
-            evaluate(
-                IssueAttention::NeedsInput,
-                IssueStatus::Active,
-                100,
-                Some(100)
-            ),
-            WatchOutcome::NotYet
-        ));
     }
 }

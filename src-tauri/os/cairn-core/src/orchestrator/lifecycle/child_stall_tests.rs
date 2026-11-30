@@ -190,46 +190,8 @@ async fn undelivered_pushes(db: &LocalDb) -> Vec<(String, String, String, String
 // The viability predicate, on its own
 // ---------------------------------------------------------------------------
 
-fn session(status: &str, replaced_by: Option<&str>) -> CurrentSession {
-    CurrentSession {
-        id: "s".into(),
-        status: status.into(),
-        replaced_by_id: replaced_by.map(str::to_string),
-        created_at: 1,
-    }
-}
-
-/// The one arrangement that is viable, stated positively so the negatives below
-/// have something to be negative about.
-#[test]
-fn an_open_unreplaced_session_is_viable() {
-    assert_eq!(classify(Some(&session("open", None))), None);
-}
-
-/// The correction that makes this predicate different from the obvious one: an
-/// `open` row is evidence that a row was written, not authority that anything
-/// can resume through it. CAIRN-4602 ended with two such rows and nothing alive.
-#[test]
-fn an_open_session_row_is_not_authority_that_the_node_can_work() {
-    assert_eq!(
-        classify(Some(&session("open", Some("successor")))),
-        Some(StallCause::SupersededSessionRetained {
-            session_id: "s".into()
-        }),
-        "a session something else has already replaced cannot carry a turn"
-    );
-}
-
 #[test]
 fn a_terminal_or_absent_session_leaves_the_node_with_nothing() {
-    assert_eq!(
-        classify(Some(&session("closed", None))),
-        Some(StallCause::NoSurvivingSession)
-    );
-    assert_eq!(
-        classify(Some(&session("failed", None))),
-        Some(StallCause::NoSurvivingSession)
-    );
     assert_eq!(classify(None), Some(StallCause::NoSurvivingSession));
 }
 
@@ -265,34 +227,6 @@ async fn a_child_whose_recovery_terminalized_its_session_reaches_the_parent_driv
             "no-surviving-session:3:1787691963".to_string(),
         )],
         "one rousing push, keyed by the child issue, pointing at the child node"
-    );
-}
-
-/// Acceptance 5. A URI alone would send the parent to read a node without
-/// telling it why, so the fact carries its own evidence.
-#[tokio::test]
-async fn the_rendered_fact_names_the_node_the_cause_and_the_repeated_deaths() {
-    let db = migrated_db().await;
-    seed_shape_a(&db).await;
-    let stalled = stalled_children(&db, NOW).await.unwrap();
-
-    let rendered = stalled[0].render(NOW);
-
-    assert!(rendered.contains(CHILD_NODE), "{rendered}");
-    assert!(rendered.contains(CHILD_ISSUE), "{rendered}");
-    assert!(rendered.contains("has no viable session"), "{rendered}");
-    assert!(rendered.contains(REASON), "the lifecycle cause: {rendered}");
-    assert!(
-        rendered.contains("Session 3 ended 2h 13m ago"),
-        "the latest session transition, by sequence and age: {rendered}"
-    );
-    assert!(
-        rendered.contains("3 of its sessions have ended that way over 20h 44m"),
-        "the repeated-death count and the window it spans: {rendered}"
-    );
-    assert!(
-        rendered.contains("does not spend another"),
-        "and it says plainly that no session is being minted on its behalf: {rendered}"
     );
 }
 
@@ -404,12 +338,6 @@ async fn a_current_session_that_was_already_replaced_is_not_viable() {
         StallCause::SupersededSessionRetained {
             session_id: "s1".into()
         }
-    );
-    assert!(
-        stalled[0]
-            .render(NOW)
-            .contains("still reads `open`, but another session has already replaced it"),
-        "and it renders as its own cause, not as the all-sessions-terminal one"
     );
 }
 

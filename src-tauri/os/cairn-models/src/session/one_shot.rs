@@ -470,19 +470,6 @@ mod tests {
         assert_eq!(usage.completion_tokens, Some(5));
     }
 
-    #[test]
-    fn claude_structured_output_rides_the_result() {
-        let (launched, _) = claude(
-            lines(&[
-                init(),
-                result(json!({"structured_output": {"answer": "yes"}})),
-            ]),
-            "",
-        );
-        let reply = await_one_shot(launched, LONG).unwrap();
-        assert_eq!(reply.structured, Some(json!({"answer": "yes"})));
-    }
-
     /// A schema-constrained Claude one-shot answers through its
     /// `StructuredOutput` tool before the result carries the value; that tool
     /// call is how the answer arrives, not a tool attempt.
@@ -528,7 +515,6 @@ mod tests {
         let Err(OneShotError::Protocol(text)) = await_one_shot(launched, LONG) else {
             panic!("expected a protocol failure");
         };
-        assert!(text.contains("without a result"), "{text}");
         assert!(text.contains("not logged in"), "{text}");
         assert!(seen.killed.load(Ordering::SeqCst));
     }

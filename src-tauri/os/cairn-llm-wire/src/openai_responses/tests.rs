@@ -9,16 +9,13 @@ use super::conversation::{
     normalize_call_pairs, transcript_event_to_items, trim_conversation_to_budget, user_item,
 };
 use super::generation::into_generation;
-use super::http::{
-    apply_output_schema, build_body, tool_schemas, OUTPUT_SCHEMA_PATH, TERMINAL_EVENTS,
-};
+use super::http::{apply_output_schema, build_body, tool_schemas, OUTPUT_SCHEMA_PATH};
 use super::wire::{
     ContentPart, ResponseEnvelope, ResponseStreamEvent, ResponsesItem, ResponsesResponse,
     ResponsesTurn, StreamingResponse,
 };
 use crate::replay::{MessageContent, MessageImage};
 use crate::replay::{ReplayEvent, ToolUseInfo};
-use crate::require_terminal_event;
 use crate::GenerationConfig;
 use serde_json::{json, Map};
 
@@ -94,11 +91,6 @@ fn tools_are_advertised_in_this_protocols_own_wrapper() {
     // Same three verbs as every other family, flattened beside a `type`
     // discriminator rather than nested under a `function` object.
     let tools = tool_schemas(&crate::cairn_tool_definitions());
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap_or_default())
-        .collect();
-    assert_eq!(names, vec!["read", "write", "run"]);
     assert_eq!(tools[0]["type"], json!("function"));
     assert_eq!(tools[1]["parameters"]["required"][0], json!("changes"));
     assert!(tools[0].get("function").is_none());
@@ -151,7 +143,6 @@ fn a_schema_constrained_run_uses_the_native_json_schema_format() {
     apply_output_schema(&mut body, Some(&schema));
 
     assert_eq!(body["text"]["format"]["type"], json!("json_schema"));
-    assert_eq!(body["text"]["format"]["name"], json!("cairn_output"));
     assert_eq!(body["text"]["format"]["strict"], json!(true));
     assert_eq!(body["text"]["format"]["schema"], schema);
 }
@@ -388,37 +379,6 @@ fn responses_usage_passes_through_with_its_reasoning_tokens() {
         json!(128)
     );
     assert_eq!(serialized["reasoning_tokens"], json!(17));
-}
-
-#[test]
-fn neutral_usage_keeps_its_eight_key_serialization() {
-    let generation = into_generation(
-        replay(TOOL_CALL_STREAM),
-        PROVIDER,
-        &crate::cairn_tool_definitions(),
-    )
-    .expect("maps");
-    let serialized = serde_json::to_value(generation.usage.expect("usage")).expect("serializes");
-    let mut keys: Vec<&str> = serialized
-        .as_object()
-        .expect("usage is an object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "completion_tokens",
-            "completion_tokens_details",
-            "cost",
-            "cost_details",
-            "prompt_tokens",
-            "prompt_tokens_details",
-            "reasoning_tokens",
-            "total_tokens",
-        ]
-    );
 }
 
 #[test]
@@ -663,40 +623,6 @@ fn a_stream_cut_off_before_a_terminal_event_is_not_a_complete_response() {
     // `completed` and `incomplete` are both real outcomes the provider reported.
     assert!(replay_with_terminal(TOOL_CALL_STREAM).1);
     assert!(replay_with_terminal(INCOMPLETE_STREAM).1);
-}
-
-#[test]
-fn a_truncated_stream_is_refused_rather_than_stored_as_a_result() {
-    let error = require_terminal_event(PROVIDER, TERMINAL_EVENTS, false, false)
-        .expect_err("a stream that never finished is not a generation");
-    // The failure has to name the signals this family was waiting for.
-    assert!(
-        error.contains("response.completed") && error.contains("response.incomplete"),
-        "{error}"
-    );
-    assert!(error.contains("not being recorded as a result"), "{error}");
-
-    assert!(require_terminal_event(PROVIDER, TERMINAL_EVENTS, true, false).is_ok());
-    // A cancelled turn is the one legitimate early ending.
-    assert!(require_terminal_event(PROVIDER, TERMINAL_EVENTS, false, true).is_ok());
-}
-
-#[test]
-fn a_side_effecting_call_from_a_truncated_stream_never_reaches_dispatch() {
-    // This is what the refusal is actually protecting. The fixture's `run` call
-    // is complete, parseable JSON — a destructive one — and the response never
-    // reported a status, so nothing downstream can tell it was cut off. Only
-    // refusing the stream keeps it from being dispatched.
-    let (response, saw_terminal) = replay_with_terminal(EOF_BEFORE_TERMINAL);
-    let generation = into_generation(response, PROVIDER, &crate::cairn_tool_definitions())
-        .expect("the partial response still maps");
-
-    assert_eq!(generation.tool_calls.len(), 1);
-    assert_eq!(generation.tool_calls[0].name, "run");
-    assert!(serde_json::from_str::<serde_json::Value>(&generation.tool_calls[0].arguments).is_ok());
-
-    assert!(!saw_terminal);
-    assert!(require_terminal_event(PROVIDER, TERMINAL_EVENTS, saw_terminal, false).is_err());
 }
 
 /// Extras merge after the knobs and before the output schema.

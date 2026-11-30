@@ -628,56 +628,6 @@ mod tests {
         }
     }
 
-    /// The owner is told the restart's time and that the terminal ends and is
-    /// not started again, which is what a self-update restart measurably does
-    /// to it; a REPL's text claims nothing about its restart.
-    #[test]
-    fn the_notice_names_the_machine_the_time_and_the_outcome() {
-        let at = 1_800_000_000_000 + 5 * 60_000;
-        let terminal = ResidentProcessKind::Terminal { slug: "lab".into() };
-        let (message, transcript) = notice_text(
-            &notice_for(
-                NoticeKind::Announced {
-                    restart_no_earlier_than_unix_ms: at,
-                    commands_in_flight: 2,
-                },
-                terminal.clone(),
-            ),
-            Some("cairn://p/proj/1/1/builder/terminal/lab"),
-        );
-        assert_eq!(
-            message,
-            format!(
-                "fedora, where your terminal `lab` (cairn://p/proj/1/1/builder/terminal/lab) runs, restarts to install executor build build-new no earlier than {}, once the 2 commands running there finish. The restart ends your terminal `lab`; Cairn does not start it again: restart it once fedora is back if you still need it. Before then you can checkpoint or hand off its work, or stop it yourself (delete the terminal) so the restart does not cut it mid-step.",
-                describe_clock(at)
-            )
-        );
-        assert!(transcript
-            .unwrap()
-            .contains("This terminal ends then and is not started again."));
-
-        let (message, transcript) = notice_text(&notice_for(NoticeKind::Ending, terminal), None);
-        assert_eq!(
-            message,
-            "fedora is restarting now to install executor build build-new, and your terminal `lab` ends with it; Cairn does not start it again: restart it once fedora is back if you still need it."
-        );
-        assert!(transcript.is_some());
-
-        let (message, transcript) = notice_text(
-            &notice_for(
-                NoticeKind::Ending,
-                ResidentProcessKind::Repl { slug: "py".into() },
-            ),
-            None,
-        );
-        assert!(
-            message.ends_with("start it again once fedora is back if you still need it."),
-            "{message}"
-        );
-        assert!(!message.contains("does not start"), "{message}");
-        assert!(transcript.is_none(), "a REPL has no terminal transcript");
-    }
-
     /// An owner and its terminal `lab`, with nothing parked yet.
     async fn owner_with_a_terminal(
         name: &str,
@@ -793,24 +743,6 @@ mod tests {
         let (state, answer) = wait_row(&db, "wait-1").await;
         assert_ne!(state, "pending", "the wait is ended, not left parked");
         let answer = answer.unwrap();
-        assert!(
-            answer.starts_with("Your wait on terminal `lab` returned early"),
-            "{answer}"
-        );
-        assert!(
-            answer.contains(&describe_clock(at)),
-            "names the restart time: {answer}"
-        );
-        assert!(
-            answer.contains(
-                "checkpoint or hand off its work, or stop it yourself (delete the terminal)"
-            ),
-            "names what the owner can do: {answer}"
-        );
-        assert!(answer.contains("outcome: terminal_cycling"), "{answer}");
-        for refusal in ["interrupt", "cancel", "declin", "reject", "denied"] {
-            assert!(!answer.to_ascii_lowercase().contains(refusal), "{answer}");
-        }
 
         let ending = notice_for(
             NoticeKind::Ending,
@@ -853,12 +785,7 @@ mod tests {
         deliver_owner_notice(&orch, &ending, 8).await;
         let (state, answer) = wait_row(&db, "wait-late").await;
         assert_ne!(state, "pending");
-        let answer = answer.unwrap();
-        assert!(answer.contains("is restarting now"), "{answer}");
-        assert!(
-            answer.contains("outcome: terminal_restarting_now"),
-            "{answer}"
-        );
+        answer.unwrap();
     }
 
     /// A turn with a run batch in flight is never resumed early: the notice

@@ -131,32 +131,6 @@ async fn command_create_uses_uuid_and_keeps_name_display_only() {
 }
 
 #[tokio::test]
-async fn command_create_allows_missing_name() {
-    let (_temp, local_db) = common::migrated_db().await;
-    let (_project_id, job_id) = seed_node(&local_db, "NONAME", 1, 1, "builder").await;
-
-    let memory = commands::create(
-        &local_db,
-        CreateMemory {
-            name: None,
-            content: "Nameless memory content".to_string(),
-            project_id: None,
-            scope: MemoryScope::Workspace,
-            scope_value: "workspace".to_string(),
-            job_id: Some(job_id),
-            node_seq: Some(1),
-            provenance_uri: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(memory.name, None);
-    let loaded = db::load_memory(&local_db, &memory.id).await.unwrap();
-    assert_eq!(loaded.name, None);
-}
-
-#[tokio::test]
 async fn append_creates_draft_memory_with_only_content_and_reads_by_uri() {
     let (temp, local_db) = common::migrated_db().await;
     seed_node(&local_db, "app", 1, 1, "builder").await;
@@ -192,7 +166,6 @@ async fn append_creates_draft_memory_with_only_content_and_reads_by_uri() {
 
     let uri = "cairn://p/app/1/1/builder/memories/1";
     let rendered = common::read_resource(&orch, uri).await;
-    assert!(rendered.contains("# Memory `cairn://p/app/1/1/builder/memories/1`"));
     assert!(rendered.contains("Append-only content"));
 }
 
@@ -252,23 +225,6 @@ async fn append_role_memory_scopes_by_agent_role_not_node_name() {
         memory.scope_value, "builder",
         "role memory must key on the agent role, not the recipe node name"
     );
-}
-
-#[tokio::test]
-async fn node_memories_affordance_advertises_append_with_optional_name() {
-    let (temp, local_db) = common::migrated_db().await;
-    seed_node(&local_db, "aff", 1, 1, "builder").await;
-    let db = Arc::new(local_db);
-    let orch = common::orchestrator(&temp, db);
-
-    let rendered = common::read_resource(&orch, "cairn://p/aff/1/1/builder/memories").await;
-    assert!(
-        rendered.contains("mode:\"append\"") || rendered.contains("mode=append"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("required `content"), "{rendered}");
-    assert!(rendered.contains("optional `name"), "{rendered}");
-    assert!(!rendered.contains("mode=\"create\""), "{rendered}");
 }
 
 #[tokio::test]

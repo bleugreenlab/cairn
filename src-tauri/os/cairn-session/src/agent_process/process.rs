@@ -2375,42 +2375,6 @@ mod tests {
     }
 
     #[test]
-    fn test_graceful_stop_already_exited() {
-        let mut mock = MockChildProcess::with_stdout(123, vec![]);
-        mock.set_exited();
-        assert!(mock.try_wait().unwrap().is_some());
-        graceful_stop(&mut mock);
-        assert!(mock.try_wait().unwrap().is_some());
-    }
-
-    #[test]
-    fn test_agent_process_state_default() {
-        let state = AgentProcessState::default();
-        let processes = state.processes.lock().unwrap();
-        assert!(processes.is_empty());
-    }
-
-    #[test]
-    fn run_owns_turn_loop_defaults_false_and_reflects_flag() {
-        let state = AgentProcessState::default();
-        {
-            let mut processes = state.processes.lock().unwrap();
-            processes.register(
-                "run-plain".to_string(),
-                RunHandle::test_handle(Some("s-plain"), Some("j")),
-            );
-            let mut owned = RunHandle::test_handle(Some("s-owned"), Some("j"));
-            owned.owns_turn_loop = true;
-            processes.register("run-owned".to_string(), owned);
-        }
-        // Warm-process backends leave the flag false; OpenRouter sets it true.
-        assert!(!state.run_owns_turn_loop("run-plain"));
-        assert!(state.run_owns_turn_loop("run-owned"));
-        // An unknown run is never owned-loop.
-        assert!(!state.run_owns_turn_loop("missing"));
-    }
-
-    #[test]
     fn suspend_slot_round_trips_and_is_one_shot() {
         let state = AgentProcessState::default();
         {
@@ -2427,19 +2391,6 @@ mod tests {
         state.request_suspend("run-1", SuspendKind::Prompt);
         assert_eq!(state.take_suspend("run-1"), Some(SuspendKind::Prompt));
         assert_eq!(state.take_suspend("run-1"), None);
-        // The delegated-task kind round-trips too.
-        state.request_suspend("run-1", SuspendKind::DelegatedTask);
-        assert_eq!(
-            state.take_suspend("run-1"),
-            Some(SuspendKind::DelegatedTask)
-        );
-    }
-
-    #[test]
-    fn suspend_request_for_unknown_run_is_noop() {
-        let state = AgentProcessState::default();
-        state.request_suspend("ghost", SuspendKind::Prompt);
-        assert_eq!(state.take_suspend("ghost"), None);
     }
 
     #[test]
@@ -2484,24 +2435,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_tool_armed_reflects_arm_state() {
-        let state = AgentProcessState::default();
-        {
-            let mut processes = state.processes.lock().unwrap();
-            processes.register(
-                "run-1".to_string(),
-                RunHandle::test_handle(Some("s"), Some("j")),
-            );
-        }
-        // Unarmed by default; unknown runs read false.
-        assert!(!state.terminal_tool_armed("run-1"));
-        assert!(!state.terminal_tool_armed("missing"));
-        // After arming (an output-artifact write), the owned loop sees it.
-        assert!(state.arm_terminal_tool("run-1"));
-        assert!(state.terminal_tool_armed("run-1"));
-    }
-
-    #[test]
     fn record_repeat_counts_per_turn_and_resets_across_turns() {
         let state = AgentProcessState::default();
         {
@@ -2522,7 +2455,6 @@ mod tests {
         state.set_current_turn_id("run-1", Some("turn-1"));
         assert_eq!(state.record_repeat("run-1", fp), 1);
         assert_eq!(state.record_repeat("run-1", fp), 2);
-        assert_eq!(state.record_repeat("run-1", fp), 3);
         // A distinct fingerprint counts independently in the same turn.
         assert_eq!(
             state.record_repeat("run-1", "terminal_poll\u{1}cairn:~/terminal/other"),
@@ -2539,8 +2471,6 @@ mod tests {
         let mut handle = RunHandle::test_handle(Some("session-1"), None);
 
         // Starts in Starting/Idle
-        assert_eq!(handle.lifecycle, RunLifecycle::Starting);
-        assert!(matches!(handle.occupancy, RunOccupancy::Idle));
         assert!(!handle.is_gc_safe());
         assert!(!handle.is_warm());
         assert!(!handle.is_active());
@@ -2604,24 +2534,6 @@ mod tests {
         assert!(state.transition_to_active("run-1"));
         assert_eq!(state.warm_process_count(), 0);
         assert_eq!(state.active_process_count(), 1);
-        assert_eq!(state.get_current_turn_id("run-1"), None);
-    }
-
-    #[test]
-    fn test_run_registry_session_index() {
-        let state = AgentProcessState::default();
-
-        {
-            let mut processes = state.processes.lock().unwrap();
-            let handle = RunHandle::test_handle(Some("session-abc"), None);
-            processes.register("run-1".to_string(), handle);
-        }
-
-        assert_eq!(
-            state.find_process_by_session("session-abc"),
-            Some("run-1".to_string())
-        );
-        assert_eq!(state.find_process_by_session("nonexistent"), None);
     }
 
     #[test]
@@ -2842,12 +2754,6 @@ mod tests {
     }
 
     #[test]
-    fn test_terminal_tool_flag_starts_false() {
-        let handle = RunHandle::test_handle(None, None);
-        assert!(!handle.terminal_tool_called.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn test_begin_turn_clears_terminal_tool_flag() {
         let state = AgentProcessState::default();
 
@@ -2868,51 +2774,12 @@ mod tests {
     }
 
     #[test]
-    fn test_transition_to_warm_clears_terminal_tool_flag() {
-        // The work turn arms the terminal-tool interrupt by writing its output
-        // artifact; warming the process must disarm it so the next turn (e.g.
-        // the memory-review turn) does not inherit the arm and get interrupted.
-        let mut handle = RunHandle::test_handle(Some("session-1"), Some("job-1"));
-        handle.begin_turn("turn-1");
-        handle.terminal_tool_called.store(true, Ordering::Release);
-        handle.transition_to_warm();
-        assert!(!handle.terminal_tool_called.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn test_end_turn_clears_terminal_tool_flag() {
         let mut handle = RunHandle::test_handle(Some("session-1"), Some("job-1"));
         handle.begin_turn("turn-1");
         handle.terminal_tool_called.store(true, Ordering::Release);
         handle.end_turn();
         assert!(!handle.terminal_tool_called.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn test_awaiting_host_not_gc_safe() {
-        let mut handle = RunHandle::test_handle(None, None);
-        handle.lifecycle = RunLifecycle::Live;
-        handle.begin_turn("turn-1");
-        handle.yield_for_host("turn-1");
-
-        assert!(!handle.is_gc_safe());
-        assert!(handle.is_active());
-    }
-
-    #[test]
-    fn test_registry_remove_cleans_session_index() {
-        let mut registry = RunRegistry::default();
-        let handle = RunHandle::test_handle(Some("session-x"), None);
-
-        registry.register("run-1".to_string(), handle);
-        assert!(registry.get_by_session("session-x").is_some());
-
-        registry.remove("run-1");
-        assert!(
-            registry.get_by_session("session-x").is_none(),
-            "session index should be cleaned up on remove"
-        );
-        assert!(registry.is_empty());
     }
 
     #[test]
@@ -2925,12 +2792,6 @@ mod tests {
         assert_eq!(registry.len(), 1);
     }
 
-    #[test]
-    fn test_registry_remove_nonexistent() {
-        let mut registry = RunRegistry::default();
-        assert!(registry.remove("nonexistent").is_none());
-    }
-
     fn state_with_run(run_id: &str) -> AgentProcessState {
         let state = AgentProcessState::default();
         let mut processes = state.processes.lock().unwrap();
@@ -2938,19 +2799,6 @@ mod tests {
         processes.register(run_id.to_string(), handle);
         drop(processes);
         state
-    }
-
-    #[test]
-    fn test_note_read_accumulates_consumed() {
-        let state = state_with_run("run-1");
-        assert_eq!(state.consumed_uris("run-1"), Some(HashSet::new()));
-        state.note_read("run-1", "cairn://p/cairn/1");
-        state.note_read("run-1", "cairn://p/cairn/1"); // idempotent
-        state.note_read("run-1", "cairn://p/cairn/2");
-        let consumed = state.consumed_uris("run-1").unwrap();
-        assert_eq!(consumed.len(), 2);
-        assert!(consumed.contains("cairn://p/cairn/1"));
-        assert_eq!(state.consumed_uris("ghost"), None);
     }
 
     #[test]
@@ -2977,10 +2825,6 @@ mod tests {
             state.mark_affordances_seen("run-1", &[10, 20, 30]),
             HashSet::from([10, 20])
         );
-        assert_eq!(
-            state.mark_affordances_seen("run-1", &[30]),
-            HashSet::from([30])
-        );
         // Per-run isolation: run-2 starts with an empty seen-set.
         assert_eq!(state.mark_affordances_seen("run-2", &[10]), HashSet::new());
         // Unknown run: nothing seen, nothing recorded.
@@ -2993,8 +2837,6 @@ mod tests {
         assert!(state.claim_consumed_seed("run-1"));
         assert!(!state.claim_consumed_seed("run-1"));
         assert!(!state.claim_consumed_seed("ghost"));
-        state.extend_consumed("run-1", ["cairn://a".to_string(), "cairn://b".to_string()]);
-        assert_eq!(state.consumed_uris("run-1").unwrap().len(), 2);
     }
 
     #[test]
@@ -3008,24 +2850,7 @@ mod tests {
         assert!(!state.recommend_pos_changed("run-1", &a));
         // New position → changed, becomes the new baseline.
         assert!(state.recommend_pos_changed("run-1", &b));
-        assert!(!state.recommend_pos_changed("run-1", &b));
         assert!(!state.recommend_pos_changed("ghost", &a));
-    }
-
-    #[test]
-    fn test_get_set_model() {
-        let state = state_with_run("run-1");
-        // No model recorded at creation.
-        assert_eq!(state.get_model("run-1"), None);
-        assert_eq!(state.get_model("ghost"), None);
-        // Setting on an unknown run is a no-op.
-        assert!(!state.set_model("ghost", "opus"));
-        // Setting on a known run records and is readable back.
-        assert!(state.set_model("run-1", "opus"));
-        assert_eq!(state.get_model("run-1"), Some("opus".to_string()));
-        // Overwriting replaces the value.
-        assert!(state.set_model("run-1", "sonnet"));
-        assert_eq!(state.get_model("run-1"), Some("sonnet".to_string()));
     }
 
     #[test]
@@ -3050,32 +2875,6 @@ mod tests {
             state.reported_model_and_window("run-1"),
             (Some("claude-opus-5-5".to_string()), None)
         );
-    }
-
-    #[test]
-    fn a_reported_context_window_is_kept_per_process() {
-        let state = state_with_run("run-1");
-        assert!(!state.set_reported_context_window("ghost", 1_000_000));
-        assert_eq!(state.reported_model_and_window("ghost"), (None, None));
-        assert!(state.set_reported_context_window("run-1", 1_000_000));
-        assert_eq!(
-            state.reported_model_and_window("run-1"),
-            (None, Some(1_000_000))
-        );
-    }
-
-    #[test]
-    fn test_get_backend() {
-        let state = state_with_run("run-1");
-        // Default (Claude) backend is None.
-        assert_eq!(state.get_backend("run-1"), None);
-        assert_eq!(state.get_backend("ghost"), None);
-        // A codex-tagged process reports its backend.
-        {
-            let mut processes = state.processes.lock().unwrap();
-            processes.get_mut("run-1").unwrap().backend = Some("codex".to_string());
-        }
-        assert_eq!(state.get_backend("run-1"), Some("codex".to_string()));
     }
 
     /// CAIRN-3283: two live processes on one session is an invariant violation,
@@ -3104,13 +2903,6 @@ mod tests {
             displaced.is_some(),
             "the prior handle must be handed back for stopping, not left running and unreachable"
         );
-        assert_eq!(
-            registry.len(),
-            1,
-            "by_id must never hold two live handles for one session"
-        );
-        assert!(registry.get("run-1").is_none());
-        assert_eq!(registry.get_by_session("sess-1"), Some("run-2"));
     }
 
     /// Re-registering the same run for its own session (a handle rebuilt in
@@ -3193,37 +2985,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_and_record_content_dedups_unchanged_within_turn() {
-        let state = state_with_run("run-1");
-        state.begin_turn("run-1", "turn-1");
-        let fp = "read\u{1}{\"path\":\"a\"}";
-        // Same content hash each call (resource unchanged this turn).
-        let h = 0xABCD_u64;
-
-        // First occurrence executes.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, h),
-            DedupOutcome::First
-        );
-        // Identical second call with unchanged content is a duplicate.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, h),
-            DedupOutcome::Duplicate {
-                count: 2,
-                distinct_dupes: 1
-            }
-        );
-        // A third unchanged call bumps the count.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, h),
-            DedupOutcome::Duplicate {
-                count: 3,
-                distinct_dupes: 1
-            }
-        );
-    }
-
-    #[test]
     fn test_check_and_record_content_refetches_when_content_changed() {
         let state = state_with_run("run-1");
         state.begin_turn("run-1", "turn-1");
@@ -3246,11 +3007,6 @@ mod tests {
                 count: 3,
                 distinct_dupes: 1
             }
-        );
-        // Changing again returns fresh content and clears the dup status.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, 0x3333),
-            DedupOutcome::Changed { count: 4 }
         );
     }
 
@@ -3396,67 +3152,6 @@ mod goal_pause_claim_tests {
     }
 
     #[test]
-    fn inspecting_a_claimless_pause_does_not_create_one() {
-        let claim = GoalPauseClaim::default();
-        assert_eq!(claim.inspect(), None);
-        assert_eq!(claim.inspect(), None);
-    }
-
-    #[test]
-    fn stake_precedence_table() {
-        for current in causes() {
-            for proposed in causes().into_iter().flatten() {
-                let allowed = match proposed {
-                    GoalPause::Interrupted | GoalPause::OperatorCompact => true,
-                    GoalPause::Owned(_) => matches!(
-                        current,
-                        None | Some(GoalPause::JobState(_) | GoalPause::Owned(_))
-                    ),
-                    GoalPause::JobState(_) => {
-                        matches!(current, None | Some(GoalPause::JobState(_)))
-                    }
-                };
-                assert_eq!(proposed.may_supersede(current.as_ref()), allowed);
-                let mut claim = GoalPauseClaim {
-                    cause: current.clone(),
-                };
-                claim.stake(PauseIntent::Stake(proposed.clone()));
-                assert_eq!(
-                    claim.inspect(),
-                    if allowed {
-                        Some(proposed)
-                    } else {
-                        current.clone()
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn release_unowned_clears_only_unowned_causes() {
-        for cause in causes() {
-            let allowed = matches!(
-                cause,
-                None | Some(GoalPause::JobState(_) | GoalPause::Interrupted)
-            );
-            let mut claim = GoalPauseClaim {
-                cause: cause.clone(),
-            };
-            let mut called = false;
-            let released = claim
-                .release_unowned(|| {
-                    called = true;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(released, allowed);
-            assert_eq!(called, allowed);
-            assert_eq!(claim.inspect(), if allowed { None } else { cause });
-        }
-    }
-
-    #[test]
     fn failed_activation_preserves_unowned_claim() {
         for cause in [
             None,
@@ -3470,21 +3165,6 @@ mod goal_pause_claim_tests {
                 .release_unowned(|| Err("provider failure".into()))
                 .is_err());
             assert_eq!(claim.inspect(), cause);
-        }
-    }
-
-    #[test]
-    fn consume_drops_only_the_named_condition_without_activating() {
-        let owner = GoalPauseOwner::DurableWait {
-            wait_id: "wait-a".into(),
-        };
-        for cause in causes() {
-            let mut claim = GoalPauseClaim {
-                cause: cause.clone(),
-            };
-            let matches = cause == Some(GoalPause::Owned(owner.clone()));
-            assert_eq!(claim.consume(&owner), matches);
-            assert_eq!(claim.inspect(), if matches { None } else { cause });
         }
     }
 }

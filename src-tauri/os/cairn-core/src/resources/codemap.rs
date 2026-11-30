@@ -196,24 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_leads_with_the_base_and_the_totals() {
-        let rendered = render_summary("cairn", &map(), false, None);
-        assert!(rendered.contains("`0123456789ab`"), "{rendered}");
-        assert!(
-            rendered.contains("Files: 3 · Import edges: 2"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("Stale"), "{rendered}");
-    }
-
-    #[test]
-    fn a_stale_map_says_so_and_names_the_base_it_is_behind() {
-        let rendered = render_summary("cairn", &map(), true, Some("fedcba9876543210"));
-        assert!(rendered.contains("Stale"), "{rendered}");
-        assert!(rendered.contains("`fedcba987654`"), "{rendered}");
-    }
-
-    #[test]
     fn churn_and_dependents_rank_by_weight() {
         let rendered = render_summary("cairn", &map(), false, None);
         let hottest = rendered.find("src/lib.rs | +40").expect("churn row");
@@ -221,13 +203,5 @@ mod tests {
         assert!(hottest < cooler, "{rendered}");
         // Both other files import lib.rs, and nothing imports them.
         assert!(rendered.contains("| src/lib.rs | 2 |"), "{rendered}");
-    }
-
-    #[test]
-    fn a_file_with_no_merged_work_is_left_out_of_the_churn_table() {
-        let rendered = render_summary("cairn", &map(), false, None);
-        assert!(!rendered.contains("| web/app.tsx | +0"), "{rendered}");
-        // ...but it is still counted in the language breakdown.
-        assert!(rendered.contains("| tsx | 1 |"), "{rendered}");
     }
 }

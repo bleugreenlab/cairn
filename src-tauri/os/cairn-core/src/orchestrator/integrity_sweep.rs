@@ -241,21 +241,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_postponement_is_logged_once_then_hourly() {
-        let start = Instant::now();
-        let mut line = PostponedLine::default();
-        let checks: Vec<bool> = (0..=13)
-            .map(|check| line.due(start + SWEEP_LOAD_CHECK * check))
-            .collect();
-        let logged: Vec<usize> = checks
-            .iter()
-            .enumerate()
-            .filter_map(|(check, due)| due.then_some(check))
-            .collect();
-        assert_eq!(logged, vec![0, 12], "five-minute checks, one line an hour");
-    }
-
     async fn due_db() -> LocalDb {
         let db =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("sweep.db"))

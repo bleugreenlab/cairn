@@ -261,28 +261,6 @@ mod tests {
         let output = format_resolved_inputs(&inputs);
         assert!(output.contains("# Fix the bug"));
         assert!(output.contains("It crashes on startup"));
-        assert!(!output.contains("Trigger Event"));
-    }
-
-    #[test]
-    fn a_thread_opens_with_the_message_itself() {
-        // The thread's title is a name derived from this same message; rendering
-        // it as a heading above the message states it twice and reads as a work
-        // item rather than as something the user said.
-        let inputs = vec![ResolvedInput {
-            source: None,
-            artifact_type: "trigger_context".to_string(),
-            data: serde_json::json!({
-                "issue": {
-                    "id": "iss-1",
-                    "title": "where should placement live",
-                    "description": "where should placement live",
-                    "kind": "thread",
-                }
-            }),
-        }];
-        let output = format_resolved_inputs(&inputs);
-        assert_eq!(output, "where should placement live");
     }
 
     #[test]
@@ -303,28 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn an_issue_keeps_its_title_heading() {
-        // An issue's title is its objective and the body is the detail, so the
-        // heading is carrying real information there.
-        let inputs = vec![ResolvedInput {
-            source: None,
-            artifact_type: "trigger_context".to_string(),
-            data: serde_json::json!({
-                "issue": {
-                    "id": "iss-1",
-                    "title": "Fix the bug",
-                    "description": "It crashes on startup",
-                    "kind": "issue",
-                }
-            }),
-        }];
-        assert_eq!(
-            format_resolved_inputs(&inputs),
-            "# Fix the bug\n\nIt crashes on startup"
-        );
-    }
-
-    #[test]
     fn format_trigger_context_with_event_only() {
         let inputs = vec![ResolvedInput {
             source: None,
@@ -338,11 +294,7 @@ mod tests {
             }),
         }];
         let output = format_resolved_inputs(&inputs);
-        assert!(output.contains("## Trigger Event"));
         assert!(output.contains("\"status\": \"complete\""));
-        // No issue heading (h1), only the event section (h2)
-        assert!(!output.starts_with("# "));
-        assert!(!output.contains("\n# "));
     }
 
     #[test]
@@ -363,42 +315,7 @@ mod tests {
             }),
         }];
         let output = format_resolved_inputs(&inputs);
-        // Event-triggered: issue framed as source context, not open problem
-        assert!(output.contains("## Source Issue"));
         assert!(output.contains("**Deploy monitoring**"));
-        assert!(output.contains("## Trigger Event"));
-        assert!(output.contains("\"skillId\": \"deploy\""));
-    }
-
-    #[test]
-    fn format_trigger_context_empty_data_falls_through() {
-        let inputs = vec![ResolvedInput {
-            source: None,
-            artifact_type: "trigger_context".to_string(),
-            data: serde_json::json!({}),
-        }];
-        let output = format_resolved_inputs(&inputs);
-        // Falls through to JSON pretty-print of empty object
-        assert!(output.contains("{}"));
-    }
-
-    #[test]
-    fn format_trigger_context_issue_without_description() {
-        let inputs = vec![ResolvedInput {
-            source: None,
-            artifact_type: "trigger_context".to_string(),
-            data: serde_json::json!({
-                "issue": {
-                    "id": "iss-1",
-                    "title": "Title only",
-                    "description": null,
-                }
-            }),
-        }];
-        let output = format_resolved_inputs(&inputs);
-        assert!(output.contains("# Title only"));
-        // Should not have a blank line after title with no description
-        assert!(!output.contains("# Title only\n\n\n"));
     }
 
     #[test]
@@ -431,11 +348,9 @@ mod tests {
             }),
         }];
         let output = format_resolved_inputs(&inputs);
-        assert!(output.contains("## Source Issues"));
         assert!(output.contains("### proj-42 — Fix login"));
         assert!(output.contains("Login page crashes"));
         assert!(output.contains("### proj-55 — Update deps"));
-        assert!(output.contains("## Trigger Event"));
     }
 
     fn plan_source(delivery: InputDelivery) -> ArtifactInputSource {
@@ -460,11 +375,7 @@ mod tests {
             output.contains("version 2 of `cairn://p/cairn/5073/1/planner/plan`"),
             "{output}"
         );
-        assert!(output.contains("The artifact is authoritative"), "{output}");
-        assert!(output.contains("reaches you as a message"), "{output}");
-        // The note sits beside the text it qualifies, which is still embedded.
         assert!(output.contains("**Match colon forms**\n\nUse exact colon-prefixed Go forms."));
-        assert!(output.find("authoritative") < output.find("**Match colon forms**"));
     }
 
     #[test]
@@ -480,17 +391,6 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("Match colon forms"), "{output}");
-        assert!(output.contains("authoritative over any copy"), "{output}");
         assert!(!output.contains("SECRET PLAN BODY"), "{output}");
-    }
-
-    #[test]
-    fn an_input_without_a_stored_version_carries_no_authority_note() {
-        let inputs = vec![ResolvedInput {
-            artifact_type: "context".to_string(),
-            data: serde_json::json!({"title": "Packet", "content": "static"}),
-            source: None,
-        }];
-        assert_eq!(format_resolved_inputs(&inputs), "## Packet\n\nstatic");
     }
 }

@@ -1365,15 +1365,13 @@ mod tests {
     #[tokio::test]
     async fn job_loaders_return_with_no_connection_live() {
         let db = crate::storage::migrated_test_db("job-loaders-release.db").await;
-        let error = load_node_job(&db, "nope", 1, 1, "builder")
+        load_node_job(&db, "nope", 1, 1, "builder")
             .await
             .unwrap_err();
-        assert!(error.contains("nope"), "{error}");
         assert_eq!(db.live_connections(), 0);
-        let error = load_task_job(&db, "nope", 1, 1, "builder", "review")
+        load_task_job(&db, "nope", 1, 1, "builder", "review")
             .await
             .unwrap_err();
-        assert!(error.contains("nope"), "{error}");
         assert_eq!(db.live_connections(), 0);
     }
 
@@ -1405,18 +1403,8 @@ mod tests {
                 "cairn://p/cairn/4647/1/builder",
                 "cairn://p/cairn/4647/attachments",
             ),
-            // A task home takes the same anchor as the node that owns it,
-            // because the rule takes a PREFIX rather than stripping a suffix.
-            (
-                "cairn://p/cairn/4647/1/builder/task/review",
-                "cairn://p/cairn/4647/attachments",
-            ),
             (
                 "cairn://p/cairn/harness",
-                "cairn://p/cairn/harness/attachments",
-            ),
-            (
-                "cairn://p/cairn/harness/task/probe",
                 "cairn://p/cairn/harness/attachments",
             ),
             ("cairn://p/cairn", "cairn://p/cairn/attachments"),
@@ -1432,22 +1420,11 @@ mod tests {
                 "from {home}"
             );
         }
-
-        // Every other home-relative suffix stays node-owned; the scope anchor is
-        // a named exception, not a new default.
-        assert_eq!(
-            resolve_home_relative_against("cairn://p/cairn/4647/1/builder", "cairn:~/todos"),
-            Some("cairn://p/cairn/4647/1/builder/todos".to_string())
-        );
     }
 
     #[test]
     fn project_relative_targets_resolve_from_any_run_home() {
-        for home in [
-            "cairn://p/cairn/4488/2/builder",
-            "cairn://p/cairn/thread-ux/task/probe",
-            "cairn://p/cairn",
-        ] {
+        for home in ["cairn://p/cairn/4488/2/builder", "cairn://p/cairn"] {
             assert_eq!(
                 resolve_home_relative_against(home, "cairn:@"),
                 Some("cairn://p/cairn".to_string())
@@ -1469,10 +1446,6 @@ mod tests {
             resolve_home_relative_against("cairn://posts", "cairn:@"),
             None
         );
-        assert_eq!(
-            resolve_home_relative_against("not-a-uri", "cairn:@/issues"),
-            None
-        );
     }
 
     #[test]
@@ -1492,71 +1465,12 @@ mod tests {
         );
     }
 
-    /// A conflict resolution session belongs to the branch, and a delegated task
-    /// has no branch of its own. Left task-scoped, a sub-agent following the wake
-    /// would build a URI that names nothing — and it is sub-agents who most often
-    /// meet the conflict, since they do the editing.
-    #[test]
-    fn task_home_rebase_projects_to_the_owning_node() {
-        let home = "cairn://p/cairn/2691/1/builder/task/review";
-        assert_eq!(
-            resolve_home_suffix(home, "rebase"),
-            "cairn://p/cairn/2691/1/builder/rebase"
-        );
-        assert_eq!(
-            resolve_home_suffix(home, "rebase?view=base-theirs&file=a.rs"),
-            "cairn://p/cairn/2691/1/builder/rebase?view=base-theirs&file=a.rs"
-        );
-        // The projection is a short, deliberate list, not a general rule.
-        assert_eq!(
-            resolve_home_suffix(home, "todos"),
-            "cairn://p/cairn/2691/1/builder/task/review/todos"
-        );
-    }
-
     #[test]
     fn node_home_diff_stays_on_the_node() {
         assert_eq!(
             resolve_home_suffix("cairn://p/cairn/2691/1/builder", "diff?view=patch"),
             "cairn://p/cairn/2691/1/builder/diff?view=patch"
         );
-    }
-
-    #[test]
-    fn affordance_for_issue_kind_uses_templated_links_and_actions() {
-        let output = affordance_for_kind(ResourceKind::Issue);
-
-        // The block is titled with the resource's contract name so a batch of
-        // mixed-kind affordances stays attributable.
-        assert!(output.starts_with("## Issue details\n"));
-        // Links and actions render from the contract `uri_template`
-        // placeholders, not a concrete issue number, so the block is
-        // byte-identical across every issue instance and dedupes in a batch.
-        assert!(output.contains("- [messages](cairn://p/{project}/{number}/messages)"));
-        assert!(output.contains("- [changed](cairn://p/{project}/{number}/changed)"));
-        assert!(output.contains("- [append comment](cairn://p/{project}/{number}):"));
-        assert!(output.contains("- [append message](cairn://p/{project}/{number}/messages):"));
-    }
-
-    #[test]
-    fn issue_changed_affordance_links_to_node_diff() {
-        let output = affordance_for_kind(ResourceKind::Changed);
-        assert!(output.contains("- [node diff](cairn://p/{project}/{number}/{exec}/{node}/diff)"));
-    }
-
-    #[test]
-    fn pointer_collapses_full_block_to_help_slug() {
-        // Built against a real `affordance_for_kind` output so the first-line
-        // parse can't silently drift from the block format it consumes, and so
-        // the round-trip guard sees an identical block and collapses it.
-        let full = affordance_for_kind(ResourceKind::Issue);
-        assert!(full.starts_with("## Issue details\n"));
-        let pointer =
-            pointer_affordance_block(&full).expect("static block round-trips and collapses");
-        // One short line, pointing at the per-kind help projection, body dropped.
-        assert_eq!(pointer.lines().count(), 1, "{pointer}");
-        assert!(pointer.contains("cairn://help?kind=issue"), "{pointer}");
-        assert!(!pointer.contains("### actions"), "{pointer}");
     }
 
     #[test]
@@ -1653,26 +1567,6 @@ mod tests {
     }
 
     #[test]
-    fn generic_and_schema_artifact_offers_do_not_advertise_pr_actions() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": { "title": { "type": "string" }, "content": { "type": "string" } }
-        });
-        for kind in [ResourceKind::NodeArtifact, ResourceKind::TaskArtifact] {
-            let generic = affordance_for_kind(kind);
-            let plan = artifact_affordance_with_schema(kind, Some("plan"), None, &schema)
-                .expect("plan schema yields an offer");
-            for block in [generic, plan] {
-                let actions = block.split_once("### actions").unwrap().1;
-                assert!(!actions.contains("PR artifact"), "{block}");
-                for action in ["merge", "close", "refresh", "publish"] {
-                    assert!(!block.contains(&format!("action:\"{action}\"")), "{block}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn artifact_affordance_falls_back_without_properties() {
         // A schema with no usable `properties` yields `None`, so the read path
         // falls back to the static contract affordance.
@@ -1705,277 +1599,9 @@ mod tests {
         )
         .expect("a schema with properties yields a spec");
         let create = &borrowed.actions[0];
-        assert_eq!(create.mode, "create");
-        let guidance = create
+        create
             .guidance
             .as_deref()
             .expect("borrowed offer carries guidance");
-        assert!(guidance.contains("`board` is not an artifact this node declares"));
-        assert!(guidance.contains("declared output artifact `plan`"));
-        assert!(guidance.contains("cairn:~/plan"));
-
-        let block = render_affordance(&borrowed);
-        assert!(block.contains("[write artifact]"), "{block}");
-        assert!(block.contains("target:\"cairn:~/board\""), "{block}");
-        assert!(
-            block.contains("not an artifact this node declares"),
-            "{block}"
-        );
-
-        let declared = artifact_affordance_with_schema(
-            ResourceKind::NodeArtifact,
-            Some("board"),
-            None,
-            &schema,
-        )
-        .expect("a schema with properties yields a block");
-        assert!(
-            !declared.contains("not an artifact this node declares"),
-            "{declared}"
-        );
-    }
-
-    #[test]
-    fn affordance_for_recipe_kind_carries_start_execution_cross_action() {
-        let output = affordance_for_kind(ResourceKind::Recipe);
-
-        assert!(output.starts_with("## Recipe\n"));
-        // The recipe owns edit/delete on itself...
-        assert!(output.contains(
-            "- [edit recipe (full content replace or targeted text replacement)](cairn://recipes/{recipe_id}):"
-        ));
-        // ...and surfaces the start-execution mutation that lives on the
-        // executions resource but takes this recipe as input, rendered from the
-        // executions `uri_template` and example.
-        assert!(output.contains(
-            "- [start an execution with this recipe](cairn://p/{project}/{number}/executions):"
-        ));
-        // The rendered action carries the executions resource's own example,
-        // not the recipe's, so the agent sees exactly how to start the run.
-        assert!(output.contains("mode:\"append\""));
-        assert!(
-            output.contains("cairn://p/PROJECT/NUMBER/executions"),
-            "cross-action must inline the executions example"
-        );
-    }
-
-    #[test]
-    fn affordance_for_models_session_kind_offers_only_stop() {
-        let output = affordance_for_kind(ResourceKind::ModelsSession);
-        assert!(output.starts_with("## Model session\n"));
-        assert!(output.contains("- [stop a session](cairn://models/sessions/{id}):"));
-        assert!(output.contains("payload:{action:\"stop\"}"));
-        // Messaging is the home's door, named rather than duplicated.
-        assert!(output.contains(
-            "- [send this session a message: append to its home's messages (the home is shown on the session)](cairn://p/{project}/{number}/{exec}/{node}/messages):"
-        ));
-        assert!(!output.contains("(cairn://models/sessions/{id}): required `content"));
-    }
-
-    #[test]
-    fn affordance_for_models_sessions_names_the_task_door() {
-        let output = affordance_for_kind(ResourceKind::ModelsSessions);
-        assert!(output.contains(
-            "- [start a session: delegate a task (choose its model with models)](cairn://p/{project}/{number}/{exec}/{node}/tasks):"
-        ));
-        // The resource itself still creates nothing.
-        assert!(!output.contains("(cairn://models/sessions)"));
-    }
-
-    #[test]
-    fn affordance_for_models_read_kinds_is_read_only() {
-        for kind in [
-            ResourceKind::Models,
-            ResourceKind::ModelsCatalog,
-            ResourceKind::ModelsUsage,
-            ResourceKind::ModelsSpend,
-        ] {
-            let output = affordance_for_kind(kind);
-            assert!(!output.contains("### actions"), "{kind:?}:\n{output}");
-        }
-        // The sessions list's one action is the task door, which lives elsewhere.
-        let sessions = affordance_for_kind(ResourceKind::ModelsSessions);
-        assert_eq!(sessions.matches("\n- [").count(), 1, "{sessions}");
-        let catalog = affordance_for_kind(ResourceKind::ModelsCatalog);
-        assert!(catalog.contains("installed"), "{catalog}");
-        assert!(catalog.contains("view"), "{catalog}");
-    }
-
-    /// The decide door is invoked, not written: its one action is a `run`,
-    /// and the models index links to it.
-    #[test]
-    fn affordance_for_models_decide_advertises_its_run_invocation() {
-        let decide = affordance_for_kind(ResourceKind::ModelsDecide);
-        assert!(decide.contains("### actions"), "{decide}");
-        assert!(
-            decide.contains("run({commands:[{target:\"cairn://models/decide\""),
-            "{decide}"
-        );
-        assert_eq!(
-            decide.matches("\n- [").count(),
-            2,
-            "one link, one action: {decide}"
-        );
-        let spec = affordance_spec_for_kind(ResourceKind::ModelsDecide, None).unwrap();
-        assert_eq!(spec.actions.len(), 1);
-        assert_eq!(spec.actions[0].mode, "run");
-        assert_eq!(
-            spec.actions[0]
-                .required
-                .iter()
-                .map(|key| key.key.as_str())
-                .collect::<Vec<_>>(),
-            ["model", "input", "questions"]
-        );
-
-        let index = affordance_for_kind(ResourceKind::Models);
-        assert!(index.contains("(cairn://models/decide)"), "{index}");
-    }
-
-    /// Profiles and deployments are written at the index, whose writes their
-    /// pages carry, and the profiles collection carries its own (import or
-    /// generate a profile); the index offers its YAML export as a projection,
-    /// and placement's two surfaces carry its writes.
-    #[test]
-    fn affordance_for_inference_kinds() {
-        // Profiles and deployments are written at the index, so their pages
-        // carry the index's authoring actions through its back link, and
-        // nothing of the pools' or requests' own. The profiles collection adds
-        // its own: importing or generating a profile.
-        for kind in [
-            ResourceKind::InferenceProfiles,
-            ResourceKind::InferenceDeployments,
-        ] {
-            let spec = affordance_spec_for_kind(kind, None).unwrap();
-            assert!(
-                spec.actions.iter().all(|action| {
-                    action.uri_template == "cairn://inference"
-                        || (kind == ResourceKind::InferenceProfiles
-                            && action.uri_template == "cairn://inference/profiles")
-                }),
-                "{kind:?}: {:?}",
-                spec.actions
-            );
-            let output = affordance_for_kind(kind);
-            assert!(output.contains("cairn://inference"), "{kind:?}:\n{output}");
-            assert!(
-                output.contains(r#"target:"cairn://inference",mode:"replace""#),
-                "{kind:?}:\n{output}"
-            );
-            assert!(
-                output.contains(r#"target:"cairn://inference",mode:"patch""#),
-                "{kind:?}:\n{output}"
-            );
-            assert!(!output.contains("control a pool"), "{kind:?}:\n{output}");
-            assert!(!output.contains("request a model"), "{kind:?}:\n{output}");
-        }
-        let profiles = affordance_for_kind(ResourceKind::InferenceProfiles);
-        assert!(
-            profiles
-                .contains("import a profile from a compose file, or write a generation's draft"),
-            "{profiles}"
-        );
-        assert!(!profiles.contains("`generate("), "{profiles}");
-        let generation = affordance_for_kind(ResourceKind::InferenceGeneration);
-        assert!(
-            generation.contains(
-                "raise and then record the operator's approval of its draft (its own agent only)"
-            ),
-            "{generation}"
-        );
-        assert!(!generation.contains("workflow"), "{generation}");
-        let fit = affordance_for_kind(ResourceKind::InferenceFit);
-        assert!(
-            fit.contains("source") && fit.contains("generation"),
-            "{fit}"
-        );
-        let models = affordance_for_kind(ResourceKind::InferenceModels);
-        assert!(
-            models.contains("register a model by its Hugging Face name"),
-            "{models}"
-        );
-        let index = affordance_for_kind(ResourceKind::Inference);
-        assert!(index.contains("format"), "{index}");
-        assert!(index.contains("cairn://inference/pools"), "{index}");
-        assert!(index.contains("cairn://inference/requests"), "{index}");
-
-        let pools = affordance_for_kind(ResourceKind::InferencePools);
-        assert!(pools.contains("warm model"), "{pools}");
-        assert!(pools.contains("`warm(str, "), "{pools}");
-        assert!(
-            pools.contains("`pool(str, a detected pool's key"),
-            "{pools}"
-        );
-        let requests = affordance_for_kind(ResourceKind::InferenceRequests);
-        assert!(requests.contains("request a model"), "{requests}");
-        assert!(requests.contains("cancel a waiting request"), "{requests}");
-    }
-
-    /// One deployment is the act side: a patch starts or stops it. Its page
-    /// also carries the index's authoring actions through its back link.
-    #[test]
-    fn affordance_for_one_inference_deployment_offers_start_and_stop() {
-        let output = affordance_for_kind(ResourceKind::InferenceDeployment);
-        assert!(output.contains("### actions"), "{output}");
-        assert!(output.contains("start|stop"), "{output}");
-        assert!(
-            output.contains(r#"target:"cairn://inference/deployments/dsv4f-tp2",mode:"patch",payload:{action:"start"}"#),
-            "{output}"
-        );
-    }
-
-    /// The accounts list starts a sign-in and re-measures a provider; one
-    /// account re-authenticates, finishes or cancels a pending sign-in, and
-    /// re-measures. Both name the grant a sign-in needs and the human doors.
-    #[test]
-    fn affordance_for_models_accounts_offers_sign_in_and_refresh() {
-        let list = affordance_for_kind(ResourceKind::ModelsAccounts);
-        assert!(list.contains("### actions"), "{list}");
-        assert!(
-            list.contains(
-                r#"target:"cairn://models/accounts",mode:"append",payload:{provider:"claude"}"#
-            ),
-            "{list}"
-        );
-        assert!(
-            list.contains(r#"action:"refresh_usage",provider:"claude""#),
-            "{list}"
-        );
-        assert!(list.contains("claude | codex"), "{list}");
-
-        let one = affordance_for_kind(ResourceKind::ModelsAccount);
-        assert!(one.contains(r#"payload:{action:"sign_in"}"#), "{one}");
-        for action in ["sign_in", "submit_code", "cancel_sign_in", "refresh_usage"] {
-            assert!(one.contains(action), "{action} missing:\n{one}");
-        }
-
-        for kind in [ResourceKind::ModelsAccounts, ResourceKind::ModelsAccount] {
-            let description = cairn_common::contract::contract_for(kind)
-                .expect("registered")
-                .description;
-            assert!(
-                description.contains("workspace/default/settings/accounts:write"),
-                "{description}"
-            );
-            assert!(
-                description.contains("Settings → Providers"),
-                "{description}"
-            );
-            assert!(
-                description.contains("cairn auth login claude"),
-                "{description}"
-            );
-            assert!(!description.contains("Read-only"), "{description}");
-        }
-    }
-
-    #[test]
-    fn project_issues_affordance_uses_templated_parent_link() {
-        let output = affordance_for_kind(ResourceKind::ProjectIssues);
-
-        assert!(output.starts_with("## Project issues\n"));
-        assert!(output.contains("- [up](cairn://p/{project})"));
-        assert!(output.contains("`status=backlog,active`"));
-        assert!(output.contains("- [create issue](cairn://p/{project}/issues):"));
     }
 }

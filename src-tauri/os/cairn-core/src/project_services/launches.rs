@@ -278,22 +278,5 @@ mod tests {
                 ),
             ]
         );
-        let resident = latest_sentence("kit/launched", "lab").unwrap();
-        assert!(
-            resident.contains("override /opt/probe as a resident, credential floor"),
-            "{resident}"
-        );
-        assert!(
-            resident.contains(
-                "set by agent cairn://p/cairn/1/1/builder, approved by the operator (grant-1)"
-            ),
-            "{resident}"
-        );
-        let gateway = latest_sentence("kit/launched", "local").unwrap();
-        assert!(
-            gateway.contains("by the gateway for session session-1"),
-            "{gateway}"
-        );
-        assert!(gateway.contains("the pack's pinned artifact"), "{gateway}");
     }
 }

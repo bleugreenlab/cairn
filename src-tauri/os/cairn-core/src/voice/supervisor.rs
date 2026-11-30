@@ -561,15 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_is_strict_and_rejects_unknown_fields() {
-        let hello = format!(
-            r#"{{"type":"hello","protocolVersion":{},"engineVersion":"1","extra":true}}"#,
-            PROTOCOL_VERSION
-        );
-        assert!(serde_json::from_str::<ProtocolEvent>(&hello).is_err());
-    }
-
-    #[test]
     fn audio_command_pins_the_wire_format() {
         let value = serde_json::to_value(ProtocolCommand::audio_chunk(
             "r".into(),

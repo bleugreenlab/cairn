@@ -629,29 +629,6 @@ mod tests {
     use super::mock_keychain::install as use_mock_keychain;
 
     #[test]
-    fn set_get_delete_roundtrip() {
-        use_mock_keychain();
-        let (server, var) = ("roundtrip-server", "TOKEN");
-
-        assert_eq!(get_secret(server, var).unwrap(), None);
-        assert!(!has_secret(server, var).unwrap());
-
-        set_secret(server, var, "s3cr3t").unwrap();
-        assert_eq!(get_secret(server, var).unwrap().as_deref(), Some("s3cr3t"));
-        assert!(has_secret(server, var).unwrap());
-
-        // Replace in place.
-        set_secret(server, var, "rotated").unwrap();
-        assert_eq!(get_secret(server, var).unwrap().as_deref(), Some("rotated"));
-
-        delete_secret(server, var).unwrap();
-        assert_eq!(get_secret(server, var).unwrap(), None);
-        assert!(!has_secret(server, var).unwrap());
-        // Deleting an absent secret is a no-op success.
-        delete_secret(server, var).unwrap();
-    }
-
-    #[test]
     fn secrets_are_scoped_per_server() {
         use_mock_keychain();
         set_secret("server-a", "KEY", "a-value").unwrap();

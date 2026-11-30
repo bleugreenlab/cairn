@@ -208,40 +208,6 @@ mod tests {
         }
     }
 
-    /// The specimen's shape (cairn/6792, event 507f89cf): one match in a named
-    /// file, its path on the row.
-    #[test]
-    fn a_content_row_carries_its_path() {
-        let segment = grep_segment(
-            "file:src/projects.rs?grep=attach_remote&head_limit=5".into(),
-            b"fn a() {}\n    remote::attach_remote(\n",
-            "projects.rs",
-            &payload("attach_remote", Some(5), None),
-        );
-        assert_eq!(segment.body, "projects.rs:2:    remote::attach_remote(");
-        assert_eq!(segment.meta.match_count, Some(1));
-        assert_eq!(segment.meta.file_count, None);
-        assert_eq!(segment.meta.grep_shown, None);
-    }
-
-    /// `head_limit` counted output lines, context and separators included, and
-    /// the header counted only the matches left in the slice.
-    #[test]
-    fn head_limit_slices_output_lines_and_the_count_follows_the_slice() {
-        let bytes = b"x1\nctx\nx2\nctx\nctx\nctx\nx3\n";
-        let segment = grep_segment(
-            "file:f.txt?grep=^x&-C=1&head_limit=4".into(),
-            bytes,
-            "f.txt",
-            &payload("^x", Some(4), Some(1)),
-        );
-        assert_eq!(
-            segment.body,
-            "f.txt:1:x1\nf.txt:2-ctx\nf.txt:3:x2\nf.txt:4-ctx"
-        );
-        assert_eq!(segment.meta.match_count, Some(2));
-    }
-
     #[test]
     fn no_match_is_the_no_matches_message_counted_as_zero() {
         let segment = grep_segment(

@@ -135,10 +135,9 @@ use dispatch::verdict_disagreement;
 pub use dispatch::CancelOutcome;
 #[cfg(test)]
 use dispatch::{
-    account_of_claimed_attempt, batch_runs_javascript, cell_build_service_env, outcome_matches,
-    restamp_outcome, runs_in_live_checkout, scrub_cell_outcome, serialize_process_batch,
-    unfinished_leader_line, with_cell_client_env, ClaimedAttemptSilence, ClaimedAttemptWatch,
-    CoalescedLeaderCompletionGuard, WithdrawalCause,
+    account_of_claimed_attempt, batch_runs_javascript, outcome_matches, restamp_outcome,
+    scrub_cell_outcome, serialize_process_batch, with_cell_client_env, ClaimedAttemptSilence,
+    ClaimedAttemptWatch, CoalescedLeaderCompletionGuard, WithdrawalCause,
 };
 use dispatch::{
     executor_unavailable, lock_through_poison, runner_stopping, selected_link_dispatch_error,
@@ -190,11 +189,10 @@ use residency_routes::{HomePrices, WithdrawnHome, ENVIRONMENT_LEASE_GRACE_MS};
 use residency_routes::{MaterializationReadCandidate, HOME_WITHDRAWAL_MS};
 #[cfg(test)]
 use selection::{
-    absent_enrolled_inventory, account_from_journal, aggregate_batch_learned_estimates,
-    clamp_declared_concurrency, describe_declines, judge_process_evidence, kernel_kills_for_memory,
-    model_room_rejection, no_matching_executor_diagnostic, own_label_refusal,
-    pipe_health_rejection, placement_rejection_signature, unresolved_rationale,
-    RECENT_PLACEMENT_DECISIONS,
+    account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
+    judge_process_evidence, kernel_kills_for_memory, model_room_rejection,
+    no_matching_executor_diagnostic, own_label_refusal, pipe_health_rejection,
+    unresolved_rationale, RECENT_PLACEMENT_DECISIONS,
 };
 use selection::{
     candidate_rejection, memory_brake_exists, placement_decision, process_fit,
@@ -224,8 +222,6 @@ use purpose::{PurposeAdmissionGuard, PurposeGate};
 use residency_routes::residency_core_failure;
 #[cfg(test)]
 use selection::deadline_evidence;
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
 
 /// `5h57m`, `3m12s`, `41s`: a duration read at a glance in a diagnostic.
 pub(crate) fn compact_duration(ms: u64) -> String {
@@ -2556,9 +2552,6 @@ mod publication_gate_tests {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, unix))]
-mod bench;
 
 #[cfg(test)]
 mod loop_regressions;

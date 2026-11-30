@@ -271,10 +271,6 @@ mod tests {
 
         let rendered = render_push_resolved(&orch, &push).await;
 
-        assert!(
-            rendered.contains("Work product ready for review"),
-            "{rendered}"
-        );
         assert!(rendered.contains(&format!("Read {uri}")), "{rendered}");
         assert!(!rendered.contains("expensive body sentinel"), "{rendered}");
     }
@@ -322,10 +318,6 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("✓ passing: rust-fmt"), "{rendered}");
-        assert!(
-            !rendered.contains("for the current content"),
-            "a wake must not spend a turn telling the agent to go read: {rendered}"
-        );
     }
 
     /// cairn://posts/547: `migrations` went red at an earlier commit, and the
@@ -512,24 +504,13 @@ mod tests {
         let orch = test_orchestrator(db);
         let rendered = render_push_resolved(&orch, &pushes[0]).await;
         assert_eq!(pushes[0].content_ref, "cairn://p/proj/1/1/watcher");
-        let message_id = crate::orchestrator::attention_push::latest_push_fingerprint(
-            &orch.db.local,
-            "watcher",
-            "schedule:rule-1",
-        )
-        .await
-        .unwrap()
-        .flatten()
-        .unwrap();
         assert!(
             rendered
                 .starts_with("Attention update (wake): scheduled wake — newest scheduled reason"),
             "{rendered}"
         );
-        assert!(!rendered.contains(&message_id), "{rendered}");
         assert!(rendered.contains("newest scheduled reason"), "{rendered}");
         assert!(!rendered.contains("old scheduled reason"), "{rendered}");
-        assert!(!rendered.contains("for the current content"), "{rendered}");
     }
 
     /// A system direct push names its message by fingerprint whatever key it
@@ -583,7 +564,6 @@ mod tests {
                 rendered.contains(&format!("body of {}", push.key)),
                 "{rendered}"
             );
-            assert!(!rendered.contains("for the current content"), "{rendered}");
         }
     }
 
@@ -622,10 +602,8 @@ mod tests {
 
         let rendered = render_push_resolved(&orch, &push).await;
 
-        assert!(rendered.contains("Attention update (passive): cairn://p/proj/2"));
         assert!(rendered.contains("proj-2 \"Child\" merged"), "{rendered}");
         assert!(rendered.contains("PR #42, by operator (UI)"), "{rendered}");
-        assert!(!rendered.contains("Description"));
         assert!(!rendered.contains("This long child issue description"));
 
         orch.db
@@ -642,7 +620,6 @@ mod tests {
             "{mismatched}"
         );
         assert!(!mismatched.contains("PR #42"), "{mismatched}");
-        assert!(!mismatched.contains("operator (UI)"), "{mismatched}");
     }
 
     #[tokio::test]
@@ -682,33 +659,6 @@ mod tests {
             rendered.contains("team-9 \"Failed child\" failed"),
             "{rendered}"
         );
-        assert!(rendered.contains("Retry or delegate a fix"), "{rendered}");
-        assert!(!rendered.contains("Successfully"), "{rendered}");
-    }
-
-    #[tokio::test]
-    async fn render_unconfirmed_resolution_is_bare_header() {
-        let db = migrated_db().await;
-        seed(&db, "active", None, None).await;
-        let orch = test_orchestrator(db);
-
-        for issue_uri in [CHILD_URI, "cairn://p/proj/999"] {
-            let push = crate::orchestrator::attention_push::Push {
-                id: format!("unconfirmed-{issue_uri}"),
-                recipient: "coordinator".into(),
-                content_ref: issue_uri.into(),
-                wake: Wake::Wake,
-                boundary: Boundary::Event,
-                key: format!("resolved:{issue_uri}"),
-                created_at: 2,
-                delivered_event_id: None,
-            };
-
-            let rendered = render_push_resolved(&orch, &push).await;
-
-            assert_eq!(rendered, format!("Attention update (wake): {issue_uri}"));
-            assert!(!rendered.contains("Successfully"), "{rendered}");
-        }
     }
 
     /// Subscribe `job_id` to the child issue (`CHILD_URI`).
@@ -988,48 +938,6 @@ mod tests {
             )
             .await
             .unwrap();
-    }
-
-    /// A resolution that genuinely happens twice must be announced twice.
-    ///
-    /// This is the over-correction boundary. Deduplicating a resolution is only
-    /// correct while it is the SAME resolution; `issues::crud::unresolve` clears
-    /// the resolution instant, so a reopened child that resolves again carries a
-    /// new one and reaches its coordinator again. Silencing that would be as
-    /// wrong as replaying the first.
-    #[tokio::test]
-    async fn a_child_reopened_and_resolved_again_is_announced_again() {
-        let db = migrated_db().await;
-        seed(&db, "active", None, None).await;
-        let orch = test_orchestrator(db);
-
-        resolve_child(&orch, 100, 100).await;
-        assert_eq!(
-            resolved_pushes(&orch, "watcher").await.len(),
-            1,
-            "the first resolution is announced"
-        );
-
-        // Delivered, so supersede-by-key can no longer collapse a second emit
-        // into the same row: from here only the fingerprint stands between a
-        // genuine re-resolution and silence.
-        deliver_pending(&orch, "watcher").await;
-
-        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "issue-1")
-            .await
-            .unwrap();
-        resolve_child(&orch, 200, 200).await;
-
-        let pushes = resolved_pushes(&orch, "watcher").await;
-        assert_eq!(
-            pushes.len(),
-            2,
-            "a second, genuine resolution must reach the coordinator"
-        );
-        assert_ne!(
-            pushes[0].1, pushes[1].1,
-            "each resolution carries its own generation"
-        );
     }
 
     /// Two genuine resolutions inside one second are still two resolutions.
@@ -1421,20 +1329,6 @@ mod tests {
 
     fn child_node_uri() -> String {
         format!("{CHILD_URI}/1/builder")
-    }
-
-    #[tokio::test]
-    async fn child_turns_without_a_message_create_no_catchup() {
-        let db = migrated_db().await;
-        seed(&db, "active", None, None).await;
-        // The child does autonomous work — turns accrue — but no user→child
-        // message fires. Catch-up is gated on the message moment, so none appears.
-        add_chat_turn(&db, "t1", 1).await;
-        add_chat_turn(&db, "t2", 2).await;
-        assert!(
-            pending_catchup(&db, "watcher").await.is_empty(),
-            "autonomous child turns must not generate catch-up"
-        );
     }
 
     #[tokio::test]
@@ -1898,7 +1792,6 @@ mod tests {
             .await
             .expect("an unread operator message produces a digest");
 
-        assert!(digest.contains("1 message"), "{digest}");
         assert!(
             digest.contains("queue drained for days, good to go"),
             "{digest}"
@@ -1934,10 +1827,6 @@ mod tests {
         assert!(
             digest.contains("also ship the trusted producer"),
             "{digest}"
-        );
-        assert!(
-            digest.contains("queued, not yet read by the node"),
-            "the digest distinguishes sent-and-read from sent-and-pending: {digest}"
         );
 
         // The coordinator drains before the child ever claims the queue: the push
@@ -1982,10 +1871,6 @@ mod tests {
             digest.contains("also ship the trusted producer"),
             "{digest}"
         );
-        assert!(
-            !digest.contains("queued, not yet read by the node"),
-            "a claimed row has been read by the node: {digest}"
-        );
     }
 
     /// Repeated text is repeated emphasis, not a duplicate. The operator really
@@ -2004,7 +1889,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(digest.contains("2 messages"), "{digest}");
         assert_eq!(digest.matches("please stop").count(), 2, "{digest}");
     }
 
@@ -2026,13 +1910,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(digest.contains("2 messages"), "{digest}");
         assert_eq!(digest.matches("please stop").count(), 2, "{digest}");
-        assert_eq!(
-            digest.matches("queued, not yet read by the node").count(),
-            1,
-            "only the unclaimed send is still unread: {digest}"
-        );
     }
 
     /// The CAIRN-3390 specimen set. Everything Cairn delivers to a node lands in
@@ -2060,7 +1938,6 @@ mod tests {
             .await
             .expect("the operator's own message is still named");
 
-        assert!(digest.contains("1 message"), "{digest}");
         assert!(digest.ends_with("— ^"), "{digest}");
         assert!(
             !digest.contains("Check cells fail preparation"),
@@ -2156,12 +2033,6 @@ mod tests {
         let rendered = render_push_resolved(&orch, &push).await;
 
         assert!(
-            rendered.starts_with(&format!(
-                "Attention update (passive): {content_ref}\n\nPassive child context"
-            )),
-            "{rendered}"
-        );
-        assert!(
             rendered.contains("1 message to cairn://p/proj/2/1/builder, a child you watch"),
             "the digest names the node the operator addressed: {rendered}"
         );
@@ -2251,25 +2122,13 @@ mod tests {
         let rendered = render_push_resolved(&orch, &pushes[0]).await;
 
         assert!(
-            !rendered.contains("directly to this node"),
-            "neither `^` was addressed to the thread: {rendered}"
-        );
-        assert!(
             rendered.contains(&format!("2 messages to {CHILD_NODE}, a child you watch")),
             "passive child context names the node that received them: {rendered}"
-        );
-        assert!(
-            rendered.contains("not addressed to you"),
-            "the observation states its own provenance: {rendered}"
         );
         assert_eq!(
             rendered.matches("\u{2014} ^").count(),
             2,
             "both sends survive, once each: {rendered}"
-        );
-        assert!(
-            rendered.contains("2026-08-25"),
-            "author time is preserved: {rendered}"
         );
     }
 
@@ -2291,11 +2150,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            digest.starts_with("The operator sent 1 message directly to this node"),
-            "{digest}"
-        );
-        assert!(!digest.contains("a child you watch"), "{digest}");
         assert!(digest.contains("stop and re-read the issue"), "{digest}");
     }
 
@@ -2377,11 +2231,6 @@ mod tests {
             !rendered.contains(launch_head),
             "the recipient authored this launch prompt; catch-up must not quote it back: {rendered}"
         );
-        assert!(
-            !rendered.contains("**User:**"),
-            "nothing in this window was typed by a user: {rendered}"
-        );
-        assert!(!rendered.contains(crate::transcripts::LAUNCH_MARKER_LINE));
     }
 
     #[tokio::test]

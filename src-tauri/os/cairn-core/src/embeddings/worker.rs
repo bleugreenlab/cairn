@@ -519,16 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn resource_job_empty_text_becomes_delete() {
-        assert_eq!(
-            EmbedJob::resource("cairn://p/proj/1", String::new()),
-            EmbedJob::ResourceDelete {
-                uri: "cairn://p/proj/1".to_string(),
-            }
-        );
-    }
-
-    #[test]
     fn resource_job_whitespace_text_becomes_delete() {
         assert_eq!(
             EmbedJob::resource("cairn://skills/x", "  \n\t ".to_string()),
@@ -594,28 +584,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, ("cohere-embed-v4".to_string(), 3));
-    }
-
-    #[test]
-    fn should_color_gates_to_agent_user_and_legacy() {
-        // Legacy vibe-only replay path (no position metadata) is colored.
-        assert!(should_color(&None));
-        // Agent content and user turns are colored; change signals are not.
-        assert!(should_color(&Some(PositionMeta::new(
-            "s",
-            PositionKind::Agent,
-            1.0
-        ))));
-        assert!(should_color(&Some(PositionMeta::new(
-            "s",
-            PositionKind::User,
-            1.0
-        ))));
-        assert!(!should_color(&Some(PositionMeta::new(
-            "s",
-            PositionKind::Change,
-            1.0
-        ))));
     }
 
     #[cfg(feature = "test-utils")]

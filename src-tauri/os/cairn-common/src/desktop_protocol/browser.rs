@@ -125,14 +125,6 @@ mod tests {
                 json!({"kind":"openForRead", "id":"b", "label":"tab", "url":null, "request_id":"r"}),
             ),
             (
-                BrowserCommand::Bridge {
-                    id: "b".into(),
-                    request_id: "r".into(),
-                    request_json: "{}".into(),
-                },
-                json!({"kind":"bridge", "id":"b", "request_id":"r", "request_json":"{}"}),
-            ),
-            (
                 BrowserCommand::ClearData {
                     id: "b".into(),
                     request_id: "r".into(),

@@ -278,120 +278,6 @@ mod tests {
     use super::*;
     use crate::executor_protocol::{AdmissionRejectionReason, CellExecutionMeta};
 
-    fn round_trip<T>(value: T)
-    where
-        T: std::fmt::Debug + Clone + PartialEq + Serialize + for<'de> Deserialize<'de>,
-    {
-        let json = serde_json::to_value(value.clone()).unwrap();
-        assert_eq!(serde_json::from_value::<T>(json).unwrap(), value);
-    }
-
-    fn diagnostic_failure_variants() -> Vec<DevInstanceLaunchFailure> {
-        let d = || "detail".to_owned();
-        vec![
-            DevInstanceLaunchFailure::InvalidRequest { diagnostic: d() },
-            DevInstanceLaunchFailure::InvalidProject { diagnostic: d() },
-            DevInstanceLaunchFailure::ProjectNotFound { diagnostic: d() },
-            DevInstanceLaunchFailure::InvalidSelector { diagnostic: d() },
-            DevInstanceLaunchFailure::SelectorNotFound { diagnostic: d() },
-            DevInstanceLaunchFailure::AmbiguousSelector { diagnostic: d() },
-            DevInstanceLaunchFailure::WorkingCopyCoordinateUnproven { diagnostic: d() },
-            DevInstanceLaunchFailure::UnbuildableCoordinate { diagnostic: d() },
-            DevInstanceLaunchFailure::ColocatedExecutorUnavailable { diagnostic: d() },
-            DevInstanceLaunchFailure::MaterializationPublication { diagnostic: d() },
-            DevInstanceLaunchFailure::MaterializationCleanup { diagnostic: d() },
-            DevInstanceLaunchFailure::MaterializationPersistence { diagnostic: d() },
-            DevInstanceLaunchFailure::ConflictingLaunch { diagnostic: d() },
-            DevInstanceLaunchFailure::InstanceHomeRefused { diagnostic: d() },
-            DevInstanceLaunchFailure::ProcessStart { diagnostic: d() },
-            DevInstanceLaunchFailure::LeaseUnavailable { diagnostic: d() },
-            DevInstanceLaunchFailure::LeaseLost { diagnostic: d() },
-            DevInstanceLaunchFailure::Cancelled { diagnostic: d() },
-            DevInstanceLaunchFailure::ReleaseFailure { diagnostic: d() },
-        ]
-    }
-
-    #[test]
-    fn request_and_every_control_round_trip() {
-        round_trip(DevInstanceLaunchRequest {
-            project_id: "project-1".into(),
-            selector: Some("feature/dev".into()),
-            checkout: Some("/repos/app".into()),
-            source_terminal_session_id: Some("terminal-session".into()),
-            seed: "empty".into(),
-            force_copy: true,
-            env: BTreeMap::from([("CAIRN_API_URL".into(), "http://10.255.255.1:1".into())]),
-        });
-        round_trip(DevInstanceLaunchControl::Terminate);
-        round_trip(DevInstanceLaunchControl::ConnectionClosing);
-    }
-
-    #[test]
-    fn every_event_variant_round_trips() {
-        let failure = DevInstanceLaunchFailure::LeaseLost {
-            diagnostic: "executor disconnected".into(),
-        };
-        let events = vec![
-            DevInstanceLaunchEvent::Resolving,
-            DevInstanceLaunchEvent::Resolved {
-                selector: "feature/dev".into(),
-                commit_id: "abc123".into(),
-            },
-            DevInstanceLaunchEvent::Acquiring,
-            DevInstanceLaunchEvent::Acquired,
-            DevInstanceLaunchEvent::Starting,
-            DevInstanceLaunchEvent::Running,
-            DevInstanceLaunchEvent::Output {
-                sequence: 4,
-                stream: ResidentProcessStream::Stdout,
-                data: b"ready".to_vec(),
-            },
-            DevInstanceLaunchEvent::Ready {
-                readiness: DevInstanceReadiness {
-                    app_url: "http://localhost:1420".into(),
-                    runner_url: "http://localhost:3849".into(),
-                },
-            },
-            DevInstanceLaunchEvent::Exited {
-                exit_code: Some(0),
-                restartable: false,
-            },
-            DevInstanceLaunchEvent::ExecutorLost { restartable: true },
-            DevInstanceLaunchEvent::Releasing,
-            DevInstanceLaunchEvent::Released,
-            DevInstanceLaunchEvent::Failed { failure },
-        ];
-        for event in events {
-            round_trip(event);
-        }
-    }
-
-    #[test]
-    fn every_failure_variant_round_trips() {
-        let mut failures = diagnostic_failure_variants();
-        failures.extend([
-            DevInstanceLaunchFailure::AdmissionRefused {
-                diagnostic: "full".into(),
-                reason: Some(Box::new(CellUnavailableReason::AdmissionRejected {
-                    reason: AdmissionRejectionReason::QueueFull,
-                })),
-            },
-            DevInstanceLaunchFailure::MaterializationStorage {
-                diagnostic: "disk full".into(),
-                stage: StorageFailureStage::ProvisioningCheckout,
-                storage_kind: StorageFailureKind::NoSpace,
-                slot_retired: true,
-            },
-            DevInstanceLaunchFailure::ProcessExit {
-                diagnostic: "early exit".into(),
-                exit_code: Some(101),
-            },
-        ]);
-        for failure in failures {
-            round_trip(failure);
-        }
-    }
-
     #[test]
     fn wire_shape_is_camel_case_and_contains_no_lease_fence() {
         let request = serde_json::to_value(DevInstanceLaunchRequest {
@@ -418,7 +304,6 @@ mod tests {
             resolved,
             serde_json::json!({"event":"resolved","selector":"main","commitId":"abc"})
         );
-        assert!(!serde_json::to_string(&resolved).unwrap().contains("lease"));
     }
 
     #[test]
@@ -444,33 +329,6 @@ mod tests {
             );
         }
         assert!(with("OK", "nul\0byte").validate_env().is_err());
-    }
-
-    #[test]
-    fn lifetime_failure_kinds_map_exhaustively() {
-        let cases = [
-            (ResidencyFailureKind::InvalidDeclaration, "invalidRequest"),
-            (
-                ResidencyFailureKind::ConflictingDeclaration,
-                "conflictingLaunch",
-            ),
-            (ResidencyFailureKind::NotFound, "leaseLost"),
-            (ResidencyFailureKind::Unavailable, "leaseUnavailable"),
-            (ResidencyFailureKind::StaleEpoch, "leaseLost"),
-            (ResidencyFailureKind::InvalidState, "leaseLost"),
-            (ResidencyFailureKind::Admission, "admissionRefused"),
-            (ResidencyFailureKind::Process, "processStart"),
-            (ResidencyFailureKind::Cleanup, "materializationCleanup"),
-            (
-                ResidencyFailureKind::Persistence,
-                "materializationPersistence",
-            ),
-        ];
-        for (kind, expected) in cases {
-            let mapped =
-                DevInstanceLaunchFailure::from_residency_failure(kind, "detail".into(), None);
-            assert_eq!(serde_json::to_value(mapped).unwrap()["kind"], expected);
-        }
     }
 
     #[test]

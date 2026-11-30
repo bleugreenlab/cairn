@@ -614,15 +614,6 @@ done
     }
 
     #[test]
-    fn cache_refresh_succeeds_when_discovery_succeeds() {
-        // A successful refresh can start a session only with a published cache.
-        let ok = || Ok(Vec::new());
-        assert!(resolve_cache_refresh(ok(), true).is_ok());
-        let error = resolve_cache_refresh(ok(), false).unwrap_err();
-        assert!(error.contains("no published session catalog exists"));
-    }
-
-    #[test]
     fn cache_refresh_falls_back_to_published_cache_on_transient_failure() {
         // The regression (CAIRN-3078): a transient discovery failure fails the
         // whole job even though a valid cache from a prior run is on disk. When

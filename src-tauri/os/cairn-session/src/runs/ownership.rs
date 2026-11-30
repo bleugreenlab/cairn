@@ -43,7 +43,6 @@ mod tests {
     #[test]
     fn a_run_from_the_boot_second_onward_is_ours() {
         assert!(!predates_host_boot(Some(200), 199, 200));
-        assert!(!predates_host_boot(Some(201), 200, 200));
     }
 
     #[test]

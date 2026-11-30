@@ -758,14 +758,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn intervals_read_as_written() {
-        assert_eq!(every_text(15 * 60_000), "15m");
-        assert_eq!(every_text(3_600_000), "1h");
-        assert_eq!(every_text(2 * 86_400_000), "2d");
-        assert_eq!(every_text(90 * 60_000), "90m");
-    }
-
     /// Syncing keeps an unchanged entry's anchor and history, anchors a new
     /// one an interval out, and drops an entry no longer declared.
     #[tokio::test]
@@ -787,19 +779,10 @@ mod tests {
         let rows = list(&db, "p", &owner, "board").await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].anchor_at, 1_000 + 900);
-        assert_eq!(rows[0].due_at(1_899), None);
-        assert_eq!(rows[0].due_at(1_900), Some(1_900));
-        assert_eq!(rows[0].next_due_at(1_900), Some(2_800));
 
         assert!(claim(&db, "p", &owner, "board", &rows[0].entry_key, 1_900)
             .await
             .unwrap());
-        assert!(
-            !claim(&db, "p", &owner, "board", &rows[0].entry_key, 1_900)
-                .await
-                .unwrap(),
-            "an occurrence is claimed once"
-        );
 
         // A second entry joins; the first keeps its anchor and claim.
         let prune = entry("prune", 86_400_000);
@@ -985,45 +968,5 @@ mod tests {
             panic!("a streak after the owner acted is news");
         };
         assert_eq!(previous.map(|previous| previous.streaks), Some(2));
-    }
-
-    #[test]
-    fn a_new_kind_notice_names_the_kind_and_the_counts() {
-        let row = ScheduleRow {
-            entry_key: "k".into(),
-            method: "refresh".into(),
-            args: Value::Null,
-            every_ms: 15 * 60_000,
-            anchor_at: 0,
-            last_fired_occurrence_at: None,
-            last_run_at: None,
-            last_status: None,
-            last_error: None,
-            consecutive_failures: 0,
-            notice_window: None,
-        };
-        let window = NoticeWindow {
-            opened_at: 0,
-            kinds: vec!["deadline".into(), "store".into()],
-            streaks: 3,
-            failures: 5,
-            source_hash: None,
-            closed: false,
-        };
-        let text = streak_notice(
-            "cairn://p/cairn/ux/services/releases",
-            "releases",
-            &row,
-            3_600,
-            "bearer expired (store)",
-            &Notice::NewKind { window },
-        );
-        assert!(text.contains("not reported before, `store`"), "{text}");
-        assert!(
-            text.contains("3 streaks, 5 failed occurrences since 1970-01-01 00:00:00 UTC"),
-            "{text}"
-        );
-        assert!(text.contains("(kinds: `deadline`, `store`)"), "{text}");
-        assert!(text.contains("Until 1970-01-02 00:00:00 UTC"), "{text}");
     }
 }

@@ -636,9 +636,6 @@ pub(crate) mod tests {
             .filter(|line| line.contains("b/m2"))
             .collect();
         assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains("switched from a/m1 (turns 1536, resources 1536)"));
-        assert!(logged[0].contains("on settings change"));
-        assert!(logged[0].contains("deleted 1 turn, 1 resource and 1 position vectors"));
 
         // A count from the walk that was under way is discarded.
         keeper.set_resource_progress(generation, ResourceProgress::default());

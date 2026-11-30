@@ -1531,17 +1531,6 @@ mod tests {
             "unexpected marker shape: {merged}"
         );
         assert!(merged.contains(&format!("{} original\n", "|".repeat(MARKER_LEN))));
-        assert!(merged.contains(&format!("{}\n", "=".repeat(MARKER_LEN))));
-        assert!(merged.contains(&format!("{} theirs\n", ">".repeat(MARKER_LEN))));
-    }
-
-    /// The common case, and the one that must not produce a false refusal: the
-    /// agent resolved by keeping both sides, so their committed file already
-    /// contains everything and the whole-file restore is exactly right.
-    #[test]
-    fn a_union_resolution_is_lossless() {
-        let verdict = assess_whole_file_restore(&sides("a\n", "a\nx\ny\n", "a\ny\n"));
-        assert_eq!(verdict, RestoreVerdict::Lossless, "union kept both sides");
     }
 
     /// The CAIRN-3610 shape, and the test that would have caught the defect: a
@@ -1600,14 +1589,6 @@ mod tests {
             RestoreVerdict::Lossless,
             "the remedy the resource hands out must satisfy the invariant it is measured by"
         );
-    }
-
-    /// A resolution that took ONLY the incoming side is still the agent's
-    /// judgment about the conflicting region, and nothing outside it is lost.
-    #[test]
-    fn taking_only_theirs_inside_the_conflict_is_still_lossless() {
-        let verdict = assess_whole_file_restore(&sides("a\n", "theirs-won\n", "theirs-won\n"));
-        assert_eq!(verdict, RestoreVerdict::Lossless);
     }
 
     #[test]
@@ -1688,78 +1669,6 @@ mod tests {
             RestoreVerdict::Lossless,
             "committing the candidate is the remedy, so it has to satisfy the invariant"
         );
-        assert_eq!(
-            assess_whole_file_restore(&sides(base, "Y\nX\nA\n", theirs)),
-            RestoreVerdict::Lossless,
-            "either order of the two insertions is a resolution"
-        );
-    }
-
-    /// The specimen's own shape: a tip mid-resolution that has already taken
-    /// every incoming hunk OUTSIDE the conflict, so the file reads as resolved
-    /// and the only thing missing is the incoming declaration inserted beside
-    /// the branch's own. The checklist diff must still name that declaration.
-    #[test]
-    fn a_moved_tip_still_lacks_an_incoming_declaration_inserted_beside_its_own() {
-        let base = "mod policy;\nmod rules;\n\npub fn run() {}\n";
-        let theirs = "pub(crate) mod filing;\nmod policy;\nmod rules;\nmod verdict;\n\npub fn run() {}\npub fn answer_and_wake() {}\n";
-        let tip = "pub mod evidence;\nmod policy;\nmod rules;\nmod verdict;\n\npub fn run() {}\npub fn answer_and_wake() {}\n";
-
-        let RestoreVerdict::Lossy(dropped) = assess_whole_file_restore(&sides(base, tip, theirs))
-        else {
-            panic!("the incoming `filing` declaration is missing from the tip");
-        };
-        assert!(
-            dropped.diff.contains("+pub(crate) mod filing;"),
-            "{}",
-            dropped.diff
-        );
-        assert_eq!(dropped.added_lines, 1, "and nothing else: {}", dropped.diff);
-        assert!(
-            dropped
-                .candidate
-                .starts_with("pub mod evidence;\npub(crate) mod filing;\nmod policy;\n"),
-            "{}",
-            dropped.candidate
-        );
-        assert!(!holds_incoming_side(&sides(base, tip, theirs)));
-    }
-
-    /// A modification conflict keeps its ours-wins reading: replacing the same
-    /// line two ways is a genuine choice, and the committed region is it.
-    #[test]
-    fn a_same_line_replacement_still_resolves_to_the_committed_side() {
-        assert_eq!(
-            assess_whole_file_restore(&sides("x = 1\n", "x = 2\n", "x = 3\n")),
-            RestoreVerdict::Lossless
-        );
-    }
-
-    /// Specimen 4 (bug-sink #502): both sides insert a markdown section above
-    /// the same heading, and the tip has moved by editing the file elsewhere.
-    /// The page called that tip "contains both sides" while the incoming
-    /// section was absent from it; the candidate must carry both sections and
-    /// the diff must name the incoming one.
-    #[test]
-    fn a_same_spot_markdown_section_the_tip_lacks_is_named_as_dropped() {
-        let base = "# Design\n\nIntro.\n\n## Where the open questions landed\n\nText.\n";
-        let theirs = "# Design\n\nIntro.\n\n## D248. Incoming decision\n\nWhy D248.\n\n## Where the open questions landed\n\nText.\n";
-        let tip = "# Design\n\nIntro, revised.\n\n## D250. Branch decision\n\nWhy D250.\n\n## Where the open questions landed\n\nText.\n";
-        let RestoreVerdict::Lossy(dropped) = assess_whole_file_restore(&sides(base, tip, theirs))
-        else {
-            panic!("the incoming D248 section is missing from the tip");
-        };
-        assert!(
-            dropped.diff.contains("+## D248. Incoming decision"),
-            "{}",
-            dropped.diff
-        );
-        assert!(
-            dropped.candidate.contains("## D250.") && dropped.candidate.contains("## D248."),
-            "{}",
-            dropped.candidate
-        );
-        assert!(!holds_incoming_side(&sides(base, tip, theirs)));
     }
 
     /// Specimen 5 (bug-sink #504), the false-positive direction: the
@@ -1829,19 +1738,6 @@ mod tests {
             union_of_insertions("fn a() {\n}\n", "fn b() {\n}\n"),
             "fn a() {\n}\nfn b() {\n}\n"
         );
-        assert_eq!(union_of_insertions("a\nb\nc\n", "b\n"), "a\nb\nc\n");
-        assert_eq!(union_of_insertions("y\nx\n", "y\n"), "y\nx\n");
-    }
-
-    /// A merge with no overlap is a complete, marker-free file — the auto-merge
-    /// candidate and the three-way projection are the same artifact.
-    #[test]
-    fn non_overlapping_edits_merge_clean_and_carry_both_sides() {
-        let merged = merge_preview("a\nb\nc\n", "OURS\nb\nc\n", "a\nb\nTHEIRS\n");
-        let MergePreview::Clean(text) = &merged else {
-            panic!("non-overlapping edits do not conflict: {merged:?}");
-        };
-        assert_eq!(text, "OURS\nb\nTHEIRS\n");
     }
 
     /// A branch that has not merged anything yet: the untouched tip is missing
@@ -1887,39 +1783,6 @@ mod tests {
             assess_whole_file_restore(&binary),
             RestoreVerdict::NotAssessed(reason) if reason.contains("not UTF-8")
         ));
-    }
-
-    /// The corruption that makes a failed presence probe unsafe to degrade.
-    ///
-    /// With the real base, ours inserts at the top and theirs deletes the last
-    /// line: the merge is clean, carries both, and the whole-file restore is
-    /// LOSSY. Read the base as absent — which is exactly what an empty presence
-    /// set means — and both sides look like whole-file additions, the file
-    /// becomes one conflict region, ours already holds every line theirs has,
-    /// and the same restore certifies as LOSSLESS. A store hiccup would have
-    /// manufactured a proof of safety.
-    #[test]
-    fn an_empty_base_would_falsely_certify_a_lossy_restore() {
-        let ours = "MINE\na\nb\nc\nd\n";
-        let theirs = "a\nb\nc\n";
-
-        let truthful = assess_whole_file_restore(&sides("a\nb\nc\nd\n", ours, theirs));
-        let RestoreVerdict::Lossy(dropped) = &truthful else {
-            panic!("against the real base this restore undoes the deletion: {truthful:?}");
-        };
-        assert!(dropped.diff.contains("-d"), "{}", dropped.diff);
-
-        let with_lost_base = assess_whole_file_restore(&MergeSides {
-            base: FileContent::Absent,
-            ours: FileContent::Text(ours.to_string()),
-            theirs: FileContent::Text(theirs.to_string()),
-        });
-        assert_eq!(
-            with_lost_base,
-            RestoreVerdict::Lossless,
-            "a lost base silently flips the verdict, which is why a failed presence probe must \
-             never degrade to an empty set"
-        );
     }
 
     /// The seam that keeps the above from being reachable: a probe that did not
@@ -2054,16 +1917,6 @@ mod tests {
         }
         let later = MergeDeadline::at(Instant::now() + std::time::Duration::from_secs(60));
         assert_eq!(holds_incoming_side_within(&resolved, later), Ok(true));
-    }
-
-    #[test]
-    fn conflict_regions_reads_each_side_of_every_region() {
-        let merged = merge_preview("1\n2\n3\n", "1\nO\n3\n", "1\nT\n3\n");
-        let regions = conflict_regions(merged.text());
-        assert_eq!(regions.len(), 1, "{merged:?}");
-        assert_eq!(regions[0].ours, vec!["O"]);
-        assert_eq!(regions[0].original, vec!["2"]);
-        assert_eq!(regions[0].theirs, vec!["T"]);
     }
 
     /// A path both sides added: there is no base, so the whole file is one

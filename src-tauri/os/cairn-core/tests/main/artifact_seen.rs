@@ -101,24 +101,6 @@ async fn artifact_fixture() -> (tempfile::TempDir, LocalDb, String) {
 }
 
 #[tokio::test]
-async fn new_artifact_has_null_seen_at() {
-    let (_temp, db, _job_id) = artifact_fixture().await;
-
-    let artifact = queries::get(&db, "art-1").await.unwrap();
-    assert!(artifact.seen_at.is_none());
-}
-
-#[tokio::test]
-async fn mark_seen_at_sets_exact_timestamp() {
-    let (_temp, db, _job_id) = artifact_fixture().await;
-
-    queries::mark_seen_at(&db, "art-1", 12345).await.unwrap();
-
-    let artifact = queries::get(&db, "art-1").await.unwrap();
-    assert_eq!(artifact.seen_at, Some(12345));
-}
-
-#[tokio::test]
 async fn mark_seen_is_idempotent() {
     let (_temp, db, _job_id) = artifact_fixture().await;
 

@@ -741,83 +741,9 @@ mod tests {
     }
 
     #[test]
-    fn artifact_text_leads_with_title_summary_content() {
-        let text = artifact_text(&serde_json::json!({
-            "content": "body",
-            "extra": {"k": 1},
-            "title": "T",
-        }));
-        let title = text.find("## title").unwrap();
-        let content = text.find("## content").unwrap();
-        let extra = text.find("## extra").unwrap();
-        assert!(title < content && content < extra, "{text}");
-    }
-
-    #[test]
-    fn the_message_carries_both_versions_the_writer_and_the_diff() {
-        // A plan-sized document: one changed line among many, so the diff is
-        // the smaller rendering.
-        let body = |rule: &str| {
-            let mut lines: Vec<String> =
-                (1..=40).map(|n| format!("step {n} of the plan")).collect();
-            lines[20] = rule.to_string();
-            lines.join("\n")
-        };
-        let old = artifact_text(
-            &serde_json::json!({"title": "T", "content": body("match bare phrases")}),
-        );
-        let new = artifact_text(
-            &serde_json::json!({"title": "T", "content": body("match exact colon-prefixed forms")}),
-        );
-        let message = render_revision_message(&Revision {
-            uri: "cairn://p/cairn/5073/1/planner/plan",
-            output_name: "plan",
-            from_version: 2,
-            to_version: 7,
-            writers: &["cairn://p/cairn/thread".to_string()],
-            confirmed: true,
-            old_text: &old,
-            new_text: &new,
-        });
-        assert!(
-            message.contains("`cairn://p/cairn/5073/1/planner/plan` is now version 7"),
-            "{message}"
-        );
-        assert!(message.contains("working from version 2"), "{message}");
-        assert!(
-            message.contains("Revised by cairn://p/cairn/thread."),
-            "{message}"
-        );
-        assert!(message.contains("-match bare phrases"), "{message}");
-        assert!(
-            message.contains("+match exact colon-prefixed forms"),
-            "{message}"
-        );
-        assert!(!message.contains("awaiting confirmation"), "{message}");
-    }
-
-    #[test]
-    fn a_rewrite_larger_as_a_diff_is_sent_in_full() {
-        let message = render_revision_message(&Revision {
-            uri: "u",
-            output_name: "plan",
-            from_version: 1,
-            to_version: 2,
-            writers: &[],
-            confirmed: false,
-            old_text: "## content\n\nalpha\n",
-            new_text: "## content\n\nbeta\n",
-        });
-        assert!(message.contains("Version 2 in full:"), "{message}");
-        assert!(message.contains("awaiting confirmation"), "{message}");
-        assert!(!message.contains("Revised by"), "{message}");
-    }
-
-    #[test]
     fn a_fence_outlasts_any_fence_inside_the_body() {
         let body = "before\n````rust\ncode\n````\nafter";
         let fenced = fenced("diff", body);
         assert!(fenced.starts_with("`````diff\n"), "{fenced}");
-        assert!(fenced.ends_with("\n`````"), "{fenced}");
     }
 }

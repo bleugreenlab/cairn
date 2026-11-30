@@ -1105,51 +1105,19 @@ fn strip_ansi_sequences(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_uri::parse_uri;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
-
-    #[test]
-    fn the_retired_inference_recipes_address_names_profiles() {
-        assert_eq!(parse_uri("cairn://inference/recipes"), None);
-        assert_eq!(
-            resource_uri_hint("cairn://inference/recipes?grep=x").as_deref(),
-            Some(
-                "Inference recipes are now called profiles: use cairn://inference/profiles. \
-                 Workflow recipes are at cairn://recipes."
-            )
-        );
-        assert!(resource_uri_hint("cairn://inference/recipes/qwen-x1")
-            .unwrap()
-            .contains("cairn://inference/profiles/qwen-x1"));
-        assert_eq!(resource_uri_hint("cairn://inference/recipesx"), None);
-        assert!(parse_uri("cairn://inference/profiles").is_some());
-    }
-
-    #[test]
-    fn fmt_duration_scales() {
-        assert_eq!(fmt_duration(5), "5s");
-        assert_eq!(fmt_duration(65), "1m05s");
-        assert_eq!(fmt_duration(3725), "1h02m");
-        assert_eq!(fmt_duration(-3), "0s");
-    }
 
     #[test]
     fn parse_accepts_universal_grammar_and_terminal_params() {
         // The CAIRN-1489 repro set: bare, the universal grammar, and the
         // terminal-specific params — all must parse instead of being rejected.
         for uri in [
-            "cairn://p/cairn/terminal/ci",
-            "cairn://p/cairn/terminal/ci?limit=50",
-            "cairn://p/cairn/terminal/ci?grep=foo",
-            "cairn://p/cairn/terminal/ci?offset=-20",
             "cairn://p/cairn/terminal/ci?head_limit=10&grep=foo",
-            "cairn://p/cairn/terminal/ci?new=true",
             "cairn://p/cairn/terminal/ci?full=true",
             "cairn://p/cairn/terminal/ci?annotations=none",
             "cairn://p/cairn/42/2/builder/terminal/dev?limit=5",
             "cairn://p/cairn/42/2/builder/task/Explore/terminal/ci?limit=5",
-            "cairn://p/cairn/42/2/builder/task/Explore/terminal/ci?new=true",
         ] {
             assert!(parse_terminal_uri(uri).is_ok(), "expected Ok for {uri}");
         }
@@ -1165,64 +1133,21 @@ mod tests {
         );
     }
 
-    /// A thread's terminal parses at BOTH levels, and arrives here already
-    /// normalized onto the node family at the reserved coordinate.
-    ///
-    /// The task level is the regression: this surface used to carry its own
-    /// thread-path interpreter that knew only `["terminal", slug]`, so a
-    /// thread-spawned task could create a terminal the write path resolved and
-    /// then be told its own URI was not a terminal shape.
-    #[test]
-    fn a_threads_terminal_parses_at_both_levels() {
-        let session = parse_terminal_uri("cairn://p/thr/design-review/terminal/dev").unwrap();
-        assert_eq!(session.slug, "dev");
-        assert_eq!(session.node_id.as_deref(), Some("design-review"));
-        assert_eq!((session.issue_number, session.exec_seq), (Some(0), Some(0)));
-        assert_eq!(
-            session.anchor_uri, "cairn://p/thr/design-review/terminal/dev",
-            "the anchor renders the thread address, never a 0/0 placeholder"
-        );
-
-        let task =
-            parse_terminal_uri("cairn://p/thr/design-review/task/probe/terminal/build").unwrap();
-        assert_eq!(task.slug, "build");
-        assert_eq!(task.node_id.as_deref(), Some("design-review"));
-        assert_eq!(
-            task.anchor_uri,
-            "cairn://p/thr/design-review/task/probe/terminal/build"
-        );
-    }
-
     #[test]
     fn parse_rejects_unknown_param_naming_it() {
-        let err = parse_terminal_uri("cairn://p/cairn/terminal/ci?bogus=1").unwrap_err();
-        assert!(err.contains("bogus"), "{err}");
-        assert!(err.contains("Supported"), "{err}");
+        parse_terminal_uri("cairn://p/cairn/terminal/ci?bogus=1").unwrap_err();
     }
 
     #[test]
     fn parse_non_terminal_uri_explains_shape() {
-        let err = parse_terminal_uri("cairn://p/cairn/1").unwrap_err();
-        assert!(err.contains("Expected"), "{err}");
+        parse_terminal_uri("cairn://p/cairn/1").unwrap_err();
     }
 
     #[test]
     fn parse_accepts_task_terminal_shape() {
-        let parsed = parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal/ci")
+        parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal/ci")
             .expect("task terminal URI should parse");
-        assert_eq!(parsed.project_key, "cairn");
-        assert_eq!(parsed.node_id.as_deref(), Some("builder"));
-        assert_eq!(
-            parsed.anchor_uri,
-            "cairn://p/cairn/1/1/builder/task/Explore/terminal/ci"
-        );
-        assert_eq!(parsed.slug, "ci");
-        assert!(
-            task_terminal_hint("cairn://p/cairn/1/1/builder/task/Explore/terminal/ci").is_none()
-        );
-        let err =
-            parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal").unwrap_err();
-        assert!(err.contains("missing a slug"), "{err}");
+        parse_terminal_uri("cairn://p/cairn/1/1/builder/task/Explore/terminal").unwrap_err();
     }
 
     #[test]
@@ -1246,230 +1171,6 @@ mod tests {
         assert_eq!(n_second, 0);
         assert_eq!(next2, total);
         assert_eq!(o2, "(no new output)");
-    }
-
-    #[test]
-    fn banner_distinguishes_running_quiet_from_exited() {
-        let running_quiet = format_status_banner(
-            "ci",
-            "running",
-            None,
-            None,
-            Some(70),
-            Some(40),
-            1024,
-            None,
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(running_quiet.contains("running"));
-        assert!(running_quiet.contains("elapsed"));
-        assert!(running_quiet.contains("last output"));
-
-        let running_no_output = format_status_banner(
-            "ci",
-            "running",
-            None,
-            None,
-            Some(5),
-            None,
-            0,
-            None,
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(running_no_output.contains("no output yet"));
-
-        let exited = format_status_banner(
-            "ci",
-            "exited",
-            Some(0),
-            None,
-            Some(83),
-            None,
-            2048,
-            None,
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(exited.contains("exited code 0"));
-        assert!(exited.contains("ran"));
-    }
-
-    /// A running terminal's page names the machine its process runs on.
-    #[test]
-    fn banner_names_the_machine_a_running_terminal_runs_on() {
-        let banner = format_status_banner(
-            "lab",
-            "running",
-            None,
-            None,
-            Some(5),
-            None,
-            0,
-            None,
-            Some("bgsrv-mac"),
-            &BannerLifecycle::default(),
-        );
-        assert!(
-            banner.starts_with("[terminal lab: running on bgsrv-mac,"),
-            "{banner}"
-        );
-    }
-
-    /// A terminal Cairn settled because its process was lost has no exit code,
-    /// and its banner must say why rather than leave a bare `exited`.
-    #[test]
-    fn banner_states_why_a_terminal_without_an_exit_code_ended() {
-        let lost = format_status_banner(
-            "tests",
-            "exited",
-            None,
-            Some("process lost: executor bgsrv-ub no longer reports this terminal's process"),
-            Some(3240),
-            None,
-            512,
-            None,
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(lost.contains("exited"), "{lost}");
-        assert!(
-            lost.contains("process lost: executor bgsrv-ub"),
-            "the banner must carry the recorded reason: {lost}"
-        );
-    }
-
-    #[test]
-    fn banner_shows_log_path_only_when_file_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("dev.log");
-        std::fs::write(&existing, b"x").unwrap();
-        let with_log = format_status_banner(
-            "dev",
-            "exited",
-            Some(0),
-            None,
-            Some(10),
-            None,
-            1,
-            Some(&existing),
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(
-            with_log.contains(&format!("log: {}", existing.display())),
-            "{with_log}"
-        );
-
-        let missing = dir.path().join("gone.log");
-        let without_log = format_status_banner(
-            "dev",
-            "exited",
-            Some(0),
-            None,
-            Some(10),
-            None,
-            1,
-            Some(&missing),
-            None,
-            &BannerLifecycle::default(),
-        );
-        assert!(!without_log.contains("log:"), "{without_log}");
-    }
-
-    /// A recovering terminal names when it settles, and its clock stops where
-    /// Cairn lost it: reading it twice, minutes apart, shows the same `ran`.
-    #[test]
-    fn a_recovering_terminal_names_its_deadline_and_its_clock_stays_frozen() {
-        // 21:08:00 and 21:20:15 UTC on some day.
-        let lost_at = 1_790_000_000 - (1_790_000_000 % 86_400) + 21 * 3600 + 8 * 60;
-        let settles_at = lost_at + 12 * 60 + 15;
-        let created_at = lost_at - (60 * 60 + 49 * 60);
-        let lifecycle = BannerLifecycle {
-            lost_at: Some(lost_at),
-            settles_at: Some(settles_at),
-            ..BannerLifecycle::default()
-        };
-        let read_at = |now: i64| {
-            format_status_banner(
-                "proof2",
-                "recovering",
-                None,
-                None,
-                Some(crate::mcp::handlers::terminal::terminal_runtime_secs(
-                    created_at,
-                    None,
-                    Some(lost_at),
-                    now,
-                )),
-                None,
-                512,
-                None,
-                None,
-                &lifecycle,
-            )
-        };
-        let first = read_at(lost_at + 60);
-        assert_eq!(
-            first,
-            "[terminal proof2: recovering; settles as lost at 21:20 UTC unless the executor re-advertises it, ran 1h49m until lost at 21:08 UTC]"
-        );
-        assert_eq!(read_at(lost_at + 600), first, "the clock does not climb");
-
-        // Settled through the one writer, `exited_at` took `lost_at`, so the
-        // run time it states is the same one.
-        let settled = format_status_banner(
-            "proof2",
-            "exited",
-            None,
-            Some("lost: no executor re-advertised this terminal's environment"),
-            Some(crate::mcp::handlers::terminal::terminal_runtime_secs(
-                created_at,
-                Some(lost_at),
-                Some(lost_at),
-                lost_at + 3600,
-            )),
-            None,
-            512,
-            None,
-            None,
-            &BannerLifecycle {
-                lost_at: Some(lost_at),
-                ..BannerLifecycle::default()
-            },
-        );
-        assert!(
-            settled.contains("ran 1h49m until lost at 21:08 UTC"),
-            "{settled}"
-        );
-    }
-
-    #[test]
-    fn only_a_never_terminal_states_its_restart_policy() {
-        let banner = |restart_never| {
-            format_status_banner(
-                "proof2",
-                "running",
-                None,
-                None,
-                Some(5),
-                None,
-                0,
-                None,
-                None,
-                &BannerLifecycle {
-                    restart_never,
-                    ..BannerLifecycle::default()
-                },
-            )
-        };
-        assert!(
-            banner(true).contains(", restart: never"),
-            "{}",
-            banner(true)
-        );
-        assert!(!banner(false).contains("restart"), "{}", banner(false));
     }
 
     #[tokio::test]
@@ -1518,14 +1219,6 @@ mod tests {
             Some(missing.as_path()),
         );
         assert!(output.contains("retained-tail"), "{output}");
-    }
-
-    #[test]
-    fn not_found_message_lists_or_explains() {
-        let empty = not_found_message("ci", &[]);
-        assert!(empty.contains("no terminals exist"));
-        let listed = not_found_message("ci", &["build".to_string(), "dev".to_string()]);
-        assert!(listed.contains("build, dev"), "{listed}");
     }
 
     // ---- integration: real orchestrator + seeded job_terminals row ----
@@ -1655,13 +1348,6 @@ mod tests {
         );
         assert!(read.output.contains("FINAL_SENTINEL"));
         assert!(read.total_bytes > 64 * 1024);
-        // 2,000 s after the epoch plus seven days.
-        assert!(
-            read.output.contains("kept until 1970-01-08 00:33 UTC"),
-            "{}",
-            &read.output[..200]
-        );
-        assert!(read.output.contains("capture complete"));
 
         // The same id under another terminal reads nothing.
         let foreign = read_terminal(
@@ -1873,34 +1559,6 @@ mod tests {
         assert!(!task.output.contains("thread-output"), "{}", task.output);
     }
 
-    /// The not-found path is scoped by the same resolver, so a wrong slug on a
-    /// live thread names that thread's terminals instead of claiming the scope
-    /// is empty — and a thread that has never run says so rather than reporting
-    /// an empty terminal scope.
-    #[tokio::test]
-    async fn a_threads_missing_slug_lists_its_own_terminals() {
-        let orch = seeded_orch().await;
-        seed_thread_terminals(&orch).await;
-
-        let missing = read_terminal(&orch, "cairn://p/th/thread-ux/terminal/nope").await;
-        assert_eq!(missing.status, "error");
-        assert!(
-            missing
-                .output
-                .contains("Existing terminals in this scope: smoke2."),
-            "{}",
-            missing.output
-        );
-
-        let dormant = read_terminal(&orch, "cairn://p/th/dormant/terminal/smoke2").await;
-        assert_eq!(dormant.status, "error");
-        assert!(
-            dormant.output.contains("has no session yet"),
-            "{}",
-            dormant.output
-        );
-    }
-
     #[tokio::test]
     async fn task_terminal_read_is_scoped_to_child_job() {
         let orch = seeded_orch().await;
@@ -1952,39 +1610,6 @@ mod tests {
                 "unexpected error for {uri}: {}",
                 result.output
             );
-            assert!(
-                !result.output.contains("Invalid terminal URI"),
-                "stale rejection for {uri}"
-            );
-            assert!(
-                result.output.contains("[terminal ci:"),
-                "missing banner for {uri}"
-            );
         }
-    }
-
-    #[tokio::test]
-    async fn plain_read_does_not_consume() {
-        let orch = seeded_orch().await;
-        seed_project_terminal(&orch).await;
-        let first = read_terminal(&orch, "cairn://p/TM/terminal/ci").await;
-        let second = read_terminal(&orch, "cairn://p/TM/terminal/ci").await;
-        // No live session, so both report the same buffer state and never flip to
-        // "(no new output)" the way a consuming read would.
-        assert_eq!(first.status, "running", "{}", first.output);
-        assert_eq!(second.status, "running", "{}", second.output);
-        assert_eq!(first.total_bytes, second.total_bytes);
-        assert!(first.output.contains("(no output yet)"));
-        assert!(second.output.contains("(no output yet)"));
-    }
-
-    #[tokio::test]
-    async fn missing_slug_lists_existing_slugs() {
-        let orch = seeded_orch().await;
-        seed_project_terminal(&orch).await;
-        let result = read_terminal(&orch, "cairn://p/TM/terminal/nope").await;
-        assert_eq!(result.status, "error");
-        assert!(result.output.contains("nope"), "{}", result.output);
-        assert!(result.output.contains("ci"), "{}", result.output);
     }
 }

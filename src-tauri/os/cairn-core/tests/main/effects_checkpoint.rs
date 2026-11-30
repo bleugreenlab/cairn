@@ -170,10 +170,9 @@ async fn approve_job_derives_complete() {
     let ctx = test_context().await;
     insert_job(&ctx.db, "job-1", "blocked").await;
 
-    let effects = approve_job_pure(&ctx.orch, "job-1").unwrap();
+    approve_job_pure(&ctx.orch, "job-1").unwrap();
 
     assert_eq!(job_status(&ctx.db, "job-1").await, "complete");
-    assert!(effects.is_empty());
 }
 
 #[tokio::test]

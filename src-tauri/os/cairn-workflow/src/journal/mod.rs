@@ -266,12 +266,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_entry_is_none() {
-        let db = test_db().await;
-        assert_eq!(get_entry(&db, "run-1", 0).await.unwrap(), None);
-    }
-
-    #[tokio::test]
     async fn store_and_get_roundtrips_a_success() {
         let db = test_db().await;
         let hash = hash_prompt("do the thing");

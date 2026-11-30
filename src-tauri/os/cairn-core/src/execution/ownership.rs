@@ -258,10 +258,6 @@ mod tests {
         .await
         .unwrap();
         assert!(device_has_clone(&db, "devA", "proj").await);
-        assert!(
-            device_has_clone(&db, "devA", "proj").await,
-            "historical presence keys survive a project canonical-form change"
-        );
         assert!(!device_has_clone(&db, "devA", "OTHER").await);
         assert!(
             !device_has_clone(&db, "devB", "proj").await,

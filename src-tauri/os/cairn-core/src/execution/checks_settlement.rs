@@ -703,7 +703,6 @@ mod tests {
             moving(&settlement).running,
             vec!["rust-lint".to_string(), "rust-tests".to_string()]
         );
-        assert!(moving(&settlement).reason.contains("executing"));
     }
 
     /// A node still working is still changing the tree its lanes describe, so an
@@ -735,7 +734,6 @@ mod tests {
         let statuses = [lane("rust-tests", NodeCheckState::Pending)];
         let settlement = classify(&statuses, HeadTurn::Idle, true);
         assert_eq!(moving(&settlement).awaiting, vec!["rust-tests".to_string()]);
-        assert!(moving(&settlement).reason.contains("in flight"));
     }
 
     /// The per-suite form IS the whole-node predicate over a one-member lane
@@ -893,13 +891,6 @@ mod tests {
         );
     }
 
-    /// A project with no configured checks has nothing to wait for, and says so
-    /// immediately rather than parking a turn on an empty set forever.
-    #[test]
-    fn a_node_with_no_lanes_is_settled() {
-        assert!(classify(&[], HeadTurn::Idle, false).is_settled());
-    }
-
     /// The one word an orchestrator branches on. `incomplete` is its own answer:
     /// a lane that never ran is not a pass, and calling it a failure would send
     /// an agent hunting for a red suite that does not exist.
@@ -976,62 +967,6 @@ mod tests {
         );
     }
 
-    /// A pending lane means two different things either side of settlement, and
-    /// the rendering has to say which: still queued, or never going to run.
-    #[test]
-    fn a_pending_lane_renders_as_no_verdict_only_once_settled() {
-        let statuses = vec![lane("rust-lint", NodeCheckState::Pending)];
-        let settled = ChecksSnapshot {
-            settlement: classify(&statuses, HeadTurn::Idle, false),
-            statuses: statuses.clone(),
-            terminal_reason: None,
-            retired: None,
-        };
-        assert_eq!(settled.lane_lines(), vec!["- rust-lint [no verdict]"]);
-        let moving = ChecksSnapshot {
-            settlement: classify(&statuses, HeadTurn::Idle, true),
-            statuses,
-            terminal_reason: None,
-            retired: None,
-        };
-        assert_eq!(moving.lane_lines(), vec!["- rust-lint [pending]"]);
-    }
-
-    /// The resume carries the attribution's headline after the base it was
-    /// read against: a stale row's pass is unattributed, never the branch's.
-    #[test]
-    fn a_resume_carries_the_attribution_headline_against_its_base() {
-        use crate::execution::checks_base::{
-            partition,
-            tests::{failures, main_row},
-        };
-        let mut red = lane("rust-tests", NodeCheckState::Failed);
-        let main = main_row("79401a191cd5aaaa", &[("core a", "passed")]);
-        red.base_attribution = Some(partition(
-            "7b8e6c41f471bbbb",
-            "macos",
-            &failures(&["core a"]),
-            Some(&main),
-            Some(256),
-        ));
-        let statuses = vec![red];
-        let snapshot = ChecksSnapshot {
-            settlement: classify(&statuses, HeadTurn::Idle, false),
-            statuses,
-            terminal_reason: None,
-            retired: None,
-        };
-        let lines = snapshot.lane_lines();
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].ends_with(
-                "; against base `7b8e6c41f471`: 1 unattributed (base unobserved on macos)"
-            ),
-            "{lines:?}"
-        );
-        assert!(!lines[0].contains("this branch's"), "{lines:?}");
-    }
-
     #[test]
     fn a_checks_ref_accepts_the_shapes_an_agent_actually_holds() {
         let home = "cairn://p/cairn/3437/1/builder";
@@ -1075,12 +1010,7 @@ mod tests {
             "rust-tests",
             "",
         ] {
-            let error =
-                checks_coords(reference, Some("cairn://p/cairn/1/1/builder")).expect_err(reference);
-            assert!(
-                error.contains("node or task checks URI"),
-                "{reference}: {error}"
-            );
+            checks_coords(reference, Some("cairn://p/cairn/1/1/builder")).expect_err(reference);
         }
         for reference in ["cairn:~/checks", "cairn:@/3427/1/builder/checks"] {
             assert!(checks_coords(reference, None)

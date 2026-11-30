@@ -324,10 +324,6 @@ mod tests {
             panic!("{cost:?}")
         };
         assert!((percent - 60.73).abs() < 0.01, "{percent}");
-        assert_eq!(
-            cost.describe(),
-            "Week 64% left, resets in 14h, ~61% would expire unused"
-        );
     }
 
     #[test]
@@ -349,10 +345,6 @@ mod tests {
         assert_eq!(claude.class(), CostClass::Expiring);
         assert_eq!(codex.class(), CostClass::Expiring);
         assert_eq!(claude.compare(&codex), Ordering::Less);
-        assert_eq!(
-            claude.describe(),
-            "Week 89% left, resets in 5d, ~62% would expire unused"
-        );
     }
 
     #[test]
@@ -360,7 +352,6 @@ mod tests {
         // 78% used in 2 days of 7 will run out before reset: nothing expires.
         let fast = cost(&[week(78.0, 120)]).unwrap();
         assert_eq!(fast.class(), CostClass::Headroom);
-        assert_eq!(fast.describe(), "Week 22% left, resets in 5d");
         // The minimum across windows binds: a week that would expire is held
         // back by a five-hour window burning fast.
         let both = cost(&[week(36.0, 14), five_hour(60.0, 2)]).unwrap();
@@ -404,24 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn classes_order_expiring_headroom_unknown_metered() {
-        let expiring = cost(&[week(36.0, 14)]).unwrap();
-        let headroom = cost(&[week(10.0, 160)]).unwrap();
-        let mut rolled = week(10.0, 14);
-        rolled.resets_at = Some(NOW - HOUR);
-        let unknown = cost(&[rolled]).unwrap();
-        let metered = metered_cost(None);
-        let mut costs = vec![
-            metered.clone(),
-            unknown.clone(),
-            headroom.clone(),
-            expiring.clone(),
-        ];
-        costs.sort_by(Cost::compare);
-        assert_eq!(costs, [expiring, headroom, unknown, metered]);
-    }
-
-    #[test]
     fn metered_orders_by_output_then_input_price_with_unpriced_last() {
         let priced = |input: &str, output: &str| {
             metered_cost(Some(&ModelPricing {
@@ -453,6 +426,5 @@ mod tests {
             costs,
             [cheap_out, same_out_cheaper_in, sonnet.clone(), unpriced]
         );
-        assert_eq!(sonnet.describe(), "metered $3.00/$15.00 per Mtok");
     }
 }

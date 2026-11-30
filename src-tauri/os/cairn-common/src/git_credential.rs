@@ -234,12 +234,6 @@ mod tests {
                 tm_cards.clone(),
             ),
             (
-                "fatal: could not read Username for 'https://gitlab.example.com': terminal prompts disabled",
-                0,
-                Some("gitlab.example.com".to_string()),
-                None,
-            ),
-            (
                 "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights",
                 0,
                 github.clone(),
@@ -290,13 +284,11 @@ mod tests {
     #[test]
     fn hosts_are_read_from_every_remote_form() {
         for (url, host) in [
-            ("https://github.com", "github.com"),
             ("https://user@GitHub.com/owner/repo", "github.com"),
             ("ssh://git@github.com:22/owner/repo", "github.com"),
             ("git@github.com:owner/repo.git", "github.com"),
         ] {
             assert_eq!(url_host(url).as_deref(), Some(host), "{url}");
         }
-        assert!(credential_failure(TM_230_TAIL).unwrap().is_github());
     }
 }

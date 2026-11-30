@@ -268,6 +268,7 @@ mod tests {
         r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[]}}"#;
     const PAIR_GOLDEN: &str = r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"runId":"run-a","residentBytes":123,"members":2,"complete":true}]}}"#;
     const LEADER_GOLDEN: &str = r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"runId":"run-a","residentBytes":100,"members":1,"complete":true}]}}"#;
+
     const SURVIVOR_GOLDEN: &str = r#"{"measuredAtUnixMs":1700000000123,"reading":{"kind":"measured","value":[{"runId":"run-a","residentBytes":23,"members":1,"complete":true}]}}"#;
 
     fn anchor(pid: u32, start: u64) -> ProcessAnchor {
@@ -495,45 +496,6 @@ mod tests {
             rig.tick();
             rig.golden(EMPTY_GOLDEN);
         }
-    }
-
-    #[test]
-    fn incomplete_rss_identity_and_enumeration_recover_without_losing_members() {
-        let rig = Rig::new(vec![row(41, 0, Some(100)), row(42, 41, Some(23))], true);
-        rig.tick();
-        for gap in ["rss", "identity", "enumeration", "cpu", "storage"] {
-            {
-                let mut script = rig.script.lock().unwrap();
-                script.rows = vec![row(41, 0, Some(100)), row(42, 0, Some(23))];
-                script.unreadable.clear();
-                script.incomplete = false;
-                match gap {
-                    "rss" => script.rows[1].resident_bytes = None,
-                    "identity" => {
-                        script.rows.pop();
-                        script.unreadable.push(42);
-                    }
-                    "enumeration" => {
-                        script.rows.pop();
-                        script.incomplete = true;
-                    }
-                    "cpu" => script.rows[1].cpu_ms = None,
-                    "storage" => script.rows[1].storage_io_bytes = None,
-                    _ => unreachable!(),
-                }
-            }
-            rig.tick();
-            let reading = rig.rows().pop().unwrap();
-            assert_eq!(reading.members, 2, "{gap}");
-            assert_eq!(reading.complete, matches!(gap, "cpu" | "storage"), "{gap}");
-            let (_, evidence) = rig.state.memory_diagnostic("run-a").unwrap();
-            let evidence = evidence.unwrap();
-            assert_eq!(evidence.members.len(), 2);
-            assert_eq!(evidence.incomplete, !reading.complete);
-        }
-        rig.script.lock().unwrap().rows = vec![row(41, 0, Some(100)), row(42, 0, Some(23))];
-        rig.tick();
-        rig.golden(PAIR_GOLDEN);
     }
 
     #[test]

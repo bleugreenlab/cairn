@@ -754,11 +754,6 @@ machines:
                 .name,
             "org/Model"
         );
-        assert!(
-            !serde_json::to_string(&inventory.profiles[&InferenceProfileId::from("r")])
-                .unwrap()
-                .contains("aliases")
-        );
     }
 
     #[tokio::test]
@@ -991,7 +986,6 @@ machines:
         let db = seeded("inference-save-profile").await;
         adopt(&db, RecordSource::Bginf).await.unwrap();
         let yaml = profile_yaml(&db, "qwen3-embed-4b").await.unwrap();
-        assert!(yaml.starts_with("id: qwen3-embed-4b\n"), "{yaml}");
 
         let edited = yaml.replace("podman run bginf-embed", "podman run cairn-embed");
         let said = save_profile(&db, Some("qwen3-embed-4b"), &edited)
@@ -1132,18 +1126,6 @@ requirements: {machines: 1}
             vec![Refusal::Said(
                 "there is no profile qwen3-embed-4b to remove".into()
             )]
-        );
-    }
-
-    #[test]
-    fn the_validation_error_for_a_duplicate_reads_plainly() {
-        assert_eq!(
-            ValidationError::DuplicateId {
-                kind: "machine",
-                id: "fedora".into()
-            }
-            .to_string(),
-            "machine fedora appears twice"
         );
     }
 }

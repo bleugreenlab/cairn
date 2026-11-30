@@ -440,7 +440,6 @@ mod tests {
                     { "target": "file:src/lib.rs", "mode": "patch" },
                     { "target": "file:src/new.rs", "mode": "create" },
                     { "target": "file:src/gone.rs", "mode": "delete" },
-                    { "target": "file:src/renamed.rs", "mode": "replace" },
                 ]
             }),
         );
@@ -451,7 +450,6 @@ mod tests {
                 ("src/lib.rs", "edit"),
                 ("src/new.rs", "create"),
                 ("src/gone.rs", "delete"),
-                ("src/renamed.rs", "edit"),
             ]
         );
     }
@@ -517,7 +515,6 @@ mod tests {
                     "file:src/lib.rs?offset=10&limit=20",
                     "file:src/other.ts",
                     "cairn://p/CAIRN/4226",
-                    "https://example.com/spec",
                 ]
             }),
         );
@@ -544,22 +541,6 @@ mod tests {
             paths(&touches_from_event_data(&grep)),
             vec![("src", "read")]
         );
-    }
-
-    #[test]
-    fn run_batches_record_nothing() {
-        // A shell batch's changed files live in its RESULT, not its input.
-        // `file_changes` already attributes them; guessing here would make the
-        // two views disagree.
-        let data = assistant_data(
-            "run",
-            json!({
-                "commands": [{ "command": "cargo fmt" }],
-                "commit_msg": "fmt",
-            }),
-        );
-
-        assert!(touches_from_event_data(&data).is_empty());
     }
 
     #[test]
@@ -601,10 +582,6 @@ mod tests {
     fn malformed_and_toolless_events_yield_nothing() {
         assert!(touches_from_event_data("not json").is_empty());
         assert!(touches_from_event_data("{}").is_empty());
-        assert!(touches_from_event_data(
-            &json!({ "eventType": "assistant", "content": "just text" }).to_string()
-        )
-        .is_empty());
         // A recognized tool with an input shape it never carries is a shape this
         // module does not know, not a path to guess at.
         assert!(

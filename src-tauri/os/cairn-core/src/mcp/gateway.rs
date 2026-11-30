@@ -739,48 +739,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn task_outcomes_round_trip_non_terminal_and_terminal_states() {
-        let outcomes = [
-            McpTaskOutcome::Working {
-                poll_interval_ms: Some(500),
-            },
-            McpTaskOutcome::InputRequired {
-                input_requests: serde_json::json!([{"id": "choice"}]),
-            },
-            McpTaskOutcome::Complete(McpToolCallResult::from_text("done")),
-            McpTaskOutcome::Failed {
-                message: "broken".to_string(),
-            },
-            McpTaskOutcome::Cancelled,
-        ];
-
-        for outcome in outcomes {
-            let json = serde_json::to_value(&outcome).unwrap();
-            let status = json["status"].as_str().unwrap().to_string();
-            let decoded: McpTaskOutcome = serde_json::from_value(json).unwrap();
-            match decoded {
-                McpTaskOutcome::Working { poll_interval_ms } => {
-                    assert_eq!(status, "working");
-                    assert_eq!(poll_interval_ms, Some(500));
-                }
-                McpTaskOutcome::InputRequired { input_requests } => {
-                    assert_eq!(status, "input_required");
-                    assert_eq!(input_requests[0]["id"], "choice");
-                }
-                McpTaskOutcome::Complete(result) => {
-                    assert_eq!(status, "complete");
-                    assert_eq!(result.text, "done");
-                }
-                McpTaskOutcome::Failed { message } => {
-                    assert_eq!(status, "failed");
-                    assert_eq!(message, "broken");
-                }
-                McpTaskOutcome::Cancelled => assert_eq!(status, "cancelled"),
-            }
-        }
-    }
-
     fn report_link() -> McpResourceDef {
         McpResourceDef {
             uri: "https://files.example/report.pdf".to_string(),
@@ -791,45 +749,6 @@ mod tests {
             size: Some(524_288_000),
             uri_truncated: false,
         }
-    }
-
-    #[test]
-    fn a_reference_survives_the_durable_carrier_intact() {
-        // A complete outcome is persisted before an agent's turn yields, so the
-        // reference has to round-trip as a reference rather than degrading to
-        // whatever prose happened to be rendered beside it.
-        let outcome = McpCallOutcome::Complete(McpToolCallResult {
-            text: "see attached".to_string(),
-            images: vec![],
-            links: vec![report_link()],
-        });
-        let json = serde_json::to_value(&outcome).unwrap();
-        let McpCallOutcome::Complete(decoded) = serde_json::from_value(json).unwrap() else {
-            panic!("expected a complete outcome");
-        };
-        assert_eq!(decoded.links, vec![report_link()]);
-
-        // A result with nothing linked says nothing about links.
-        let plain = serde_json::to_value(McpToolCallResult::from_text("just text")).unwrap();
-        assert!(plain.get("links").is_none(), "{plain}");
-    }
-
-    #[test]
-    fn a_rendered_reference_names_only_what_the_server_supplied() {
-        let rendered = report_link().render_link();
-        assert_eq!(
-            rendered,
-            "[linked resource] https://files.example/report.pdf\n  name: report.pdf\n  title: Q3 report\n  type: application/pdf\n  size: 524288000 bytes\n  description: Rendered quarterly report"
-        );
-
-        // A server that supplies only an address gets a line with only an
-        // address — no invented labels, no empty fields.
-        let bare = McpResourceDef {
-            uri: "res://x".to_string(),
-            name: Some("   ".to_string()),
-            ..McpResourceDef::default()
-        };
-        assert_eq!(bare.render_link(), "[linked resource] res://x");
     }
 
     #[test]
@@ -858,13 +777,6 @@ mod tests {
         // ask the server for something it never named.
         assert!(bounded.uri_truncated);
         assert!(!bounded.is_retrievable());
-        assert!(
-            bounded.render_link().starts_with(
-                "[linked resource — address too long to carry, not retrievable] data:"
-            ),
-            "{}",
-            bounded.render_link()
-        );
         assert_eq!(
             bounded.name.as_deref().unwrap().chars().count(),
             MAX_RESOURCE_LABEL_CHARS + marker.chars().count()

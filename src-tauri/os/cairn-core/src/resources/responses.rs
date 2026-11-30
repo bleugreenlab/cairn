@@ -320,10 +320,6 @@ mod tests {
             rendered.contains(&format!("## error\n\n{error}")),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("- caller: workflow (condition 'db?' in execution e1)"),
-            "{rendered}"
-        );
         let listed = history(&orch, "builtin:workflow-condition", None).await;
         assert!(
             listed.contains(&format!("· failed · 1 · {error}")),

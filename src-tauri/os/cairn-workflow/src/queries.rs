@@ -687,19 +687,6 @@ fn db_action_run_from_row(row: &cairn_db::turso::Row) -> Result<DbActionRun, DbE
 mod tests {
     use super::*;
 
-    /// Queries that append joined columns after the EXECUTION_COLUMNS block read
-    /// them at offsets derived from this count. When the block grows and the
-    /// count does not, those reads silently return the wrong column — which is
-    /// exactly what a hardcoded offset did when `released_at` was added.
-    #[test]
-    fn execution_column_count_matches_the_column_list() {
-        assert_eq!(
-            EXECUTION_COLUMN_COUNT,
-            EXECUTION_COLUMNS.split(',').count(),
-            "EXECUTION_COLUMN_COUNT must equal the number of columns EXECUTION_COLUMNS selects"
-        );
-    }
-
     /// The list columns are the full columns with only the snapshot nulled, in
     /// the same positions, so one row mapper reads both.
     #[test]

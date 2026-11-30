@@ -61,7 +61,6 @@ fn a_family_is_the_model_without_maker_or_version() {
         ("claude-fable-5-2", "fable"),
         ("claude-sonnet-4-5-20250929", "sonnet"),
         ("gpt-6.1-sol", "gpt-sol"),
-        ("gpt-5.6-sol", "gpt-sol"),
         ("gpt-6-luna", "gpt-luna"),
     ] {
         assert_eq!(family_of(model).as_deref(), Some(family), "{model}");

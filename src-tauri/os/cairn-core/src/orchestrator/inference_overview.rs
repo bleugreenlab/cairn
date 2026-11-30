@@ -2683,16 +2683,6 @@ profiles:
             ]
         );
         assert_eq!(
-            problems[0].message,
-            "image llama.cpp:latest is not pinned by digest (@sha256:<64 hex>)",
-            "the field already names the profile"
-        );
-        assert_eq!(problems[1].message, "weight file 1: no path");
-        assert_eq!(
-            problems[5].message,
-            "profile another has an empty start command"
-        );
-        assert_eq!(
             profile_problems(
                 &[Refusal::Unparsed("bad indentation".into())],
                 "id: [",

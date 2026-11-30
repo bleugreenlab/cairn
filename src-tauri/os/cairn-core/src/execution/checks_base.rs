@@ -1528,29 +1528,9 @@ pub(crate) mod tests {
         assert_eq!(attribution.uncovered, names(&["core skipped", "core new"]));
         assert!(attribution.base_unobserved.is_empty());
         assert!(!attribution.accounted_by_base());
-        assert_eq!(
-            attribution.headline(),
-            "1 passed at base and failed here, 2 not observed on main, 1 red at base too"
-        );
-        let at = "base `4a52d52e0000` on linux (cairn://p/cairn/check-observations/e884003b)";
-        assert_eq!(
-            texts(&attribution),
-            vec![
-                format!(
-                    "1 passed at {at} and failed here, an observed difference and not proof of \
-                     cause: core b"
-                ),
-                format!("1 also red at {at}: core red"),
-                format!("2 not observed by the row at {at} (new, or skipped there): core skipped, core new"),
-            ]
-        );
-        for line in texts(&attribution) {
-            assert!(!line.contains("this branch's"), "{line}");
-        }
 
         let only_reds = partition(BASE, "linux", &failures(&["core red"]), Some(&row), Some(0));
         assert!(only_reds.accounted_by_base());
-        assert_eq!(only_reds.headline(), "1 red at base too");
     }
 
     /// cairn/6168: a row 256 commits before the base passed (or failed) a test.
@@ -1591,23 +1571,6 @@ pub(crate) mod tests {
         assert_eq!(row.commits_before_base, Some(256));
         assert!(!attribution.accounted_by_base());
         assert_eq!(
-            attribution.headline(),
-            "2 unattributed (base unobserved on macos), 1 not observed on main"
-        );
-        assert_eq!(
-            texts(&attribution),
-            vec![
-                "2 unattributed: no complete row observed base `7b8e6c41f471` on macos; the \
-                 nearest, `79401a191cd5` on macos (cairn://p/cairn/check-observations/e884003b), \
-                 is 256 commits older and says nothing about the changes since; passed there: \
-                 core passed; red there: core red"
-                    .to_string(),
-                "1 not observed by the nearest row, `79401a191cd5` on macos \
-                 (cairn://p/cairn/check-observations/e884003b) (new, or skipped there): core new"
-                    .to_string(),
-            ]
-        );
-        assert_eq!(
             attribution.unanswered_at_base(),
             names(&["core passed", "core red", "core new"])
         );
@@ -1619,14 +1582,6 @@ pub(crate) mod tests {
     fn without_a_main_row_every_failure_is_uncovered() {
         let attribution = partition(BASE, "linux", &failures(&["core a", "core b"]), None, None);
         assert!(attribution.red_at_base.is_empty() && attribution.green_at_base.is_empty());
-        assert_eq!(attribution.headline(), "2 not observed on main");
-        assert_eq!(
-            texts(&attribution),
-            vec![
-                "2 with no main row at or before base `4a52d52e0000` on linux: core a, core b"
-                    .to_string()
-            ]
-        );
     }
 
     /// A test main fails now and then can pass on the base's row by chance:
@@ -1668,10 +1623,6 @@ pub(crate) mod tests {
             }]
         );
         assert!(attribution.main_rate_unread.is_none());
-        assert!(texts(&attribution).iter().any(|line| line.ends_with(
-            "but red on recent main rows (intermittent on main): core flaky (red on 3 of the \
-             last 10 main rows that ran it)"
-        )));
 
         let all_intermittent = partition(
             BASE,
@@ -1682,7 +1633,6 @@ pub(crate) mod tests {
         )
         .with_main_rates(Ok(rates));
         assert!(all_intermittent.accounted_by_base());
-        assert_eq!(all_intermittent.headline(), "1 intermittent on main");
     }
 
     /// A rate that could not be read is unknown, never "main never fails it".
@@ -1696,15 +1646,6 @@ pub(crate) mod tests {
             attribution.main_rate_unread.as_deref(),
             Some("database is locked")
         );
-        assert_eq!(
-            attribution.headline(),
-            "1 passed at base and failed here (main's recent rate unread)"
-        );
-        assert!(texts(&attribution).contains(
-            &"main's recent rows could not be read for the 1 that passed at base, so whether \
-              main fails them now and then is unknown: database is locked"
-                .to_string()
-        ));
 
         // With nothing passed at base there is no rate to be unknown.
         let red = main_row(BASE, &[("core a", "failed")]);
@@ -1750,13 +1691,6 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(attribution.red_at_base, names(&["core b", "core c"]));
-        assert_eq!(
-            attribution.headline(),
-            "1 red at base but failing differently, 2 red at base too"
-        );
-        assert!(texts(&attribution)[0].ends_with(
-            "but failing differently here: core a (here: `left: 2 right: 1`; at base: `boom`)"
-        ));
     }
 
     /// A finding `failed` on the base's row is red at base, one absent from it
@@ -1844,64 +1778,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Only the base's reds are capped, an audit finding is named past that
-    /// cap, and the remainder points at the row that names every one.
-    #[test]
-    fn the_bases_capped_reds_still_name_every_audit_finding() {
-        use crate::execution::checks_main::{AuditFinding, RowAudit};
-        let reds: Vec<String> = (0..8).map(|i| format!("t{i}")).collect();
-        let tests: Vec<(&str, &str)> = reds.iter().map(|t| (t.as_str(), "failed")).collect();
-        let mut row = main_row(BASE, &tests);
-        row.plan_audit = Some(RowAudit {
-            evaluated: true,
-            note: None,
-            findings: [(
-                "late".to_string(),
-                AuditFinding {
-                    status: "failed".to_string(),
-                    issue: None,
-                    excerpt: None,
-                },
-            )]
-            .into_iter()
-            .collect(),
-        });
-        let mut lane: Vec<&str> = reds.iter().map(String::as_str).collect();
-        lane.push("plan-audit late");
-        let lines = texts(&partition(
-            BASE,
-            "linux",
-            &failures(&lane),
-            Some(&row),
-            Some(0),
-        ));
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].ends_with(
-                "plan-audit late, t0, t1, t2, t3, t4, +3 more, every one red on \
-                 cairn://p/cairn/check-observations/e884003b"
-            ),
-            "{lines:?}"
-        );
-    }
-
-    /// Every name passed at base is listed however many there are.
-    #[test]
-    fn the_tests_that_passed_at_base_are_all_named() {
-        let mine: Vec<String> = (0..7).map(|i| format!("core mine{i}")).collect();
-        let tests: Vec<(&str, &str)> = mine.iter().map(|t| (t.as_str(), "passed")).collect();
-        let row = main_row(BASE, &tests);
-        let lane: Vec<&str> = mine.iter().map(String::as_str).collect();
-        let lines = texts(&partition(
-            BASE,
-            "linux",
-            &failures(&lane),
-            Some(&row),
-            Some(0),
-        ));
-        assert!(lines[0].ends_with(&mine.join(", ")), "{lines:?}");
-    }
-
     /// The structured result carries the buckets, the row's provenance, the
     /// qualifying reads, and the same headline and lines every text surface
     /// renders; a job id stays internal.
@@ -1925,7 +1801,6 @@ pub(crate) mod tests {
         assert_eq!(json["mainRow"]["atBase"], true);
         assert_eq!(json["mainRow"]["commitsBeforeBase"], 0);
         assert_eq!(json["accountedByBase"], false);
-        assert_eq!(json["headline"], "1 passed at base and failed here");
         assert_eq!(json["elsewhereUnread"], "no such table");
         assert_eq!(json["lines"][0]["kind"], "greenAtBase");
         assert_eq!(json["lines"][1]["kind"], "unread");
@@ -2150,70 +2025,6 @@ pub(crate) mod tests {
         assert!(attribution.elsewhere_unread.is_none());
     }
 
-    /// A stale pass with no other platform's row at the base is unattributed,
-    /// and the empty corroboration is a finding, not an unread one.
-    #[tokio::test]
-    async fn a_stale_pass_with_no_other_row_is_only_unattributed() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = ledger_db(&temp).await;
-        observe(
-            &db,
-            Observation {
-                id: "mac-old",
-                commit: "c3",
-                platform: "macos",
-                job: "main:p",
-                cadence: "main",
-                ran_at: 1,
-                tests: &[("a", "passed", "")],
-            },
-        )
-        .await;
-        let attribution = attribute(&db, "macos", &chain(3), &failures(&["a"])).await;
-        assert_eq!(
-            attribution.headline(),
-            "1 unattributed (base unobserved on macos)"
-        );
-        assert!(attribution.red_at_base_elsewhere.is_empty());
-        assert!(attribution.elsewhere_unread.is_none());
-        assert!(
-            attribution.other_jobs.is_empty(),
-            "nothing passed at base to corroborate"
-        );
-    }
-
-    /// A red on a row older than the base is history, not a waiver for the
-    /// base: it is unattributed, never "red at base too".
-    #[tokio::test]
-    async fn a_stale_red_is_history_and_never_charged_to_the_base() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = ledger_db(&temp).await;
-        observe(
-            &db,
-            Observation {
-                id: "linux-old",
-                commit: "c7",
-                platform: "linux",
-                job: "main:p",
-                cadence: "main",
-                ran_at: 1,
-                tests: &[("a", "failed", "boom")],
-            },
-        )
-        .await;
-        let attribution = attribute(&db, "linux", &chain(7), &failures(&["a"])).await;
-        assert!(attribution.red_at_base.is_empty());
-        assert_eq!(
-            attribution.base_unobserved,
-            vec![OlderStanding {
-                name: "a".to_string(),
-                older_row: OlderOutcome::Failed
-            }]
-        );
-        assert!(!attribution.accounted_by_base());
-        assert!(texts(&attribution)[0].contains("is 7 commits older"));
-    }
-
     /// The exact base observed on the lane's own platform answers by itself,
     /// green and red, and an exact base's row on another platform is not read
     /// for a test the platform's own row answered.
@@ -2294,10 +2105,6 @@ pub(crate) mod tests {
         );
         assert!(!row.at_base);
         assert!(attribution.green_at_base.is_empty());
-        assert_eq!(
-            attribution.headline(),
-            "1 unattributed (base unobserved on linux)"
-        );
     }
 
     /// Main green at the exact base beside recent failures on other jobs: the

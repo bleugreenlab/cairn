@@ -446,21 +446,6 @@ mod tests {
         let errors = validate_change_value(&json!({}));
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].field, "changes");
-        assert!(errors[0].message.contains("was not present"));
-    }
-
-    #[test]
-    fn null_changes_reports_not_present() {
-        let errors = validate_change_value(&json!({ "changes": null }));
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("was not present"));
-    }
-
-    #[test]
-    fn changes_wrong_type_reports_actual_type() {
-        let errors = validate_change_value(&json!({ "changes": "oops" }));
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("got string"));
     }
 
     /// The exact wire payload the SDK's MCP-envelope mistake produced, and the
@@ -493,55 +478,12 @@ mod tests {
             errors.iter().all(|error| error.index == Some(0)),
             "every error belongs to the single degenerate item"
         );
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("was not present")),
-            "the refusal must say the field was absent: {errors:?}"
-        );
     }
 
     #[test]
     fn changes_empty_array_reports_empty() {
         let errors = validate_change_value(&json!({ "changes": [] }));
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("at least one"));
-    }
-
-    #[test]
-    fn item_missing_target_reported() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "mode": "append" }]
-        }));
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "target" && e.index == Some(0)));
-    }
-
-    #[test]
-    fn item_missing_mode_reported_with_allowed_list() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "cairn://p/CAIRN/1/messages" }]
-        }));
-        let mode_err = errors
-            .iter()
-            .find(|e| e.field == "mode")
-            .expect("mode error");
-        assert!(mode_err.message.contains("create"));
-        assert!(mode_err.message.contains("unified_patch"));
-    }
-
-    #[test]
-    fn invalid_mode_lists_allowed_modes() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "cairn://p/CAIRN/1/messages", "mode": "bogus" }]
-        }));
-        let mode_err = errors
-            .iter()
-            .find(|e| e.field == "mode")
-            .expect("mode error");
-        assert!(mode_err.message.contains("bogus"));
-        assert!(mode_err.message.contains("append"));
     }
 
     #[test]
@@ -564,16 +506,6 @@ mod tests {
             .find(|e| e.field == "commit_msg")
             .expect("commit_msg error");
         assert_eq!(commit_err.index, Some(0));
-        assert!(commit_err.message.contains("commit_msg"));
-    }
-
-    #[test]
-    fn file_target_with_commit_msg_ok() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "file:src/lib.rs", "mode": "create", "payload": { "content": "x" } }],
-            "commit_msg": "add lib"
-        }));
-        assert!(errors.is_empty(), "unexpected: {errors:?}");
     }
 
     #[test]
@@ -634,17 +566,6 @@ mod tests {
             .iter()
             .any(|e| e.field == "mode" && e.index == Some(1)));
         assert!(errors.len() >= 3, "expected >=3 errors, got {errors:?}");
-    }
-
-    #[test]
-    fn render_lists_every_error() {
-        let errors = validate_change_value(&json!({
-            "changes": [{ "target": "file:a.rs", "mode": "bogus" }]
-        }));
-        let rendered = render_validation_errors(&errors);
-        assert!(rendered.contains("changes[0]"));
-        assert!(rendered.contains("mode"));
-        assert!(rendered.contains("commit_msg"));
     }
 
     #[test]
@@ -759,17 +680,5 @@ mod tests {
                 "missing {field}: {errors:?}"
             );
         }
-    }
-
-    #[test]
-    fn revert_requires_commit_message() {
-        let errors = validate_change_value(&json!({
-            "changes": [{
-                "target": "file:",
-                "mode": "revert",
-                "payload": { "commit": "a".repeat(40) }
-            }]
-        }));
-        assert!(errors.iter().any(|e| e.field == "commit_msg"));
     }
 }

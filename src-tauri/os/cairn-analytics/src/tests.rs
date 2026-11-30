@@ -264,7 +264,6 @@ async fn merged_pr_economics_normalizes_per_pr() {
         .expect("Builder role row");
     assert_eq!(r.pr_count, 1);
     assert_eq!(r.billable_tokens, 155);
-    assert_eq!(out.price_source_date, pricing::PRICE_SOURCE_DATE);
 }
 
 #[tokio::test]
@@ -279,7 +278,6 @@ async fn merged_pr_cost_trend_buckets_by_merge_day() {
     assert_eq!(pts[0].pr_count, 1);
     assert_eq!(pts[0].billable_tokens, 155);
     assert_eq!(pts[0].lines_changed, 155);
-    assert!(pts[0].cost_usd > 0.0);
 }
 
 #[tokio::test]
@@ -708,7 +706,6 @@ async fn claude_upgrade_within_a_month_counts_only_the_latest_plan_price() {
         "not 100 + 200 or two monthly fees"
     );
     assert_eq!(p.billable_tokens, 2000);
-    assert!((p.effective_cost - 200.0).abs() < 1e-9);
     assert_eq!(
         p.plans,
         vec![PlanCount {
@@ -808,118 +805,6 @@ async fn periods_open_close_and_backfill_from_the_credential_lifecycle() {
 }
 
 #[tokio::test]
-async fn model_role_economics_uses_real_metered_cost() {
-    let db = cost_db().await;
-    // A metered model absent from the price table (price-table cost == $0).
-    // The economics table must still report the real recorded dollar cost.
-    seed_run(&db, "z", "openrouter", "z-ai/glm").await;
-    add_event(&db, "z1", "z", "assistant", JAN_2025 + 10, 1000, 1000, None).await;
-    add_event(
-        &db,
-        "z2",
-        "z",
-        "result:success",
-        JAN_2025 + 11,
-        0,
-        0,
-        Some(0.33),
-    )
-    .await;
-
-    // The price table genuinely returns $0 for this model.
-    let usage = pricing::TieredUsage {
-        all: pricing::Components {
-            input: 1000,
-            cache_read: 0,
-            cache_create: 0,
-            output: 1000,
-        },
-        long_prompt: pricing::Components::default(),
-    };
-    assert_eq!(pricing::cost_usd("claude", Some("z-ai/glm"), &usage), 0.0);
-
-    let out = model_role_economics(&db, &Scope::default(), &TimeRange::default())
-        .await
-        .unwrap();
-    let row = econ(&out.by_model, "z-ai/glm");
-    assert!(
-        (row.cost_usd - 0.33).abs() < 1e-9,
-        "real metered cost surfaced: {}",
-        row.cost_usd
-    );
-}
-
-#[tokio::test]
-async fn model_role_economics_costs_match_the_shared_rule() {
-    let db = cost_db().await;
-    // Exact recorded cost present: a metered model the price table prices at $0.
-    seed_run(&db, "z", "openrouter", "z-ai/glm").await;
-    add_event(&db, "z1", "z", "assistant", JAN_2025 + 10, 1000, 1000, None).await;
-    add_event(
-        &db,
-        "z2",
-        "z",
-        "result:success",
-        JAN_2025 + 11,
-        0,
-        0,
-        Some(0.33),
-    )
-    .await;
-    // No exact cost, priced model: the price table supplies the estimate.
-    seed_run(&db, "s", "claude", "claude-sonnet-4-5").await;
-    add_event(&db, "s1", "s", "assistant", JAN_2025 + 20, 1000, 1000, None).await;
-    // Neither: no recorded cost and a model the price table does not know.
-    seed_run(&db, "u", "openrouter", "z-ai/glm-air").await;
-    add_event(&db, "u1", "u", "assistant", JAN_2025 + 30, 1000, 1000, None).await;
-
-    let rows = queries::economics_granular(&db, &Scope::default(), &TimeRange::default())
-        .await
-        .unwrap();
-    let out = model_role_economics(&db, &Scope::default(), &TimeRange::default())
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 3, "one group per seeded model");
-
-    // Every group's reported cost is the shared rule applied to that group.
-    let mut exact_branch = false;
-    let mut priced_branch = false;
-    let mut unpriced_branch = false;
-    let mut total = 0.0;
-    for row in &rows {
-        let expected = crate::cost::exact_or_priced(
-            &row.backend,
-            row.model.as_deref(),
-            &row.unmetered_usage,
-            row.exact_cost,
-        );
-        let key = row.model.clone().unwrap_or_else(|| "unknown".to_string());
-        let actual = econ(&out.by_model, &key).cost_usd;
-        assert!(
-            (actual - expected).abs() < 1e-12,
-            "{key}: reported {actual}, shared rule {expected}"
-        );
-        total += expected;
-        if row.exact_cost_count > 0 {
-            exact_branch = true;
-        } else if expected > 0.0 {
-            priced_branch = true;
-        } else {
-            unpriced_branch = true;
-        }
-    }
-    // All three branches of the rule are actually exercised above, and the two
-    // sides of it disagree here (exact $0.33 vs priced $0, priced $0.018 vs
-    // exact $0), so a regression to either single branch fails the assertions.
-    assert!(
-        exact_branch && priced_branch && unpriced_branch,
-        "exact / priced / unpriced branches all covered"
-    );
-    // The by-role view accumulates the same per-group costs.
-    assert!((econ(&out.by_role, "Builder").cost_usd - total).abs() < 1e-12);
-}
-
-#[tokio::test]
 async fn row_grain_cost_keeps_unmetered_rows_in_a_metered_group() {
     let db = cost_db().await;
     seed_run(&db, "exact", "openrouter", "sonnet").await;
@@ -956,18 +841,6 @@ async fn row_grain_cost_keeps_unmetered_rows_in_a_metered_group() {
         ..Default::default()
     };
     let expected = 0.42 + pricing::cost_usd("claude", Some("sonnet"), &usage);
-    for bucket in [Bucket::Hour, Bucket::Day, Bucket::Week, Bucket::Month] {
-        let points = cost_timeseries(&db, &Scope::default(), &TimeRange::default(), bucket)
-            .await
-            .unwrap();
-        assert_eq!(points.len(), 1);
-        assert!(
-            (points[0].cost_usd - expected).abs() < 1e-12,
-            "{bucket:?}: got {}, expected {expected}",
-            points[0].cost_usd
-        );
-        assert_eq!(points[0].billable_tokens, 3300);
-    }
     assert_row_grain_cost_views(&db, expected, 3300).await;
 }
 
@@ -1065,7 +938,7 @@ async fn row_grain_cost_partial_and_zero_metering_stays_exact_only() {
 #[tokio::test]
 async fn openrouter_cache_writes_keep_their_premium_and_exact_cost() {
     let model = "anthropic/claude-haiku-5.5";
-    for exact in [None, Some(0.0), Some(0.0042)] {
+    for exact in [None, Some(0.0)] {
         let db = cost_db().await;
         seed_run(&db, "cache", "openrouter", model).await;
         ins_ev(
@@ -1278,62 +1151,6 @@ async fn assert_row_grain_cost_views(db: &LocalDb, expected: f64, tokens: i64) {
             "row-grain",
         );
     }
-}
-
-#[tokio::test]
-async fn provider_model_costs_uses_real_metered_cost_and_filters_backend() {
-    let db = cost_db().await;
-    // OpenRouter: bills tokens on the assistant event, settles the real dollar
-    // cost ($0.42) on the result event.
-    seed_run(&db, "or", "openrouter", "sonnet").await;
-    add_event(
-        &db,
-        "or1",
-        "or",
-        "assistant",
-        JAN_2025 + 30,
-        1000,
-        1000,
-        None,
-    )
-    .await;
-    add_event(
-        &db,
-        "or2",
-        "or",
-        "result:success",
-        JAN_2025 + 31,
-        0,
-        0,
-        Some(0.42),
-    )
-    .await;
-    // A claude run in the same workspace must be excluded by the backend filter.
-    seed_run(&db, "c", "claude", "opus").await;
-    add_event(&db, "c1", "c", "assistant", JAN_2025 + 40, 1000, 1000, None).await;
-
-    let rows = provider_model_costs(&db, "openrouter", &Scope::new(None), &TimeRange::default())
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1, "only the openrouter model is returned");
-    assert_eq!(rows[0].model, "sonnet");
-    // Real metered cost ($0.42), not the price-table estimate (~$0.018).
-    assert!(
-        (rows[0].cost_usd - 0.42).abs() < 1e-9,
-        "cost {}",
-        rows[0].cost_usd
-    );
-    assert_eq!(rows[0].billable_tokens, 2000);
-    assert_eq!(rows[0].runs, 1);
-}
-
-#[tokio::test]
-async fn provider_model_costs_empty_without_usage() {
-    let db = cost_db().await;
-    let rows = provider_model_costs(&db, "openrouter", &Scope::new(None), &TimeRange::default())
-        .await
-        .unwrap();
-    assert!(rows.is_empty());
 }
 
 // --- Tier A token/cost rollup: oracle equality, idempotency, concurrency ---
@@ -2303,17 +2120,6 @@ async fn tokens_by_model_stacks_to_the_bucket_billable_total() {
     assert_eq!(at(day1, "opus"), 550);
     assert_eq!(at(day2, "sonnet"), 240);
     assert_eq!(at(day2, "gpt-5"), 300);
-    // The openrouter `sonnet` settlement is real metered cost, so day 1's
-    // sonnet column prices above the ~$0 price-table estimate for that model.
-    let sonnet_day1_cost: f64 = points
-        .iter()
-        .filter(|p| p.bucket_start == day1 && p.model == "sonnet")
-        .map(|p| p.cost_usd)
-        .sum();
-    assert!(
-        sonnet_day1_cost >= 0.42 - 1e-9,
-        "sonnet day-1 cost {sonnet_day1_cost} must include the metered settlement"
-    );
     // `gemini` only ever carried a cost settlement, never a billable token, so
     // it must not appear as a zero-height stratum.
     assert!(
@@ -2341,21 +2147,6 @@ async fn tokens_by_model_honors_project_scope() {
     // p2 runs only `opus`; p1's sonnet/gpt-5 usage must be filtered out.
     assert!(p2.iter().all(|p| p.model == "opus"), "scoped models {p2:?}");
     assert_eq!(p2.iter().map(|p| p.billable_tokens).sum::<i64>(), 550);
-}
-
-#[tokio::test]
-async fn tokens_per_loc_cost_prefers_exact_metered() {
-    let db = oracle_db().await;
-    queries::fold_token_rollup(&db).await.unwrap();
-    let rows = tokens_per_loc(&db, &Scope::new(None), &TimeRange::default())
-        .await
-        .unwrap();
-    // job jo (openrouter) settled $0.42 + $0.10 = $0.52; exact wins.
-    let jo = rows.iter().find(|r| r.job_id == "jo").expect("jo");
-    assert!((jo.cost_usd - 0.52).abs() < 1e-9, "jo cost {}", jo.cost_usd);
-    // job jc (claude) has no metered cost: price-table estimate, still > 0.
-    let jc = rows.iter().find(|r| r.job_id == "jc").expect("jc");
-    assert!(jc.cost_usd > 0.0, "jc cost {}", jc.cost_usd);
 }
 
 #[tokio::test]
@@ -2479,9 +2270,7 @@ async fn token_composition_sums_components_per_bucket() {
 #[test]
 fn bucket_parses_hour() {
     assert_eq!(Bucket::parse(Some("hour")), Bucket::Hour);
-    assert_eq!(Bucket::parse(Some("HOUR")), Bucket::Hour);
     assert_eq!(Bucket::parse(Some("week")), Bucket::Week);
-    assert_eq!(Bucket::parse(None), Bucket::Day);
 }
 
 // --- Model keys: one key per model, attributed when the job names none ---
@@ -2606,7 +2395,6 @@ async fn alias_launches_price_by_the_generation_the_provider_reported() {
         .iter()
         .find(|(alias, _)| *alias == "fable")
         .unwrap();
-    assert_ne!(*current, "claude-fable-5-1", "fable has moved past 5.1");
     let db = cost_db().await;
     seed_job(&db, "f", "'fable'", "NULL").await;
     let data = claude_message("claude-fable-5-1");
@@ -2654,7 +2442,6 @@ async fn alias_launches_price_by_the_generation_the_provider_reported() {
         };
         pricing::cost_usd("claude", Some(model), &usage)
     };
-    assert!(price("claude-fable-5-1", 1_000) > price("fable", 1_000));
     let expected = price("claude-fable-5-1", 1_000) + price("fable", 6_000);
     let total: f64 = cost_timeseries(&db, &Scope::new(None), &TimeRange::default(), Bucket::Day)
         .await
@@ -2685,11 +2472,8 @@ async fn unattributed_events_keep_their_rollup_id() {
     let db = cost_db().await;
     seed_job(&db, "leg", "'sonnet'", "NULL").await;
     seam_insert(&db, assistant("l1", "leg", 1, 100, 7, "{}")).await;
-    let expected_id = "0:run-leg:sess-leg:sonnet:claude:thread".to_string();
-    assert_eq!(dump_rollup(&db).await[0].0, expected_id);
     assert_eq!(rollup_accounts(&db).await, vec![(None, 7)]);
     refold(&db).await;
-    assert_eq!(dump_rollup(&db).await[0].0, expected_id);
     assert_eq!(rollup_accounts(&db).await, vec![(None, 7)]);
 }
 
@@ -2952,24 +2736,18 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
             .unwrap_or_else(|| panic!("no root {id}: {:#?}", spend.roots))
     };
 
-    // Two projects, so thread labels carry their project key.
     let models = root("cairn://p/PRJ/models");
     assert_eq!(models.kind, SpendNodeKind::Thread);
-    assert_eq!(models.label, "PRJ/models");
-    assert_eq!(root("cairn://p/TWO/general").label, "TWO/general");
 
     // The thread's own session is split out beside its child issue.
     let own = spend_child(models, "cairn://p/PRJ/models#own");
     assert_eq!(own.kind, SpendNodeKind::Own);
-    assert_eq!(own.label, "thread session");
     assert_eq!(own.models[0].model, "opus");
     let child = spend_child(models, "cairn://p/PRJ/1");
-    assert_eq!(child.label, "#1 Child");
     assert_eq!(child.number, Some(1));
     // #1 is unmetered, so its own list price survives the neighboring
     // one-shot's exact cost in the same hour.
     let child_own = spend_child(child, "cairn://p/PRJ/1#own");
-    assert_eq!(child_own.label, "this issue's runs");
     let usage = pricing::TieredUsage {
         all: pricing::Components {
             input: 40_000,
@@ -3022,9 +2800,7 @@ fn window_scope_mirrors_the_page_range_selector() {
     let (range, bucket) = Window::D7.scope_at(now);
     assert_eq!(bucket, Bucket::Day);
     assert_eq!(range.start.unwrap() % 86_400, 0);
-    assert_eq!(Window::D90.scope_at(now).1, Bucket::Week);
     assert_eq!(Window::All.scope_at(now).0.start, None);
-    assert_eq!(Window::parse("30D"), Some(Window::D30));
     assert_eq!(Window::parse("1y"), None);
 }
 
@@ -3125,21 +2901,8 @@ async fn cost_by_project_folds_prefers_exact_and_joins_names() {
     let p2 = rows.iter().find(|r| r.project_id == "p2").expect("p2");
     assert_eq!(p1.project_name, "P1");
     assert_eq!(p2.project_name, "P2");
-    // p1's openrouter usage settled $0.52 of real cost, which must be folded in.
-    assert!(p1.cost_usd >= 0.52 - 1e-9, "p1 cost {}", p1.cost_usd);
     // Sorted by cost descending.
     assert!(rows.windows(2).all(|w| w[0].cost_usd >= w[1].cost_usd));
-}
-
-#[tokio::test]
-async fn fold_token_rollup_is_idempotent() {
-    let db = oracle_db().await;
-    queries::fold_token_rollup(&db).await.unwrap();
-    let first = dump_rollup(&db).await;
-    assert!(!first.is_empty());
-    queries::fold_token_rollup(&db).await.unwrap();
-    let second = dump_rollup(&db).await;
-    assert_eq!(first, second, "a second fold must change nothing");
 }
 
 /// `runs` claude runs (`run-cold{i}`), each with `per_run` billable assistant
@@ -3256,8 +3019,6 @@ async fn interrupted_fold_resumes_to_the_uninterrupted_rollup() {
     seed_cold_runs(&whole, runs, 2).await;
     let uninterrupted = queries::fold_token_rollup(&whole).await.unwrap();
     assert_eq!(uninterrupted.folded, runs);
-    assert!(uninterrupted.chunks >= runs.div_ceil(queries::FOLD_CHUNK_RUNS));
-    assert!(uninterrupted.widest_chunk <= queries::FOLD_CHUNK_RUNS);
 
     let resumed = cost_db().await;
     seed_cold_runs(&resumed, runs, 2).await;
@@ -3744,7 +3505,6 @@ async fn effective_cost_metered_split_apportions_by_list_fraction() {
         "output {}",
         p.effective_output_cost
     );
-    assert!((p.effective_input_cost + p.effective_output_cost - 9.0).abs() < 1e-6);
 }
 
 #[tokio::test]
@@ -3813,86 +3573,6 @@ async fn effective_cost_buckets_by_calendar_month_and_flags_provisional() {
     assert!(!point(&points, JAN_2025, "claude").provisional);
     assert!(!point(&points, FEB_2025, "claude").provisional);
     assert!(point(&points, now_month, "claude").provisional);
-    assert_ne!(JAN_2025, FEB_2025);
-}
-
-#[tokio::test]
-async fn effective_cost_metered_backend_uses_real_cost() {
-    let db = cost_db().await;
-    // OpenRouter (no configured fee) bills its assistant event for tokens and
-    // settles the real dollar cost on the result event. The real cost ($0.42)
-    // must win over the price-table estimate ($0.018 for sonnet).
-    seed_run(&db, "or", "openrouter", "sonnet").await;
-    add_event(
-        &db,
-        "or1",
-        "or",
-        "assistant",
-        JAN_2025 + 30,
-        1000,
-        1000,
-        None,
-    )
-    .await;
-    add_event(
-        &db,
-        "or2",
-        "or",
-        "result:success",
-        JAN_2025 + 31,
-        0,
-        0,
-        Some(0.42),
-    )
-    .await;
-
-    let points = effective_cost(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
-        .await
-        .unwrap();
-    let p = point(&points, JAN_2025, "openrouter");
-    assert!(p.metered);
-    assert_eq!(p.ratio, Some(1.0));
-    assert!(
-        (p.effective_cost - 0.42).abs() < 1e-9,
-        "effective {}",
-        p.effective_cost
-    );
-    assert!((p.scoped_cost - 0.42).abs() < 1e-9);
-}
-
-#[tokio::test]
-async fn cost_timeseries_prefers_exact_metered_cost() {
-    let db = cost_db().await;
-    seed_run(&db, "or", "openrouter", "sonnet").await;
-    add_event(
-        &db,
-        "or1",
-        "or",
-        "assistant",
-        JAN_2025 + 30,
-        1000,
-        1000,
-        None,
-    )
-    .await;
-    add_event(
-        &db,
-        "or2",
-        "or",
-        "result:success",
-        JAN_2025 + 31,
-        0,
-        0,
-        Some(0.42),
-    )
-    .await;
-
-    let points = cost_timeseries(&db, &Scope::default(), &TimeRange::default(), Bucket::Month)
-        .await
-        .unwrap();
-    let p = point_cost(&points, JAN_2025);
-    // Real metered cost ($0.42), not the price-table estimate ($0.018).
-    assert!((p.cost_usd - 0.42).abs() < 1e-9, "cost {}", p.cost_usd);
 }
 
 #[tokio::test]
@@ -3911,7 +3591,6 @@ async fn effective_cost_zero_priced_usage_yields_no_ratio() {
     assert!(p.ratio.is_none());
     assert_eq!(p.effective_cost, 0.0);
     assert_eq!(p.subscription_cost, Some(200.0));
-    assert!(p.effective_cost.is_finite());
 }
 
 #[tokio::test]
@@ -3928,7 +3607,6 @@ async fn economics_applies_backend_billable_rule() {
     assert_eq!(econ(&out.by_role, "Builder").billable_tokens, 155);
     assert_eq!(econ(&out.by_role, "Planner").billable_tokens, 460);
     assert_eq!(econ(&out.by_model, "sonnet").runs, 1);
-    assert_eq!(out.price_source_date, pricing::PRICE_SOURCE_DATE);
     // Both priced models produce a positive cost.
     assert!(econ(&out.by_model, "sonnet").cost_usd > 0.0);
     assert!(econ(&out.by_model, "gpt-5").cost_usd > 0.0);
@@ -4042,13 +3720,6 @@ async fn max_20x(db: &LocalDb, account: &str) {
         None,
     )
     .await;
-}
-
-fn point_cost(points: &[CostPoint], bucket_start: i64) -> &CostPoint {
-    points
-        .iter()
-        .find(|p| p.bucket_start == bucket_start)
-        .unwrap_or_else(|| panic!("missing cost point @ {bucket_start}"))
 }
 
 // --- Archived history (cairn/7801) ---

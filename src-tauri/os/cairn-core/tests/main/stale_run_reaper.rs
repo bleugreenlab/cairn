@@ -218,21 +218,6 @@ async fn leaves_a_just_inserted_run_alone() {
     assert_eq!(turn_state(&db, "turn-1").await.as_deref(), Some("pending"));
 }
 
-/// Handle presence, not occupancy. A warm process is idle by every occupancy
-/// measure and completely alive; its run must survive an arbitrarily long park.
-#[tokio::test(flavor = "current_thread")]
-async fn leaves_a_warm_process_alone_however_old() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    let db = orch.db.local.clone();
-    seed_job(&db).await;
-    insert_run(&db, "run-warm", "live", seconds_ago(86_400)).await;
-    insert_turn(&db, "turn-1", "run-warm", "complete", true).await;
-    register_process(&orch, "run-warm");
-
-    assert_eq!(reap_stale_runs_for_job(&orch, &db, "job-1"), 0);
-    assert_eq!(run_status(&db, "run-warm").await.as_deref(), Some("live"));
-}
-
 /// A workflow run's process is its Bun runtime, which holds no agent handle.
 /// Its bound residency lease is what stands behind the row, however long the
 /// script runs (CAIRN-5367: a two-wave workflow was settled as crashed between

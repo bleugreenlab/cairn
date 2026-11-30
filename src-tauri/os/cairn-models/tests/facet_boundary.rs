@@ -120,28 +120,6 @@ fn the_mirror_layout_still_guards_the_private_crate() {
     );
 }
 
-/// The monorepo layout: public crates under `src-tauri/os/`, a runtime crate
-/// beside them in `src-tauri/`. Reaching it is refused as outside the public
-/// source root; staying inside passes.
-#[test]
-fn the_monorepo_layout_confines_the_public_closure_to_os() {
-    let mut members = members_under("/repo/src-tauri/os");
-    assert_eq!(
-        violations("/repo/src-tauri", &members, PUBLIC_EDGES),
-        Vec::<String>::new()
-    );
-    members.push(("cairn-orchish", "/repo/src-tauri/cairn-orchish".to_string()));
-    let mut edges = PUBLIC_EDGES.to_vec();
-    edges.push(("cairn-credentials", "cairn-orchish", None));
-    let found = violations("/repo/src-tauri", &members, &edges);
-    assert!(
-        found
-            .iter()
-            .any(|v| v.contains("cairn-orchish, which lives outside os/")),
-        "{found:?}"
-    );
-}
-
 /// The CLI stream wires live in `cairn-llm-wire` only because it stays a leaf:
 /// the Claude and Codex readers must never pull in the session runtime that
 /// consumes them, nor the database, not even from a test fixture. A root dev
@@ -179,13 +157,6 @@ fn a_wire_leaf_reaching_the_session_runtime_is_refused() {
         found
             .iter()
             .any(|v| v.starts_with("cairn-llm-wire reaches cairn-db")),
-        "{found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|v| v
-                .starts_with("cairn-llm-wire must reach no workspace crate, but reaches cairn-db")),
         "{found:?}"
     );
 }

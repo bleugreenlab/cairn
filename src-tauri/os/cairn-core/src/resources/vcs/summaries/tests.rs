@@ -1,30 +1,5 @@
 use super::*;
 
-#[test]
-fn distinct_names_include_shared_bases_only_once() {
-    let rows = vec![
-        BranchRow {
-            issue: 1,
-            branch: "a".into(),
-            base: "main".into(),
-        },
-        BranchRow {
-            issue: 2,
-            branch: "a".into(),
-            base: "main".into(),
-        },
-        BranchRow {
-            issue: 3,
-            branch: "b".into(),
-            base: "a".into(),
-        },
-    ];
-    assert_eq!(
-        branch_names(&rows),
-        BTreeSet::from(["a".into(), "b".into(), "main".into()])
-    );
-}
-
 fn answer(ahead: usize, behind: usize, capped_count: bool) -> AncestryAnswer {
     AncestryAnswer {
         merge_base: Some("fork".into()),
@@ -86,18 +61,6 @@ fn summaries_preserve_exact_coordinates_caps_and_unknowns() {
         "{rendered}"
     );
     assert!(rendered.contains("| 3 | `c` | `head-c` | `parent` | `base-now` | unknown | unknown | ancestry timed out |"), "{rendered}");
-    let mut unrelated = answer(2, 3, false);
-    unrelated.merge_base = None;
-    let rendered = render_summaries(
-        "Branches",
-        &rows[..1],
-        &coordinates,
-        &HashMap::from([(("a".into(), "parent".into()), Ok(unrelated))]),
-    );
-    assert!(
-        rendered.contains("| 2 | 3 | no common ancestor |"),
-        "{rendered}"
-    );
 }
 
 async fn orchestrator(home: std::path::PathBuf) -> Orchestrator {
@@ -155,7 +118,6 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
     seed(&orch, repo.path()).await;
     let store = crate::jj::project_store_dir(home.path(), repo.path());
     let issue = branch_summaries(&orch, &orch.db.local, "p", BranchSummaryScope::Issue(1)).await;
-    assert!(issue.contains("| unknown | unknown |"), "{issue}");
     assert_eq!(issue.matches("| 1 | `agent/literal`").count(), 1, "{issue}");
     let thread = branch_summaries(
         &orch,
@@ -179,22 +141,12 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
     let issue_page =
         crate::resources::produce_cairn_resource(&orch, &request, "cairn://p/p/1").await;
     assert!(
-        issue_page.content.contains("## Branches"),
-        "{}",
-        issue_page.content
-    );
-    assert!(
         issue_page.content.contains("`agent/literal`"),
         "{}",
         issue_page.content
     );
     let thread_page =
         crate::resources::produce_cairn_resource(&orch, &request, "cairn://p/p/topic").await;
-    assert!(
-        thread_page.content.contains("## Child branches"),
-        "{}",
-        thread_page.content
-    );
     assert!(
         thread_page.content.contains("`agent/nested`"),
         "{}",

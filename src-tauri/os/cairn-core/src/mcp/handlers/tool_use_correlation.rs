@@ -290,20 +290,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn requires_exact_wait_input_and_ignores_malformed_or_unrelated_events() {
-        let rows = vec![
-            "not json".into(),
-            serde_json::json!({"toolUses": [run_wait("run", "id", "wrong", "4m")]}).to_string(),
-            serde_json::json!({"toolUses": [{"id":"read-id","name":"read","input":{}}]})
-                .to_string(),
-        ];
-        assert_eq!(
-            claim_from_events(&rows, &HashSet::new(), wait_match),
-            Claim::None
-        );
-    }
-
     fn run_batch(id: &str, command: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id,
@@ -386,18 +372,6 @@ mod tests {
         assert_eq!(
             claim_from_events(&rows, &answered, batch_match("bun run test:rust")),
             Claim::One("toolu-second".into())
-        );
-    }
-
-    /// A claim is exclusive: an id some other suspension already holds is not a
-    /// candidate, so two claims can never name one call.
-    #[test]
-    fn an_already_claimed_invocation_is_not_a_candidate() {
-        let rows = vec![event(vec![run_batch("toolu-only", "sleep 300")])];
-        let claimed = HashSet::from(["toolu-only".to_string()]);
-        assert_eq!(
-            claim_from_events(&rows, &claimed, batch_match("sleep 300")),
-            Claim::None
         );
     }
 

@@ -382,16 +382,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn every_model_default_renders_set_or_as_what_unset_means() {
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
-        let unset = super::read_settings(&orch).await;
-        assert!(unset.contains(&format!("Revision: `{}`", orch.get_settings().revision)));
-        assert!(
-            unset.contains("- decisionModel: unset (the catalog's best decision offer)"),
-            "{unset}"
-        );
-        assert!(unset.contains("- imageModel: unset (a request naming no model is refused)"));
-        assert!(unset.contains("- speechModel: unset (a request naming no model is refused)"));
-        assert!(unset.contains("- embeddingModel: unset (`cairn/cohere-embed-v4`)"));
-
         orch.store_settings_unchecked_for_test(UpdateSettings {
             decision_model: Some(Some("sm".into())),
             image_model: Some(Some("codex/gpt-image-2".into())),

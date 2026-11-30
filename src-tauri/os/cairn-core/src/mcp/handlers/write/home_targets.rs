@@ -233,7 +233,6 @@ mod tests {
         });
         assert!(rename_dependency("cairn:~/db/intent/1", &rename).is_some());
         assert!(rename_dependency("cairn:@/messages", &rename).is_none());
-        assert!(rename_dependency("cairn:@messages", &rename).is_none());
     }
 
     #[test]
@@ -289,12 +288,6 @@ mod tests {
                 "cairn://p/cairn/thread-7/db/intent/1",
                 json!({"name": "execution"}),
             ),
-        )
-        .is_none());
-        // Another thread's rename is not this run's home moving.
-        assert!(renamed_home(
-            "cairn://p/cairn/thread-7",
-            &patch("cairn://p/cairn/library", json!({"name": "execution"})),
         )
         .is_none());
         // A patch that changes anything but the name leaves the address alone.

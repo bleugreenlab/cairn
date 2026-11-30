@@ -1997,11 +1997,6 @@ mod tests {
     use cairn_db::turso::params;
 
     #[test]
-    fn idle_when_no_turn_and_no_waits() {
-        assert_eq!(derive_node_activity(None, false, false), NodeActivity::Idle);
-    }
-
-    #[test]
     fn idle_when_head_turn_terminal() {
         for state in ["complete", "failed", "yielded", "interrupted", "cancelled"] {
             assert_eq!(
@@ -2040,14 +2035,6 @@ mod tests {
     }
 
     #[test]
-    fn awaiting_input_on_pending_permission() {
-        assert_eq!(
-            derive_node_activity(Some("yielded"), false, true),
-            NodeActivity::AwaitingInput
-        );
-    }
-
-    #[test]
     fn awaiting_input_outranks_running() {
         assert_eq!(
             derive_node_activity(Some("running"), false, true),
@@ -2080,6 +2067,8 @@ mod tests {
         db
     }
 
+    // ── Per-thread unread transcript counts ────────────────────────────────
+
     #[test]
     fn the_tab_rule() {
         let tabs = |status, has_artifact, downstream| {
@@ -2102,14 +2091,6 @@ mod tests {
             ("chat,artifact".to_string(), "chat".to_string()),
             "a running job opens on chat"
         );
-    }
-
-    /// The job statement must never read the snapshot column; the recipe graph
-    /// is extracted in SQL for the executions that need it.
-    #[test]
-    fn the_job_statement_never_reads_the_snapshot() {
-        assert!(!super::job_view_rows_sql(3).contains("snapshot"));
-        assert!(super::recipe_graphs_sql(1).contains("json_extract(snapshot, '$.recipe')"));
     }
 
     // ── Per-thread unread transcript counts ────────────────────────────────

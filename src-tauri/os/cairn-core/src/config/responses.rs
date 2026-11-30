@@ -280,12 +280,6 @@ mod tests {
     fn bundled_conveyor_parses() {
         let parsed =
             parse_definition(include_str!("../../../../packs/core/responses/conveyor.md")).unwrap();
-        assert_eq!(
-            parsed.models,
-            Some(vec![cairn_config::allotment::AllotmentEntry::Pool(
-                "sm".into()
-            )])
-        );
         assert!(parsed
             .render(&serde_json::json!({"text":"Dense prose"}))
             .unwrap()

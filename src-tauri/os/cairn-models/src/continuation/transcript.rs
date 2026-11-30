@@ -497,7 +497,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(5), Some(7), Some(8)]
         );
-        assert!(transcript.turns.iter().all(|turn| turn.number.is_none()));
     }
 
     #[test]

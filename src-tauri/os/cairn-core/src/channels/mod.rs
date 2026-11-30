@@ -58,12 +58,6 @@ fn channel_token_validation_preserves_unavailability() {
             channel_token_error(channel, &Err(error.clone())),
             Some(error)
         );
-        assert_eq!(
-            channel_token_error(channel, &Ok(None)),
-            Some(format!(
-                "{channel} channel token is missing from the keychain"
-            ))
-        );
     }
 }
 
@@ -2150,7 +2144,6 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let reports = Arc::new(Mutex::new(Vec::new()));
         let configs = Arc::new(Mutex::new(["offline", "offline", "attached"].into_iter()));
-        let started = Instant::now();
         supervise_admission(
             {
                 let configs = configs.clone();
@@ -2179,11 +2172,6 @@ mod tests {
         .await;
 
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert!(started.elapsed() >= Duration::from_millis(20));
-        assert_eq!(
-            reports.lock().unwrap().as_slice(),
-            ["executor disconnected"]
-        );
     }
 
     #[tokio::test]

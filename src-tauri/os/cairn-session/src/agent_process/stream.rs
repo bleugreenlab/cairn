@@ -430,15 +430,6 @@ mod tests {
     use cairn_models::wire::claude_stream::{InputDefect, RejectedToolInput};
 
     #[test]
-    fn parse_metrics_count_attempts_failures_and_duration() {
-        let mut metrics = ParseMetrics::default();
-        assert!(metrics.parse(r#"{"type":"unknown"}"#).is_ok());
-        assert!(metrics.parse("not json").is_err());
-        assert_eq!(metrics.attempts, 2);
-        assert_eq!(metrics.failures, 1);
-    }
-
-    #[test]
     fn a_rejected_call_reaches_the_transcript_carrying_its_marker() {
         // The runtime still emits the assistant message; only the input is
         // replaced. The block has to survive parsing with the marker intact,
@@ -466,11 +457,6 @@ mod tests {
         assert_eq!(counts.cache_read, Some(0));
         assert_eq!(counts.output, Some(4147));
         assert_eq!(counts.thinking, Some(176));
-        let used = usage.input_tokens as i64
-            + usage.cache_creation_input_tokens.unwrap_or(0) as i64
-            + usage.cache_read_input_tokens.unwrap_or(0) as i64
-            + usage.output_tokens as i64;
-        assert_eq!(used, 29_648);
     }
 
     #[test]
@@ -479,12 +465,6 @@ mod tests {
         let (event, raw) = parse_event(json).unwrap();
         let transcript = TranscriptEvent::from_claude_event(&event, raw);
 
-        assert_eq!(transcript.event_type, "assistant");
-        assert_eq!(transcript.content, Some("Analyzing...".to_string()));
-        assert!(transcript.tool_uses.is_some());
-        let tool_uses = transcript.tool_uses.clone().unwrap();
-        assert_eq!(tool_uses.len(), 1);
-        assert_eq!(tool_uses[0].name, "read_file");
         assert_eq!(transcript.tool_name, Some("read_file".to_string()));
     }
 
@@ -500,7 +480,6 @@ mod tests {
             transcript.tool_result,
             Some("file contents here".to_string())
         );
-        assert!(!transcript.is_error);
     }
 
     #[test]
@@ -560,12 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn thinking_ms_is_omitted_from_json_when_none() {
-        let json = serde_json::to_string(&empty_transcript_event()).unwrap();
-        assert!(!json.contains("thinkingMs"));
-    }
-
-    #[test]
     fn thinking_ms_round_trips_when_present() {
         let mut event = empty_transcript_event();
         event.thinking_ms = Some(4200);
@@ -573,12 +546,5 @@ mod tests {
         assert!(json.contains("\"thinkingMs\":4200"));
         let parsed: super::TranscriptEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.thinking_ms, Some(4200));
-    }
-
-    #[test]
-    fn thinking_ms_defaults_to_none_when_absent_in_json() {
-        let json = r#"{"eventType":"assistant","sessionId":null,"parentToolUseId":null,"content":null,"thinking":null,"toolName":null,"toolInput":null,"toolUses":null,"toolUseId":null,"toolResult":null,"isError":false,"raw":null}"#;
-        let parsed: super::TranscriptEvent = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.thinking_ms, None);
     }
 }

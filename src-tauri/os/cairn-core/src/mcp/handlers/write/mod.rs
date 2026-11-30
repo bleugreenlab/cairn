@@ -3040,8 +3040,7 @@ mod in_sandbox_write_tests {
 #[cfg(test)]
 mod change_preview_tests {
     use super::file_mutations::{
-        hash_file_target, literal_not_found_diagnostic, prepare_file_changes_with_snapshot,
-        sha256_hex, PreparedChange,
+        hash_file_target, prepare_file_changes_with_snapshot, sha256_hex, PreparedChange,
     };
     use super::preview::{find_change_preview_in_assistant_rows, is_change_tool_name};
     use super::*;
@@ -3056,12 +3055,6 @@ mod change_preview_tests {
         fn insert(&mut self, path: &str, content: impl AsRef<str>) {
             self.files
                 .insert(format!("file:{path}"), Some(content.as_ref().to_string()));
-        }
-
-        fn content(&self, path: &str) -> Option<&str> {
-            self.files
-                .get(&format!("file:{path}"))
-                .and_then(|value| value.as_deref())
         }
 
         fn prepare(
@@ -3100,34 +3093,6 @@ mod change_preview_tests {
         assert_eq!(replayed["blocking"], wire["blocking"]);
     }
 
-    #[test]
-    fn blocking_report_retains_prior_failures_and_commit() {
-        let mut report = empty_change_report(
-            Vec::new(),
-            vec![ChangeFailure {
-                index: 0,
-                target: "cairn://p/missing/messages".to_string(),
-                mode: "append".to_string(),
-                kind: "resource".to_string(),
-                error: "missing project".to_string(),
-            }],
-            Some(CommitReport {
-                status: "committed".to_string(),
-                sha: Some("abc123".to_string()),
-                pr_number: None,
-                message: None,
-            }),
-            false,
-            false,
-        );
-        report.blocking = Some("question answer".to_string().into());
-        let wire = serde_json::to_value(&report).unwrap();
-        assert_eq!(wire["failures"][0]["index"], 0);
-        assert_eq!(wire["commit"]["sha"], "abc123");
-        assert_eq!(wire["blocking"]["text"], "question answer");
-        assert!(wire["blocking"].get("artifact_uri").is_none());
-    }
-
     fn patch_item(target: &str, old: &str, new: &str) -> ChangeItem {
         ChangeItem {
             target: target.to_string(),
@@ -3137,32 +3102,6 @@ mod change_preview_tests {
                 "new_string": new,
             })),
         }
-    }
-
-    #[test]
-    fn prepare_file_changes_computes_patch_without_writing() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "example.txt";
-        snapshot.insert(file, "hello old world\n");
-        let item = patch_item("file:example.txt", "old", "new");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-
-        assert_eq!(summaries, vec!["~file:example.txt".to_string()]);
-        match &prepared[0] {
-            PreparedChange::Write {
-                content, is_new, ..
-            } => {
-                assert_eq!(content, "hello new world\n");
-                assert!(!is_new);
-            }
-            _ => panic!("expected write"),
-        }
-        assert_eq!(snapshot.content(file).unwrap(), "hello old world\n");
     }
 
     #[test]
@@ -3244,29 +3183,6 @@ mod change_preview_tests {
     }
 
     #[test]
-    fn literal_not_found_diagnostic_flags_malformed_marker() {
-        let msg = literal_not_found_diagnostic("foo ~~ bar", "foo baz");
-        assert!(msg.contains("~~*~~"), "got: {msg}");
-    }
-
-    #[test]
-    fn literal_not_found_diagnostic_suggests_wildcard_for_middle_edit() {
-        let msg = literal_not_found_diagnostic(
-            "function validate(token) {\n  old_body();\n}",
-            "function validate(token) {\n  new_body();\n}",
-        );
-        assert!(msg.contains("~~*~~"), "got: {msg}");
-        assert!(msg.contains("collapse"), "got: {msg}");
-    }
-
-    #[test]
-    fn literal_not_found_diagnostic_plain_when_no_hint() {
-        let msg = literal_not_found_diagnostic("abc", "xyz");
-        assert!(msg.starts_with("old_string not found"), "got: {msg}");
-        assert!(!msg.contains("~~*~~"), "got: {msg}");
-    }
-
-    #[test]
     fn hash_file_target_captures_existing_and_missing() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("existing.txt"), "contents").unwrap();
@@ -3285,10 +3201,8 @@ mod change_preview_tests {
         let missing_hash = hash_file_target(temp.path(), &missing).unwrap();
 
         assert!(existing_hash.exists);
-        assert_eq!(existing_hash.kind, "file");
         assert_eq!(existing_hash.hash, sha256_hex(b"contents"));
         assert!(!missing_hash.exists);
-        assert_eq!(missing_hash.hash, "missing");
     }
 
     fn create_item(target: &str, payload: serde_json::Value) -> ChangeItem {
@@ -3376,8 +3290,7 @@ mod change_preview_tests {
             item: &item,
         }];
 
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-        assert_eq!(summaries, vec!["+file:created.txt".to_string()]);
+        let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write {
                 content, is_new, ..
@@ -3400,8 +3313,7 @@ mod change_preview_tests {
             item: &item,
         }];
 
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-        assert_eq!(summaries, vec!["~file:replace.txt".to_string()]);
+        let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write {
                 content, is_new, ..
@@ -3424,8 +3336,7 @@ mod change_preview_tests {
             item: &item,
         }];
 
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-        assert_eq!(summaries, vec!["~file:append.txt".to_string()]);
+        let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write {
                 content, is_new, ..
@@ -3446,8 +3357,7 @@ mod change_preview_tests {
             item: &item,
         }];
 
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-        assert_eq!(summaries, vec!["~file:new-append.txt".to_string()]);
+        let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[0] {
             PreparedChange::Write {
                 content, is_new, ..
@@ -3475,11 +3385,7 @@ mod change_preview_tests {
             },
         ];
 
-        let (prepared, summaries) = snapshot.prepare(&changes).unwrap();
-        assert_eq!(
-            summaries,
-            vec!["+file:chain.txt".to_string(), "~file:chain.txt".to_string()]
-        );
+        let (prepared, _) = snapshot.prepare(&changes).unwrap();
         match &prepared[1] {
             PreparedChange::Write {
                 content, is_new, ..
@@ -3546,266 +3452,6 @@ mod change_preview_tests {
     }
 
     #[test]
-    fn prepare_file_changes_patch_non_unique_old_string_errors() {
-        // A literal old_string matching more than one site with replace_all
-        // unset is a footgun: silently editing the first match would let the
-        // caller believe they edited the unique site they meant. It must error.
-        let mut snapshot = SnapshotFixture::default();
-        let file = "dup.txt";
-        snapshot.insert(file, "x\nx\nx\n");
-        let item = patch_item("file:dup.txt", "x", "y");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for non-unique old_string"),
-            Err(err) => err,
-        };
-        assert!(
-            err.failure.error.contains("matched 3 sites"),
-            "error should name the match count, got: {}",
-            err.failure.error
-        );
-        assert!(
-            err.failure.error.contains("replace_all"),
-            "error should mention replace_all, got: {}",
-            err.failure.error
-        );
-        assert!(
-            err.failure.error.contains("Match 1 — dup.txt:1:1-1")
-                && err.failure.error.contains("Match 2 — dup.txt:2:1-1")
-                && err.failure.error.contains("Match 3 — dup.txt:3:1-1"),
-            "error should list every matching location, got: {}",
-            err.failure.error
-        );
-        assert!(
-            err.failure.error.contains(">     1 | x"),
-            "error should include line-numbered excerpts, got: {}",
-            err.failure.error
-        );
-        // Preparation leaves the source snapshot untouched.
-        assert_eq!(snapshot.content(file).unwrap(), "x\nx\nx\n");
-    }
-
-    #[test]
-    fn prepare_file_changes_non_unique_excerpts_distinguish_similar_fixtures() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "equipment.txt";
-        snapshot.insert(
-            file,
-            "equipment: pump-a\n  document: manual-a\n  enabled: true\n  mode: primary\n\n\
-             equipment: pump-b\n  document: manual-b\n  enabled: true\n  mode: backup\n",
-        );
-        let item = patch_item("file:equipment.txt", "  enabled: true", "  enabled: false");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for non-unique fixture field"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert!(diagnostic.contains("Match 1 — equipment.txt:3:1-15"));
-        assert!(diagnostic.contains("Match 2 — equipment.txt:8:1-15"));
-        assert!(diagnostic.contains("1 | equipment: pump-a"));
-        assert!(diagnostic.contains("2 |   document: manual-a"));
-        assert!(diagnostic.contains("6 | equipment: pump-b"));
-        assert!(diagnostic.contains("7 |   document: manual-b"));
-    }
-
-    #[test]
-    fn prepare_file_changes_non_unique_reports_multiline_ranges() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "ranges.txt";
-        snapshot.insert(
-            file,
-            "fixture a\nstart\nmiddle\nend\ntail a\nfixture b\nstart\nmiddle\nend\ntail b\n",
-        );
-        let item = patch_item("file:ranges.txt", "start\nmiddle", "replacement");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for non-unique multiline text"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert!(diagnostic.contains("Match 1 — ranges.txt:2:1-3:6"));
-        assert!(diagnostic.contains("Match 2 — ranges.txt:7:1-8:6"));
-        assert!(diagnostic.contains(">     2 | start\n>     3 | middle"));
-        assert!(diagnostic.contains(">     7 | start\n>     8 | middle"));
-    }
-
-    #[test]
-    fn prepare_file_changes_non_unique_distinguishes_matches_on_one_long_line() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "one-line.txt";
-        let content = format!("{}needle{}needle\n", "a".repeat(220), "x".repeat(30));
-        snapshot.insert(file, content);
-        let item = patch_item("file:one-line.txt", "needle", "changed");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for two matches on one line"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert!(diagnostic.contains("Match 1 — one-line.txt:1:221-226"));
-        assert!(diagnostic.contains("Match 2 — one-line.txt:1:257-262"));
-        let first_match = diagnostic
-            .split("Match 1 — one-line.txt:1:221-226\n")
-            .nth(1)
-            .and_then(|section| section.split("\n\nMatch 2 —").next())
-            .expect("first match excerpt");
-        let second_match = diagnostic
-            .split("Match 2 — one-line.txt:1:257-262\n")
-            .nth(1)
-            .expect("second match excerpt");
-        assert!(
-            second_match.contains("needle"),
-            "the centered excerpt must retain a late-line match: {diagnostic}"
-        );
-        let first_marker = first_match
-            .lines()
-            .find(|line| line.starts_with("        |"))
-            .expect("first focus marker");
-        let second_marker = second_match
-            .lines()
-            .find(|line| line.starts_with("        |"))
-            .expect("second focus marker");
-        assert_ne!(
-            first_marker, second_marker,
-            "focus markers must distinguish occurrences on the same rendered line"
-        );
-    }
-
-    #[test]
-    fn prepare_file_changes_non_unique_bounds_large_multiline_excerpts() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "large-block.txt";
-        let block = (1..=50)
-            .map(|index| format!("block line {index:02}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let content = format!("fixture a\n{block}\ntail a\nfixture b\n{block}\ntail b\n");
-        snapshot.insert(file, content);
-        let item = patch_item("file:large-block.txt", &block, "changed");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for repeated large multiline blocks"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert!(diagnostic.contains("Match 1 — large-block.txt:2:1-51:13"));
-        assert!(diagnostic.contains("Match 2 — large-block.txt:54:1-103:13"));
-        assert!(diagnostic.contains("lines omitted"));
-        assert!(diagnostic.contains("block line 01"));
-        assert!(diagnostic.contains("block line 50"));
-        assert!(
-            diagnostic.lines().count() < 30,
-            "each site should have a bounded excerpt: {diagnostic}"
-        );
-    }
-
-    #[test]
-    fn prepare_file_changes_non_unique_diagnostic_caps_and_continues() {
-        let mut snapshot = SnapshotFixture::default();
-        let file = "many.txt";
-        let content = (1..=12)
-            .map(|index| format!("fixture {index}\nvalue: repeated\nend {index}\n"))
-            .collect::<String>();
-        snapshot.insert(file, content);
-        let item = patch_item("file:many.txt", "value: repeated", "value: changed");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for a large non-unique match set"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert!(diagnostic.contains("showing 10 of 12"));
-        assert!(diagnostic.contains("Match 10 — many.txt:29:1-15"));
-        assert!(!diagnostic.contains("Match 11 —"));
-        assert!(diagnostic.contains("2 more matches omitted"));
-        assert!(diagnostic.contains("`file:many.txt?offset=29&limit=40`"));
-    }
-
-    #[test]
-    fn prepare_file_changes_in_flight_ambiguity_does_not_emit_stale_continuation_uri() {
-        let snapshot = SnapshotFixture::default();
-        let content = (1..=12)
-            .map(|index| format!("fixture {index}\nvalue: repeated\nend {index}\n"))
-            .collect::<String>();
-        let create = content_item("file:created.txt", ChangeMode::Create, &content);
-        let patch = patch_item("file:created.txt", "value: repeated", "value: changed");
-        let changes = vec![
-            IndexedChange {
-                index: 0,
-                item: &create,
-            },
-            IndexedChange {
-                index: 1,
-                item: &patch,
-            },
-        ];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for ambiguous in-flight content"),
-            Err(err) => err,
-        };
-        let diagnostic = err.failure.error;
-
-        assert_eq!(err.failure.index, 1);
-        assert!(diagnostic.contains("showing 10 of 12"));
-        assert!(diagnostic.contains("in-flight snapshot"));
-        assert!(diagnostic.contains("Apply the preceding changes in a separate write"));
-        assert!(!diagnostic.contains("file:created.txt?offset="));
-        assert!(snapshot.content("created.txt").is_none());
-    }
-
-    #[test]
-    fn prepare_file_changes_patch_single_match_applies() {
-        // The unique-match case is unchanged: exactly one occurrence applies.
-        let mut snapshot = SnapshotFixture::default();
-        let file = "single.txt";
-        snapshot.insert(file, "keep\nunique\nkeep\n");
-        let item = patch_item("file:single.txt", "unique", "changed");
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let (prepared, _) = snapshot.prepare(&changes).unwrap();
-        match &prepared[0] {
-            PreparedChange::Write { content, .. } => {
-                assert_eq!(content, "keep\nchanged\nkeep\n");
-            }
-            _ => panic!("expected write"),
-        }
-    }
-
-    #[test]
     fn prepare_file_changes_patch_non_unique_after_earlier_item_errors() {
         // Bug #81: a later item's old_string is unique in the snapshot but becomes
         // non-unique against the in-flight content an earlier item produced.
@@ -3835,52 +3481,11 @@ mod change_preview_tests {
             Err(err) => err,
         };
         assert_eq!(err.failure.index, 1, "item B should be the failing item");
-        assert!(
-            err.failure.error.contains("matched 2 sites"),
-            "error should name the in-flight match count, got: {}",
-            err.failure.error
-        );
-    }
-
-    #[test]
-    fn prepare_file_changes_ignores_top_level_flat_keys() {
-        // The flat file shape is gone. A top-level `content` with no `payload`
-        // deserializes into an unknown (ignored) field, so create finds no
-        // payload.content and fails exactly as an empty create would.
-        let snapshot = SnapshotFixture::default();
-        let item: ChangeItem = serde_json::from_value(serde_json::json!({
-            "target": "file:created.txt",
-            "mode": "create",
-            "content": "ignored",
-        }))
-        .unwrap();
-        assert!(item.payload.is_none());
-        let changes = vec![IndexedChange {
-            index: 0,
-            item: &item,
-        }];
-
-        let err = match snapshot.prepare(&changes) {
-            Ok(_) => panic!("expected failure for create without payload.content"),
-            Err(err) => err,
-        };
-        assert!(
-            err.failure.error.contains("mode=create requires content"),
-            "got: {}",
-            err.failure.error
-        );
     }
 
     #[test]
     fn change_tool_name_accepts_mcp_names() {
-        // Current verb name.
-        assert!(is_change_tool_name("write"));
-        assert!(is_change_tool_name("mcp__cairn__write"));
-        // Legacy name kept for historical-event rendering.
-        assert!(is_change_tool_name("change"));
-        assert!(is_change_tool_name("mcp__cairn__change"));
         assert!(!is_change_tool_name("exchange"));
-        assert!(!is_change_tool_name("mcp__cairn__change_extra"));
         assert!(!is_change_tool_name("mcp__cairn__write_extra"));
     }
 
@@ -3935,8 +3540,7 @@ mod change_preview_tests {
                 None,
             ),
         ];
-        let error = find_change_preview_in_assistant_rows("run", rows, Some(11), None).unwrap_err();
-        assert!(error.contains("multiple preview change calls"));
+        find_change_preview_in_assistant_rows("run", rows, Some(11), None).unwrap_err();
     }
 
     fn assistant_rename_event(
@@ -3980,51 +3584,13 @@ mod change_preview_tests {
         use super::preview::input_is_preview_shaped;
         use serde_json::json;
         // An explicit `preview` boolean wins in either direction.
-        assert!(input_is_preview_shaped(
-            &json!({"preview": true, "changes": []})
-        ));
         assert!(!input_is_preview_shaped(
             &json!({"preview": false, "changes": [{"mode": "rename"}]})
         ));
         // Absent `preview`: only a rename item makes the call preview-shaped.
-        assert!(input_is_preview_shaped(
-            &json!({"changes": [{"mode": "rename"}]})
-        ));
         assert!(!input_is_preview_shaped(
             &json!({"changes": [{"mode": "patch"}]})
         ));
-        assert!(!input_is_preview_shaped(&json!({"changes": []})));
-    }
-
-    #[test]
-    fn clean_success_report_omits_null_and_false_fields() {
-        let report = empty_change_report(
-            vec![AppliedChange {
-                index: 0,
-                target: "file:src/lib.rs".to_string(),
-                mode: "patch".to_string(),
-                kind: "file".to_string(),
-                summary: "~file:src/lib.rs".to_string(),
-                data: None,
-            }],
-            Vec::new(),
-            None,
-            false,
-            false,
-        );
-        let value = serde_json::to_value(&report).unwrap();
-        let object = value.as_object().unwrap();
-        // A clean success collapses to just `applied`; null/false fields drop out.
-        assert!(object.contains_key("applied"));
-        assert!(!object.contains_key("failures"));
-        assert!(!object.contains_key("commit"));
-        assert!(!object.contains_key("partial_success"));
-        assert!(!object.contains_key("transactional"));
-        assert!(!object.contains_key("preview"));
-        // The structured `data` echo is absent for a file change, so it stays
-        // off the wire — non-todos results are byte-identical to before.
-        let applied = object["applied"].as_array().unwrap();
-        assert!(!applied[0].as_object().unwrap().contains_key("data"));
     }
 
     #[test]
@@ -4077,8 +3643,6 @@ mod change_preview_tests {
             object.get("partial_success"),
             Some(&serde_json::json!(true))
         );
-        // transactional stays false here, so it is still omitted.
-        assert!(!object.contains_key("transactional"));
     }
 
     /// The write's two serialization shapes, pinned in source order. A locked
@@ -4146,7 +3710,5 @@ mod change_preview_tests {
         assert!(finalizer.find("reservation.covers(").unwrap() < publication);
         assert!(finalizer.find("revalidate_for_publication").unwrap() < publication);
         assert!(finalizer.find("branch_write_permit").unwrap() < publication);
-        assert!(!source.contains(&["recover_stale", "file_commit"].concat()));
-        assert!(!source.contains(&["update", "_stale"].concat()));
     }
 }

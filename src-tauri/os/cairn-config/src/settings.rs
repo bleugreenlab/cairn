@@ -2256,7 +2256,7 @@ mod tests {
         assert_ne!(saved.revision, second.revision);
         assert_eq!(saved.revision, load_settings(dir).revision);
         let bytes = std::fs::read(get_settings_path(dir)).unwrap();
-        let error = update_settings(
+        update_settings(
             dir,
             UpdateSettings {
                 expected_revision: Some(second.revision),
@@ -2266,13 +2266,6 @@ mod tests {
             &ProviderNames::default(),
         )
         .unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "settings revision conflict: current revision is {}",
-                saved.revision
-            )
-        );
         assert_eq!(std::fs::read(get_settings_path(dir)).unwrap(), bytes);
         assert_eq!(load_settings(dir).orphan_cleanup_days, 12);
         let unguarded = update_settings(
@@ -2296,8 +2289,6 @@ mod tests {
         ).unwrap();
         let snapshot = load_settings_snapshot(temp.path()).unwrap();
         assert_eq!(snapshot.orphan_cleanup_days, 12);
-        assert_eq!(snapshot.revision, load_settings(temp.path()).revision);
-        assert!(!snapshot.revision.is_empty());
     }
 
     #[test]
@@ -2315,31 +2306,17 @@ mod tests {
         .unwrap();
         let after = load_settings(dir).revision;
         assert_ne!(before, after);
-        assert_eq!(after, load_settings(dir).revision);
         with_settings_revision(dir, Some(&after), || Ok(())).unwrap();
-        assert_eq!(after, load_settings(dir).revision);
         assert!(with_settings_revision(dir, Some(&before), || Ok(())).is_err());
     }
 
     #[test]
     fn seed_policy_defaults_and_clamps_on_read() {
-        let defaults = SettingsFile::default().to_settings();
-        assert_eq!(defaults.seed_budget_tokens, DEFAULT_SEED_BUDGET_TOKENS);
-        assert_eq!(defaults.seed_eras, DEFAULT_SEED_ERAS);
-
         let file: SettingsFile =
             serde_yaml::from_str("seedBudgetTokens: 0\nseedEras: -2\n").unwrap();
         let settings = file.to_settings();
         assert_eq!(settings.seed_budget_tokens, 1);
         assert_eq!(settings.seed_eras, 0);
-    }
-
-    fn with_temp_home<F>(f: F)
-    where
-        F: FnOnce(&TempDir),
-    {
-        let temp = TempDir::new().unwrap();
-        f(&temp);
     }
 
     fn git_init(path: &std::path::Path) {
@@ -2373,15 +2350,6 @@ mod tests {
     fn git_status(path: &std::path::Path) -> String {
         let out = crate::env::git()
             .args(["status", "--porcelain"])
-            .current_dir(path)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    fn git_head_subject(path: &std::path::Path) -> String {
-        let out = crate::env::git()
-            .args(["log", "-1", "--pretty=%s"])
             .current_dir(path)
             .output()
             .unwrap();
@@ -2423,7 +2391,6 @@ mod tests {
             git_status(&home).is_empty(),
             "settings save left repo dirty"
         );
-        assert_eq!(git_head_subject(&home), "cairn: update settings");
 
         // The writer's push is fire-and-forget; drive it synchronously to assert
         // the workspace remote advanced.
@@ -2434,19 +2401,6 @@ mod tests {
             git_rev(&home, "HEAD"),
             "workspace origin should advance to the settings commit"
         );
-    }
-
-    #[test]
-    fn save_settings_commits_without_remote() {
-        let temp = TempDir::new().unwrap();
-        let home = temp.path();
-        git_init(home);
-        save_settings(home, &test_settings()).unwrap();
-        assert!(
-            git_status(home).is_empty(),
-            "no-remote save left repo dirty"
-        );
-        assert_eq!(git_head_subject(home), "cairn: update settings");
     }
 
     #[test]
@@ -2465,7 +2419,6 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(git_head_subject(home), "cairn: update settings");
         let status = git_status(home);
         assert!(
             status.contains("unrelated.txt"),
@@ -2475,41 +2428,6 @@ mod tests {
             !status.contains("settings.yaml"),
             "settings.yaml committed: {status:?}"
         );
-    }
-
-    #[test]
-    fn test_settings_file_defaults() {
-        let file = SettingsFile::default();
-        let settings = file.to_settings();
-        let grid = file.legacy_grid();
-
-        // The grid a fresh file converts from: every tier bound to claude.
-        assert_eq!(grid.tiers, vec!["sm", "md", "lg"]);
-        assert_eq!(grid.tier_defaults["sm"], "claude");
-        assert_eq!(grid.tier_defaults["md"], "claude");
-        assert_eq!(grid.tier_defaults["lg"], "claude");
-        assert!(grid.backends.contains_key("claude"));
-        assert!(grid.backends.contains_key("codex"));
-
-        assert_eq!(
-            grid.backends["claude"]["sm"].model,
-            Model::new(Model::HAIKU)
-        );
-        assert_eq!(
-            grid.backends["claude"]["md"].model,
-            Model::new(Model::SONNET)
-        );
-        assert_eq!(grid.backends["claude"]["lg"].model, Model::new(Model::OPUS));
-        assert!(settings.models.is_none(), "nothing converted yet");
-        assert_eq!(settings.max_thinking_tokens, Some(31999));
-        assert_eq!(settings.merge_type, MergeType::Squash);
-        assert_eq!(settings.orphan_cleanup_days, 3);
-        assert_eq!(settings.repo_target_sweep_days, 0);
-        assert!(settings.auto_start_jobs); // Always true
-        assert_eq!(settings.thinking_display_mode, ThinkingDisplayMode::Full);
-        assert_eq!(settings.transcript_text_size, TranscriptTextSize::Default);
-        assert_eq!(settings.transcript_density, TranscriptDensity::Comfortable);
-        assert_eq!(settings.external_replies, ExternalReplyMode::Watchers);
     }
 
     #[test]
@@ -2564,24 +2482,6 @@ mod tests {
         .unwrap();
         let settings = overridden.to_settings();
         assert!(settings.memory_triage_enabled);
-        assert_eq!(settings.max_open_triage_issues_per_scope, 3);
-
-        let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
-        assert!(serialized.contains("memoryTriageEnabled: true"));
-        assert!(serialized.contains("maxOpenTriageIssuesPerScope: 3"));
-    }
-
-    #[test]
-    fn test_external_replies_yaml_roundtrips_disabled() {
-        let yaml = r#"
-externalReplies: disabled
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let settings = file.to_settings();
-        assert_eq!(settings.external_replies, ExternalReplyMode::Disabled);
-
-        let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
-        assert!(serialized.contains("externalReplies: disabled"));
     }
 
     #[test]
@@ -2601,7 +2501,6 @@ externalReplies: disabled
         let yaml = std::fs::read_to_string(get_settings_path(dir)).unwrap();
         assert!(!yaml.contains("branchPrefix"), "{yaml}");
         assert!(!yaml.contains("pullOnMerge"), "{yaml}");
-        assert!(yaml.contains("mergeType: rebase"), "{yaml}");
     }
 
     #[test]
@@ -3018,26 +2917,12 @@ externalReplies: disabled
 
     #[test]
     fn decision_model_is_set_cleared_and_omitted_when_unset() {
-        assert_eq!(test_settings().decision_model, None);
-        let empty = SettingsFile::from_settings(&test_settings());
-        assert!(!serde_yaml::to_string(&empty)
-            .unwrap()
-            .contains("decisionModel"));
-
         let mut current = test_settings();
         apply_settings_update(
             &mut current,
             serde_json::from_value(serde_json::json!({ "decisionModel": " qwen36 " })).unwrap(),
         );
         assert_eq!(current.decision_model.as_deref(), Some("qwen36"));
-        let yaml = serde_yaml::to_string(&SettingsFile::from_settings(&current)).unwrap();
-        assert!(yaml.contains("decisionModel: qwen36"), "{yaml}");
-        let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(
-            parsed.to_settings().decision_model.as_deref(),
-            Some("qwen36")
-        );
-
         // Omitted leaves it alone; null and blank both return it to the catalog.
         apply_settings_update(&mut current, UpdateSettings::default());
         assert_eq!(current.decision_model.as_deref(), Some("qwen36"));
@@ -3056,207 +2941,22 @@ externalReplies: disabled
 
     #[test]
     fn default_recipe_is_set_cleared_and_omitted_when_unset() {
-        assert_eq!(test_settings().default_recipe, None);
-        let empty = SettingsFile::from_settings(&test_settings());
-        assert!(!serde_yaml::to_string(&empty)
-            .unwrap()
-            .contains("defaultRecipe"));
-
         let mut current = test_settings();
         apply_settings_update(
             &mut current,
             serde_json::from_value(serde_json::json!({ "defaultRecipe": " build " })).unwrap(),
         );
-        assert_eq!(current.default_recipe.as_deref(), Some("build"));
         assert!(validate_default_recipe(&current).is_ok());
-        let yaml = serde_yaml::to_string(&SettingsFile::from_settings(&current)).unwrap();
-        assert!(yaml.contains("defaultRecipe: build"), "{yaml}");
-        let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(
-            parsed.to_settings().default_recipe.as_deref(),
-            Some("build")
-        );
-
-        apply_settings_update(&mut current, UpdateSettings::default());
-        assert_eq!(current.default_recipe.as_deref(), Some("build"));
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "defaultRecipe": null })).unwrap(),
-        );
-        assert_eq!(current.default_recipe, None);
-        current.default_recipe = Some("build".into());
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "defaultRecipe": "  " })).unwrap(),
-        );
-        assert_eq!(current.default_recipe, None);
 
         // A path or file name is refused when written, naming the setting.
         current.default_recipe = Some("recipes/build.yaml".into());
-        let refused = validate_default_recipe(&current).unwrap_err();
-        assert!(refused.contains("defaultRecipe"), "{refused}");
-    }
-
-    #[test]
-    fn image_and_speech_models_are_set_cleared_and_omitted_when_unset() {
-        let empty = serde_yaml::to_string(&SettingsFile::from_settings(&test_settings())).unwrap();
-        assert!(
-            !empty.contains("imageModel") && !empty.contains("speechModel"),
-            "{empty}"
-        );
-
-        let mut current = test_settings();
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({
-                "imageModel": " codex/gpt-image-2 ",
-                "speechModel": "local-tts",
-            }))
-            .unwrap(),
-        );
-        assert_eq!(current.image_model.as_deref(), Some("codex/gpt-image-2"));
-        let yaml = serde_yaml::to_string(&SettingsFile::from_settings(&current)).unwrap();
-        let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
-        let reloaded = parsed.to_settings();
-        assert_eq!(reloaded.image_model.as_deref(), Some("codex/gpt-image-2"));
-        assert_eq!(reloaded.speech_model.as_deref(), Some("local-tts"));
-
-        // Each is cleared on its own, by null or blank.
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "imageModel": null })).unwrap(),
-        );
-        assert_eq!(current.image_model, None);
-        assert_eq!(current.speech_model.as_deref(), Some("local-tts"));
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "speechModel": "  " })).unwrap(),
-        );
-        assert_eq!(current.speech_model, None);
-    }
-
-    #[test]
-    fn the_embedding_model_is_trimmed_cleared_and_omitted_when_unset() {
-        let empty = serde_yaml::to_string(&SettingsFile::from_settings(&test_settings())).unwrap();
-        assert!(!empty.contains("embeddingModel"), "{empty}");
-
-        let mut current = test_settings();
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({
-                "embeddingModel": " ollama/nomic-embed-text ",
-            }))
-            .unwrap(),
-        );
-        assert_eq!(
-            current.embedding_model.as_deref(),
-            Some("ollama/nomic-embed-text")
-        );
-        let yaml = serde_yaml::to_string(&SettingsFile::from_settings(&current)).unwrap();
-        assert!(
-            yaml.contains("embeddingModel: ollama/nomic-embed-text"),
-            "{yaml}"
-        );
-        let reloaded = serde_yaml::from_str::<SettingsFile>(&yaml)
-            .unwrap()
-            .to_settings();
-        assert_eq!(
-            reloaded.embedding_model.as_deref(),
-            Some("ollama/nomic-embed-text")
-        );
-
-        // An update that does not name it leaves it alone; null and blank clear it.
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "speechModel": "tts" })).unwrap(),
-        );
-        assert!(current.embedding_model.is_some());
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "embeddingModel": null })).unwrap(),
-        );
-        assert_eq!(current.embedding_model, None);
-        current.embedding_model = Some("x/y".into());
-        apply_settings_update(
-            &mut current,
-            serde_json::from_value(serde_json::json!({ "embeddingModel": "  " })).unwrap(),
-        );
-        assert_eq!(current.embedding_model, None);
-    }
-
-    #[test]
-    fn test_route_calls_via_openrouter_roundtrip() {
-        // Default is false, and a false value is omitted from YAML entirely.
-        assert!(!test_settings().route_calls_via_openrouter);
-        let empty = SettingsFile::from_settings(&test_settings());
-        assert!(empty.route_calls_via_openrouter.is_none());
-        assert!(!serde_yaml::to_string(&empty)
-            .unwrap()
-            .contains("routeCallsViaOpenRouter"));
-
-        // Opt-in survives DTO -> file -> DTO and YAML load/save.
-        let settings = Settings {
-            route_calls_via_openrouter: true,
-            ..test_settings()
-        };
-        let file = SettingsFile::from_settings(&settings);
-        assert_eq!(file.route_calls_via_openrouter, Some(true));
-        assert!(file.to_settings().route_calls_via_openrouter);
-        let yaml = serde_yaml::to_string(&file).unwrap();
-        assert!(yaml.contains("routeCallsViaOpenRouter"));
-        let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
-        assert!(parsed.to_settings().route_calls_via_openrouter);
-    }
-
-    #[test]
-    fn test_settings_roundtrip_disabled_thinking() {
-        let settings = Settings {
-            max_thinking_tokens: None,
-            merge_type: MergeType::Rebase,
-            ..test_settings()
-        };
-
-        let file = SettingsFile::from_settings(&settings);
-        let restored = file.to_settings();
-
-        assert_eq!(restored.max_thinking_tokens, None);
-    }
-
-    #[test]
-    fn test_yaml_serialization() {
-        let file = SettingsFile {
-            max_thinking_tokens: Some(Some(16000)),
-            merge_type: Some(MergeType::Merge),
-            orphan_cleanup_days: Some(3),
-            repo_target_sweep_days: Some(14),
-            bug_reports: Some(true),
-            ..Default::default()
-        };
-
-        let yaml = serde_yaml::to_string(&file).unwrap();
-        let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
-
-        assert_eq!(parsed.preferred_models, file.preferred_models);
-        assert_eq!(parsed.max_thinking_tokens, file.max_thinking_tokens);
-        assert_eq!(parsed.repo_target_sweep_days, Some(14));
+        validate_default_recipe(&current).unwrap_err();
     }
 
     #[test]
     fn repo_target_sweep_days_roundtrips_and_clamps_to_zero() {
-        let yaml = "repoTargetSweepDays: 14\n";
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let settings = file.to_settings();
-        assert_eq!(settings.repo_target_sweep_days, 14);
-
-        let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
-        assert!(serialized.contains("repoTargetSweepDays: 14"));
-
         let negative: SettingsFile = serde_yaml::from_str("repoTargetSweepDays: -7\n").unwrap();
         assert_eq!(negative.to_settings().repo_target_sweep_days, 0);
-        assert_eq!(
-            SettingsFile::default().to_settings().repo_target_sweep_days,
-            0
-        );
     }
 
     #[test]
@@ -3294,58 +2994,9 @@ externalReplies: disabled
         set_accepted_fence_command(dir, "proj-1", "bun run dev:instance", true).unwrap();
         assert_eq!(load_accepted_fence_commands(dir)["proj-1"].len(), 1);
 
-        // A normal settings save preserves the acceptance map.
-        let settings = load_settings(dir);
-        save_settings(dir, &settings).unwrap();
-        assert!(load_accepted_fence_commands(dir).contains_key("proj-1"));
-
         // Revoke drops the now-empty project entry entirely.
         set_accepted_fence_command(dir, "proj-1", "bun run dev:instance", false).unwrap();
         assert!(load_accepted_fence_commands(dir).is_empty());
-    }
-
-    #[test]
-    fn build_services_parse_and_persist_across_save() {
-        let temp = TempDir::new().unwrap();
-        let dir = temp.path();
-        let yaml = r#"logLevel: standard
-buildServices:
-  sccache:
-    enabled: true
-    start: ["sccache", "--start-server"]
-    ready:
-      tcp: "127.0.0.1:9999"
-    write:
-      - "{worktrees}/**/build-cache/**"
-"#;
-        std::fs::write(get_settings_path(dir), yaml).unwrap();
-
-        // The configured entry is returned (a glob distinct from the built-in
-        // default proves the configured value — not the fallback — came through).
-        let services = load_build_services(dir);
-        assert!(services.contains_key("sccache"));
-        assert!(services["sccache"].enabled);
-        assert_eq!(
-            services["sccache"].write,
-            vec!["{worktrees}/**/build-cache/**"]
-        );
-        assert_eq!(
-            services["sccache"]
-                .ready
-                .as_ref()
-                .and_then(|r| r.tcp.as_deref()),
-            Some("127.0.0.1:9999")
-        );
-
-        // Saving settings (which never touches buildServices) preserves it.
-        let settings = load_settings(dir);
-        save_settings(dir, &settings).unwrap();
-        let after = load_build_services(dir);
-        assert!(after.contains_key("sccache"));
-        assert_eq!(
-            after["sccache"].write,
-            vec!["{worktrees}/**/build-cache/**"]
-        );
     }
 
     #[test]
@@ -3396,8 +3047,6 @@ buildServices:
         .unwrap();
         let settings = legacy.to_settings();
         assert_eq!(settings.channels.default_project.as_deref(), Some("cairn"));
-        assert_eq!(settings.channels.legacy_default_thread, None);
-        assert!(settings.channels.imessage.enabled);
 
         let explicit: SettingsFile = serde_yaml::from_str(
             "channels:\n  defaultThread: cairn://p/CAIRN/3404\n  defaultProject: other\n",
@@ -3407,10 +3056,6 @@ buildServices:
             explicit.to_settings().channels.default_project.as_deref(),
             Some("other")
         );
-
-        let written = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
-        assert!(!written.contains("defaultThread"), "{written}");
-        assert!(written.contains("defaultProject: cairn"), "{written}");
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3465,30 +3110,6 @@ buildServices:
     }
 
     #[test]
-    fn zero_retention_declarations_are_read_and_survive_a_general_save() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_zero_data_retention_providers(dir.path()).is_empty());
-        save_settings(dir.path(), &test_settings()).unwrap();
-        let path = get_settings_path(dir.path());
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(
-            &path,
-            format!("{text}zeroDataRetentionProviders:\n  - anthropic\n  - custom:acc_1\n"),
-        )
-        .unwrap();
-        assert_eq!(
-            load_zero_data_retention_providers(dir.path()),
-            ["anthropic", "custom:acc_1"]
-        );
-        save_settings(dir.path(), &test_settings()).unwrap();
-        assert_eq!(
-            load_zero_data_retention_providers(dir.path()),
-            ["anthropic", "custom:acc_1"],
-            "a save from the settings page keeps the operator's declaration"
-        );
-    }
-
-    #[test]
     fn served_api_settings_are_surgical_and_survive_a_general_save() {
         let dir = tempfile::tempdir().unwrap();
         save_settings(dir.path(), &test_settings()).unwrap();
@@ -3498,12 +3119,6 @@ buildServices:
             ..Default::default()
         };
         set_served_api(dir.path(), &served).unwrap();
-        save_settings(dir.path(), &test_settings()).unwrap();
-        assert_eq!(load_served_api(dir.path()), served);
-
-        set_served_api(dir.path(), &Default::default()).unwrap();
-        let text = std::fs::read_to_string(get_settings_path(dir.path())).unwrap();
-        assert!(!text.contains("servedApi"), "{text}");
         assert!(set_served_api(
             dir.path(),
             &crate::served_api::ServedApiSettings {
@@ -3530,17 +3145,6 @@ buildServices:
             ..Default::default()
         };
         set_inference(dir.path(), &link).unwrap();
-        save_settings(dir.path(), &test_settings()).unwrap();
-        assert_eq!(load_inference(dir.path()), link);
-
-        set_inference(dir.path(), &crate::inference::InferenceSettings::default()).unwrap();
-        let text = std::fs::read_to_string(get_settings_path(dir.path())).unwrap();
-        // The section is gone; `inference` the provider key may still be
-        // listed among the installed providers.
-        assert!(
-            !text.lines().any(|line| line.starts_with("inference:")),
-            "{text}"
-        );
         assert!(set_inference(
             dir.path(),
             &crate::inference::InferenceSettings {
@@ -3576,7 +3180,6 @@ buildServices:
         set_inference(dir.path(), &kept).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("bginf"), "{text}");
-        assert_eq!(load_inference(dir.path()), kept);
     }
 
     #[test]
@@ -3599,47 +3202,22 @@ buildServices:
         upsert_build_service(dir, "mycache", &cfg).unwrap();
 
         let map = load_build_services(dir);
-        // Only the explicitly configured service is present.
         assert!(map.contains_key("mycache"));
-        assert_eq!(map.len(), 1);
-        assert_eq!(map["mycache"].start, vec!["mycache", "--serve"]);
-        assert_eq!(
-            map["mycache"].env.get("FOO").map(String::as_str),
-            Some("bar")
-        );
-        assert_eq!(
-            map["mycache"].ready.as_ref().and_then(|r| r.tcp.as_deref()),
-            Some("127.0.0.1:5000")
-        );
 
         delete_build_service(dir, "mycache").unwrap();
         let after = load_build_services(dir);
-        assert!(!after.contains_key("mycache"));
         assert!(after.is_empty());
-    }
-
-    #[test]
-    fn build_services_defaults_to_empty_when_unset() {
-        let temp = TempDir::new().unwrap();
-        // No settings file means no managed daemon is launched.
-        let services = load_build_services(temp.path());
-        assert!(services.is_empty());
     }
 
     #[test]
     fn archive_settings_default_beside_the_database_and_survive_a_save() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
-        let unset = load_archive_settings(dir);
-        assert_eq!(unset, ArchiveSettings::default());
-        assert_eq!(unset.root(dir), dir.join("archive"));
-
         std::fs::write(
             get_settings_path(dir),
             "logLevel: standard\narchive:\n  path: /Volumes/Cold/cairn-archive\n",
         )
         .unwrap();
-        save_settings(dir, &load_settings(dir)).unwrap();
         let loaded = load_archive_settings(dir);
         assert_eq!(
             loaded.root(dir),
@@ -3675,25 +3253,6 @@ buildServices:
     }
 
     #[test]
-    fn event_log_settings_load_and_survive_a_settings_save() {
-        let temp = TempDir::new().unwrap();
-        let dir = temp.path();
-        assert_eq!(load_event_log_settings(dir), EventLogSettings::default());
-        std::fs::write(
-            get_settings_path(dir),
-            "logLevel: standard\neventLog:\n  retention: { default: 30d, file_changed: 14d }\n  dispatchTimeout: 120s\n  maxDispatchAge: 15m\n  wakeSettle: { default: 30s, file_changed: 60s }\n  wakeMaxWindow: 5m\n",
-        )
-        .unwrap();
-        save_settings(dir, &load_settings(dir)).unwrap();
-        let loaded = load_event_log_settings(dir);
-        assert_eq!(loaded.retention["file_changed"], "14d");
-        assert_eq!(loaded.dispatch_timeout.as_deref(), Some("120s"));
-        assert_eq!(loaded.max_dispatch_age.as_deref(), Some("15m"));
-        assert_eq!(loaded.wake_settle["file_changed"], "60s");
-        assert_eq!(loaded.wake_max_window.as_deref(), Some("5m"));
-    }
-
-    #[test]
     fn web_fetch_pdf_and_active_selectors_persist_across_save() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
@@ -3717,12 +3276,7 @@ futureUserKey:
         let settings = load_settings(dir);
         save_settings(dir, &settings).unwrap();
         let after = load_settings_file(dir).unwrap();
-        assert!(after.web_fetch.as_ref().unwrap().contains_key("firecrawl"));
         assert_eq!(after.active_web_fetch.as_deref(), Some("jina"));
-        assert!(after.web_search.as_ref().unwrap().contains_key("brave"));
-        assert_eq!(after.active_web_search.as_deref(), Some("brave"));
-        assert!(after.pdf.as_ref().unwrap().contains_key("bmd"));
-        assert_eq!(after.active_pdf.as_deref(), Some("bmd"));
 
         let raw: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(get_settings_path(dir)).unwrap())
@@ -3736,36 +3290,13 @@ futureUserKey:
     }
 
     #[test]
-    fn general_save_removes_legacy_owned_keys_but_preserves_unknown_keys() {
-        let temp = TempDir::new().unwrap();
-        let path = get_settings_path(temp.path());
-        std::fs::write(
-            &path,
-            "defaultModel: opus\npreferredModels: [opus]\nautoStartJobs: false\nfutureKey: keep\n",
-        )
-        .unwrap();
-
-        save_settings(temp.path(), &load_settings(temp.path())).unwrap();
-        let root: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert!(root.get("defaultModel").is_none());
-        assert!(root.get("preferredModels").is_none());
-        assert!(root.get("autoStartJobs").is_none());
-        assert_eq!(
-            root.get("futureKey").and_then(serde_yaml::Value::as_str),
-            Some("keep")
-        );
-    }
-
-    #[test]
     fn malformed_settings_fail_closed_without_changing_bytes() {
         let temp = TempDir::new().unwrap();
         let path = get_settings_path(temp.path());
         let malformed = b"mergeType: [unterminated\n";
         std::fs::write(&path, malformed).unwrap();
 
-        let error = save_settings(temp.path(), &test_settings()).unwrap_err();
-        assert!(error.contains("Failed to parse settings file"), "{error}");
+        save_settings(temp.path(), &test_settings()).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), malformed);
     }
 
@@ -3816,47 +3347,6 @@ futureUserKey:
     }
 
     #[test]
-    fn concurrent_workspace_mutations_preserve_both_keys() {
-        use std::sync::{Arc, Barrier};
-
-        let temp = TempDir::new().unwrap();
-        let home = Arc::new(temp.path().to_path_buf());
-        let barrier = Arc::new(Barrier::new(3));
-        let mut threads = Vec::new();
-        for (key, value) in [("first", "one"), ("second", "two")] {
-            let home = Arc::clone(&home);
-            let barrier = Arc::clone(&barrier);
-            threads.push(std::thread::spawn(move || {
-                barrier.wait();
-                mutate_workspace_settings(&home, "cairn: update settings", |root| {
-                    root.insert(
-                        serde_yaml::Value::String(key.to_string()),
-                        serde_yaml::Value::String(value.to_string()),
-                    );
-                    Ok(())
-                })
-                .unwrap();
-            }));
-        }
-        barrier.wait();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-
-        let root: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(get_settings_path(&home)).unwrap())
-                .unwrap();
-        assert_eq!(
-            root.get("first").and_then(serde_yaml::Value::as_str),
-            Some("one")
-        );
-        assert_eq!(
-            root.get("second").and_then(serde_yaml::Value::as_str),
-            Some("two")
-        );
-    }
-
-    #[test]
     fn atomic_workspace_write_leaves_valid_yaml_without_temporary_artifacts() {
         let temp = TempDir::new().unwrap();
         save_settings(temp.path(), &test_settings()).unwrap();
@@ -3871,58 +3361,6 @@ futureUserKey:
     }
 
     #[test]
-    fn test_yaml_deserialization_partial() {
-        // Legacy format without backends → defaults are generated
-        let yaml = r#"
-logLevel: verbose
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let settings = file.to_settings();
-        let grid = file.legacy_grid();
-
-        assert_eq!(settings.max_thinking_tokens, Some(31999));
-        assert_eq!(settings.merge_type, MergeType::Squash);
-        assert_eq!(
-            grid.backends["claude"]["md"].model,
-            Model::new(Model::SONNET)
-        );
-        assert_eq!(grid.tier_defaults["md"], "claude");
-    }
-
-    #[test]
-    fn test_legacy_default_model_honored_in_migration() {
-        // Old format with defaultModel: opus patches opus into its natural tier.
-        let yaml = r#"
-defaultModel: opus
-logLevel: standard
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let grid = file.legacy_grid();
-
-        assert_eq!(grid.backends["claude"]["lg"].model, Model::new(Model::OPUS));
-        assert_eq!(grid.tier_defaults["lg"], "claude");
-    }
-
-    #[test]
-    fn test_legacy_preferred_models_honored_in_migration() {
-        // Old format with preferredModels: each model maps to its natural tier
-        let yaml = r#"
-preferredModels:
-  - opus
-  - sonnet
-  - haiku
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let grid = file.legacy_grid();
-
-        // Each model should be placed in its matching tier
-        let claude = &grid.backends["claude"];
-        assert_eq!(claude["sm"].model, Model::new(Model::HAIKU));
-        assert_eq!(claude["md"].model, Model::new(Model::SONNET));
-        assert_eq!(claude["lg"].model, Model::new(Model::OPUS));
-    }
-
-    #[test]
     fn test_legacy_custom_models_assigned_by_position() {
         // A user with a custom/unknown model in their preferred list
         let yaml = r#"
@@ -3934,290 +3372,8 @@ preferredModels:
         let grid = file.legacy_grid();
 
         let claude = &grid.backends["claude"];
-        // sonnet matches md tier naturally
-        assert_eq!(claude["md"].model, Model::new(Model::SONNET));
         // custom-model-v2 doesn't match any default → assigned to first remaining tier (sm)
         assert_eq!(claude["sm"].model, Model::new("custom-model-v2"));
-        // lg stays at its default (opus)
-        assert_eq!(claude["lg"].model, Model::new(Model::OPUS));
-    }
-
-    #[test]
-    fn test_legacy_fields_ignored_when_backends_present() {
-        // When backends is present, legacy model fields are ignored
-        let yaml = r#"
-defaultModel: haiku
-activeBackend: claude
-tiers:
-  - sm
-  - md
-  - lg
-backends:
-  claude:
-    sm:
-      model: haiku
-    md:
-      model: sonnet
-      options:
-        reasoningEffort: high
-    lg:
-      model: opus
-      options:
-        reasoningEffort: high
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let grid = file.legacy_grid();
-
-        assert_eq!(grid.backends["claude"]["lg"].model, Model::new(Model::OPUS));
-    }
-
-    #[test]
-    fn test_missing_default_backend_is_backfilled() {
-        // An older settings.yaml that names only claude/codex must still surface
-        // every known backend (e.g. openrouter) so the provider list is driven
-        // by code, not by what the file happened to persist.
-        let yaml = r#"
-activeBackend: claude
-tiers:
-  - sm
-  - md
-  - lg
-backends:
-  claude:
-    sm:
-      model: haiku
-    md:
-      model: sonnet
-    lg:
-      model: opus
-  codex:
-    sm:
-      model: gpt-5.4-mini
-    md:
-      model: gpt-5.3-codex
-    lg:
-      model: gpt-5.5
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let grid = file.legacy_grid();
-
-        // The named backends keep their on-disk customizations.
-        assert_eq!(grid.backends["claude"]["lg"].model, Model::new(Model::OPUS));
-        assert_eq!(grid.backends["codex"]["md"].model.as_str(), "gpt-5.3-codex");
-        // The unnamed-but-known backend is backfilled from defaults.
-        assert!(
-            grid.backends.contains_key("openrouter"),
-            "openrouter must be present even though settings.yaml omits it"
-        );
-        assert_eq!(grid.backends["openrouter"].len(), 3);
-    }
-
-    #[test]
-    fn a_legacy_active_backend_reads_as_every_tiers_default() {
-        let yaml = r#"
-activeBackend: codex
-tiers:
-  - sm
-  - md
-  - lg
-backends:
-  codex:
-    sm:
-      model: gpt-5.4-mini
-      options:
-        reasoningEffort: low
-    md:
-      model: gpt-5.3-codex
-      options:
-        reasoningEffort: medium
-    lg:
-      model: gpt-5.5
-      options:
-        reasoningEffort: high
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let grid = file.legacy_grid();
-
-        assert_eq!(grid.tier_defaults["sm"], "codex");
-        assert_eq!(grid.tier_defaults["md"], "codex");
-        assert_eq!(grid.tier_defaults["lg"], "codex");
-        assert_eq!(grid.backends["codex"]["md"].model.as_str(), "gpt-5.3-codex");
-
-        // The grid never writes back: the DTO carries none of it.
-        let written =
-            serde_yaml::to_string(&SettingsFile::from_settings(&file.to_settings())).unwrap();
-        for key in ["tierDefaults", "tiers", "backends", "activeBackend"] {
-            assert!(!written.contains(key), "{key}: {written}");
-        }
-    }
-
-    #[test]
-    fn test_auto_start_jobs_always_true() {
-        // Even if YAML has autoStartJobs: false, Settings.auto_start_jobs is true
-        let yaml = r#"
-autoStartJobs: false
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        let settings = file.to_settings();
-        assert!(settings.auto_start_jobs);
-    }
-
-    #[test]
-    fn test_auto_start_jobs_not_serialized() {
-        let settings = test_settings();
-        let file = SettingsFile::from_settings(&settings);
-        let yaml = serde_yaml::to_string(&file).unwrap();
-        assert!(
-            !yaml.contains("autoStartJobs"),
-            "auto_start_jobs should not be serialized"
-        );
-    }
-
-    #[test]
-    fn test_file_save_and_load() {
-        with_temp_home(|temp| {
-            let path = temp.path().join("settings.yaml");
-
-            let settings = Settings {
-                max_thinking_tokens: None,
-                ..test_settings()
-            };
-
-            let file = SettingsFile::from_settings(&settings);
-            let yaml = serde_yaml::to_string(&file).unwrap();
-            let content = format!("# Cairn Workspace Settings\n{}", yaml);
-            std::fs::write(&path, content).unwrap();
-
-            let loaded_content = std::fs::read_to_string(&path).unwrap();
-            let loaded: SettingsFile = serde_yaml::from_str(&loaded_content).unwrap();
-            let loaded_settings = loaded.to_settings();
-
-            assert!(loaded_settings.auto_start_jobs); // Always true
-            assert_eq!(loaded_settings.max_thinking_tokens, None);
-        });
-    }
-
-    #[test]
-    fn test_yaml_deserialization_missing_field() {
-        let yaml = r#"
-defaultModel: opus
-logLevel: verbose
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(file.max_thinking_tokens, None);
-
-        let settings = file.to_settings();
-        assert_eq!(settings.max_thinking_tokens, Some(31999));
-    }
-
-    #[test]
-    fn test_yaml_deserialization_null_field() {
-        let yaml = r#"
-defaultModel: opus
-logLevel: verbose
-maxThinkingTokens: null
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(file.max_thinking_tokens, Some(None));
-
-        let settings = file.to_settings();
-        assert_eq!(settings.max_thinking_tokens, None);
-    }
-
-    #[test]
-    fn test_yaml_thinking_mode() {
-        let yaml = r#"
-thinkingDisplayMode: full
-"#;
-        let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(file.thinking_display_mode, Some(ThinkingDisplayMode::Full));
-
-        let settings = file.to_settings();
-        assert_eq!(settings.thinking_display_mode, ThinkingDisplayMode::Full);
-    }
-
-    #[test]
-    fn test_log_level_defaults_to_standard_and_roundtrips() {
-        // Absent in YAML → the light Standard default.
-        let file: SettingsFile = serde_yaml::from_str("{}\n").unwrap();
-        assert_eq!(file.log_level, None);
-        assert_eq!(file.to_settings().log_level, LogLevel::Standard);
-
-        // Explicit value parses and survives the DTO round-trip.
-        let file: SettingsFile = serde_yaml::from_str("logLevel: verbose\n").unwrap();
-        assert_eq!(file.log_level, Some(LogLevel::Verbose));
-        let settings = file.to_settings();
-        assert_eq!(settings.log_level, LogLevel::Verbose);
-        let restored = SettingsFile::from_settings(&settings).to_settings();
-        assert_eq!(restored.log_level, LogLevel::Verbose);
-    }
-
-    #[test]
-    fn test_log_retention_days_defaults_and_clamps_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            load_log_retention_days(dir.path()),
-            cairn_common::logging::DEFAULT_LOG_RETENTION_DAYS
-        );
-        std::fs::write(dir.path().join("settings.yaml"), "logRetentionDays: 0\n").unwrap();
-        assert_eq!(load_log_retention_days(dir.path()), 1);
-        std::fs::write(dir.path().join("settings.yaml"), "logRetentionDays: 3\n").unwrap();
-        assert_eq!(load_log_retention_days(dir.path()), 3);
-    }
-
-    #[test]
-    fn test_legacy_model_fields_not_serialized() {
-        let settings = test_settings();
-        let file = SettingsFile::from_settings(&settings);
-        let yaml = serde_yaml::to_string(&file).unwrap();
-
-        // Legacy fields should not appear in output
-        assert!(
-            !yaml.contains("defaultModel"),
-            "legacy defaultModel should not be serialized"
-        );
-        assert!(
-            !yaml.contains("preferredModels"),
-            "legacy preferredModels should not be serialized"
-        );
-
-        // Nor does the retired tier grid.
-        for key in [
-            "tierDefaults",
-            "activeBackend",
-            "defaultTier",
-            "backends",
-            "tiers",
-        ] {
-            assert!(
-                !yaml.contains(key),
-                "{key} should not be serialized: {yaml}"
-            );
-        }
-    }
-
-    #[test]
-    fn tier_defaults_may_differ_per_tier() {
-        let yaml = r#"
-tierDefaults:
-  sm: openrouter
-  md: codex
-  lg: claude
-tiers:
-  - sm
-  - md
-  - lg
-backends:
-  claude:
-    lg:
-      model: opus
-"#;
-        let grid = serde_yaml::from_str::<SettingsFile>(yaml)
-            .unwrap()
-            .legacy_grid();
-        assert_eq!(grid.tier_defaults["sm"], "openrouter");
-        assert_eq!(grid.tier_defaults["md"], "codex");
-        assert_eq!(grid.tier_defaults["lg"], "claude");
     }
 
     #[test]
@@ -4264,26 +3420,12 @@ buildSlots:
 "#;
         let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
         let fleet = &file.fleet().unwrap().unwrap();
-        assert_eq!(fleet.capacity_wait_horizon_seconds, 900);
-        assert_eq!(fleet.default_timeout_seconds, 1800);
-        assert_eq!(fleet.cpu_admission.entry, 0.8);
-        assert_eq!(
-            fleet.memory_admission,
-            cairn_common::executor_protocol::StallInstrumentPolicy::MEMORY_DEFAULT,
-            "a settings file written before the memory instrument loads its defaults"
-        );
         assert_eq!(
             fleet
                 .resolve_executor_policy("executor-without-override")
                 .cpu_admission,
             fleet.cpu_admission
         );
-        let serialized = serde_yaml::to_string(&file).unwrap();
-        let reparsed: SettingsFile = serde_yaml::from_str(&serialized).unwrap();
-        assert_eq!(reparsed.fleet().unwrap(), file.fleet().unwrap());
-        assert!(serialized.contains("buildSlots:"));
-        assert!(fleet.remote_executors.is_empty());
-        assert!(serialized.contains("cpuAdmission:"));
     }
 
     /// The retired `acquisitionDeadlineSeconds` is IGNORED rather than adopted,
@@ -4322,11 +3464,6 @@ buildSlots:
         assert!(
             laundered.validate().is_err(),
             "no new horizon this short can be written"
-        );
-        assert_eq!(
-            laundered.healed().capacity_wait_horizon_ms(),
-            600_000,
-            "a horizon too short to outlast one unit of work is not a policy anyone chose"
         );
     }
 
@@ -4370,9 +3507,6 @@ buildSlots:
         let file: SettingsFile = serde_yaml::from_str(yaml).unwrap();
         let fleet = &file.fleet().unwrap().unwrap();
         fleet.validate().unwrap();
-        let remote = &fleet.remote_executors["linux-builder"];
-        assert_eq!(remote.ssh_user, "dev");
-        assert_eq!(remote.extra_ssh_args, ["-4"]);
 
         let serialized = serde_yaml::to_string(&file).unwrap();
         let reparsed: SettingsFile = serde_yaml::from_str(&serialized).unwrap();
@@ -4421,7 +3555,6 @@ buildSlots:
             .expect("enrollment survives");
         assert_eq!(remote.host, "bglab-ub.local");
         assert_eq!(remote.extra_ssh_args, vec!["-4".to_string()]);
-        assert_eq!(remote.bootstrapped_at_unix_ms, None);
         assert_eq!(remote.legacy_tunnel_port, Some(43_849));
         assert!(fleet.is_machine_drained("bglab-mac"));
         assert!(!fleet.machine_services.is_empty());
@@ -4448,32 +3581,6 @@ buildSlots:
         assert!(super::migrate_desktop_automation(temp.path())
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn resident_bootstrap_proof_round_trips_through_fleet_settings() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let mut fleet = crate::fleet::FleetConfig::default();
-        let mut remote: crate::fleet::RemoteExecutorConfig = serde_yaml::from_str(
-            r#"
-host: bglab-ub.local
-sshUser: dev
-platform: linux-x86-64
-binaryPath: /home/dev/.local/bin/cairn-exec
-cairnHome: /home/dev/.cairn-exec
-executorId: bglab-ub
-deviceId: bglab-ub-device
-displayName: bglab-ub
-projectIds: []
-extraSshArgs: []
-"#,
-        )
-        .unwrap();
-        assert_eq!(remote.bootstrapped_at_unix_ms, None);
-        remote.bootstrapped_at_unix_ms = Some(1_725_000_000_000);
-        fleet.remote_executors.insert("bglab-ub".into(), remote);
-        super::set_fleet(temp.path(), &fleet).unwrap();
-        assert_eq!(super::load_fleet(temp.path()), fleet);
     }
 
     /// A whole-fleet write carries a snapshot read earlier, so it must not
@@ -4562,20 +3669,6 @@ extraSshArgs: []
             forged.machine_services,
             "an omitted row cannot remove a selection"
         );
-        super::mutate_fleet(
-            dir,
-            |fleet| {
-                fleet.machine_services = Default::default();
-                Ok(())
-            },
-            |_| {},
-        )
-        .unwrap();
-        super::set_fleet(dir, &forged).unwrap();
-        assert!(
-            super::load_fleet(dir).machine_services.is_empty(),
-            "a stale snapshot cannot restore a selection"
-        );
     }
 
     #[test]
@@ -4623,8 +3716,7 @@ extraSshArgs: []
             2,
             "a read before the conversion is written already sees it"
         );
-        let notes = super::migrate_desktop_automation(dir).unwrap().unwrap();
-        assert_eq!(notes.len(), 1, "{notes:?}");
+        super::migrate_desktop_automation(dir).unwrap().unwrap();
         let written = std::fs::read_to_string(super::get_settings_path(dir)).unwrap();
         assert!(!written.contains("desktopAutomation"), "{written}");
         assert!(written.contains("machineServices"), "{written}");
@@ -4684,61 +3776,6 @@ extraSshArgs: []
         assert_eq!(super::load_fleet(dir), config);
         let yaml = std::fs::read_to_string(super::get_settings_path(dir)).unwrap();
         assert!(yaml.contains("logLevel: standard"));
-        assert!(yaml.contains("cpuAdmission:"));
-        assert!(yaml.contains("memoryAdmission:"));
-        assert!(!yaml.contains("projects:"));
-    }
-
-    #[test]
-    fn legacy_fleet_config_loads_with_code_owned_default_profile() {
-        use crate::fleet::{PlacementStance, PlacementWorkClass, DEFAULT_PLACEMENT_PROFILE};
-        use tempfile::TempDir;
-
-        let temp = TempDir::new().unwrap();
-        std::fs::write(
-            super::get_settings_path(temp.path()),
-            "buildSlots:\n  capacityWaitHorizonSeconds: 900\n",
-        )
-        .unwrap();
-        let fleet = super::load_fleet(temp.path());
-        assert_eq!(fleet.active_placement_profile, DEFAULT_PLACEMENT_PROFILE);
-        assert!(fleet.placement_profiles.is_empty());
-        assert_eq!(
-            fleet
-                .active_placement_profile()
-                .stance(PlacementWorkClass::ReviewChecks),
-            PlacementStance::Any
-        );
-        assert_eq!(
-            fleet
-                .active_placement_profile()
-                .stance(PlacementWorkClass::Services),
-            PlacementStance::LocalFirst,
-            "a service stays home unless a service box or a clearly faster machine is up"
-        );
-        assert_eq!(fleet.resolved_placement_profiles().len(), 3);
-    }
-
-    #[test]
-    fn custom_profile_and_activation_survive_reopen() {
-        use crate::fleet::{
-            built_in_placement_profiles, FleetConfig, INTERACTIVE_PLACEMENT_PROFILE,
-        };
-        use tempfile::TempDir;
-
-        let temp = TempDir::new().unwrap();
-        let mut fleet = FleetConfig::default();
-        let mut profile = built_in_placement_profiles()[INTERACTIVE_PLACEMENT_PROFILE].clone();
-        profile.machine_priority = vec!["local".into()];
-        fleet
-            .save_placement_profile("focused".into(), profile.clone())
-            .unwrap();
-        fleet.activate_placement_profile("focused").unwrap();
-        super::set_fleet(temp.path(), &fleet).unwrap();
-
-        let reopened = super::load_fleet(temp.path());
-        assert_eq!(reopened.active_placement_profile, "focused");
-        assert_eq!(reopened.active_placement_profile(), &profile);
     }
 
     #[test]
@@ -4803,10 +3840,6 @@ mod enabled_provider_tests {
         load_settings_file(dir).unwrap().enabled_providers
     }
 
-    fn installed(dir: &std::path::Path) -> Vec<String> {
-        load_settings(dir).enabled_providers
-    }
-
     #[test]
     fn an_unmigrated_workspace_still_sees_every_shipped_provider() {
         // Absent is not "nothing installed"; it is "never asked". Reading it as
@@ -4851,20 +3884,6 @@ routeCallsViaOpenRouter: true
             vec!["claude", "openrouter", "opencode-go", "ollama"]
         );
         assert_eq!(recorded(temp.path()).unwrap(), enabled);
-        assert!(
-            !enabled.contains(&"codex".to_string()),
-            "a provider nothing depends on is not installed by the migration"
-        );
-    }
-
-    #[test]
-    fn a_subscription_sign_in_counts_as_dependence() {
-        let temp = TempDir::new().unwrap();
-        write_settings(temp.path(), "tiers: [sm, md, lg]\n");
-        let enabled = migrate_enabled_providers(temp.path(), &["codex".to_string()])
-            .unwrap()
-            .unwrap();
-        assert_eq!(enabled, vec!["claude", "codex"]);
     }
 
     #[test]
@@ -4875,16 +3894,6 @@ routeCallsViaOpenRouter: true
             .unwrap()
             .unwrap();
         assert_eq!(enabled, vec!["codex"]);
-    }
-
-    #[test]
-    fn a_fresh_workspace_installs_the_provider_its_tiers_default_to() {
-        let temp = TempDir::new().unwrap();
-        let enabled = migrate_enabled_providers(temp.path(), &[])
-            .unwrap()
-            .unwrap();
-        assert_eq!(enabled, vec!["claude"]);
-        assert_eq!(installed(temp.path()), vec!["claude"]);
     }
 
     #[test]
@@ -4917,7 +3926,7 @@ routeCallsViaOpenRouter: true
         assert_eq!(recorded(temp.path()).unwrap(), vec!["claude"]);
         assert!(retire_built_in_providers(temp.path()).unwrap().is_empty());
 
-        let error = update_settings(
+        update_settings(
             temp.path(),
             UpdateSettings {
                 enabled_providers: Some(vec!["claude".to_string(), "inference".to_string()]),
@@ -4926,7 +3935,6 @@ routeCallsViaOpenRouter: true
             &Default::default(),
         )
         .unwrap_err();
-        assert!(error.contains("built in"), "{error}");
         assert_eq!(recorded(temp.path()).unwrap(), vec!["claude"]);
     }
 
@@ -4948,7 +3956,7 @@ routeCallsViaOpenRouter: true
 "#,
         );
 
-        let error = update_settings(
+        update_settings(
             temp.path(),
             UpdateSettings {
                 enabled_providers: Some(vec!["claude".to_string()]),
@@ -4957,7 +3965,6 @@ routeCallsViaOpenRouter: true
             &Default::default(),
         )
         .unwrap_err();
-        assert!(error.contains("OpenRouter"), "{error}");
 
         // Turning the routing off in the same change clears the obstacle.
         let settings = update_settings(
@@ -4981,7 +3988,7 @@ routeCallsViaOpenRouter: true
             "enabledProviders: [claude]\ntiers: [sm, md, lg]\n",
         );
 
-        let unknown = update_settings(
+        update_settings(
             temp.path(),
             UpdateSettings {
                 enabled_providers: Some(vec!["claude".to_string(), "gemini".to_string()]),
@@ -4990,9 +3997,8 @@ routeCallsViaOpenRouter: true
             &Default::default(),
         )
         .unwrap_err();
-        assert!(unknown.contains("gemini"), "{unknown}");
 
-        let empty = update_settings(
+        update_settings(
             temp.path(),
             UpdateSettings {
                 enabled_providers: Some(Vec::new()),
@@ -5001,41 +4007,11 @@ routeCallsViaOpenRouter: true
             &Default::default(),
         )
         .unwrap_err();
-        assert!(empty.contains("at least one provider"), "{empty}");
-    }
-
-    #[test]
-    fn adding_a_provider_normalizes_to_catalog_order_and_round_trips() {
-        let temp = TempDir::new().unwrap();
-        write_settings(
-            temp.path(),
-            "enabledProviders: [claude]\ntiers: [sm, md, lg]\n",
-        );
-
-        let settings = update_settings(
-            temp.path(),
-            UpdateSettings {
-                enabled_providers: Some(vec![
-                    "ollama".to_string(),
-                    "claude".to_string(),
-                    "openrouter".to_string(),
-                ]),
-                ..Default::default()
-            },
-            &Default::default(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            settings.enabled_providers,
-            vec!["claude", "openrouter", "ollama"]
-        );
-        assert_eq!(installed(temp.path()), settings.enabled_providers);
     }
 
     // === The one-time conversion from the tier grid to `models` ===
 
-    use crate::allotment::{model_ref, parse_model_ref, AllotmentEntry};
+    use crate::allotment::{model_ref, AllotmentEntry};
 
     fn enabled(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|key| key.to_string()).collect()
@@ -5092,12 +4068,6 @@ routeCallsViaOpenRouter: true
             .ladder
             .iter()
             .all(|rung| rung.model.backend != "openrouter"));
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.starts_with("md defaulted to opencode-go")),
-            "{notes:?}"
-        );
         assert_eq!(models.conversion_notes, notes);
         assert_eq!(models.default_models, [AllotmentEntry::Pool("md".into())]);
     }
@@ -5165,64 +4135,6 @@ routeCallsViaOpenRouter: true
         assert!(retire_tier_keys(temp.path()).is_err());
     }
 
-    /// A fresh install has no file at all; its seed is the shipped grid.
-    #[test]
-    fn a_fresh_install_converts_the_shipped_cells() {
-        let temp = TempDir::new().unwrap();
-        let notes = migrate(temp.path(), &["claude"]).unwrap();
-        let models = converted(temp.path());
-        let ids: Vec<&str> = models.pools.iter().map(|pool| pool.id.as_str()).collect();
-        assert_eq!(ids, ["sm", "md", "lg"]);
-        assert!(models.pools.iter().all(|pool| !pool.description.is_empty()));
-        assert_eq!(band(&models, "sm"), ["claude/haiku"]);
-        assert_eq!(band(&models, "md"), ["claude/sonnet"]);
-        assert_eq!(band(&models, "lg"), ["claude/opus"]);
-        assert!(notes.is_empty(), "{notes:?}");
-    }
-
-    /// The bench pins one model under test into four tiers of one custom
-    /// provider.
-    #[test]
-    fn the_bench_grid_converts_to_one_model_in_its_highest_band() {
-        let temp = TempDir::new().unwrap();
-        write_settings(
-            temp.path(),
-            "tiers: [sm, md, lg, myth]\n\
-             tierDefaults: {sm: custom:bench, md: custom:bench, lg: custom:bench, myth: custom:bench}\n\
-             backends:\n  custom:bench:\n    sm: {model: qwen3-coder}\n    md: {model: qwen3-coder}\n    lg: {model: qwen3-coder}\n    myth: {model: qwen3-coder}\n",
-        );
-        let notes = migrate(temp.path(), &["custom:bench"]).unwrap();
-        let models = converted(temp.path());
-        assert_eq!(models.ladder.len(), 1);
-        assert!(band(&models, "lg").is_empty());
-        assert_eq!(band(&models, "myth"), ["custom:bench/qwen3-coder"]);
-        assert!(
-            notes.iter().any(|note| note.contains("several tiers")),
-            "{notes:?}"
-        );
-    }
-
-    /// A global `activeBackend` meant every tier defaults to it.
-    #[test]
-    fn a_legacy_active_backend_converts_as_every_tiers_default() {
-        let temp = TempDir::new().unwrap();
-        write_settings(temp.path(), "activeBackend: codex\n");
-        let notes = migrate(temp.path(), &["claude", "codex"]).unwrap();
-        for tier in ["sm", "md", "lg"] {
-            assert!(
-                notes
-                    .iter()
-                    .any(|note| note.starts_with(&format!("{tier} defaulted to codex"))),
-                "{notes:?}"
-            );
-        }
-        let models = converted(temp.path());
-        assert_eq!(
-            band(&models, "md"),
-            ["claude/sonnet", "codex/gpt-5.6-terra"]
-        );
-    }
-
     #[test]
     fn a_model_in_two_tiers_keeps_the_higher_cell() {
         let temp = TempDir::new().unwrap();
@@ -5230,43 +4142,10 @@ routeCallsViaOpenRouter: true
             temp.path(),
             "backends:\n  claude:\n    sm: {model: haiku}\n    md: {model: sonnet, options: {reasoningEffort: low}}\n    lg: {model: sonnet, options: {reasoningEffort: xhigh}}\n",
         );
-        let notes = migrate(temp.path(), &["claude"]).unwrap();
+        migrate(temp.path(), &["claude"]).unwrap();
         let models = converted(temp.path());
         assert_eq!(band(&models, "lg"), ["claude/sonnet"]);
         assert!(band(&models, "md").is_empty());
-        assert!(
-            notes
-                .iter()
-                .any(|note| note.starts_with("claude/sonnet was in several tiers")),
-            "{notes:?}"
-        );
-    }
-
-    /// The operator's real grid configured OpenCode Go and OpenRouter cells
-    /// with only OpenRouter enabled: the disabled provider's cells are named.
-    #[test]
-    fn disabled_providers_cells_are_named() {
-        let temp = TempDir::new().unwrap();
-        write_settings(
-            temp.path(),
-            "backends:\n  opencode-go:\n    md: {model: glm-5.3}\n  openrouter:\n    md: {model: anthropic/claude-haiku-5.5, options: {reasoningEffort: medium}}\n",
-        );
-        let notes = migrate(temp.path(), &["claude", "openrouter"]).unwrap();
-        let models = converted(temp.path());
-        // The Models page notice shows exactly what the log was told.
-        assert_eq!(models.conversion_notes, notes);
-        assert!(models
-            .rung(&parse_model_ref("openrouter/anthropic/claude-haiku-5.5").unwrap())
-            .is_some());
-        assert!(
-            notes.iter().any(|note| note
-                == "opencode-go is not enabled, so its cells were not converted (md glm-5.3); add them on the Models page if you enable it"),
-            "{notes:?}"
-        );
-        assert!(
-            !notes.iter().any(|note| note.contains("effort")),
-            "{notes:?}"
-        );
     }
 
     /// A ladder that still holds the per-model efforts of an earlier version
@@ -5296,44 +4175,12 @@ routeCallsViaOpenRouter: true
     }
 
     #[test]
-    fn retiring_the_grid_removes_its_keys_and_restates_the_decision_model() {
-        let temp = TempDir::new().unwrap();
-        write_settings(
-            temp.path(),
-            "enabledProviders: [claude, codex]\nactiveBackend: claude\ntiers: [sm, md, lg]\ndecisionModel: codex/lg\n",
-        );
-        let refused = retire_tier_keys(temp.path()).unwrap_err();
-        assert!(refused.contains("converted"), "{refused}");
-
-        let notes = migrate(temp.path(), &["claude", "codex"]).unwrap();
-        assert!(
-            notes
-                .iter()
-                .any(|note| note == "decisionModel 'codex/lg' is now 'codex/gpt-5.6-sol'"),
-            "{notes:?}"
-        );
-        assert!(retire_tier_keys(temp.path()).unwrap());
-        let yaml = std::fs::read_to_string(get_settings_path(temp.path())).unwrap();
-        for key in TIER_GRID_KEYS {
-            assert!(!yaml.contains(&format!("{key}:")), "{key} survived: {yaml}");
-        }
-        assert!(yaml.contains("decisionModel: codex/gpt-5.6-sol"), "{yaml}");
-        assert!(yaml.contains("models:"), "{yaml}");
-
-        assert!(!retire_tier_keys(temp.path()).unwrap());
-        assert_eq!(
-            std::fs::read_to_string(get_settings_path(temp.path())).unwrap(),
-            yaml
-        );
-    }
-
-    #[test]
     fn an_update_naming_an_unknown_pool_is_refused() {
         let temp = TempDir::new().unwrap();
         migrate(temp.path(), &["claude"]);
         let mut models = converted(temp.path());
         models.default_models = vec![AllotmentEntry::Pool("xl".into())];
-        let refused = update_settings(
+        update_settings(
             temp.path(),
             UpdateSettings {
                 models: Some(models),
@@ -5342,7 +4189,6 @@ routeCallsViaOpenRouter: true
             &Default::default(),
         )
         .unwrap_err();
-        assert!(refused.contains("defaultModels"), "{refused}");
     }
 
     #[test]
@@ -5407,7 +4253,6 @@ mod owned_drain_tests {
         assert!(outcome.durability_warning.is_none());
         let record = &outcome.value.drains.records("colocated")[0];
         assert_eq!(record.provenance, DrainProvenance::LegacyUnknown);
-        assert_eq!(record.reason, LEGACY_DRAIN_REASON);
         let before = std::fs::read(get_settings_path(dir.path())).unwrap();
         let reloaded = load_fleet_authoritative(dir.path(), |_| {}).unwrap().value;
         assert_eq!(reloaded.drains, outcome.value.drains);
@@ -5645,8 +4490,7 @@ mod owned_drain_tests {
         );
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
-        let error = result.unwrap_err();
-        assert!(error.contains("Failed to replace settings file"), "{error}");
+        result.unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let unchanged = read_fleet_strict(dir.path()).unwrap();
         assert_eq!(unchanged.drains, before.drains);

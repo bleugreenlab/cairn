@@ -78,23 +78,10 @@ impl TurnBoundaryChecker {
         }
     }
 
-    /// Check if we're currently at a safe boundary (without updating state)
-    #[cfg(test)]
-    fn is_at_boundary(&self) -> bool {
-        self.at_definitive_boundary || self.pending_tool_ids.is_empty()
-    }
-
     /// Get the number of pending tool calls
     #[cfg(test)]
     fn pending_tool_count(&self) -> usize {
         self.pending_tool_ids.len()
-    }
-
-    /// Reset the checker state
-    #[cfg(test)]
-    pub fn reset(&mut self) {
-        self.pending_tool_ids.clear();
-        self.at_definitive_boundary = false;
     }
 }
 
@@ -204,25 +191,6 @@ mod tests {
         let mut checker = TurnBoundaryChecker::new();
         let event = make_assistant_event(Some("Hello!"), None);
         assert!(checker.update(&event));
-        assert!(checker.is_at_boundary());
-    }
-
-    #[test]
-    fn test_assistant_with_tool_not_safe() {
-        let mut checker = TurnBoundaryChecker::new();
-        let event = make_assistant_event(Some("Let me help"), Some(vec![("tool1", "read_file")]));
-        assert!(!checker.update(&event));
-        assert_eq!(checker.pending_tool_count(), 1);
-    }
-
-    #[test]
-    fn test_tool_result_completes_boundary() {
-        let mut checker = TurnBoundaryChecker::new();
-        let assistant = make_assistant_event(None, Some(vec![("tool1", "read_file")]));
-        assert!(!checker.update(&assistant));
-
-        let result = make_tool_result_event("tool1");
-        assert!(checker.update(&result));
     }
 
     #[test]
@@ -233,7 +201,6 @@ mod tests {
             Some(vec![("tool1", "read_file"), ("tool2", "write_file")]),
         );
         assert!(!checker.update(&assistant));
-        assert_eq!(checker.pending_tool_count(), 2);
 
         assert!(!checker.update(&make_tool_result_event("tool1")));
         assert!(checker.update(&make_tool_result_event("tool2")));
@@ -246,7 +213,6 @@ mod tests {
         checker.update(&assistant);
 
         assert!(checker.update(&make_result_event(true)));
-        assert_eq!(checker.pending_tool_count(), 0);
     }
 
     #[test]

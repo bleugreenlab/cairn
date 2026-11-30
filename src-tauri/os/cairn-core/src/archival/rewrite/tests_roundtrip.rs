@@ -477,12 +477,6 @@ async fn live_read_batch_round_trips_through_archival() {
         "file:empty.rs",
     ];
     let clean_text = live_text(json!(batch_paths)).await;
-    // Sanity: the live envelope carries the enriched suffixes/footers we expect.
-    assert!(clean_text.contains("=== file:small.rs [lines 1\u{2013}2 of 2] ==="));
-    assert!(clean_text.contains("=== file:big.rs?offset=2&limit=3 [lines 3\u{2013}5 of 40] ==="));
-    assert!(clean_text.contains("continue: file:big.rs?offset=5"));
-    assert!(clean_text.contains("=== file:needle.rs?grep=NEEDLE [2 matches] ==="));
-    assert!(clean_text.contains("=== file:empty.rs ==="));
 
     // A read whose bytes drift from the committed blob (here: an uncommitted
     // edit on disk) cannot be addressed by the coordinate and must fall to

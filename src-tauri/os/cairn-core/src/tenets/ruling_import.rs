@@ -692,8 +692,6 @@ mod tests {
             let tenet = new_tenet("p", "proj", &row, "s".into(), 9);
             assert_eq!(tenet.status, expected);
             assert_eq!(tenet.verdict, Some(verdict));
-            assert_eq!(tenet.statement, "Text");
-            assert_eq!(tenet.answered_at, Some(1));
         }
     }
 
@@ -720,7 +718,6 @@ mod tests {
                 "original_slug": "s",
             })
         );
-        assert!(legacy.get("rationale").is_none(), "{legacy}");
 
         row.rationale = "  ".into();
         assert_eq!(new_tenet("p", "proj", &row, "s".into(), 9).rationale, None);

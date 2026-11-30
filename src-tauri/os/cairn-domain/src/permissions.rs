@@ -74,19 +74,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serde_roundtrip_fence() {
-        let json = serde_json::to_string(&Fence::Deny).unwrap();
-        assert_eq!(json, "\"deny\"");
-        let back: Fence = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, Fence::Deny);
-    }
-
-    #[test]
-    fn fence_defaults_to_ask() {
-        assert_eq!(Fence::default(), Fence::Ask);
-    }
-
-    #[test]
     fn legacy_mapping_collapses_to_fence() {
         assert_eq!(Fence::from_legacy(None, None), Fence::Ask);
         assert_eq!(

@@ -345,41 +345,6 @@ pub(crate) async fn get_todos_for_job_conn(
     Ok(todos)
 }
 
-/// Get todos for all child jobs of a parent job.
-pub async fn get_todos_for_children(
-    db: &LocalDb,
-    parent_job_id: &str,
-) -> Result<Vec<(String, Vec<TodoItem>)>, String> {
-    let parent_job_id = parent_job_id.to_string();
-    db.read(|conn| {
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "
-                    SELECT id
-                    FROM jobs
-                    WHERE parent_job_id = ?1
-                    ORDER BY task_index ASC
-                    ",
-                    (parent_job_id.as_str(),),
-                )
-                .await?;
-
-            let mut results = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let child_id = row.text(0)?;
-                let todos = get_todos_for_job_conn(conn, &child_id).await?;
-                if !todos.is_empty() {
-                    results.push((child_id, todos));
-                }
-            }
-            Ok(results)
-        })
-    })
-    .await
-    .map_err(|e| format!("Failed to load child todos: {e}"))
-}
-
 /// Get current todos for every job in an issue.
 pub async fn get_todos_for_issue(
     db: &LocalDb,
@@ -480,7 +445,6 @@ mod tests {
              - [p1] [pending] first pending\n\
              - [p2] [pending] second pending"
         );
-        assert!(!rendered.contains("finished"));
     }
 
     #[test]

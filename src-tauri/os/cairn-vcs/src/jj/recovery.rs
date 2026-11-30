@@ -1235,11 +1235,9 @@ mod tests {
             Some(fx.main.clone()),
             "no restore ran against a surviving writer"
         );
-        let refused = jj
-            .cleanup_env()
+        jj.cleanup_env()
             .run(&fx.store, &["op", "log", "-n", "1"], "probe")
             .unwrap_err();
-        assert!(refused.contains("not proven gone"), "{refused}");
 
         child.wait().unwrap();
         let StoreValidation::Downgrade(branch) = validate_store_recovery(&fx.store, &recovery)

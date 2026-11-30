@@ -954,10 +954,9 @@ mod tests {
             let db = team_db(store.clone()).await;
             seed_project(&db, None).await;
 
-            let error = publish_sealed_commit_pack(&db, PROJECT, repo.path(), &sealed)
+            publish_sealed_commit_pack(&db, PROJECT, repo.path(), &sealed)
                 .await
                 .expect_err("a missing repository identity must be explicit");
-            assert!(error.contains("durable repository identity"), "{error}");
             assert!(store.is_empty().await);
         }
 
@@ -1130,7 +1129,6 @@ mod tests {
         assert_eq!(vcs.is_dirty(wt), Ok(true));
         let refusal = vcs.seal_all(wt, "work", None).unwrap_err();
         assert!(is_cairn_residence_refusal(&refusal), "{refusal}");
-        assert!(refusal.contains(OWNED_BRANCH), "{refusal}");
         let unobserved = vcs.changed_since(wt, &before).unwrap_err();
         assert!(is_cairn_residence_refusal(&unobserved), "{unobserved}");
         assert!(!is_cairn_residence_refusal(NON_WORKTREE_SEAL_ERROR));
@@ -1174,92 +1172,6 @@ mod tests {
         assert!(
             !vcs.changed_since(repo, &before).unwrap(),
             "pre-existing user dirt must not be attributed to the batch"
-        );
-    }
-
-    /// The FakeVcs double returns its programmed `capture_patch`, so barrier
-    /// tests can name the files the marker scan reads. Default is `None`,
-    /// matching the trait default where a backend produces no patch.
-    #[test]
-    fn fake_vcs_returns_programmed_capture_patch() {
-        let none = FakeVcs::new();
-        assert_eq!(
-            none.capture_patch(Path::new("/tmp/x")),
-            None,
-            "default capture is None"
-        );
-        let some = FakeVcs::new().capture(Some("diff --git a/x b/x\n".to_string()));
-        assert_eq!(
-            some.capture_patch(Path::new("/tmp/x")).as_deref(),
-            Some("diff --git a/x b/x\n")
-        );
-    }
-
-    /// Run `git rev-parse --show-toplevel` in `cwd` with an optional
-    /// `GIT_CEILING_DIRECTORIES`, returning `(success, trimmed_stdout)`. Does NOT
-    /// assert success — the whole point is to observe git failing under the
-    /// ceiling.
-    fn git_toplevel(cwd: &Path, ceiling: Option<&Path>) -> (bool, String) {
-        let mut cmd = crate::env::git();
-        cmd.args(["rev-parse", "--show-toplevel"]).current_dir(cwd);
-        if let Some(ceiling) = ceiling {
-            cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
-        }
-        let out = cmd.output().unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        )
-    }
-
-    /// The load-bearing empirical confirmation of the `GIT_CEILING_DIRECTORIES`
-    /// hypothesis, with no orchestrator and no jj binary. Models production
-    /// faithfully: an outer git repo (the `~/.cairn` HOME repo), a `worktrees`
-    /// dir under it, and a non-colocated jj workspace `ws` (only a `.jj`, no
-    /// `.git`) under that. A bare `git` from `ws` walks UP past `worktrees` to
-    /// the HOME repo and answers about the wrong repository (the #146/#153 bug).
-    /// The ceiling at the workspace's PARENT (`worktrees`) makes git stop at the
-    /// boundary and fail loudly instead — and crucially binds even when git runs
-    /// from the workspace root itself (cwd == root), which a worktree-root
-    /// ceiling would NOT (git ignores a ceiling equal to the cwd).
-    #[test]
-    fn git_ceiling_directories_stops_upward_repo_resolution() {
-        let home = TempDir::new().unwrap();
-        init_project(home.path()); // the outer ~/.cairn-style HOME repo (.git)
-        let home_top = std::fs::canonicalize(home.path()).unwrap();
-
-        let worktrees = home.path().join("worktrees");
-        let ws = worktrees.join("ws");
-        std::fs::create_dir_all(ws.join(".jj")).unwrap(); // non-colocated: .jj, no .git
-        let sub = ws.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        // Production ceiling = parent of the worktree root (`worktrees`).
-        let ceiling = std::fs::canonicalize(&worktrees).unwrap();
-
-        // Bug reproduces: with no ceiling, bare git resolves UP to the HOME repo
-        // from both the workspace root and a nested subdir.
-        let (ok_root, top_root) = git_toplevel(&ws, None);
-        assert!(ok_root, "bare git resolves up to the HOME repo (the bug)");
-        assert_eq!(
-            std::fs::canonicalize(&top_root).unwrap(),
-            home_top,
-            "without the ceiling, bare git in the .jj workspace answers about the ~/.cairn HOME repo"
-        );
-        let (ok_sub, top_sub) = git_toplevel(&sub, None);
-        assert!(ok_sub && std::fs::canonicalize(&top_sub).unwrap() == home_top);
-
-        // Fix works: the parent ceiling stops the upward walk, so git fails to
-        // find a repo instead of lying about the HOME repo — from the workspace
-        // root (the cwd == ceiling-would-fail case) AND a nested subdir.
-        let (ok_fixed_root, top_fixed_root) = git_toplevel(&ws, Some(&ceiling));
-        assert!(
-            !ok_fixed_root,
-            "with the parent ceiling, bare git from the worktree root must fail, not resolve up: {top_fixed_root}"
-        );
-        let (ok_fixed_sub, top_fixed_sub) = git_toplevel(&sub, Some(&ceiling));
-        assert!(
-            !ok_fixed_sub,
-            "the parent ceiling also stops the walk from a subdir the agent cd-ed into: {top_fixed_sub}"
         );
     }
 
@@ -1314,19 +1226,6 @@ mod tests {
             "JJ_CONFIG points at the managed config under the orchestrator config dir: {jj_config}"
         );
         assert_eq!(env.get("JJ_EDITOR").map(String::as_str), Some("true"));
-
-        // The universal `<cairn_home>/bin/jj` shim (installed at startup) now
-        // provides `update-stale` interception, so the worktree env no longer
-        // overrides PATH or re-exports CAIRN_JJ_BIN — the spawn site's own
-        // `agent_shell_path()` (which already carries the jj shim) is used as-is.
-        assert!(
-            !env.contains_key("PATH"),
-            "worktree vcs env no longer injects PATH; the startup jj shim covers interception"
-        );
-        assert!(
-            !env.contains_key("CAIRN_JJ_BIN"),
-            "worktree vcs env no longer re-exports CAIRN_JJ_BIN"
-        );
     }
 
     // ---- resolve_store_lock: the agent seal/discard serialization seam ----

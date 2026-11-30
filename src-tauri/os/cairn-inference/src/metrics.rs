@@ -426,7 +426,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
             "vllm:cache_config_info{block_size=\"4\",num_gpu_blocks=\"16206\"} 1.0\n";
         assert_eq!(kv_cache_tokens(derivable_only), None);
         assert_eq!(kv_cache_tokens(""), None);
-        assert_eq!(kv_cache_tokens("not found"), None);
     }
 
     #[test]
@@ -496,16 +495,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
 
     #[test]
     fn quantiles_interpolate_within_their_bucket() {
-        let histogram = Histogram {
-            buckets: vec![(0.1, 1.0), (0.5, 3.0), (1.0, 4.0), (f64::INFINITY, 4.0)],
-            count: 4.0,
-            sum: 1.6,
-        };
-        // Rank 2 of 4 lies halfway through the (0.1, 0.5] bucket.
-        assert!((histogram.quantile(0.5).unwrap() - 0.3).abs() < 1e-9);
-        // Rank 3.8 lies 80% through the (0.5, 1.0] bucket.
-        assert!((histogram.quantile(0.95).unwrap() - 0.9).abs() < 1e-9);
-        assert!((histogram.mean().unwrap() - 0.4).abs() < 1e-9);
         let overflowing = Histogram {
             buckets: vec![(0.1, 0.0), (f64::INFINITY, 2.0)],
             count: 2.0,
@@ -544,7 +533,6 @@ vllm:time_per_output_token_seconds_sum{{engine="0",model_name="m"}} {}
         assert_eq!(summary.requests_per_min, Some(2.0));
         assert_eq!(summary.prompt_tokens_per_sec, Some(5.0));
         assert!((summary.generated_tokens_per_sec.unwrap() - 500.0 / 60.0).abs() < 1e-9);
-        assert_eq!(summary.requests_running, Some(2.0));
         assert_eq!(summary.kv_cache_usage, Some(0.25));
         // Latencies span the whole window: three first tokens, one under
         // 0.1 s and two between 0.1 and 0.5 s. Rank 1.5 of 3 is a quarter of

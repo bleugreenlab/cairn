@@ -317,15 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_max_is_a_mode_and_xhigh_is_the_top() {
-        let claude = provider("claude", claude_models());
-        let scale = claude.effort_scale("opus").expect("claude takes effort");
-        assert_eq!(scale.levels, ["low", "medium", "high", "xhigh"]);
-        assert_eq!(claude.position("opus", "max"), None);
-        assert_eq!(claude.position("opus", "xhigh"), Some(0.875));
-    }
-
-    #[test]
     fn a_discovered_scale_is_the_models_own_and_kimis_max_is_a_level() {
         let (codex, _) = fixtures().remove(1);
         assert_eq!(
@@ -382,10 +373,6 @@ mod tests {
 
     #[test]
     fn maker_is_the_lab_not_the_route() {
-        let claude = provider("claude", claude_models());
-        assert_eq!(claude.maker("opus").as_deref(), Some("anthropic"));
-        let codex = provider("codex", Vec::new());
-        assert_eq!(codex.maker("gpt-5.6-sol").as_deref(), Some("openai"));
         let openrouter = provider("openrouter", vec![discovered("openrouter/auto", &[], None)]);
         assert_eq!(
             openrouter

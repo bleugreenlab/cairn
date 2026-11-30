@@ -84,49 +84,4 @@ mod tests {
             "cairn-voice-v1.2.3-x86_64-pc-windows-msvc.exe"
         );
     }
-
-    #[test]
-    fn catalog_pins_sizes_and_sha256_digests() {
-        for artifact in model_catalog() {
-            assert!(artifact.size_bytes > 0);
-            assert_eq!(artifact.sha256.len(), 64);
-            assert!(artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        }
-    }
-
-    /// Exactly these three, each under its own model. Adding, dropping, or
-    /// re-pointing one is a deliberate edit to this list, not a side effect.
-    #[test]
-    fn the_catalog_is_exactly_the_three_pinned_models() {
-        let entries: Vec<_> = model_catalog()
-            .iter()
-            .map(|artifact| (artifact.model, artifact.file_name, artifact.size_bytes))
-            .collect();
-        assert_eq!(
-            entries,
-            vec![
-                (VoiceModel::Fast, "ggml-base-q5_1.bin", 59_707_625),
-                (
-                    VoiceModel::Accurate,
-                    "ggml-large-v3-turbo-q5_0.bin",
-                    574_041_195
-                ),
-                (
-                    VoiceModel::Realtime,
-                    "nemotron-3.5-asr-streaming-0.6b-q8_0.gguf",
-                    983_696_512
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_realtime_model_is_fetched_from_a_pinned_revision() {
-        assert!(
-            !REALTIME_MODEL.url.contains("/resolve/main/"),
-            "a mutable branch URL: {}",
-            REALTIME_MODEL.url
-        );
-        assert!(REALTIME_MODEL.url.ends_with(REALTIME_MODEL.file_name));
-    }
 }

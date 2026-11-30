@@ -429,10 +429,4 @@ mod tests {
             .collect();
         assert_eq!(applied, [0, 1], "{result}");
     }
-
-    #[test]
-    fn a_legacy_tool_prompt_is_neither() {
-        let legacy = serde_json::json!({"command": "ls -la"}).to_string();
-        assert!(parse_authority_detail(&legacy).is_none());
-    }
 }

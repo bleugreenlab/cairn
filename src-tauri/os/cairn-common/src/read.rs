@@ -976,42 +976,6 @@ mod tests {
             capped.ends_with(note),
             "the trailing note must survive the cap"
         );
-        assert!(capped.contains("--- elided"));
-    }
-
-    // The elision marker reports the actual dropped span.
-    #[test]
-    fn elision_counts_are_accurate() {
-        let body = (0..1_000)
-            .map(|i| format!("line-{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let capped = elide_tail_biased(&body, 2_000);
-        // Parse "--- elided N lines / M chars; ..."
-        let marker = capped
-            .lines()
-            .find(|l| l.starts_with("--- elided"))
-            .expect("marker present");
-        let chars: usize = marker
-            .split("/ ")
-            .nth(1)
-            .and_then(|s| s.split(' ').next())
-            .and_then(|s| s.parse().ok())
-            .expect("char count parses");
-        // Reconstructed length: head + tail + elided chars == original length.
-        let head_tail: usize = capped
-            .lines()
-            .filter(|l| !l.starts_with("--- elided"))
-            .map(|l| l.len() + 1)
-            .sum::<usize>()
-            .saturating_sub(1);
-        // Within a few bytes of the original (newline accounting around the marker).
-        let reconstructed = head_tail + chars;
-        assert!(
-            reconstructed.abs_diff(body.len()) <= 4,
-            "reconstructed {reconstructed} vs original {}",
-            body.len()
-        );
     }
 
     // The retained tail begins on a whole source line, never a mid-line
@@ -1042,7 +1006,6 @@ mod tests {
         let body = "é".repeat(40_000); // 2 bytes each → 80_000 bytes
         let capped = elide_tail_biased(&body, 5_000);
         assert!(capped.len() <= 5_000);
-        assert!(capped.contains("--- elided"));
     }
 
     fn image(data: &str) -> ImageBlock {

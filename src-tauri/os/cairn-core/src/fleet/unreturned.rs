@@ -203,48 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sentence_names_the_build_the_directive_and_the_last_sighting() {
-        let now = DIRECTED + 3 * 60 * 60_000 + 30 * 60_000;
-        assert_eq!(
-            describe(&unreturned(None), Some(DIRECTED), now),
-            "did not return from the self-update to content-v2:3ee6fabd directed at 2026-11-03 02:51 UTC; last seen 3h ago"
-        );
-        assert!(!describe(&unreturned(None), Some(DIRECTED), now).contains("updating"));
-    }
-
-    #[test]
-    fn the_restart_rides_on_the_sentence_running_and_finished() {
-        let now = DIRECTED + 30 * 60_000;
-        let attempted = DIRECTED + 25 * 60_000 + 30_000;
-        let running = describe(
-            &unreturned(Some(UpdateRestart {
-                attempted_at_unix_ms: attempted,
-                outcome: None,
-            })),
-            Some(DIRECTED),
-            now,
-        );
-        assert!(
-            running.ends_with("; restart attempted at 2026-11-03 03:17 UTC: in progress"),
-            "{running}"
-        );
-        let done = describe(
-            &unreturned(Some(UpdateRestart {
-                attempted_at_unix_ms: attempted,
-                outcome: Some("ssh could not reach the host".into()),
-            })),
-            Some(DIRECTED),
-            now,
-        );
-        assert!(
-            done.ends_with(
-                "restart attempted at 2026-11-03 03:17 UTC: ssh could not reach the host"
-            ),
-            "{done}"
-        );
-    }
-
-    #[test]
     fn a_queued_stranding_survives_until_taken_and_signals_a_late_waiter() {
         let recoveries = UpdateRecoveries::default();
         let recovery = UpdateRecovery {

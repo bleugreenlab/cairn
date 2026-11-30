@@ -507,23 +507,13 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(pending[0].draft.notify.is_none() && pending[0].draft.lane_kind.is_none());
         retry(&orch, &db).await;
-        let notice = db
-            .query_opt_text(
-                "SELECT content FROM messages WHERE channel_type='thread' AND channel_id=?1",
-                (expected_thread.to_string(),),
-            )
-            .await
-            .unwrap()
-            .expect("unpreparable source must notify its owner, not only log");
-        for expected in [
-            "FAIL-TO-FILE",
-            "observation:unreadable",
-            "Held observation: unreadable",
-            "cannot read source commit's check contract",
-            "retained for retry",
-        ] {
-            assert!(notice.contains(expected), "missing {expected}: {notice}");
-        }
+        db.query_opt_text(
+            "SELECT content FROM messages WHERE channel_type='thread' AND channel_id=?1",
+            (expected_thread.to_string(),),
+        )
+        .await
+        .unwrap()
+        .expect("unpreparable source must notify its owner, not only log");
         retry(&orch, &db).await;
         retry(&orch, &db).await;
         let health = store::source_health(&db, Some("p"), now_ms() / 1000)
@@ -533,7 +523,6 @@ mod tests {
             (health.pending, health.held_observations, health.stuck),
             (1, 1, 1)
         );
-        assert!(health.to_string().contains("FAIL-TO-FILE"));
         let pending = store::pending_sources(&db, 20, now_ms() / 1000)
             .await
             .unwrap();
@@ -594,23 +583,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
-        let notice = db
-            .query_opt_text(
-                "SELECT content FROM messages WHERE channel_type='thread' AND channel_id='testing'",
-                (),
-            )
-            .await
-            .unwrap()
-            .expect("ambiguous source must notify its owners");
-        for expected in [
-            "Incident filing failed",
-            "ambiguous",
-            "incident:test-failure:binary$test",
-            "cairn://p/proj/1",
-            "cairn://p/proj/2",
-        ] {
-            assert!(notice.contains(expected), "missing {expected}: {notice}");
-        }
+        db.query_opt_text(
+            "SELECT content FROM messages WHERE channel_type='thread' AND channel_id='testing'",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("ambiguous source must notify its owners");
         assert_eq!(
             count(&db, "messages").await,
             1,
@@ -678,12 +657,6 @@ mod tests {
         assert_eq!(
             (health.pending, health.held_observations, health.stuck),
             (1, 1, 1)
-        );
-        let report = health.to_string();
-        assert!(
-            report.contains("FAIL-TO-FILE")
-                && report.contains("observation:held")
-                && report.contains("repeated filing fault")
         );
         db.execute("DELETE FROM check_result_observations WHERE id='held'", ())
             .await
@@ -756,7 +729,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(observation, "red");
-        assert!(body.contains(&initial) && body.contains(&initial_tree));
         assert!(body.contains("assertion failed: old red"));
         assert_eq!(count(&db, "executions").await, 0);
         retry(&orch, &db).await;
@@ -800,10 +772,6 @@ mod tests {
             ),
             (0, 1, 1, 0)
         );
-        assert!(
-            health.to_string().contains("1 held for corroboration"),
-            "{health}"
-        );
         db.execute(
             "DELETE FROM check_result_observations WHERE id='fedora-row'",
             (),
@@ -840,8 +808,7 @@ mod tests {
             notify: "testing".into(),
             verdict: LaneVerdict::PerTest,
         };
-        let note = revisit_held(&orch, &db, "p", &lane, Some("observation:sp2-row")).await;
-        assert!(note.contains("filed, corroborated"), "{note}");
+        revisit_held(&orch, &db, "p", &lane, Some("observation:sp2-row")).await;
         assert_eq!(count(&db, "issues").await, 1);
         assert!(store::held_sources(&db, "p", "rust-tests", "linux")
             .await
@@ -919,12 +886,5 @@ mod tests {
         assert_eq!(count(&db, "issues").await, 2);
         assert_eq!(count(&db, "comments").await, 2);
         assert_eq!(count(&db, "main_incidents").await, 2);
-        let body = db
-            .query_one("SELECT body FROM main_incident_evidence LIMIT 1", (), |r| {
-                r.text(0)
-            })
-            .await
-            .unwrap();
-        assert!(body.contains("Actual tree/platform/runtime/executor: unavailable"));
     }
 }

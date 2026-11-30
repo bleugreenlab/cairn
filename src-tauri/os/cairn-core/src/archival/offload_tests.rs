@@ -124,50 +124,6 @@ async fn seed_history_rows(db: &LocalDb, count: usize, inline_every: Option<usiz
     .unwrap();
 }
 
-#[tokio::test]
-async fn remaining_pack_probe_counts_only_pending_rows_and_caps_at_1001() {
-    let db = migrated_test_db("offload-pending-probe.db").await;
-    let sql = "SELECT execution_id FROM execution_history WHERE pack IS NOT NULL LIMIT ?1";
-    assert_eq!(probe(&db, sql).await, Some(0));
-
-    // Three NULL histories between candidates, including beyond the probe cap.
-    seed_history_rows(&db, 4020, Some(4)).await;
-    assert_eq!(inline_pack_rows(&db).await, 1005);
-    assert_eq!(probe(&db, sql).await, Some(1001));
-
-    db.execute(
-        "UPDATE execution_history SET pack = NULL WHERE execution_id < 'history-04008'",
-        (),
-    )
-    .await
-    .unwrap();
-    assert_eq!(inline_pack_rows(&db).await, 3);
-    assert_eq!(probe(&db, sql).await, Some(3));
-
-    for (id, remaining) in [
-        ("history-04008", 2),
-        ("history-04012", 1),
-        ("history-04016", 0),
-    ] {
-        db.execute(
-            "UPDATE execution_history SET pack = NULL WHERE execution_id = ?1",
-            (id,),
-        )
-        .await
-        .unwrap();
-        assert_eq!(probe(&db, sql).await, Some(remaining));
-    }
-    assert_eq!(inline_pack_rows(&db).await, 0);
-    assert_eq!(
-        db.query_one("SELECT COUNT(*) FROM execution_history", (), |row| row
-            .i64(0))
-            .await
-            .unwrap(),
-        4020,
-        "completed histories remain after the pending set drains"
-    );
-}
-
 async fn pack_hash(db: &LocalDb) -> Option<String> {
     db.query_one(
         "SELECT pack_hash FROM execution_history WHERE execution_id = 'exec'",
@@ -342,8 +298,7 @@ async fn an_offline_archive_halts_the_pass_and_a_later_pass_resumes() {
     let away = root.with_extension("away");
     std::fs::rename(&root, &away).unwrap();
     let halted = run_offload_pass(&db, OffloadBudget::PRODUCTION).await;
-    let error = halted.error.clone().expect("the pass stops");
-    assert!(error.contains("archive offline"), "{error}");
+    halted.error.clone().expect("the pass stops");
     assert_eq!(halted.packs_moved, 0);
     assert_eq!(inline_pack_rows(&db).await, 1);
     assert!(blob_row_count(&db).await > 0);

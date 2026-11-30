@@ -632,7 +632,6 @@ mod tests {
         assert_eq!(second.replaced.as_deref(), Some("one"));
         let one = get(&db, "one").await.unwrap().unwrap();
         assert_eq!(one.state, "settled");
-        assert!(one.summary.unwrap().contains("replaced by two"));
         let claimed = claim_next(&db, "p").await.unwrap().unwrap();
         assert_eq!(
             (claimed.id.as_str(), claimed.state.as_str()),

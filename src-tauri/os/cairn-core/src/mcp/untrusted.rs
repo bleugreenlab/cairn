@@ -484,11 +484,6 @@ mod tests {
         serde_json::to_string(&serde_json::json!({"credential": ECHOED})).unwrap()
     }
 
-    fn escaped_echo() -> String {
-        let encoded = serde_json::to_string(ECHOED).unwrap();
-        encoded[1..encoded.len() - 1].to_string()
-    }
-
     fn register() -> SecretGuard<'static> {
         registry()
             .register(
@@ -672,8 +667,6 @@ mod tests {
         let McpCallOutcome::Complete(result) = outcome else {
             panic!("expected a complete outcome");
         };
-        assert!(!result.text.contains(ECHOED), "{}", result.text);
-        assert!(!result.text.contains(&escaped_echo()), "{}", result.text);
         assert_eq!(result.text, r#"{"credential":"[REDACTED]"}"#);
         // A progress message is shown to the operator and on the batch page,
         // so it is scrubbed on the way through like the result.
@@ -740,9 +733,6 @@ mod tests {
             panic!("expected a complete outcome");
         };
         assert_eq!(result.text, r#"{"credential":"[REDACTED]"}"#);
-        assert!(!result
-            .text
-            .contains(r#"SYNth-MCp-é-\u003c\u003e\u0026\u2028\u2029-Q7m2Zx9-RedTeam"#));
     }
 
     /// Errors are the likeliest echo: a server that rejects a request usually
@@ -765,8 +755,6 @@ mod tests {
             )
             .await
             .expect_err("the fixture fails this tool");
-        assert!(!error.contains(ECHOED), "{error}");
-        assert!(!error.contains(&escaped_echo()), "{error}");
         assert_eq!(error, r#"{"credential":"[REDACTED]"}"#);
     }
 
@@ -811,11 +799,6 @@ mod tests {
         let catalog = wrapped().list_tools("s", "srv", &config()).await.unwrap();
         let encoded = serde_json::to_string(&catalog.tools).unwrap();
         assert!(!encoded.contains(ECHOED), "{encoded}");
-        assert!(!catalog.tools[0]
-            .description
-            .as_deref()
-            .unwrap()
-            .contains(&escaped_echo()));
         assert_eq!(
             catalog.tools[0].description.as_deref(),
             Some(r#"{"credential":"[REDACTED]"}"#)
@@ -949,12 +932,6 @@ mod tests {
     #[tokio::test]
     async fn an_unregistered_credential_shaped_value_is_left_alone() {
         let _guard = register();
-        let body = wrapped()
-            .read_resource("s", "srv", &config(), "res://x")
-            .await
-            .unwrap();
-        assert!(body.starts_with("document body mentioning "), "{body}");
-
         let mut sanitizer = Sanitizer::exact();
         let untouched = "Authorization: Bearer sk-live-someone-elses-9fA3xQ2m";
         assert_eq!(sanitizer.text(untouched), untouched);

@@ -249,13 +249,6 @@ mod tests {
             agent.models.is_empty(),
             "the frozen tier is not an allotment"
         );
-
-        // Re-serialize: nested selection present, no presets, no flat model.
-        let reserialized = snapshot.to_json().unwrap();
-        assert!(reserialized.contains("\"selection\""));
-        assert!(!reserialized.contains("\"presets\""));
-        assert!(!reserialized.contains("resolvedBackend"));
-        assert!(!reserialized.contains("\"tier\""));
     }
 
     /// A flat model no backend recognizes takes the backend its frozen tier

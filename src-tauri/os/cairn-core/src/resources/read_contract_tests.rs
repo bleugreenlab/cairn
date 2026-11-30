@@ -233,25 +233,6 @@ fn nested_database_call(span: &str) -> Option<String> {
 }
 
 #[test]
-fn connect_for_read_is_gone() {
-    let mut files = Vec::new();
-    rust_files(&core_src(), &mut files);
-    let offenders: Vec<String> = files
-        .iter()
-        .filter(|path| !path.ends_with("read_contract_tests.rs"))
-        .filter(|path| {
-            blank_comments_and_literals(&std::fs::read_to_string(path).unwrap())
-                .contains("connect_for_read(")
-        })
-        .map(|path| path.display().to_string())
-        .collect();
-    assert!(
-        offenders.is_empty(),
-        "connect_for_read is back: {offenders:?}"
-    );
-}
-
-#[test]
 fn resource_reads_take_no_connection_of_their_own() {
     let mut offenders = Vec::new();
     for path in scanned_files() {

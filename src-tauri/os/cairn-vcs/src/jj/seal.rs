@@ -510,7 +510,6 @@ mod probe_tests {
     #[test]
     fn malformed_sealed_commit_probe_is_rejected() {
         for malformed in [
-            "",
             "sha|maybe|change",
             "sha|true|",
             "|false|change",

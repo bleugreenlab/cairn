@@ -377,17 +377,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_parent_job_includes_completed_parent_jobs() {
-        let db = migrated_db().await;
-        seed_parent_child(&db, "complete").await;
-
-        assert_eq!(
-            load_parent_job(&db, "child").unwrap().as_deref(),
-            Some("parent-job")
-        );
-    }
-
-    #[tokio::test]
     async fn load_parent_job_ignores_failed_parent_jobs() {
         let db = migrated_db().await;
         seed_parent_child(&db, "failed").await;

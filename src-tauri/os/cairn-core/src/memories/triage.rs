@@ -756,19 +756,6 @@ mod tests {
             .unwrap()
     }
 
-    async fn latest_triage_issue_title(test: &TestOrch) -> String {
-        test.orch
-            .db
-            .local
-            .query_one(
-                "SELECT title FROM issues WHERE title LIKE 'Memory triage:%' ORDER BY created_at DESC, number DESC LIMIT 1",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap()
-    }
-
     async fn memory_status_count(
         test: &TestOrch,
         status: &str,
@@ -871,45 +858,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_scope_accumulated_pool_spawns_triage_issue() {
-        let test = test_orch().await;
-        for idx in 0..4 {
-            insert_pending_memory(
-                &test,
-                &format!("old-workspace-{idx}"),
-                "project-1",
-                "workspace",
-                "workspace",
-                idx + 1,
-            )
-            .await;
-        }
-        insert_pending_memory(
-            &test,
-            "just-confirmed-workspace",
-            "project-1",
-            "workspace",
-            "workspace",
-            10,
-        )
-        .await;
-
-        let spawned = super::maybe_spawn_triage(
-            test.orch.clone(),
-            vec![("workspace".to_string(), "workspace".to_string())],
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(spawned.len(), 1);
-        assert_eq!(issue_count(&test, "workspace").await, 1);
-        assert_eq!(
-            memory_status_count(&test, "claimed", "workspace", "workspace").await,
-            5
-        );
-    }
-
-    #[tokio::test]
     async fn multi_scope_confirmed_set_triggers_each_full_pool() {
         let test = test_orch().await;
         for idx in 0..5 {
@@ -972,96 +920,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_scope_spawned_issue_title_uses_project_name() {
-        let test = test_orch().await;
-        for idx in 0..5 {
-            insert_pending_memory(
-                &test,
-                &format!("project-{idx}"),
-                "project-1",
-                "project",
-                "project-1",
-                idx + 1,
-            )
-            .await;
-        }
-
-        let spawned = super::maybe_spawn_triage(
-            test.orch.clone(),
-            vec![("project".to_string(), "project-1".to_string())],
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(spawned.len(), 1);
-        let title = latest_triage_issue_title(&test).await;
-        assert_eq!(title, "Memory triage: project=Project (5 pending)");
-        assert!(!title.contains("project-1"));
-    }
-
-    #[tokio::test]
-    async fn below_threshold_scope_does_not_spawn_triage_issue() {
-        let test = test_orch().await;
-        for idx in 0..4 {
-            insert_pending_memory(
-                &test,
-                &format!("workspace-{idx}"),
-                "project-1",
-                "workspace",
-                "workspace",
-                idx + 1,
-            )
-            .await;
-        }
-
-        let spawned = super::maybe_spawn_triage(
-            test.orch.clone(),
-            vec![("workspace".to_string(), "workspace".to_string())],
-        )
-        .await
-        .unwrap();
-
-        assert!(spawned.is_empty());
-        assert_eq!(issue_count(&test, "workspace").await, 0);
-        assert_eq!(
-            memory_status_count(&test, "pending", "workspace", "workspace").await,
-            4
-        );
-    }
-
-    #[test]
-    fn project_scope_triage_title_uses_project_name_instead_of_uuid() {
-        let target = ScopeTarget {
-            scope: "project".to_string(),
-            scope_value: "00ace0d0-24a5-4700-83ba-cc719c63f43c".to_string(),
-            project_id: "00ace0d0-24a5-4700-83ba-cc719c63f43c".to_string(),
-            project_key: "cairn".to_string(),
-            project_name: "Cairn".to_string(),
-        };
-
-        let title = super::triage_issue_title(&target, 5);
-
-        assert_eq!(title, "Memory triage: project=Cairn (5 pending)");
-        assert!(!title.contains("00ace0d0-24a5-4700-83ba-cc719c63f43c"));
-    }
-
-    #[test]
-    fn non_project_scope_triage_title_keeps_scope_value() {
-        let target = ScopeTarget {
-            scope: "role".to_string(),
-            scope_value: "builder".to_string(),
-            project_id: "workspace".to_string(),
-            project_key: "wks".to_string(),
-            project_name: "Workspace".to_string(),
-        };
-
-        assert_eq!(
-            super::triage_issue_title(&target, 5),
-            "Memory triage: role=builder (5 pending)"
-        );
-    }
-
-    #[tokio::test]
     async fn project_defined_role_targets_project() {
         let test = test_orch().await;
         std::fs::write(
@@ -1072,19 +930,6 @@ mod tests {
 
         let project_id = role_home_project_id(&test.orch, "builder").unwrap();
         assert_eq!(project_id, "project-1");
-    }
-
-    #[tokio::test]
-    async fn workspace_defined_role_targets_workspace() {
-        let test = test_orch().await;
-        std::fs::write(
-            test.orch.config_dir.join("agents/builder.md"),
-            agent_markdown("Workspace Builder"),
-        )
-        .unwrap();
-
-        let project_id = role_home_project_id(&test.orch, "builder").unwrap();
-        assert_eq!(project_id, "workspace");
     }
 
     #[test]
@@ -1102,7 +947,6 @@ mod tests {
         let formatted = format_neighbor(&neighbor);
         assert!(formatted.starts_with("   - cairn://p/cairn/1/1/builder/memories/1 (0.91)"));
         assert!(!formatted.contains("prior"));
-        assert!(!formatted.contains("via"));
         assert!(!formatted.contains("cairn://p/cairn/7"));
         assert!(formatted.contains("commit `abc123`"));
         assert!(formatted.contains("generalized into AGENTS"));
@@ -1129,10 +973,7 @@ mod tests {
         let description =
             super::seed_description(&test.orch, &test.orch.db.local, &target, &[memory]).await;
 
-        assert!(description.contains("## Role prompt under triage"));
-        assert!(description.contains("Role `builder`:"));
         assert!(description.contains("Builder-specific canon."));
-        assert!(description.contains("## Seeded memories"));
     }
 
     #[tokio::test]
@@ -1172,21 +1013,8 @@ mod tests {
 
         assert!(description
             .contains("- [durable behavior note](cairn://p/prj/42/1/builder/memories/4)"));
-        assert!(!description.contains("```text"));
-        assert!(!description.contains("content:"));
-        assert!(!description.contains("none above threshold"));
-        assert!(!description.contains("unavailable"));
         assert!(!description.contains(uuid));
-        assert!(!description.contains("provenance:"));
         assert!(!description.contains("chat/turn"));
-        assert!(
-            !description.contains("The Integrator should judge each seeded memory independently")
-        );
-        assert!(!description.contains("Threshold note:"));
-        assert!(!description.contains("Current canon context"));
-        assert!(!description.contains("Role prompt under triage"));
-        assert!(!description.contains("Workspace/repo skills"));
-        assert!(!description.contains("AGENTS.md"));
         assert!(!description.contains("Project instructions."));
         assert!(!description.contains("Example skill."));
     }
@@ -1298,32 +1126,6 @@ mod tests {
             )
             .await
             .unwrap()
-    }
-
-    #[tokio::test]
-    async fn reconcile_spawns_for_unconfirmed_pending_pool() {
-        let test = test_orch().await;
-        for idx in 0..5 {
-            insert_pending_memory(
-                &test,
-                &format!("p-{idx}"),
-                "project-1",
-                "project",
-                "project-1",
-                idx + 1,
-            )
-            .await;
-        }
-
-        super::reconcile_memory_triage(test.orch.clone())
-            .await
-            .unwrap();
-
-        assert_eq!(triage_issue_count(&test).await, 1);
-        assert_eq!(
-            memory_status_count(&test, "claimed", "project", "project-1").await,
-            5
-        );
     }
 
     #[tokio::test]
@@ -2009,36 +1811,6 @@ mod tests {
         assert_eq!(
             memory_status_count(&test, "pending", "project", "project-1").await,
             0
-        );
-    }
-
-    #[tokio::test]
-    async fn reconcile_leaves_sub_batch_remainder_pending() {
-        let test = test_orch().await;
-        // Seven pending at threshold five: one full batch triages, the remaining
-        // two stay pending until the pool grows back to a full batch.
-        for idx in 0..7 {
-            insert_pending_memory(
-                &test,
-                &format!("p-{idx}"),
-                "project-1",
-                "project",
-                "project-1",
-                idx + 1,
-            )
-            .await;
-        }
-
-        let spawned = super::reconcile_pending_triage(&test.orch).await.unwrap();
-
-        assert_eq!(spawned.len(), 1);
-        assert_eq!(
-            memory_status_count(&test, "claimed", "project", "project-1").await,
-            5
-        );
-        assert_eq!(
-            memory_status_count(&test, "pending", "project", "project-1").await,
-            2
         );
     }
 

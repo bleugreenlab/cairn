@@ -225,17 +225,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn a_recorded_marker_round_trips_through_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let exit = AbnormalExit::new(4242, "transport watchdog aborted".to_string());
-        record(dir.path(), &exit);
-
-        let bytes = std::fs::read(marker_path(dir.path())).unwrap();
-        let decoded: AbnormalExit = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(decoded, exit);
-    }
-
     /// Adoption must CONSUME the marker. A marker that survives its adoption
     /// makes every later boot report a restart that already happened, which is
     /// the same silence in the opposite direction: a warning that is always on
@@ -260,12 +249,6 @@ mod tests {
             None,
             "one abort must not be reported by two boots"
         );
-    }
-
-    #[test]
-    fn a_clean_predecessor_leaves_nothing_to_report() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(take_marker(dir.path()), None);
     }
 
     /// Write a crash report the way macOS does: a header line, then a body

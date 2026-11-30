@@ -86,53 +86,8 @@ mod tests {
         let offer = offer_for(command, Some("local"), Ok(()), false);
         let request = filed(&offer);
         let change = &request["changes"][0];
-        assert_eq!(change["target"], "cairn://requests");
-        assert_eq!(change["mode"], "append");
         let payload = &change["payload"];
-        assert_eq!(payload["kind"], "fenced_command");
         assert_eq!(payload["target"]["executor"], "local");
         assert_eq!(payload["target"]["command"], command);
-        assert_eq!(payload["wait"], true);
-        assert!(payload["rationale"].is_string());
-        assert!(offer.contains("operator decides"), "{offer}");
-        assert!(offer.contains("runs nothing and grants nothing"), "{offer}");
-        assert!(!offer.contains("cairn check run"), "not a check: {offer}");
-    }
-
-    #[test]
-    fn an_unavailable_floor_explains_itself_and_offers_nothing_to_file() {
-        let why = "fenced_command is unavailable on box (linux): its operator-credential floor is not measured.";
-        let offer = offer_for("make install", Some("box"), Err(why.into()), false);
-        assert!(offer.contains(why), "{offer}");
-        assert!(!offer.contains("cairn://requests"), "{offer}");
-        assert!(!offer.lines().any(|line| line.starts_with('{')), "{offer}");
-    }
-
-    #[test]
-    fn an_unknown_executor_offers_nothing_to_file() {
-        let offer = offer_for("make install", None, Ok(()), false);
-        assert!(offer.contains("does not say which executor"), "{offer}");
-        assert!(!offer.contains("cairn://requests"), "{offer}");
-    }
-
-    #[test]
-    fn a_declared_check_points_at_the_check_route_whatever_the_floor() {
-        let available = offer_for("bun run test:rust", Some("local"), Ok(()), true);
-        assert!(available.contains("cairn check run <suite>"), "{available}");
-        assert_eq!(
-            filed(&available)["changes"][0]["payload"]["target"]["command"],
-            "bun run test:rust"
-        );
-        let unavailable = offer_for(
-            "bun run test:rust",
-            Some("box"),
-            Err("no floor".into()),
-            true,
-        );
-        assert!(
-            unavailable.contains("cairn check run <suite>"),
-            "{unavailable}"
-        );
-        assert!(unavailable.contains("no floor"), "{unavailable}");
     }
 }

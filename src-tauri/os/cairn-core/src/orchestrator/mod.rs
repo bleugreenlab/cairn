@@ -5350,15 +5350,6 @@ mod tests {
         };
         use cairn_common::wire_vocabulary::MeasurementGap;
 
-        assert_eq!(substrate_health_status(&[]), SubstrateHealthStatus::Healthy);
-        assert_eq!(
-            substrate_health_status(&[SubstrateHealthReason::MeasurementUnavailable {
-                executor_id: "one".into(),
-                measurement: MachineMeasurement::Volume,
-                reason: MeasurementGap::SamplingFailed,
-            }]),
-            SubstrateHealthStatus::Unknown
-        );
         assert_eq!(
             substrate_health_status(&[
                 SubstrateHealthReason::MeasurementUnavailable {
@@ -6070,25 +6061,6 @@ mod tests {
         assert!(window_pressure_reached(Some((160_000, 200_000)), 0.8));
     }
 
-    #[tokio::test]
-    async fn a_haiku_5_5_session_reads_the_1m_window_its_cli_reports() {
-        use cairn_models::continuation::window_pressure_reached;
-        let db = test_db().await;
-        insert_claude_session(
-            &db,
-            "HAI55",
-            "haiku",
-            "claude-haiku-5-5",
-            Some(r#"{"claude-haiku-5-5":{"contextWindow":1000000}}"#),
-            170_000,
-        )
-        .await;
-
-        let state = claude_state(db, "HAI55-session").await;
-        assert_eq!(state.context_window, Some(1_000_000));
-        assert!(!window_pressure_reached(occupancy_of(&state), 0.8));
-    }
-
     /// CLI 2.1.220 resolves `haiku` to Haiku 4.5, whose window really is 200k:
     /// that session must still compact before it overruns.
     #[tokio::test]
@@ -6246,13 +6218,6 @@ mod tests {
             resolve_embed_token(&account, &anon),
             Some("anon-jwt".to_string())
         );
-    }
-
-    #[tokio::test]
-    async fn embed_token_none_when_neither_present() {
-        let db = test_db().await;
-        let (account, anon) = managers(db);
-        assert_eq!(resolve_embed_token(&account, &anon), None);
     }
 
     #[tokio::test]

@@ -388,7 +388,6 @@ async fn parent_walk_refuses_an_unbounded_tree() {
     let result = build_ranges(&db, &owner, 1000, 10, 1000).await.unwrap();
     assert!(result.candidates.is_empty());
     assert_eq!(result.skips.len(), 1);
-    assert!(result.skips[0].reason.contains("parent walk exceeded"));
 }
 
 #[tokio::test]

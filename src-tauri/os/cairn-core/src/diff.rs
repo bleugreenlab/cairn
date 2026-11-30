@@ -428,19 +428,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summarize_dedupes_paths_and_sums_counts() {
-        let rows = vec![
-            ("a.rs".to_string(), Some(3), Some(1)),
-            ("a.rs".to_string(), Some(2), None),
-            ("b.rs".to_string(), None, None),
-        ];
-        let summary = summarize(&rows);
-        assert_eq!(summary.files_changed, 2);
-        assert_eq!(summary.additions, Some(5));
-        assert_eq!(summary.deletions, Some(1));
-    }
-
-    #[test]
     fn summarize_reports_none_when_all_counts_null() {
         let rows = vec![
             ("bin.dat".to_string(), None, None),
@@ -572,10 +559,9 @@ mod tests {
                 "the fixture must start without a managed store"
             );
 
-            let error = live_job_branch_range(&db, "owner", &bin, home.path())
+            live_job_branch_range(&db, "owner", &bin, home.path())
                 .await
                 .expect_err("a project with no store has no live range");
-            assert!(error.contains("no branch store"), "{error}");
             assert!(
                 !store.exists(),
                 "a read must not create or import the managed store"

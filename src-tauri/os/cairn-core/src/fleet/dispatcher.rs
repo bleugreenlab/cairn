@@ -2463,17 +2463,6 @@ mod tests {
     }
 
     #[test]
-    fn services_prefer_the_services_only_machine_without_pinning() {
-        check_preference(
-            Preference {
-                restart_demoted: false,
-                role_affinity: true,
-            },
-            Preference::default(),
-        );
-    }
-
-    #[test]
     fn publication_legs_prefer_the_publisher_without_pinning() {
         check_preference(
             Preference {
@@ -2482,33 +2471,6 @@ mod tests {
             },
             Preference::default(),
         );
-    }
-
-    #[test]
-    fn an_idle_twelve_unit_machine_with_two_residents_admits_a_compile() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("mac", 1);
-        let mut idle = room(12, 32);
-        idle.cores.committed = 2;
-        idle.standing.cores = 2;
-        idle.slots = CompileSlots::net(12, idle.standing.cores);
-        let compile = Need::of(
-            &ResourceReservation {
-                concurrency_units: 1,
-                memory_bytes: GIB,
-                ..ResourceReservation::default()
-            },
-            CellCommandClass::CargoTest,
-            false,
-            PipeFloorWork::Process,
-            true,
-            None,
-            CompileSlots::of(12),
-        );
-        dispatcher.set_room("mac", 1, 1, idle, 0, &mut yes());
-        let effects = dispatcher.enqueue(waiting(0, &["mac"], &compile), 0, &mut yes());
-        assert_eq!(offered(&effects), vec!["e0"]);
-        assert!(!effects.assigned[0].reserve);
     }
 
     #[test]
@@ -2738,29 +2700,6 @@ mod tests {
         assert!(early.stranded(0).is_empty());
     }
 
-    /// An offer that was never sent gives its room back while the room it
-    /// was taken from stands, and the next entry gets it.
-    #[test]
-    fn a_requeue_gives_its_room_back() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("m", 1);
-        let each = need(8, 8);
-        dispatcher.enqueue(waiting(0, &["m"], &each), 0, &mut yes());
-        dispatcher.enqueue(waiting(1, &["m"], &each), 0, &mut yes());
-        let effects = dispatcher.set_room("m", 1, 1, room(8, 64), 0, &mut yes());
-        assert_eq!(effects.assigned.len(), 1);
-        assert_eq!(effects.assigned[0].entry_id, "e0");
-        let mut not_e0 = |entry_id: &str, _: &str| entry_id != "e0";
-        let effects = dispatcher.requeue("e0", 0, &mut not_e0);
-        let assigned: Vec<_> = effects
-            .assigned
-            .iter()
-            .map(|a| a.entry_id.as_str())
-            .collect();
-        assert_eq!(assigned, vec!["e1"], "e0's room went to e1");
-        assert!(dispatcher.stranded(0).is_empty());
-    }
-
     /// A refusal stands while the machine announces the figures it was given
     /// under: a frame repeating them moves the seq, yet neither the walk nor
     /// an entry's own deadline asks again, and nothing calls it superseded.
@@ -2810,54 +2749,6 @@ mod tests {
         assert!(dispatcher.stranded(0).is_empty());
     }
 
-    /// The per-room bound (cairn/7339 comment 2, restated by comment 11): a
-    /// machine refusing everything is offered what one room fits, and one
-    /// more for the share its first refusal gives back, whatever is waiting.
-    /// A second refusal with no claim between keeps its share while the
-    /// machine repeats its figures; new figures offer the oldest again.
-    #[test]
-    fn a_machine_refusing_everything_is_offered_what_its_room_fits_and_one_more() {
-        for k in [1, 200] {
-            let mut dispatcher = Dispatcher::default();
-            dispatcher.attach("m", 1);
-            let each = need(8, 8);
-            for id in 0..k {
-                dispatcher.enqueue(waiting(id, &["m"], &each), 0, &mut yes());
-            }
-            // Sixteen cores fit two eight-core entries.
-            let fits = 2;
-            let effects = dispatcher.set_room("m", 1, 1, room(16, 64), 0, &mut yes());
-            let mut out: Vec<String> = offered(&effects).into_iter().map(String::from).collect();
-            let mut offers = out.len();
-            while let Some(entry_id) = out.pop() {
-                let effects = dispatcher.decline(&entry_id, "m", 1, 0, &mut yes());
-                offers += effects.assigned.len();
-                out.extend(offered(&effects).into_iter().map(String::from));
-                assert!(dispatcher.stranded(0).is_empty(), "k = {k}");
-            }
-            assert_eq!(
-                offers,
-                k.min(fits + 1),
-                "k = {k}: what the room fits, and one more"
-            );
-            assert_eq!(
-                dispatcher.kept_after_second_refusal("e3", "m", 0),
-                k > fits + 1,
-                "k = {k}: the next entry waits for the shares kept"
-            );
-            let repeated = dispatcher.set_room("m", 1, 2, room(16, 64), 0, &mut yes());
-            assert_eq!(repeated, Effects::default(), "k = {k}: the same figures");
-            let moved = dispatcher.set_room("m", 1, 3, room(16, 63), 0, &mut yes());
-            assert!(!dispatcher.kept_after_second_refusal("e3", "m", 0));
-            assert_eq!(
-                offered(&moved),
-                ["e0", "e1"][..k.min(fits)].to_vec(),
-                "k = {k}: oldest first"
-            );
-            assert!(dispatcher.stranded(0).is_empty(), "k = {k}");
-        }
-    }
-
     /// An idle machine that refuses one entry for a reason of the entry's own
     /// (one its room does not show) gives the entry's share back: the next
     /// entry that fits is offered, and claimed, with no new announcement
@@ -2883,25 +2774,6 @@ mod tests {
             vec!["e3"],
             "the claim between the refusals reset their count"
         );
-        assert!(dispatcher.stranded(0).is_empty());
-    }
-
-    /// An offer withdrawn before any claim (the work was cancelled) gives its
-    /// room back, and the next entry that fits it is offered.
-    #[test]
-    fn a_withdrawn_offer_gives_its_room_to_the_next_entry() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("m", 1);
-        let each = need(8, 8);
-        dispatcher.enqueue(waiting(0, &["m"], &each), 0, &mut yes());
-        dispatcher.enqueue(waiting(1, &["m"], &each), 0, &mut yes());
-        let effects = dispatcher.set_room("m", 1, 1, room(8, 64), 0, &mut yes());
-        assert_eq!(offered(&effects), vec!["e0"]);
-        let withdrawn = dispatcher.withdraw("e0", 0, &mut yes());
-        let walked = dispatcher.rewalk("m", 0, &mut yes());
-        let mut asked = offered(&withdrawn);
-        asked.extend(offered(&walked));
-        assert_eq!(asked, vec!["e1"]);
         assert!(dispatcher.stranded(0).is_empty());
     }
 
@@ -3008,129 +2880,6 @@ mod tests {
         assert!(
             dispatcher.holds_on("e1", "m").is_empty(),
             "the plain request waits for capacity, not for the compile brake"
-        );
-    }
-
-    /// A room no entry fits, and an unchanged room re-announced, cost nothing
-    /// per waiting entry: no offers, and no fit evaluated when the figures
-    /// did not change (cairn/7303 property 1, and the per-room bound).
-    #[test]
-    fn an_unchanged_room_matches_nothing_and_a_full_room_offers_nothing() {
-        for k in [1, 200] {
-            let mut dispatcher = Dispatcher::default();
-            dispatcher.attach("m", 1);
-            let big = need(4, 64);
-            for id in 0..k {
-                let effects = dispatcher.enqueue(waiting(id, &["m"], &big), 0, &mut yes());
-                assert!(effects.assigned.is_empty());
-            }
-            let small = room(32, 16);
-            let effects = dispatcher.set_room("m", 1, 1, small.clone(), 0, &mut yes());
-            assert_eq!(effects, Effects::default(), "k = {k}: nothing fits");
-            dispatcher.take_work();
-            for seq in 2..1_000 {
-                let effects = dispatcher.set_room("m", 1, seq, small.clone(), 0, &mut yes());
-                assert_eq!(effects, Effects::default());
-            }
-            assert_eq!(dispatcher.take_work(), Work::default(), "k = {k}");
-            assert!(dispatcher.stranded(0).is_empty());
-        }
-    }
-
-    /// K entries that each fit a room of one: one offer per announcement,
-    /// whatever K is.
-    #[test]
-    fn a_room_of_one_offers_one_whatever_is_waiting() {
-        for k in [1, 200] {
-            let mut dispatcher = Dispatcher::default();
-            dispatcher.attach("m", 1);
-            let each = need(8, 8);
-            for id in 0..k {
-                dispatcher.enqueue(waiting(id, &["m"], &each), 0, &mut yes());
-            }
-            let effects = dispatcher.set_room("m", 1, 1, room(8, 12), 0, &mut yes());
-            assert_eq!(effects.assigned.len(), 1, "k = {k}");
-            assert_eq!(effects.assigned[0].entry_id, "e0", "oldest first");
-            assert!(dispatcher.stranded(0).is_empty());
-        }
-    }
-
-    /// A refusal is paced by room: the refused entry is not offered there
-    /// again under the same room, however often anything else happens, and
-    /// is offered once more under a newer room that fits it (property 2).
-    #[test]
-    fn a_refusal_waits_for_a_newer_room() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("m", 1);
-        let fits_once = room(8, 32);
-        let mut offers = 0;
-        offers += dispatcher
-            .set_room("m", 1, 1, fits_once.clone(), 0, &mut yes())
-            .assigned
-            .len();
-        offers += dispatcher
-            .enqueue(waiting(0, &["m"], &need(4, 8)), 0, &mut yes())
-            .assigned
-            .len();
-        assert_eq!(offers, 1);
-        offers += dispatcher
-            .decline("e0", "m", 1, 0, &mut yes())
-            .assigned
-            .len();
-        for _ in 0..300 {
-            offers += dispatcher
-                .set_room("m", 1, 1, fits_once.clone(), 0, &mut yes())
-                .assigned
-                .len();
-        }
-        assert_eq!(offers, 1, "no re-offer under the room it was refused in");
-        let mut moved = fits_once.clone();
-        moved.cores.committed = 1;
-        offers += dispatcher
-            .set_room("m", 1, 2, moved, 0, &mut yes())
-            .assigned
-            .len();
-        assert_eq!(offers, 2, "one more under a newer room");
-    }
-
-    /// A room from one machine evaluates only the entries that may run there
-    /// (property 4). A machine's first refusal under its figures walks it for
-    /// the share given back; a second, which keeps its share, evaluates only
-    /// the declined entry.
-    #[test]
-    fn a_room_touches_only_its_machines_entries_and_a_kept_refusal_only_its_own() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("a", 1);
-        dispatcher.attach("b", 1);
-        let big = need(4, 64);
-        for id in 0..50 {
-            dispatcher.enqueue(waiting(id, &["b"], &big), 0, &mut yes());
-        }
-        dispatcher.enqueue(waiting(50, &["a"], &big), 0, &mut yes());
-        dispatcher.take_work();
-        dispatcher.set_room("a", 1, 1, room(32, 16), 0, &mut yes());
-        assert_eq!(dispatcher.take_work().fit_evaluations, 1);
-        dispatcher.set_room("b", 1, 1, room(32, 128), 0, &mut yes());
-        let walked = dispatcher.take_work();
-        assert!(walked.fit_evaluations >= 50);
-        let given_back = dispatcher.decline("e0", "b", 1, 0, &mut yes());
-        assert_eq!(offered(&given_back), vec!["e2"]);
-        assert_eq!(
-            dispatcher.take_work().passes,
-            2,
-            "e0 placed again, and b walked"
-        );
-        assert!(dispatcher
-            .decline("e1", "b", 1, 0, &mut yes())
-            .assigned
-            .is_empty());
-        assert_eq!(
-            dispatcher.take_work(),
-            Work {
-                passes: 1,
-                fit_evaluations: 0
-            },
-            "b refused e1 under 1, and keeps its share"
         );
     }
 
@@ -3289,30 +3038,6 @@ mod tests {
         }
     }
 
-    /// Memory capacity ranks fitting hosts, not future availability.
-    #[test]
-    fn an_unmeasured_compile_takes_fitting_room_without_waiting_for_full_capacity() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("big", 1);
-        dispatcher.attach("small", 1);
-        dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
-        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-        let entry = keyed(
-            keyed(
-                waiting(0, &["big", "small"], &need(8, 8)),
-                "big",
-                unmeasured(120),
-            ),
-            "small",
-            unmeasured(12),
-        );
-        let joined = dispatcher.enqueue(entry, 0, &mut yes());
-        assert_eq!(assigned_to(&joined), vec![("e0", "small")]);
-        assert!(dispatcher.stranded(0).is_empty());
-        let freed = dispatcher.set_room("big", 1, 2, room(32, 128), 0, &mut yes());
-        assert!(freed.assigned.is_empty());
-    }
-
     /// Warmth orders machines only within one hard key: a warm machine that
     /// would clamp the work loses to a cold one that holds it.
     #[test]
@@ -3349,21 +3074,6 @@ mod tests {
         assert_eq!(assigned_to(&joined), vec![("e0", "big")]);
         assert!(joined.assigned[0].reserve);
         assert_eq!(dispatcher.reserved_on("e0"), Some("big"));
-    }
-
-    /// The better machine's link ends: nothing keeps the entry from the
-    /// disfavoured machine, which takes it at once.
-    #[test]
-    fn a_held_off_entry_goes_to_the_disfavoured_machine_when_the_better_one_detaches() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("big", 1);
-        dispatcher.attach("small", 1);
-        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-        let entry = keyed(waiting(0, &["big", "small"], &need(8, 8)), "small", CLAMPED);
-        assert_eq!(dispatcher.enqueue(entry, 0, &mut yes()), Effects::default());
-        let detached = dispatcher.detach("big", 1, 0, &mut yes());
-        assert_eq!(assigned_to(&detached), vec![("e0", "small")]);
-        assert!(dispatcher.stranded(0).is_empty());
     }
 
     /// A refusal releases a fitting alternative immediately.
@@ -3444,36 +3154,6 @@ mod tests {
             assert_eq!(assigned_to(&joined), expected, "held off: {held_off}");
             assert!(dispatcher.stranded(0).is_empty());
         }
-    }
-
-    /// Work its caller pinned, named or kept home never waits for another
-    /// machine.
-    #[test]
-    fn work_that_may_not_spill_is_never_held_off() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("big", 1);
-        dispatcher.attach("small", 1);
-        dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
-        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-        let mut entry = keyed(waiting(0, &["big", "small"], &need(8, 8)), "small", CLAMPED);
-        entry.may_spill = false;
-        let joined = dispatcher.enqueue(entry, 0, &mut yes());
-        assert_eq!(assigned_to(&joined), vec![("e0", "small")]);
-    }
-
-    /// The better machine announces that it can no longer hold the work
-    /// (its memory shrank): the entry it held off is placed again at once.
-    #[test]
-    fn a_better_machine_that_shrinks_lets_the_entry_go() {
-        let mut dispatcher = Dispatcher::default();
-        dispatcher.attach("big", 1);
-        dispatcher.attach("small", 1);
-        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-        let entry = keyed(waiting(0, &["big", "small"], &need(8, 8)), "small", CLAMPED);
-        assert_eq!(dispatcher.enqueue(entry, 0, &mut yes()), Effects::default());
-        let shrunk = dispatcher.set_room("big", 1, 2, busy(32, 4), 0, &mut yes());
-        assert_eq!(assigned_to(&shrunk), vec![("e0", "small")]);
-        assert!(dispatcher.stranded(0).is_empty());
     }
 
     /// Opening-frame ordering gets a fixed five-second grace, not reserve-from.

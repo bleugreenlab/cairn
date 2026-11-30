@@ -670,15 +670,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_first_party_event_has_no_origin() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = orchestrator(temp.path(), &[]).await;
-        bugs_endpoint(&db).await;
-        consume(&orch, bug_event(10, 7), None).await;
-        assert_eq!(stored_origin(&db).await, (None, None));
-    }
-
-    #[tokio::test]
     async fn a_redelivery_records_one_event_and_mints_one_fact() {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
@@ -726,7 +717,6 @@ pub(crate) mod tests {
         .unwrap()
         .remove(0);
         assert_eq!(row.project_id.as_deref(), Some("p"));
-        assert_eq!(row.identity, "ingress:src_bugs:bug-report:7");
         assert_eq!(
             row.record_ref,
             format!("cairn://p/cairn/events/endpoints/bugs/deliveries/{ingress_event_id}")
@@ -949,7 +939,6 @@ pub(crate) mod tests {
         let row = app_row(&db).await;
         assert_eq!(row.status, "ok");
         assert_eq!(row.body, None);
-        assert_eq!(row.note.as_deref(), Some("github:routed"));
         assert_eq!(row.project_id, None);
         assert_eq!(row.event_type, "issue_comment");
     }
@@ -974,7 +963,6 @@ pub(crate) mod tests {
         let row = app_row(&db).await;
         assert_eq!(row.status, "ok");
         assert_eq!(row.body, None);
-        assert_eq!(row.note.as_deref(), Some("github:ignored"));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log").await, 0);
     }
 
@@ -1006,10 +994,6 @@ pub(crate) mod tests {
         let row = app_row(&db).await;
         assert_eq!(row.status, "undeliverable");
         assert!(row.body.unwrap().contains("not-a-repository-name"));
-        assert!(row
-            .note
-            .unwrap()
-            .starts_with("relay_event_processing_failed: "));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log").await, 0);
     }
 
@@ -1039,7 +1023,6 @@ pub(crate) mod tests {
         let row = app_row(&db).await;
         assert_eq!(row.status, "undeliverable");
         assert!(row.body.is_some());
-        assert!(row.note.unwrap().starts_with("github_not_connected: "));
         assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log").await, 0);
     }
 

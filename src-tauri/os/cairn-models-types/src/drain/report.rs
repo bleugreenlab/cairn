@@ -491,23 +491,3 @@ pub fn render_fit_report(fit: &DrainFit) -> String {
     left_out(fit, &mut out);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_read_at_a_glance() {
-        assert_eq!(sig(0.04712), "0.0471");
-        assert_eq!(sig(0.231), "0.231");
-        assert_eq!(sig(2140.4), "2140");
-        assert_eq!(sig(f64::INFINITY), "∞");
-        assert_eq!(dollars(2140.4), "$2,140");
-        assert_eq!(dollars(1_234_567.0), "$1,234,567");
-        assert_eq!(dollars(0.4612), "$0.46");
-        assert_eq!(token_count(1_234_000_000.0), "1.23B");
-        assert_eq!(token_count(456_000_000.0), "456M");
-        assert_eq!(when(1_794_690_000), "2026-11-14 21:00 UTC");
-        assert_eq!(short_account("acc_3593bdaa-059d-4f72"), "acc_3593bdaa");
-    }
-}

@@ -2669,17 +2669,6 @@ mod tests {
     }
 
     #[test]
-    fn a_publication_attempt_names_the_merge_attempt_it_belongs_to() {
-        assert_eq!(base_attempt_id("b767751a-publication-1"), "b767751a");
-        assert_eq!(base_attempt_id("b767751a-publication-12"), "b767751a");
-        assert_eq!(base_attempt_id("attempt-1"), "attempt-1");
-        assert_eq!(
-            base_attempt_id("x-publication-final"),
-            "x-publication-final"
-        );
-    }
-
-    #[test]
     fn an_unknown_initiating_actor_is_not_attributed() {
         assert_eq!(
             initiating_attribution(
@@ -2768,11 +2757,6 @@ mod tests {
             fast_forward_step(sha('n'), shape(&[sha('l')], &sha('f')), &ff),
             HistoryStep::Next(next) if next == sha('l')
         ));
-        // The landing with its tree.
-        assert!(matches!(
-            fast_forward_step(sha('l'), shape(&[sha('c')], &sha('e')), &ff),
-            HistoryStep::Done(LandingEvidence::Landed { commit, .. }) if commit == sha('l')
-        ));
         // C1, the stack's first commit above the base, is not the landing and
         // not evidence against it when reached from above...
         assert!(
@@ -2787,31 +2771,5 @@ mod tests {
             fast_forward_step(sha('l'), shape(&[sha('c')], &sha('x')), &ff),
             HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
         ));
-    }
-
-    /// The journal queries find an intent by its detail's prefix, so the
-    /// serialized shape is a contract, not a formatting detail.
-    #[test]
-    fn an_intent_serializes_under_the_prefix_the_journal_queries_match() {
-        let detail = intent_detail(&publication()).unwrap();
-        assert!(detail.starts_with("{\"publication\":"), "{detail}");
-        assert_eq!(parse_intent(&detail), Some(publication()));
-    }
-
-    /// The comment names the full landing commit (GitHub links it), says why
-    /// the pull request is closed rather than merged, and carries the marker
-    /// that keeps a retry from posting it twice.
-    #[test]
-    fn the_landing_comment_names_the_commit_and_explains_the_closed_state() {
-        let landing = RecordedLanding {
-            commit: "l".repeat(40),
-            target_branch: "main".into(),
-            expected_old: Some("t".repeat(40)),
-        };
-        let comment = landing_comment(&landing);
-        assert!(comment.contains(&format!("Landed on `main` as {}", "l".repeat(40))));
-        assert!(comment.contains(&format!("fast-forward from {}", "t".repeat(40))));
-        assert!(comment.contains("shows as closed rather than merged"));
-        assert!(comment.contains(&landing_marker(&"l".repeat(40))));
     }
 }

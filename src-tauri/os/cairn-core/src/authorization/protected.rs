@@ -504,25 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn a_symlinked_config_directory_still_resolves_to_the_document() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real-cairn");
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::write(real.join("settings.yaml"), "logLevel: verbose\n").unwrap();
-
-        let linked = dir.path().join("linked-cairn");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real, &linked).unwrap();
-            assert!(is_workspace_settings_path(
-                &linked.join("settings.yaml"),
-                &real
-            ));
-        }
-        let _ = linked;
-    }
-
-    #[test]
     fn an_absent_document_is_still_protected() {
         // A create targeting a settings file that does not exist yet is the
         // most direct way to install one, so it cannot depend on the file

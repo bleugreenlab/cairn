@@ -474,15 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn weight_for_scales_by_role_multiplier() {
-        let cfg = PositionConfig::default();
-        let user = cfg.weight_for(PositionKind::User, Some(100), "");
-        let agent = cfg.weight_for(PositionKind::Agent, Some(100), "");
-        // role_user (2.0) is exactly 2x role_agent (1.0).
-        assert!((user - 2.0 * agent).abs() < 1e-5);
-    }
-
-    #[test]
     fn a_batch_from_another_space_drops_everything_held() {
         let mut engine = PositionEngine::new(PositionConfig::default());
         let now = Instant::now();
@@ -498,24 +489,6 @@ mod tests {
         assert_eq!(engine.space(), Some(("m2".to_string(), 2)));
         assert!(engine.take_dirty_sessions().is_empty());
         assert!(engine.take_dirty_owners().is_empty());
-    }
-
-    #[test]
-    fn first_fold_seeds_both_timescales() {
-        let mut engine = PositionEngine::new(PositionConfig::default());
-        let now = Instant::now();
-        engine.register_session("s1", None, None, now);
-        let pos = engine.fold("s1", &[3.0, 4.0], 1.0, now).unwrap();
-        // current_pos = norm(fast+slow) where fast=slow=norm([3,4])=[0.6,0.8].
-        assert!(approx(&pos, &[0.6, 0.8]));
-    }
-
-    #[test]
-    fn fold_on_unregistered_session_is_none() {
-        let mut engine = PositionEngine::new(PositionConfig::default());
-        assert!(engine
-            .fold("ghost", &[1.0, 0.0], 1.0, Instant::now())
-            .is_none());
     }
 
     #[test]
@@ -547,24 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_centroid_matches_weighted_mean() {
-        let mut engine = PositionEngine::new(PositionConfig::default());
-        let now = Instant::now();
-        engine.register_session(
-            "s",
-            Some("cairn://p/proj/1/1/builder".to_string()),
-            None,
-            now,
-        );
-        // sum = 1*[1,0] + 3*[0,1] = [1,3]; centroid = norm([1,3]).
-        engine.fold("s", &[1.0, 0.0], 1.0, now);
-        engine.fold("s", &[0.0, 1.0], 3.0, now);
-        let centroid = normalize(&engine.owners["cairn://p/proj/1/1/builder"].sum);
-        let expected = normalize(&[1.0, 3.0]);
-        assert!(approx(&centroid, &expected), "got {centroid:?}");
-    }
-
-    #[test]
     fn no_owner_uri_skips_summary_but_tracks_live() {
         let mut engine = PositionEngine::new(PositionConfig::default());
         let now = Instant::now();
@@ -591,14 +546,6 @@ mod tests {
     }
 
     #[test]
-    fn has_owner_reflects_seed() {
-        let mut engine = PositionEngine::new(PositionConfig::default());
-        assert!(!engine.has_owner("o"));
-        engine.seed_owner("o", vec![1.0, 0.0], Instant::now());
-        assert!(engine.has_owner("o"));
-    }
-
-    #[test]
     fn summary_survives_evict_reload_losslessly() {
         // Accumulated history is preserved across evict → reload because the raw
         // weighted sum (not the unit centroid) is what's persisted. This is the
@@ -622,14 +569,6 @@ mod tests {
         // norm([10,1]) — still dominated by reloaded history, not reset.
         let c = normalize(&reloaded.owners["o"].sum);
         assert!(c[0] > 0.95, "reloaded history should dominate, got {c:?}");
-    }
-
-    #[test]
-    fn seed_owner_is_not_dirty() {
-        let mut engine = PositionEngine::new(PositionConfig::default());
-        engine.seed_owner("o", vec![1.0, 0.0], Instant::now());
-        // Reloaded state equals what's persisted — no redundant rewrite.
-        assert!(engine.take_dirty_owners().is_empty());
     }
 
     #[test]

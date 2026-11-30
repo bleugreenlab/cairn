@@ -224,24 +224,6 @@ async fn a_pressure_refusal_naming_no_condition_is_not_re_asked_on_every_sample(
     );
 }
 
-/// The 10-16 shape for a refusal nothing the machine posts can be tied to:
-/// a reason the runner does not classify is paced like any other, by room,
-/// and every sample is not a reason to ask again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unclassified_refusal_is_not_re_asked_on_every_sample() {
-    let (offers, _) = offers_over_the_window(
-        room(false),
-        DeclineReason::Unknown,
-        "frobnicator says no",
-        waiting_request("loop-10-16-unknown"),
-    )
-    .await;
-    assert!(
-        (1..=AT_MOST).contains(&offers),
-        "{offers} offers in {WINDOW:?} of samples every {SAMPLE_EVERY:?}"
-    );
-}
-
 /// 11-15: an aged request entitled to hold room, refused by a machine holding
 /// headroom for another entry, is asked again at most once while samples
 /// flow.

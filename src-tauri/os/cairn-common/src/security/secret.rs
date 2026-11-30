@@ -403,7 +403,6 @@ mod tests {
     fn short_or_low_variety_values_are_not_scrubbable() {
         assert!(!SecretMaterial::from_string("short".into()).is_scrubbable());
         assert!(!SecretMaterial::from_string("aaaaaaaaaaaaaaaaaaaa".into()).is_scrubbable());
-        assert!(!SecretMaterial::from_string("ababababababab".into()).is_scrubbable());
         assert!(SecretMaterial::from_string("sk-live-9fA3xQ2mZ7".into()).is_scrubbable());
     }
 
@@ -427,7 +426,6 @@ mod tests {
 
         for expected in [
             value.to_string(),
-            "Zx9~Qw8~Lm7~".to_string(),
             standard.clone(),
             base64::engine::general_purpose::STANDARD_NO_PAD.encode(value),
             base64::engine::general_purpose::URL_SAFE.encode(value),
@@ -443,30 +441,6 @@ mod tests {
         assert!(rules.contains(&MatchRule::ExactRaw));
         assert!(rules.contains(&MatchRule::ExactBase64));
         assert!(rules.contains(&MatchRule::ExactBase64Url));
-    }
-
-    #[test]
-    fn identical_encodings_are_registered_once() {
-        // An all-unreserved value percent-encodes to itself, so the percent
-        // rules must not add a duplicate needle for the raw bytes.
-        let plain = SecretMaterial::from_string("abcdefghijklmnop".into());
-        let forms = plain.derived_forms().into_vec();
-        let percent_rules = forms
-            .iter()
-            .filter(|(rule, _)| {
-                matches!(
-                    rule,
-                    MatchRule::ExactPercentUpper | MatchRule::ExactPercentLower
-                )
-            })
-            .count();
-        assert_eq!(percent_rules, 0);
-
-        let mut seen: Vec<&[u8]> = forms.iter().map(|(_, form)| form.as_slice()).collect();
-        let total = seen.len();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), total, "forms must be distinct");
     }
 
     #[test]

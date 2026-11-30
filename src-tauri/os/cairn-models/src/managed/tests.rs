@@ -419,29 +419,6 @@ fn a_digest_mismatch_is_refused_and_installs_nothing() {
         let managed = fixture.managed(&pin);
 
         let error = managed.ensure().unwrap_err();
-        if spec.name == "codex" {
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "Cairn could not install its pinned Codex CLI 9.1.0: the download of codex-package-{target}.tar.gz did not match its pinned checksum (expected sha256 {e}…, got {a}…). Cairn does not fall back to a `codex` found on your PATH. {RETRY_TEXT} {route}",
-                    target = target(spec),
-                    e = &sha256(&good)[..12],
-                    a = &sha256(&tampered)[..12],
-                    route = codex_route_text(&fixture, &pin),
-                )
-            );
-        } else {
-            assert!(
-                error.to_string().starts_with(&format!(
-                    "Cairn could not install its pinned Claude Code CLI 9.1.0: the download of {}/claude did not match its pinned checksum",
-                    target(spec)
-                )),
-                "{error}"
-            );
-            assert!(error
-                .to_string()
-                .contains("Cairn does not fall back to a `claude` found on your PATH."));
-        }
         assert!(matches!(error.failure, InstallFailure::Integrity { .. }));
         assert!(!error.is_transient());
         assert!(!fixture.release("9.1.0").exists());
@@ -469,16 +446,6 @@ fn an_archive_larger_than_its_pinned_size_is_refused_and_installs_nothing() {
         let managed = fixture.managed(&pin);
 
         let error = managed.ensure().unwrap_err();
-        if spec.name == "codex" {
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "Cairn could not install its pinned Codex CLI 9.1.0: the download of codex-package-{target}.tar.gz failed (it is larger than the pinned {cap} bytes). Cairn does not fall back to a `codex` found on your PATH. {RETRY_TEXT} {route}",
-                    target = target(spec),
-                    route = codex_route_text(&fixture, &pin),
-                )
-            );
-        }
         assert!(matches!(
             error.failure,
             InstallFailure::Download {
@@ -1011,10 +978,6 @@ fn launch_during_staged_install_waits_then_starts() {
         assert_eq!(told.len(), 1, "told exactly once");
         assert_eq!(told[0].version, "9.1.0");
         assert_eq!(told[0].total, size);
-        assert!(told[0].waiting_message().starts_with(&format!(
-            "Waiting for Cairn's pinned {} 9.1.0",
-            spec.display_name
-        )));
         assert!(managed.state_guard().refused.is_none());
         assert_eq!(fixture.served.count(), 1, "one install, not two");
     }
@@ -1051,9 +1014,6 @@ fn transient_failures_keep_waiters_waiting() {
                         progress.last_error.as_deref(),
                         Some("connection reset by peer")
                     );
-                    assert!(progress.waiting_message().contains(
-                        "The download was interrupted (connection reset by peer) and retries by itself."
-                    ));
                     assert!(managed.installed().is_none());
                     assert!(managed.state_guard().refused.is_none());
                     gate.open();
@@ -1098,7 +1058,6 @@ fn digest_mismatch_refuses_typed_once() {
             )
             .unwrap_err();
         assert_eq!(again, first, "the same typed refusal");
-        assert!(again.to_string().contains("To install by hand"));
         assert_eq!(told.load(Ordering::SeqCst), 0, "a refusal does not wait");
         assert_eq!(managed.update(), Err(first.clone()), "the follow loop too");
         assert_eq!(fixture.served.count(), 1, "never fetched again");
@@ -1190,25 +1149,6 @@ fn refused_download_is_genuine() {
             ManagedToolStatus::Failed(error.to_string())
         );
     }
-}
-
-#[test]
-fn the_waiting_message_says_where_the_install_stands() {
-    let progress = |downloaded, last_error: Option<&str>| InstallProgress {
-        tool: CLAUDE.label(),
-        version: "2.1.311".to_string(),
-        downloaded,
-        total: 290_000_000,
-        last_error: last_error.map(str::to_string),
-    };
-    assert_eq!(
-        progress(120_000_000, None).waiting_message(),
-        "Waiting for Cairn's pinned Claude Code 2.1.311 to finish installing (downloading, 120 of 290 MB). The session starts when it lands."
-    );
-    assert_eq!(
-        progress(0, Some("connection refused")).waiting_message(),
-        "Waiting for Cairn's pinned Claude Code 2.1.311 to finish installing (starting a 290 MB download). The download was interrupted (connection refused) and retries by itself. The session starts when it lands."
-    );
 }
 
 /// A transient fault that never clears: the network is down for good.

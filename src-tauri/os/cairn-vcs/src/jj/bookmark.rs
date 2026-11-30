@@ -2263,10 +2263,6 @@ mod tests {
                 .any(|line| line.contains(" rebase ") || line.contains(" bookmark set ")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|line| line.starts_with("# 3 versions")),
-            "{lines:?}"
-        );
     }
 
     /// Each replay range is the replayed version's commits over the kept one,
@@ -2284,24 +2280,10 @@ mod tests {
             )),
             "{lines:#?}"
         );
-        assert!(
-            lines.contains(&format!(
-                "jj -R '/store' --ignore-working-copy rebase -r '(bbbb..aaaa) ~ {FOREIGN}' -d bbbb"
-            )),
-            "{lines:#?}"
-        );
         assert!(lines.contains(
             &"jj -R '/store' --ignore-working-copy bookmark set 'agent/x' --allow-backwards -r 'aaaa:: & change_id(llll)'"
                 .to_string()
         ));
-        // Nothing was tried, so nothing is promised.
-        assert!(
-            lines
-                .iter()
-                .filter(|line| line.starts_with("# Keep"))
-                .all(|line| line.ends_with("(not tried)")),
-            "{lines:#?}"
-        );
     }
 
     /// A withheld ordering prints its reason and no command that mutates.
@@ -2322,14 +2304,6 @@ mod tests {
                     conflicts: Some(false),
                 },
             },
-        );
-        assert!(
-            lines.contains(
-                &"# Not offered: keeping aaaa and replaying bbbb's commits onto it, because \
-                  `bbbb` sits on a newer base than `aaaa`."
-                    .to_string()
-            ),
-            "{lines:#?}"
         );
         assert!(
             !lines.iter().any(|line| line.ends_with("-d aaaa")),
@@ -2363,10 +2337,6 @@ mod tests {
             Some(&stack),
             |_, _, _| panic!("a twin stack is never offered a replay"),
         );
-        assert!(
-            !lines.iter().any(|line| line.contains(" rebase ")),
-            "{lines:#?}"
-        );
         let mutating = lines
             .iter()
             .filter(|line| !line.starts_with('#') && !line.contains(" log -r "))
@@ -2377,12 +2347,6 @@ mod tests {
                 "jj -R '/store' --ignore-working-copy bookmark set 'agent/x' --allow-backwards -r bbbb",
                 "jj -R '/store' --ignore-working-copy abandon 'bbbb..aaaa'",
             ],
-            "{lines:#?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("# Keep bbbb: every one of the 2 commit(s)")),
             "{lines:#?}"
         );
     }

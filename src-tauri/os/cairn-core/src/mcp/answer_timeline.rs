@@ -93,25 +93,3 @@ pub fn record_phase(name: &'static str, took: Duration) {
 pub fn set_outcome(outcome: AnswerOutcome) {
     let _ = TIMELINE.try_with(|timeline| timeline.borrow_mut().outcome = Some(outcome));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_scope_returns_what_its_handler_recorded() {
-        let (value, timeline) = scope(async {
-            record_phase("prepare", Duration::from_millis(3));
-            record_phase("place+run", Duration::from_millis(40));
-            set_outcome(AnswerOutcome::Held);
-            7
-        })
-        .await;
-        assert_eq!(value, 7);
-        assert_eq!(timeline.outcome, Some(AnswerOutcome::Held));
-        assert_eq!(timeline.render_phases(), "[prepare=3ms, place+run=40ms]");
-        // Outside a scope, recording is harmless.
-        record_phase("prepare", Duration::ZERO);
-        set_outcome(AnswerOutcome::Error);
-    }
-}

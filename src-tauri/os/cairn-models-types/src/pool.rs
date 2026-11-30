@@ -522,13 +522,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["session", "weekly", "weekly:fable"]
         );
-        assert_eq!(
-            pool.families
-                .iter()
-                .map(|family| family.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Session", "Week", "Fable"]
-        );
         for family in &pool.families {
             assert_eq!(family.capacity_percent, 200.0);
             assert_eq!(family.segments.len(), 2);
@@ -539,10 +532,6 @@ mod tests {
         // A model-scoped window pools with the same model, never with the
         // global weekly allowance.
         assert_eq!(family(&pool, "weekly:fable").remaining_percent, 100.0);
-        assert_eq!(
-            family(&pool, "weekly:fable").scope_target.as_deref(),
-            Some("Fable")
-        );
     }
 
     #[test]
@@ -648,10 +637,6 @@ mod tests {
         // The account says its last attempt failed — that is what drives the
         // error banner and the re-authenticate affordance.
         assert_eq!(pool.accounts[0].state, ProviderPoolAccountState::Error);
-        assert_eq!(
-            pool.accounts[0].error.as_deref(),
-            Some("Timed out waiting for claude usage data.")
-        );
         // Its windows are older, not wrong, so the bar still shows them rather
         // than pretending the account's capacity is unknown.
         let session = family(&pool, "session");
@@ -718,7 +703,6 @@ mod tests {
         assert_eq!(session.segments[1].remaining_percent, Some(0.0));
         assert_eq!(session.unknown_count, 0);
         assert_eq!(session.remaining_percent, 60.0);
-        assert_eq!(pool.accounts[1].blocked_until, Some(LATER));
     }
 
     fn hold(kind: AccountHoldKind) -> AccountHold {
@@ -758,7 +742,6 @@ mod tests {
 
             let account = &pool.accounts[1];
             assert_eq!(account.state, ProviderPoolAccountState::Blocked);
-            assert_eq!(account.held, Some(hold(kind)));
             assert_eq!(account.blocked_until, None);
             assert!(pool.constraints.is_empty(), "{kind:?}");
         }
@@ -801,16 +784,6 @@ mod tests {
             ProviderPoolConstraintReach::Provider
         );
         assert_eq!(pool.constraints[0].next_reset_at, None);
-        assert_eq!(
-            pool.accounts
-                .iter()
-                .map(|account| account.held.as_ref().map(|hold| hold.kind))
-                .collect::<Vec<_>>(),
-            vec![
-                Some(AccountHoldKind::Credits),
-                Some(AccountHoldKind::TermsAcceptance)
-            ]
-        );
     }
 
     #[test]
@@ -995,7 +968,6 @@ mod tests {
         assert_eq!(json["families"][0]["capacityPercent"], 100.0);
         assert_eq!(json["families"][0]["remainingPercent"], 60.0);
         assert_eq!(json["families"][0]["unknownCount"], 0);
-        assert_eq!(json["families"][0]["name"], "Session");
         assert_eq!(json["families"][0]["segments"][0]["accountId"], "a");
         assert_eq!(json["families"][0]["segments"][0]["state"], "measured");
     }

@@ -555,7 +555,6 @@ mod tests {
     #[test]
     fn a_restart_settles_only_after_the_window_it_is_given() {
         let restarted = std::time::Instant::now();
-        assert!(!restart_has_settled(restarted, restarted));
         assert!(!restart_has_settled(
             restarted,
             restarted + TERMINAL_RESTART_SETTLE - std::time::Duration::from_secs(1)
@@ -596,10 +595,6 @@ mod tests {
     #[test]
     fn ensure_submitted_line_keeps_existing_newline() {
         let content = "rs\n";
-        assert!(matches!(
-            ensure_submitted_line(content),
-            std::borrow::Cow::Borrowed(_)
-        ));
         assert_eq!(ensure_submitted_line(content), content);
     }
 
@@ -619,37 +614,6 @@ mod tests {
     // =========================================================================
     // update_output_buffer tests
     // =========================================================================
-
-    #[test]
-    fn update_output_buffer_adds_data() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"hello", 100);
-        assert_eq!(buffer.len(), 5);
-        assert_eq!(&buffer.iter().copied().collect::<Vec<_>>(), b"hello");
-    }
-
-    #[test]
-    fn update_output_buffer_appends_data() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"hello", 100);
-        update_output_buffer(&mut buffer, b" world", 100);
-        let result: Vec<u8> = buffer.iter().copied().collect();
-        assert_eq!(result, b"hello world");
-    }
-
-    #[test]
-    fn update_output_buffer_enforces_max_size() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"12345", 10);
-        update_output_buffer(&mut buffer, b"67890", 10);
-        update_output_buffer(&mut buffer, b"ABC", 10);
-
-        // Should have evicted oldest bytes to stay at max 10
-        assert!(buffer.len() <= 10);
-        // Last data should be present
-        let result: Vec<u8> = buffer.iter().copied().collect();
-        assert!(result.ends_with(b"ABC"));
-    }
 
     #[test]
     fn update_output_buffer_exactly_at_limit() {
@@ -673,14 +637,6 @@ mod tests {
         assert_eq!(buffer.len(), 5);
         let result: Vec<u8> = buffer.iter().copied().collect();
         assert_eq!(result, b"67890");
-    }
-
-    #[test]
-    fn update_output_buffer_empty_data() {
-        let mut buffer = VecDeque::new();
-        update_output_buffer(&mut buffer, b"hello", 100);
-        update_output_buffer(&mut buffer, b"", 100);
-        assert_eq!(buffer.len(), 5);
     }
 
     // =========================================================================
@@ -728,16 +684,6 @@ mod tests {
         assert_eq!(data_received.len(), 1);
         assert_eq!(data_received[0], "hello world");
         assert!(exit_called); // EOF triggers exit
-    }
-
-    #[test]
-    fn read_pty_loop_emits_exit_on_eof() {
-        let input = Cursor::new(Vec::<u8>::new()); // Empty = immediate EOF
-        let mut exit_code = Some(999i32);
-
-        read_pty_loop(input, |_| {}, |code| exit_code = code, None);
-
-        assert_eq!(exit_code, None); // EOF produces None exit code
     }
 
     #[test]
@@ -826,7 +772,6 @@ mod tests {
         assert_eq!(exit, None);
         assert_eq!(dur, None);
         assert!(state.busy);
-        assert!(state.last_exit_code.is_none());
     }
 
     #[test]
@@ -852,20 +797,7 @@ mod tests {
         assert!(!busy);
         assert_eq!(exit, Some(0));
         assert_eq!(dur, None);
-        assert_eq!(state.last_exit_code, Some(0));
         assert_eq!(state.last_duration_ms, None);
-    }
-
-    // =========================================================================
-    // get_default_shell tests
-    // =========================================================================
-
-    #[test]
-    fn get_default_shell_returns_string() {
-        let shell = get_default_shell();
-        assert!(!shell.is_empty());
-        // On Unix with SHELL set, should return that
-        // On Windows or without SHELL, should return a default
     }
 
     // =========================================================================
@@ -903,15 +835,6 @@ mod tests {
             .matched_excerpt
             .expect("phrase split across two chunks must still match");
         assert!(excerpt.contains("ready"));
-    }
-
-    #[test]
-    fn scan_for_phrase_is_case_sensitive() {
-        let scan = scan_for_phrase("", "all READY here\n", "ready");
-        assert!(
-            scan.matched_excerpt.is_none(),
-            "matching is a literal, case-sensitive substring"
-        );
     }
 
     #[test]

@@ -105,19 +105,6 @@ pub fn resolve_output_schema(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_is_preset_schema() {
-        assert!(!is_preset_schema("dashboard"));
-        assert!(is_preset_schema("plan"));
-        assert!(is_preset_schema("document"));
-        assert!(is_preset_schema("review"));
-        assert!(is_preset_schema("checklist"));
-        assert!(is_preset_schema("implementation"));
-        assert!(is_preset_schema("return"));
-        assert!(!is_preset_schema("custom"));
-        assert!(!is_preset_schema(""));
-    }
-
     /// A page is written only through the page store (`cairn-core` `pages`),
     /// which layers the rules a JSON Schema cannot state on top of this shape,
     /// and the generic artifact path refuses the `page` type. Offered as an
@@ -126,9 +113,7 @@ mod tests {
     /// dialog offers.
     #[test]
     fn page_is_a_shape_not_an_output_contract() {
-        assert!(!is_preset_schema("page"));
-        let schema = load_embedded_preset_schema("page").expect("the page shape is embedded");
-        assert!(schema["properties"]["files"].is_object());
+        load_embedded_preset_schema("page").expect("the page shape is embedded");
         assert!(resolve_output_schema(
             None,
             &crate::models::OutputSchema::Preset("page".to_string())

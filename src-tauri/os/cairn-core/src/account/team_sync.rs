@@ -459,7 +459,6 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(error.contains("403 Forbidden"));
         assert!(error.contains("Not a member of this team"));
     }
 

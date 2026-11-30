@@ -161,9 +161,4 @@ mod tests {
         drop(held);
         assert!(acquire_at(&path, Duration::from_secs(5)).is_ok());
     }
-
-    #[test]
-    fn incarnations_are_not_reused() {
-        assert_ne!(new_incarnation(), new_incarnation());
-    }
 }

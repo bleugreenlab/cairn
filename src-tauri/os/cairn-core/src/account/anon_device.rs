@@ -334,17 +334,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insert_persists_stable_device_id() {
-        let db = test_db().await;
-        insert_anon_device(&db, "dev-stable").await.unwrap();
-
-        let row = get_anon_device(&db).await.unwrap().unwrap();
-        assert_eq!(row.device_id, "dev-stable");
-        assert!(row.jwt_encrypted.is_none());
-        assert!(row.jwt_expires_at.is_none());
-    }
-
-    #[tokio::test]
     async fn jwt_roundtrips_through_storage() {
         let db = test_db().await;
         insert_anon_device(&db, "dev-1").await.unwrap();

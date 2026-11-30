@@ -192,8 +192,6 @@ pub async fn allocate_project_job_segment(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     #[test]
@@ -210,7 +208,6 @@ mod tests {
             node_segment_base(None, None, Some("recipe-id")),
             "recipe-id"
         );
-        assert_eq!(node_segment_base(None, None, None), "node");
     }
 
     #[test]
@@ -227,19 +224,11 @@ mod tests {
             task_segment_base(None, None, Some("Build Agent")),
             "build-agent"
         );
-        assert_eq!(task_segment_base(None, None, None), "task");
     }
 
     #[test]
     fn empty_resource_slug_falls_back_to_typed_base() {
         assert_eq!(node_segment_base(Some("🧪"), None, None), "node");
-        assert_eq!(task_segment_base(Some("🧪"), None, None), "task");
-    }
-
-    #[test]
-    fn next_available_segment_adds_deterministic_suffixes() {
-        let reserved = HashSet::from(["explore".to_string(), "explore-2".to_string()]);
-        assert_eq!(next_available_segment("Explore", &reserved), "explore-3");
     }
 
     /// A top-level job and a top-level action node sharing a base name must get

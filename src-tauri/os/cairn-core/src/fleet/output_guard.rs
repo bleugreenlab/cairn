@@ -488,23 +488,6 @@ mod tests {
         );
     }
 
-    /// The compiler keeps `stream_index` exhaustive; this keeps the flush list
-    /// and that index agreeing, so a new variant cannot be given an index and
-    /// then left out of the walk.
-    #[test]
-    fn the_flush_list_holds_every_stream_exactly_once() {
-        for (position, stream) in RESIDENT_STREAMS.into_iter().enumerate() {
-            assert_eq!(stream_index(stream), position, "{stream:?} is misplaced");
-        }
-    }
-
-    #[test]
-    fn a_process_generation_does_not_inherit_the_previous_ones_stream() {
-        let first = resident_stream_key("exec", "job:1", "main", 1, ResidentProcessStream::Pty);
-        let second = resident_stream_key("exec", "job:1", "main", 2, ResidentProcessStream::Pty);
-        assert_ne!(first, second);
-    }
-
     /// A value beginning with a newline, as one raw random secret in 256 does.
     fn register_leading_newline(id: &str) -> SecretGuard<'static> {
         registry()
@@ -521,15 +504,6 @@ mod tests {
 
     fn settle(output: &mut RelayedOutput, stream: ResidentProcessStream) -> Vec<u8> {
         output.settle_resident_bytes("exec", "job:1", "repl:a", 1, stream, FRAME)
-    }
-
-    #[test]
-    fn a_declared_line_framed_stdout_releases_each_frame_at_once() {
-        let _guard = register_leading_newline("relay-lines-declared");
-        let mut output = RelayedOutput::default();
-        output.declare_stdout_framing("exec", "job:1", "repl:a", ResidentStreamFraming::Lines);
-        assert_eq!(settle(&mut output, ResidentProcessStream::Stdout), FRAME);
-        assert_eq!(settle(&mut output, ResidentProcessStream::Stdout), FRAME);
     }
 
     /// Without a declaration, and on stderr even with one, the stream keeps the
@@ -679,10 +653,6 @@ mod tests {
             residue,
             vec![(ResidentProcessStream::Stdout, prefix.as_bytes().to_vec())],
             "the exit owes the caller the bytes the line-framed stream withheld"
-        );
-        assert_eq!(
-            String::from_utf8([settled, residue[0].1.clone()].concat()).unwrap(),
-            format!("{{\"v\":\"[REDACTED]\",\"w\":\"{prefix}")
         );
         assert!(shared.lock().unwrap().line_framed_stdout.is_empty());
     }

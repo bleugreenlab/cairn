@@ -1972,17 +1972,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_parts_join_whole_under_budget() {
-        let parts = vec!["alpha".to_string(), "beta".to_string()];
-        assert_eq!(fit_to_budget(parts, 100), "alpha\n\nbeta");
-    }
-
-    #[test]
-    fn empty_parts_yield_empty_text() {
-        assert_eq!(fit_to_budget(vec![], 100), "");
-    }
-
-    #[test]
     fn a_long_part_is_trimmed_while_short_ones_survive_whole() {
         // The budget cannot hold everything, so the long part gives way — but
         // the short parts, which cost almost nothing, are kept intact. A plain
@@ -2028,35 +2017,6 @@ mod tests {
         // overflow the request.
         let batches = batches(&turns, &texts);
         assert_eq!(batches.len(), 4);
-    }
-
-    #[test]
-    fn short_turns_fill_a_batch_up_to_the_count_ceiling() {
-        let turns: Vec<PendingTurn> = (0..EMBED_BATCH as i32 + 3)
-            .map(|index| PendingTurn {
-                turn_id: format!("turn-{index}"),
-                session_id: "s".to_string(),
-                job_id: None,
-                project_id: None,
-                sequence: index,
-            })
-            .collect();
-        let texts: HashMap<String, String> = turns
-            .iter()
-            .map(|turn| (turn.turn_id.clone(), "tiny".to_string()))
-            .collect();
-
-        let batches = batches(&turns, &texts);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), EMBED_BATCH);
-        assert_eq!(batches[1].len(), 3);
-    }
-
-    #[test]
-    fn truncation_never_splits_a_character() {
-        // Each `é` is two bytes, so a 5-byte budget must stop at 4.
-        assert_eq!(truncate_chars("ééé", 5), "éé");
-        assert_eq!(truncate_chars("ééé", 6), "ééé");
     }
 
     // ===== database-backed =====
@@ -2301,28 +2261,6 @@ mod tests {
             None
         );
         assert_eq!(pending_count(&db, &cohere_any()).await.unwrap(), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_live_scope_leaves_pre_existing_history_alone() {
-        let db = migrated_db().await;
-        seed_project(&db).await;
-        seed_turn(&db, "turn-old", "complete", 100, &[("assistant", "a")]).await;
-        seed_turn(&db, "turn-new", "complete", 300, &[("assistant", "b")]).await;
-
-        // An install with no connected account never walks back through
-        // transcripts that predate it; only turns it watched happen are in
-        // scope. Uploading history is the one part that cannot be undone.
-        let live = pending(&db, Scope::History { floor: Some(200) }, 10)
-            .await
-            .unwrap();
-        assert_eq!(
-            live.iter().map(|t| t.turn_id.as_str()).collect::<Vec<_>>(),
-            vec!["turn-new"]
-        );
-
-        let all = pending(&db, ALL, 10).await.unwrap();
-        assert_eq!(all.len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

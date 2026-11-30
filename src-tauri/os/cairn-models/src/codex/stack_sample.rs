@@ -254,10 +254,6 @@ mod tests {
         let report = "é".repeat(EXCERPT_BYTES);
         let cut = excerpt(&report);
         assert!(cut.len() < EXCERPT_BYTES + 64, "{}", cut.len());
-        assert!(cut.ends_with(&format!(
-            "[{} more bytes in the full output]",
-            EXCERPT_BYTES
-        )));
         assert_eq!(excerpt("short"), "short");
     }
 

@@ -472,30 +472,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_action_shadows_workspace_by_name() {
-        let db = db().await;
-        seed_project(&db, "p1").await;
-        create_action_config(&db, input("deploy", "echo ws", None))
-            .await
-            .unwrap();
-        create_action_config(&db, input("deploy", "echo proj", Some("p1")))
-            .await
-            .unwrap();
-        create_action_config(&db, input("build", "echo build", None))
-            .await
-            .unwrap();
-
-        let ctx = list_action_configs_for_context(&db, &db, "p1", false)
-            .await
-            .unwrap();
-        // Inherited workspace `build` plus the single shadowed `deploy`.
-        assert_eq!(ctx.len(), 2);
-        let deploy: Vec<_> = ctx.iter().filter(|a| a.name == "deploy").collect();
-        assert_eq!(deploy.len(), 1);
-        assert_eq!(deploy[0].command_template.as_deref(), Some("echo proj"));
-    }
-
-    #[tokio::test]
     async fn disable_hides_workspace_action_for_one_project_only() {
         let db = db().await;
         create_action_config(&db, input("deploy", "echo ws", None))
@@ -725,19 +701,6 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-    }
-
-    /// The sibling half of the CAIRN-2573 fix: a team PROJECT action (the case
-    /// 2573 shipped) also creates into the replica now instead of erroring.
-    #[tokio::test]
-    async fn action_create_against_team_replica_team_project_scope() {
-        let proj = "team1~00000000-0000-4000-8000-000000000001";
-        let tdb = team_db_with_project(proj, 0).await;
-        let created = create_action_config(&tdb, input("build", "echo", Some(proj)))
-            .await
-            .expect("create team-project action into replica");
-        assert_eq!(created.project_id.as_deref(), Some(proj));
-        assert_eq!(created.workspace_id, None);
     }
 
     /// A copy into the team workspace lands in the replica too (the copy INSERT

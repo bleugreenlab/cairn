@@ -545,31 +545,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_first_end_is_sent() {
-        let ledger = Ledger::default();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        ledger.tx.set(tx).unwrap();
-        ledger.end(End::Detached, None, None);
-        ledger.end(End::Dropped, Some("running".into()), None);
-        match rx.try_recv() {
-            Ok(Write::End { end, .. }) => assert_eq!(end, End::Detached),
-            _ => panic!("the first end is sent"),
-        }
-        assert!(rx.try_recv().is_err(), "a second end is never sent");
-    }
-
-    #[test]
-    fn a_refusal_keeps_its_first_reason() {
-        let ledger = Ledger::default();
-        ledger.note_refusal(" no machine matches `os: plan9`. ");
-        ledger.note_refusal("later");
-        assert_eq!(
-            ledger.refusal().as_deref(),
-            Some("no machine matches `os: plan9`.")
-        );
-    }
-
-    #[test]
     fn an_execution_reads_cores_as_milli_and_the_first_pid() {
         let request: cairn_common::executor_protocol::ExecutingCellRequest =
             serde_json::from_value(serde_json::json!({

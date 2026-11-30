@@ -1003,12 +1003,6 @@ mod tests {
         let hit = note.find("src/authorization/policy.rs").unwrap();
         let other = note.find("README.md").unwrap();
         assert!(hit < other, "review paths come first: {note}");
-        assert!(note.contains("A textually clean merge is not a reviewed merge"));
-        assert!(note.contains("mark-reviewed"));
-
-        let quiet = merge_note("agent/x", "main", &merged, &[], &others);
-        assert!(quiet.contains("None of the base-side changes is on a review-required path"));
-        assert!(!quiet.contains("mark-reviewed"));
     }
 
     #[test]

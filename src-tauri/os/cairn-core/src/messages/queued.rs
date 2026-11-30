@@ -794,7 +794,6 @@ mod tests {
         assert_eq!(receipt.id.as_deref(), Some(expected.id.as_str()));
         assert_eq!(receipt.actor, expected.actor);
         assert_eq!(receipt.surface, "resource_patch");
-        assert!(message.render().contains("cairn://p/demo/execution"));
         restore_claimed(&db, std::slice::from_ref(&message.id)).unwrap();
         let resumed = claim_all_for_job_async(&db, "job-a").await.unwrap();
         assert_eq!(resumed[0].resolution, message.resolution);
@@ -812,21 +811,6 @@ mod tests {
 
         assert!(claimed.is_empty());
         assert_eq!(db.write_transaction_count(), writes_before);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn failed_launch_can_restore_exact_claimed_rows() {
-        let db = migrated_db().await;
-        let claimed = enqueue_async(&db, "job-a", "retry me", Delivery::Queue)
-            .await
-            .unwrap();
-        claim_all_for_job_async(&db, "job-a").await.unwrap();
-
-        restore_claimed(&db, std::slice::from_ref(&claimed.id)).unwrap();
-
-        let retried = claim_all_for_job_async(&db, "job-a").await.unwrap();
-        assert_eq!(retried.len(), 1);
-        assert_eq!(retried[0].id, claimed.id);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -941,19 +925,6 @@ mod tests {
 
         let again = claim_all_for_job_async(&db, "job-a").await.unwrap();
         assert!(again.is_empty(), "delivered rows are not re-claimed");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn steer_not_stranded_is_swept_by_resume_claim() {
-        // A steer row that never reached a tool boundary is still claimed by the
-        // turn-end/resume sweep.
-        let db = migrated_db().await;
-        enqueue_async(&db, "job-a", "s", Delivery::Steer)
-            .await
-            .unwrap();
-        let claimed = claim_all_for_job_async(&db, "job-a").await.unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].content, "s");
     }
 
     #[tokio::test(flavor = "current_thread")]

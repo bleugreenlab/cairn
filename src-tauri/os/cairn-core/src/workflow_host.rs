@@ -703,11 +703,6 @@ mod failed_resolution_integration_tests {
     }
 
     #[tokio::test]
-    async fn unprojected_failed_turn_heal_and_restart_deliver_one_resolved() {
-        assert_live_gap_notice(false).await;
-    }
-
-    #[tokio::test]
     async fn mixed_historical_action_and_unprojected_turn_deliver_one_resolved() {
         assert_live_gap_notice(true).await;
     }

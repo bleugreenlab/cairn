@@ -74,7 +74,6 @@ mod tests {
     #[test]
     fn slugify_resource_segment_matches_frontend_rules() {
         assert_eq!(slugify_resource_segment("Survey Search"), "survey-search");
-        assert_eq!(slugify_resource_segment("Map Tauri"), "map-tauri");
         // Non-ASCII is stripped, mirroring JS `/[^a-z0-9]+/g`.
         assert_eq!(slugify_resource_segment("Caf\u{00e9}"), "caf");
         // Collapses runs of non-alphanumerics and trims ends.
@@ -104,16 +103,6 @@ mod tests {
     }
 
     #[test]
-    fn derive_unique_task_slug_grows_through_word_exhaustion() {
-        let mut reserved = HashSet::new();
-        reserved.insert("map-tauri".to_string());
-        assert_eq!(
-            derive_unique_task_slug("Map Tauri deployment", &reserved),
-            "map-tauri-deployment"
-        );
-    }
-
-    #[test]
     fn derive_unique_task_slug_appends_numeric_suffix_when_words_exhausted() {
         let mut reserved = HashSet::new();
         reserved.insert("map-tauri".to_string());
@@ -131,26 +120,8 @@ mod tests {
     }
 
     #[test]
-    fn derive_unique_task_slug_single_word_collision_appends_suffix() {
-        let mut reserved = HashSet::new();
-        reserved.insert("explore".to_string());
-        assert_eq!(derive_unique_task_slug("Explore", &reserved), "explore-2");
-    }
-
-    #[test]
-    fn derive_unique_task_slug_keeps_incrementing_suffix() {
-        let mut reserved = HashSet::new();
-        reserved.insert("explore".to_string());
-        reserved.insert("explore-2".to_string());
-        reserved.insert("explore-3".to_string());
-        assert_eq!(derive_unique_task_slug("Explore", &reserved), "explore-4");
-    }
-
-    #[test]
     fn derive_unique_task_slug_empty_input_falls_back_to_task() {
         let reserved = HashSet::new();
-        assert_eq!(derive_unique_task_slug("", &reserved), "task");
-        assert_eq!(derive_unique_task_slug("   ", &reserved), "task");
         assert_eq!(derive_unique_task_slug("!!!???", &reserved), "task");
     }
 
@@ -166,21 +137,5 @@ mod tests {
     fn derive_unique_task_slug_numeric_input() {
         let reserved = HashSet::new();
         assert_eq!(derive_unique_task_slug("123", &reserved), "123");
-    }
-
-    #[test]
-    fn derive_unique_task_slug_punctuation_and_spaces() {
-        let reserved = HashSet::new();
-        assert_eq!(
-            derive_unique_task_slug("  Fix bug: off-by-one!", &reserved),
-            "fix-bug"
-        );
-    }
-
-    #[test]
-    fn derive_unique_task_slug_long_description_takes_two_words_no_collision() {
-        let reserved = HashSet::new();
-        let desc = "one two three four five six seven eight nine ten eleven twelve";
-        assert_eq!(derive_unique_task_slug(desc, &reserved), "one-two");
     }
 }

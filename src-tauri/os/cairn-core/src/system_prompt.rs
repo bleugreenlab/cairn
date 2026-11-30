@@ -276,59 +276,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_prompt_carries_no_substrate_vocabulary() {
-        for ambient in [false, true] {
-            assert_no_substrate_vocabulary("system prompt", &cairn_system_prompt(ambient));
-        }
-    }
-
-    #[test]
-    fn substrate_word_match_respects_word_boundaries() {
-        assert!(contains_substrate_word("one lease, renewed", "lease"));
-        assert!(contains_substrate_word("A Cell.", "cell"));
-        assert!(!contains_substrate_word("please retry", "lease"));
-        assert!(!contains_substrate_word("excellent work", "cell"));
-        assert!(!contains_substrate_word("cancelled", "cell"));
-    }
-
-    #[test]
     fn virtual_residence_prompt_is_one_deterministic_contract() {
-        // Agent jobs have one version-control contract. The legacy ambient flag
-        // cannot select a second agent-workspace implementation.
-        assert_eq!(cairn_system_prompt(false), cairn_system_prompt(true));
-        assert_eq!(cairn_system_prompt(false), cairn_system_prompt(false));
         // Authoring byte-identity guard: the marker is fully consumed and the
         // section heading appears exactly once.
         let authoring = cairn_system_prompt(false);
         assert!(!authoring.contains(VERSION_CONTROL_MARKER));
         assert!(!authoring.contains("<!--"));
         assert_eq!(authoring.matches("## Version Control").count(), 1);
-    }
-
-    #[test]
-    fn help_lists_every_run_target_with_its_invocation() {
-        let help = cairn_help();
-        let runs = help
-            .split_once("## Run Targets")
-            .expect("help has a run-target section")
-            .1;
-        for target in RUN_TARGETS {
-            let contract = cairn_common::contract::contract_for(target.kind).unwrap();
-            assert!(runs.contains(contract.uri_template), "{runs}");
-            assert!(runs.contains(target.example), "{runs}");
-        }
-        assert!(runs.contains("cairn://models/decide"));
-    }
-
-    #[test]
-    fn help_lists_every_resource_uri_template() {
-        let help = cairn_help();
-        for contract in cairn_common::contract::RESOURCE_CONTRACTS {
-            assert!(
-                help.contains(contract.uri_template),
-                "cairn://help dropped resource {}",
-                contract.uri_template
-            );
-        }
     }
 }

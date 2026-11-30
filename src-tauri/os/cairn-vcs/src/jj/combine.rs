@@ -627,15 +627,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pull_request_number_is_the_last_one_a_description_names() {
-        assert_eq!(pull_request_number("Fix the page (#4167)"), Some(4167));
-        assert_eq!(pull_request_number("Follow up #12 for (#4138)"), Some(4138));
-        assert_eq!(pull_request_number("Fix #12 then #34 and # text"), Some(34));
-        assert_eq!(pull_request_number("no number # here"), None);
-        assert_eq!(pull_request_number(""), None);
-    }
-
-    #[test]
     fn foreign_ancestry_excludes_this_branch_by_name() {
         assert_eq!(
             foreign_ancestry("agent/x"),

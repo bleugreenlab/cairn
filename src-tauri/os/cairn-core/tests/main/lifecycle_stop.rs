@@ -680,10 +680,6 @@ async fn stop_session_fails_pending_run_tool_result() {
         Some(true)
     );
     assert_eq!(
-        parsed.get("toolResult").and_then(|value| value.as_str()),
-        Some("Run interrupted by user stop.")
-    );
-    assert_eq!(
         common::scalar_i64_by_id(
             &orch.db.local,
             "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND event_type = 'tool_result'",

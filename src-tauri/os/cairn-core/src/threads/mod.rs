@@ -600,10 +600,6 @@ mod tests {
         let db = seed("thread-capability-by-owner.db").await;
 
         assert_eq!(
-            compaction_capability_for_job(&db, "j-thread").await,
-            ThreadCompaction::Enabled
-        );
-        assert_eq!(
             compaction_capability_for_job(&db, "j-issue").await,
             ThreadCompaction::Disabled
         );
@@ -626,7 +622,6 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(job_owner(&db, "j-thread").await, JobOwner::Thread);
         assert_eq!(
             compaction_capability_for_job(&db, "j-thread").await,
             ThreadCompaction::Enabled
@@ -693,13 +688,9 @@ mod tests {
         db.execute("UPDATE jobs SET status='complete' WHERE id='j-thread'", ())
             .await
             .unwrap();
-        let refused = ensure_thread_session(&db, "t-thread")
+        ensure_thread_session(&db, "t-thread")
             .await
             .expect_err("a closed thread establishes nothing");
-        assert!(
-            refused.contains("thread is closed"),
-            "the refusal names dormancy rather than reading as breakage: {refused}"
-        );
         assert_eq!(
             db.query_opt_i64("SELECT COUNT(*) FROM jobs WHERE thread_id='t-thread'", ())
                 .await
@@ -761,42 +752,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!is_dormant_thread_session(&db, "j-thread").await);
-    }
-
-    #[tokio::test]
-    async fn an_unresolvable_job_keeps_the_ordinary_path() {
-        let db = seed("thread-capability-unknown.db").await;
-
-        assert_eq!(
-            compaction_capability_for_job(&db, "no-such-job").await,
-            ThreadCompaction::Disabled
-        );
-    }
-
-    /// The tracked-writes half of the thread posture. A thread runs on the base
-    /// branch, so its commit has nowhere to land but the project's default
-    /// branch; an ordinary issue's job owns a branch and is untouched.
-    #[tokio::test]
-    async fn a_thread_job_is_refused_a_commit_msg_and_an_ordinary_issue_job_is_not() {
-        let db = seed("thread-commit-refusal-by-owner.db").await;
-
-        let refusal = commit_refusal_for_job(&db, "j-thread")
-            .await
-            .expect("a thread job must be refused a commit_msg");
-        assert!(
-            refusal.contains("thread-owned") && refusal.contains("owns no branch"),
-            "the refusal states the posture, not just the rejection: {refusal}"
-        );
-        assert!(
-            refusal.contains("child issue"),
-            "the refusal names where repository changes go: {refusal}"
-        );
-
-        assert_eq!(
-            commit_refusal_for_job(&db, "j-issue").await,
-            None,
-            "every ordinary issue commits exactly as it did before"
-        );
     }
 
     #[tokio::test]

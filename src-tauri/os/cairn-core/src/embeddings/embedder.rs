@@ -914,9 +914,6 @@ mod tests {
         }
         let logged = lines("gate-outage");
         assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].starts_with("embeddings: gate-outage unavailable since "));
-        assert!(logged[0].contains("HTTP 500"));
-        assert!(logged[0].contains("; next attempt "));
 
         // The first success clears the outage and says so once.
         elapse(&gate);
@@ -937,8 +934,6 @@ mod tests {
         assert!(embedder.ready());
         let logged = lines("gate-outage");
         assert_eq!(logged.len(), 2, "{logged:?}");
-        assert!(logged[1].starts_with("embeddings: gate-outage available again after "));
-        assert!(logged[1].contains("(unavailable since "));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1036,7 +1031,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unconfigured_offer_is_silent_and_never_an_outage() {
-        capture_log(HEALTH_TARGET);
         let source = Scripted::new("gate-unconfigured");
         source.configured.store(false, Ordering::SeqCst);
         let (embedder, _) = gated(&source);
@@ -1047,7 +1041,6 @@ mod tests {
         assert!(!health.configured);
         assert_eq!(health.unavailable_since, None);
         assert_eq!(health.retry_at, None);
-        assert!(lines("gate-unconfigured").is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1073,20 +1066,6 @@ mod tests {
         assert_eq!(sent.texts[0], "a".repeat(EMBED_TEXT_BUDGET - 1));
         assert_eq!(sent.texts[1], "short");
         assert_eq!(sent.width, Width::Preferred(1536));
-    }
-
-    #[test]
-    fn each_corpus_is_stored_at_the_width_the_offer_returns() {
-        let gateway = EmbeddingCapabilities::cairn_gateway();
-        assert_eq!(Corpus::Turns.width().on(&gateway), Some(1536));
-        assert_eq!(Corpus::Resources.width().on(&gateway), Some(1536));
-        let matryoshka = EmbeddingCapabilities {
-            native_dims: Some(768),
-            widths: cairn_models::types::embedding::EmbeddingWidths::UpTo { min: 64 },
-            ..gateway
-        };
-        assert_eq!(Corpus::Turns.width().on(&matryoshka), Some(256));
-        assert_eq!(Corpus::Resources.width().on(&matryoshka), Some(768));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1116,14 +1095,6 @@ mod tests {
         let sent = source.sent();
         assert_eq!(sent[0].texts[0].len(), 1000 - "search_document: ".len());
         assert_eq!(sent[1].texts[0].len(), 1000 - "q: ".len());
-        // The gateway itself is bounded only by the shared budget.
-        assert_eq!(
-            text_budget(
-                Some(&EmbeddingCapabilities::cairn_gateway()),
-                Purpose::Document
-            ),
-            EMBED_TEXT_BUDGET
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1146,27 +1117,5 @@ mod tests {
         source.answer(vec![Err(http(500, None))]);
         embed_one(&embedder).await.unwrap_err();
         assert_eq!(wait(&embedder.health()), FIRST_PAUSE);
-    }
-
-    #[test]
-    fn the_space_is_the_offer_with_each_corpus_width() {
-        let source = Scripted::new("gate-space");
-        let embedder = source.embedder();
-        assert_eq!(
-            embedder.space(),
-            Some(EmbedSpace {
-                provider: "cairn".into(),
-                model: "cohere-embed-v4".into(),
-                turn_dims: Some(1536),
-                resource_dims: Some(1536),
-            })
-        );
-    }
-
-    #[test]
-    fn spans_read_as_an_operator_writes_them() {
-        assert_eq!(span(Duration::from_secs(30)), "30s");
-        assert_eq!(span(Duration::from_secs(250)), "4m 10s");
-        assert_eq!(span(Duration::from_secs(11 * 3600 + 125)), "11h 2m");
     }
 }

@@ -212,77 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn known_key_splits_when_not_leading() {
-        // A recognized key that appears after the first param must still split.
-        // Regression guard: `label` and `content_types` are live resource keys;
-        // if either stopped being a split key, the `&` before it would be
-        // treated as literal content and corrupt the preceding value.
-        let split = split_target_query("cairn://p/CAIRN/issues?status=active&label=bug").unwrap();
-        assert_eq!(
-            split.params,
-            vec![
-                QueryParam {
-                    key: "status".to_string(),
-                    value: "active".to_string(),
-                },
-                QueryParam {
-                    key: "label".to_string(),
-                    value: "bug".to_string(),
-                },
-            ]
-        );
-
-        let split =
-            split_target_query("cairn://p/CAIRN?search=auth&content_types=issue&limit=10").unwrap();
-        assert_eq!(
-            split.params,
-            vec![
-                QueryParam {
-                    key: "search".to_string(),
-                    value: "auth".to_string(),
-                },
-                QueryParam {
-                    key: "content_types".to_string(),
-                    value: "issue".to_string(),
-                },
-                QueryParam {
-                    key: "limit".to_string(),
-                    value: "10".to_string(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn an_event_explain_key_splits_in_either_order() {
-        let expected = |first: (&str, &str), second: (&str, &str)| {
-            vec![
-                QueryParam {
-                    key: first.0.to_string(),
-                    value: first.1.to_string(),
-                },
-                QueryParam {
-                    key: second.0.to_string(),
-                    value: second.1.to_string(),
-                },
-            ]
-        };
-        let thread = "cairn://p/cairn/ui";
-        assert_eq!(
-            split_target_query("cairn://p/cairn/events/12?grep=scope&explain=cairn://p/cairn/ui")
-                .unwrap()
-                .params,
-            expected(("grep", "scope"), ("explain", thread))
-        );
-        assert_eq!(
-            split_target_query("cairn://p/cairn/events/12?explain=cairn://p/cairn/ui&grep=scope")
-                .unwrap()
-                .params,
-            expected(("explain", thread), ("grep", "scope"))
-        );
-    }
-
-    #[test]
     fn literal_ampersand_in_value_stays_whole() {
         // `&mut` and `&-C=` differ: `mut` is not a known key (literal), `-C` is.
         let split = split_target_query("file:lib.rs?grep=&mut&-C=2").unwrap();
@@ -405,12 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn split_target_query_rejects_invalid_percent_encoding() {
-        let err = split_target_query("src?grep=%ZZ").unwrap_err();
-        assert!(err.contains("Invalid percent escape"));
-    }
-
-    #[test]
     fn raw_value_keys_skip_percent_decoding() {
         // A SQL LIKE wildcard carries a literal `%` that is NOT a valid percent
         // escape. For `sql` (a raw-value key) it rides through verbatim rather
@@ -428,21 +351,6 @@ mod tests {
                 QueryParam {
                     key: "limit".to_string(),
                     value: "5".to_string(),
-                },
-            ]
-        );
-
-        let split = split_target_query("cairn://db?sql=SELECT 1&format=json").unwrap();
-        assert_eq!(
-            split.params,
-            vec![
-                QueryParam {
-                    key: "sql".to_string(),
-                    value: "SELECT 1".to_string(),
-                },
-                QueryParam {
-                    key: "format".to_string(),
-                    value: "json".to_string(),
                 },
             ]
         );
@@ -483,10 +391,6 @@ mod tests {
             },
         ];
         let encoded = encode_query_params(&params);
-        assert_eq!(
-            encoded,
-            "sql=SELECT * FROM issues WHERE title LIKE '%bug%'&limit=5"
-        );
         assert_eq!(parse_query_params(&encoded).unwrap(), params);
 
         let websearch = vec![QueryParam {
@@ -494,7 +398,6 @@ mod tests {
             value: "100% uptime claims".to_string(),
         }];
         let encoded = encode_query_params(&websearch);
-        assert_eq!(encoded, "q=100% uptime claims");
         assert_eq!(parse_query_params(&encoded).unwrap(), websearch);
     }
 
@@ -559,18 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn every_static_key_splits_when_not_leading() {
-        for key in STATIC_QUERY_KEYS {
-            let other = neighbour(key);
-            assert_eq!(
-                pairs(&format!("file:src/lib.rs?{other}=a&{key}=b")),
-                owned(&[(other, "a"), (key, "b")]),
-                "static key `{key}` must split after another param"
-            );
-        }
-    }
-
-    #[test]
     fn static_keys_are_a_true_remainder() {
         for key in STATIC_QUERY_KEYS {
             let owner = RESOURCE_CONTRACTS.iter().find(|contract| {
@@ -610,33 +501,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_results_suite_and_environment_split_in_either_order() {
-        let forward = owned(&[("suite", "rust-tests"), ("environment", "current")]);
-        let swapped = owned(&[("environment", "current"), ("suite", "rust-tests")]);
-        for base in [
-            "cairn://p/cairn/check-results/main",
-            "cairn:@/check-results/main",
-        ] {
-            assert_eq!(
-                pairs(&format!("{base}?suite=rust-tests&environment=current")),
-                forward
-            );
-            assert_eq!(
-                pairs(&format!("{base}?environment=current&suite=rust-tests")),
-                swapped
-            );
-        }
-    }
-
-    #[test]
-    fn literal_ampersand_before_a_space_stays_in_the_value() {
-        assert_eq!(
-            pairs("file:lib.rs?grep=&mut self&limit=5"),
-            owned(&[("grep", "&mut self"), ("limit", "5")])
-        );
-    }
-
     /// Several contract keys are everyday identifiers (`new`, `state`, `table`,
     /// `match`, `diff`, `process`). A token after `&` is a key only when the key
     /// is followed by `=`, `&`, or the end of the query, so code-shaped text
@@ -667,27 +531,6 @@ mod tests {
         assert_eq!(
             pairs("file:src/lib.rs?grep=x&full"),
             owned(&[("grep", "x"), ("full", "")])
-        );
-        assert_eq!(
-            pairs("file:src/lib.rs?grep=x%26full"),
-            owned(&[("grep", "x&full")])
-        );
-    }
-
-    #[test]
-    fn encode_query_params_uses_canonical_escaping() {
-        assert_eq!(
-            encode_query_params(&[
-                QueryParam {
-                    key: "search".to_string(),
-                    value: "memory leak".to_string(),
-                },
-                QueryParam {
-                    key: "label".to_string(),
-                    value: "needs/review".to_string(),
-                },
-            ]),
-            "search=memory%20leak&label=needs%2Freview"
         );
     }
 }

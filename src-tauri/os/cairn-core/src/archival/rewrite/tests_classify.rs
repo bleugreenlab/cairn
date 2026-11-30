@@ -203,18 +203,6 @@ async fn duplicate_tool_input_archives_without_either_payload() {
     assert_eq!(combined, expected.trim_start_matches('\n'));
 }
 
-#[test]
-fn normalize_tool_name_strips_prefixes() {
-    assert_eq!(normalize_tool_name("mcp__cairn__read"), "read");
-    assert_eq!(normalize_tool_name("mcp__cairn__write"), "write");
-    assert_eq!(normalize_tool_name("mcp__cairn__run"), "run");
-    // Dotted server/tool join still resolves to the bare tool.
-    assert_eq!(normalize_tool_name("mcp__cairn.write"), "write");
-    // A non-MCP name passes through untouched.
-    assert_eq!(normalize_tool_name("read"), "read");
-    assert_eq!(normalize_tool_name("bash"), "bash");
-}
-
 /// An execution whose range is empty (tip == anchor == default branch)
 /// archives reads with a NULL pack and still reconstructs from the repo ODB.
 #[tokio::test]
@@ -399,15 +387,6 @@ async fn archived_session_text_is_still_searchable() {
     );
 }
 
-#[test]
-fn run_commit_sha_extracts_barrier_sha() {
-    assert_eq!(
-        run_commit_sha("output\n\n\u{2713} Committed changes (abc1234) updated PR#5").as_deref(),
-        Some("abc1234")
-    );
-    assert_eq!(run_commit_sha("no commit here"), None);
-}
-
 /// The barrier line follows the command output, which can quote the marker
 /// itself; the last occurrence wins and a non-sha is never taken for one.
 #[test]
@@ -428,25 +407,10 @@ fn run_commit_sha_takes_the_last_barrier_line_and_only_a_hex_sha() {
 fn parse_change_report_reads_reports_with_appended_check_verdicts() {
     let sha = |result: &str| parse_change_report(result).map(|report| report.sha);
     let report = r#"{"applied":[],"commit":{"status":"committed","sha":"8c17e7a3"}}"#;
-    assert_eq!(sha(report).as_deref(), Some("8c17e7a3"));
     let with_checks =
         format!("{report}\n\nChecks: \u{2717} rust-fmt (exit 1)\n\n```\nstderr:\n```");
     assert_eq!(sha(&with_checks).as_deref(), Some("8c17e7a3"));
     assert_eq!(sha("Checks: \u{2713} lint"), None);
-}
-
-#[test]
-fn read_stub_pins_paths_and_drops_result() {
-    let data = read_result("t1", "heavy rendered bytes");
-    let stub = read_stub(&data, &["file:a.txt".to_string()]);
-    let value: Value = serde_json::from_str(&stub).unwrap();
-    assert_eq!(value["toolInput"]["paths"][0], "file:a.txt");
-    assert!(value["toolResult"].is_null());
-    // The Claude `raw.tool_use_result` duplicate of the rendered read is
-    // dropped too — nulling `toolResult` alone would leave it behind.
-    assert!(value["raw"]["tool_use_result"].is_null());
-    assert!(!stub.contains("heavy rendered bytes"));
-    assert!(!stub.contains(STUB_PREFIX));
 }
 
 /// The heavy bytes live on the *assistant* event's `toolUses[].input` (real

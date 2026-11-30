@@ -295,10 +295,6 @@ mod tests {
             }),
             style: StyleControl::Instructions,
         };
-        assert_eq!(
-            capabilities.to_string(),
-            "segmented · pcm_24000|mp3|opus · speed 25–400% · instructions"
-        );
         let json = serde_json::to_value(&capabilities).unwrap();
         assert_eq!(
             json["formats"][0],

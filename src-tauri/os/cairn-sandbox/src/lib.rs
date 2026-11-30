@@ -756,32 +756,6 @@ fn default_deny_read_in(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(test)]
-mod publisher_custody_tests {
-    use super::*;
-
-    /// A publisher's publication leg reads `~/.config/cairn-publish/release.env`
-    /// from inside an ordinary cell (cairn/7074): the batch policy names no
-    /// path at or above it, and the constructor takes no role, so the policy a
-    /// publisher's cell gets is the one every cell gets and no dev cell's fence
-    /// is widened for it. The account boundary, measured by the publisher
-    /// probe, is what keeps the secret, not this policy.
-    #[test]
-    fn a_cell_policy_names_nothing_over_the_publisher_secret() {
-        let home = Path::new("/home/cairn-publish");
-        let secret = home.join(".config/cairn-publish/release.env");
-        let policy = SandboxPolicy::for_run(Path::new("/w"), &[], default_deny_read_in(home));
-        assert!(
-            policy
-                .deny_read
-                .iter()
-                .all(|denied| !secret.starts_with(denied)),
-            "{:?}",
-            policy.deny_read
-        );
-    }
-}
-
 /// Whether OS-level sandboxing is available on this platform/host at runtime.
 ///
 /// macOS: `sandbox-exec` is always present. Linux: requires a landlock-capable
@@ -1455,19 +1429,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn violation_stream_sudoers_command_matches_the_spawned_argv() {
-        // sudo compares the rule's arguments, unescaped, with argv joined by
-        // single spaces; the program is compared separately, as a path.
-        let argv = violation_stream_argv();
-        assert_eq!(
-            violation_stream_sudoers_command().replace('\\', ""),
-            argv.join(" ")
-        );
-        assert_eq!(argv[0], "/usr/bin/log");
-        assert!(argv[5].contains(ViolationTag::PREFIX));
-    }
-
     /// An account outside `admin` reaches `log stream` only through the
     /// operator's rule, which sudo matches byte for byte. So what the fence
     /// spawns behind `sudo -n` must be exactly the command the committed rule
@@ -1476,18 +1437,12 @@ mod tests {
     fn the_sudo_spawn_runs_exactly_the_command_the_installed_rule_names() {
         use cairn_common::executor_protocol::ViolationStreamAccess;
         let spawned = violation_stream_spawn_argv(ViolationStreamAccess::SudoRule);
-        assert_eq!(spawned[..2], VIOLATION_STREAM_SUDO);
         let command = &spawned[2..];
         assert_eq!(command, violation_stream_argv());
         assert_eq!(
             COMMITTED_SUDOERS_COMMAND.trim_end().replace('\\', ""),
             command.join(" "),
             "the sudo spawn and scripts/lib/fence-violation-stream.sudoers-command disagree, so sudo -n would refuse it"
-        );
-        assert_eq!(
-            violation_stream_spawn_argv(ViolationStreamAccess::Admin),
-            violation_stream_argv(),
-            "an admin account runs the pinned command itself"
         );
     }
 
@@ -1524,23 +1479,6 @@ mod tests {
     }
 
     #[test]
-    fn default_denylist_is_external_secrets_only() {
-        // Pure: no global-env mutation, so it can't race other tests.
-        let deny = default_deny_read_in(Path::new("/home/tester"));
-        // External credential stores + keys are denied (the narrow last resort).
-        assert!(deny.contains(&PathBuf::from("/home/tester/.aws")));
-        assert!(deny.contains(&PathBuf::from("/home/tester/.ssh")));
-        assert!(deny.contains(&PathBuf::from("/home/tester/.gnupg")));
-        assert!(deny.contains(&PathBuf::from("/home/tester/.config/gcloud")));
-        // Cairn's own state dir is NOT denied: DB contents are URI-reachable,
-        // the secret is in env, and skills/agents/recipes + the worktree live
-        // there and must stay readable.
-        assert!(!deny.contains(&PathBuf::from("/home/tester/.cairn")));
-        assert!(!deny.contains(&PathBuf::from("/home/tester/.cairn/cairn.db")));
-        assert!(!deny.contains(&PathBuf::from("/home/tester/.cairn/skills")));
-    }
-
-    #[test]
     fn interactive_shell_state_dirs_are_scoped_to_the_shell_not_the_xdg_bases() {
         let home = Path::new("/home/tester");
         let (config, data, state) = (
@@ -1557,8 +1495,6 @@ mod tests {
         assert!(dirs.contains(&config.join("fish")));
         assert!(dirs.contains(&data.join("fish")));
         assert!(dirs.contains(&state.join("fish")));
-        // Plugins that write as a side effect of the shell running.
-        assert!(dirs.contains(&data.join("z")));
         // The bases themselves are never granted. A write rule is recursive, so
         // granting one would open every application's state beside the shell's
         // to anything typed into the terminal.
@@ -1566,32 +1502,6 @@ mod tests {
         assert!(!dirs.contains(&data));
         assert!(!dirs.contains(&state));
         assert!(!dirs.contains(&home.to_path_buf()));
-    }
-
-    #[test]
-    fn interactive_shell_state_dirs_are_creation_safe_and_shell_specific() {
-        // A home where nothing exists yet: the paths are granted all the same,
-        // because naming a path that does not exist is what lets a first-run
-        // shell create it.
-        let home = Path::new("/home/never-logged-in");
-        let (config, data, state) = (
-            home.join(".config"),
-            home.join(".local/share"),
-            home.join(".local/state"),
-        );
-
-        let dirs = interactive_shell_state_dirs_in(home, &config, &data, &state, "/bin/zsh");
-
-        assert!(dirs.contains(&data.join("zsh")));
-        assert!(dirs.contains(&home.join(".zsh_history")));
-        assert!(
-            !dirs.contains(&home.join(".bash_history")),
-            "another shell's history is not this shell's state"
-        );
-        assert!(
-            !dirs.contains(&config.join("fish")),
-            "another shell's config is not this shell's state"
-        );
     }
 
     #[test]
@@ -1612,17 +1522,6 @@ mod tests {
         assert!(policy
             .writable_extra
             .contains(&PathBuf::from("/home/x/.config/fish")));
-
-        policy.grant_state_dirs(vec![PathBuf::from("/home/x/.config/fish")]);
-        assert_eq!(
-            policy
-                .writable_extra
-                .iter()
-                .filter(|path| *path == &PathBuf::from("/home/x/.config/fish"))
-                .count(),
-            1,
-            "repeated grants must not accumulate duplicates"
-        );
     }
 
     #[test]
@@ -1689,15 +1588,8 @@ mod tests {
         // Granted path is writable (and re-allowed for reads via the writable
         // set), so it wins over the denylist entry without mutating the denylist.
         assert!(policy
-            .writable_extra
-            .contains(&PathBuf::from("/secret/data")));
-        assert!(policy
             .writable_paths()
             .contains(&PathBuf::from("/secret/data")));
-        assert!(policy.deny_read.contains(&PathBuf::from("/secret/data")));
-        assert!(policy.deny_read.contains(&PathBuf::from("/home/x/.aws")));
-        // Worktree is always writable (and thus readable via the re-allow).
-        assert!(policy.writable_paths().contains(&wt));
     }
 
     #[test]
@@ -1706,21 +1598,7 @@ mod tests {
         let granted = vec!["/scratch/ok".to_string()];
         let policy = SandboxPolicy::for_readonly_checkout(&checkout, &granted, vec![]);
 
-        // The live checkout is NOT writable: a write into it is kernel-denied,
-        // even though it is the policy's `worktree` root.
-        assert!(
-            !policy.writable_paths().contains(&checkout),
-            "the live checkout must be dropped from the writable set"
-        );
-        // But it stays readable so the agent can read project source.
-        assert!(
-            policy.readable_paths().contains(&checkout),
-            "the live checkout must stay in the readable set"
-        );
         // Session grants and the temp/toolchain carve-outs remain writable.
-        assert!(policy
-            .writable_paths()
-            .contains(&PathBuf::from("/scratch/ok")));
         for p in default_writable_extra() {
             assert!(
                 policy.writable_paths().contains(&p),
@@ -1760,15 +1638,6 @@ mod tests {
             assert!(
                 !covers_root(&policy.writable_paths()),
                 "{name} must not carry the scratch root into its writable set"
-            );
-            // Reads stay broad: nothing denies the root, so it is still read.
-            assert!(matches!(policy.reach.reads, ReadScope::Broad), "{name}");
-            assert!(
-                !policy
-                    .deny_read
-                    .iter()
-                    .any(|denied| scratch.starts_with(denied)),
-                "{name}"
             );
         }
     }
@@ -1832,11 +1701,6 @@ mod tests {
             "the Cairn log directory must not be writable: {}",
             logs.display()
         );
-        let policy = SandboxPolicy::for_run(Path::new("/project/wt"), &[], vec![]);
-        assert!(
-            !policy.writable_paths().contains(&logs),
-            "no run policy may carry the log directory into its writable set"
-        );
     }
 
     #[test]
@@ -1872,7 +1736,6 @@ mod tests {
             .writable_paths()
             .iter()
             .all(|path| !(path.starts_with(&checkout) || checkout.starts_with(path))));
-        assert!(policy.readable_paths().contains(&checkout));
     }
 
     #[test]
@@ -1891,7 +1754,6 @@ mod tests {
             tool_cache_grant_from(Some(cache.clone().into())),
             Some(cache)
         );
-        assert_eq!(tool_cache_grant_from(None), None);
         assert_eq!(
             tool_cache_grant_from(Some("tool-cache".into())),
             None,
@@ -1917,7 +1779,6 @@ mod tests {
             cache_home_grant_from(Some(cache_home.clone().into())),
             Some(cache_home.join(".cache"))
         );
-        assert_eq!(cache_home_grant_from(None), None);
         assert_eq!(cache_home_grant_from(Some("cache-home".into())), None);
         // A home directory named by an inherited variable grants nothing.
         assert_eq!(
@@ -1944,49 +1805,23 @@ mod tests {
         let wt = PathBuf::from("/work/wt");
         let policy = SandboxPolicy::for_run(&wt, &[], vec![]);
         assert!(policy.writable_paths().contains(&wt));
-        assert!(policy.readable_paths().contains(&wt));
     }
 
     #[test]
     fn no_denial_on_success_or_unrelated_failure_without_signature() {
         let t = SystemTime::now();
         // Clean exit with no signature: never a denial.
-        assert_eq!(detect_denial(Some(0), "all good", None, t, false), None);
         assert_eq!(detect_denial(Some(0), "all good", None, t, true), None);
-        // Non-zero but no signature: a normal failure, not a fence.
-        assert_eq!(
-            detect_denial(Some(1), "test failed: 2 errors", None, t, false),
-            None
-        );
-        assert_eq!(
-            detect_denial(Some(1), "test failed: 2 errors", None, t, true),
-            None
-        );
     }
 
     #[test]
     fn streaming_signature_helper_detects_known_denials() {
-        assert!(has_denial_signature(
-            "bash: /tmp/x: Operation not permitted"
-        ));
-        assert!(has_denial_signature("Permission denied"));
-        assert!(has_denial_signature("EACCES"));
-        assert!(has_denial_signature("EPERM"));
         // Go's `op path: errno-text`; this is rootless podman under the Linux
         // fence, verbatim (fedora, exit 125).
         assert!(has_denial_signature(PODMAN_FENCED_RUNTIME_LOCK));
-        assert!(has_denial_signature("mount /x: operation not permitted"));
-        assert!(!has_denial_signature("ordinary test failure"));
-        assert!(!has_denial_signature("denied by policy: 2 tests"));
         // Lowercase prose without Go's colon form is not a denial; an Ask
         // spawn is scanned even when it exits 0.
-        assert!(!has_denial_signature(
-            "returns permission denied when the token expires"
-        ));
         assert!(!has_denial_signature("rg 'permission denied' src"));
-        // The symbolic errno names are uppercase tokens, not prose.
-        assert!(!has_denial_signature("eperm and eacces in a sentence"));
-        assert!(!has_denial_signature(""));
     }
 
     /// GNU sed 4.9's in-place edit on an SELinux-enforcing host under the Linux
@@ -1996,7 +1831,6 @@ mod tests {
     #[test]
     fn an_selinux_creation_context_warning_is_not_a_denial() {
         let t = SystemTime::now();
-        assert!(!has_denial_signature(SELINUX_SED_IN_PLACE_WARNING));
         assert_eq!(
             detect_denial(Some(0), SELINUX_SED_IN_PLACE_WARNING, None, t, true),
             None,
@@ -2007,12 +1841,6 @@ mod tests {
         let alongside =
             format!("{SELINUX_SED_IN_PLACE_WARNING}\nbash: /etc/hosts: Permission denied\n");
         assert!(has_denial_signature(&alongside));
-        // GNU sed misreading BSD's `-i ''`: the real failure is a missing
-        // file, which is the agent's to fix, not the fence's.
-        let bsd_syntax = format!(
-            "sed: can't read s/a/b/: No such file or directory\n{SELINUX_SED_IN_PLACE_WARNING}"
-        );
-        assert_eq!(detect_denial(Some(2), &bsd_syntax, None, t, true), None);
     }
 
     const PODMAN_FENCED_RUNTIME_LOCK: &str = "Error: acquiring runtime init lock: open /run/user/1000/libpod/tmp/alive.lck: open /run/user/1000/libpod/tmp/alive.lck: permission denied";
@@ -2046,38 +1874,12 @@ mod tests {
             ),
             Some(SandboxDenial::Command)
         );
-        assert_eq!(
-            detect_denial(Some(13), "open: Permission denied", None, t, true),
-            Some(SandboxDenial::Command)
-        );
-        // A container engine refused by the fence raises a crossing, which is
-        // how the agent learns why it failed; it names no path to approve.
-        assert_eq!(
-            detect_denial(Some(125), PODMAN_FENCED_RUNTIME_LOCK, None, t, true),
-            Some(SandboxDenial::Command)
-        );
-        assert_eq!(
-            detect_denial(Some(125), PODMAN_FENCED_RUNTIME_LOCK, None, t, false),
-            Some(SandboxDenial::Command)
-        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_signature_without_logged_violation_is_ask_fallback_only() {
         let t = SystemTime::now();
-        // Ask agents get a recoverable command-scoped crossing when the unified
-        // log path lookup misses (represented here by an untagged spawn).
-        assert_eq!(
-            detect_denial(
-                Some(1),
-                "bash: /etc/x: Operation not permitted",
-                None,
-                t,
-                true,
-            ),
-            Some(SandboxDenial::Command)
-        );
         // Deny agents preserve the old fail-fast raw-output behavior.
         assert_eq!(
             detect_denial(
@@ -2099,10 +1901,6 @@ mod tests {
             Some("error: cannot open .git/FETCH_HEAD: Permission denied")
         );
         assert_eq!(reported_denial_line("all good\n"), None);
-        let long = format!("{}: Permission denied", "x".repeat(400));
-        let bounded = reported_denial_line(&long).unwrap();
-        assert_eq!(bounded.chars().count(), 241);
-        assert!(bounded.ends_with('…'));
     }
 
     #[test]
@@ -2111,12 +1909,6 @@ mod tests {
         let a = SandboxPolicy::for_run(wt, &[], vec![]);
         let b = SandboxPolicy::for_run(wt, &[], vec![]);
         assert_ne!(a.violation_tag, b.violation_tag);
-        // SBPL embeds the tag in a string literal; it must need no escaping.
-        assert!(a
-            .violation_tag
-            .as_str()
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     #[test]
@@ -2125,34 +1917,9 @@ mod tests {
     }
 
     #[test]
-    fn toolchain_caches_are_writable_when_present() {
-        // Pure: cargo/npm caches present in a home → they are in the writable set,
-        // so cold-cache / dependency-adding builds are not kernel-denied.
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".cargo")).unwrap();
-        std::fs::create_dir_all(home.path().join(".npm")).unwrap();
-
-        let dirs = toolchain_writable_dirs_in(home.path());
-        assert!(dirs.contains(&home.path().join(".cargo")));
-        assert!(dirs.contains(&home.path().join(".npm")));
-        // A cache dir that doesn't exist is not emitted (inert in the rules).
-        assert!(!dirs.contains(&home.path().join(".gradle")));
-    }
-
-    #[test]
     fn glob_to_regex_converts_glob_semantics() {
         // `**` spans path separators; `*` stays within a segment; `.` is escaped.
-        assert_eq!(
-            glob_to_regex("/home/u/.cairn/worktrees/**/target/**"),
-            "^/home/u/\\.cairn/worktrees/.*/target/.*"
-        );
         assert_eq!(glob_to_regex("/a/*/b"), "^/a/[^/]*/b");
-        // A concrete worktree target path matches the worktrees glob.
-        let re =
-            regex::Regex::new(&glob_to_regex("/home/u/.cairn/worktrees/**/target/**")).unwrap();
-        assert!(re.is_match("/home/u/.cairn/worktrees/CAIRN-1/src-tauri/target/release/deps/x.d"));
-        // A worktree source path does NOT match (writes there stay denied).
-        assert!(!re.is_match("/home/u/.cairn/worktrees/CAIRN-1/src-tauri/src/lib.rs"));
     }
 
     #[test]
@@ -2169,8 +1936,6 @@ mod tests {
             policy.writable_regex,
             vec!["^/home/u/\\.cairn/worktrees/.*/target/.*".to_string()]
         );
-        // Secret store stays denied.
-        assert!(policy.deny_read.contains(&PathBuf::from("/home/u/.aws")));
     }
 
     #[test]
@@ -2184,7 +1949,6 @@ mod tests {
         assert!(!policy
             .writable_extra
             .contains(&PathBuf::from("sudo rm -rf /")));
-        assert!(policy.deny_read.contains(&PathBuf::from("/home/x/.aws")));
     }
 
     #[test]

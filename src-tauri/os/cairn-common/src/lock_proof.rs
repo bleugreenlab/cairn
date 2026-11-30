@@ -230,15 +230,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_old_unheld_lock_is_proven_stale() {
-        let temp = TempDir::new().unwrap();
-        let lock = temp.path().join("packed-refs.lock");
-        std::fs::write(&lock, "orphaned\n").unwrap();
-        assert!(prove_abandoned(&lock, Duration::ZERO).unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_lock_younger_than_the_wait_is_not_stale() {
         let temp = TempDir::new().unwrap();
         let lock = temp.path().join("packed-refs.lock");

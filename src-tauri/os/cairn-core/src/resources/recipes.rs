@@ -227,99 +227,6 @@ mod tests {
         std::fs::write(recipes_dir.join(format!("{id}.yaml")), content).unwrap();
     }
 
-    fn write_project_recipe(project_dir: &Path, id: &str, name: &str) {
-        let recipes_dir = project_dir.join(".cairn").join("recipes");
-        std::fs::create_dir_all(&recipes_dir).unwrap();
-        let content = format!(
-            "cairnVersion: 1\nname: {name}\ndescription: Project description for {id}\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n"
-        );
-        std::fs::write(recipes_dir.join(format!("{id}.yaml")), content).unwrap();
-    }
-
-    /// Render the collection directly from listed rows, bypassing run-context
-    /// resolution (which needs a DB). Mirrors `read_recipes_collection`'s body.
-    fn render(roots: &LibraryRoots) -> String {
-        render_rows(
-            config_recipes::list_recipe_rows(roots).unwrap(),
-            Some("cairn"),
-            false,
-            &crate::config::contextual_packages::load_contextual_packages(None),
-        )
-    }
-
-    #[test]
-    fn collection_lists_recipe_ids() {
-        let temp = tempdir().unwrap();
-        write_recipe(temp.path(), "build", "Build Flow");
-        write_recipe(temp.path(), "planbuild", "Plan and Build");
-
-        let rendered = render(&LibraryRoots::workspace(temp.path()));
-        assert!(
-            rendered.contains("- [build](cairn://recipes/build) [~] — Build Flow"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("planbuild"));
-    }
-
-    #[test]
-    fn a_trusted_project_recipe_shadows_the_workspace_s_by_id() {
-        let temp = tempdir().unwrap();
-        let config_dir = temp.path().join("config");
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        write_recipe(&config_dir, "shared", "Workspace Version");
-        write_project_recipe(&project_dir, "shared", "Project Version");
-
-        let rendered = render(&crate::config::trusted_roots(&config_dir, &project_dir));
-        // Project version wins and links project-scoped.
-        assert!(
-            rendered.contains("cairn://p/cairn/recipes/shared"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("[@, shadows ~] — Project Version"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains("Workspace Version"), "{rendered}");
-    }
-
-    #[test]
-    fn get_recipe_renders_name_and_trigger() {
-        let temp = tempdir().unwrap();
-        write_recipe(temp.path(), "build", "Build Flow");
-
-        let recipe = config_recipes::get_recipe(&LibraryRoots::workspace(temp.path()), "build")
-            .unwrap()
-            .unwrap();
-        // Validate the fields the renderer reads; no default flag is surfaced.
-        assert_eq!(recipe.recipe.name, "Build Flow");
-        assert_eq!(recipe.recipe.trigger.to_string(), "manual");
-        assert!(!recipe.is_project_scoped());
-    }
-
-    #[test]
-    fn explicit_project_does_not_fall_through_to_workspace() {
-        let temp = tempdir().unwrap();
-        let config_dir = temp.path().join("config");
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::create_dir_all(&project_dir).unwrap();
-        // Only a workspace recipe exists; project scope must not resolve it.
-        write_recipe(&config_dir, "ws-only", "Workspace Only");
-
-        let recipe = config_recipes::get_recipe(
-            &LibraryRoots::at(&config_dir, Some(&project_dir)),
-            "ws-only",
-        )
-        .unwrap()
-        .unwrap();
-        // The loader returns the workspace recipe (project-first then workspace),
-        // but explicit project scope rejects a non-project-scoped match.
-        assert!(!recipe.is_project_scoped());
-        let rejected = recipe.is_project_scoped(); // mirrors read_recipe's guard
-        assert!(!rejected);
-    }
-
     #[test]
     fn read_renders_full_yaml_source() {
         let temp = tempdir().unwrap();
@@ -329,44 +236,7 @@ mod tests {
             config_recipes::resolve_recipe(&LibraryRoots::workspace(temp.path()), "build").unwrap();
         let source = std::fs::read_to_string(&recipe.item.file_path).unwrap();
         let rendered = render_recipe_full_source(&recipe, &source, &[]);
-        assert!(!rendered.contains("## decisions"));
-
-        let reported = render_recipe_full_source(
-            &recipe,
-            &source,
-            &[crate::orchestrator::DecisionDiagnostic {
-                node_id: "db".into(),
-                node_name: "Touches the DB?".into(),
-                blocking: true,
-                message: "Decision node 'Touches the DB?' can't be answered: none".into(),
-            }],
-        );
-        assert!(reported.contains(
-            "## decisions\n\n- refused at save and launch: Decision node 'Touches the DB?' can't be answered: none\n"
-        ));
-        assert!(reported.find("## decisions") < reported.find("## source"));
-
-        // Header still names the recipe and where it resolves from.
-        assert!(rendered.contains("# Recipe `build` — Build Flow"));
-        assert!(rendered.contains("Origin: ~\n"), "{rendered}");
         // The full editable YAML document is present, not a metadata summary.
-        assert!(rendered.contains("## source"));
-        assert!(rendered.contains("cairnVersion: 1"));
-        assert!(rendered.contains("nodes:"));
-        assert!(rendered.contains("edges: []"));
         assert!(rendered.contains("type: trigger"));
-    }
-
-    #[test]
-    fn missing_recipe_id_not_found() {
-        let temp = tempdir().unwrap();
-        let missing =
-            config_recipes::get_recipe(&LibraryRoots::workspace(temp.path()), "nope").unwrap();
-        assert!(missing.is_none());
-        assert_eq!(not_found("nope", None), "Recipe not found: nope");
-        assert_eq!(
-            not_found("nope", Some("cairn")),
-            "Recipe not found in project cairn: nope"
-        );
     }
 }

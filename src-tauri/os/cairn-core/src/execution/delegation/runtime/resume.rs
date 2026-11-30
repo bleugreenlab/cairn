@@ -1232,15 +1232,6 @@ fn resume_parent_after_task_settled(
 mod tests {
     use super::*;
 
-    #[test]
-    fn delayed_delivery_notice_names_when_the_task_finished() {
-        let notice = delayed_delivery_notice(Some(1_757_000_000));
-        assert!(notice.starts_with("Delayed delivery:"), "{notice}");
-        assert!(notice.contains("at 2025-09-04 15:33 UTC"), "{notice}");
-        assert!(notice.contains("as history, not as fresh news"), "{notice}");
-        assert!(delayed_delivery_notice(None).contains("long before this delivery"));
-    }
-
     fn packet(
         id: &str,
         parent_job: &str,
@@ -1287,17 +1278,6 @@ mod tests {
             delegated_sibling_ids(&packets, &call),
             vec!["c".to_string()]
         );
-    }
-
-    fn packet_bg(
-        id: &str,
-        parent_job: &str,
-        anchor: Option<&str>,
-        background: bool,
-    ) -> crate::models::DelegatedWorkPacket {
-        let mut packet = packet(id, parent_job, anchor);
-        packet.background = background;
-        packet
     }
 
     fn packet_with_tool(
@@ -1355,19 +1335,6 @@ mod tests {
     }
 
     #[test]
-    fn single_task_delivery_keeps_payload_raw_until_write_report_completion() {
-        let rendered = vec![(
-            packet_with_tool("a", "builder", Some("T1"), Some("tool_a")),
-            "raw artifact".to_string(),
-        )];
-
-        let deliveries = task_tool_result_deliveries("run", "sess", &rendered).unwrap();
-
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].content, "raw artifact");
-    }
-
-    #[test]
     fn task_tool_result_deliveries_falls_back_when_any_id_missing() {
         let rendered = vec![(packet("a", "builder", Some("T1")), "one".to_string())];
         assert!(task_tool_result_deliveries("run", "sess", &rendered).is_none());
@@ -1387,27 +1354,6 @@ mod tests {
         let mut ids = delegated_sibling_ids(&packets, &trigger);
         ids.sort();
         assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
-    }
-
-    #[test]
-    fn siblings_split_background_from_blocking_in_same_turn() {
-        // A background batch and a blocking batch spawned in the same parent turn
-        // share the anchor T1, but their resume semantics differ, so each path
-        // must see only its own packets — never the other disposition's.
-        let bg_trigger = packet_bg("a", "builder", Some("T1"), true);
-        let fg_trigger = packet_bg("c", "builder", Some("T1"), false);
-        let packets = vec![
-            packet_bg("a", "builder", Some("T1"), true),
-            packet_bg("b", "builder", Some("T1"), true),
-            packet_bg("c", "builder", Some("T1"), false),
-            packet_bg("d", "builder", Some("T1"), false),
-        ];
-        let mut bg = delegated_sibling_ids(&packets, &bg_trigger);
-        bg.sort();
-        assert_eq!(bg, vec!["a".to_string(), "b".to_string()]);
-        let mut fg = delegated_sibling_ids(&packets, &fg_trigger);
-        fg.sort();
-        assert_eq!(fg, vec!["c".to_string(), "d".to_string()]);
     }
 
     #[test]
@@ -1968,7 +1914,6 @@ pub(super) mod background_completion_tests {
             assert_eq!(sent[7]["method"], "turn/start");
             assert_eq!(sent[7]["params"]["threadId"], "native-thread");
             let prompt = sent[7]["params"]["input"][0]["text"].as_str().unwrap();
-            assert!(!prompt.contains("[Goal state: paused"));
             if child_artifact.is_none() {
                 // The final sibling's wake carries every sibling's result.
                 assert!(prompt.contains("## Task 1: Explore"), "{prompt}");

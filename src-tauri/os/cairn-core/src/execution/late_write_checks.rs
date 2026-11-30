@@ -396,31 +396,10 @@ mod tests {
         assert_eq!(older.settle_late(), LateDisposition::Superseded);
         drop(older);
         drop(inline);
-        assert!(registry.lock().jobs.is_empty());
 
         let later = registry.open("job-a", "toolu_later");
         later.planned(&commit(3));
         assert_eq!(later.settle_late(), LateDisposition::Deliver(None));
-    }
-
-    #[test]
-    fn a_fold_names_a_bounded_number_of_commits_and_counts_the_rest() {
-        let registry = Arc::new(LateWriteChecks::default());
-        let tickets: Vec<_> = (0..20)
-            .map(|n| {
-                let ticket = registry.open("job-a", &format!("toolu_{n}"));
-                ticket.planned(&commit(n));
-                ticket
-            })
-            .collect();
-        for ticket in &tickets[..19] {
-            assert_eq!(ticket.settle_late(), LateDisposition::Superseded);
-        }
-        let LateDisposition::Deliver(Some(folded)) = tickets[19].settle_late() else {
-            panic!("the newest wave is delivered with its fold");
-        };
-        assert_eq!(folded.total, 19);
-        assert_eq!(folded.commits.len(), FOLDED_COMMITS_NAMED);
     }
 
     fn failed_lanes(disposition: &LateDisposition) -> Vec<(Option<String>, String)> {

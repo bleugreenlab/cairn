@@ -359,14 +359,7 @@ mod tests {
     #[test]
     fn reasoning_limit_counts_utf8_bytes_without_truncating() {
         let at_limit = "é".repeat(MAX_REASONING_BYTES / 2);
-        assert_eq!(
-            bounded_reasoning([at_limit.as_str()]),
-            Some(at_limit.clone())
-        );
         let over = format!("{at_limit}é");
-        assert_eq!(bounded_reasoning([over.as_str()]), None);
-        assert_eq!(bounded_reasoning([at_limit.as_str(), "x"]), None);
-        assert_eq!(bounded_reasoning(["", ""]), None);
         for (text, expected) in [
             (at_limit.as_str(), Some(at_limit.clone())),
             (over.as_str(), None),

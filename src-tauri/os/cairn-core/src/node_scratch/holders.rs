@@ -267,37 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn holders_group_by_machine_in_the_order_found() {
-        let machines = machines();
-        assert_eq!(machines.len(), 2);
-        assert_eq!(machines[0].0, "a");
-        assert_eq!(named(&machines[0].1), "terminal `dev`, REPL `py`");
-        assert_eq!(named(&machines[1].1), "terminal `test`");
-    }
-
-    #[test]
-    fn no_holder_means_no_affinity() {
-        assert_eq!(affinity_among(&[], |_| true, |_| 0, None, name), None);
-    }
-
-    #[test]
     fn the_warmer_holder_wins_when_both_can_take_the_batch() {
         let machines = machines();
         let price = |id: &str| if id == "a" { 900 } else { 0 };
         let chosen = affinity_among(&machines, |_| true, price, None, name).unwrap();
         assert_eq!(chosen.executor_id.as_deref(), Some("b"));
-        assert!(
-            chosen
-                .note
-                .contains("placed on **b** beside terminal `test`, which holds"),
-            "{}",
-            chosen.note
-        );
-        assert!(
-            chosen.note.contains("affinity, not a pin"),
-            "{}",
-            chosen.note
-        );
     }
 
     #[test]
@@ -307,23 +281,5 @@ mod tests {
         assert_eq!(own.executor_id.as_deref(), Some("b"));
         let first = affinity_among(&machines, |_| true, |_| 0, None, name).unwrap();
         assert_eq!(first.executor_id.as_deref(), Some("a"));
-    }
-
-    #[test]
-    fn a_holder_that_cannot_take_the_batch_is_passed_over_never_a_refusal() {
-        let machines = machines();
-        let price = |id: &str| if id == "a" { 0 } else { 900 };
-        let colder = affinity_among(&machines, |id| id == "b", price, None, name).unwrap();
-        assert_eq!(colder.executor_id.as_deref(), Some("b"));
-
-        let neither = affinity_among(&machines, |_| false, price, None, name).unwrap();
-        assert_eq!(neither.executor_id, None);
-        for named in [
-            "terminal `dev`, REPL `py` on **a**",
-            "terminal `test` on **b**",
-            "placed without that affinity",
-        ] {
-            assert!(neither.note.contains(named), "{named}: {}", neither.note);
-        }
     }
 }

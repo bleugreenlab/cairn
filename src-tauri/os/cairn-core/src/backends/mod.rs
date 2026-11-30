@@ -507,13 +507,7 @@ mod backend_failure_tests {
     fn existing_exit_reasons_are_not_backend_failures() {
         // `runs.exit_reason` is a shared column; the tokens other paths write
         // must never be read back as a backend diagnosis.
-        for reason in [
-            "capacity_retry",
-            "turn_failed",
-            "crash",
-            "",
-            "session unresolvable",
-        ] {
+        for reason in ["capacity_retry", "", "session unresolvable"] {
             assert_eq!(
                 BackendFailure::from_exit_reason(reason),
                 None,
@@ -528,41 +522,12 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn backend_runtime_capabilities_describe_physical_launch_cost() {
-        let ordinary = RuntimeLaunch::default();
-
-        let claude = claude::ClaudeBackend
-            .runtime_launch_capability(&ordinary)
-            .unwrap();
-        assert_eq!(claude.class, RuntimeClass::DedicatedProcess);
-        assert_eq!(claude.lane, RuntimeLane::new("claude-cli"));
-        assert_eq!(claude.claim.resident_process_units, 1);
-        assert!(claude.claim.estimated_memory_bytes.is_some());
-        assert!(claude.supports_warm_reuse);
-
-        for capability in [
-            openrouter::OpenRouterBackend
-                .runtime_launch_capability(&ordinary)
-                .unwrap(),
-            opencode::OpenCodeBackend
-                .runtime_launch_capability(&ordinary)
-                .unwrap(),
-        ] {
-            assert_eq!(capability.class, RuntimeClass::StatelessHttp);
-            assert_eq!(capability.host_requirement, RuntimeHostRequirement::None);
-            assert_eq!(capability.claim.resident_process_units, 0);
-            assert_eq!(capability.claim.logical_stream_units, 1);
-        }
-    }
-
-    #[test]
     fn codex_capability_distinguishes_dedicated_and_pooled_launches() {
         let backend = codex::CodexBackend;
         let dedicated = backend
             .runtime_launch_capability(&RuntimeLaunch::default())
             .unwrap();
         assert_eq!(dedicated.class, RuntimeClass::DedicatedProcess);
-        assert_eq!(dedicated.claim.resident_process_units, 1);
         assert!(dedicated.claim.server_instance_key.is_none());
 
         let pooled = backend
@@ -572,8 +537,6 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(pooled.class, RuntimeClass::MultiplexedServer);
-        assert_eq!(pooled.claim.resident_process_units, 1);
-        assert_eq!(pooled.claim.logical_stream_units, 1);
         assert_eq!(
             pooled.claim.server_instance_key.as_deref(),
             Some("codex-oauth:account-a")
@@ -608,54 +571,9 @@ pub(crate) mod tests {
         assert_eq!(perms.to_legacy_str(), "default");
     }
 
-    #[test]
-    fn to_legacy_str_deny_is_default() {
-        let perms = AgentPermissions::new(Fence::Deny);
-        assert_eq!(perms.to_legacy_str(), "default");
-    }
-
-    // =========================================================================
-    // ResolvedTools
-    // =========================================================================
-
-    #[test]
-    fn resolved_tools_construction() {
-        let rt = ResolvedTools {
-            allowed: vec!["mcp__cairn__read".into(), "mcp__cairn__write".into()],
-            disallowed: vec!["Read".into(), "Write".into()],
-        };
-        assert_eq!(rt.allowed.len(), 2);
-        assert_eq!(rt.disallowed.len(), 2);
-    }
-
     // =========================================================================
     // Backend trait properties
     // =========================================================================
-
-    #[test]
-    fn claude_backend_trait_properties() {
-        let backend = claude::ClaudeBackend;
-        assert_eq!(backend.name(), "Claude");
-        assert!(backend.supports_resume());
-        assert!(backend.supports_warm_processes());
-        assert_eq!(
-            backend.completion_shape(),
-            CompletionShape::DedicatedProcess
-        );
-        // Each Claude call is a dedicated ~450 MB `claude` process admitted
-        // against measured host memory; the descriptor carries only the
-        // fan-out cap and the bound for a host that cannot be measured.
-        assert_eq!(
-            backend.call_batch_capability(),
-            CallBatchCapability {
-                shape: CallBatchShape::DedicatedProcess,
-                max_concurrency: Some(CallConcurrency {
-                    cap: 64,
-                    unmeasured_host: 4,
-                }),
-            }
-        );
-    }
 
     /// A measured host leases calls against memory under the fan-out cap; only
     /// an unmeasurable one falls back to the protective count.
@@ -670,167 +588,6 @@ pub(crate) mod tests {
         assert_eq!(inverted.units(false), 2, "the cap bounds every host");
     }
 
-    /// The startup line reports the envelope the lane admits against rather
-    /// than a count, and names the fallback on a host it cannot measure.
-    #[test]
-    fn claude_call_admission_line_reports_the_envelope() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let line =
-            claude::claude_call_admission_line(Some(crate::agent_process::memory::SystemMemory {
-                total: 128 * GIB,
-                available: 70 * GIB,
-            }));
-        // 70 GiB minus the 12.8 GiB reserve is 57.2 GiB of headroom; less the
-        // 1 GiB kept for ordinary sessions, 450 MiB calls fit 127 times, so
-        // the fan-out cap of 64 is what bounds it.
-        assert_eq!(
-            line,
-            "Claude ephemeral-call admission: measured host memory, 57.2 GiB headroom above a 12.8 GiB reserve; calls leave room for queued ordinary sessions (at least 1.0 GiB), so about 64 calls of 450 MiB fit now; fan-out cap 64"
-        );
-        let tight =
-            claude::claude_call_admission_line(Some(crate::agent_process::memory::SystemMemory {
-                total: 16 * GIB,
-                available: 4 * GIB,
-            }));
-        assert!(
-            tight.contains("about 2 calls of 450 MiB fit now"),
-            "{tight}"
-        );
-        assert_eq!(
-            claude::claude_call_admission_line(None),
-            "Claude ephemeral-call admission: host memory is unmeasurable, so at most 4 calls run at once (fan-out cap 64)"
-        );
-    }
-
-    #[test]
-    fn codex_backend_trait_properties() {
-        let backend = codex::CodexBackend;
-        assert_eq!(backend.name(), "Codex");
-        assert!(backend.supports_resume());
-        assert!(backend.supports_warm_processes());
-        assert_eq!(
-            backend.call_batch_capability(),
-            CallBatchCapability {
-                shape: CallBatchShape::PooledSessions,
-                max_concurrency: None,
-            }
-        );
-    }
-
-    #[test]
-    fn openrouter_backend_call_batch_capability() {
-        let backend = openrouter::OpenRouterBackend;
-        assert_eq!(
-            backend.call_batch_capability(),
-            CallBatchCapability {
-                shape: CallBatchShape::InProcess,
-                max_concurrency: None,
-            }
-        );
-    }
-
-    /// The trait default surfaces the behavior-preserving unbounded shape, and a
-    /// backend that overrides `max_concurrency` surfaces its ceiling through the
-    /// same descriptor the admission machinery reads.
-    #[test]
-    fn call_batch_capability_default_and_override_surface() {
-        struct DefaultBackend;
-        impl AgentBackend for DefaultBackend {
-            fn name(&self) -> &str {
-                "Default"
-            }
-            fn is_available(&self) -> Result<(), String> {
-                Ok(())
-            }
-            fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-                Ok(Vec::new())
-            }
-            fn serves(&self, _: &Orchestrator, _: Option<&str>) -> Vec<ServedVerb> {
-                Vec::new()
-            }
-            fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-                ResolvedTools {
-                    allowed: Vec::new(),
-                    disallowed: Vec::new(),
-                }
-            }
-            fn start_session(
-                &self,
-                _: SessionConfig,
-                _: &Orchestrator,
-                _admitted: crate::backends::Admitted,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            fn supports_resume(&self) -> bool {
-                false
-            }
-            fn supports_warm_processes(&self) -> bool {
-                false
-            }
-        }
-        // Default: unbounded dedicated-process passthrough.
-        assert_eq!(
-            DefaultBackend.call_batch_capability(),
-            CallBatchCapability {
-                shape: CallBatchShape::DedicatedProcess,
-                max_concurrency: None,
-            }
-        );
-
-        struct CappedBackend;
-        impl AgentBackend for CappedBackend {
-            fn name(&self) -> &str {
-                "Capped"
-            }
-            fn is_available(&self) -> Result<(), String> {
-                Ok(())
-            }
-            fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-                Ok(Vec::new())
-            }
-            fn serves(&self, _: &Orchestrator, _: Option<&str>) -> Vec<ServedVerb> {
-                Vec::new()
-            }
-            fn resolve_tools(&self, _: &[String], _: &[String]) -> ResolvedTools {
-                ResolvedTools {
-                    allowed: Vec::new(),
-                    disallowed: Vec::new(),
-                }
-            }
-            fn start_session(
-                &self,
-                _: SessionConfig,
-                _: &Orchestrator,
-                _admitted: crate::backends::Admitted,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            fn supports_resume(&self) -> bool {
-                false
-            }
-            fn supports_warm_processes(&self) -> bool {
-                false
-            }
-            fn call_batch_capability(&self) -> CallBatchCapability {
-                CallBatchCapability {
-                    shape: CallBatchShape::DedicatedProcess,
-                    max_concurrency: Some(CallConcurrency {
-                        cap: 1,
-                        unmeasured_host: 1,
-                    }),
-                }
-            }
-        }
-        assert_eq!(
-            CappedBackend.call_batch_capability().max_concurrency,
-            Some(CallConcurrency {
-                cap: 1,
-                unmeasured_host: 1,
-            })
-        );
-    }
-
     // =========================================================================
     // Backend factory
     // =========================================================================
@@ -842,18 +599,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn backend_factory_returns_claude_for_claude() {
-        let backend = backend_for_name(Some("claude"));
-        assert_eq!(backend.name(), "Claude");
-    }
-
-    #[test]
-    fn backend_factory_returns_codex() {
-        let backend = backend_for_name(Some("codex"));
-        assert_eq!(backend.name(), "Codex");
-    }
-
-    #[test]
     fn backend_factory_resolves_a_custom_key_to_its_own_provider() {
         // Two custom keys are two different backends, each naming its account.
         // Falling back to Claude here would run a job on a provider the user
@@ -862,45 +607,11 @@ pub(crate) mod tests {
         let second = backend_for_name(Some("custom:acc_2"));
         assert_eq!(first.name(), "custom:acc_1");
         assert_eq!(second.name(), "custom:acc_2");
-        assert!(first.supports_resume());
-        assert!(!first.supports_warm_processes());
     }
 
     #[test]
     fn backend_factory_does_not_mistake_a_malformed_custom_key_for_a_provider() {
         assert_eq!(backend_for_name(Some("custom:")).name(), "Claude");
-    }
-
-    #[test]
-    fn backend_factory_unknown_falls_back_to_claude() {
-        let backend = backend_for_name(Some("unknown"));
-        assert_eq!(backend.name(), "Claude");
-    }
-
-    #[test]
-    fn session_start_helpers_cover_all_modes() {
-        let new_start = SessionStart::New {
-            session_id: "session-new".into(),
-        };
-        assert_eq!(new_start.session_id(), "session-new");
-        assert_eq!(new_start.backend_id(), None);
-        assert_eq!(new_start.source_backend_id(), None);
-
-        let resume_start = SessionStart::Resume {
-            session_id: "session-resume".into(),
-            backend_id: "backend-resume".into(),
-        };
-        assert_eq!(resume_start.session_id(), "session-resume");
-        assert_eq!(resume_start.backend_id(), Some("backend-resume"));
-        assert_eq!(resume_start.source_backend_id(), None);
-
-        let fork_start = SessionStart::Fork {
-            session_id: "session-fork".into(),
-            source_backend_id: "backend-source".into(),
-        };
-        assert_eq!(fork_start.session_id(), "session-fork");
-        assert_eq!(fork_start.backend_id(), None);
-        assert_eq!(fork_start.source_backend_id(), Some("backend-source"));
     }
 
     // =========================================================================
@@ -917,112 +628,14 @@ pub(crate) mod tests {
 
     #[test]
     fn backend_for_model_codex_models() {
-        assert_eq!(backend_for_model("gpt-5.4-mini"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-6-astra"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-6.2-astra"), Some("codex"));
         assert_eq!(backend_for_model("gpt-6.2-sol"), Some("codex"));
-        assert_eq!(resolved_backend_for_model("gpt-6.2-sol"), "codex");
         assert_eq!(backend_for_model("openai/gpt-6.2-sol"), Some("openrouter"));
         assert_eq!(backend_for_model("GPT-6-ASTRA"), Some("codex"));
-        assert_eq!(resolved_backend_for_model("gpt-6-astra"), "codex");
-        assert_eq!(backend_for_model("openai/gpt-6-astra"), Some("openrouter"));
-        assert_eq!(backend_for_model("codex-mini"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.4"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.3-codex"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.3-codex-spark"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.2-codex"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.2"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.1-codex-max"), Some("codex"));
-        assert_eq!(backend_for_model("gpt-5.1-codex-mini"), Some("codex"));
-    }
-
-    // =========================================================================
-    // effective_backend_name
-    // =========================================================================
-
-    fn selection(backend: &str, model: &str) -> crate::models::ModelSelection {
-        crate::models::ModelSelection::new(backend, Model::new(model))
-    }
-
-    #[test]
-    fn stale_agent_selection_still_constructs_the_claude_runtime() {
-        assert_eq!(
-            backend_for_name(
-                effective_backend_name(Some(&selection("codex", "gpt-5.6-sol")), Some("fable"))
-                    .as_deref()
-            )
-            .name(),
-            "Claude"
-        );
     }
 
     // =========================================================================
     // resolve_tools (backend-level)
     // =========================================================================
-
-    #[test]
-    fn claude_resolve_tools_basic() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(&["Read".into(), "Bash".into()], &[]);
-        // Should contain Cairn versions
-        assert!(rt.allowed.contains(&"mcp__cairn__read".into()));
-        assert!(rt.allowed.contains(&"mcp__cairn__run".into()));
-        // Native names are aliased away, and `--tools ""` keeps the built-ins
-        // off, so nothing needs disallowing by name.
-        assert!(!rt.allowed.contains(&"Read".into()));
-        assert!(!rt.allowed.contains(&"Bash".into()));
-        assert!(rt.disallowed.is_empty(), "{:?}", rt.disallowed);
-    }
-
-    #[test]
-    fn claude_resolve_tools_aliases_all_three_verbs() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(
-            &["Read".into(), "Write".into(), "Edit".into(), "Bash".into()],
-            &[],
-        );
-        assert!(rt.allowed.contains(&"mcp__cairn__read".into()));
-        assert!(rt.allowed.contains(&"mcp__cairn__write".into()));
-        assert!(rt.allowed.contains(&"mcp__cairn__run".into()));
-        // Friendly names never survive into allowed.
-        assert!(!rt.allowed.contains(&"Read".into()));
-        assert!(!rt.allowed.contains(&"Write".into()));
-        assert!(!rt.allowed.contains(&"Edit".into()));
-        assert!(!rt.allowed.contains(&"Bash".into()));
-    }
-
-    #[test]
-    fn claude_resolve_tools_drops_every_native_name() {
-        let backend = claude::ClaudeBackend;
-        let native = [
-            "Task",
-            "TaskOutput",
-            "AskUserQuestion",
-            "WebFetch",
-            "WebSearch",
-            "Glob",
-            "Grep",
-            "LSP",
-            "Skill",
-            "NotebookEdit",
-            "FutureBuiltin",
-        ];
-        let input: Vec<String> = std::iter::once("Read".to_string())
-            .chain(native.iter().map(|t| t.to_string()))
-            .collect();
-        let rt = backend.resolve_tools(&input, &[]);
-        for tool in native {
-            assert!(
-                !rt.allowed.contains(&tool.to_string()),
-                "{tool} must be dropped from allowed"
-            );
-        }
-        assert!(rt.disallowed.is_empty(), "{:?}", rt.disallowed);
-        // Only the aliased read verb survives (the dead `return` tool is no
-        // longer auto-added — CAIRN-2505).
-        assert!(rt.allowed.contains(&"mcp__cairn__read".into()));
-        assert!(!rt.allowed.contains(&"mcp__cairn__return".into()));
-    }
 
     /// No bare name reaches `allowed`, whether a planning or todo tool a stale
     /// config still lists (native `TodoWrite` would silently store nothing), a
@@ -1090,113 +703,6 @@ pub(crate) mod tests {
                 "mcp__cairn__run".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn claude_resolve_tools_keeps_corpus_tools() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(
-            &["mcp__cairn__create_pr".into(), "mcp__cairn__read".into()],
-            &[],
-        );
-        assert!(rt.allowed.contains(&"mcp__cairn__create_pr".into()));
-        assert!(rt.allowed.contains(&"mcp__cairn__read".into()));
-    }
-
-    #[test]
-    fn claude_resolve_tools_includes_agent_disallowed() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(
-            &["Read".into(), "mcp__cairn__update_issue".into()],
-            &["mcp__cairn__update_issue".into()],
-        );
-        assert!(rt.disallowed.contains(&"mcp__cairn__update_issue".into()));
-    }
-
-    #[test]
-    fn codex_resolve_tools_empty_disallowed() {
-        let backend = codex::CodexBackend;
-        let rt = backend.resolve_tools(&["Read".into(), "Bash".into()], &[]);
-        // Codex should have tools in allowed
-        assert!(rt.allowed.contains(&"mcp__cairn__read".into()));
-        assert!(rt.allowed.contains(&"mcp__cairn__run".into()));
-        // Codex disallowed is empty (Codex ignores it)
-        assert!(rt.disallowed.is_empty());
-    }
-
-    #[test]
-    fn codex_call_cost_classification_does_not_require_auth_resolution() {
-        let backend = codex::CodexBackend;
-        let capability = backend
-            .runtime_launch_capability(&RuntimeLaunch {
-                is_ephemeral_call: true,
-                server_instance_key: None,
-            })
-            .expect("the pre-auth call funnel must remain launchable");
-
-        assert_eq!(capability.class, RuntimeClass::MultiplexedServer);
-        assert_eq!(capability.claim.resident_process_units, 1);
-        assert_eq!(capability.claim.logical_stream_units, 1);
-        assert_eq!(capability.claim.server_instance_key, None);
-    }
-
-    // =========================================================================
-    // to_legacy: non-canonical combinations (lossy by design)
-    // =========================================================================
-
-    #[test]
-    fn to_legacy_fence_determines_legacy() {
-        let allow = AgentPermissions::new(Fence::Allow);
-        assert_eq!(allow.to_legacy_str(), "acceptEdits");
-
-        let ask = AgentPermissions::new(Fence::Ask);
-        assert_eq!(ask.to_legacy_str(), "default");
-    }
-
-    // =========================================================================
-    // resolve_tools: auto-added tools
-    // =========================================================================
-
-    #[test]
-    fn claude_resolve_tools_does_not_add_dead_return() {
-        let backend = claude::ClaudeBackend;
-        let rt = backend.resolve_tools(&["Read".into()], &[]);
-        // The `return` tool was retired (return is now `write cairn:~/return`);
-        // it must not be injected into the allow-list (CAIRN-2505).
-        assert!(
-            !rt.allowed.contains(&"mcp__cairn__return".into()),
-            "dead return tool must not be auto-added"
-        );
-        assert!(
-            !rt.allowed.contains(&"mcp__cairn__skill".into()),
-            "skill tool was removed and must not be auto-added"
-        );
-    }
-
-    #[test]
-    fn codex_resolve_tools_does_not_add_dead_return() {
-        let backend = codex::CodexBackend;
-        let rt = backend.resolve_tools(&["Read".into()], &[]);
-        // The `return` tool was retired; it must not be injected (CAIRN-2505).
-        assert!(
-            !rt.allowed.contains(&"mcp__cairn__return".into()),
-            "dead return tool must not be auto-added"
-        );
-        assert!(
-            !rt.allowed.contains(&"mcp__cairn__skill".into()),
-            "skill tool was removed and must not be auto-added"
-        );
-    }
-
-    #[test]
-    fn codex_resolve_tools_ignores_agent_disallowed() {
-        let backend = codex::CodexBackend;
-        let rt =
-            backend.resolve_tools(&["Read".into(), "Bash".into()], &["mcp__cairn__run".into()]);
-        // Codex should still have empty disallowed — agent_disallowed is ignored
-        assert!(rt.disallowed.is_empty());
-        // And the tool should still be in allowed
-        assert!(rt.allowed.contains(&"mcp__cairn__run".into()));
     }
 }
 

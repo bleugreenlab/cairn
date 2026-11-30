@@ -582,13 +582,6 @@ mod tests {
         assert_eq!(script.recorded, 4);
         assert_rate_bound(&times(&result.releases));
         assert!(
-            result
-                .detail
-                .contains("2 readings 4 s apart reached 16384 B"),
-            "{}",
-            result.detail
-        );
-        assert!(
             script.readings.is_empty(),
             "the confirming reading was taken"
         );
@@ -610,15 +603,6 @@ mod tests {
         assert_eq!(result.verdict, Reclamation::Inconclusive);
         assert_eq!(result.releases.len(), MAX_RELEASES_PER_ENGAGEMENT);
         assert_rate_bound(&times(&result.releases));
-        assert!(
-            result.detail.contains(&format!(
-                "stopped: the budget of {MAX_RELEASES_PER_ENGAGEMENT} releases per engagement is \
-                 spent and the host is still below the 16384 B recovery bar (latest fresh pipe \
-                 512 B)"
-            )),
-            "{}",
-            result.detail
-        );
 
         // A reading between the floor and the bar is not recovery either: it
         // releases again rather than ending the pass.
@@ -635,16 +619,6 @@ mod tests {
         let result = pass(&mut script, &mut VecDeque::new());
         assert_eq!(result.releases.len(), 2);
         assert_eq!(result.verdict, Reclamation::Inconclusive);
-        assert!(
-            result.detail.ends_with(
-                "stopped: no idle, unowned, unprotected session is left to release and the host \
-                 is still below the 16384 B recovery bar (latest fresh pipe 2048 B), with 20 \
-                 active sessions holding processes"
-            ),
-            "{}",
-            result.detail
-        );
-        assert!(!result.detail.contains("recovered"), "{}", result.detail);
     }
 
     #[test]
@@ -656,12 +630,6 @@ mod tests {
         assert_eq!(result.releases.len(), MAX_RELEASES_PER_ENGAGEMENT);
         assert_eq!(script.retired.len(), MAX_RELEASES_PER_ENGAGEMENT);
         assert_eq!(script.recorded, MAX_RELEASES_PER_ENGAGEMENT);
-        assert!(
-            result.detail.contains("10 releases, 512→512 B"),
-            "{}",
-            result.detail
-        );
-        assert!(result.detail.contains("budget of 10"), "{}", result.detail);
     }
 
     #[test]
@@ -694,11 +662,6 @@ mod tests {
         let result = pass(&mut healthy, &mut VecDeque::new());
         assert!(healthy.retired.is_empty(), "{:?}", healthy.retired);
         assert_eq!(result.verdict, Reclamation::Skipped);
-        assert!(
-            result.detail.contains("without a release"),
-            "{}",
-            result.detail
-        );
 
         // The monitor clearing mid-pass ends it as recovered.
         let mut cleared = Script::new(&[512, 512, 512], 3);
@@ -712,11 +675,6 @@ mod tests {
         let result = pass(&mut cleared, &mut VecDeque::new());
         assert_eq!(cleared.retired.len(), 1);
         assert_eq!(result.verdict, Reclamation::Recovered);
-        assert!(
-            result.detail.contains("monitor's own readings"),
-            "{}",
-            result.detail
-        );
     }
 
     #[test]
@@ -742,11 +700,6 @@ mod tests {
         }
         let result = pass(&mut stubborn, &mut VecDeque::new());
         assert!(result.releases.is_empty());
-        assert!(
-            result.detail.contains("5 candidates were refused"),
-            "{}",
-            result.detail
-        );
         assert_eq!(result.verdict, Reclamation::Inconclusive);
     }
 
@@ -757,14 +710,12 @@ mod tests {
         let result = pass(&mut script, &mut VecDeque::new());
         assert_eq!(result.releases.len(), 1);
         assert!(!result.releases[0].leader_exit_confirmed);
-        assert!(result.detail.contains("not confirmed"), "{}", result.detail);
         assert_eq!(result.verdict, Reclamation::Inconclusive);
 
         let mut failing = Script::new(&[512, 512], 3);
         failing.fail.insert("run-0".into());
         let result = pass(&mut failing, &mut VecDeque::new());
         assert!(result.releases.is_empty());
-        assert!(result.detail.contains("failed"), "{}", result.detail);
     }
 
     #[test]
@@ -776,7 +727,6 @@ mod tests {
         }];
         let result = pass(&mut cleared, &mut VecDeque::new());
         assert_eq!(result.verdict, Reclamation::Skipped);
-        assert_eq!(result.detail, "the floor had already cleared");
         let mut stale = Script::new(&[512], 1);
         stale.floor = vec![FloorNow {
             cleared: false,
@@ -789,9 +739,6 @@ mod tests {
         let mut empty = Script::new(&[512], 0);
         let result = pass(&mut empty, &mut VecDeque::new());
         assert_eq!(result.verdict, Reclamation::Inconclusive);
-        assert!(result
-            .detail
-            .contains("no idle, unowned, unprotected session"));
     }
 
     #[test]

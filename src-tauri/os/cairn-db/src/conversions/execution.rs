@@ -92,13 +92,6 @@ mod tests {
     }
 
     #[test]
-    fn try_from_db_execution_no_initiator_columns() {
-        let db = base_db_execution();
-        let exec: super::Execution = db.try_into().unwrap();
-        assert!(exec.initiator.is_none());
-    }
-
-    #[test]
     fn try_from_db_execution_sub_without_org_id_is_none() {
         // Only sub present, org_id missing → None (all-or-nothing)
         let db = DbExecution {

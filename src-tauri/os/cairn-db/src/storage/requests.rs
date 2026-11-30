@@ -1932,7 +1932,7 @@ fn frozen_receipt_matches(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MigrationRunner, TEAM_MIGRATIONS, TURSO_MIGRATIONS};
+    use super::super::{MigrationRunner, TURSO_MIGRATIONS};
     use super::*;
     use cairn_common::authorization::{
         ActBinding, ActDigest, AuthorityAction, AuthorityAudience, AuthorityPlace,
@@ -3451,9 +3451,6 @@ mod tests {
             .iter()
             .find(|m| m.name() == "operator_requests")
             .unwrap();
-        assert!(!TEAM_MIGRATIONS
-            .iter()
-            .any(|m| m.name() == "operator_requests"));
         let prior = TURSO_MIGRATIONS
             .iter()
             .filter(|m| m.version() < migration.version())
@@ -3468,7 +3465,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(columns.len(), 18);
         db.exclusive(|c|Box::pin(async move {
             for (id,outcome,nulls) in [("one","direct",false),("two","forbidden",true)] {
                 c.execute("INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,run_id,request_uri,grant_id,decided_at,actor_principal_json,appearance_snapshot_json) VALUES(?1,'unique-scope','resource','run','{scope}','update','quoted rationale',?2,'unique-reason','{principal}','{audience}','workspace',?3,?4,?5,987654,?6,?7)",

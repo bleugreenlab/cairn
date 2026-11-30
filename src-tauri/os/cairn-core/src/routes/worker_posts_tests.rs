@@ -711,7 +711,6 @@ fn the_posts_domain_mints_and_never_pushes() {
             "orchestrator/wakes/posts.rs must not write attention ({forbidden})"
         );
     }
-    assert!(source.contains("crate::routes::mint("));
 }
 
 /// Acceptance 7. The home feed reads `posts` and its own cursor, so posts

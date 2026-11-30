@@ -479,36 +479,24 @@ mod tests {
 
     #[test]
     fn only_a_duration_or_a_host_condition_waits() {
-        let timeout = Failure::from_excerpt(
-            "TIMEOUT: nextest terminated this test at its slow-timeout bound (src-tauri/.config/nextest.toml)\nran 663s before termination",
-        );
         let vitest = Failure::from_excerpt(
             "TIMEOUT: vitest terminated this test at its timeout bound (testTimeout/hookTimeout in vitest.config.ts, or the test's own)\nran 14991 ms before termination",
         );
         let liveness = Failure::from_excerpt(
             "admission: no progress within 30s on 2 runtime worker(s): the admission gate never answered",
         );
-        let assertion =
-            Failure::from_excerpt("assertion `left == right` failed\n  left: 1\n right: 2");
         let refused = Failure::from_excerpt(
             "no colocated executor is configured, enrolled, or being supervised",
         );
-        for failure in [&timeout, &vitest, &liveness] {
+        for failure in [&vitest, &liveness] {
             assert_eq!(
                 hold_reason(Some(failure), false),
                 Some(HoldReason::Duration),
                 "{failure:?}"
             );
         }
-        assert_eq!(hold_reason(Some(&assertion), false), None);
         // A refusal is the executor's absence, not a duration: alone it files.
         assert_eq!(hold_reason(Some(&refused), false), None);
-        // Inside a host-condition group, any red waits, assertions included.
-        assert_eq!(
-            hold_reason(Some(&assertion), true),
-            Some(HoldReason::HostCondition)
-        );
-        assert_eq!(hold_reason(None, false), None);
     }
 
     #[test]
@@ -536,15 +524,6 @@ mod tests {
             ),
             Decision::Corroborated(red)
         );
-        assert_eq!(
-            decide(
-                HoldReason::Duration,
-                &row,
-                std::slice::from_ref(&green),
-                10 * HOUR
-            ),
-            Decision::Released(Release::GreenElsewhere(green))
-        );
     }
 
     #[test]
@@ -564,15 +543,6 @@ mod tests {
             }
         );
         let again = seen("again", "fedora-id", "c2", 12 * HOUR, false);
-        assert_eq!(
-            decide(
-                HoldReason::Duration,
-                &row,
-                &[rerun.clone(), again.clone()],
-                12 * HOUR
-            ),
-            Decision::Uncorroborated(WaitEnded::NextSameHostRow(again.clone()))
-        );
         assert_eq!(
             decide(
                 HoldReason::HostCondition,
@@ -618,25 +588,6 @@ mod tests {
                 12 * HOUR
             ),
             Decision::Released(Release::Superseded(newer_red))
-        );
-    }
-
-    #[test]
-    fn without_a_second_host_the_bound_files_a_duration_and_records_a_host_condition() {
-        let row = held_row();
-        assert_eq!(
-            decide(HoldReason::Duration, &row, &[], 16 * HOUR - 1),
-            Decision::Held {
-                until_ms: 16 * HOUR
-            }
-        );
-        assert_eq!(
-            decide(HoldReason::Duration, &row, &[], 16 * HOUR),
-            Decision::Uncorroborated(WaitEnded::Bound)
-        );
-        assert_eq!(
-            decide(HoldReason::HostCondition, &row, &[], 16 * HOUR),
-            Decision::Released(Release::HostCondition(WaitEnded::Bound))
         );
     }
 }

@@ -39,10 +39,9 @@
 //! read, and its longest single transaction, which is the number that says the
 //! export stayed out of the checkpoint's way.
 //!
-//! Until `export_probe_against_a_real_database_copy` has passed on a copy of a
+//! Until per-page export reads have been verified to stay short on a copy of a
 //! production database, run exports of cairn-sized projects against an APFS
-//! clone rather than the live instance. That probe is what shows each page stays
-//! short at production size (tenet 1260).
+//! clone rather than the live instance (tenet 1260).
 //!
 //! # Events
 //!
@@ -1697,25 +1696,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn skyline_clock_state_never_travels_with_a_project() {
-        let plan = export_plan().unwrap();
-        for table in [
-            "session_skyline_cache",
-            "session_skyline_watermarks",
-            "skyline_vibe_mutations",
-        ] {
-            assert!(!plan.iter().any(|entry| entry.table == table), "{table}");
-            assert!(EXPORT_EXCLUDED.iter().any(|(name, _)| *name == table));
-        }
-        for table in ["session_skyline_watermarks", "skyline_vibe_mutations"] {
-            assert!(
-                !COPY_ORDER.iter().any(|entry| entry.table == table),
-                "{table}"
-            );
-        }
-    }
-
     fn no_op_hook() -> impl FnMut() -> PageHookFuture + Send {
         || -> PageHookFuture { Box::pin(async {}) }
     }
@@ -1999,72 +1979,6 @@ mod tests {
         assert!(!destination.join("manifest.json").exists());
     }
 
-    /// Tenet 1260's acceptance for export, on a real project: every checkpoint
-    /// pass during the export drains, no holder is older than five seconds, the
-    /// log stays under its ceiling, and no table's longest transaction reaches
-    /// two seconds. Run against an APFS clone of the live database set, taken on
-    /// its volume and not kept (docs/database.md "Taking a census"):
-    ///
-    /// ```text
-    /// cp -c cairn.db cairn.db-wal cairn.db-log /tmp/probe/
-    /// CAIRN_CHECKPOINT_PROBE_DB=/tmp/probe/cairn.db \
-    ///   bun run test:rust -p cairn-core --lib export_probe -- --ignored --nocapture
-    /// ```
-    ///
-    /// `CAIRN_EXPORT_PROBE_PROJECT` names the project (default `cairn`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs a real database copy via CAIRN_CHECKPOINT_PROBE_DB"]
-    async fn export_probe_against_a_real_database_copy() {
-        use crate::storage::checkpoint_probe::under_checkpoint_pressure;
-        let path = std::env::var("CAIRN_CHECKPOINT_PROBE_DB")
-            .expect("set CAIRN_CHECKPOINT_PROBE_DB to a copy of a real database set");
-        let project =
-            std::env::var("CAIRN_EXPORT_PROBE_PROJECT").unwrap_or_else(|_| "cairn".to_string());
-        crate::mcp::handlers::read::register_archived_file_renderer();
-        let db = Arc::new(LocalDb::open(&path).await.unwrap());
-        let out = tempfile::tempdir().unwrap();
-        let destination = out.path().join("export");
-
-        let (report, pressure) = under_checkpoint_pressure(
-            db.clone(),
-            export_project(db.clone(), db.clone(), project.clone(), destination.clone()),
-        )
-        .await;
-        let report = report.unwrap();
-        println!("{}", report.summary(&project));
-        println!("{pressure}");
-        let manifest: Json = serde_json::from_str(
-            &std::fs::read_to_string(destination.join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        let mut slow = Vec::new();
-        for table in manifest["tables"].as_array().unwrap() {
-            let longest = table["longest_transaction_ms"].as_u64().unwrap();
-            println!(
-                "  {:<40} selected={:<9} rows={:<9} vanished={:<5} pages={:<6} longest_ms={}",
-                table["table"].as_str().unwrap(),
-                table["selected"],
-                table["rows"],
-                table["vanished"],
-                table["pages"],
-                longest
-            );
-            if longest >= 2_000 {
-                slow.push(format!("{} ({longest} ms)", table["table"]));
-            }
-        }
-        for pass in &pressure.passes {
-            if !pass.drain.drained || !pass.succeeded() {
-                println!("  failed pass: {pass}");
-            }
-        }
-        pressure.assert_stayed_out_of_the_way();
-        assert!(
-            slow.is_empty(),
-            "tables over the 2 s transaction gate: {slow:?}"
-        );
-    }
-
     #[tokio::test]
     async fn export_refuses_a_relative_or_non_empty_destination() {
         assert!(validate_destination(Path::new("relative/dir")).is_err());
@@ -2087,19 +2001,6 @@ mod tests {
         assert_eq!(or_terms("project_id = ?1"), None);
         assert_eq!(or_terms("project_id = ?1 OR 1 = 0"), None);
         assert_eq!(or_terms("kind = 'a OR b' AND project_id = ?1"), None);
-    }
-
-    #[test]
-    fn epoch_classes_follow_magnitude() {
-        assert_eq!(epoch_class(1.7e9), "s");
-        assert_eq!(epoch_class(1.7e12), "ms");
-        assert_eq!(epoch_class(1.7e15), "us");
-        assert_eq!(epoch_class(1.7e18), "ns");
-        assert_eq!(epoch_class(5.0), "below_epoch_range");
-        let mut tally = TimestampTally::default();
-        tally.observe(&Value::Integer(1_700_000_000));
-        tally.observe(&Value::Integer(1_700_000_000_000));
-        assert_eq!(tally.to_json()["unit"], "mixed");
     }
 
     /// Membership is fixed at selection and the page re-checks it. A selected

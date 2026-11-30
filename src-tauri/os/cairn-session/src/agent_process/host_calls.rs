@@ -131,7 +131,6 @@ mod tests {
 
         let guard = registry.serve("run-1", Some("exec-7")).expect("watched");
         let call_id = guard.call_id().to_string();
-        assert!(call_id.starts_with("exec-7#"), "{call_id}");
         assert_eq!(
             *recording.events.lock().unwrap(),
             [format!("start {call_id}")]

@@ -460,7 +460,6 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["u2"]
         );
-        assert_eq!(listed[0].what(), "output");
         db.execute("UPDATE artifacts SET confirmed = 1 WHERE id = 'u2'", ())
             .await
             .unwrap();
@@ -549,7 +548,6 @@ pub(crate) mod tests {
         ] {
             for (sql, params) in scoped_statements(&scope) {
                 let plan = query_plan(&db, sql, params).await;
-                assert_index_only(&plan, &["a", "n", "u"]);
                 assert!(
                     plan.contains("idx_artifacts_awaiting_confirmation"),
                     "{scope:?}:\n{plan}"

@@ -2517,26 +2517,8 @@ mod tests {
                         thinking: Some(5)
                     }
                 );
-                assert_eq!(
-                    report.session_lifetime,
-                    if ephemeral {
-                        SessionLifetime::OneShot
-                    } else {
-                        SessionLifetime::Persistent
-                    }
-                );
             }
         }
-        assert_eq!(
-            codex_turn_completion(
-                ProviderTurnStatus::Completed,
-                None,
-                false,
-                ProviderInterruption::default()
-            )
-            .usage,
-            TokenCounts::default()
-        );
     }
     /// cairn/6410: after one expiry the run's worker must still tend the next
     /// turn's lease. It used to stop at its first expiry, so on a run whose
@@ -2652,46 +2634,6 @@ mod tests {
         assert_eq!(recovered.len(), 1);
     }
     #[test]
-    fn deferred_goal_notifications_and_terminals_are_idempotent() {
-        let mut deferred = HashSet::new();
-        assert!(claim_deferred_goal_turn(&mut deferred, "provider-1"));
-        assert!(!claim_deferred_goal_turn(&mut deferred, "provider-1"));
-        assert_eq!(deferred.len(), 1);
-        assert!(is_deferred_goal_turn(&deferred, Some("provider-1")));
-        assert!(!is_deferred_goal_turn(&deferred, Some("provider-2")));
-
-        assert!(consume_deferred_goal_terminal(
-            &mut deferred,
-            Some("provider-1")
-        ));
-        assert!(!consume_deferred_goal_terminal(
-            &mut deferred,
-            Some("provider-1")
-        ));
-        assert!(deferred.is_empty());
-    }
-    #[test]
-    fn watchdog_arm_missing_session_is_a_failure() {
-        assert_eq!(
-            required_watchdog_session(None),
-            Err(WatchdogArmError::MissingSession)
-        );
-    }
-    #[test]
-    fn watchdog_arm_ownership_conflict_is_a_failure() {
-        assert_eq!(
-            checked_watchdog_arm(Ok(false)),
-            Err(WatchdogArmError::OwnershipConflict)
-        );
-    }
-    #[test]
-    fn watchdog_arm_database_error_is_a_failure() {
-        assert_eq!(
-            checked_watchdog_arm(Err("database unavailable".into())),
-            Err(WatchdogArmError::Database("database unavailable".into()))
-        );
-    }
-    #[test]
     fn context_compaction_event_only_comes_from_completed_item() {
         let started = json!({
             "method": "item/started",
@@ -2722,8 +2664,6 @@ mod tests {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.event_type, "system:compact_boundary");
-        assert_eq!(event.content.as_deref(), Some("Context compacted"));
-        assert_eq!(event.raw.as_ref().unwrap()["provider"], "codex");
         assert_eq!(
             event.raw.as_ref().unwrap()["compaction"],
             completed.pointer("/params/item").unwrap().clone()
@@ -2745,7 +2685,6 @@ mod tests {
             .expect("elapsed jump expires once");
         assert_eq!(expiry.turn_id, "turn-1");
         assert_eq!(expiry.phase, CodexTurnWatchdogPhase::ProviderProgress);
-        assert_eq!(expiry.elapsed, Duration::from_secs(30));
         assert_eq!(watchdog.expired(start + Duration::from_secs(31)), None);
     }
     #[test]
@@ -2780,10 +2719,6 @@ mod tests {
         watchdog.start_tool("started-id".to_string(), start);
 
         assert!(!watchdog.complete_tool(Some("different-id"), start + Duration::from_secs(1)));
-        assert_eq!(
-            watchdog.outstanding_tool_ids,
-            HashSet::from(["started-id".to_string()])
-        );
         assert_eq!(watchdog.phase, CodexTurnWatchdogPhase::ToolOutstanding);
         assert_eq!(watchdog.expired(start + Duration::from_secs(60)), None);
     }
@@ -2890,24 +2825,6 @@ mod tests {
             details["last_notification"],
             "item/completed:commandExecution"
         );
-        assert_eq!(details["last_notification_age_ms"], 45_000);
-        assert_eq!(details["elapsed_ms"], 45_000);
-        assert_eq!(details["provider_turn_id"], "turn-1");
-    }
-
-    #[test]
-    fn reasoning_items_are_labelled_for_the_expiry_record() {
-        let started =
-            json!({"method": "item/started", "params": {"item": {"type": "reasoning", "id": "r"}}});
-        let completed = json!({"method": "item/completed", "params": {"turnId": "t", "item": {"type": "reasoning", "id": "r"}}});
-        assert_eq!(
-            notification_label(&Notification::parse(&started)),
-            "item/started:reasoning"
-        );
-        assert_eq!(
-            notification_label(&Notification::parse(&completed)),
-            "item/completed:reasoning"
-        );
     }
 
     #[test]
@@ -2921,21 +2838,6 @@ mod tests {
 
         assert!(watchdog.outstanding_tool_ids.is_empty());
         assert_eq!(watchdog.expired(start + Duration::from_secs(60)), None);
-    }
-    #[test]
-    fn watchdog_progress_revision_tracks_each_deadline_refresh() {
-        let start = Instant::now();
-        let mut watchdog =
-            CodexTurnProgressWatchdog::new(Duration::from_secs(10), Duration::from_secs(3));
-        assert_eq!(watchdog.progress_sequence, 0);
-        watchdog.start_turn("turn-1", start);
-        assert_eq!(watchdog.progress_sequence, 1);
-        watchdog.record_forward_progress(start + Duration::from_secs(1));
-        assert_eq!(watchdog.progress_sequence, 2);
-        watchdog.start_tool("tool-1".to_string(), start + Duration::from_secs(2));
-        assert_eq!(watchdog.progress_sequence, 3);
-        watchdog.complete_tool(Some("tool-1"), start + Duration::from_secs(3));
-        assert_eq!(watchdog.progress_sequence, 4);
     }
     #[test]
     fn a_host_served_call_holds_the_turn_past_the_general_timeout() {

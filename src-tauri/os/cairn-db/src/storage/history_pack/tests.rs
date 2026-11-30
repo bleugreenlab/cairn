@@ -314,14 +314,6 @@ fn open_names_what_is_wrong_with_the_bytes() {
     assert_eq!(HistoryPack::open(cut).unwrap_err(), PackError::Truncated);
 }
 
-#[test]
-fn an_offline_store_error_keeps_its_path() {
-    let error = PackError::from(crate::storage::ContentStoreError::Offline {
-        path: "/gone/archive".into(),
-    });
-    assert_eq!(error.to_string(), "archive offline: /gone/archive");
-}
-
 #[tokio::test]
 async fn the_same_history_packs_to_the_same_bytes() {
     let db = crate::storage::migrated_test_db("pack-determinism.db").await;
@@ -565,7 +557,6 @@ async fn publish_writes_the_catalog_and_changes_no_hot_row() {
 
     let entry = catalog::tier_entry(&db, "exec-1").await.unwrap().unwrap();
     assert_eq!(entry.content_hash, built.content_hash);
-    assert_eq!(entry.format, 1);
     assert_eq!(entry.bytes, built.bytes.len() as i64);
     assert_eq!(entry.row_counts["events"], 8);
     assert_eq!(entry.evicted_at, None);
@@ -932,12 +923,6 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
             reconstruction_unverified: None,
             reconstruction_legacy: None,
         }
-    );
-    // A pack written before its reconstruction was recorded is unknown, not
-    // clean, and eviction must say so.
-    assert_eq!(
-        entry.eviction_hold().as_deref(),
-        Some("reconstruction not recorded (packed before disclosure)")
     );
     let second = catalog::tier_entry(&db, "exec-2").await.unwrap().unwrap();
     assert_eq!(

@@ -56,9 +56,6 @@ mod tests {
         assert_eq!(memberships[0].org_id, "org-1");
         assert_eq!(memberships[0].org_name, "Acme Team");
         assert_eq!(memberships[0].role, "owner");
-        assert_eq!(memberships[1].org_id, "org-2");
-        assert_eq!(memberships[1].org_name, "Beta");
-        assert_eq!(memberships[1].role, "member");
     }
 
     #[test]

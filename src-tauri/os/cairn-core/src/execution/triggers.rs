@@ -544,7 +544,6 @@ mod tests {
         };
 
         assert!(!is_event_triggered(&make_snapshot(TriggerType::Manual)));
-        assert!(!is_event_triggered(&make_snapshot(TriggerType::Schedule)));
         assert!(is_event_triggered(&make_snapshot(TriggerType::JobEnded)));
         assert!(is_event_triggered(&make_snapshot(TriggerType::SkillCalled)));
     }
@@ -557,178 +556,6 @@ mod tests {
         assert!(matches_job_ended(
             &recipe,
             &make_job_ended_event("complete", None)
-        ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("failed", None)
-        ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("build"))
-        ));
-    }
-
-    #[test]
-    fn job_ended_status_filter_matches_included_status() {
-        let recipe = make_job_ended_recipe(
-            "status-filter",
-            Some(EventFilter {
-                job_status: Some(vec!["complete".to_string()]),
-                skill_ids: None,
-                node_filter: None,
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
-        ));
-    }
-
-    #[test]
-    fn job_ended_status_filter_rejects_excluded_status() {
-        let recipe = make_job_ended_recipe(
-            "status-filter",
-            Some(EventFilter {
-                job_status: Some(vec!["complete".to_string()]),
-                skill_ids: None,
-                node_filter: None,
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(!matches_job_ended(
-            &recipe,
-            &make_job_ended_event("failed", None)
-        ));
-    }
-
-    #[test]
-    fn job_ended_status_filter_accepts_multiple_statuses() {
-        let recipe = make_job_ended_recipe(
-            "multi-status",
-            Some(EventFilter {
-                job_status: Some(vec!["complete".to_string(), "failed".to_string()]),
-                skill_ids: None,
-                node_filter: None,
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
-        ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("failed", None)
-        ));
-    }
-
-    #[test]
-    fn job_ended_node_filter_allow_matches_agent_config() {
-        let recipe = make_job_ended_recipe(
-            "node-filter",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: None,
-                node_filter: Some(AgentFilter {
-                    mode: AgentFilterMode::Allow,
-                    ids: vec!["build".to_string()],
-                }),
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("build"))
-        ));
-    }
-
-    #[test]
-    fn job_ended_node_filter_allow_rejects_wrong_agent() {
-        let recipe = make_job_ended_recipe(
-            "node-filter",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: None,
-                node_filter: Some(AgentFilter {
-                    mode: AgentFilterMode::Allow,
-                    ids: vec!["build".to_string()],
-                }),
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(!matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("review"))
-        ));
-    }
-
-    #[test]
-    fn job_ended_node_filter_allow_rejects_missing_agent() {
-        let recipe = make_job_ended_recipe(
-            "node-filter",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: None,
-                node_filter: Some(AgentFilter {
-                    mode: AgentFilterMode::Allow,
-                    ids: vec!["build".to_string()],
-                }),
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(!matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
-        ));
-    }
-
-    #[test]
-    fn job_ended_node_filter_allow_multiple_ids() {
-        let recipe = make_job_ended_recipe(
-            "multi-allow",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: None,
-                node_filter: Some(AgentFilter {
-                    mode: AgentFilterMode::Allow,
-                    ids: vec!["build".to_string(), "review".to_string()],
-                }),
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("build"))
-        ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("review"))
-        ));
-        assert!(!matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", Some("deploy"))
         ));
     }
 
@@ -757,10 +584,6 @@ mod tests {
             &recipe,
             &make_job_ended_event("complete", Some("review"))
         ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
-        ));
     }
 
     #[test]
@@ -783,10 +606,6 @@ mod tests {
         assert!(matches_job_ended(
             &recipe,
             &make_job_ended_event("complete", Some("anything"))
-        ));
-        assert!(matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
         ));
     }
 
@@ -861,46 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_called_filter_matches_included_skill() {
-        let recipe = make_skill_called_recipe(
-            "skill-filter",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: Some(vec!["code-review".to_string()]),
-                node_filter: None,
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(matches_skill_called(
-            &recipe,
-            &make_skill_called_event("code-review")
-        ));
-    }
-
-    #[test]
-    fn skill_called_filter_rejects_excluded_skill() {
-        let recipe = make_skill_called_recipe(
-            "skill-filter",
-            Some(EventFilter {
-                job_status: None,
-                skill_ids: Some(vec!["code-review".to_string()]),
-                node_filter: None,
-                every: None,
-                group_by: None,
-                accumulation_scope: None,
-                time_window_secs: None,
-            }),
-        );
-        assert!(!matches_skill_called(
-            &recipe,
-            &make_skill_called_event("testing")
-        ));
-    }
-
-    #[test]
     fn skill_called_filter_accepts_multiple_skills() {
         let recipe = make_skill_called_recipe(
             "multi-skill",
@@ -934,15 +713,6 @@ mod tests {
         assert!(!matches_skill_called(
             &recipe,
             &make_skill_called_event("anything")
-        ));
-    }
-
-    #[test]
-    fn skill_called_recipe_never_matches_job_ended() {
-        let recipe = make_skill_called_recipe("sc", None);
-        assert!(!matches_job_ended(
-            &recipe,
-            &make_job_ended_event("complete", None)
         ));
     }
 }

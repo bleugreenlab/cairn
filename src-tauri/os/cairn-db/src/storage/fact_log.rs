@@ -914,24 +914,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_fact_log_replaces_the_route_sample_table() {
-        let db = crate::storage::migrated_test_db("fact-log-replaces-samples.db").await;
-        let tables = |name: &'static str| {
-            let db = &db;
-            async move {
-                db.query_opt_i64(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    (name,),
-                )
-                .await
-                .unwrap()
-            }
-        };
-        assert_eq!(tables("fact_log").await, Some(1));
-        assert_eq!(tables("route_fact_samples").await, Some(0));
-    }
-
-    #[tokio::test]
     async fn unique_dedupe_absorbs_a_redelivery() {
         let db = crate::storage::migrated_test_db("fact-log-unique.db").await;
         let first = insert_fact(

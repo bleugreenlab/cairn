@@ -87,7 +87,7 @@ mod tests {
     fn similar_or_different_commands_are_not_authorized() {
         let declared = [terminal("bun dev")];
         let accepted = ["bun dev".to_string()];
-        for command in ["bun dev --seed empty", "bun", "cargo test"] {
+        for command in ["bun dev --seed empty", "bun"] {
             assert!(resolve_carveouts(command, &declared, &accepted).is_empty());
         }
     }

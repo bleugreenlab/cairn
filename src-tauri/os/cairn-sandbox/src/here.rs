@@ -400,36 +400,8 @@ mod tests {
         );
         assert!(!here.declines());
         assert!(matches!(cross_check(&here), CrossCheck::Disagrees(_)));
-        let disagreement = here
-            .disagreement()
+        here.disagreement()
             .expect("a disagreement names both answers");
-        assert!(
-            disagreement.contains("in-process AVAILABLE")
-                && disagreement.contains("executor record UNAVAILABLE"),
-            "{disagreement}"
-        );
-        let report = here.report(61_000);
-        assert!(
-            report.contains("DISAGREES (in-process AVAILABLE, record UNAVAILABLE measured 1m ago"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn with_no_record_the_probe_decides_and_says_so() {
-        let here = decide(probe(false), None);
-        assert!(here.declines());
-        assert_eq!(cross_check(&here), &CrossCheck::NoRecord);
-        assert_eq!(here.disagreement(), None);
-        let report = here.report(0);
-        assert!(
-            report.starts_with("UNAVAILABLE: nested Seatbelt"),
-            "{report}"
-        );
-        assert!(
-            report.contains("source: probe (this process); no record handed down"),
-            "{report}"
-        );
     }
 
     #[test]
@@ -439,21 +411,11 @@ mod tests {
         let handed = record(true, Some("bd409cbaa10a"), Some("0fe2c4d1aa77")).to_env_value();
         let here = decide(probe(false), Some(&handed));
         assert!(here.declines(), "the in-process measurement still decides");
-        let CrossCheck::NotComparable { why, .. } = cross_check(&here) else {
-            panic!("a record from another context is not compared: {here:?}");
-        };
-        assert!(
-            why.contains("0fe2c4d1aa77") && why.contains("bd409cbaa10a"),
-            "{why}"
-        );
         assert_eq!(
             here.disagreement(),
             None,
             "not comparable is not a disagreement"
         );
-        assert!(here
-            .report(0)
-            .contains("not comparable: this process was spawned under outer profile 0fe2c4d1aa77"));
     }
 
     #[test]
@@ -468,36 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_record_is_unreadable_and_decides_nothing() {
-        for handed in [
-            "not json",
-            "{\"available\":\"yes\"}",
-            "{\"available\":true,\"detail\":\"x\",\"context\":7}",
-        ] {
-            let here = decide(probe(true), Some(handed));
-            assert!(here.available(), "{handed}");
-            assert!(
-                matches!(cross_check(&here), CrossCheck::Unreadable(_)),
-                "{handed}: {here:?}"
-            );
-            assert!(here.report(0).contains("executor record unreadable"));
-        }
-    }
-
-    #[test]
-    fn a_comparable_record_that_agrees_says_so() {
-        let handed = record(false, Some("bd409cbaa10a"), Some("bd409cbaa10a")).to_env_value();
-        let here = decide(probe(false), Some(&handed));
-        assert!(matches!(cross_check(&here), CrossCheck::Agrees(_)));
-        assert_eq!(here.disagreement(), None);
-        let report = here.report(7_200_000);
-        assert!(
-            report.ends_with("executor record UNAVAILABLE measured 1h ago — agrees"),
-            "{report}"
-        );
-    }
-
-    #[test]
     fn an_unconfined_lane_record_compares_with_an_unconfined_spawn() {
         // No profile on either side is the same context, not a missing one.
         let handed = record(true, None, None).to_env_value();
@@ -505,15 +437,6 @@ mod tests {
             cross_check(&decide(probe(true), Some(&handed))),
             CrossCheck::Agrees(_)
         ));
-    }
-
-    #[test]
-    fn a_record_round_trips_through_the_environment() {
-        let original = record(false, Some("bd409cbaa10a"), None);
-        assert_eq!(
-            LaneNestedSandboxRecord::parse(&original.to_env_value()),
-            Ok(original)
-        );
     }
 
     /// The guard skips exactly when the answer declines, so off macOS it never

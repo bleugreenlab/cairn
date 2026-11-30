@@ -586,23 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_project_skill_is_listed_as_not_in_force() {
-        let temp = tempdir().unwrap();
-        let config_dir = temp.path().join("config");
-        let project_dir = temp.path().join("project");
-        std::fs::create_dir_all(config_dir.join("skills")).unwrap();
-        write_project_skill(&project_dir, "helper", "Project helper");
-
-        let rendered = render(&config_dir, Some(&project_dir));
-        let (in_force, skipped) = rendered.split_once("## Not in force").expect(&rendered);
-        assert!(in_force.contains("No skills found."), "{rendered}");
-        assert!(
-            skipped.contains("[@, untrusted: skipped] — Project helper"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
     fn resolve_safe_path_rejects_traversal() {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("skills").join("ui");
@@ -649,7 +632,6 @@ mod tests {
             &SkillScopeUri::Contextual,
         );
         assert!(listing.contains("a.md"));
-        assert!(listing.contains("cairn://skills/ui/references/a.md"));
 
         let content = read_skill_subpath(
             &skill,

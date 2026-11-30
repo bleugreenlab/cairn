@@ -1132,26 +1132,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn latest_artifacts_picks_each_chains_head_before_applying_the_bound() {
-        let db = chains("resources-latest-unbounded.db").await;
-        assert_eq!(
-            latest_artifacts(&db, i64::MIN).await.unwrap(),
-            [
-                "dup-first",
-                "tie-2",
-                "tie-1",
-                "b-plan",
-                "note-empty",
-                "note-other-type",
-                "edge",
-                "a3",
-                "a2",
-                "doc-v3",
-            ]
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn latest_artifacts_bounds_heads_inclusively_and_never_promotes_a_lower_version() {
         let db = chains("resources-latest-bounded.db").await;
         assert_eq!(

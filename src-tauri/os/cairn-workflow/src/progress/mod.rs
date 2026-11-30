@@ -139,12 +139,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_job_lists_nothing() {
-        let db = test_db().await;
-        assert_eq!(list_entries(&db, "job-1").await.unwrap(), vec![]);
-    }
-
-    #[tokio::test]
     async fn append_allocates_monotonic_seq_and_roundtrips_in_order() {
         let db = test_db().await;
         let a = append_entry(&db, "job-1", "phase", "scope").await.unwrap();

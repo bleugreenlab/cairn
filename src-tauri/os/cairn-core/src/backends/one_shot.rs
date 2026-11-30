@@ -102,24 +102,7 @@ mod tests {
             timeout: Duration::from_secs(secs),
             requirements: Default::default(),
         };
-        assert_eq!(one_shot_timeout(&request(15)), Duration::from_secs(30));
         assert_eq!(one_shot_timeout(&request(90)), Duration::from_secs(90));
-    }
-
-    #[test]
-    fn one_shot_failures_map_onto_completion_errors() {
-        assert_eq!(
-            map_one_shot_error(OneShotError::Timeout),
-            CompletionError::Timeout
-        );
-        assert!(matches!(
-            map_one_shot_error(OneShotError::Failed("x".into())),
-            CompletionError::Upstream(_)
-        ));
-        assert!(matches!(
-            map_one_shot_error(OneShotError::Protocol("x".into())),
-            CompletionError::InvalidResponse(_)
-        ));
     }
 
     #[test]

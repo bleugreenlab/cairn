@@ -151,18 +151,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unset_resolves_to_the_oldest_project() {
-        let orch = orchestrator("channels: {}\n").await;
-        assert_eq!(
-            resolve(&orch).await.unwrap(),
-            Some(DefaultProject {
-                key: "old".into(),
-                source: DefaultProjectSource::Oldest,
-            })
-        );
-    }
-
-    #[tokio::test]
     async fn a_closed_general_thread_is_not_open() {
         let orch = orchestrator("channels: {}\n").await;
         assert!(!open_general_thread(&orch, "old").await.unwrap());

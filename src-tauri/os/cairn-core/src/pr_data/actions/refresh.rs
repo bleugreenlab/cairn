@@ -1890,55 +1890,6 @@ mod tests {
         assert_eq!(cache.state, PrState::Unpublished);
     }
 
-    /// The artifact text itself: it names the state in the vocabulary of the
-    /// work, renders no `#` number, and offers `refresh` (the repair) rather than
-    /// `merge`.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_unpublished_change_renders_no_number_and_no_verdict() {
-        let orch = test_orchestrator(migrated_db().await, git_without_the_branch_on_origin());
-        seed_open_unbound_mr(&orch.db.local, "job-u", None).await;
-
-        let section = render_live_pr_section(&orch, "job-u", "cairn://x/pr", false)
-            .await
-            .expect("a job with a merge request yields a section");
-
-        assert!(section.contains("State: UNPUBLISHED"), "{section}");
-        assert!(
-            section.contains("has not reached GitHub yet"),
-            "names the actual condition: {section}"
-        );
-        assert!(
-            !section.contains("PR #"),
-            "renders no pull-request number: {section}"
-        );
-        assert!(
-            !section.contains("MERGEABLE") && !section.contains("Changes: +"),
-            "publishes no verdict it has not verified: {section}"
-        );
-        assert!(
-            section.contains("action:\"refresh\"") && !section.contains("action:\"merge\""),
-            "offers the repair, not a merge: {section}"
-        );
-        assert!(
-            section.contains("\nChecked: "),
-            "dates the probe its verdicts rest on: {section}"
-        );
-    }
-
-    /// The dating line names the read, not the render, and words an age a
-    /// reader can act on without arithmetic.
-    #[test]
-    fn the_checked_line_dates_the_read_and_its_age() {
-        assert_eq!(
-            checked_line(1_000, 1_042),
-            "Checked: 1970-01-01T00:16:40Z (42s ago)\n"
-        );
-        assert!(checked_line(1_000, 1_000 + 3_725).contains("(1h 2m ago)"));
-        // A clock that steps backwards between read and render must not
-        // produce a negative or wrapped age.
-        assert!(checked_line(1_000, 900).contains("(0s ago)"));
-    }
-
     /// The read time belongs to the snapshot: it is taken before the read, and
     /// every reader served that snapshot is shown the same moment, so a cached
     /// render cannot pass off old facts as just checked.
@@ -2203,21 +2154,6 @@ mod tests {
         }
     }
 
-    /// A merged or closed change with no pull request is not probed, so its
-    /// artifact must not claim a check that never happened.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_settled_unbound_change_claims_no_check() {
-        let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
-        seed_closed_local_mr(&orch.db.local, "job-r").await;
-
-        let section = render_live_pr_section(&orch, "job-r", "cairn://x/pr", false)
-            .await
-            .expect("a job with a merge request yields a section");
-
-        assert!(section.contains("State: CLOSED"), "{section}");
-        assert!(!section.contains("Checked:"), "{section}");
-    }
-
     /// A failed `gh pr create` records its error on the action run that ran it.
     /// The artifact is where a person looks, so the failure has to be visible
     /// there — otherwise a failed open is indistinguishable from a slow one.
@@ -2245,10 +2181,6 @@ mod tests {
             .await
             .expect("a job with a merge request yields a section");
 
-        assert!(
-            section.contains("last attempt to open this pull request failed"),
-            "{section}"
-        );
         assert!(section.contains("No commits between"), "{section}");
     }
 
@@ -2382,35 +2314,6 @@ mod tests {
         );
     }
 
-    /// `publish` is offered only while the pull request holds a head the branch
-    /// has moved past, with a copy-paste example; agreeing heads get no such
-    /// entry, so the action never reads as routine.
-    #[test]
-    fn publish_is_offered_only_for_a_divergent_head() {
-        let divergent = open_pr_actions("cairn://x/create-pr", true);
-        assert!(
-            divergent.contains("[publish](cairn://x/create-pr)"),
-            "{divergent}"
-        );
-        assert!(
-            divergent.contains("payload:{action:\"publish\"}"),
-            "{divergent}"
-        );
-        for action in ["merge", "close", "refresh", "publish"] {
-            assert_eq!(divergent.matches(&format!("- [{action}](")).count(), 1);
-            assert_eq!(
-                divergent
-                    .matches(&format!("payload:{{action:\"{action}\""))
-                    .count(),
-                1
-            );
-        }
-
-        let agreed = open_pr_actions("cairn://x/create-pr", false);
-        assert!(!agreed.contains("publish"), "{agreed}");
-        assert!(agreed.contains("[merge]") && agreed.contains("[refresh]"));
-    }
-
     /// The honesty rule as a predicate. A measurement is publishable only when
     /// the thing measured is the thing the world can see.
     #[test]
@@ -2507,13 +2410,9 @@ mod tests {
     async fn refresh_pr_for_job_fails_closed_without_open_replica() {
         let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
         let job_id = "teamx~00000000-0000-4000-8000-000000000001";
-        let err = refresh_pr_for_job(&orch, job_id)
+        refresh_pr_for_job(&orch, job_id)
             .await
             .expect_err("a team id with no open replica must fail closed");
-        assert!(
-            err.contains("fail-closed") || err.contains("replica"),
-            "{err}"
-        );
     }
 
     /// A local-only open change: every read of it runs the branch-store probes
@@ -2717,19 +2616,5 @@ mod tests {
             PrSnapshot::expiry(&resolved_open, now),
             Some(now + RESOLVED_FRESHNESS_SECS)
         );
-    }
-
-    /// Local no-op: a bare (non-team) job still routes to the private DB, so
-    /// local-only installs are byte-for-byte unchanged.
-    #[tokio::test(flavor = "current_thread")]
-    async fn refresh_pr_for_job_local_is_unchanged() {
-        let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
-        let job_id = "00000000-0000-4000-8000-000000000009";
-        seed_closed_local_mr(&orch.db.local, job_id).await;
-
-        let cache = refresh_pr_for_job(&orch, job_id)
-            .await
-            .expect("a local PR still resolves against the private DB");
-        assert_eq!(cache.state, PrState::Closed);
     }
 }

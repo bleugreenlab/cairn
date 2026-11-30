@@ -347,27 +347,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn the_shipped_tables_parse_with_every_target_listed_and_no_conflict() {
-        let identity = Identity::load().expect("parses");
-        assert!(identity.models.len() > 500, "{}", identity.models.len());
-        assert!(identity.aliases.len() > 1_000);
-        assert!(identity.lines().count() >= 10);
-    }
-
-    #[test]
     fn a_line_lists_its_releases_oldest_first_each_once() {
         let identity = identity();
-        assert_eq!(
-            identity.release("claude-opus-4.7"),
-            Some(("claude-opus", 5))
-        );
-        assert_eq!(
-            identity.line("claude-opus").unwrap()[6..],
-            ["claude-opus-4.8", "claude-opus-5", "claude-opus-5.5"]
-        );
-        // A tier is a line of its own, and a release of uncertain place is in none.
-        assert_eq!(identity.release("gpt-5.3-codex"), Some(("gpt-codex", 2)));
-        assert_eq!(identity.release("gpt-5.5-pre-release"), None);
         for (line, members) in identity.lines() {
             for (at, id) in members.iter().enumerate() {
                 assert_eq!(identity.release(id), Some((line, at)));

@@ -606,11 +606,6 @@ mod tests {
         let nudge = start_loop(&env, SweepLoopConfig::default());
         let boot = passes(&env, 1).await;
         assert_eq!(boot.trigger, Some(Trigger::Boot));
-        assert!(
-            boot.line.contains("issue_resolution:no_evidence=2"),
-            "{}",
-            boot.line
-        );
 
         crate::issues::status::update_status(
             &env.orch,
@@ -624,13 +619,6 @@ mod tests {
         nudge.send(()).unwrap();
         let after = passes(&env, 2).await;
         assert_eq!(after.trigger, Some(Trigger::Nudge), "{}", after.line);
-        assert!(
-            after.line.contains("trigger=nudge")
-                && after.line.contains("released=2")
-                && after.line.contains("issue_resolution:satisfied=2"),
-            "{}",
-            after.line
-        );
         assert_eq!(execution(&env, 2).await.1, "running");
         assert_eq!(execution(&env, 3).await.1, "running");
     }

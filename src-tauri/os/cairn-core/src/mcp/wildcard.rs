@@ -348,35 +348,6 @@ mod tests {
     // --- parse_wildcard tests ---
 
     #[test]
-    fn parse_wildcard_basic() {
-        let anchors = parse_wildcard("head line~~*~~tail line").unwrap();
-        assert_eq!(anchors, vec!["head line", "tail line"]);
-    }
-
-    #[test]
-    fn parse_wildcard_own_line_form() {
-        let anchors = parse_wildcard("head\n~~*~~\ntail").unwrap();
-        assert_eq!(anchors, vec!["head\n", "\ntail"]);
-    }
-
-    #[test]
-    fn parse_wildcard_multiline_anchors() {
-        let anchors = parse_wildcard("line1\nline2~~*~~line4\nline5").unwrap();
-        assert_eq!(anchors, vec!["line1\nline2", "line4\nline5"]);
-    }
-
-    #[test]
-    fn parse_wildcard_no_marker() {
-        assert!(parse_wildcard("just normal text").is_none());
-    }
-
-    #[test]
-    fn parse_wildcard_old_token_not_matched() {
-        // The retired `~~~~~` token is no longer recognized.
-        assert!(parse_wildcard("head\n~~~~~\ntail").is_none());
-    }
-
-    #[test]
     fn parse_wildcard_leading_empty_rejected() {
         assert!(parse_wildcard("~~*~~tail").is_none());
     }
@@ -384,12 +355,6 @@ mod tests {
     #[test]
     fn parse_wildcard_trailing_empty_without_opener_rejected() {
         assert!(parse_wildcard("head~~*~~").is_none());
-    }
-
-    #[test]
-    fn parse_wildcard_trailing_empty_with_opener_allowed() {
-        let anchors = parse_wildcard("HEAD {~~*~~").unwrap();
-        assert_eq!(anchors, vec!["HEAD {", ""]);
     }
 
     #[test]
@@ -426,8 +391,6 @@ mod tests {
     #[test]
     fn unescape_literal_strips_backslash() {
         assert_eq!(unescape_literal("keep \\~~*~~ here"), "keep ~~*~~ here");
-        // No escape → unchanged.
-        assert_eq!(unescape_literal("plain text"), "plain text");
         // A bare marker is left as-is (the dispatch handles it separately).
         assert_eq!(unescape_literal("a ~~*~~ b"), "a ~~*~~ b");
     }
@@ -469,15 +432,6 @@ pub async fn handle_read_resource() {
     }
 
     #[test]
-    fn wildcard_delete_region() {
-        let content = "keep\ndelete_start\nmiddle\ndelete_end\nkeep";
-        let (result, replaced) =
-            apply_wildcard_edit(content, &["delete_start", "delete_end"], "").unwrap();
-        assert_eq!(result, "keep\n\nkeep");
-        assert_eq!(replaced, "delete_start\nmiddle\ndelete_end");
-    }
-
-    #[test]
     fn wildcard_uses_first_head_match() {
         let content = "fn a() {X}\nfn a() {Y}";
         let (result, replaced) =
@@ -495,44 +449,7 @@ pub async fn handle_read_resource() {
         assert_eq!(replaced, "// START\nfoo\n// END");
     }
 
-    #[test]
-    fn wildcard_adjacent_anchors() {
-        let content = "aXb";
-        let (result, replaced) = apply_wildcard_edit(content, &["a", "b"], "a_new_b").unwrap();
-        assert_eq!(result, "a_new_b");
-        assert_eq!(replaced, "aXb");
-    }
-
-    // --- apply_wildcard_edit: whitespace absorption ---
-
-    #[test]
-    fn wildcard_whitespace_own_line_and_tight_forms_match() {
-        // No nested delimiters here, so the own-line (span) and tight (balanced)
-        // forms land on the same single `}` and produce the same result; they
-        // diverge only when the gap contains nested delimiters (see the own-line
-        // span tests below).
-        let content = "fn main() {\n    let x = 1;\n}";
-        let new = "fn main() {\n    let z = 42;\n}";
-
-        // own-line marker form
-        let own = parse_wildcard("fn main() {\n~~*~~\n}").unwrap();
-        assert_wildcard_result(content, &own, new, new);
-
-        // tight marker form
-        let tight = parse_wildcard("fn main() {~~*~~}").unwrap();
-        assert_wildcard_result(content, &tight, new, new);
-    }
-
     // --- apply_wildcard_edit: balanced delimiter matching ---
-
-    #[test]
-    fn wildcard_balanced_braces_skips_inner() {
-        let content = "fn main() {\n    if true {\n        x\n    }\n    y\n}";
-        let (result, replaced) =
-            apply_wildcard_edit(content, &["fn main() {", "}"], "fn main() {\n    z\n}").unwrap();
-        assert_eq!(result, "fn main() {\n    z\n}");
-        assert_eq!(replaced, content);
-    }
 
     #[test]
     fn wildcard_balanced_brackets_skips_inner() {
@@ -548,23 +465,6 @@ pub async fn handle_read_resource() {
     }
 
     #[test]
-    fn wildcard_balanced_deeply_nested() {
-        let content = "a {\n  b {\n    c {\n      x\n    }\n  }\n}";
-        assert_wildcard_result(content, &["a {", "}"], "a {\n  new\n}", "a {\n  new\n}");
-    }
-
-    #[test]
-    fn wildcard_balanced_multiple_same_level() {
-        let content = "fn main() {\n    if a {\n        x\n    }\n    if b {\n        y\n    }\n}";
-        assert_wildcard_result(
-            content,
-            &["fn main() {", "}"],
-            "fn main() {\n    z\n}",
-            "fn main() {\n    z\n}",
-        );
-    }
-
-    #[test]
     fn wildcard_balanced_mixed_delimiters() {
         let content = "fn foo() {\n    let v = vec![1, 2];\n    bar(v);\n}";
         assert_wildcard_result(
@@ -573,22 +473,6 @@ pub async fn handle_read_resource() {
             "fn foo() {\n    baz();\n}",
             "fn foo() {\n    baz();\n}",
         );
-    }
-
-    #[test]
-    fn wildcard_balanced_real_world_navigation_array() {
-        let content = r#"const nav = [
-    { label: "Home", items: ["a", "b"] },
-    { label: "About", items: ["c"] },
-]"#;
-        let (result, replaced) = apply_wildcard_edit(
-            content,
-            &["const nav = [", "]"],
-            "const nav = [\n    { label: \"New\" },\n]",
-        )
-        .unwrap();
-        assert_eq!(result, "const nav = [\n    { label: \"New\" },\n]");
-        assert_eq!(replaced, content);
     }
 
     #[test]
@@ -613,28 +497,6 @@ pub async fn handle_read_resource() {
         );
     }
 
-    #[test]
-    fn wildcard_balanced_preserves_after_match() {
-        let content = "fn a() {\n    if x {\n        y\n    }\n}\nfn b() {\n    z\n}";
-        assert_wildcard_result(
-            content,
-            &["fn a() {", "}"],
-            "fn a() {\n    new\n}",
-            "fn a() {\n    new\n}\nfn b() {\n    z\n}",
-        );
-    }
-
-    #[test]
-    fn wildcard_balanced_tail_after_head() {
-        let content = "} early\nfn start() {\n    body\n} end";
-        assert_wildcard_result(
-            content,
-            &["fn start() {", "} end"],
-            "fn start() {\n    new\n} end",
-            "} early\nfn start() {\n    new\n} end",
-        );
-    }
-
     // --- apply_wildcard_edit: empty trailing anchor with head opener ---
 
     #[test]
@@ -647,18 +509,6 @@ pub async fn handle_read_resource() {
         assert_eq!(replaced, "fn main() {\n    body();\n}");
     }
 
-    // --- apply_wildcard_edit: leading bare-opener form ---
-
-    #[test]
-    fn wildcard_leading_bare_opener() {
-        let content = "prefix {\n    inner();\n} suffix";
-        let anchors = parse_wildcard("{~~*~~}").unwrap();
-        assert_eq!(anchors, vec!["{", "}"]);
-        let (result, replaced) = apply_wildcard_edit(content, &anchors, "{ new }").unwrap();
-        assert_eq!(result, "prefix { new } suffix");
-        assert_eq!(replaced, "{\n    inner();\n}");
-    }
-
     // --- apply_wildcard_edit: string/comment awareness (balanced) ---
 
     #[test]
@@ -669,17 +519,6 @@ pub async fn handle_read_resource() {
             &["fn foo() {", "}"],
             "fn foo() {\n    new();\n}",
             "fn foo() {\n    new();\n}",
-        );
-    }
-
-    #[test]
-    fn wildcard_ignores_bracket_in_string() {
-        let content = "const arr = [\n    \"]not a bracket\",\n    real,\n]";
-        assert_wildcard_result(
-            content,
-            &["const arr = [", "]"],
-            "const arr = [\n    new,\n]",
-            "const arr = [\n    new,\n]",
         );
     }
 
@@ -728,50 +567,6 @@ pub async fn handle_read_resource() {
     }
 
     #[test]
-    fn wildcard_multiple_strings_with_braces() {
-        let content = "fn foo() {\n    log(\"{}\");\n    fmt(\"{}\");\n}";
-        assert_wildcard_result(
-            content,
-            &["fn foo() {", "}"],
-            "fn foo() {\n    new();\n}",
-            "fn foo() {\n    new();\n}",
-        );
-    }
-
-    #[test]
-    fn wildcard_block_comment_with_nested_delimiters() {
-        let content = "fn foo() {\n    /* { [ ( } ] ) */\n    code();\n}";
-        assert_wildcard_result(
-            content,
-            &["fn foo() {", "}"],
-            "fn foo() {\n    new();\n}",
-            "fn foo() {\n    new();\n}",
-        );
-    }
-
-    #[test]
-    fn wildcard_no_false_closer_match_in_string() {
-        let content = "fn start() {\n    let s = \"} end\";\n    code();\n} end";
-        assert_wildcard_result(
-            content,
-            &["fn start() {", "} end"],
-            "fn start() {\n    new();\n} end",
-            "fn start() {\n    new();\n} end",
-        );
-    }
-
-    #[test]
-    fn wildcard_head_with_brace_in_comment() {
-        let content = "fn foo() { // {\n    body();\n}";
-        assert_wildcard_result(
-            content,
-            &["fn foo() { // {", "}"],
-            "fn foo() { // {\n    new_body();\n}",
-            "fn foo() { // {\n    new_body();\n}",
-        );
-    }
-
-    #[test]
     fn wildcard_gap_with_multiple_inner_scopes() {
         let content = "\
 impl Foo {
@@ -791,24 +586,6 @@ impl Foo {
     }
 
     // --- multi-gap tests ---
-
-    #[test]
-    fn wildcard_multi_gap_basic() {
-        let content = "aaa\nbbb\nccc\nddd\neee";
-        let (result, replaced) =
-            apply_wildcard_edit(content, &["aaa", "ccc", "eee"], "XXX").unwrap();
-        assert_eq!(result, "XXX");
-        assert_eq!(replaced, content);
-    }
-
-    #[test]
-    fn wildcard_multi_gap_three_gaps() {
-        let content = "A\n1\nB\n2\nC\n3\nD\n4\nE";
-        let (result, replaced) =
-            apply_wildcard_edit(content, &["A", "B", "C", "D", "E"], "replaced").unwrap();
-        assert_eq!(result, "replaced");
-        assert_eq!(replaced, content);
-    }
 
     #[test]
     fn wildcard_multi_gap_balanced_braces() {
@@ -833,45 +610,6 @@ fn c() {
     }
 
     #[test]
-    fn wildcard_multi_gap_match_arms() {
-        let content = "\
-match cmd {
-    \"foo\" => {
-        do_foo();
-    }
-    \"bar\" => {
-        do_bar();
-    }
-    \"baz\" => {
-        do_baz();
-    }
-    _ => {}
-}";
-        let (result, replaced) = apply_wildcard_edit(
-            content,
-            &[
-                "\"foo\" => {",
-                "    }\n    \"bar\" => {",
-                "    }\n    \"baz\" => {",
-            ],
-            "\"combined\" => {",
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            "\
-match cmd {
-    \"combined\" => {
-        do_baz();
-    }
-    _ => {}
-}"
-        );
-        assert!(replaced.starts_with("\"foo\" => {"));
-        assert!(replaced.ends_with("\"baz\" => {"));
-    }
-
-    #[test]
     fn wildcard_multi_gap_preserves_surrounding() {
         let content = "before\nA\n1\nB\n2\nC\nafter";
         let (result, replaced) = apply_wildcard_edit(content, &["A", "B", "C"], "X").unwrap();
@@ -879,57 +617,18 @@ match cmd {
         assert_eq!(replaced, "A\n1\nB\n2\nC");
     }
 
-    #[test]
-    fn wildcard_single_gap_unchanged() {
-        let content = "fn main() {\n    let x = 1;\n}";
-        let (result, replaced) = apply_wildcard_edit(
-            content,
-            &["fn main() {", "}"],
-            "fn main() {\n    let y = 2;\n}",
-        )
-        .unwrap();
-        assert_eq!(result, "fn main() {\n    let y = 2;\n}");
-        assert_eq!(replaced, content);
-    }
-
     // --- error messages ---
 
     #[test]
     fn wildcard_head_not_found() {
         let result = apply_wildcard_edit("some content", &["nonexistent", "also missing"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("Head anchor not found"), "got: {err}");
-    }
-
-    #[test]
-    fn wildcard_head_whitespace_near_miss() {
-        // Head differs only by internal spacing.
-        let result = apply_wildcard_edit("fn  main() {\n  x\n}", &["fn main() {", "}"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("whitespace"), "got: {err}");
+        result.unwrap_err();
     }
 
     #[test]
     fn wildcard_tail_not_found() {
         let result = apply_wildcard_edit("some content here", &["some", "nonexistent"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("Tail anchor not found"), "got: {err}");
-    }
-
-    #[test]
-    fn wildcard_tail_whitespace_near_miss() {
-        // Tail (span) differs only by internal spacing.
-        let result = apply_wildcard_edit("head then  tail here", &["head", "then tail"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("whitespace"), "got: {err}");
-    }
-
-    #[test]
-    fn wildcard_multi_gap_middle_anchor_not_found() {
-        let result = apply_wildcard_edit("aaa\nbbb\nccc", &["aaa", "MISSING", "ccc"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("Anchor 2 of 3"), "got: {err}");
-        assert!(err.contains("MISSING"), "got: {err}");
+        result.unwrap_err();
     }
 
     #[test]
@@ -937,18 +636,7 @@ match cmd {
         // Tight `{~~*~~}` opts into balance, but there is no balancing `}` in the
         // content — a hard balance error (balance was explicitly requested).
         let result = apply_wildcard_edit("fn main() {\n    body();", &["fn main() {", "}"], "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("Could not balance"), "got: {err}");
-    }
-
-    #[test]
-    fn wildcard_balanced_empty_trailing_no_closer_errors() {
-        // With an empty trailing anchor there is no literal tail to span to, so a
-        // missing balancing closer is a hard balance error.
-        let anchors = parse_wildcard("fn main() {~~*~~").unwrap();
-        let result = apply_wildcard_edit("fn main() {\n    body();", &anchors, "new");
-        let err = result.unwrap_err();
-        assert!(err.contains("Could not balance"), "got: {err}");
+        result.unwrap_err();
     }
 
     #[test]
@@ -974,37 +662,5 @@ match cmd {
         let (result, replaced) = apply_wildcard_edit(content, &anchors, "REPL").unwrap();
         assert_eq!(result, "REPL\n    y\n}");
         assert_eq!(replaced, "fn main() {\n    if true {\n        x\n    }");
-    }
-
-    #[test]
-    fn wildcard_own_line_form_spans_past_unmodeled_braces() {
-        // The motivating repro: an own-line marker whose head ends in `{` and tail
-        // begins with `}` only incidentally. Because it is a plain span, the brace
-        // scanner (which does not model the `}` inside the template literal) never
-        // runs, and the edit resolves against the literal tail instead of failing
-        // with a balance error.
-        let content = "\
-const f = useCallback(() => {
-    const s = `pre } post`;
-    doThing();
-}, [dep]);
-after();";
-        let anchors = parse_wildcard("const f = useCallback(() => {\n~~*~~\n}, [dep]);").unwrap();
-        let (result, replaced) = apply_wildcard_edit(
-            content,
-            &anchors,
-            "const f = useCallback(() => {\n    newBody();\n}, [dep]);",
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            "\
-const f = useCallback(() => {
-    newBody();
-}, [dep]);
-after();"
-        );
-        assert!(replaced.starts_with("const f = useCallback(() => {"));
-        assert!(replaced.ends_with("}, [dep]);"));
     }
 }

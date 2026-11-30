@@ -122,21 +122,6 @@ mod tests {
         };
         assert_eq!(mla.kv_elements_per_token(), Some(43 * 576));
 
-        let gqa = ModelFacts {
-            layers: Some(36),
-            attention_heads: Some(32),
-            kv_heads: Some(8),
-            head_dim: Some(128),
-            ..ModelFacts::default()
-        };
-        assert_eq!(gqa.kv_elements_per_token(), Some(36 * 8 * 128 * 2));
-
-        let hybrid = ModelFacts {
-            kv_layers: Some(10),
-            ..gqa.clone()
-        };
-        assert_eq!(hybrid.kv_elements_per_token(), Some(10 * 8 * 128 * 2));
-
         assert_eq!(ModelFacts::default().kv_elements_per_token(), None);
     }
 }

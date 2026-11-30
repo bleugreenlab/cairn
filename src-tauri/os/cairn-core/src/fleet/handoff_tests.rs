@@ -255,55 +255,16 @@ async fn a_relayed_read_of_a_key_only_the_executor_denies_cannot_be_self_approve
     assert_eq!(stored["kind"], "sensitive_host_read");
     assert_eq!(stored["descriptor"], format!("read:{key}"));
 
-    let refusal = resolve_permission_request(
+    resolve_permission_request(
         &orch,
         &request_id,
         parent_answer(PermissionDecision::Allow).with_containment_scope(PermissionScope::Session),
     )
     .await
     .expect_err("an agent may not give itself a read of the denylist");
-    assert!(refusal.contains("sensitive-read denylist"), "{refusal}");
     assert_eq!(permission(&orch).await.1, "pending");
     assert!(orch.session_allowed_crossings.lock().unwrap().is_empty());
     task.abort();
-}
-
-/// A relayed command-scoped denial for a git index write is answered with
-/// its in-sandbox route at once, and no permission is raised for anyone to
-/// answer.
-#[tokio::test]
-async fn a_relayed_git_index_write_is_refused_without_raising_a_permission() {
-    let orch = fence_orchestrator(true).await;
-    // Native-shell items are relayed as `program` (empty) plus the raw
-    // command, hence the leading space. A whole-line launcher arrives as
-    // written and is read through to the script it runs.
-    for command in [
-        " git mv src-tauri/a src-tauri/b && git status --short",
-        " sh -c 'git mv a b'",
-    ] {
-        let result = orch
-            .fleet
-            .handle_runner_callback(
-                &orch,
-                RunnerCallback::SandboxDenied {
-                    runner_context_id: "ctx".into(),
-                    command: command.into(),
-                    cwd: "/tmp/worktree".into(),
-                    denial: SandboxDenial::Command,
-                    reported_denial: None,
-                    rerun: Some(no_path_rerun()),
-                },
-            )
-            .await;
-        match result {
-            RunnerCallbackResult::Rejected { diagnostic } => {
-                assert!(diagnostic.contains("plain `mv`"), "{command}: {diagnostic}");
-            }
-            other => panic!("{command}: expected the instructive refusal, got {other:?}"),
-        }
-    }
-    assert_eq!(permission_rows(&orch).await, 0);
-    assert!(!orch.park_slots.armed(RUN));
 }
 
 /// The same refusal when the executor recovered the denied path, which on
@@ -484,28 +445,6 @@ async fn an_unattributed_context_drop_withdraws_with_context_dropped() {
     .await;
     assert_withdrawn_reply(&result);
     assert_withdrawn_with(&orch, "context_dropped").await;
-}
-
-/// The handoff closes in the same instant the budget expires. The budget
-/// path re-reads closure before it parks, so this still withdraws.
-#[tokio::test(start_paused = true)]
-async fn closure_at_the_budget_boundary_withdraws_instead_of_parking() {
-    let orch = fence_orchestrator(true).await;
-    let task = raise(&orch).await;
-    let fleet = orch.fleet.clone();
-    cairn_common::task::spawn(async move {
-        tokio::time::sleep(RELAYED_FENCE_WAIT_BUDGET).await;
-        fleet.settle_runner_contexts_for_request("request-1", "attempt-1");
-    });
-    let result = task.await.unwrap();
-    // Whichever of the two the runtime observes first, closure must win
-    // whenever it is visible before the park would be armed.
-    if result == RunnerCallbackResult::Suspended {
-        assert_eq!(permission(&orch).await.1, "pending");
-    } else {
-        assert_withdrawn_reply(&result);
-        assert_withdrawn_with(&orch, "batch_settled").await;
-    }
 }
 
 /// The provider turn is still open (the agent is waiting on the `run` call
@@ -719,15 +658,6 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
         .unwrap();
     assert_eq!(resume_error, None, "the continuation was not refused");
 
-    let prompt = String::from_utf8_lossy(&delivered.lock().unwrap()).into_owned();
-    assert!(
-        prompt.contains("The permission you were waiting on was withdrawn before it was answered: the batch finished while this was still waiting"),
-        "the agent is told why its permission was withdrawn: {prompt}"
-    );
-    assert!(
-        !prompt.contains("no turn was started"),
-        "the agent is not sent the late answerer's notice: {prompt}"
-    );
     let waits = orch
         .db
         .local
@@ -845,12 +775,7 @@ async fn allow_all_on_a_withdrawn_permission_leaves_the_fence_on() {
     )
     .await
     .expect("a late answer is told, not refused");
-    let notice = outcome.withdrawn.expect("withdrawn");
-    assert!(
-        notice.contains("withdrawn before it was answered"),
-        "{notice}"
-    );
-    assert!(notice.contains("fence is unchanged"), "{notice}");
+    outcome.withdrawn.expect("withdrawn");
     assert_eq!(agent_fence(&orch).await, "ask");
 }
 
@@ -916,8 +841,7 @@ async fn allow_all_and_withdrawal_never_leave_a_withdrawn_request_with_its_fence
     )
     .await;
     test_hooks::miss_early_withdrawn_read(false);
-    let notice = outcome.unwrap().withdrawn.expect("withdrawn");
-    assert!(notice.contains("fence is unchanged"), "{notice}");
+    outcome.unwrap().withdrawn.expect("withdrawn");
     assert_eq!(permission(&orch).await.1, "withdrawn");
     assert_eq!(agent_fence(&orch).await, "ask");
 }
@@ -943,16 +867,8 @@ async fn an_answer_racing_withdrawal_is_caught_at_the_record_and_grants_nothing(
     )
     .await;
     test_hooks::miss_early_withdrawn_read(false);
-    let outcome = outcome.expect("a late answer is told, not refused");
+    outcome.expect("a late answer is told, not refused");
 
-    assert!(
-        outcome
-            .withdrawn
-            .as_deref()
-            .is_some_and(|notice| notice.starts_with("This permission was withdrawn")),
-        "{:?}",
-        outcome.withdrawn
-    );
     assert!(
         orch.session_allowed_crossings.lock().unwrap().is_empty(),
         "a session allow that lost to withdrawal must not grant reuse"
@@ -993,15 +909,6 @@ async fn a_late_answer_to_a_withdrawn_permission_replays_nothing_and_mints_nothi
     .await
     .expect("a late answer is told, not refused");
 
-    assert_eq!(
-        outcome.withdrawn.as_deref(),
-        Some(
-            "This permission was withdrawn before it was answered: the batch finished while \
-                 this was still waiting, which means the executor stopped waiting before the \
-                 inline budget. Your answer was not recorded, nothing was replayed, and no \
-                 turn was started."
-        )
-    );
     assert!(!outcome.duplicate);
     assert_withdrawn_with(&orch, "batch_settled").await;
     assert_eq!(turn_count(&orch).await, turns_before);

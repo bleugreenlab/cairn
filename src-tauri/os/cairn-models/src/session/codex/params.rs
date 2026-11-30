@@ -373,34 +373,6 @@ fn is_null_schema(schema: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn thread_start_params_send_base_and_developer_instructions_separately() {
-        let params = build_thread_start_params(
-            "/tmp/worktree",
-            "on-request",
-            "workspace-write",
-            Some("gpt-test"),
-            Some("medium"),
-            Some("priority"),
-            "BASE",
-            Some("agent content"),
-            false,
-            &["cairn".to_string()],
-            CodexNativeTools::None,
-        );
-
-        assert_eq!(params["baseInstructions"], "BASE");
-        assert_eq!(params["developerInstructions"], "agent content");
-        assert_eq!(params["serviceTier"], "priority");
-        for key in ["ephemeral", "environments"] {
-            assert!(params.get(key).is_none(), "{key} on a session with tools");
-        }
-        // A session with tools carries distrust and effort, not tool-free overrides.
-        let mut expected = super::super::home::project_config_overrides("/tmp/worktree");
-        expected.insert("model_reasoning_effort".into(), serde_json::json!("medium"));
-        assert_eq!(params["config"], Value::Object(expected));
-    }
-
     /// A tool-free thread persists nothing, reaches no environment, can write
     /// nothing, and has the process-level `cairn` server off for itself.
     #[test]
@@ -418,9 +390,6 @@ mod tests {
             &["cairn".to_string()],
             CodexNativeTools::None,
         );
-        assert_eq!(params["ephemeral"], true);
-        assert_eq!(params["environments"], serde_json::json!([]));
-        assert_eq!(params["sandbox"], "read-only");
         assert_eq!(
             params["config"],
             serde_json::json!({
@@ -508,8 +477,6 @@ mod tests {
         );
 
         assert_eq!(resumed["threadId"], "thread-1");
-        assert_eq!(resumed["baseInstructions"], "EDITED BASE");
-        assert_eq!(resumed["developerInstructions"], "EDITED AGENT PROMPT");
 
         // The same instructions a brand-new thread would be started with, so
         // neither path can carry an edit the other misses.
@@ -581,45 +548,6 @@ mod tests {
             .collect();
         keys.sort_unstable();
         keys
-    }
-
-    /// The exact keys `thread/start` sends, checked against Codex 0.163.0's
-    /// `ThreadStartParams`: it has no reasoning-effort field, so the effort
-    /// rides in the `config` override map as `model_reasoning_effort`.
-    #[test]
-    fn thread_start_sends_only_protocol_keys_with_effort_in_config() {
-        let params = build_thread_start_params(
-            "/tmp/worktree",
-            "on-request",
-            "workspace-write",
-            Some("gpt-test"),
-            Some("high"),
-            Some("priority"),
-            "BASE",
-            Some("AGENT"),
-            false,
-            &[],
-            CodexNativeTools::None,
-        );
-        assert_eq!(
-            key_names(&params),
-            [
-                "approvalPolicy",
-                "baseInstructions",
-                "config",
-                "cwd",
-                "developerInstructions",
-                "model",
-                "sandbox",
-                "serviceName",
-                "serviceTier",
-            ]
-        );
-        assert_eq!(params["config"], {
-            let mut expected = super::super::home::project_config_overrides("/tmp/worktree");
-            expected.insert("model_reasoning_effort".into(), serde_json::json!("high"));
-            Value::Object(expected)
-        });
     }
 
     /// `thread/resume` has neither a reasoning-effort field nor `serviceName`

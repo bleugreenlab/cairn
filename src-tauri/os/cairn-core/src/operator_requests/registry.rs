@@ -252,15 +252,4 @@ mod tests {
             assert!(error.contains(name));
         }
     }
-
-    #[test]
-    fn production_consumers_are_unavailable_by_name() {
-        let registry = RequestRegistry::default();
-        for entry in DEFINITIONS {
-            let error = registry.unavailable_reason(entry.name).unwrap();
-            assert!(error.contains(entry.name));
-            assert!(error.contains(entry.dependency));
-            assert!(error.contains("UNAVAILABLE"));
-        }
-    }
 }

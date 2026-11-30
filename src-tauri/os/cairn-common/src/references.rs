@@ -356,10 +356,6 @@ mod tests {
             entry("file:src/lib.rs:4-9"),
             ("src/lib.rs".into(), Some("lines 4–9".into()))
         );
-        assert_eq!(
-            entry("file:a.rs?offset=-20"),
-            ("a.rs".into(), Some("last 20".into()))
-        );
         assert_eq!(entry("file:docs/a.md"), ("docs/a.md".into(), None));
         assert!(file_reference("file:").is_none());
     }

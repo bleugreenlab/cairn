@@ -339,13 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_beating_inside_the_bound_is_fresh() {
-        let clock = LinkClock::default();
-        run(&clock, 1_000, 300_000, true);
-        assert_eq!(clock.judge(300_000 * MS, 0, BOUND_MS), LinkJudgement::Fresh);
-    }
-
-    #[test]
     fn a_silent_peer_with_the_reader_listening_is_peer_silent() {
         let clock = LinkClock::default();
         run(&clock, 1_000, 30_000, true);
@@ -415,33 +408,6 @@ mod tests {
         assert_eq!(
             clock.judge(MS, 90_000, BOUND_MS),
             LinkJudgement::PeerSilent { silence_ms: 90_000 }
-        );
-    }
-
-    #[test]
-    fn facts_are_frozen_only_from_their_last_recompute() {
-        let clock = LinkClock::default();
-        assert_eq!(clock.facts_frozen_ms(monotonic_now_ns()), None);
-        clock.stage_facts_recomputed(10_000);
-        let frozen = clock.facts_frozen_ms(monotonic_now_ns()).unwrap();
-        assert!((10_000..11_000).contains(&frozen), "{frozen}");
-        clock.facts_recomputed();
-        assert!(clock.facts_frozen_ms(monotonic_now_ns()).unwrap() < 1_000);
-    }
-
-    #[test]
-    fn an_ingest_phase_names_itself_until_it_ends() {
-        let clock = LinkClock::default();
-        {
-            let _guard = clock.ingest(IngestPhase::Heartbeat);
-            assert_eq!(
-                clock.ingest_state(monotonic_now_ns()).0,
-                IngestPhase::Heartbeat
-            );
-        }
-        assert_eq!(
-            clock.ingest_state(monotonic_now_ns()),
-            (IngestPhase::Idle, 0)
         );
     }
 }

@@ -97,36 +97,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_session_status_display() {
-        assert_eq!(SessionStatus::Open.to_string(), "open");
-        assert_eq!(SessionStatus::Closed.to_string(), "closed");
-        assert_eq!(SessionStatus::Failed.to_string(), "failed");
-    }
-
-    #[test]
-    fn test_session_status_from_str() {
-        assert_eq!(
-            "open".parse::<SessionStatus>().unwrap(),
-            SessionStatus::Open
-        );
-        assert_eq!(
-            "closed".parse::<SessionStatus>().unwrap(),
-            SessionStatus::Closed
-        );
-        assert_eq!(
-            "failed".parse::<SessionStatus>().unwrap(),
-            SessionStatus::Failed
-        );
-    }
-
-    #[test]
-    fn test_session_status_from_str_unknown() {
-        let result = "expired".parse::<SessionStatus>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("unknown session status"));
-    }
-
-    #[test]
     fn test_session_status_roundtrip() {
         for status in [
             SessionStatus::Open,

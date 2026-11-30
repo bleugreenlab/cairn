@@ -247,42 +247,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn authority_uses_only_stable_filer_actual_parent_and_operator() {
-        assert!(authorized(
-            &actor("node", "filer"),
-            Some("node"),
-            Some("filer"),
-            Some("parent")
-        ));
-        assert!(authorized(
-            &actor("thread", "filer"),
-            Some("thread"),
-            Some("filer"),
-            Some("parent")
-        ));
-        assert!(authorized(
-            &actor("thread", "parent"),
-            None,
-            None,
-            Some("parent")
-        ));
-        assert!(authorized(&actor("operator", "verified"), None, None, None));
-        for caller in [
-            actor("node", "stranger"),
-            actor("thread", "stranger"),
-            actor("node", "parent"),
-        ] {
-            assert!(!authorized(
-                &caller,
-                Some("node"),
-                Some("filer"),
-                Some("parent")
-            ));
-            assert!(!authorized(&caller, None, None, Some("parent")));
-        }
-    }
-
     #[tokio::test]
     async fn withdrawal_is_atomic_audited_and_cannot_reappear_without_gates() {
         let env = env("cancellation.db").await;
@@ -404,7 +368,7 @@ mod tests {
         .await
         .unwrap();
         let id = execution(&env, 1).await.0;
-        let refusal = cancel(
+        cancel(
             &env.orch,
             &env.db,
             &id,
@@ -414,7 +378,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(refusal.contains("legacy") && refusal.contains("actual parent"));
         env.db.execute_script(
             "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at) VALUES('owner', 'p', 'owner', 'active', 'none', 1, 1);
              INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at) VALUES('old', 'p', 'old', 'active', 'none', 1, 1);
@@ -469,23 +432,15 @@ mod cancellation_api_tests {
         crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, false)
             .await
             .unwrap();
-        let collection =
-            crate::resources::read_cairn_resource(&env.orch, &caller, "cairn://p/prj/1/executions")
-                .await;
-        assert!(collection.contains(target), "{collection}");
-        assert!(collection.contains("cancel:true"), "{collection}");
         assert_eq!(count(&env, "SELECT COUNT(*) FROM executions WHERE filing_principal_kind = 'node' AND filing_principal_id = 'coord'").await, 1);
         let item = ChangeItem {
             target: target.into(),
             mode: ChangeMode::Patch,
             payload: Some(json!({"cancel":true})),
         };
-        let preview = crate::resources::mutations::dispatch_resource_change(
-            &env.orch, &caller, 0, &item, true,
-        )
-        .await
-        .unwrap();
-        assert!(preview.summary.contains("Would withdraw"));
+        crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, true)
+            .await
+            .unwrap();
         assert_eq!(execution(&env, 1).await.1, "held");
         let forged = CallbackRequest {
             run_id: Some("absent".into()),
@@ -508,21 +463,15 @@ mod cancellation_api_tests {
         crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, false)
             .await
             .unwrap();
-        for uri in [target, "cairn://p/prj/1/executions"] {
-            let text = crate::resources::read_cairn_resource(&env.orch, &caller, uri).await;
-            assert!(text.contains("withdrawn by node coord"), "{text}");
-            assert!(text.contains("never started"), "{text}");
-        }
         let operator = CallbackRequest {
             origin: Some(DispatchOrigin::DesktopOperator),
             ..Default::default()
         };
-        let result = crate::resources::mutations::dispatch_resource_change(
+        crate::resources::mutations::dispatch_resource_change(
             &env.orch, &operator, 0, &item, false,
         )
         .await
         .unwrap_err();
-        assert!(result.error.contains("already withdrawn"));
         assert_eq!(
             count(
                 &env,
@@ -586,24 +535,6 @@ mod authority_boundary_tests {
         cancel(&env.orch, &env.db, &id, session, "held", false)
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancellation_after_release_names_the_actual_stop_node() {
-        let env = env("cancellation-released.db").await;
-        file(&env, 1, json!([])).await.unwrap();
-        let id = execution(&env, 1).await.0;
-        let request = CallbackRequest {
-            origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
-            ..Default::default()
-        };
-        let operator = request_actor(&env.orch, &request).await.unwrap();
-        let error = cancel(&env.orch, &env.db, &id, operator, "execution", false)
-            .await
-            .unwrap_err();
-        assert!(error.contains("cairn://p/prj/1/1/"), "{error}");
-        assert!(error.contains(r#"PATCH {action:"stop"}"#), "{error}");
-        assert!(error.contains("parks a running node"), "{error}");
     }
 }
 

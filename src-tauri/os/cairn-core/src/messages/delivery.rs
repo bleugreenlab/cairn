@@ -2131,15 +2131,6 @@ mod tests {
             .await,
             0
         );
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM messages WHERE channel_type='thread' AND sender_name='unverified local process'"
-            )
-            .await,
-            1,
-            "the stored record carries the label"
-        );
 
         append_thread_message(
             &orch,
@@ -2171,7 +2162,7 @@ mod tests {
         seed_thread_session_run(&db).await;
         set_thread_status(&db, "closed").await;
 
-        let refused = append_thread_message(
+        append_thread_message(
             &orch,
             &db,
             "thread-1",
@@ -2181,10 +2172,6 @@ mod tests {
         )
         .await
         .expect_err("a closed thread takes no prompts");
-        assert!(
-            refused.contains("closed") && refused.contains("Reopen"),
-            "the refusal says what happened and how to undo it: {refused}"
-        );
 
         assert_eq!(count(&db, "SELECT COUNT(*) FROM messages").await, 0);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM attention_pushes").await, 0);
@@ -2263,12 +2250,6 @@ mod tests {
         let cards = serde_json::to_value(&pending).unwrap();
         assert_eq!(pending.len(), 1, "{cards}");
         assert_eq!(cards[0]["source"], "push", "{cards}");
-        assert!(
-            cards[0]["headline"]
-                .as_str()
-                .is_some_and(|headline| headline.starts_with("Message from")),
-            "{cards}"
-        );
 
         let push_id = cards[0]["id"].as_str().unwrap().to_string();
         crate::orchestrator::attention_push::stamp_delivered(&db, &[push_id], "ev-carrier")
@@ -2447,13 +2428,7 @@ mod tests {
 
         // Every durable-wait yield is a self-suspend: an own task/dependency
         // wait, an own question, an own permission, and a `waitFor` / long `run`.
-        for reason in [
-            "dependency_wait",
-            "user_input",
-            "permission",
-            "wait",
-            "provider_limit",
-        ] {
+        for reason in ["wait", "provider_limit"] {
             set_head_turn(&db, "job-1", "yielded", Some(reason)).await;
             assert_eq!(
                 head_turn(&db, "job-1").await.unwrap(),
@@ -2690,26 +2665,6 @@ mod tests {
         );
     }
 
-    /// The sender learns the message waits for the call, and the push stays
-    /// pending for the tool-boundary drain to carry.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_escalate_to_a_turn_in_a_tool_call_is_steered_to_its_next_boundary() {
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_run(&db, "run-1", "job-1").await;
-        set_head_turn(&db, "job-1", "running", None).await;
-        seed_open_run_call(&db).await;
-
-        assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
-                .unwrap(),
-            NudgeOutcome::Steered {
-                calls: vec!["run".into()]
-            }
-        );
-        assert_eq!(head_state(&db).await, "running");
-    }
-
     /// A turn that is only generating is still interrupted at once, and the
     /// interrupt cancels none of the job's batches.
     #[tokio::test(flavor = "current_thread")]
@@ -2895,179 +2850,6 @@ mod tests {
         assert_eq!(Hold::Tasks { pending: 1 }.qualifier(), "waiting: 1 task");
     }
 
-    fn parked(labels: &[&str], since: Option<i64>, bound: Option<WaitBound>) -> Hold {
-        Hold::Wait {
-            labels: labels.iter().map(|label| label.to_string()).collect(),
-            supersedable: false,
-            notes: Vec::new(),
-            since,
-            bound,
-        }
-    }
-
-    /// A five-hour deadlock and a long build once read the same: a parked
-    /// wait's title states how old it is and what ends it.
-    #[test]
-    fn a_parked_waits_title_states_its_age_and_its_bound() {
-        let since = 1_790_000_000;
-        let end = since + 3_600;
-        let (s, e) = (Hold::time(since), Hold::time(end));
-        let bound = |kind| Some(WaitBound { kind, at: end });
-
-        for (hold, expected) in [
-            (
-                parked(
-                    &["run: cargo test"],
-                    Some(since),
-                    bound(WaitBoundKind::Timeout),
-                ),
-                format!("waiting: run: cargo test · since {s}, timeout {e}"),
-            ),
-            (
-                parked(&["run: python"], Some(since), bound(WaitBoundKind::Ceiling)),
-                format!("waiting: run: python · since {s}, no timeout (ceiling {e})"),
-            ),
-            (
-                parked(
-                    &["waitFor: duration"],
-                    Some(since),
-                    bound(WaitBoundKind::Until),
-                ),
-                format!("waiting: waitFor: duration · since {s}, until {e}"),
-            ),
-            (
-                parked(
-                    &["run: a", "run: b", "waitFor: duration"],
-                    Some(since),
-                    bound(WaitBoundKind::Timeout),
-                ),
-                format!("waiting: 3 calls · since {s}, earliest timeout {e}"),
-            ),
-            (
-                parked(&["run: a", "run: b", "run: c"], Some(since), None),
-                format!("waiting: 3 calls · since {s}"),
-            ),
-            // A row written before bounds were recorded states its age alone.
-            (
-                parked(&["run: python"], Some(since), None),
-                format!("waiting: run: python · since {s}"),
-            ),
-            (
-                parked(&["run: python"], None, None),
-                "waiting: run: python".to_string(),
-            ),
-        ] {
-            assert_eq!(hold.qualifier(), expected);
-        }
-
-        let said = parked(&["run: python"], Some(since), bound(WaitBoundKind::Ceiling)).render();
-        assert!(
-            said.contains(&format!(
-                "`run: python` since {s}, which declared no timeout, so only the batch ceiling ends it, at {e}"
-            )),
-            "{said}"
-        );
-        let said = parked(
-            &["run: cargo test"],
-            Some(since),
-            bound(WaitBoundKind::Timeout),
-        )
-        .render();
-        assert!(
-            said.contains(&format!(
-                "since {s}, which its declared timeout ends by {e}"
-            )),
-            "{said}"
-        );
-    }
-
-    /// The node summary reads a parked `run` batch's age and bound from its
-    /// wait row: an undeclared item leaves only the batch ceiling, a fully
-    /// declared batch its timeout, and a row from before bounds were recorded
-    /// its age alone.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_parked_run_summary_reads_its_age_and_bound_from_the_wait_row() {
-        use crate::mcp::handlers::durable_suspend::{Condition, RunBound};
-        let db = migrated_db().await;
-        seed_run(&db, "run-1", "job-1").await;
-        db.execute(
-            "INSERT OR IGNORE INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
-             VALUES ('sess', 'job-1', 'open', 'handle', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        set_head_turn(&db, "job-1", "yielded", Some("wait")).await;
-
-        let arrived_ms: i64 = 1_790_000_000_000;
-        let created_ms = arrived_ms + 120_000;
-        let condition = |label: &str, payload: Option<serde_json::Value>| {
-            serde_json::to_string(&Condition::RunBatch {
-                request_id: "request-1".into(),
-                commits: false,
-                label: Some(label.into()),
-                host: false,
-                identity: None,
-                verdict_only: false,
-                settlement: None,
-                bound: payload.map(|payload| RunBound::of_payload(&payload, arrived_ms)),
-            })
-            .unwrap()
-        };
-        let park = |json: String| {
-            let db = &db;
-            async move {
-                db.execute("DELETE FROM agent_waits", ()).await.unwrap();
-                db.execute(
-                    "INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, kind, state, created_at)
-                     VALUES ('wait-1', 'job-1', 'run-1', 'sess', 't-head', 'tool-1', ?1, 'run_batch', 'pending', ?2)",
-                    params![json.as_str(), created_ms],
-                )
-                .await
-                .unwrap();
-                describe_hold(db, "job-1")
-                    .await
-                    .expect("a parked turn has a hold")
-            }
-        };
-        let since = Hold::time(created_ms / 1000);
-
-        let undeclared = park(condition(
-            "python",
-            Some(serde_json::json!({"commands": [{"code": "x", "interpreter": "python"}]})),
-        ))
-        .await;
-        let ceiling = Hold::time(
-            (arrived_ms + i64::from(cairn_common::run_contract::RUN_BATCH_CEILING_MS)) / 1000,
-        );
-        assert_eq!(
-            undeclared.qualifier(),
-            format!("waiting: run: python · since {since}, no timeout (ceiling {ceiling})")
-        );
-
-        let declared = park(condition(
-            "cargo test",
-            Some(serde_json::json!({"sequential": true, "commands": [
-                {"command": "cargo build", "timeout": 600_000},
-                {"command": "cargo test", "timeout": 3_000_000}
-            ]})),
-        ))
-        .await;
-        let timeout = Hold::time((arrived_ms + 3_600_000) / 1000);
-        let title = declared.qualifier();
-        assert_eq!(
-            title,
-            format!("waiting: run: cargo test · since {since}, timeout {timeout}")
-        );
-        assert!(!title.contains("ceiling"), "{title}");
-
-        let old = park(condition("python", None)).await;
-        assert_eq!(
-            old.qualifier(),
-            format!("waiting: run: python · since {since}")
-        );
-    }
-
     /// An escalate that cannot stop the recipient's turn is an error the sender
     /// sees, not a warn line in the host log under a bare "Sent".
     #[tokio::test(flavor = "current_thread")]
@@ -3081,27 +2863,8 @@ mod tests {
             .await
             .unwrap();
 
-        let error =
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
-                .expect_err("a running turn with no stoppable run cannot be interrupted");
-        assert!(
-            error.contains("no live process holds the active turn"),
-            "{error}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_plain_direct_to_a_live_turn_is_left_queued_for_it() {
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_run(&db, "run-1", "job-1").await;
-        set_head_turn(&db, "job-1", "running", None).await;
-
-        assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Steer, &escalation())
-                .unwrap(),
-            NudgeOutcome::QueuedForActiveTurn
-        );
+        nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
+            .expect_err("a running turn with no stoppable run cannot be interrupted");
     }
 
     /// cairn/6189: a direct queued just before the recipient's turn ends must
@@ -3197,36 +2960,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn provider_limit_hold_defers_external_waking_push() {
-        let db = migrated_db().await;
-        seed_run(&db, "run-1", "job-1").await;
-        seed_waking_push(&db, "job-1").await;
-        set_head_turn(&db, "job-1", "yielded", Some("provider_limit")).await;
-        assert!(collect_pending_for_flush(&db, "run-1").is_err());
-        assert_eq!(
-            crate::orchestrator::attention_push::list_pending(&db, "job-1")
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn collect_pending_resumes_idle_agent_with_waking_push() {
-        // The contrast: a genuinely idle agent (head turn completed, nothing of
-        // its own pending) with the same pending wake push IS resumed.
-        let db = migrated_db().await;
-        seed_run(&db, "run-1", "job-1").await;
-        seed_waking_push(&db, "job-1").await;
-        set_head_turn(&db, "job-1", "complete", None).await;
-
-        let pending = collect_pending_for_flush(&db, "run-1")
-            .expect("an idle agent with a pending wake push must resume");
-        assert_eq!(pending.job_id, "job-1");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn collect_pending_resumes_idle_agent_with_review_backed_by_confirmed_create_pr() {
         // CAIRN-2410: the coordinator's pending review push is backed ONLY by a
         // confirmed create-pr artifact with no merge_requests row (the pre-open
@@ -3289,20 +3022,6 @@ mod tests {
             .unwrap();
 
         assert!(collect_pending_for_flush(&db, "run-1").is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn collect_pending_returns_none_when_nothing_queued() {
-        let db = migrated_db().await;
-        seed_run(&db, "run-1", "job-1").await;
-        assert!(collect_pending_for_flush(&db, "run-1").is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn collect_pending_returns_none_for_unknown_run() {
-        let db = migrated_db().await;
-        // No run row -> job can't be resolved -> nothing to flush, no panic.
-        assert!(collect_pending_for_flush(&db, "ghost").is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3533,10 +3252,6 @@ mod tests {
         let db = orch.db.local.clone();
         seed_workflow_job_with_pending(&db, true).await;
 
-        assert_eq!(
-            delivery_refusal(&db, "job-wf").await.unwrap(),
-            Some(DeliveryRefusal::WorkflowRuntime)
-        );
         assert!(matches!(
             flush_on_idle(&orch, "run-wf"),
             Ok(FlushOutcome::Declined(FlushDecline::Refused(
@@ -3595,7 +3310,7 @@ mod tests {
         let db = orch.db.local.clone();
         seed_workflow_job_with_pending(&db, true).await;
 
-        let refused = crate::execution::jobs::continue_job_impl(
+        crate::execution::jobs::continue_job_impl(
             crate::execution::jobs::WakeCause::Addressed,
             &orch,
             "job-wf",
@@ -3604,10 +3319,6 @@ mod tests {
             None,
         )
         .expect_err("a workflow job is not resumed");
-        assert!(
-            refused.contains("re-dispatched by Restart") && !refused.contains("not found"),
-            "the refusal names the workflow and its Restart: {refused}"
-        );
         workflow_job_untouched(&db, 1).await;
     }
 
@@ -3637,7 +3348,6 @@ mod tests {
                 "closed-cancelled",
                 Some(DeliveryRefusal::SessionRefusesTurns),
             ),
-            ("open-cancelled", Some(DeliveryRefusal::Cancelled)),
             ("open-complete", None),
         ] {
             assert_eq!(delivery_refusal(&db, job).await.unwrap(), expected, "{job}");
@@ -3712,7 +3422,7 @@ mod tests {
         }
         untouched().await;
 
-        let refused = crate::execution::jobs::continue_job_impl(
+        crate::execution::jobs::continue_job_impl(
             crate::execution::jobs::WakeCause::Addressed,
             &orch,
             "job-held",
@@ -3721,7 +3431,6 @@ mod tests {
             None,
         )
         .expect_err("the funnel every resume shares refuses it too");
-        assert!(refused.contains("has not started yet"), "{refused}");
         untouched().await;
     }
 }

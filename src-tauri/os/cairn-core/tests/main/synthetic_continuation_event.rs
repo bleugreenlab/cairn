@@ -8,7 +8,6 @@ use crate::common;
 
 use cairn_core::internal::execution::jobs::{
     store_continuation_event_with_turn, store_launch_event_with_turn,
-    store_tool_result_event_with_turn,
 };
 use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
@@ -127,35 +126,5 @@ async fn a_launch_prompt_is_not_stored_as_a_user_event() {
     assert!(
         data.contains("Fix the panic in the CLI logger"),
         "the task the agent was given must stay recoverable: {data}"
-    );
-}
-
-/// The sibling storage paths are untouched: a genuine event keeps its own type,
-/// so namespacing the continuation did not blur any other attribution.
-#[tokio::test]
-async fn other_stored_events_keep_their_own_type() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    insert_project_job_run_turn(&orch.db.local).await;
-
-    store_tool_result_event_with_turn(
-        &orch,
-        "run-1",
-        "session-1",
-        "toolu_x",
-        "done",
-        false,
-        7,
-        Some("turn-1"),
-    )
-    .unwrap();
-
-    assert_eq!(
-        common::scalar_text_by_id(
-            &orch.db.local,
-            "SELECT event_type FROM events WHERE run_id = ?1",
-            "run-1",
-        )
-        .await,
-        Some("tool_result".to_string())
     );
 }

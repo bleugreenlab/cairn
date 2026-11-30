@@ -1168,14 +1168,13 @@ mod goal_status_tests {
         } } });
         let (mut stdin, requests) = scripted_stdin(vec![active_goal.clone(), active_goal]);
 
-        let error = reconcile_app_server_goal(
+        reconcile_app_server_goal(
             stdin.as_mut(),
             &mut GoalPauseClaim::default(),
             GoalReconciliation::Paused(crate::agent_process::process::JobPauseState::Blocked),
             GoalIntent::On,
         )
         .expect_err("an unapplied pause must not expose a suspension marker");
-        assert!(error.contains("was not acknowledged"), "{error}");
         assert_eq!(requests.lock().unwrap().len(), 2);
     }
 

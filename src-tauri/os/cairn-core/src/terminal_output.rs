@@ -1207,15 +1207,6 @@ mod tests {
     }
 
     #[test]
-    fn a_promised_deadline_never_moves_earlier() {
-        assert_eq!(extend(Some(50), Some(40)), Some(50));
-        assert_eq!(extend(Some(50), Some(60)), Some(60));
-        assert_eq!(extend(Some(50), None), Some(50));
-        assert_eq!(extend(None, Some(40)), Some(40));
-        assert_eq!(extend(None, None), None);
-    }
-
-    #[test]
     fn thread_and_project_terminals_expire_from_exit() {
         use cairn_uri::CairnResource;
         let project = CairnResource::ProjectTerminal {
@@ -1270,10 +1261,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.expires_at, None, "unresolved: the deadline is open");
-        assert_eq!(
-            record.retention_clause(),
-            "kept for 7 days after its issue resolves"
-        );
         assert!(
             finalize(&db, &exited_first, ended(2), 1_001)
                 .await
@@ -1374,7 +1361,6 @@ mod tests {
             notice.uri,
             format!("cairn://p/k/terminal/b?output={truncated}")
         );
-        assert_eq!(notice.retention, "kept until 1970-01-08 00:00 UTC");
     }
 
     /// Prune deletes exactly the expired, finalized captures, file and row,

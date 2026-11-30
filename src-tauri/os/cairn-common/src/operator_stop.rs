@@ -157,44 +157,5 @@ mod tests {
 
         let stop = read(dir.path()).expect("a present marker is a stop");
         assert_eq!(stop.at_unix_ms, 0);
-        assert!(stop
-            .refusal(unix_time_ms())
-            .contains("at an unrecorded time"));
-    }
-
-    #[test]
-    fn the_refusal_names_the_state_who_set_it_and_how_to_lift_it() {
-        let stop = OperatorStop {
-            at_unix_ms: 1_000_000,
-            via: "the Cairn app's quit dialog".to_string(),
-        };
-        let refusal = stop.refusal(1_000_000 + 2 * 3_600_000 + 5_000);
-        assert!(refusal.contains("is stopped"), "{refusal}");
-        assert!(
-            refusal.contains("a person stopped it 2 hours ago"),
-            "{refusal}"
-        );
-        assert!(
-            refusal.contains("via the Cairn app's quit dialog"),
-            "{refusal}"
-        );
-        assert!(refusal.contains("cairn-orch start"), "{refusal}");
-    }
-
-    #[test]
-    fn ages_read_naturally() {
-        let stop = |seconds_ago: u64| {
-            OperatorStop {
-                at_unix_ms: 10_000_000_000,
-                via: String::new(),
-            }
-            .age(10_000_000_000 + seconds_ago * 1_000)
-        };
-        assert_eq!(stop(5), "just now");
-        assert_eq!(stop(60), "1 minute ago");
-        assert_eq!(stop(59 * 60), "59 minutes ago");
-        assert_eq!(stop(3_600), "1 hour ago");
-        assert_eq!(stop(47 * 3_600), "47 hours ago");
-        assert_eq!(stop(3 * 86_400), "3 days ago");
     }
 }

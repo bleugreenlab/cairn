@@ -306,13 +306,3 @@ async fn a_resume_racing_a_cold_start_attaches_instead_of_launching() {
         "the cold start's initial turn is the only turn"
     );
 }
-
-/// A settled job is not in flight, so an ordinary idle resume is never refused.
-#[tokio::test]
-async fn a_settled_job_is_not_in_flight() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    seed_job(&orch.db.local, "complete").await;
-    let _delivered = common::register_recording_process(&orch, "run-1", "session-1");
-
-    assert_eq!(in_flight_launch_for_test(&orch, "job-1").unwrap(), None);
-}

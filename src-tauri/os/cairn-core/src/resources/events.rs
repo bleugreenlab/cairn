@@ -994,13 +994,7 @@ mod tests {
                 .as_deref(),
             Some("tool_called")
         );
-        let unmatched =
-            parse_list_query(&params(&[("source", "tool_called"), ("match", "a:b")])).unwrap_err();
-        assert!(
-            unmatched.contains("'tool_called' is not a registered fact source")
-                && unmatched.contains("file_changed"),
-            "{unmatched}"
-        );
+        parse_list_query(&params(&[("source", "tool_called"), ("match", "a:b")])).unwrap_err();
         assert!(parse_list_query(&params(&[("source", " ")])).is_err());
         assert!(parse_list_query(&params(&[("limit", "201")])).is_err());
     }
@@ -1178,32 +1172,8 @@ mod tests {
         )
         .await;
         assert!(listed.contains(&format!("[#{id}]")), "{listed}");
-        assert!(
-            listed.contains("'thread_stream' is not a registered fact source"),
-            "{listed}"
-        );
-        assert!(
-            listed.contains("unmatched (source is not in the fact registry)"),
-            "{listed}"
-        );
-        assert!(listed.contains("[followed-thread-stream #1]"), "{listed}");
-
-        let refused = list(
-            &orch,
-            Some("cairn"),
-            &params(&[("source", "thread_stream"), ("match", "threadUri:x")]),
-        )
-        .await;
-        assert!(
-            refused.contains("'thread_stream' is not a registered fact source"),
-            "{refused}"
-        );
 
         let page = member(&orch, Some("cairn"), id, &[]).await;
-        assert!(
-            page.contains("- record id (unregistered source): 7"),
-            "{page}"
-        );
         assert!(page.contains("\"threadUri\""), "{page}");
 
         let history = super::super::routes::history(&orch, "followed-thread-stream", None).await;

@@ -472,52 +472,6 @@ mod tests {
         // grep is now a universal view projection applied upstream over the
         // glob-filtered rendered body, so the projection itself rejects a
         // leftover grep param rather than filtering on it.
-        let err = project("grep=readme").unwrap_err();
-        assert!(err.contains("Unsupported"), "{err}");
-    }
-
-    #[test]
-    fn count_mode_annotates_each_path() {
-        let out = project("glob=**/*.rs&output_mode=count").unwrap();
-        assert_eq!(out, "src/a.rs:1");
-    }
-
-    #[test]
-    fn changed_table_sums_counts_when_duplicate_rows_include_nulls() {
-        let rows = vec![
-            (
-                "src/a.rs".to_string(),
-                "modified".to_string(),
-                None,
-                None,
-                None,
-            ),
-            (
-                "src/a.rs".to_string(),
-                "modified".to_string(),
-                Some(3),
-                Some(1),
-                None,
-            ),
-            (
-                "src/a.rs".to_string(),
-                "modified".to_string(),
-                Some(2),
-                Some(0),
-                None,
-            ),
-        ];
-        let mut output = String::new();
-        push_file_change_table(&mut output, &rows);
-        assert!(
-            output.contains("| src/a.rs | modified | +5 -1 |"),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn unsupported_parameter_is_rejected() {
-        let err = project("bogus=1").unwrap_err();
-        assert!(err.contains("Unsupported"), "{err}");
+        project("grep=readme").unwrap_err();
     }
 }

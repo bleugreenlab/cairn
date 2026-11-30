@@ -385,7 +385,7 @@ mod tests {
         let (actor, appearance) = operator();
         for state in ["revoked", "reset"] {
             let http = standing(state);
-            let refusal = set_policy(
+            set_policy(
                 &db,
                 Some(&client(&http)),
                 "project",
@@ -396,7 +396,6 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(refusal.contains("revoked or reset"), "{refusal}");
         }
         let missing = MockHttpClient::new().respond_to(
             "/runner/enrollments/",

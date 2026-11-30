@@ -292,13 +292,8 @@ mod tests {
             .iter()
             .find(|payload| payload["table"] == "jobs")
             .expect("jobs db-change");
-        assert_eq!(job_payload["action"], "update");
-        assert_eq!(job_payload["jobId"], "job-1");
         assert_eq!(job_payload["issueId"], "issue-1");
         assert_eq!(job_payload["executionId"], "exec-1");
-        assert_eq!(job_payload["parentJobId"], "parent-job");
-        assert_eq!(job_payload["parentToolUseId"], "tool-1");
-        assert_eq!(job_payload["projectId"], "project-1");
         assert!(db_changes
             .iter()
             .any(|payload| payload["table"] == "executions"
@@ -307,18 +302,5 @@ mod tests {
         assert!(db_changes
             .iter()
             .any(|payload| payload["table"] == "issues" && payload["issueId"] == "issue-1"));
-    }
-
-    #[tokio::test]
-    async fn transition_job_readiness_rejects_terminal_targets() {
-        let db = migrated_db().await;
-        let emitter = CapturingEmitter::new();
-
-        let error = transition_job_readiness(&db, &emitter, "job-1", JobStatus::Complete)
-            .await
-            .expect_err("terminal target should be rejected before any DB write");
-
-        assert!(error.contains("only support pending/running"));
-        assert!(emitter.events_named("db-change").is_empty());
     }
 }

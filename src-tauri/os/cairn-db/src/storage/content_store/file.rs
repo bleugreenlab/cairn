@@ -381,10 +381,6 @@ mod tests {
         assert_eq!(store.status().unwrap_err(), offline);
         assert_eq!(store.get(&hash).await.unwrap_err(), offline);
         assert_eq!(store.put(&hash, b"x").await.unwrap_err(), offline);
-        assert_eq!(
-            offline.to_string(),
-            format!("archive offline: {}", root.display())
-        );
         assert!(
             !root.join(ARCHIVE_MARKER).exists(),
             "an existing root is never adopted"

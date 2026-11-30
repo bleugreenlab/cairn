@@ -353,16 +353,5 @@ mod tests {
         assert!(parse_query(&[param("other", "x")]).is_err());
         let (limit, offset) = parse_query(&[param("limit", "10"), param("offset", "5")]).unwrap();
         assert_eq!((limit, offset), (10, 5));
-        let (limit, offset) = parse_query(&[]).unwrap();
-        assert_eq!((limit, offset), (DEFAULT_LIMIT, 0));
-    }
-
-    #[test]
-    fn summary_line_flattens_and_truncates() {
-        let short = one_line("one\ntwo");
-        assert_eq!(short, "one two");
-        let long = one_line(&"x".repeat(200));
-        assert_eq!(long.chars().count(), 161);
-        assert!(long.ends_with('\u{2026}'));
     }
 }

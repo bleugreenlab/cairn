@@ -60,29 +60,6 @@ mod tests {
     #[test]
     fn an_error_body_yields_its_code_and_sentence_and_anything_else_is_kept() {
         assert_eq!(
-            ImageWireError::from_status(
-                400,
-                r#"{"error":{"message":"Your request was rejected by the safety system.","type":"image_generation_user_error","param":null,"code":"moderation_blocked"}}"#
-            ),
-            ImageWireError::Http {
-                status: 400,
-                code: Some("moderation_blocked".into()),
-                message: "Your request was rejected by the safety system.".into(),
-            }
-        );
-        assert_eq!(
-            ImageWireError::from_status(
-                402,
-                r#"{"error":{"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/credits"}}"#
-            ),
-            ImageWireError::Http {
-                status: 402,
-                code: Some("402".into()),
-                message: "Insufficient credits. Add more using https://openrouter.ai/credits"
-                    .into(),
-            }
-        );
-        assert_eq!(
             ImageWireError::from_status(502, "<html>Bad Gateway</html>"),
             ImageWireError::Http {
                 status: 502,

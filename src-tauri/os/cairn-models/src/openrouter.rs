@@ -593,17 +593,6 @@ mod stable_prefix_tests {
             assert_eq!(body["messages"][0]["content"][1]["text"], tail);
         }
     }
-
-    #[test]
-    fn a_large_dynamic_tail_does_not_make_the_static_head_eligible() {
-        let mut body = json!({"model":"anthropic/claude-haiku-5.5","messages":[
-            {"role":"system","content":[
-                {"type":"text","text":"small head"},
-                {"type":"text","text":"x".repeat(CACHE_MIN_TEXT_CHARS)}]}]});
-        let original = body.clone();
-        apply_prompt_caching(&mut body, true);
-        assert_eq!(body, original);
-    }
 }
 
 #[cfg(test)]

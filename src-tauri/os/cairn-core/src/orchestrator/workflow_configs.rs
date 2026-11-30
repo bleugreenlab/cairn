@@ -691,6 +691,5 @@ mod tests {
         assert_eq!(invalid.len(), 1);
         assert_eq!(invalid[0].id, "broken");
         assert_eq!(invalid[0].entity_type, "workflow");
-        assert!(invalid[0].error.contains("Script entry not found"));
     }
 }

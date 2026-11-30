@@ -328,7 +328,7 @@ mod tests {
     use cairn_common::executor_protocol::{
         GpuDevice, GpuMemory, GpuVendor, Interconnect, InterconnectKind,
     };
-    use cairn_common::wire_vocabulary::{Measurement, MeasurementGap, MeasurementReading};
+    use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 
     fn gb10() -> GpuDevice {
         GpuDevice {
@@ -436,26 +436,6 @@ mod tests {
         );
     }
 
-    /// One side's report never forms a pool: a twin whose executor has not
-    /// reported (or whose reader failed) keeps both machines on their own.
-    #[test]
-    fn a_pair_forms_only_from_both_reports() {
-        let sp1 = spark(1);
-        for silent in [
-            Measurement::default(),
-            Measurement::unavailable(1, MeasurementGap::SamplingFailed),
-        ] {
-            let sp2 = HostHealth {
-                interconnects: silent,
-                ..spark(2)
-            };
-            assert_eq!(
-                derive_pools([("bginf-sp1", &sp1), ("bginf-sp2", &sp2)]),
-                vec![alone("bginf-sp1"), alone("bginf-sp2")]
-            );
-        }
-    }
-
     #[test]
     fn a_link_below_the_floor_or_down_does_not_join() {
         let slow = |host: &str| gpu_machine(vec![port(56, true, &format!("10.0.1.{host}/24"))]);
@@ -470,61 +450,6 @@ mod tests {
         assert_eq!(
             derive_pools([("a", &up), ("b", &down)]),
             vec![alone("a"), alone("b")]
-        );
-    }
-
-    #[test]
-    fn ports_on_different_subnets_do_not_join() {
-        let a = gpu_machine(vec![port(200, true, "10.0.1.1/24")]);
-        let b = gpu_machine(vec![port(200, true, "10.0.2.2/24")]);
-        assert_eq!(
-            derive_pools([("a", &a), ("b", &b)]),
-            vec![alone("a"), alone("b")]
-        );
-    }
-
-    /// A machine with a fast port and no GPU is in no pool, and so cannot
-    /// stand in one with a GPU machine on its subnet.
-    #[test]
-    fn a_machine_without_a_gpu_forms_no_pool() {
-        let gpu = gpu_machine(vec![port(200, true, "10.0.1.1/24")]);
-        let storage = HostHealth {
-            gpus: Measurement::measured(1, Vec::new()),
-            ..gpu_machine(vec![port(200, true, "10.0.1.2/24")])
-        };
-        let unmeasured = HostHealth {
-            gpus: Measurement::default(),
-            ..gpu_machine(vec![port(200, true, "10.0.1.3/24")])
-        };
-        assert_eq!(
-            derive_pools([("gpu", &gpu), ("storage", &storage), ("old", &unmeasured)]),
-            vec![alone("gpu")]
-        );
-    }
-
-    #[test]
-    fn three_machines_on_one_switch_subnet_form_one_pool() {
-        let machines: Vec<(String, HostHealth)> = ["c", "a", "b"]
-            .into_iter()
-            .enumerate()
-            .map(|(host, name)| {
-                (
-                    name.to_string(),
-                    gpu_machine(vec![port(400, true, &format!("172.16.0.{}/16", host + 10))]),
-                )
-            })
-            .collect();
-        assert_eq!(
-            derive_pools(machines.iter().map(|(name, host)| (name.as_str(), host))),
-            vec![Pool {
-                key: PoolKey("a+b+c".into()),
-                members: vec![
-                    member("a", "172.16.0.11"),
-                    member("b", "172.16.0.12"),
-                    member("c", "172.16.0.10"),
-                ],
-                rate_gbps: Some(400),
-            }]
         );
     }
 

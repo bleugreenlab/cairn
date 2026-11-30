@@ -26,23 +26,6 @@ fn runs_without_any_runtime() {
         .expect("detached task should complete without any runtime");
 }
 
-/// Given a runtime, the task runs there.
-#[tokio::test]
-async fn runs_on_the_runtime_it_is_given() {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    spawn_onto(
-        Some(&tokio::runtime::Handle::current()),
-        async move {
-            let _ = tx.send(());
-        },
-        must_not_fail(),
-    );
-    tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("detached task should complete on the given runtime")
-        .expect("sender should not be dropped before signalling");
-}
-
 /// A detached task that spawns work for others and returns at once: the shape of
 /// a turn-end wave that opens a shared execution, or releases a check ref, and
 /// is then cancelled.

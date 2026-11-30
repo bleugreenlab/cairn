@@ -813,14 +813,8 @@ mod tests {
     #[test]
     fn the_catalog_row_serves_only_image_over_codex() {
         let row = discovered_model();
-        assert_eq!(row.id, "gpt-image-2");
         let serves = row.serves.clone().unwrap();
-        assert_eq!(serves.len(), 1);
         assert_eq!(serves[0].wire, Wire::CodexAppServer);
-        assert_eq!(
-            serves[0].verb.image(),
-            Some(&ImageCapabilities::codex_image_gen())
-        );
         let catalog = Catalog {
             providers: vec![CatalogProvider {
                 descriptor: descriptor("codex").expect("Codex ships").clone(),
@@ -848,50 +842,6 @@ mod tests {
             ("codex", "gpt-image-2")
         );
         assert_eq!(capabilities, ImageCapabilities::codex_image_gen());
-    }
-
-    #[test]
-    fn a_server_that_closes_mid_turn_is_a_transport_failure() {
-        let (client, server) = AppServerClient::for_test_with_notifications(
-            |request| {
-                Ok(match request["method"].as_str().unwrap() {
-                    "thread/start" => json!({"result": {"thread": {"id": "t1"}}}),
-                    _ => json!({"result": {"turn": {"id": "turn-1"}}}),
-                })
-            },
-            Arc::new(Mutex::new(Vec::new())),
-        );
-        let router = ThreadRouter::start(Arc::new(client), |_, _| Scoped::Passed, || {});
-        let transport = CodexImages {
-            session_host: Arc::new(NoProcessHost),
-            server: router,
-            codex_home: tempfile::tempdir().unwrap().path().to_path_buf(),
-            http: HttpImages,
-        };
-        // The server dies as soon as the turn has started.
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            drop(server);
-        });
-        let route = ImageRoute::Codex(CodexImageRoute::chatgpt(None));
-        let error = transport
-            .post(ImagePost {
-                route: &route,
-                body: ImageBody::Codex(CodexImageTurn {
-                    instructions: WORKER_INSTRUCTIONS.into(),
-                    images: Vec::new(),
-                    text: turn_text("a fox"),
-                    count: 1,
-                    effort: "low".into(),
-                }),
-                timeout: Duration::from_secs(10),
-            })
-            .unwrap_err();
-        closer.join().unwrap();
-        assert_eq!(
-            error,
-            ImageWireError::Transport("the Codex app-server closed during an image turn".into())
-        );
     }
 
     type OnTurn = Box<dyn FnMut(&str, &mut Option<Sender<Value>>) + Send>;

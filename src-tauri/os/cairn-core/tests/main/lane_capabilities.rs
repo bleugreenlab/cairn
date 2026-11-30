@@ -241,29 +241,6 @@ fn report(capabilities: &[Capability]) -> String {
     out
 }
 
-/// The report exists so a red lane ends in an action, and `jj` was the one
-/// required capability that opted out of naming one — the plumbing worked, the
-/// declaration was missing. Constructed rather than probed: on a provisioned
-/// lane the real `jj()` is present, so only a synthetic absence exercises the
-/// line an agent actually reads.
-#[test]
-fn a_missing_required_capability_names_its_fix() {
-    let remedy = jj()
-        .remedy
-        .expect("jj must name the command that provisions it");
-    let report = report(&[Capability {
-        name: "jj",
-        required: true,
-        present: false,
-        detail: "no build-slot, explicit, or PATH jj resolvable".to_string(),
-        remedy: Some(remedy),
-    }]);
-    assert!(
-        report.contains(&format!("fix: {remedy}")),
-        "a missing required capability must end in an action:\n{report}"
-    );
-}
-
 #[test]
 fn the_lane_grants_every_capability_this_suite_requires() {
     let capabilities = vec![

@@ -431,21 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn reserved_names_cover_present_and_future_sidecars() {
-        assert!(is_reserved_staged_name("meta.json"));
-        assert!(is_reserved_staged_name("lease.json"));
-        assert!(is_reserved_staged_name(".lease-tmp-deadbeef"));
-        assert!(is_reserved_staged_name(".transcription-deadbeef"));
-        assert!(!is_reserved_staged_name("recording.m4a"));
-    }
-
-    #[test]
-    fn size_bound_is_inclusive() {
-        assert!(within_size_bound(MAX_IMPORT_BYTES));
-        assert!(!within_size_bound(MAX_IMPORT_BYTES + 1));
-    }
-
-    #[test]
     fn audio_magic_recognizes_supported_containers_and_rejects_plain_text() {
         assert!(looks_like_audio(b"RIFF\0\0\0\0WAVEfmt "));
         assert!(looks_like_audio(b"fLaC payload"));

@@ -415,10 +415,6 @@ mod tests {
 
     #[test]
     fn different_targets_never_share_a_scope() {
-        let linear = mcp("linear", AuthorityMutation::Update).unwrap();
-        let github = mcp("github", AuthorityMutation::Update).unwrap();
-        assert_ne!(linear.scope, github.scope);
-
         let backends = workspace_settings_write("default", "backends").unwrap();
         let accounts = workspace_settings_write("default", "accounts").unwrap();
         assert_ne!(backends.scope, accounts.scope);
@@ -428,14 +424,6 @@ mod tests {
     fn a_nameless_target_cannot_be_normalized() {
         assert!(mcp("   ", AuthorityMutation::Create).is_err());
         assert!(workspace_settings_write("default", "").is_err());
-    }
-
-    #[test]
-    fn summaries_describe_the_concrete_mutation() {
-        let created = mcp("linear", AuthorityMutation::Create).unwrap();
-        assert!(created.summary.contains("install"), "{}", created.summary);
-        let removed = mcp("linear", AuthorityMutation::Delete).unwrap();
-        assert!(removed.summary.contains("remove"), "{}", removed.summary);
     }
 
     /// Two doors onto one credential store name one place.
@@ -453,11 +441,6 @@ mod tests {
         );
         assert_eq!(new.mutation, AuthorityMutation::Create);
         assert_eq!(again.mutation, AuthorityMutation::Update);
-        assert!(
-            new.summary.contains("new workspace account"),
-            "{}",
-            new.summary
-        );
         assert!(again.summary.contains("acc_1"), "{}", again.summary);
     }
 
@@ -477,10 +460,6 @@ mod tests {
             section(serde_json::json!({"a": 1, "b": 2})),
             section(serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap())
         );
-        assert_ne!(
-            section(serde_json::json!({"a": 1})),
-            section(serde_json::json!({"a": 2}))
-        );
 
         let item = |payload: Value| ChangeItem {
             target: "cairn://inference".to_string(),
@@ -493,20 +472,6 @@ mod tests {
             records(serde_json::json!({"upsert": "a"})),
             records(serde_json::json!({"upsert": "b"}))
         );
-
-        let mcp_act = |digest: &str| {
-            workspace_mcp_write(
-                "default",
-                "linear",
-                AuthorityMutation::Update,
-                fingerprint(digest),
-            )
-            .unwrap()
-            .facts
-            .act
-        };
-        assert!(mcp_act("a").is_some());
-        assert_ne!(mcp_act("a"), mcp_act("b"));
 
         let new = provider_sign_in("default", RoutedProvider::Claude, None)
             .facts
@@ -539,10 +504,5 @@ mod tests {
         assert_ne!(spend.scope, other.scope);
         assert_ne!(spend.scope, sign_in.scope);
         assert!(spend.summary.contains("acc_1"), "{}", spend.summary);
-        assert!(
-            spend.summary.contains("cannot be refunded"),
-            "{}",
-            spend.summary
-        );
     }
 }

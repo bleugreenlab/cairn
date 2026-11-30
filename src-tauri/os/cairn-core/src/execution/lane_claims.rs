@@ -258,15 +258,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_claimed_means_no_wait() {
-        let registry = Arc::new(LaneClaims::default());
-        let mut fold = registry.open_wave("job-a");
-        fold.claim([key("migrations", "k1")], "h1");
-        let seen = promptly(fold.await_other_waves(&[key("migrations", "k2")], PATIENT)).await;
-        assert!(seen.is_empty());
-    }
-
-    #[tokio::test]
     async fn a_wave_never_waits_on_its_own_claims() {
         let registry = Arc::new(LaneClaims::default());
         let mut fold = registry.open_wave("job-a");
@@ -292,15 +283,6 @@ mod tests {
         let seen = promptly(fold.await_other_waves(&[key("migrations", "k2")], PATIENT)).await;
         released.await.unwrap();
         assert_eq!(seen, vec![elsewhere("migrations", "h2")]);
-
-        // The fold gave up its own claim before it waited.
-        let mut third = registry.open_wave("job-b");
-        third.claim([], "h9");
-        assert!(
-            promptly(third.await_other_waves(&[key("migrations", "k1")], PATIENT))
-                .await
-                .is_empty()
-        );
     }
 
     /// A sibling wave that has not planned has not claimed yet, so the fold

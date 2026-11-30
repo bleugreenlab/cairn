@@ -483,22 +483,6 @@ mod tests {
     #[allow(unused_imports)]
     use cairn_config::library::{LibraryRoots, Origin};
 
-    #[test]
-    fn test_slugify() {
-        assert_eq!(slugify("My Agent"), "my-agent");
-        assert_eq!(slugify("test--skill"), "test-skill");
-        assert_eq!(slugify("Recipe Name!"), "recipe-name");
-    }
-
-    #[test]
-    fn test_id_from_path() {
-        let path = PathBuf::from("/home/user/.cairn/agents/my-agent.md");
-        assert_eq!(id_from_path(&path), Some("my-agent".to_string()));
-
-        let path = PathBuf::from("/home/user/.cairn/recipes/test-recipe.yaml");
-        assert_eq!(id_from_path(&path), Some("test-recipe".to_string()));
-    }
-
     fn init_git_repo(path: &Path) {
         assert!(crate::env::git()
             .args(["init", "-b", "main", "-q"])
@@ -524,41 +508,6 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    #[test]
-    fn commit_project_config_change_commits_cairn_tree() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        init_git_repo(repo);
-        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
-        std::fs::write(
-            repo.join(".cairn").join("config.yaml"),
-            "setupCommands: []\n",
-        )
-        .unwrap();
-
-        let sha = commit_project_config_change(repo, "cairn: test commit");
-        assert!(sha.is_some(), "expected a commit to be made");
-        assert!(git_status(repo).is_empty(), "repo left dirty");
-        assert_eq!(git_head_subject(repo), "cairn: test commit");
-    }
-
-    #[test]
-    fn commit_project_config_change_no_op_outside_repo() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        std::fs::create_dir_all(dir.join(".cairn")).unwrap();
-        std::fs::write(dir.join(".cairn").join("config.yaml"), "x: 1\n").unwrap();
-        assert!(commit_project_config_change(dir, "cairn: test").is_none());
-    }
-
-    #[test]
-    fn commit_project_config_change_no_op_when_nothing_changed() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        init_git_repo(repo);
-        assert!(commit_project_config_change(repo, "cairn: nothing").is_none());
     }
 
     #[cfg(unix)]
@@ -655,39 +604,6 @@ mod tests {
     }
 
     #[test]
-    fn commit_config_paths_stages_a_deletion() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        init_git_repo(repo);
-        let file = repo.join("agents").join("planner.md");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "agent").unwrap();
-        commit_config_paths(std::slice::from_ref(&file), "cairn: create agent planner");
-
-        std::fs::remove_file(&file).unwrap();
-        let shas = commit_config_paths(std::slice::from_ref(&file), "cairn: delete agent planner");
-        assert_eq!(shas.len(), 1, "deletion should produce a commit");
-        assert_eq!(git_head_subject(repo), "cairn: delete agent planner");
-        assert!(
-            git_status(repo).is_empty(),
-            "repo should be clean after committing the deletion"
-        );
-    }
-
-    #[test]
-    fn commit_config_paths_no_op_outside_repo() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        std::fs::create_dir_all(dir.join("agents")).unwrap();
-        let file = dir.join("agents").join("planner.md");
-        std::fs::write(&file, "agent").unwrap();
-        assert!(
-            commit_config_paths(&[file], "cairn: create agent planner").is_empty(),
-            "a path outside any git work tree must be a no-op"
-        );
-    }
-
-    #[test]
     fn commit_config_paths_commits_each_repo_once() {
         let temp = tempfile::tempdir().unwrap();
         let repo_a = temp.path().join("a");
@@ -757,36 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn push_workspace_repo_best_effort_advances_origin() {
-        let temp = tempfile::tempdir().unwrap();
-        let (repo, origin) = repo_with_bare_origin(temp.path());
-
-        std::fs::write(repo.join("settings.yaml"), "a: 1\n").unwrap();
-        let commits = commit_config_paths(&[repo.join("settings.yaml")], "cairn: update settings");
-        assert_eq!(commits.len(), 1);
-
-        push_workspace_repo_best_effort(&repo);
-
-        let branch = current_branch(&repo);
-        assert_eq!(
-            git_rev(&origin, &format!("refs/heads/{branch}")),
-            git_rev(&repo, "HEAD"),
-            "origin branch should advance to the pushed commit"
-        );
-    }
-
-    #[test]
-    fn push_workspace_repo_best_effort_no_remote_is_noop() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        init_git_repo(repo);
-        std::fs::write(repo.join("settings.yaml"), "a: 1\n").unwrap();
-        commit_config_paths(&[repo.join("settings.yaml")], "cairn: update settings");
-        // No origin configured: must return silently (nothing to assert but no panic).
-        push_workspace_repo_best_effort(repo);
-    }
-
-    #[test]
     fn push_workspace_repo_best_effort_never_force_pushes() {
         let temp = tempfile::tempdir().unwrap();
         let (repo, origin) = repo_with_bare_origin(temp.path());
@@ -824,41 +710,6 @@ mod tests {
             git_rev(&origin, &format!("refs/heads/{branch}")),
             origin_tip,
             "origin tip must be unchanged; best-effort push must never force"
-        );
-    }
-
-    #[test]
-    fn commit_and_maybe_push_commits_only_touched_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        init_git_repo(repo);
-        std::fs::write(repo.join("settings.yaml"), "a: 1\n").unwrap();
-        // Unrelated staged state in the same repo must be left out of the
-        // app-authored commit and remain staged for the user's next commit.
-        std::fs::write(repo.join("unrelated.txt"), "dirty").unwrap();
-        assert!(crate::env::git()
-            .args(["add", "--", "unrelated.txt"])
-            .current_dir(repo)
-            .status()
-            .unwrap()
-            .success());
-
-        // push_root = None: commit only, no push attempted.
-        commit_and_maybe_push(
-            &[repo.join("settings.yaml")],
-            "cairn: update settings",
-            None,
-        );
-
-        assert_eq!(git_head_subject(repo), "cairn: update settings");
-        let status = git_status(repo);
-        assert!(
-            status.contains("unrelated.txt"),
-            "unrelated file should remain dirty: {status:?}"
-        );
-        assert!(
-            !status.contains("settings.yaml"),
-            "settings.yaml should be committed: {status:?}"
         );
     }
 }

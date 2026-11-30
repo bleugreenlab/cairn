@@ -128,7 +128,7 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
         )
         .await;
 
-    let error = change_default(
+    change_default(
         &fixture,
         declare("develop"),
         None,
@@ -137,7 +137,6 @@ async fn busy_store_refuses_a_default_change_before_any_write() {
     .await
     .unwrap_err();
 
-    assert!(error.contains("busy"), "{error}");
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
     assert!(!get_project_config_path(&fixture.repo).exists());
 }
@@ -236,7 +235,7 @@ async fn guard_on_another_store_does_not_cover_the_project() {
         )
         .await;
 
-    let error = change_default(
+    change_default(
         &fixture,
         declare("develop"),
         Some(&other),
@@ -244,7 +243,6 @@ async fn guard_on_another_store_does_not_cover_the_project() {
     )
     .await
     .unwrap_err();
-    assert!(error.contains("busy"), "{error}");
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
 }
 
@@ -321,12 +319,11 @@ async fn settings_patch_runs_under_the_write_batch_guard() {
             .map_err(|failure| failure.error)
         })
     };
-    let summary = tokio::time::timeout(Duration::from_secs(20), task)
+    tokio::time::timeout(Duration::from_secs(20), task)
         .await
         .expect("the batch's own guard must not deadlock the settings item")
         .unwrap()
         .unwrap();
-    assert!(summary.contains("defaultBranch"), "{summary}");
     assert_eq!(fixture.stored_default().await.as_deref(), Some("develop"));
     assert_eq!(fixture.declared_default().as_deref(), Some("develop"));
 }

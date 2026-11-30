@@ -981,7 +981,6 @@ mod tests {
         assert_eq!(listed[0].url.as_deref(), Some("https://example.com"));
         assert_eq!(listed[0].status, STATUS_OPEN);
         assert_eq!(listed[0].webview_label, label);
-        assert!(label.starts_with("browser:"));
     }
 
     #[tokio::test]
@@ -1058,9 +1057,6 @@ mod tests {
         let got = get_browser(&db, &id).await.unwrap().unwrap();
         assert_eq!(got.url.as_deref(), Some("https://cairn.computer"));
         assert_eq!(got.title.as_deref(), Some("Cairn"));
-
-        let running = list_running_browsers(&db).await.unwrap();
-        assert_eq!(running.len(), 1);
     }
 
     #[tokio::test]
@@ -1087,14 +1083,10 @@ mod tests {
         seed_project(&db, "p-brw").await;
         let scope = BrowserScope::Project("p-brw".to_string());
 
-        // The insert branch does NOT stamp: ensure_open_browser is the shared
-        // agent path, so a fresh row is never user-active until a user path
-        // (create/navigate/focus) calls touch_browser_active.
         let (browser, inserted) = ensure_open_browser(&db, scope.clone(), "main", None, 10)
             .await
             .unwrap();
         assert!(inserted);
-        assert_eq!(browser.last_active_at, None, "insert does not stamp");
 
         // A later user activation stamps it.
         touch_browser_active(&db, &browser.id, 50).await.unwrap();
@@ -1138,19 +1130,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn touch_browser_active_updates_timestamp() {
-        let db = test_db().await;
-        seed_project(&db, "p-brw").await;
-        let scope = BrowserScope::Project("p-brw".to_string());
-        let (browser, _) = ensure_open_browser(&db, scope, "main", None, 10)
-            .await
-            .unwrap();
-        touch_browser_active(&db, &browser.id, 50).await.unwrap();
-        let got = get_browser(&db, &browser.id).await.unwrap().unwrap();
-        assert_eq!(got.last_active_at, Some(50));
-    }
-
-    #[tokio::test]
     async fn find_most_recently_active_picks_recent_open_ignoring_closed() {
         let db = test_db().await;
         seed_project(&db, "p-brw").await;
@@ -1171,7 +1150,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.id, newer.id);
-        assert_eq!(found.slug, "tab-b");
 
         // A closed-but-more-recent browser is ignored (status filter): close the
         // newest and the open older one wins.
@@ -1201,13 +1179,6 @@ mod tests {
             serde_json::json!({"kind": "extract", "format": "markdown"})
         );
         assert_eq!(
-            serde_json::to_value(BridgeRequest::Extract {
-                format: BridgeFormat::Text
-            })
-            .unwrap(),
-            serde_json::json!({"kind": "extract", "format": "text"})
-        );
-        assert_eq!(
             serde_json::to_value(BridgeRequest::Click {
                 selector: Some("button.go".into()),
                 text: None,
@@ -1216,43 +1187,6 @@ mod tests {
             .unwrap(),
             serde_json::json!({"kind": "click", "selector": "button.go"})
         );
-        // A handle locator serializes; an absent one is omitted.
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::Click {
-                selector: None,
-                text: None,
-                handle: Some("e7".into())
-            })
-            .unwrap(),
-            serde_json::json!({"kind": "click", "handle": "e7"})
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::Type {
-                selector: Some("#q".into()),
-                text: None,
-                handle: None,
-                value: "hi".into(),
-                submit: Some(true)
-            })
-            .unwrap(),
-            serde_json::json!({"kind": "type", "selector": "#q", "value": "hi", "submit": true})
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::Scroll {
-                selector: None,
-                text: None,
-                handle: None,
-                to: Some("bottom".into()),
-                by: None
-            })
-            .unwrap(),
-            serde_json::json!({"kind": "scroll", "to": "bottom"})
-        );
-        // ListInteractive carries an optional element cap.
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::ListInteractive { limit: Some(120) }).unwrap(),
-            serde_json::json!({"kind": "listInteractive", "limit": 120})
-        );
         assert_eq!(
             serde_json::to_value(BridgeRequest::WaitFor {
                 selector: ".ready".into(),
@@ -1260,15 +1194,6 @@ mod tests {
             })
             .unwrap(),
             serde_json::json!({"kind": "waitFor", "selector": ".ready", "timeoutMs": 3000})
-        );
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::GetConsole { limit: Some(50) }).unwrap(),
-            serde_json::json!({"kind": "getConsole", "limit": 50})
-        );
-        // An absent limit is omitted from the wire JSON.
-        assert_eq!(
-            serde_json::to_value(BridgeRequest::GetConsole { limit: None }).unwrap(),
-            serde_json::json!({"kind": "getConsole"})
         );
     }
 

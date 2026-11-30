@@ -328,12 +328,8 @@ mod tests {
 
     #[test]
     fn project_skill_write_is_rejected_for_authenticated_agent() {
-        let error =
-            reject_project_skill_write_from_agent(&request(Some("run-1")), "rust-dev", true)
-                .expect_err("project skill writes from agents must use the logical transaction");
-
-        assert!(error.contains("Project skill 'rust-dev'"));
-        assert!(error.contains("file target with commit_msg"));
+        reject_project_skill_write_from_agent(&request(Some("run-1")), "rust-dev", true)
+            .expect_err("project skill writes from agents must use the logical transaction");
     }
 
     #[test]

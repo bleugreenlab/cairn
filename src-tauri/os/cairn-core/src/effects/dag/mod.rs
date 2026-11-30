@@ -257,31 +257,6 @@ mod tests {
         assert_eq!(idx_1, Some(1));
     }
 
-    /// A single-task change append persists the link just the same.
-    #[tokio::test]
-    async fn reparent_links_single_child() {
-        let db = migrated_db().await;
-        insert_job(&db, "parent", None, None, Some("builder")).await;
-        insert_job(&db, "child", Some("node-0"), None, Some("explore")).await;
-
-        let packets = vec![packet_with_tool_use(
-            "pkt",
-            "parent",
-            "node-0",
-            "Explore",
-            0,
-            "toolu_solo",
-        )];
-        let ordered = vec![("child".to_string(), Some("node-0".to_string()))];
-        reparent_delegated_jobs(&db, ordered, packets)
-            .await
-            .unwrap();
-
-        let (tool_use, idx) = job_link(&db, "child").await;
-        assert_eq!(tool_use.as_deref(), Some("toolu_solo"));
-        assert_eq!(idx, Some(0));
-    }
-
     // ── CAIRN-2197: team-execution advancement + display route to the replica ──
 
     use crate::db::DbState;

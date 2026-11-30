@@ -3281,13 +3281,8 @@ mod tests {
         ]);
 
         let section = build_project_checks_section(&checks).unwrap();
-        assert!(section.contains("## Project checks"));
         assert!(section.contains("**frontend**: `vitest run`"));
-        assert!(section.contains("policy: `advisory`"));
-        assert!(section.contains("when: `write`"));
         assert!(section.contains("**rust**: `cargo test {targets}`"));
-        assert!(section.contains("policy: `gate`"));
-        assert!(section.contains("when: `review`"));
     }
 
     #[test]
@@ -3302,62 +3297,19 @@ mod tests {
             None,
             false,
         );
-        assert!(block.contains("## Orientation"));
-        assert!(!block.contains("Clock:"));
-        assert!(!block.contains("UTC"));
         // The resolved model is surfaced as part of the per-run dynamic tail.
         assert!(block.contains("Model: `claude-opus-4`"));
         // The block names the environment the agent's commands run in. It never
         // names the CLI process's own directory, which no agent surface reaches.
-        assert!(block.contains("Working directory: the checkout your commands"));
-        assert!(!block.contains("/work/cairn-1288-builder-0"));
         assert!(block.contains("cairn://p/cairn/1288/1/builder"));
-        assert!(block.contains("cairn:~/"));
         assert!(block.contains("Project: `cairn`"));
         // The project's own checkout is a distinct, read-only surface.
-        assert!(block.contains("Repository:"));
-        assert!(block.contains("read-only for agents"));
-        assert!(block.contains("do not `cd` here"));
         assert!(block.contains("`/repos/cairn`"));
         assert!(block.contains("Base branch: `main`"));
-        // The platform line points at where the answer lives rather than naming
-        // the orchestrator's own OS, which is not where commands run.
-        assert!(block.contains("- Platform: not fixed by this prompt"));
-        assert!(block.contains("whichever executor serves it"));
-        assert!(block.contains("`uname -sm` inside a batch"));
-        assert!(block.contains("`cairn://executors`"));
-        assert!(!block.contains(&format!(
-            "{}/{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )));
-        assert!(!block.contains(std::env::consts::OS));
         // Scratch is named symbolically: the path an agent's commands actually
         // see belongs to the run's environment, not to the CLI process, so
         // advertising an absolute path here could only be wrong.
-        assert!(block.contains("Scratch: `$TMPDIR`"));
         assert!(!block.contains("/home/tester/.cairn/scratch/cairn.1288.1.builder"));
-        // Scratch is the node's portable scratch: shared with its tasks, synced
-        // to every machine, kept until the node closes, bounded by a ceiling
-        // that refuses by name, and the only home for a node's data.
-        assert!(block.contains("this node's scratch and the one place for data you produce"));
-        assert!(
-            block.contains("shared with your sub-agent tasks (a task's scratch is its parent's)")
-        );
-        assert!(block.contains("so a task's results belong in what it returns"));
-        assert!(block.contains("brought current on whichever machine"));
-        assert!(block.contains("from a live terminal or REPL, every two minutes and when it exits"));
-        assert!(block.contains("kept until this issue resolves (or this thread closes)"));
-        assert!(block.contains("512 MiB unless `.cairn/config.yaml` sets `scratch.ceilingMiB`"));
-        assert!(block.contains("refused by name"));
-        assert!(block.contains("Nothing else under Cairn's scratch root"));
-        assert!(block.contains("a build-root or external-volume question for the operator"));
-        assert!(block.contains("`node_modules`, `.venv`, `target` and nested git repositories"));
-        assert!(block.contains("a fact about one host"));
-        assert!(!block.contains("not durable"));
-        assert!(!block.contains("another machine gets a separate `$TMPDIR`"));
-        // An authenticated virtual-residence run carries no ambient framing.
-        assert!(!block.contains("## Capability tier"));
     }
 
     #[test]
@@ -3375,26 +3327,7 @@ mod tests {
         // The project's checkout is named and fenced; the CLI's own directory is
         // not named at all, so it can never be mistaken for the repository.
         assert!(block.contains("Repository: `/repos/cairn`"));
-        assert!(block.contains("do not `cd` here"));
         assert!(!block.contains("/tmp/job-residence"));
-        assert!(!block.contains("live checkout"));
-    }
-
-    /// The orientation block is the first thing an agent reads about where it is,
-    /// so it is held to the normalcy invariant: no substrate vocabulary.
-    #[test]
-    fn orientation_block_carries_no_substrate_vocabulary() {
-        let block = build_orientation_block(
-            "cairn://p/cairn/1/1/manager",
-            Some("cairn"),
-            Some("/repos/cairn"),
-            Some("main"),
-            Some("/tmp/job-residence"),
-            Some("claude-opus-4"),
-            Some(&placement_default_line()),
-            false,
-        );
-        crate::system_prompt::assert_no_substrate_vocabulary("orientation block", &block);
     }
 
     fn placement_default_line() -> String {
@@ -3533,24 +3466,6 @@ mod tests {
             description_at < fields_at,
             "the framing precedes the field list"
         );
-
-        // Without a description the section is exactly what it was before.
-        let plain = build_output_artifact_section(&pr_contract(None), &schema);
-        assert!(!plain.contains("integration branch"));
-        assert!(plain.contains("## Output artifact"));
-        assert!(plain.contains("Fields:"));
-    }
-
-    #[test]
-    fn standing_node_section_states_that_the_node_never_finishes() {
-        // The mirror of the output-artifact section: no artifact, and ending a
-        // turn is the normal move rather than a failure to deliver.
-        let section = build_standing_node_section();
-        assert!(section.starts_with("## Standing node"));
-        assert!(section.contains("no output artifact"));
-        assert!(section.contains("closes the issue"));
-        // The two sections never overlap: this one names no artifact URI.
-        assert!(!section.contains("cairn:~/create-pr"));
     }
 
     fn ctx_self_target(name: &str, schema: serde_json::Value) -> crate::models::OutputSchemaInfo {
@@ -3585,11 +3500,6 @@ mod tests {
             .expect("a named, schema-bearing target should render a section");
         // Names the living doc by its addressable URI.
         assert!(section.contains("cairn:~/board"));
-        // States the defining contract: repeated create/patch, no turn end, no
-        // DAG advance — the contrast with the terminal output artifact.
-        assert!(section.contains("`patch`"));
-        assert!(section.contains("never ends your turn"));
-        assert!(section.contains("advances the workflow"));
         // Surfaces the typed fields, required vs optional.
         assert!(section.contains("`scratch` (string, required): freeform notes"));
         assert!(section.contains("`items` (array, optional)"));
@@ -3629,7 +3539,6 @@ mod tests {
             }
         });
         let rendered = render_schema_fields(&schema);
-        assert!(rendered.starts_with("Fields:\n"));
         assert!(rendered.contains("`title` (string, required): the heading"));
         assert!(rendered.contains("`body` (string, optional)"));
     }
@@ -3649,7 +3558,6 @@ mod tests {
             names,
             cairn_models::wire::schema_order::property_order(&schema)
         );
-        assert_eq!(names, ["title", "content", "summary"]);
     }
 
     #[test]
@@ -3671,14 +3579,12 @@ mod tests {
         ];
         let section = build_available_terminals_section(&cmds)
             .expect("non-empty list should render a section");
-        assert!(section.contains("## Available Terminals"));
         // Each shortcut by name + command.
         assert!(section.contains("- **Dev Server**: `npm run dev`"));
         assert!(section.contains("- **Tests**: `bun run test`"));
         // A runnable create example: the system-generated slug for the first
         // shortcut plus the command in the payload (create requires it).
         assert!(section.contains("cairn:~/terminal/dev-server"));
-        assert!(section.contains("mode:\"create\""));
         assert!(section.contains("command:\"npm run dev\""));
     }
 

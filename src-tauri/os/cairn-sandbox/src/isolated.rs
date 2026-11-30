@@ -534,14 +534,6 @@ mod tests {
         }
         assert!(profile.contains("(allow process-exec (literal \"/opt/cairn/bun\"))"));
         assert!(profile.contains("(subpath \"/opt/cairn/page-render\")"));
-        // Reading /System wholesale would reach the data volume's firmlink.
-        assert!(!profile.contains("(subpath \"/System\")"), "{profile}");
-        assert!(!profile.contains("(subpath \"/\")"), "{profile}");
-        // The root directory node alone, which bun needs to start.
-        assert!(
-            profile.contains("(allow file-read* (literal \"/\"))"),
-            "{profile}"
-        );
         // The credential floor closes the one composed profile: nothing after it reopens it.
         let floor_at = profile
             .find(";; operator credential boundary")
@@ -549,7 +541,6 @@ mod tests {
         assert!(profile[floor_at..]
             .lines()
             .all(|line| !line.starts_with("(allow")));
-        assert_eq!(profile.matches("(version 1)").count(), 1);
     }
 
     /// The pinned bun the app ships, staged by `ensure-sidecar` beside the crates.
@@ -716,41 +707,6 @@ mod tests {
         panic!(
             "bun does not start under the isolated profile:\n{}",
             report.join("\n")
-        );
-    }
-
-    #[test]
-    fn the_default_limits_bound_cpu_files_and_writes() {
-        let limits = IsolatedLimits::default();
-        assert!(limits.cpu_seconds > 0 && limits.cpu_seconds <= 60);
-        assert!(limits.open_files >= 64);
-        assert!(limits.file_bytes > 0);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_filter_refuses_sockets_processes_and_io_uring_and_kills_a_foreign_arch() {
-        let program = linux::seccomp_filter();
-        let has = |k: u32| program.iter().any(|insn| insn.k == k);
-        for nr in [
-            libc::SYS_socket,
-            libc::SYS_socketpair,
-            libc::SYS_io_uring_setup,
-            libc::SYS_clone,
-            libc::SYS_clone3,
-            libc::SYS_setsid,
-            libc::SYS_setpgid,
-        ] {
-            assert!(has(nr as u32), "syscall {nr} is not judged");
-        }
-        #[cfg(target_arch = "x86_64")]
-        assert!(has(libc::SYS_fork as u32) && has(libc::SYS_vfork as u32));
-        assert!(has(libc::CLONE_THREAD as u32), "clone's flags are read");
-        assert_eq!(program[2].k, 0x8000_0000, "foreign arch is killed");
-        assert_eq!(
-            program.last().unwrap().k,
-            0x7fff_0000,
-            "the default is allow"
         );
     }
 

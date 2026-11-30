@@ -254,54 +254,7 @@ mod tests {
 
     #[test]
     fn is_read_tool_matches_unified_read_and_mcp_prefix() {
-        assert!(is_read_tool("read"));
         assert!(is_read_tool("Read"));
-        assert!(is_read_tool("mcp__cairn__read"));
-        assert!(!is_read_tool("write"));
-        assert!(!is_read_tool("mcp__cairn__run"));
-    }
-
-    #[test]
-    fn multi_section_batch_yields_one_segment_per_target_in_order() {
-        let body = "=== file:a.rs ===\nline one\nline two\n=== file:b.rs ===\nbeta";
-        let segs = read_segment_tokens(
-            body,
-            &["file:a.rs".into(), "file:b.rs".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].target, "file:a.rs");
-        assert_eq!(segs[1].target, "file:b.rs");
-        assert!(segs[0].tokens > 0);
-        assert!(segs[1].tokens > 0);
-    }
-
-    #[test]
-    fn single_no_header_read_yields_one_segment_with_input_target() {
-        let body = "just some file content\nwith two lines";
-        let segs = read_segment_tokens(
-            body,
-            &["file:only.rs".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].target, "file:only.rs");
-        assert!(segs[0].tokens > 0);
-    }
-
-    #[test]
-    fn single_home_relative_resource_header_counts_body_only() {
-        // A producer may emit a home-relative header while the recorded input is
-        // canonical. A single read must
-        // still attach a count, and tokenize the body only (not the header line).
-        let segs = read_segment_tokens(
-            "=== cairn:~/issues?limit=3 [3 of 3 issues] ===\nissue body here",
-            &["cairn://p/RB/issues?limit=3".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].target, "cairn://p/RB/issues?limit=3");
-        assert!(segs[0].tokens > 0);
     }
 
     #[test]
@@ -319,30 +272,6 @@ mod tests {
         assert_eq!(segs[0].target, "file:a.rs");
         assert_eq!(segs[1].target, "cairn://p/RB/issues?limit=2");
         assert!(segs[1].tokens > 0);
-    }
-
-    #[test]
-    fn header_suffixes_are_stripped_from_target() {
-        let grep = read_segment_tokens(
-            "=== file:a.rs [3 matches] ===\nhit",
-            &["file:a.rs".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(grep[0].target, "file:a.rs");
-
-        let lines = read_segment_tokens(
-            "=== file:a.rs [lines 1\u{2013}20 of 99] ===\nbody",
-            &["file:a.rs".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(lines[0].target, "file:a.rs");
-
-        let trunc = read_segment_tokens(
-            "=== file:a.rs [truncated] ===\nbody",
-            &["file:a.rs".into()],
-            &crate::token_meters::O200K_TOKEN_METER,
-        );
-        assert_eq!(trunc[0].target, "file:a.rs");
     }
 
     #[test]

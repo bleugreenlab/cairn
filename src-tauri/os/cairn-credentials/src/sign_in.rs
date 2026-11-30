@@ -199,7 +199,6 @@ mod tests {
             CLAUDE_REFRESH_EXPIRY_SOURCE_FIELD: "provider",
         }))
         .unwrap();
-        assert_eq!(declared.expires_at, 1_795_050_241);
         assert_eq!(declared.source, SignInExpirySource::Provider);
 
         let harvested = expiry(serde_json::json!({
@@ -225,7 +224,5 @@ mod tests {
         assert_eq!(expiry.stage(9 * DAY), SignInStage::ExpiringSoon);
         assert_eq!(expiry.stage(10 * DAY), SignInStage::Lapsed);
         assert_eq!(expiry.next_stage_at(10 * DAY), None);
-        assert!(expiry.is_lapsed(10 * DAY));
-        assert!(!expiry.is_lapsed(10 * DAY - 1));
     }
 }

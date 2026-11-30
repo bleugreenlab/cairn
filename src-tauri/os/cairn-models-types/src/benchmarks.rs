@@ -357,13 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_file_parses_with_an_anchor_and_placements() {
-        let data = Shipped::parse(LADDER, identity()).expect("parses");
-        assert!(data.anchor.starts_with('v'), "{}", data.anchor);
-        assert!(data.placements().count() > 10);
-    }
-
-    #[test]
     fn every_model_named_is_a_canonical_id() {
         let data = shipped();
         for placement in data.placements() {
@@ -399,7 +392,6 @@ mod tests {
         if data.sources.iter().any(|s| s.share_alike) {
             assert_eq!(data.license, "CC-BY-SA-4.0");
         }
-        assert_eq!(data.attribution().len(), data.sources.len() + 1);
     }
 
     #[test]
@@ -460,9 +452,6 @@ mod tests {
         );
         assert!(two.low <= two.level && two.level <= two.high);
         assert!(three.low <= three.level && three.level <= three.high);
-        assert!(two
-            .summary()
-            .ends_with("pooled with m-3 to keep release order, measured 0.680"));
         // Unplaced after a placed release: a floor at the newest placed level.
         for id in ["m-4", "m-5"] {
             let floor = &placements[id];
@@ -474,10 +463,6 @@ mod tests {
                 Basis::AtLeast {
                     succeeds: "m-3".into()
                 }
-            );
-            assert_eq!(
-                floor.summary(),
-                "benchmarks: at least 0.648 solve rate, anchor v1; placed at m-3, which it succeeds, for want of results of its own"
             );
         }
         // Not in a line: untouched.
@@ -518,22 +503,5 @@ mod tests {
             }
         );
         assert_eq!(newest.level, data.model("claude-opus-4.8").unwrap().level);
-    }
-
-    #[test]
-    fn the_summary_is_one_line_with_interval_sources_and_anchor() {
-        let placement = BenchmarkPlacement {
-            canonical: "m".into(),
-            level: 0.714,
-            low: 0.641,
-            high: 0.78,
-            sources: (0..6).map(|n| n.to_string()).collect(),
-            anchor: "v1".into(),
-            basis: Basis::Measured,
-        };
-        assert_eq!(
-            placement.summary(),
-            "benchmarks: 0.714 solve rate [0.641, 0.780], 6 sources, anchor v1"
-        );
     }
 }

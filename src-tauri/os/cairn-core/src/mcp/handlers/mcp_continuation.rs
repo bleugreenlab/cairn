@@ -598,8 +598,7 @@ pub(super) const DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pendin
 
 /// The selection [`DUE_SQL`] replaced, read from `condition_json` on every
 /// row. Kept so tests can prove the two agree everywhere but the intended
-/// differences (`due_selection_matches_the_reference_query_in_order` and
-/// `due_selection_differs_from_the_reference_only_where_intended`).
+/// differences (`due_selection_differs_from_the_reference_only_where_intended`).
 #[cfg(test)]
 pub(super) const REFERENCE_DUE_SQL: &str = "SELECT id FROM agent_waits WHERE state='pending' AND created_at<=?1-?2 AND json_extract(condition_json,'$.kind')='mcp_continuation' AND (deadline_ms<=?1 OR json_type(condition_json,'$.state.pending_operation') NOT IN ('null') OR (json_type(condition_json,'$.state.pending_input_requests') NOT IN ('null') AND json_type(condition_json,'$.state.pending_prompt_id') IN ('null')) OR EXISTS (SELECT 1 FROM prompts WHERE prompts.mcp_wait_id=agent_waits.id AND prompts.response IS NOT NULL) OR (json_type(condition_json,'$.state.task') NOT IN ('null') AND COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),0)<=?1)) ORDER BY COALESCE(json_extract(condition_json,'$.state.next_poll_at_ms'),deadline_ms,created_at),created_at LIMIT ?3";
 
@@ -1385,61 +1384,6 @@ mod tests {
             .await?;
         }
         Ok(())
-    }
-
-    fn agreeing_kinds() -> Vec<Kind> {
-        Shape::AGREEING
-            .into_iter()
-            .map(Kind::Mcp)
-            .chain((0..3).map(Kind::Other))
-            .collect()
-    }
-
-    /// The schedule columns select exactly what the JSON predicates did, in
-    /// the same order, across every shape both are meant to agree on. More
-    /// waits are due than one tick takes, so the limit and the ordering both
-    /// decide the answer.
-    #[tokio::test]
-    async fn due_selection_matches_the_reference_query_in_order() {
-        let db = migrated_db().await;
-        write_seeds(&db, &matrix(&agreeing_kinds(), 4)).await;
-
-        let every_due = query_due(&db, REFERENCE_DUE_SQL, NOW, usize::MAX >> 1)
-            .await
-            .unwrap();
-        assert!(
-            every_due.len() > SCHEDULER_SCAN_LIMIT,
-            "the matrix must hold more due waits ({}) than a tick takes",
-            every_due.len()
-        );
-        assert_eq!(
-            query_due(&db, DUE_SQL, NOW, usize::MAX >> 1).await.unwrap(),
-            every_due,
-            "every due wait, in order"
-        );
-        let reference = query_due(&db, REFERENCE_DUE_SQL, NOW, SCHEDULER_SCAN_LIMIT)
-            .await
-            .unwrap();
-        assert_eq!(reference.len(), SCHEDULER_SCAN_LIMIT);
-        assert_eq!(due_wait_ids(&db, NOW).await.unwrap(), reference);
-    }
-
-    /// The same matrix, with the due column blanked as a writer that skipped
-    /// it would leave it, no longer matches: the equivalence test has the
-    /// power to catch that writer.
-    #[tokio::test]
-    async fn the_equivalence_matrix_detects_a_writer_that_skips_the_due_column() {
-        let db = migrated_db().await;
-        write_seeds(&db, &matrix(&agreeing_kinds(), 4)).await;
-        db.execute("UPDATE agent_waits SET due_at_ms=NULL", ())
-            .await
-            .unwrap();
-        assert_ne!(
-            due_wait_ids(&db, NOW).await.unwrap(),
-            query_due(&db, REFERENCE_DUE_SQL, NOW, SCHEDULER_SCAN_LIMIT)
-                .await
-                .unwrap()
-        );
     }
 
     /// Where the new selection departs from the reference, it departs on

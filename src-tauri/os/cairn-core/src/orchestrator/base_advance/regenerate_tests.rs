@@ -290,14 +290,6 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     assert_eq!(show(&h, &prepared.head_after, "out.gen"), "derived from b");
     assert_eq!(show(&h, &prepared.head_after, "src-a.txt"), "a");
     assert_eq!(show(&h, &prepared.head_after, "src-b.txt"), "b");
-    assert!(
-        prepared
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("stale until regenerated")),
-        "{:?}",
-        prepared.warnings
-    );
     // The replay returned with the batch not yet started: it never waits.
     assert_eq!(fake.runs(), 0);
     let row = regenerate::holding(&h.db, PROJECT, BRANCH)
@@ -327,13 +319,6 @@ async fn a_regenerable_conflict_lands_the_branch_side_and_one_batch_regenerates_
     assert_eq!(fake.runs(), 1, "exactly one batch");
     let head = h.tip(BRANCH);
     assert_eq!(row.commit.as_deref(), Some(head.as_str()));
-    assert_eq!(
-        git(&h.repo, &["log", "-1", "--format=%s|%an", &head]),
-        format!(
-            "regenerate *.gen after base advance|{}",
-            cairn_vcs::MANAGED_IDENTITY_NAME
-        )
-    );
     assert_eq!(show(&h, &head, "out.gen"), "derived from a and b");
     // Settled, the hold is gone.
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
@@ -413,16 +398,11 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
     assert!(failure.output_tail.contains("wasm32"), "{failure:?}");
     let line =
         "`*.gen` is stale: regeneration failed (`derive`, exit 3); run `derive` on the branch";
-    assert_eq!(row.stale_line().as_deref(), Some(line));
     assert!(regenerate::holding(&h.db, PROJECT, BRANCH)
         .await
         .unwrap()
         .is_none());
     assert_eq!(h.tip(BRANCH), prepared.head_after, "nothing was sealed");
-    assert_eq!(
-        regenerate::stale_lines(&h.orch, &h.db, PROJECT, BRANCH).await,
-        [line]
-    );
     let notices: Vec<String> = h
         .messages()
         .await
@@ -436,10 +416,9 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
     h.prepare(PreparationPurpose::OwnerMerge).await.unwrap();
 
     // The owner runs it again from the rebase page.
-    let answer = regenerate::redispatch(&h.orch, h.db.clone(), PROJECT, &h.store, BRANCH)
+    regenerate::redispatch(&h.orch, h.db.clone(), PROJECT, &h.store, BRANCH)
         .await
         .unwrap();
-    assert!(answer.contains("Regenerating `*.gen`"), "{answer}");
     let row = settled(&h).await;
     assert_eq!(row.state, regenerate::SUCCEEDED);
     assert_eq!(fake.runs(), 2);

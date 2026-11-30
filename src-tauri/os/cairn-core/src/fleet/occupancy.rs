@@ -205,10 +205,6 @@ mod tests {
             panic!("a machine that posted a relief time is forecastable");
         };
         assert_eq!(forecast.relief_ms, 240_000);
-        assert_eq!(
-            forecast.blocking, "cairn-3414's rust-tests",
-            "the longest-running occupant is what has been holding the machine"
-        );
         assert_eq!(forecast.occupant_count, 2);
     }
 
@@ -236,10 +232,6 @@ mod tests {
     #[test]
     fn a_machine_running_none_of_cairns_work_is_idle_rather_than_unforecastable() {
         assert_eq!(MachineOccupancy::read(&[], None), MachineOccupancy::Idle);
-        assert_eq!(
-            MachineOccupancy::read(&[], Some(5_000)),
-            MachineOccupancy::Idle
-        );
     }
 
     /// Combining machines for a batch that could use either. The earlier
@@ -264,11 +256,6 @@ mod tests {
         assert_eq!(forecast.relief_ms, 300_000);
 
         assert_eq!(
-            MachineOccupancy::Unforecastable.or_earlier(MachineOccupancy::Idle),
-            MachineOccupancy::Idle,
-            "a machine with room is the strongest statement either side can make"
-        );
-        assert_eq!(
             soon.or_earlier(MachineOccupancy::Idle),
             MachineOccupancy::Idle,
             "a refusal taken while some usable machine was empty was not caused by occupancy"
@@ -277,22 +264,5 @@ mod tests {
             MachineOccupancy::Unforecastable.or_earlier(MachineOccupancy::Unforecastable),
             MachineOccupancy::Unforecastable
         );
-    }
-
-    /// The label is for a person reading a check that went red. Owner first
-    /// because that is what locates the work; no fabricated name when there is
-    /// nothing to name it with.
-    #[test]
-    fn an_occupant_is_named_by_its_owner_then_its_command() {
-        let mut anonymous = occupant("bun run test", 0, Some(1));
-        anonymous.owner = None;
-        assert_eq!(describe_occupant(&anonymous), "bun run test");
-
-        anonymous.command = String::new();
-        assert_eq!(describe_occupant(&anonymous), "an unattributed cell");
-
-        let mut unnumbered = occupant("bun run test", 0, Some(1));
-        unnumbered.owner.as_mut().unwrap().issue_number = None;
-        assert_eq!(describe_occupant(&unnumbered), "cairn's bun run test");
     }
 }

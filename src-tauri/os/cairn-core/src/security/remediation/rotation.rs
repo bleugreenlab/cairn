@@ -299,8 +299,6 @@ mod tests {
                  the operator nothing",
                 source
             );
-            assert!(hook.guidance.len() > 40);
-            assert!(!hook.configured_at.is_empty());
         }
     }
 

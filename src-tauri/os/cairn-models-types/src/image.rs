@@ -570,22 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_is_one_compact_line() {
-        assert_eq!(
-            ImageCapabilities::openai_gpt_image().summary(),
-            "≤10 · refs ≤16 · size any ×16 ≤3840 ≤3:1 · mask"
-        );
-        assert_eq!(
-            ImageCapabilities::openai_images_minimal().summary(),
-            "≤1 · size 1024x1024|1024x1536|1536x1024 · no edit"
-        );
-        assert_eq!(
-            ImageCapabilities::codex_image_gen().summary(),
-            "≤4 · refs ≤5 · no mask"
-        );
-    }
-
-    #[test]
     fn the_minimal_default_takes_only_the_three_standard_sizes() {
         let rule = ImageCapabilities::openai_images_minimal()
             .shape

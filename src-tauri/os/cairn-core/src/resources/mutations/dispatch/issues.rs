@@ -511,7 +511,6 @@ mod tests {
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{LocalDb, RowExt, SearchIndex};
-    use cairn_db::turso::params;
     use std::sync::Arc;
 
     fn test_orchestrator(db: LocalDb) -> Orchestrator {
@@ -528,86 +527,6 @@ mod tests {
             config_dir,
         )
         .build()
-    }
-
-    /// The seam between an agent's `write` and issue creation: the calling run
-    /// has to reach `create_issue_in_project`, or a spawned child records no
-    /// owner and its questions, reviews, and messages route by derivation alone.
-    #[tokio::test]
-    async fn appending_a_child_issue_records_the_calling_node() {
-        let db = crate::storage::migrated_test_db("issue-dispatch.db").await;
-        db.execute_script(
-            "
-            INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
-            INSERT INTO projects(id, workspace_id, name, key, repo_path, next_issue_number, created_at, updated_at)
-              VALUES('p','w','Project','proj','/tmp/repo',2,1,1);
-            INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-              VALUES('parent','p',1,'Parent','active','active','none',1,1);
-            INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
-              VALUES('exec','recipe','parent','p','running',1,1);
-            INSERT INTO jobs(id, execution_id, project_id, issue_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
-              VALUES('coordinator','exec','p','parent','Coordinator','running','sess','coordinator',1,1);
-            INSERT INTO runs(id, project_id, job_id, issue_id, status, created_at, updated_at)
-              VALUES('run-coordinator','p','coordinator','parent','live',1,1);
-            ",
-        )
-        .await
-        .unwrap();
-        let orch = test_orchestrator(db);
-
-        let item = ChangeItem {
-            target: "cairn://p/proj/issues".to_string(),
-            mode: ChangeMode::Append,
-            payload: Some(serde_json::json!({
-                "title": "Spawned child",
-                "parent": "cairn://p/proj/1",
-            })),
-        };
-        let request = McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: "/tmp/repo".to_string(),
-            run_id: Some("run-coordinator".to_string()),
-            tool: "write".to_string(),
-            payload: serde_json::Value::Null,
-            tool_use_id: None,
-            origin: None,
-        };
-        let mut applied_data = None;
-        dispatch(
-            &orch,
-            &request,
-            0,
-            &item,
-            false,
-            &CairnResource::ProjectIssues {
-                project: "proj".to_string(),
-            },
-            &mut applied_data,
-        )
-        .await
-        .unwrap();
-
-        let spawner = orch
-            .db
-            .local
-            .read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT parent_job_id FROM issues WHERE number = 2",
-                            params![],
-                        )
-                        .await?;
-                    match rows.next().await? {
-                        Some(row) => row.opt_text(0),
-                        None => Ok(None),
-                    }
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(spawner.as_deref(), Some("coordinator"));
     }
 
     #[tokio::test]

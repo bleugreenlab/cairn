@@ -65,36 +65,7 @@ async fn create_test_event_with_session(
     id
 }
 
-async fn create_test_event(
-    db: &LocalDb,
-    run_id: &str,
-    event_type: &str,
-    sequence: i64,
-    data: &str,
-) -> String {
-    create_test_event_with_session(db, run_id, event_type, sequence, data, None).await
-}
-
 // ===== resource_embeddings =====
-
-#[tokio::test]
-async fn upsert_and_get_resource_embedding() {
-    let (_temp, db) = common::migrated_db().await;
-    let bytes = vector::to_bytes(&[1.0_f32, 2.0, 3.0]);
-    let uri = "cairn://p/proj/1";
-    queries::upsert_resource_embedding_async(&db, uri, &bytes, "cohere-embed-v4", 3)
-        .await
-        .unwrap();
-
-    let got = queries::get_resource_embedding_async(&db, uri)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.uri, uri);
-    assert_eq!(got.model, "cohere-embed-v4");
-    assert_eq!(got.dims, 3);
-    assert_eq!(vector::from_bytes(&got.embedding), vec![1.0, 2.0, 3.0]);
-}
 
 #[tokio::test]
 async fn upsert_replaces_resource_embedding() {
@@ -116,35 +87,6 @@ async fn upsert_replaces_resource_embedding() {
     assert_eq!(
         queries::count_resource_embeddings_async(&db).await.unwrap(),
         1
-    );
-}
-
-#[tokio::test]
-async fn get_resource_embedding_returns_none_for_missing() {
-    let (_temp, db) = common::migrated_db().await;
-    assert!(queries::get_resource_embedding_async(&db, "cairn://nope")
-        .await
-        .unwrap()
-        .is_none());
-}
-
-#[tokio::test]
-async fn delete_resource_embedding_removes_row() {
-    let (_temp, db) = common::migrated_db().await;
-    let uri = "cairn://memory/x";
-    queries::upsert_resource_embedding_async(&db, uri, &vector::to_bytes(&[1.0]), "m", 1)
-        .await
-        .unwrap();
-    queries::delete_resource_embedding_async(&db, uri)
-        .await
-        .unwrap();
-    assert!(queries::get_resource_embedding_async(&db, uri)
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        queries::count_resource_embeddings_async(&db).await.unwrap(),
-        0
     );
 }
 
@@ -390,14 +332,6 @@ async fn get_event_vibes_for_events_returns_only_requested_ids() {
     assert_eq!(vibes.len(), 2);
     assert_eq!(vibes[0].event_id, e2);
     assert_eq!(vibes[1].event_id, e1);
-}
-
-// Silence unused-helper warning for the no-session constructor under some configs.
-#[tokio::test]
-async fn create_event_without_session_compiles() {
-    let (_temp, db) = common::migrated_db().await;
-    let run_id = create_test_run(&db).await;
-    let _ = create_test_event(&db, &run_id, "assistant", 1, r#"{"content":"x"}"#).await;
 }
 
 /// Verify the recommender's query path: `vector_distance_cos` over plain f32

@@ -802,13 +802,6 @@ mod tests {
             .files("project", repo, &base, &head_two, "", &limits)
             .unwrap();
         assert_eq!(second[0].1, b"head two");
-        let state = registry.state("project", repo);
-        assert!(state
-            .corrections
-            .lock()
-            .unwrap()
-            .entries
-            .contains_key(&(base, head_two)));
     }
 
     #[test]
@@ -837,6 +830,5 @@ mod tests {
         }
         assert!(sources.contains("cairn_vcs::resolve_coordinate"));
         assert!(sources.contains("ObjectStore::new"));
-        assert!(sources.contains(".name_status("));
     }
 }

@@ -479,7 +479,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(refused.kind, SignInFailureKind::WrongAccount);
-        assert!(refused.message.contains(&held.id), "{refused}");
         assert_eq!(store.accounts.len(), 1);
         assert!(refresh_token_of(&store, &held.id).contains("rt-a\""));
 

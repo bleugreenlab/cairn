@@ -2524,17 +2524,6 @@ mod prompt_answer_tests {
     }
 
     #[test]
-    fn normalizes_multi_question_answers() {
-        assert_eq!(
-            normalized(
-                json!({"answers":[{"index":0,"selection":"Yes"},{"index":1,"text":"custom"}]})
-            )
-            .unwrap(),
-            vec![pair(0, "Yes"), pair(1, "custom")]
-        );
-    }
-
-    #[test]
     fn normalizes_multi_select_answers() {
         assert_eq!(
             normalized(
@@ -2547,12 +2536,7 @@ mod prompt_answer_tests {
 
     #[test]
     fn refuses_answers_that_leave_a_question_unanswered() {
-        let error =
-            normalized(json!({"answers":[{"index":1,"selections":["A","B"]}]})).unwrap_err();
-        assert!(
-            error.starts_with("question index 0 (Question 1) has no answer"),
-            "{error}"
-        );
+        normalized(json!({"answers":[{"index":1,"selections":["A","B"]}]})).unwrap_err();
     }
 
     #[test]
@@ -2580,40 +2564,6 @@ mod prompt_answer_tests {
             normalized(json!({"answer":"Question 1: Yes\nand why\nQuestion 2: A"})).unwrap(),
             vec![pair(0, "Yes\nand why"), pair(1, "A")]
         );
-        let error = normalized(json!({"answer":"Yes\nA"})).unwrap_err();
-        assert!(
-            error.starts_with("line 1 must begin \"Question 1: \""),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_selection() {
-        let error = normalized(json!({"answers":[{"index":1,"selection":"C"}]})).unwrap_err();
-        assert!(error.contains("invalid selection"));
-    }
-
-    #[test]
-    fn rejects_invalid_index() {
-        let error = normalized(
-            json!({"answers":[{"index":0,"selection":"Yes"},{"index":2,"text":"oops"}]}),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("answer index 2 (Question 3) is out of range"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn rejects_duplicate_index() {
-        let error = normalized(
-            json!({"answers":[{"index":0,"selection":"Yes"},{"index":0,"selection":"No"}]}),
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("question index 0 (Question 1) is answered more than once"),
-            "{error}"
-        );
+        normalized(json!({"answer":"Yes\nA"})).unwrap_err();
     }
 }

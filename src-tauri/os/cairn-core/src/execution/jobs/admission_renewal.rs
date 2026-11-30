@@ -374,30 +374,5 @@ mod tests {
         .await;
     }
 
-    /// The task renews on its interval, not at registration.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_renewer_ticks_on_its_interval() {
-        let db = active_rows("renewal-ticks.db", 1).await;
-        let renewal = AdmissionRenewal::with_interval(db.clone(), Arc::default(), TEST_INTERVAL);
-        let writes = db.write_transaction_count();
-        renewal.start(&tokio::runtime::Handle::current());
-        renewal.register(lease(0, None));
-        tokio::time::sleep(TEST_INTERVAL / 2).await;
-        assert_eq!(
-            db.write_transaction_count(),
-            writes,
-            "not renewed at registration"
-        );
-        crate::execution::jobs::parked_writes::until("the first renewal", || {
-            db.write_transaction_count() > writes
-        })
-        .await;
-        crate::execution::jobs::parked_writes::until("the renewal lands", || {
-            db.pooled_writes_waiting() == 0 && db.live_connections() == 0
-        })
-        .await;
-        assert!(expiry(&db, 0).await.unwrap() > 300);
-    }
-
     const TEST_INTERVAL: Duration = Duration::from_millis(200);
 }

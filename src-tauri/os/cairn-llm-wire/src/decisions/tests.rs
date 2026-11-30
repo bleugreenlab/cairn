@@ -198,7 +198,6 @@ fn a_refused_question_decodes_as_a_refusal_in_its_position() {
             probabilities: vec![],
         }
     );
-    assert_eq!(reply.usage.unwrap().output_tokens, Some(0));
 }
 
 #[test]

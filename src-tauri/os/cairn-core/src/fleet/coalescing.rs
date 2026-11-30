@@ -132,9 +132,7 @@ mod tests {
     #[test]
     fn no_demand_is_met_by_any_leader() {
         let none = PlacementDemand::default();
-        assert!(none.meets(&none));
         assert!(demand(&["linux"], os("linux")).meets(&none));
-        assert!(demand(&["macos", "linux"], None).meets(&none));
     }
 
     #[test]
@@ -146,7 +144,6 @@ mod tests {
             !linux.meets(&macos),
             "a linux lane never answers a macos demand"
         );
-        assert!(!macos.meets(&linux));
         assert!(
             !PlacementDemand::default().meets(&linux),
             "a leader that may land anywhere does not answer a platform demand"

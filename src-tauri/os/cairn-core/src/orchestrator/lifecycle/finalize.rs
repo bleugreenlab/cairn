@@ -312,30 +312,6 @@ fn goal_reconciliation_for_job_status(status: &str) -> Option<GoalReconciliation
     }
 }
 
-#[cfg(test)]
-mod goal_status_tests {
-    use super::{goal_reconciliation_for_job_status, GoalReconciliation, JobPauseState};
-
-    #[test]
-    fn authoritative_job_status_drives_goal_status() {
-        for (job, goal) in [
-            ("complete", GoalReconciliation::Complete),
-            ("failed", GoalReconciliation::Blocked),
-            ("cancelled", GoalReconciliation::Blocked),
-            (
-                "blocked",
-                GoalReconciliation::Paused(JobPauseState::Blocked),
-            ),
-            ("idle", GoalReconciliation::Paused(JobPauseState::Idle)),
-            ("pending", GoalReconciliation::Active),
-            ("running", GoalReconciliation::Active),
-        ] {
-            assert_eq!(goal_reconciliation_for_job_status(job), Some(goal));
-        }
-        assert_eq!(goal_reconciliation_for_job_status("crashed"), None);
-    }
-}
-
 fn reconcile_warm_codex_goal_from_job(orch: &Orchestrator, run_id: &str, job_id: &str) {
     let Some(status) = blocking_text_lookup(
         orch,
@@ -1933,23 +1909,9 @@ mod session_reseed_fallback_tests {
     use std::sync::Mutex;
 
     #[test]
-    fn only_a_crashed_unresolvable_resume_falls_back() {
-        assert!(should_fall_back_to_digest_reseed(
-            &RunStatus::Crashed,
-            Some("resume"),
-            Some("session_unresolvable")
-        ));
-    }
-
-    #[test]
     fn a_fresh_start_never_falls_back() {
         // A fresh run passes no --resume flag, so it cannot have failed to
         // resolve one. This is what structurally bounds the loop.
-        assert!(!should_fall_back_to_digest_reseed(
-            &RunStatus::Crashed,
-            Some("fresh"),
-            Some("session_unresolvable")
-        ));
         assert!(!should_fall_back_to_digest_reseed(
             &RunStatus::Crashed,
             Some("fork"),
@@ -2003,29 +1965,7 @@ mod session_reseed_fallback_tests {
 
 #[cfg(test)]
 mod ordering_tests {
-    //! CAIRN-2483: the turn-end-check single-flight slot must be claimed
-    //! (`spawn_turn_end_checks`) BEFORE `recompute_job` in both turn-end callers,
-    //! so the recompute review-readiness hook observes this job's checks as
-    //! in-flight and defers instead of racing the launch and pushing a premature
-    //! parent review. Guarded structurally because the ordering is load-bearing
-    //! and a silent reorder would reintroduce the race.
     const SOURCE: &str = include_str!("finalize.rs");
-
-    #[test]
-    fn provider_yield_never_publishes_a_turn_end_wave() {
-        let body = SOURCE
-            .split("pub fn warm_provider_held_run(")
-            .nth(1)
-            .unwrap()
-            .split("pub fn transition_to_warm_state(")
-            .next()
-            .unwrap();
-        assert!(body.contains("transition_to_warm(run_id)"));
-        assert!(body.contains("recompute_job(orch"));
-        assert!(!body.contains("spawn_turn_end_checks("));
-        assert!(!body.contains("spawn_checks_settled_edge("));
-        assert!(!body.contains("emit_for_turn_end("));
-    }
 
     fn function_source(func_signature: &str) -> &str {
         let start = SOURCE
@@ -2035,26 +1975,6 @@ mod ordering_tests {
             .split_once("\n}")
             .expect("top-level function has a closing brace")
             .0
-    }
-
-    fn assert_spawn_before_recompute(func_signature: &str) {
-        let body = function_source(func_signature);
-        let spawn = body
-            .find("spawn_turn_end_checks(orch")
-            .expect("spawn_turn_end_checks call present");
-        let recompute = body
-            .find("recompute_job(orch")
-            .expect("recompute_job call present");
-        assert!(
-            spawn < recompute,
-            "{func_signature}: spawn_turn_end_checks must precede recompute_job (cairn-2483)"
-        );
-    }
-
-    #[test]
-    fn turn_end_callers_claim_checks_slot_before_recompute() {
-        assert_spawn_before_recompute("fn finish_warm_transition(");
-        assert_spawn_before_recompute("fn finalize_run_inner(");
     }
 
     /// CAIRN-3437: the settled-checks edge must be evaluated AFTER

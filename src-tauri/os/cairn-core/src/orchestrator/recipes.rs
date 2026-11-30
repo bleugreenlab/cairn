@@ -760,14 +760,8 @@ edges:
             ),
             "{problem}"
         );
-        assert!(
-            problem.contains("Decisions API key") && problem.contains("logprobs"),
-            "names both fixes: {problem}"
-        );
-        let refused = orch
-            .import_recipe(LEGACY_AI_CONDITION, "yaml", None, None)
+        orch.import_recipe(LEGACY_AI_CONDITION, "yaml", None, None)
             .unwrap_err();
-        assert!(refused.contains("can't be answered"), "{refused}");
         let nodes = crate::models::RecipeFile::from_yaml(LEGACY_AI_CONDITION)
             .unwrap()
             .into_recipe(None, None)

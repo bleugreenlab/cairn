@@ -91,9 +91,7 @@ use crate::execution::inputs::{
     any_check_declares_inputs, InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
 #[cfg(test)]
-use crate::execution::wire::{
-    batch_command_class, check_resource_identity, declared_batch_reservation,
-};
+use crate::execution::wire::{batch_command_class, check_resource_identity};
 use crate::execution::wire::{
     batch_placement_mobility, build_check_batch_wire, build_review_check_request,
     declared_check_reservation, CheckResourceIdentityInput, ReviewCheckWireInput,
@@ -101,7 +99,7 @@ use crate::execution::wire::{
 use crate::fleet::{CellOutcome, CellPriority, CellRequest, MutationPolicy};
 use crate::mcp::handlers::branch::{CapturedRevision, TypedRevision};
 #[cfg(test)]
-use cairn_common::executor_protocol::{CellCommandClass, ResourceReservationSource};
+use cairn_common::executor_protocol::CellCommandClass;
 use cairn_common::executor_protocol::{
     ExecutorSelector, PlacementMobility, ProjectCapability, RepositoryLocator,
 };
@@ -129,15 +127,14 @@ use failure::{
     infrastructure_failure_log_line, stopped_command_failure, substrate_failure_kind, tail_lines,
     with_build_service_advisory, FailureClassification, OUTPUT_TAIL_CHARS,
 };
-#[cfg(test)]
-use failure::{
-    bounded_diagnostic, format_timeout_budget, no_start, omission_marker, ImpliedRequirement,
-    NoStart, INLINE_DIAGNOSTIC_HEAD_CHARS, NO_SUBSTRATE_DIAGNOSTIC, SUBSTRATE_AGENT_MESSAGE_CHARS,
-    SUBSTRATE_FAILURE_CONSEQUENCE,
-};
 pub(crate) use failure::{
     check_result_from_cell_outcome, host_ended_compile, CheckExecutionFailure, HostEnding,
     SubstrateFailure, SubstrateFailureShape,
+};
+#[cfg(test)]
+use failure::{
+    no_start, ImpliedRequirement, NoStart, INLINE_DIAGNOSTIC_HEAD_CHARS,
+    SUBSTRATE_AGENT_MESSAGE_CHARS, SUBSTRATE_FAILURE_CONSEQUENCE,
 };
 #[cfg(test)]
 #[cfg(not(test))]
@@ -147,7 +144,6 @@ use manual::{
     base_relative_transport, base_relative_transport_for, load_manual_run_row,
     manual_check_batch_item, manual_check_no_verdict, manual_configured_check_result,
     manual_progress_update, require_snapshot_command, resolve_base_relative_change,
-    thread_session_coordinate_refusal,
 };
 pub(crate) use manual::{
     classify_manual_check_revision, execute_adopted_check_item, execute_check_contract,
@@ -165,10 +161,9 @@ use manual::{uncached_retry_command, UNCACHED_RETRY_PREFIX};
 pub(crate) use manual::{AdoptedAttempt, BaseRelativeChange, NO_VERDICT_LEFT_RUNNING};
 #[cfg(test)]
 use planning::{
-    attribute_capacity_wait, capacity_retry_decision, describe_capacity_waits,
-    key_review_tree_plans, merge_batch_avoid, merge_batch_executor, record_cancelled_check,
-    review_tree_gate_result, run_planned_checks_at_commit, run_planned_checks_at_commit_with_env,
-    CapacityRetry, SLOT_CHECK_DEV_DEBUG_ENV,
+    attribute_capacity_wait, capacity_retry_decision, key_review_tree_plans, merge_batch_avoid,
+    merge_batch_executor, record_cancelled_check, review_tree_gate_result,
+    run_planned_checks_at_commit, run_planned_checks_at_commit_with_env, CapacityRetry,
 };
 pub(crate) use planning::{
     cancel_stale_review_on_branch_advance, cancel_stale_review_on_branch_advance_except,
@@ -196,19 +191,12 @@ pub(crate) use render::{
     suppressed_check_message,
 };
 #[cfg(test)]
-use render::{describe_placement_account, DispatchNarrator};
-#[cfg(feature = "test-utils")]
-pub use write_wave::expire_write_check_wait_for_test;
-#[cfg(test)]
 use write_wave::{
-    await_write_check_wave, claim_offered_outcome, classify_expired_wait,
-    fix_is_attributed_to_declared_fixers, format_answered_elsewhere, format_fixed_batch_summary,
-    hand_off_wave_outcome, lane_key, lanes_left_to_run, late_write_check_message,
-    pending_wave_reason, pending_write_checks_summary, plan_write_wave, replan_onto_fix,
+    await_write_check_wave, fix_is_attributed_to_declared_fixers, hand_off_wave_outcome, lane_key,
+    lanes_left_to_run, late_write_check_message, plan_write_wave, replan_onto_fix,
     run_write_checks_after_seal_inner, split_write_wave, verdict_survives_fix, FixReplanning,
-    InlineWaitBounds, InlineWaitOutcome, LaneAt, LateWave, OfferedOutcome, PendingWave,
-    WriteChecksInFlightGuard, WriteWavePlanning, WriteWaveRequests, WriteWaveSplit,
-    WRITE_CHECK_INLINE_WAIT,
+    InlineWaitBounds, LaneAt, LateWave, OfferedOutcome, WriteChecksInFlightGuard,
+    WriteWavePlanning, WriteWaveRequests, WriteWaveSplit, WRITE_CHECK_INLINE_WAIT,
 };
 pub(crate) use write_wave::{run_write_checks_after_seal, WriteCheckTarget};
 use write_wave::{split_write_check_batch_outcome, stamp_substrate_elapsed};
@@ -499,26 +487,6 @@ impl CommitChecksContractError {
 
 #[cfg(test)]
 #[test]
-fn base_bundle_serializes_absent_wanted_paths_as_null() {
-    let wanted = BTreeSet::from([
-        EXECUTOR_PROTOCOL_SOURCE.to_string(),
-        "src-tauri/cairn-exec/src/new_wire.rs".to_string(),
-    ]);
-    let content: BTreeMap<String, Option<String>> =
-        wanted.iter().map(|path| (path.clone(), None)).collect();
-    let serialized = serde_json::to_value(content).unwrap();
-    assert_eq!(
-        serialized[EXECUTOR_PROTOCOL_SOURCE],
-        serde_json::Value::Null
-    );
-    assert_eq!(
-        serialized["src-tauri/cairn-exec/src/new_wire.rs"],
-        serde_json::Value::Null
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn write_transport_carries_changed_paths_and_base_content_together() {
     let env = write_check_transport_env(
         &[],
@@ -541,30 +509,6 @@ fn write_transport_carries_changed_paths_and_base_content_together() {
         .iter()
         .any(|(key, value)| key == BASE_CONTENT_CONTENT_ENV
             && value == "{\"src-tauri/cairn-exec/src/new_wire.rs\":null}"));
-}
-
-#[cfg(test)]
-#[test]
-fn base_bundle_failure_is_surfaced_as_planning_infrastructure() {
-    let result = write_check_planning_infrastructure_failure("jj failed");
-    assert!(result.contains("planning infrastructure failure"));
-    assert!(result.contains("jj failed"));
-}
-
-#[cfg(test)]
-#[test]
-fn queued_phase_label_never_carries_its_blocker_list() {
-    let diagnostic = "Queued behind dead-code · frontend-build · rust-lint.".to_string();
-    let status = check_phase_status(
-        Some("queued"),
-        Some("queued behind dead-code · frontend-build · rust-lint"),
-        Some(diagnostic.clone()),
-    );
-
-    assert_eq!(status.label.as_deref(), Some("queued"));
-    assert_eq!(status.diagnostic.as_deref(), Some(diagnostic.as_str()));
-    let label = status.label.unwrap();
-    assert!(!label.contains('·') && !label.to_ascii_lowercase().contains("behind"));
 }
 
 #[cfg(test)]

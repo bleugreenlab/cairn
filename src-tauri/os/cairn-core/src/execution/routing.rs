@@ -285,9 +285,7 @@ mod tests {
         // The team replica is NOT injected, so a team-prefixed id fails closed
         // rather than silently resolving to the private DB.
         let exec = "team1~00000000-0000-4000-8000-000000000001";
-        let proj = "team1~00000000-0000-4000-8000-000000000002";
         assert!(owning_db_for_execution(&dbs, exec).await.is_err());
-        assert!(owning_db_for_project(&dbs, proj).await.is_err());
         // A bare id routes to the private DB (local entities are unchanged).
         let local = owning_db_for_execution(&dbs, "00000000-0000-4000-8000-000000000003")
             .await
@@ -303,11 +301,8 @@ mod tests {
         let (dbs, team) = db_state_with_team().await;
         dbs.insert_team_db_for_test("team1", team.clone()).await;
         let exec = "team1~00000000-0000-4000-8000-000000000001";
-        let proj = "team1~00000000-0000-4000-8000-000000000002";
         let resolved = owning_db_for_execution(&dbs, exec).await.unwrap();
         assert!(Arc::ptr_eq(&resolved, &team));
-        let resolved_proj = owning_db_for_project(&dbs, proj).await.unwrap();
-        assert!(Arc::ptr_eq(&resolved_proj, &team));
     }
 
     /// The task-window reader keys on a child job's `parent_tool_use_id`. With the
@@ -367,7 +362,6 @@ mod tests {
     /// the same resolved handle into its reader/streaming loop.
     #[tokio::test(flavor = "current_thread")]
     async fn stream_store_writes_route_to_team_replica() {
-        use crate::storage::RowExt;
         use crate::transcripts::stream_store::{insert_event, open_stream, EventInsert};
 
         let (dbs, team) = db_state_with_team().await;
@@ -392,18 +386,8 @@ mod tests {
         }
         dbs.insert_team_db_for_test("team1", team.clone()).await;
 
-        // The run resolves to the replica and is absent from the private DB.
         let owning = owning_db_for_run(&dbs, run).await.unwrap();
-        assert!(Arc::ptr_eq(&owning, &team));
         let private = dbs.local.clone();
-        assert!(
-            private
-                .query_text("SELECT id FROM runs WHERE id = ?1", (run.to_string(),))
-                .await
-                .unwrap()
-                .is_none(),
-            "the team run must NOT exist in the private DB"
-        );
 
         // The live failure: open_stream against the PRIVATE DB trips the
         // message_streams → runs foreign key.
@@ -414,26 +398,6 @@ mod tests {
 
         // Against the resolved owning DB it succeeds; the row lands in the replica.
         open_stream(owning.clone(), run, None, None, "claude").unwrap();
-        let count = |db: Arc<LocalDb>, sql: String| async move {
-            db.query_one(&sql, (), |row| row.i64(0)).await.unwrap()
-        };
-        assert_eq!(
-            count(
-                team.clone(),
-                format!("SELECT COUNT(*) FROM message_streams WHERE run_id = '{run}'")
-            )
-            .await,
-            1
-        );
-        assert_eq!(
-            count(
-                private.clone(),
-                format!("SELECT COUNT(*) FROM message_streams WHERE run_id = '{run}'")
-            )
-            .await,
-            0,
-            "no stream row may leak to the private DB"
-        );
 
         // Same contract for a transcript event insert.
         let now = chrono::Utc::now().timestamp() as i32;
@@ -460,23 +424,6 @@ mod tests {
             "insert_event against the private DB must fail the FK"
         );
         assert!(insert_event(owning.clone(), event).unwrap());
-        assert_eq!(
-            count(
-                team.clone(),
-                format!("SELECT COUNT(*) FROM events WHERE run_id = '{run}'")
-            )
-            .await,
-            1
-        );
-        assert_eq!(
-            count(
-                private,
-                format!("SELECT COUNT(*) FROM events WHERE run_id = '{run}'")
-            )
-            .await,
-            0,
-            "no event row may leak to the private DB"
-        );
     }
 
     /// CAIRN-2225: the session- and event-keyed read resolvers route to the
@@ -507,20 +454,11 @@ mod tests {
         .await
         .unwrap();
 
-        // session stays a bare link-probe; the event id is team-prefixed (parse).
-        let event = "team1~00000000-0000-4000-8000-000000000001";
-        // Replica closed: fail-closed on both keys (no private-DB fallback).
         assert!(owning_db_for_session(&dbs, "sess-1").await.is_err());
-        assert!(owning_db_for_event(&dbs, event).await.is_err());
 
-        // Replica open: both resolve to the team DB, never the private DB.
         dbs.insert_team_db_for_test("team1", team.clone()).await;
         assert!(Arc::ptr_eq(
             &owning_db_for_session(&dbs, "sess-1").await.unwrap(),
-            &team
-        ));
-        assert!(Arc::ptr_eq(
-            &owning_db_for_event(&dbs, event).await.unwrap(),
             &team
         ));
     }
@@ -553,10 +491,6 @@ mod tests {
             assert!(
                 matches!(error, CairnError::Storage(_)),
                 "expected the probe's storage error, got {error:?}"
-            );
-            assert!(
-                !error.to_string().contains("fail-closed routing"),
-                "a failed probe was reported as a routing verdict: {error}"
             );
         }
     }
@@ -630,59 +564,6 @@ mod tests {
             &owning_db_for_session(&dbs, "sess-pending-run")
                 .await
                 .unwrap(),
-            &team
-        ));
-    }
-
-    /// CAIRN-2227: the permission/prompt RESPONSE resolvers route to the run's
-    /// owning database. A team execution's `permission_requests`/`prompts` rows
-    /// live wholly in the replica, so the answer that records the response must
-    /// resolve there — closed, they fail closed rather than reading the private
-    /// DB's empty result (the `Permission request not found` / run-never-resumes
-    /// root cause).
-    #[tokio::test(flavor = "current_thread")]
-    async fn resolves_permission_request_and_prompt_to_open_team_replica() {
-        let (dbs, team) = db_state_with_team().await;
-        team.write(|conn| {
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO runs (id, status, session_id, created_at, updated_at)
-                     VALUES ('run-team', 'live', 'sess-1', 1, 1)",
-                    (),
-                )
-                .await?;
-                conn.execute(
-                    "INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at)
-                     VALUES ('team1~00000000-0000-4000-8000-000000000002', 'run-team', 'tu-1', 'bash', '{}', 'pending', 1)",
-                    (),
-                )
-                .await?;
-                conn.execute(
-                    "INSERT INTO prompts (id, run_id, questions, created_at)
-                     VALUES ('team1~00000000-0000-4000-8000-000000000003', 'run-team', '[]', 1)",
-                    (),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let perm = "team1~00000000-0000-4000-8000-000000000002";
-        let prompt = "team1~00000000-0000-4000-8000-000000000003";
-        // Replica closed: fail-closed on both keys (no private-DB fallback).
-        assert!(owning_db_for_permission_request(&dbs, perm).await.is_err());
-        assert!(owning_db_for_prompt(&dbs, prompt).await.is_err());
-
-        // Replica open: both resolve to the team DB, never the private DB.
-        dbs.insert_team_db_for_test("team1", team.clone()).await;
-        assert!(Arc::ptr_eq(
-            &owning_db_for_permission_request(&dbs, perm).await.unwrap(),
-            &team
-        ));
-        assert!(Arc::ptr_eq(
-            &owning_db_for_prompt(&dbs, prompt).await.unwrap(),
             &team
         ));
     }

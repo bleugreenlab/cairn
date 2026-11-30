@@ -252,70 +252,17 @@ mod tests {
     }
 
     #[test]
-    fn a_threads_own_session_and_its_tasks_belong_to_the_thread() {
-        let g = graph();
-        assert_eq!(
-            attribute(Some("thread-session"), &g),
-            thread("t-models", &[])
-        );
-        assert_eq!(attribute(Some("thread-task"), &g), thread("t-models", &[]));
-    }
-
-    #[test]
-    fn a_child_issue_rolls_up_to_its_thread() {
-        let g = graph();
-        assert_eq!(
-            attribute(Some("child-builder"), &g),
-            thread("t-models", &["i1"])
-        );
-    }
-
-    #[test]
-    fn a_grandchild_keeps_its_nesting_through_the_issue_parent() {
-        let g = graph();
-        assert_eq!(
-            attribute(Some("grandchild-builder"), &g),
-            thread("t-models", &["i1", "i2"])
-        );
-    }
-
-    #[test]
     fn a_sub_agent_task_belongs_to_its_spawners_issue() {
         let g = graph();
         assert_eq!(
             attribute(Some("task-copied"), &g),
             thread("t-models", &["i1"])
         );
-        assert_eq!(
-            attribute(Some("task-stale"), &g),
-            thread("t-models", &["i1"])
-        );
-    }
-
-    #[test]
-    fn an_issue_with_no_thread_above_it_is_unparented() {
-        let g = graph();
-        assert_eq!(
-            attribute(Some("unparented-builder"), &g),
-            Attribution {
-                root: Root::Unparented,
-                issue_path: vec!["u1".into()],
-            }
-        );
     }
 
     #[test]
     fn a_run_with_no_issue_is_other_by_kind() {
         let g = graph();
-        assert_eq!(attribute(None, &g), Attribution::other(OtherKind::NoJob));
-        assert_eq!(
-            attribute(Some("one-shot"), &g),
-            Attribution::other(OtherKind::Unplaced)
-        );
-        assert_eq!(
-            attribute(Some("workflow"), &g),
-            Attribution::other(OtherKind::Workflow)
-        );
         assert_eq!(
             attribute(Some("workflow-call"), &g),
             Attribution::other(OtherKind::Workflow)

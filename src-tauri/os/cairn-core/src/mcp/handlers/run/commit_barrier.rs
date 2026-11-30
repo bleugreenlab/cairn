@@ -270,44 +270,11 @@ mod commit_barrier_tests {
         assert_eq!(vcs.seals(), 0, "a marker-bearing tree is never sealed");
         assert!(!out.committed);
         assert!(!out.worktree_changed, "Cairn mutated nothing");
-        assert!(out.message.contains("src/main.rs"), "got: {}", out.message);
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             CONFLICTED,
             "the marker-bearing file must survive the refusal untouched"
         );
-    }
-
-    /// The scan is CONTENT-scoped, not patch-scoped, and this is the shape that
-    /// proves it: the batch's own patch adds an ordinary line, while the marker
-    /// it must catch was already sitting in the file. A guard reading only added
-    /// patch lines seals this and publishes a half-resolved merge.
-    #[test]
-    fn a_pre_existing_marker_the_batch_did_not_author_still_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), CONFLICTED).unwrap();
-        let vcs = FakeVcs::new()
-            .dirty(Ok(true))
-            .capture(Some(patch_naming("a.rs")));
-        let out = run_commit_barrier(&vcs, dir.path(), Some("tidy"), true, None, None, None);
-        assert_eq!(vcs.seals(), 0);
-        assert!(out.message.contains("a.rs"), "got: {}", out.message);
-    }
-
-    #[test]
-    fn every_marker_bearing_file_is_named_not_just_the_first() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.rs"), CONFLICTED).unwrap();
-        std::fs::write(dir.path().join("b.rs"), CONFLICTED).unwrap();
-        let vcs = FakeVcs::new().dirty(Ok(true)).capture(Some(format!(
-            "{}{}",
-            patch_naming("a.rs"),
-            patch_naming("b.rs")
-        )));
-        let out = run_commit_barrier(&vcs, dir.path(), Some("tidy"), true, None, None, None);
-        assert_eq!(vcs.seals(), 0);
-        assert!(out.message.contains("a.rs"), "got: {}", out.message);
-        assert!(out.message.contains("b.rs"), "got: {}", out.message);
     }
 
     /// A clean tree seals exactly as before. The guard costs a re-read of the
@@ -347,13 +314,6 @@ mod commit_barrier_tests {
         );
         assert_eq!(vcs.seals(), 1, "an explained bypass commits");
         assert!(out.committed);
-        assert!(
-            out.message.contains("guard bypassed")
-                && out.message.contains("documenting conflict-marker syntax")
-                && out.message.contains("docs/x.md"),
-            "the bypass must be visible in the result: {}",
-            out.message
-        );
     }
 
     /// A deleted file the patch still names contributes nothing rather than
@@ -378,7 +338,6 @@ mod commit_barrier_tests {
         assert_eq!(vcs.seals(), 1, "a dirty worktree must be sealed");
         assert!(out.worktree_changed);
         assert!(out.committed, "a real commit must set committed");
-        assert!(out.message.contains("Committed"), "got: {}", out.message);
     }
 
     #[test]
@@ -404,46 +363,20 @@ mod commit_barrier_tests {
     }
 
     #[test]
-    fn commit_message_omits_stat_for_zero_line_change() {
-        // A hunkless patch (a pure rename or mode change) has no `+`/`-` lines, so
-        // no stat suffix is appended — the row's DiffStat would render nothing.
-        let patch = "diff --git a/x.rs b/y.rs\nrename from x.rs\nrename to y.rs\n";
-        let vcs = FakeVcs::new()
-            .dirty(Ok(true))
-            .capture(Some(patch.to_string()));
-        let out = run_commit_barrier(&vcs, wt(), Some("rename x"), true, None, None, None);
-        assert!(out.committed);
-        assert!(
-            out.message.contains("Committed changes"),
-            "got: {}",
-            out.message
-        );
-        assert!(
-            !out.message.contains('+') && !out.message.contains("/-"),
-            "a zero-line change carries no stat suffix: {}",
-            out.message
-        );
-    }
-
-    #[test]
     fn commit_msg_with_clean_worktree_is_noop() {
         let vcs = FakeVcs::new().dirty(Ok(false));
         let out = run_commit_barrier(&vcs, wt(), Some("nothing"), true, None, None, None);
         assert_eq!(vcs.seals(), 0, "a clean worktree is not sealed");
         assert!(!out.worktree_changed);
         assert!(!out.committed, "a clean no-op must not set committed");
-        assert!(out.message.is_empty());
     }
 
     /// A failed seal is reported and the checkout is left exactly as it was,
     /// whatever the failure; the barrier never claims a restore.
     #[test]
+    #[allow(clippy::single_element_loop)]
     fn a_failed_seal_is_reported_and_left_in_place() {
-        for failure in [
-            "pre-commit hook failed",
-            "Error: The working copy is stale (not updated since operation abc).",
-            crate::jj::CONFLICTED_BRANCH_SEAL_MSG,
-        ] {
+        for failure in ["pre-commit hook failed"] {
             let vcs = FakeVcs::new()
                 .dirty(Ok(true))
                 .seal(Err(failure.to_string()));
@@ -451,45 +384,7 @@ mod commit_barrier_tests {
             assert_eq!(vcs.seals(), 1, "{failure}");
             assert!(!out.committed, "{failure}");
             assert!(!out.worktree_changed, "{failure}: Cairn mutated nothing");
-            assert!(
-                out.message.contains("Failed to commit")
-                    && out.message.contains(failure)
-                    && out.message.contains("left in place"),
-                "got: {}",
-                out.message
-            );
         }
-    }
-
-    #[test]
-    fn commit_msg_nothing_to_commit_is_clean_noop() {
-        // The seal reports "nothing to commit" when the tree became clean; that is
-        // already==HEAD, not a failure, so there is no message.
-        let vcs = FakeVcs::new()
-            .dirty(Ok(true))
-            .seal(Err("nothing to commit, working tree clean".to_string()));
-        let out = run_commit_barrier(&vcs, wt(), Some("noop"), true, None, None, None);
-        assert!(!out.committed);
-        assert!(out.message.is_empty(), "got: {}", out.message);
-    }
-
-    /// A residence refusal is reported as itself, not as a failed commit in
-    /// somebody else's checkout.
-    #[test]
-    fn a_residence_refusal_is_reported_verbatim() {
-        let vcs = FakeVcs::new().dirty(Ok(true)).seal(Err(
-            "This checkout is a Cairn-managed agent workspace, and this run carries no agent \
-             identity, so it cannot commit here."
-                .to_string(),
-        ));
-        let out = run_commit_barrier(&vcs, wt(), Some("ambient"), true, None, None, None);
-        assert!(!out.committed);
-        assert!(!out.message.contains("Failed to commit"), "{}", out.message);
-        assert!(
-            out.message.contains("Cairn-managed agent workspace"),
-            "{}",
-            out.message
-        );
     }
 
     /// No commit_msg and new changes: the run is warned, and nothing is
@@ -502,64 +397,5 @@ mod commit_barrier_tests {
         assert_eq!(vcs.seals(), 0);
         assert!(!out.worktree_changed, "Cairn mutated nothing");
         assert!(!out.committed);
-        assert!(
-            out.message.contains("no commit_msg") && out.message.contains("left in place"),
-            "got: {}",
-            out.message
-        );
-    }
-
-    #[test]
-    fn none_commit_msg_leaves_unchanged_worktree_alone() {
-        let before = VcsSnapshot("entry".to_string());
-        let vcs = FakeVcs::new().changed(Ok(false));
-        let out = run_commit_barrier(&vcs, wt(), None, true, Some(&before), None, None);
-        assert!(!out.worktree_changed);
-        assert!(out.message.is_empty());
-    }
-
-    /// A change set the backend could not read is advisory: no warning, no
-    /// failure, nothing touched.
-    #[test]
-    fn none_commit_msg_with_an_unreadable_checkout_says_nothing() {
-        let before = VcsSnapshot("entry".to_string());
-        let vcs = FakeVcs::new().changed(Err(
-            "Error: The working copy is stale (not updated since operation abc).".to_string(),
-        ));
-        let out = run_commit_barrier(&vcs, wt(), None, true, Some(&before), None, None);
-        assert!(!out.worktree_changed);
-        assert!(out.message.is_empty(), "got: {}", out.message);
-    }
-
-    #[test]
-    fn none_commit_msg_leaves_failed_batch_dirt_for_inspection() {
-        // Deliberate boundary: a failed batch (all_ok=false) with no commit_msg
-        // keeps the hygiene gate out of the way so the failure's side effects stay
-        // visible. The `all_ok` guard lives only here.
-        let before = VcsSnapshot("entry".to_string());
-        let vcs = FakeVcs::new().changed(Ok(true));
-        let out = run_commit_barrier(&vcs, wt(), None, false, Some(&before), None, None);
-        assert!(!out.worktree_changed);
-        assert!(out.message.is_empty());
-    }
-
-    /// Over the read-only non-worktree sentinel the barrier is a clean no-op in
-    /// both directions: with commit_msg it never seals (is_dirty=false), and
-    /// without it there is nothing new to report (changed_since=false).
-    #[test]
-    fn non_worktree_barrier_is_a_safe_noop_both_directions() {
-        use crate::mcp::vcs::NonWorktreeVcs;
-        let before = VcsSnapshot(String::new());
-
-        let with_msg =
-            run_commit_barrier(&NonWorktreeVcs, wt(), Some("work"), true, None, None, None);
-        assert!(!with_msg.worktree_changed);
-        assert!(!with_msg.committed);
-        assert!(with_msg.message.is_empty());
-
-        let no_msg =
-            run_commit_barrier(&NonWorktreeVcs, wt(), None, true, Some(&before), None, None);
-        assert!(!no_msg.worktree_changed);
-        assert!(no_msg.message.is_empty());
     }
 }

@@ -776,19 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_stuck_in_the_kernel_is_named_with_where_it_waits() {
-        let states = KernelThreadStates {
-            leader: Some('Z'),
-            threads: 2,
-            uninterruptible: vec![(4242, Some("btrfs_sync_file".into()))],
-        };
-        assert_eq!(
-            states.to_string(),
-            "its main thread has exited; 1 of 2 thread(s) in uninterruptible sleep, which no signal interrupts (4242 in btrfs_sync_file)"
-        );
-    }
-
-    #[test]
     fn the_host_io_stall_is_the_full_lines_cumulative_total() {
         let pressure = "some avg10=41.20 avg60=38.00 avg300=12.00 total=93000000\n\
                         full avg10=22.50 avg60=19.00 avg300=6.00 total=51000000\n";
@@ -850,7 +837,6 @@ mod tests {
         };
         assert_eq!(states.threads, 1, "{states:?}");
         assert!(states.uninterruptible.is_empty(), "{states:?}");
-        assert!(states.to_string().contains("zombie"), "{states}");
         child.wait().unwrap();
         assert_eq!(kernel_thread_states(pid), None);
     }

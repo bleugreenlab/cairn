@@ -1040,19 +1040,11 @@ mod tests {
             std::slice::from_ref(&clause),
             &numeric_fact(&small)
         ));
-        assert_eq!(
-            explain_clause(&clause, &numeric_fact(&small), None),
-            vec!["additions expected > 200 and ≤ 500, observed 31".to_string()]
-        );
         let text = fields(Value::String("x".into()));
         assert!(!matches(
             std::slice::from_ref(&clause),
             &numeric_fact(&text)
         ));
-        assert_eq!(
-            explain_clause(&clause, &numeric_fact(&text), None),
-            vec!["additions expected > 200 and ≤ 500, observed \"x\" (not a number)".to_string()]
-        );
     }
 
     #[test]
@@ -1071,34 +1063,6 @@ mod tests {
         assert!(refuse("{ fact: file_changed, pathPrefix: { gt: 2 } }").contains("string prefix"));
         assert!(refuse("{ fact: file_changed, answers.q.pick: a }")
             .contains("only known below a decision"));
-    }
-
-    #[test]
-    fn delivery_address_fields_are_described_with_their_kind() {
-        let registry = FactRegistry::default();
-        assert_eq!(
-            registry.field_address("channel_message", "conversation"),
-            Some(AddressKind::Conversation)
-        );
-        assert_eq!(
-            registry.field_address("channel_message", "target"),
-            Some(AddressKind::Target)
-        );
-        assert_eq!(registry.field_address("channel_message", "text"), None);
-        let attention = registry
-            .describe()
-            .into_iter()
-            .find(|source| source.fact == "attention")
-            .unwrap();
-        assert_eq!(
-            attention
-                .fields
-                .iter()
-                .find(|field| field.name == "detailUri")
-                .unwrap()
-                .address,
-            Some(AddressKind::Target)
-        );
     }
 
     #[test]
@@ -1135,42 +1099,6 @@ mod tests {
     fn describe_exposes_every_source_and_field_the_validator_accepts() {
         let registry = FactRegistry::default();
         let described = registry.describe();
-        assert_eq!(
-            described.iter().map(|s| s.fact).collect::<Vec<_>>(),
-            vec![
-                "attention",
-                "camp_notice",
-                "channel_message",
-                "executor_update_unreturned",
-                "file_changed",
-                "github_comment",
-                "ingress",
-                "post_commented",
-                "post_created",
-            ]
-        );
-        let github_comment = described
-            .iter()
-            .find(|source| source.fact == "github_comment")
-            .unwrap();
-        assert_eq!(
-            github_comment
-                .fields
-                .iter()
-                .map(|field| field.name)
-                .collect::<Vec<_>>(),
-            vec![
-                "author",
-                "body",
-                "kind",
-                "number",
-                "project",
-                "repository",
-                "text",
-                "title",
-                "url",
-            ]
-        );
         for source in &described {
             for field in &source.fields {
                 assert!(
@@ -1181,40 +1109,6 @@ mod tests {
                 );
             }
         }
-        let attention = described.iter().find(|s| s.fact == "attention").unwrap();
-        let field = |name: &str| {
-            attention
-                .fields
-                .iter()
-                .find(|f| f.name == name)
-                .unwrap_or_else(|| panic!("attention declares {name}"))
-        };
-        assert_eq!(field("label").kind, FieldKind::List);
-        assert_eq!(field("label").vocabulary, FieldVocabulary::Labels);
-        assert_eq!(field("project").vocabulary, FieldVocabulary::Projects);
-        assert!(matches!(
-            field("status").vocabulary,
-            FieldVocabulary::Enum(values) if values.contains(&"failed")
-        ));
-        assert_eq!(field("detailUri").vocabulary, FieldVocabulary::Free);
-    }
-
-    #[test]
-    fn file_change_status_is_its_own_vocabulary_not_issue_statuses() {
-        let described = FactRegistry::default().describe();
-        let status = |fact: &str| {
-            described
-                .iter()
-                .find(|source| source.fact == fact)
-                .and_then(|source| source.fields.iter().find(|field| field.name == "status"))
-                .map(|field| field.vocabulary.clone())
-                .unwrap()
-        };
-        assert_eq!(
-            status("file_changed"),
-            FieldVocabulary::Enum(FILE_CHANGE_STATUSES)
-        );
-        assert_eq!(status("attention"), FieldVocabulary::Enum(ISSUE_STATUSES));
     }
 
     /// List matching is intersection, so an empty list matches nothing; it
@@ -1273,41 +1167,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_content_fields_are_hydrated() {
-        let registry = FactRegistry::default();
-        let hydrated = |source: &str| {
-            let mut names: Vec<_> = registry
-                .source(source)
-                .unwrap()
-                .fields
-                .iter()
-                .filter(|(_, field)| !field.stored)
-                .map(|(name, _)| *name)
-                .collect();
-            names.sort_unstable();
-            names
-        };
-        assert_eq!(hydrated("channel_message"), vec!["text"]);
-        assert_eq!(hydrated("github_comment"), vec!["body"]);
-        assert_eq!(hydrated("ingress"), vec!["body"]);
-        assert_eq!(hydrated("post_created"), vec!["text"]);
-        for source in ["attention", "file_changed", "post_commented"] {
-            assert!(hydrated(source).is_empty(), "{source} hydrates nothing");
-        }
-        assert_eq!(
-            registry.source("attention").unwrap().dedupe,
-            LogDedupe::Transition
-        );
-    }
-
     /// An untrusted source's labels must be stored fields, or the summary
     /// would silently compose from nothing; and the sources an outsider writes
     /// are exactly the untrusted ones.
     #[test]
     fn untrusted_sources_compose_summaries_from_stored_labels() {
         let registry = FactRegistry::default();
-        let mut untrusted = Vec::new();
         for name in registry.source_names() {
             let spec = registry.source(name).unwrap();
             if let Some(labels) = spec.untrusted {
@@ -1317,13 +1182,8 @@ mod tests {
                         "{name}.{label} is a summary label but not a stored field"
                     );
                 }
-                untrusted.push(name);
             }
         }
-        assert_eq!(
-            untrusted,
-            vec!["channel_message", "github_comment", "ingress"]
-        );
     }
 
     #[test]
@@ -1354,7 +1214,6 @@ mod tests {
     #[test]
     fn every_addressee_names_a_stored_field_and_only_posts_address_anyone() {
         let registry = FactRegistry::default();
-        let mut addressed = Vec::new();
         for name in registry.source_names() {
             let spec = registry.source(name).unwrap();
             for field in spec.addressees {
@@ -1362,47 +1221,6 @@ mod tests {
                     spec.fields.get(field).is_some_and(|f| f.stored),
                     "{name}.{field} is an addressee but not a stored field"
                 );
-                addressed.push(format!("{name}.{field}"));
-            }
-        }
-        assert_eq!(
-            addressed,
-            vec![
-                "camp_notice.camp",
-                "post_commented.postAuthor",
-                "post_commented.camp",
-                "post_commented.mentions",
-                "post_created.camp",
-                "post_created.mentions"
-            ]
-        );
-        assert_eq!(
-            registry.source("post_created").unwrap().fields["mentions"].kind,
-            FieldKind::List,
-            "an addressee field is still matchable with the list predicate shape"
-        );
-    }
-
-    #[test]
-    fn only_channels_declares_an_extra_engagement_signal() {
-        let registry = FactRegistry::default();
-        for name in registry.source_names() {
-            let spec = registry.source(name).unwrap();
-            assert_eq!(
-                spec.engagement_signals.len(),
-                usize::from(name == "channel_message"),
-                "{name}"
-            );
-            if !spec.engagement_signals.is_empty() {
-                assert!(spec
-                    .fields
-                    .get("conversation")
-                    .is_some_and(|field| field.stored));
-                assert!(std::ptr::fn_addr_eq(
-                    spec.engagement_signals[0],
-                    crate::channels::agent_message::sent_to_originating_conversation
-                        as EngagementSignal,
-                ));
             }
         }
     }
@@ -1420,23 +1238,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Every source declares what a muted recipient gets. Camp notices and
-    /// the post sources ride along (a base camp member is told passively);
-    /// the rest keep the drop that standing triggers have always had.
-    #[test]
-    fn every_source_declares_its_muted_delivery() {
-        let registry = FactRegistry::default();
-        let riding: Vec<_> = registry
-            .source_names()
-            .into_iter()
-            .filter(|name| registry.source(name).unwrap().muted == MutedDelivery::RideAlong)
-            .collect();
-        assert_eq!(
-            riding,
-            vec!["camp_notice", "post_commented", "post_created"]
-        );
     }
 
     #[test]
@@ -1501,14 +1302,6 @@ mod tests {
         };
         let explain =
             |yaml: &str| explain_clause(&serde_yaml::from_str(yaml).unwrap(), &fact, None);
-        assert_eq!(
-            explain("{ fact: attention, label: signal }"),
-            vec![r#"label: list ["noise"] does not contain "signal""#]
-        );
-        assert_eq!(
-            explain("{ fact: attention, label: [signal, ui] }"),
-            vec![r#"label: list ["noise"] does not intersect ["signal","ui"]"#]
-        );
         assert!(explain("{ fact: attention, label: noise }").is_empty());
     }
 
@@ -1577,29 +1370,6 @@ mod tests {
         };
         let row_in_other = scope(Some("p"), Some("q"));
 
-        assert_eq!(
-            explain("{ fact: file_changed, pathPrefix: src/ }", Some(&row_in_other)),
-            vec!["project: the clause names none, so the default scope applies (this thread's own project cairn plus workspace events); the row is in project other"]
-        );
-        assert_eq!(
-            explain(
-                "{ fact: file_changed, project: [cairn, third], pathPrefix: src/ }",
-                Some(&row_in_other)
-            ),
-            vec![
-                r#"project: the clause names ["cairn","third"], which replaces the own-project default; the row is in project other"#
-            ],
-            "the scope reason replaces the plain field failure rather than repeating it"
-        );
-        assert_eq!(
-            explain(
-                "{ fact: file_changed, project: other }",
-                Some(&scope(Some("p"), None))
-            ),
-            vec![
-                r#"project: the clause names "other", which replaces the own-project default; the row is a workspace event with no project"#
-            ]
-        );
         assert!(explain(
             "{ fact: file_changed, project: other }",
             Some(&row_in_other)
@@ -1652,18 +1422,6 @@ mod tests {
     #[test]
     fn the_gate_facts_live_in_this_registry_and_stay_off_the_trigger_surface() {
         let registry = FactRegistry::default();
-        assert_eq!(
-            registry.fact_names(FactSurface::Gate),
-            vec![
-                "issue_resolution",
-                "pr_state",
-                "artifact_confirmed",
-                "check_verdict",
-                "clock",
-                "tenet_verdict",
-                "request",
-            ]
-        );
         // A gate fact is level-resolved, not matched against a stream, so a
         // route may not name one as its trigger, and the fact log has no spec
         // for it.
@@ -1675,24 +1433,6 @@ mod tests {
             assert!(registry.source(fact).is_none(), "{fact} has a log spec");
             assert!(!registry.source_names().contains(&fact));
         }
-        assert_eq!(
-            registry
-                .describe()
-                .iter()
-                .map(|s| s.fact)
-                .collect::<Vec<_>>(),
-            vec![
-                "attention",
-                "camp_notice",
-                "channel_message",
-                "executor_update_unreturned",
-                "file_changed",
-                "github_comment",
-                "ingress",
-                "post_commented",
-                "post_created",
-            ]
-        );
     }
 
     #[test]

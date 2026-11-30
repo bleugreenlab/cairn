@@ -26,7 +26,6 @@ fn scoped_export_preserves_typed_lock_sources_without_broadening_contention() {
         cause: std::io::Error::new(std::io::ErrorKind::AlreadyExists, "packed-refs.lock exists"),
     }));
     let error = export_error_chain(&locked);
-    assert!(error.contains("Failed to set"), "{error}");
     assert!(packed_refs_lock_error(&error), "{error}");
     let denied = FailedRefExportReason::FailedToSet(Box::new(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,

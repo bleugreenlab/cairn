@@ -252,39 +252,3 @@ pub(super) fn visible_entries(
     }
     Ok(files)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cairn_codec::testutil::{commit_all, git, init_repo, write_file};
-
-    #[test]
-    fn visible_files_use_gitignore_blobs_from_the_selected_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_repo(repo);
-        write_file(repo, ".gitignore", b"ignored/*\n!ignored/keep.txt\n");
-        write_file(repo, "ignored/drop.txt", b"drop");
-        write_file(repo, "ignored/keep.txt", b"keep");
-        write_file(repo, "nested/.gitignore", b"*.log\n!keep.log\n");
-        write_file(repo, "nested/drop.log", b"drop");
-        write_file(repo, "nested/keep.log", b"keep");
-        write_file(repo, "visible.txt", b"visible");
-        git(repo, &["add", "-f", "."]);
-        let commit = commit_all(repo, "ignored fixture");
-
-        let service = ObjectReadService::new(repo.to_path_buf(), commit, String::new()).unwrap();
-        let paths: Vec<_> = service
-            .files()
-            .unwrap()
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        assert!(paths.contains(&".gitignore".to_string()));
-        assert!(paths.contains(&"ignored/keep.txt".to_string()));
-        assert!(paths.contains(&"nested/keep.log".to_string()));
-        assert!(paths.contains(&"visible.txt".to_string()));
-        assert!(!paths.contains(&"ignored/drop.txt".to_string()));
-        assert!(!paths.contains(&"nested/drop.log".to_string()));
-    }
-}

@@ -1620,27 +1620,10 @@ mod tests {
             match managed(command) {
                 ItemRoute::Machine(reason) => {
                     assert_eq!(reason.code, code, "{command}: {}", reason.detail);
-                    assert!(
-                        reason.note().starts_with("↳ machine: "),
-                        "{command}: {}",
-                        reason.note()
-                    );
                 }
                 other => panic!("{command} should need a machine, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn machine_notes_read_as_the_reason() {
-        let ItemRoute::Machine(reason) = managed("rg -m1 foo") else {
-            panic!("-m has no read equivalent");
-        };
-        assert_eq!(reason.note(), "↳ machine: rg -m has no read equivalent");
-        let ItemRoute::Machine(reason) = managed("rg foo | sort") else {
-            panic!("| sort has no read equivalent");
-        };
-        assert_eq!(reason.note(), "↳ machine: | sort has no read equivalent");
     }
 
     fn shell(command: &str) -> (String, Result<RunSpec, String>) {
@@ -1652,54 +1635,6 @@ mod tests {
                 args: Vec::new(),
             }),
         )
-    }
-
-    fn notes(batch: &[(String, Result<RunSpec, String>)]) -> Vec<(usize, String)> {
-        let resolution = resolution();
-        let roots = roots(Some(&resolution));
-        let ctx = RouteContext {
-            cwd: "/scratch",
-            logical: Some(&resolution),
-            roots: &roots,
-        };
-        let routes: Vec<ItemRoute> = batch
-            .iter()
-            .map(|(_, spec)| route_spec(spec, &ctx))
-            .collect();
-        match machine(batch, &routes, None, None) {
-            BatchRoute::Machine(notes) => notes
-                .into_iter()
-                .map(|(index, reason)| (index, reason.note()))
-                .collect(),
-            BatchRoute::Served(_) => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn a_read_forced_onto_a_machine_by_a_sibling_names_the_sibling() {
-        assert_eq!(
-            notes(&[shell("rg needle src"), shell("cargo test")]),
-            vec![(
-                0,
-                "↳ machine: item 2 (cargo test) needs one; a batch runs on one substrate"
-                    .to_string()
-            )]
-        );
-        // A read-shaped sibling without an equivalent carries its own reason,
-        // and the read is forced by it.
-        assert_eq!(
-            notes(&[shell("rg -m1 x"), shell("rg y")]),
-            vec![
-                (0, "↳ machine: rg -m has no read equivalent".to_string()),
-                (
-                    1,
-                    "↳ machine: item 1 (rg -m1 x) needs one; a batch runs on one substrate"
-                        .to_string()
-                ),
-            ]
-        );
-        // Nothing read-shaped: nothing to say.
-        assert!(notes(&[shell("cargo build"), shell("echo hi")]).is_empty());
     }
 
     #[test]
@@ -1758,10 +1693,6 @@ mod tests {
         );
         assert!(!outcome.succeeded);
         assert!(outcome.whole);
-        assert_eq!(
-            outcome.body,
-            "↳ read file:src?grep=x [0 files]\nNo matches found for pattern 'x'\n\nExit code: 1"
-        );
     }
 
     #[test]

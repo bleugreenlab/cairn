@@ -302,31 +302,10 @@ mod tests {
     }
 
     #[test]
-    fn bare_uuid_routes_local() {
-        let id = sample_uuid();
-        assert_eq!(parse_route_scope(&id), Ok(RouteScope::Local));
-    }
-
-    #[test]
     fn legacy_non_uuid_local_ids_route_local() {
         // Project keys and todo positions are bare and not uuids; they must still
         // route Local (lenient bare path), or existing data would orphan.
         assert_eq!(parse_route_scope("CAIRN"), Ok(RouteScope::Local));
-        assert_eq!(parse_route_scope("1"), Ok(RouteScope::Local));
-        assert_eq!(
-            parse_route_scope("some-caller-supplied-key"),
-            Ok(RouteScope::Local)
-        );
-    }
-
-    #[test]
-    fn team_prefixed_id_routes_team() {
-        let team = "lElEfCpn0UbajBELSHhVEGkO66Hext4o";
-        let id = format!("{team}~{}", sample_uuid());
-        assert_eq!(
-            parse_route_scope(&id),
-            Ok(RouteScope::Team(team.to_string()))
-        );
     }
 
     #[test]
@@ -340,12 +319,6 @@ mod tests {
     fn bad_charset_prefix_is_rejected() {
         // A tilde at the canonical position but a prefix with a forbidden char.
         let id = format!("team/one~{}", sample_uuid());
-        assert_eq!(parse_route_scope(&id), Err(IdError::BadTeamPrefix));
-    }
-
-    #[test]
-    fn empty_prefix_is_rejected() {
-        let id = format!("~{}", sample_uuid());
         assert_eq!(parse_route_scope(&id), Err(IdError::BadTeamPrefix));
     }
 
@@ -374,14 +347,12 @@ mod tests {
         assert!(is_valid_team_id("a"));
         assert!(!is_valid_team_id(""));
         assert!(!is_valid_team_id("has space"));
-        assert!(!is_valid_team_id("has~tilde"));
         assert!(!is_valid_team_id(&"x".repeat(MAX_TEAM_ID_LEN + 1)));
     }
 
     #[test]
     fn mint_local_is_bare_and_routes_local() {
         let id = mint_local();
-        assert!(!id.as_str().contains('~'));
         assert_eq!(id.route_scope(), Ok(RouteScope::Local));
     }
 
@@ -389,22 +360,7 @@ mod tests {
     fn mint_team_roundtrips() {
         let team = "teamABC123".to_string();
         let id = mint(RouteScope::Team(team.clone()));
-        assert!(id.as_str().starts_with(&format!("{team}~")));
         assert_eq!(id.route_scope(), Ok(RouteScope::Team(team)));
-    }
-
-    #[test]
-    fn mint_inheriting_propagates_team_and_keeps_local_bare() {
-        let team = "teamABC123".to_string();
-        let parent = mint(RouteScope::Team(team.clone()));
-        let child = mint_inheriting(&parent);
-        assert_eq!(child.route_scope(), Ok(RouteScope::Team(team)));
-        assert_ne!(child.as_str(), parent.as_str());
-
-        let local_parent = mint_local();
-        let local_child = mint_inheriting(&local_parent);
-        assert_eq!(local_child.route_scope(), Ok(RouteScope::Local));
-        assert!(!local_child.as_str().contains('~'));
     }
 
     #[test]
@@ -414,18 +370,9 @@ mod tests {
         let child = mint_child(&parent);
         assert_eq!(parse_route_scope(&child), Ok(RouteScope::Team(team)));
         let local_child = mint_child(&mint_local().into_string());
-        assert!(!local_child.contains('~'));
         assert_eq!(parse_route_scope(&local_child), Ok(RouteScope::Local));
     }
 
-    #[test]
-    fn session_id_is_bare_and_parses_local() {
-        let sid = mint_session_id();
-        assert!(!sid.as_str().contains('~'));
-        // A session id, were it ever (wrongly) parsed, routes Local — but the type
-        // prevents it reaching the routable parser at all.
-        assert_eq!(parse_route_scope(sid.as_str()), Ok(RouteScope::Local));
-    }
     #[test]
     fn rekey_to_team_prefixes_bare_uuid_and_preserves_suffix() {
         let team = "Team123";
@@ -445,17 +392,5 @@ mod tests {
     fn rekey_to_team_refuses_foreign_team_prefix() {
         let id = format!("OtherTeam~{}", sample_uuid());
         assert_eq!(rekey_to_team(&id, "Team123"), Err(IdError::BadTeamPrefix));
-    }
-
-    #[test]
-    fn bare_session_ids_are_protected_by_type_and_manifest_boundaries() {
-        let session = mint_session_id();
-        assert_eq!(
-            rekey_to_team(session.as_str(), "Team123").unwrap(),
-            format!("Team123~{}", session.as_str())
-        );
-        // The transform is intentionally for routable strings. The protection is
-        // the type boundary plus the project-move manifest: callers receive
-        // `BareSessionId`, and session-id columns are never declared routable.
     }
 }

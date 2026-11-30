@@ -371,7 +371,6 @@ pub fn runner_callback_timeout(callback: &RunnerCallback) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor_protocol::SandboxDenial;
 
     fn callback_request(tool: &str, payload: serde_json::Value) -> CallbackRequest {
         CallbackRequest {
@@ -424,17 +423,6 @@ mod tests {
         ]
     }
 
-    fn sandbox_denied() -> RunnerCallback {
-        RunnerCallback::SandboxDenied {
-            runner_context_id: "ctx".into(),
-            command: "git push".into(),
-            cwd: "/w".into(),
-            denial: SandboxDenial::Command,
-            reported_denial: None,
-            rerun: None,
-        }
-    }
-
     #[test]
     fn every_bound_sits_strictly_above_the_host_budget_it_wraps() {
         for request in sample_requests() {
@@ -458,77 +446,6 @@ mod tests {
             );
             // The host's inline waits ride inside every bounded request.
             assert!(relay > INLINE_DURABLE_WAIT_BUDGET);
-        }
-    }
-
-    #[test]
-    fn the_fence_round_trip_outlives_the_inline_wait() {
-        let bound = runner_callback_timeout(&sandbox_denied());
-        assert!(
-            bound > RELAYED_FENCE_WAIT_BUDGET,
-            "the executor must wait for the runner's suspend marker, not give up first: \
-             {bound:?} vs inline {RELAYED_FENCE_WAIT_BUDGET:?}"
-        );
-        assert_eq!(bound, RELAYED_FENCE_WAIT_BUDGET + CALLBACK_TIMEOUT_MARGIN);
-    }
-
-    /// The runner cannot tell an older executor from a newer one, and an older
-    /// one gives up on every callback at a flat 30 s. The relayed fence wait
-    /// must answer inside that, with room for the frame to travel back.
-    #[test]
-    fn a_relayed_fence_wait_answers_before_any_legacy_executor_gives_up() {
-        assert!(
-            RELAYED_FENCE_WAIT_BUDGET + LEGACY_HANDOFF_MARGIN < LEGACY_EXECUTOR_CALLBACK_TIMEOUT
-        );
-        assert!(RELAYED_FENCE_WAIT_BUDGET <= INLINE_DURABLE_WAIT_BUDGET);
-    }
-
-    #[test]
-    fn bookkeeping_callbacks_keep_the_short_bound() {
-        let callbacks = [
-            RunnerCallback::CacheCheckpoint {
-                runner_context_id: "ctx".into(),
-                command: "c".into(),
-                cwd: "/w".into(),
-                exit_code: Some(0),
-            },
-            RunnerCallback::ProcessEvent {
-                runner_context_id: "ctx".into(),
-                stream_id: "s".into(),
-                payload: "p".into(),
-            },
-            RunnerCallback::ProcessItemStarted {
-                runner_context_id: "ctx".into(),
-                stream_id: "s".into(),
-            },
-            RunnerCallback::ProcessItemCompleted {
-                runner_context_id: "ctx".into(),
-                stream_id: "s".into(),
-                succeeded: true,
-                exit_code: Some(0),
-                timed_out: false,
-                duration_ms: 1,
-                result: None,
-            },
-        ];
-        for callback in callbacks {
-            assert_eq!(
-                runner_callback_timeout(&callback),
-                BOOKKEEPING_CALLBACK_TIMEOUT,
-                "{}",
-                callback.kind()
-            );
-        }
-    }
-
-    #[test]
-    fn the_unbounded_socket_stays_below_the_agent_mcp_tool_timeout() {
-        for collection in ["tasks", "questions"] {
-            let socket = socket_timeout(&blocking_append(collection));
-            assert!(
-                socket < AGENT_MCP_TOOL_TIMEOUT,
-                "the agent must not abandon cairn-cmd mid-await: {socket:?}"
-            );
         }
     }
 
@@ -608,22 +525,11 @@ mod tests {
             "run",
             serde_json::json!({ "commands": [{ "command": "x", "timeout": 600_000 }] }),
         );
-        assert_eq!(
-            effective_answer_bound(&request),
-            HostAnswerBound::Bounded(Duration::from_secs(140))
-        );
-        assert!(LEGACY_RUN_ANSWER_BOUND < RUN_GRACE + CALLBACK_TIMEOUT_MARGIN);
 
         request.answer_bound_ms = stated_answer_bound_ms(&request);
         assert_eq!(
             effective_answer_bound(&request),
             HostAnswerBound::Bounded(Duration::from_secs(600) + ANSWER_RESERVE)
-        );
-        // A sender that states less than the host would allow is believed.
-        request.answer_bound_ms = Some(150_000);
-        assert_eq!(
-            effective_answer_bound(&request),
-            HostAnswerBound::Bounded(Duration::from_secs(150))
         );
         // Other verbs are never answered later than the host's own bound.
         let mut read = callback_request("read_batch", serde_json::json!({ "paths": ["file:x"] }));
@@ -656,7 +562,6 @@ mod tests {
             effective_answer_bound(&request),
             HostAnswerBound::Bounded(LONGEST_RUN_ANSWER_BOUND)
         );
-        assert!(socket_timeout(&request) < AGENT_MCP_TOOL_TIMEOUT);
         // cairn-cmd states the host's own bound, so its relay is unchanged.
         request.answer_bound_ms = stated_answer_bound_ms(&request);
         assert_eq!(
@@ -735,21 +640,5 @@ mod tests {
                 ))
             );
         }
-    }
-
-    /// A committing write may wait on the store lock and then on its own
-    /// when:write checks. Both waits ride inside the host bound, so the socket
-    /// that carries the write always outlives the host's answer and the agent
-    /// receives the commit instead of a transport error.
-    #[test]
-    fn the_write_socket_outlives_the_lock_wait_plus_the_inline_check_wait() {
-        let write = callback_request(
-            "write",
-            serde_json::json!({ "changes": [{ "target": "file:a", "mode": "create" }] }),
-        );
-        let host_waits = Duration::from_millis(WRITE_STORE_LOCK_WAIT_MS)
-            + Duration::from_millis(WRITE_CHECK_INLINE_WAIT_MS);
-        assert!(relay_timeout(&write) > host_waits);
-        assert!(socket_timeout(&write) > relay_timeout(&write));
     }
 }

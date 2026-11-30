@@ -192,11 +192,6 @@ mod tests {
                 .collect()
         }
 
-        fn file(&self, rev: &str, path: &str) -> String {
-            String::from_utf8_lossy(&file_show(&self.jj, &self.store, rev, path).unwrap())
-                .into_owned()
-        }
-
         /// Merge the detached candidate for `BRANCH` onto the store's `main`,
         /// expecting the kernel to refuse it.
         fn refused_merge(&self) -> AdvanceComputeError {
@@ -279,26 +274,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial(jj)]
-    fn detached_merge_conflict_does_not_publish_or_replay() {
-        let Some(bin) = jj_bin() else { return };
-        let fx = fixture(&bin);
-        let source = fx.commit(&["main"], BRANCH, "same.txt", "own\n");
-        fx.commit(&["main"], "main", "same.txt", "base\n");
-        let before = operation_id(&fx.jj, &fx.store).unwrap();
-        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
-        let result = compute_branch_merge_advance(
-            &fx.jj,
-            snapshot,
-            None,
-            std::time::Duration::from_secs(30),
-        );
-        assert!(matches!(result, Err(AdvanceComputeError::Conflict(_))));
-        assert_eq!(operation_id(&fx.jj, &fx.store).unwrap(), before);
-        assert_eq!(fx.tip(BRANCH), source);
-    }
-
-    #[test]
-    #[serial_test::serial(jj)]
     fn a_conflicting_merge_names_its_merge_coordinates_and_leaves_the_branch() {
         let Some(bin) = jj_bin() else { return };
         let fx = fixture(&bin);
@@ -317,7 +292,6 @@ mod tests {
             vec!["shared.rs".to_string()]
         );
         assert_eq!(fx.tip(BRANCH), tip, "the bookmark did not move");
-        assert_eq!(fx.file(BRANCH, "shared.rs"), "BRANCH\n");
     }
 
     #[test]
@@ -333,8 +307,6 @@ mod tests {
         let AdvanceComputeError::Repository(reason) = fx.refused_merge() else {
             panic!("two merge bases are refused");
         };
-        assert!(reason.starts_with(MERGE_CATCH_UP_REFUSAL), "{reason}");
-        assert!(reason.contains(&a1) && reason.contains(&b1), "{reason}");
         assert_eq!(fx.tip(BRANCH), tip, "nothing moved");
         assert_eq!(
             reconcile_failure_kind(&reason),

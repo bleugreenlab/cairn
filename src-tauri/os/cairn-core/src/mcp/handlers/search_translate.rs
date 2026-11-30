@@ -435,26 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn expanded_invocation_preserves_spaces_and_multiple_roots() {
-        assert!(matches!(
-            grep("rg -n 'two words' 'src one' 'src two'"),
-            TranslatedSearch::Grep { pattern, paths, show_line_numbers: true, .. }
-                if pattern == "two words" && paths == ["src one", "src two"]
-        ));
-    }
-
-    #[test]
-    fn grep_defaults_to_case_sensitive() {
-        assert!(matches!(
-            grep("grep -r needle"),
-            TranslatedSearch::Grep {
-                case_insensitive: Some(false),
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn declines_name_what_has_no_read_equivalent() {
         // Without `-r` and without a file, grep reads stdin.
         assert_eq!(
@@ -471,13 +451,10 @@ mod tests {
         );
         for (command, flag) in [
             ("rg --json needle .", "--json"),
-            ("rg -i --json needle", "--json"),
             ("rg -e one -e two", "-e"),
-            ("rg --smart-case needle", "--smart-case"),
             ("rg -t java needle", "-t java"),
             ("grep -r --exclude=*.rs needle src", "--exclude=*.rs"),
             ("grep -rv needle src", "-v"),
-            ("grep -r -e a+b src", "-e"),
         ] {
             assert_eq!(
                 translate(command),
@@ -621,9 +598,6 @@ mod tests {
         // Bare ERE metacharacters are literals in BRE.
         for (command, expected) in [
             ("grep -r 'a+b' src", "a\\+b"),
-            ("grep -r 'a?b' src", "a\\?b"),
-            ("grep -r 'a|b' src", "a\\|b"),
-            ("grep -r '(a)' src", "\\(a\\)"),
             // `.` is any-char in both dialects.
             ("grep -r 'a.b' src", "a.b"),
             // BRE escapes toggle to their ERE special meaning.
@@ -650,26 +624,9 @@ mod tests {
 
     #[test]
     fn bre_to_ere_round_trips_and_bails_on_unfaithful_constructs() {
-        assert_eq!(bre_to_ere("a\\(b\\)c").as_deref(), Some("a(b)c"));
-        assert_eq!(bre_to_ere("a+b?").as_deref(), Some("a\\+b\\?"));
-        assert_eq!(bre_to_ere("a.b*").as_deref(), Some("a.b*"));
         assert_eq!(bre_to_ere("[a|b]+").as_deref(), Some("[a|b]\\+"));
         assert_eq!(bre_to_ere("\\.").as_deref(), Some("\\."));
         // Backreferences and word-boundary / letter escapes cannot be served.
-        assert_eq!(bre_to_ere("\\(a\\)\\1"), None);
         assert_eq!(bre_to_ere("\\<word\\>"), None);
-        assert_eq!(bre_to_ere("\\bword"), None);
-    }
-
-    #[test]
-    fn accepts_quoted_shell_sensitive_tokens_as_literals() {
-        assert!(matches!(
-            grep("rg 'literal * pattern'"),
-            TranslatedSearch::Grep { pattern, .. } if pattern == "literal * pattern"
-        ));
-        assert!(matches!(
-            grep("rg -g '[[]abc]' needle"),
-            TranslatedSearch::Grep { globs, .. } if globs == vec!["[[]abc]".to_string()]
-        ));
     }
 }

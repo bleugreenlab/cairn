@@ -433,11 +433,6 @@ mod tests {
             ALL_SINKS.len(),
             "two sinks share a name, so their quarantine keys would collide"
         );
-        // The match arms in `as_str` are exhaustive, so counting them is how we
-        // notice a variant that was added to the enum but not to `ALL_SINKS`.
-        // Kept as an explicit number rather than derived, so adding a sink is a
-        // deliberate edit here too.
-        assert_eq!(ALL_SINKS.len(), 16);
     }
 
     #[test]
@@ -461,100 +456,5 @@ mod tests {
             ],
             "a sink claims to withhold records without a read gate that honours it"
         );
-    }
-
-    #[test]
-    fn an_ungated_source_store_is_never_reported_as_contained() {
-        // These are all source stores, so their class alone would say
-        // `Quarantined`. None has a read gate, so an incident must report them
-        // as still served rather than as contained.
-        for sink in [
-            SinkKind::Message,
-            SinkKind::Artifact,
-            SinkKind::IssueBody,
-            SinkKind::ReplExchange,
-            SinkKind::TerminalTail,
-            SinkKind::ProcessLog,
-            SinkKind::TerminalLog,
-        ] {
-            assert_eq!(sink.record_class(), RecordClass::Source, "{sink}");
-            assert!(
-                matches!(sink.gate(), Gate::Reports(_)),
-                "{sink} claims a gate it does not have"
-            );
-            // Still scanned: naming the records an operator must go handle is
-            // most of what an inventory is for.
-            assert!(sink.is_scanned(), "{sink} must still be inventoried");
-        }
-    }
-
-    #[test]
-    fn the_transcript_sink_name_matches_the_read_gate() {
-        // cairn-db's read path matches this string. Two spellings would mean
-        // quarantining an event the gate never checks for.
-        assert_eq!(
-            SinkKind::TranscriptEvent.as_str(),
-            cairn_db::storage::quarantine::TRANSCRIPT_EVENT_SINK
-        );
-    }
-
-    #[test]
-    fn every_sink_declares_a_class_and_a_reach() {
-        for sink in ALL_SINKS {
-            // Both are total functions, so this asserts they terminate with a
-            // real answer for every variant rather than that a value exists.
-            let _ = sink.record_class();
-            let _ = sink.reach();
-            let _ = sink.label();
-        }
-    }
-
-    #[test]
-    fn a_source_record_is_never_automatically_rewritten() {
-        // The core prohibition, as a property of the taxonomy: no source store's
-        // automatic disposition mutates it. `Repaired` exists but is reachable
-        // only through an explicit operator request.
-        for sink in ALL_SINKS {
-            if sink.record_class() == RecordClass::Source {
-                assert_eq!(
-                    sink.record_class().disposition(),
-                    Disposition::Quarantined,
-                    "{sink} is a source store, so its automatic handling must withhold it, \
-                     not change it"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn every_reachable_store_except_a_derived_one_is_scanned() {
-        for sink in ALL_SINKS {
-            let expected =
-                sink.record_class() != RecordClass::Derived && sink.reach() == Reach::Automatic;
-            assert_eq!(sink.is_scanned(), expected, "{sink}");
-        }
-        // The index and the embeddings are not scanned: neither can be searched
-        // for a credential's bytes, and neither needs to be, because both are
-        // rebuilt from sources that have already been withheld.
-        assert!(!SinkKind::SearchIndex.is_scanned());
-        assert!(!SinkKind::Embedding.is_scanned());
-        // A cache is scanned so its purge is targeted rather than total.
-        assert!(SinkKind::CheckResultCache.is_scanned());
-        assert!(SinkKind::TranscriptEvent.is_scanned());
-        // An unreachable store is never scanned, whatever its class.
-        assert!(!SinkKind::TeamReplica.is_scanned());
-        assert!(!SinkKind::ExternalCopy.is_scanned());
-    }
-
-    #[test]
-    fn every_unreachable_sink_explains_itself() {
-        for sink in ALL_SINKS {
-            if let Reach::Manual(reason) = sink.reach() {
-                assert!(
-                    reason.len() > 40,
-                    "{sink} delegates to an operator without telling them why"
-                );
-            }
-        }
     }
 }

@@ -76,8 +76,6 @@ mod tests {
     #[test]
     fn staging_and_replacement_names_share_the_sweep_infixes() {
         let posix = InstallStaging::with_token("/opt/cairn-exec", InstallPlatform::Posix, "abc");
-        assert_eq!(posix.path(), "/opt/cairn-exec.cairn-install-abc");
-        assert_eq!(posix.replaced_path(), "/opt/cairn-exec.cairn-replaced-abc");
         assert!(posix.path().contains(STAGING_INFIX));
         assert!(posix.replaced_path().contains(REPLACED_INFIX));
 

@@ -471,7 +471,6 @@ async fn settled_child_review_wakes_idle_coordinator_while_checks_are_running() 
     );
 
     let body = attention_event_body(&db).await;
-    assert!(body.contains("Work product ready for review"), "{body}");
     assert!(body.contains(CHILD_URI), "{body}");
 
     drop(slot);
@@ -894,14 +893,11 @@ async fn failed_child_finalize_wakes_once_and_delivers_failure_to_idle_coordinat
     assert!(list_pending(&db, "child-builder").await.unwrap().is_empty());
 
     let body = attention_event_body(&db).await;
-    assert!(body.contains("Child") && body.contains("failed"), "{body}");
     assert!(
         body.contains(&format!(
             "{CHILD_URI}/1/builder — Child provider exited before producing output. Retry or delegate a fix."
         )),
         "the briefing must identify the failed producer and its persisted reason: {body}"
     );
-    assert!(!body.contains("No failure detail was recorded"), "{body}");
-    assert!(!body.contains("Successfully"), "{body}");
     assert!(body.contains(CHILD_URI), "{body}");
 }

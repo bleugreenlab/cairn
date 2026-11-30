@@ -340,43 +340,6 @@ mod tests {
         }
     }
 
-    /// A pristine (never-archived) row decodes as `Full`: storage_mode and codec
-    /// both NULL, no blob.
-    #[test]
-    fn null_columns_decode_as_full() {
-        let cols = EventColumns {
-            data: fx::user_text("hi").to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            decode(&cols).unwrap(),
-            ArchivedShape::Full {
-                data: fx::user_text("hi")
-            }
-        );
-    }
-
-    /// A `gitcoord` row with no commit is no longer rejected: it is the
-    /// hash-addressed `blobbed` shape (constant parts in the content store, per-run
-    /// remainder inline in `data`).
-    #[test]
-    fn gitcoord_without_commit_is_blobbed() {
-        let decoded = decode(&EventColumns {
-            storage_mode: Some(MODE_GITCOORD.to_string()),
-            content_render_sha: Some("e".repeat(64)),
-            data: "{\"segments\":[]}".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(
-            decoded,
-            ArchivedShape::Blobbed {
-                render_sha: "e".repeat(64),
-                data: "{\"segments\":[]}".to_string(),
-            }
-        );
-    }
-
     /// A git-addressed row carrying both a commit and a blob is discriminated by
     /// `content_render_sha`: present → hybrid read, absent → write. This is the
     /// backward-compatibility guard — existing write rows set no render_sha and

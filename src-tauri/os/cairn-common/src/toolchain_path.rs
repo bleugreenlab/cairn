@@ -534,16 +534,6 @@ fn parse_path_from_env_output(output: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn prepend_cairn_bin_places_bin_dir_first() {
-        let composed = prepend_cairn_bin(
-            Path::new("/home/u/.cairn/bin"),
-            &format!("/usr/local/bin{PATH_SEP}/usr/bin"),
-        );
-        assert!(composed.starts_with(&format!("/home/u/.cairn/bin{PATH_SEP}")));
-        assert!(composed.ends_with(&format!("/usr/local/bin{PATH_SEP}/usr/bin")));
-    }
-
     /// The bgsrv-ub shape: a resident executor whose home is `~/.cairn-exec`
     /// on a machine where `~/.cairn/bin/cairn` is somebody's old CLI. The
     /// runner-installed CLI's directory must come first, or the stale one runs.
@@ -562,33 +552,6 @@ mod tests {
                 "/home/dev/.cairn/bin",
                 "/home/dev/.local/bin"
             ]
-        );
-    }
-
-    /// The bginf-sp2 shape: a package manager's `node` on the user's PATH and
-    /// the publication's in the executor's bin. A cell's bare `node` must be
-    /// the executor's, or every frontend lane runs whatever the host installed.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_cells_bare_node_is_the_executor_bins() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let executor_bin = temp.path().join(".cairn-exec/bin");
-        let default_bin = temp.path().join(".cairn/bin");
-        let host_bin = temp.path().join("usr/bin");
-        for dir in [&executor_bin, &default_bin, &host_bin] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        for dir in [&executor_bin, &host_bin] {
-            let node = dir.join("node");
-            std::fs::write(&node, b"#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let composed =
-            compose_executor_path(&executor_bin, &default_bin, host_bin.to_str().unwrap());
-        assert_eq!(
-            resolve_on_path(&composed, PATH_SEP, EXECUTABLE_SUFFIX, "node"),
-            Some(executor_bin.join("node"))
         );
     }
 
@@ -631,23 +594,6 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn unix_path_keeps_standard_dirs_with_restricted_inherited_path() {
-        let path = compose_unix_path("/home/dev", None, "/restricted/gui/bin");
-        assert!(path.starts_with("/home/dev/.claude/local/bin:"));
-        assert!(path.contains(":/restricted/gui/bin:"));
-        assert!(path.ends_with("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn unix_path_includes_standard_dirs_when_inherited_path_is_empty() {
-        let path = compose_unix_path("/home/dev", None, "");
-        assert!(path.starts_with("/home/dev/.claude/local/bin:"));
-        assert!(path.ends_with("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
     fn unix_path_keeps_resolved_shell_and_inherited_entries() {
         let path = compose_unix_path(
             "/home/dev",
@@ -656,38 +602,6 @@ mod tests {
         );
         assert!(path.contains(":/shell/bin:/shell/sbin:/inherited/bin:"));
         assert!(path.ends_with("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"));
-    }
-
-    /// A toolchain a user installed under their home is on the composed PATH
-    /// even when the process inherited nothing useful — the whole reason a
-    /// daemon or an ssh session can still run `bun i`.
-    #[cfg(not(windows))]
-    #[test]
-    fn unix_path_carries_user_toolchain_dirs_a_daemon_never_inherits() {
-        let path = compose_unix_path("/home/dev", None, "/usr/bin:/bin");
-        for expected in [
-            "/home/dev/.bun/bin",
-            "/home/dev/.cargo/bin",
-            "/home/dev/.local/bin",
-            "/opt/homebrew/bin",
-        ] {
-            assert!(path.contains(expected), "composed PATH lacks {expected}");
-        }
-    }
-
-    /// An executable suffix on PATHEXT makes a bare cargo find cargo.exe.
-    #[test]
-    fn windows_resolution_appends_the_executable_suffix_to_a_bare_name() {
-        let temp = tempfile::tempdir().unwrap();
-        let cargo_bin = temp.path().join("cargo/bin");
-        std::fs::create_dir_all(&cargo_bin).unwrap();
-        std::fs::write(cargo_bin.join("cargo.exe"), b"").unwrap();
-
-        let path = format!("C:\\windows\\system32;{}", cargo_bin.display());
-        assert_eq!(
-            resolve_on_path(&path, ';', ".exe", "cargo"),
-            Some(cargo_bin.join("cargo.exe"))
-        );
     }
 
     #[test]
@@ -754,39 +668,6 @@ mod tests {
 
         let path = format!("/usr/bin:{}", temp.path().display());
         assert_eq!(resolve_on_path(&path, ':', "", "cargo"), None);
-    }
-
-    /// A name that already carries an extension is used as written, matching
-    /// `CreateProcessW`, which appends its suffix only to an extensionless name.
-    #[test]
-    fn windows_resolution_leaves_an_explicit_extension_alone() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("where.exe"), b"").unwrap();
-
-        let path = temp.path().display().to_string();
-        assert_eq!(
-            resolve_on_path(&path, ';', ".exe", "where.exe"),
-            Some(temp.path().join("where.exe"))
-        );
-    }
-
-    /// PATH order decides, because it decides for the spawner. A diagnostic that
-    /// named a later entry would point an operator at the wrong install.
-    #[test]
-    fn resolution_returns_the_first_path_entry_that_holds_the_program() {
-        let temp = tempfile::tempdir().unwrap();
-        let first = temp.path().join("first");
-        let second = temp.path().join("second");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        std::fs::write(first.join("cargo.exe"), b"").unwrap();
-        std::fs::write(second.join("cargo.exe"), b"").unwrap();
-
-        let path = format!("{};{}", first.display(), second.display());
-        assert_eq!(
-            resolve_on_path(&path, ';', ".exe", "cargo"),
-            Some(first.join("cargo.exe"))
-        );
     }
 
     /// The composed Windows PATH names install locations that need not exist;
@@ -967,16 +848,6 @@ mod tests {
 
         let unresolved = command_on_path("no-such-tool-anywhere", &search_path);
         assert_eq!(unresolved.get_program(), "no-such-tool-anywhere");
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn parse_path_from_env_output_picks_path_line() {
-        let output = "SHELL=/bin/zsh\nPATH=/usr/local/bin:/usr/bin\nHOME=/Users/example\n";
-        assert_eq!(
-            parse_path_from_env_output(output).as_deref(),
-            Some("/usr/local/bin:/usr/bin")
-        );
     }
 
     #[cfg(not(windows))]

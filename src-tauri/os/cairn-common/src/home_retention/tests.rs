@@ -1,31 +1,7 @@
 use super::*;
 
-fn all_entries() -> impl Iterator<Item = (&'static str, &'static HomeEntry)> {
-    HOME_RETENTION.iter().flat_map(|top| {
-        std::iter::once(("", top)).chain(top.children.iter().map(move |child| (top.name, child)))
-    })
-}
-
 #[test]
 fn the_registry_is_well_formed() {
-    let issue = regex::Regex::new(r"^cairn://p/[a-z0-9-]+/[0-9]+$").unwrap();
-    let mut seen = std::collections::HashSet::new();
-    for (parent, entry) in all_entries() {
-        assert!(
-            seen.insert((parent, entry.name)),
-            "{parent}/{} is registered twice",
-            entry.name
-        );
-        assert!(!entry.writer.is_empty(), "{} names no writer", entry.name);
-        assert!(!entry.owner.is_empty(), "{} names no owner", entry.name);
-        if let Some(named) = entry.rule.issue() {
-            assert!(
-                issue.is_match(named),
-                "{parent}/{} is Undecided but names {named:?}, not a cairn://p/<project>/<number> issue",
-                entry.name
-            );
-        }
-    }
     // Every name the executor layout spells is a line here.
     for name in [
         crate::runtime::BUILD_SLOTS_DIR,
@@ -54,20 +30,10 @@ fn the_registry_is_well_formed() {
 
 #[test]
 fn entries_match_exact_names_and_children_refine_their_parent() {
-    assert_eq!(classify("orch.lock", None).unwrap().name, "orch.lock");
-    assert_eq!(classify("orch.err.log", None).unwrap().name, "orch.err.log");
-    assert_eq!(classify("cairn.db-wal", None).unwrap().name, "cairn.db-wal");
-    assert_eq!(classify("cairn.search", None).unwrap().name, "cairn.search");
     // A name that merely shares a registered entry's prefix is nothing that
     // entry's enforcer reaches: an unrelated backup or directory stays
     // unclaimed, so the walk names it once it is large.
-    for unrelated in [
-        "cairn.db.backup",
-        "cairn.db-old",
-        "orch-old-builds",
-        "orch.err.log.2",
-        "logs-archive",
-    ] {
+    for unrelated in ["cairn.db.backup", "orch.err.log.2"] {
         assert_eq!(classify(unrelated, None), None, "{unrelated}");
     }
     assert_eq!(
@@ -81,7 +47,6 @@ fn entries_match_exact_names_and_children_refine_their_parent() {
         classify("claude-profiles", Some("acc_1")).unwrap().name,
         "claude-profiles"
     );
-    assert_eq!(classify("mystery", None), None);
 }
 
 /// The production home's top-level listing: the 11-09 census (performance

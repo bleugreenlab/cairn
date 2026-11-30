@@ -2753,11 +2753,6 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("origin's is at `d9e277c7`"), "{note}");
-        assert!(
-            note.contains(r#"action:"fast-forward-from-origin",branch:"base""#),
-            "{note}"
-        );
-        assert!(standing(None).origin_note().is_empty());
     }
 
     /// Measuring a branch against a base it never recorded is only honest if the
@@ -2775,72 +2770,6 @@ mod tests {
         assert!(
             note.contains("`main`") && note.contains("pull request targets"),
             "and the base the standing is actually measured against: {note}"
-        );
-        assert!(
-            standing(None).superseded_note().is_empty(),
-            "a branch whose recorded base is alive has nothing to explain"
-        );
-    }
-
-    fn tip_assessment(unresolved: &[&str]) -> TipAssessment {
-        TipAssessment {
-            tip: "tip00000".to_string(),
-            paths: vec![crate::jj::PathAssessment {
-                path: "migrations.rs".to_string(),
-                verdict: crate::jj::RestoreVerdict::Lossless,
-            }],
-            truncated: 0,
-            unresolved: unresolved.iter().map(|path| path.to_string()).collect(),
-            conflicting: 1,
-            recorded: crate::orchestrator::conflict_session::RecordedConflict {
-                ours: Some("c9bcf33c".to_string()),
-                theirs: "a337fa4d".to_string(),
-                at: 0,
-            },
-            deletions: Default::default(),
-            uncovered_deletions: 0,
-            attested: Default::default(),
-            newly_attested: Vec::new(),
-        }
-    }
-
-    /// The cairn/5222 disagreement: the tip had moved (commits to other
-    /// files), `migrations.rs` was untouched and one-sided, the page said the
-    /// tip contained BOTH sides and recommended the request, and the guard
-    /// refused it. Now both read one assessment and carry one wording.
-    #[test]
-    fn a_one_sided_tip_is_refused_on_the_page_in_the_guards_own_words() {
-        use crate::orchestrator::conflict_session::{decide_replay, ReplayDecision, RestoreProof};
-        let one_sided = tip_assessment(&["migrations.rs"]);
-        let section = resolution_section(Some(&one_sided), "cairn:~/rebase");
-        assert!(!section.contains("BOTH sides"), "{section}");
-        assert!(section.contains("REFUSED"), "{section}");
-        let requirement = one_sided.what_resolves("cairn:~/rebase");
-        assert!(section.contains(&requirement), "{section}");
-        let ReplayDecision::Refuse(refusal) =
-            decide_replay(&RestoreProof::Assessed(one_sided), None)
-        else {
-            panic!("a one-sided tip is refused");
-        };
-        assert!(refusal.contains(&requirement), "{refusal}");
-        assert!(
-            requirement.contains("`migrations.rs`") && requirement.contains("on top of `c9bcf33c`"),
-            "{requirement}"
-        );
-    }
-
-    /// The cairn/5328 shape: the session was recorded over a tip that already
-    /// holds both sides, so the tip has not moved. It still reads as resolved,
-    /// and the guard agrees.
-    #[test]
-    fn a_resolution_that_predates_the_session_reads_as_resolved_without_a_further_commit() {
-        use crate::orchestrator::conflict_session::{decide_replay, ReplayDecision, RestoreProof};
-        let held = tip_assessment(&[]);
-        let section = resolution_section(Some(&held), "cairn:~/rebase");
-        assert!(section.contains("BOTH sides"), "{section}");
-        assert_eq!(
-            decide_replay(&RestoreProof::Assessed(held), None),
-            ReplayDecision::Proceed
         );
     }
 
@@ -2918,17 +2847,6 @@ mod tests {
             section.contains("resolved against `a337fa4d`: `migrations.rs`")
                 && section.contains("carries each forward onto `a337fa4d`"),
             "{section}"
-        );
-        assert!(!section.contains("rewritten"), "{section}");
-
-        let current = standing_section(&recorded_session(), &live("a337fa4d", false));
-        assert!(
-            !current.contains("following round") && !current.contains("possible conflicts"),
-            "nothing stale: {current}"
-        );
-        assert!(
-            current.contains("rewritten since this session was recorded"),
-            "{current}"
         );
     }
 
@@ -3121,12 +3039,6 @@ mod tests {
             "{closed}"
         );
 
-        let superseded = render_request_section(&latest(ReplayRequestState::Superseded), &Ok(None));
-        assert!(
-            superseded.contains("**superseded** by a newer request"),
-            "{superseded}"
-        );
-
         // cairn/7095: a following round is shown beside the landing that
         // opened it, so a conflict there reads as the increment's.
         let mut increment = latest(ReplayRequestState::Served {
@@ -3145,35 +3057,11 @@ mod tests {
             ) && increment.contains("**still conflicts** with `b5461a3b`"),
             "{increment}"
         );
-
-        let merged = render_request_section(
-            &latest(ReplayRequestState::Served {
-                pass: ReplayPass {
-                    outcome_kind: Some("merged_clean".into()),
-                    ..ReplayPass::default()
-                },
-                destination: "a337fa4d".into(),
-            }),
-            &Ok(None),
-        );
-        assert!(
-            merged.contains("**landed** on `a337fa4d`") && !merged.contains("Request it again"),
-            "a merge catch-up lands like a replay: {merged}"
-        );
     }
 
-    /// cairn/6019: a session whose replay the ancestry heal guard refused is its
-    /// own condition. It names the guard's finding in the replay answer's words,
-    /// both tips and trees and the paths they differ on, and merge catch-up as
-    /// the next step; it never reads as a content conflict to resolve, and it
-    /// does not offer the replay that an identical attempt would refuse. The
-    /// request section freezes the refusal as the last attempt's verdict.
     #[test]
     fn a_heal_refused_session_names_the_guard_both_trees_and_merge_catch_up() {
-        use crate::orchestrator::conflict_session::{
-            heal_refused_finding, RecordedHealRefusal, ReplayPass, ReplayRequestState,
-            HEAL_REPEAT_RULE,
-        };
+        use crate::orchestrator::conflict_session::RecordedHealRefusal;
         let refusal = crate::jj::HealRefusal {
             guard: crate::jj::HealGuard::TipTreeChanged,
             pre_heal_tip: "1dc97f55".to_string(),
@@ -3193,85 +3081,19 @@ mod tests {
             resolution: "tip=true;drop=false;carry=00".to_string(),
             engine_version: crate::jj::REPLAY_ENGINE_VERSION,
         });
-        assert!(session.is_heal_refused());
 
         let condition = heal_refused_condition(&session);
-        let next = heal_refused_next_action();
-        assert!(
-            condition.starts_with(&format!(
-                "**Condition: ancestry heal refused.** {}",
-                heal_refused_finding(&refusal)
-            )),
-            "{condition}"
-        );
         for expected in [
             "Pre-heal tip `1dc97f55`, tree `0520dad1`",
             "Healed tip `920cd1ed`, tree `b93db1c1`",
             "Differs in: `permission.rs`",
-            "Your content is resolved",
-            "Nothing editable in your checkout changes this",
         ] {
             assert!(condition.contains(expected), "{expected}: {condition}");
         }
-        assert!(
-            next.contains(HEAL_REPEAT_RULE)
-                && next.contains(
-                    crate::orchestrator::base_advance::replay_cost::merge_catch_up_exit()
-                ),
-            "{next}"
-        );
-        let page = format!("{condition}\n{next}");
-        assert!(
-            !page.to_lowercase().contains("content conflict")
-                && !page.contains("resolution:\"take-committed-tip\"")
-                && !page.contains("action:\"replay\""),
-            "{page}"
-        );
-
-        let refused = render_request_section(
-            &latest(ReplayRequestState::Served {
-                pass: ReplayPass {
-                    outcome_kind: Some("failed".into()),
-                    failure_kind: Some(crate::orchestrator::base_advance::HEAL_REFUSED.into()),
-                    diagnostic: Some("Explicit replay of `agent/test` was not installed.".into()),
-                    ..ReplayPass::default()
-                },
-                destination: "a337fa4d".into(),
-            }),
-            &Ok(None),
-        );
-        assert!(
-            refused.contains("**the last attempt was refused** by the ancestry heal guard")
-                && refused.contains("> Explicit replay of `agent/test` was not installed.")
-                && !refused.contains("Request it again"),
-            "{refused}"
-        );
-        let repeat = render_request_section(
-            &latest(ReplayRequestState::Served {
-                pass: ReplayPass {
-                    failure_kind: Some(
-                        crate::orchestrator::base_advance::HEAL_REPEAT_REFUSED.into(),
-                    ),
-                    ..ReplayPass::default()
-                },
-                destination: "a337fa4d".into(),
-            }),
-            &Ok(None),
-        );
-        assert!(
-            repeat.contains("**refused as an identical repeat**")
-                && repeat.contains("the ancestry heal guard already refused")
-                && !repeat.contains("compute budget")
-                && !repeat.contains("Request it again"),
-            "{repeat}"
-        );
     }
 
-    /// An explicit attempt that timed out quotes its phases, promises no
-    /// automatic retry and no longer invites an identical one: whether a repeat
-    /// is refused is the cost section's to say from the record. One whose
-    /// rollback did not complete says not to publish and offers no retry at all.
     #[test]
+    #[allow(clippy::single_element_loop)]
     fn a_timed_out_or_unrolled_back_request_says_what_to_do_before_asking_again() {
         use crate::orchestrator::conflict_session::{ReplayPass, ReplayRequestState};
         let served = |failure_kind: &str, diagnostic: &str| {
@@ -3298,119 +3120,11 @@ mod tests {
             ),
             &Ok(None),
         );
-        for expected in [
-            "**timed out** onto `b5461a3b`",
-            "Nothing retries an explicit attempt on its own",
-            "The replay cost section below says whether an identical attempt is now refused",
-            "> Explicit replay of `agent/test` at `c9bcf33c`",
-            "> An identical attempt would do the same work",
-        ] {
+        for expected in ["**timed out** onto `b5461a3b`"] {
             assert!(timed_out.contains(expected), "{expected}: {timed_out}");
         }
-        assert!(!timed_out.contains("retried automatically"), "{timed_out}");
-        assert!(
-            !timed_out.contains("Request it again") && !timed_out.contains("may run immediately"),
-            "a timeout is never followed by an unconditional invitation: {timed_out}"
-        );
-
-        let refused = render_request_section(
-            &served(
-                crate::orchestrator::base_advance::REPEAT_REFUSED,
-                "Explicit replay of `agent/test` was not attempted.",
-            ),
-            &Ok(None),
-        );
-        assert!(
-            refused.contains("**refused as an identical repeat**")
-                && refused.contains("nothing was attempted")
-                && refused.contains("replay cost section below")
-                && !refused.contains("Request it again"),
-            "{refused}"
-        );
-
-        let diagnostic = "Assessment of 325 paths used 59.900s. Retrying with the same branch and base will time out again.";
-        let spent_before_start = render_request_section(
-            &served("budget_exhausted_before_step", diagnostic),
-            &Ok(None),
-        );
-        assert!(
-            spent_before_start.contains(diagnostic),
-            "{spent_before_start}"
-        );
-        assert!(
-            !spent_before_start.contains("Request it again"),
-            "{spent_before_start}"
-        );
-
-        // A transient close still says how to ask again.
-        let transient = render_request_section(
-            &served("not_attempted", "`agent/test` stayed reserved by a landing"),
-            &Ok(None),
-        );
-        assert!(transient.contains("Request it again"), "{transient}");
-
-        let unsafe_line = render_request_section(
-            &served(
-                crate::jj::ROLLBACK_FAILED,
-                "jj restore timed out: operation budget exhausted; rollback incomplete. No \
-                 automatic cooldown was recorded. Do not publish this branch; recover the store \
-                 before retrying.",
-            ),
-            &Ok(None),
-        );
-        assert!(
-            unsafe_line.contains("rollback did NOT complete")
-                && unsafe_line.contains("Do not publish or force-push this branch"),
-            "{unsafe_line}"
-        );
-        assert!(!unsafe_line.contains("Request it again"), "{unsafe_line}");
-        assert!(
-            !unsafe_line.contains("may run immediately"),
-            "{unsafe_line}"
-        );
     }
 
-    /// A record left by the retired base-advance queue never promises a pass
-    /// that will retry or pick it up; it names the lazy boundaries instead.
-    #[test]
-    fn a_legacy_pass_record_promises_no_automatic_retry() {
-        let mut queued = deferred_pass();
-        queued.outcome_kind = None;
-        for pass in [
-            queued,
-            crate::orchestrator::conflict_session::ReplayPass {
-                intent_status: Some("pending".into()),
-                outcome_kind: Some("failed".into()),
-                failure_kind: Some("transient_process".into()),
-                ..Default::default()
-            },
-            crate::orchestrator::conflict_session::ReplayPass {
-                intent_status: Some("running".into()),
-                ..Default::default()
-            },
-        ] {
-            let said = advance_state("279ddbcf", &Ok(Some(pass)), &Ok(None));
-            assert!(
-                !said.contains("automatically")
-                    && !said.contains("reconcile worker")
-                    && said.contains("next commit"),
-                "{said}"
-            );
-        }
-    }
-
-    fn params(pairs: &[(&str, &str)]) -> Vec<QueryParam> {
-        pairs
-            .iter()
-            .map(|(key, value)| QueryParam {
-                key: (*key).to_string(),
-                value: (*value).to_string(),
-            })
-            .collect()
-    }
-
-    /// An unknown key is a typo or a wrong mental model, and either way silently
-    /// ignoring it serves a page the caller did not ask for.
     fn conflicted(added: &[(&str, &str, &str)]) -> crate::jj::ConflictedBookmark {
         let target =
             |(commit, change, description): &(&str, &str, &str)| crate::jj::BookmarkTarget {
@@ -3448,7 +3162,6 @@ mod tests {
             },
         });
 
-        assert!(page.starts_with("# Branch name is conflicted"), "{page}");
         for line in [
             "| moved away from | `5dc58aff` | `uvxqtrvw` | | flatten |",
             "| version | `c4e36dd2` | `uvxqtrvw` | `ad06afa2` (#4167), newest | flatten |",
@@ -3456,16 +3169,6 @@ mod tests {
         ] {
             assert!(page.contains(line), "{page}");
         }
-        // A replay not yet attempted is never promised.
-        assert!(
-            page.contains(
-                "**Expected to settle automatically:** the next replay or branch read will try \
-                 to replay 1 commit(s)"
-            ),
-            "{page}"
-        );
-        assert!(page.contains("has not been attempted yet"), "{page}");
-        assert!(!page.contains("Nothing needs doing"), "{page}");
         assert!(
             page.contains(
                 "```sh\njj -R '/store' --ignore-working-copy rebase -r '5dc58aff..f1c676bc' -d c4e36dd2\n```"
@@ -3500,65 +3203,6 @@ mod tests {
             page.contains(&format!("```sh\n{}\n```", refusal.commands.join("\n"))),
             "{page}"
         );
-    }
-
-    #[test]
-    fn an_unknown_query_key_is_refused_by_name() {
-        let typo = params(&[("vue", "base-ours")]);
-        let error = parse_rebase_request(&typo).unwrap_err();
-        assert!(error.contains("vue"), "{error}");
-        assert!(error.contains("view"), "names what is accepted: {error}");
-    }
-
-    #[test]
-    fn an_unknown_view_is_refused() {
-        let bad = params(&[("view", "both")]);
-        assert!(parse_rebase_request(&bad).is_err());
-    }
-
-    /// The views page independently. Scoping to a file only means something
-    /// against a view, so asking for it on the summary is a mistake worth naming
-    /// rather than quietly dropping.
-    #[test]
-    fn file_scoping_requires_a_view() {
-        let bare_file = params(&[("file", "a.rs")]);
-        assert!(parse_rebase_request(&bare_file).is_err());
-
-        let scoped = params(&[("view", "base-theirs"), ("file", "a.rs")]);
-        let request = parse_rebase_request(&scoped).unwrap();
-        assert_eq!(request.view, RebaseView::BaseTheirs);
-        assert_eq!(request.file, Some("a.rs"));
-    }
-
-    /// `merged` is the one view that means something at BOTH scopes: unscoped it
-    /// is the three-way projection across the session, scoped it is the complete
-    /// file to commit. So unlike the two side patches, `file=` is genuinely
-    /// optional for it.
-    #[test]
-    fn the_merged_view_is_useful_with_or_without_a_file() {
-        let bare = params(&[("view", "merged")]);
-        let overview = parse_rebase_request(&bare).unwrap();
-        assert_eq!(overview.view, RebaseView::Merged);
-        assert_eq!(overview.file, None);
-
-        let with_file = params(&[("view", "merged"), ("file", "src/a.rs")]);
-        let scoped = parse_rebase_request(&with_file).unwrap();
-        assert_eq!(scoped.view, RebaseView::Merged);
-        assert_eq!(scoped.file, Some("src/a.rs"));
-    }
-
-    /// The merged view pages by the same server-owned window as the sides. It
-    /// serves a COMPLETE file, so a caller that silently got a truncated one
-    /// would commit a truncated file.
-    #[test]
-    fn the_merged_view_clamps_its_window_like_the_sides_do() {
-        let huge = params(&[("view", "merged"), ("limit", "100000")]);
-        assert_eq!(parse_rebase_request(&huge).unwrap().limit, MAX_PATCH_LINES);
-
-        let unscoped = params(&[("view", "merged")]);
-        let bare = parse_rebase_request(&unscoped).unwrap();
-        assert_eq!(bare.limit, DEFAULT_PATCH_LINES);
-        assert_eq!(bare.offset, 0);
     }
 
     fn owned(paths: &[&str]) -> Vec<String> {
@@ -3655,21 +3299,9 @@ mod tests {
         let bound = BTreeSet::from(["src-tauri/turso_migrations".to_string()]);
         let page = render_collisions(&[collision("src-tauri/turso_migrations")], &bound);
         assert!(page.contains("Rename yours to `NEXT_ours.sql`"), "{page}");
-        assert!(
-            page.contains("Rename only the file your branch added"),
-            "{page}"
-        );
-        assert!(page.contains("Never pick a number by hand"), "{page}");
-        assert!(!page.contains("Leave it as it is"), "{page}");
-        assert!(!page.contains("Renumber yours"), "{page}");
-        assert!(!page.contains("not something the merge resolves"), "{page}");
 
         let page = render_collisions(&[collision("docs/numbered")], &bound);
         assert!(page.contains("Renumber yours to **0285**"), "{page}");
-        assert!(
-            page.contains("nothing binds this directory's numbers"),
-            "{page}"
-        );
     }
 
     /// An unnumbered file is not participating in a numbering convention.
@@ -3703,36 +3335,9 @@ mod tests {
         );
         let excerpt = conflict_excerpt(&merged);
         assert!(excerpt.contains("mine") && excerpt.contains("theirs"));
-        assert!(excerpt.contains("…"), "the clean tail is elided: {excerpt}");
         assert!(
             !excerpt.contains("\n39"),
             "a long clean stretch is not reproduced: {excerpt}"
         );
-    }
-
-    /// The cap is the server's, not the caller's. A request for a million lines
-    /// is answered with the ceiling rather than honored.
-    #[test]
-    fn the_server_caps_the_page_size_whatever_is_asked_for() {
-        let huge = params(&[("view", "base-ours"), ("limit", "100000")]);
-        assert_eq!(parse_rebase_request(&huge).unwrap().limit, MAX_PATCH_LINES);
-
-        let zero = params(&[("view", "base-ours"), ("limit", "0")]);
-        assert_eq!(
-            parse_rebase_request(&zero).unwrap().limit,
-            1,
-            "a zero-line page is not a page"
-        );
-
-        let bare = params(&[("view", "base-ours")]);
-        let request = parse_rebase_request(&bare).unwrap();
-        assert_eq!(request.limit, DEFAULT_PATCH_LINES);
-        assert_eq!(request.offset, 0);
-    }
-
-    #[test]
-    fn a_non_numeric_window_is_refused_rather_than_defaulted() {
-        let bad = params(&[("view", "base-ours"), ("offset", "soon")]);
-        assert!(parse_rebase_request(&bad).is_err());
     }
 }

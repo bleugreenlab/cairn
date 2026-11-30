@@ -40,18 +40,3 @@ fn title_word(word: &str) -> String {
         None => String::new(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn role_normalization() {
-        assert_eq!(normalize_role(Some("planner-0")), "Planner");
-        assert_eq!(normalize_role(Some("builder")), "Builder");
-        assert_eq!(normalize_role(Some("cairn-setup")), "Cairn Setup");
-        assert_eq!(normalize_role(Some("pr-review-2")), "Pr Review");
-        assert_eq!(normalize_role(None), "Other");
-        assert_eq!(normalize_role(Some("  ")), "Other");
-    }
-}

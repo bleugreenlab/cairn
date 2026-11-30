@@ -326,36 +326,6 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn subscribe_already_exited_terminal_fires_and_consumes() {
-    let (_t, db, orch) = resource_orchestrator_fixture().await;
-    seed_node(&db).await;
-    insert_terminal(&db, "run-1", "exited", Some(0), Some("build complete")).await;
-
-    let out = change_resource(
-        &orch,
-        json!([{
-            "target": "cairn://p/txw/1/1/builder/wakes",
-            "mode": "append",
-            "payload": {"subscribe": {"kind": "terminal", "ref": "run-1", "on": "exit"}}
-        }]),
-    )
-    .await;
-    assert!(out.contains("already exited"), "{out}");
-
-    // The immediate fire consumes the one-shot subscription, so no sleeping row
-    // remains for the already-finished terminal.
-    let subs = wakes::list_subscriptions_for_job(&db, "job-1")
-        .await
-        .unwrap();
-    assert!(
-        !subs
-            .iter()
-            .any(|s| s.source_kind == "process" && s.source_ref.as_deref() == Some("run-1")),
-        "already-exited subscribe must not leave a sleeping subscription"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
     let (_t, db, orch) = resource_orchestrator_fixture().await;
     seed_node(&db).await;

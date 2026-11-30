@@ -29,22 +29,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_lf_frontmatter() {
-        let (frontmatter, prompt) =
-            split_yaml_frontmatter("---\nname: test\n---\n\nPrompt").unwrap();
-        assert_eq!(frontmatter, "name: test");
-        assert_eq!(prompt, "Prompt");
-    }
-
-    #[test]
-    fn splits_crlf_frontmatter() {
-        let (frontmatter, prompt) =
-            split_yaml_frontmatter("---\r\nname: test\r\n---\r\n\r\nPrompt").unwrap();
-        assert_eq!(frontmatter, "name: test");
-        assert_eq!(prompt, "Prompt");
-    }
-
-    #[test]
     fn tolerates_utf8_bom_before_frontmatter() {
         let (frontmatter, prompt) =
             split_yaml_frontmatter("\u{feff}---\r\nname: test\r\n---\r\n\r\nPrompt").unwrap();

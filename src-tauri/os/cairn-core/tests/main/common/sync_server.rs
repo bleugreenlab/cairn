@@ -2,9 +2,7 @@
 //!
 //! Extracted from `turso_sync_roundtrip.rs` so the team-sync loop tests reuse
 //! it. Honors `CAIRN_TEST_SYNC_URL` first; otherwise spawns the pinned `tursodb`
-//! ([`tursodb_bin`]) and tears it down on drop. A process we own can be stopped
-//! and restarted on the same address and backing file — the transient-outage
-//! test needs that.
+//! ([`tursodb_bin`]) and tears it down on drop.
 //!
 //! Spawning `tursodb`, binding loopback, and writing temp files are all permitted
 //! inside the worktree fence, so these suites run in every lane — provided the
@@ -20,7 +18,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use cairn_core::internal::storage::{LocalDb, MigrationRunner, TEAM_MIGRATIONS};
 use tempfile::{tempdir, TempDir};
 
 /// A sync server endpoint for a test: either an externally provided URL
@@ -28,9 +25,6 @@ use tempfile::{tempdir, TempDir};
 /// tear down on drop.
 pub struct SyncServer {
     url: String,
-    /// `Some` only for a process we spawned (and so can stop/restart).
-    addr: Option<String>,
-    db_path: Option<PathBuf>,
     child: Option<Child>,
     _dir: Option<TempDir>,
 }
@@ -66,28 +60,11 @@ impl SyncServer {
         None
     }
 
-    /// A sync server this process OWNS, so it can be stopped and restarted to
-    /// simulate an outage. `None` — with a declared skip — only when the operator
-    /// pointed the suite at an external `CAIRN_TEST_SYNC_URL` we may not kill.
-    pub fn require_owned(test: &str) -> Option<Self> {
-        let server = Self::require(test)?;
-        if server.is_owned() {
-            return Some(server);
-        }
-        eprintln!(
-            "skipping {test}: an external CAIRN_TEST_SYNC_URL cannot be stopped and restarted"
-        );
-        super::record_skip(test, "external-sync-server");
-        None
-    }
-
     fn try_locate_or_spawn() -> Option<Self> {
         if let Ok(url) = std::env::var("CAIRN_TEST_SYNC_URL") {
             if !url.is_empty() {
                 return Some(Self {
                     url,
-                    addr: None,
-                    db_path: None,
                     child: None,
                     _dir: None,
                 });
@@ -104,8 +81,6 @@ impl SyncServer {
         wait_until_listening(&addr)?;
         Some(Self {
             url: format!("http://{addr}"),
-            addr: Some(addr),
-            db_path: Some(db_path),
             child: Some(child),
             _dir: Some(dir),
         })
@@ -115,35 +90,11 @@ impl SyncServer {
         &self.url
     }
 
-    /// Whether this is a process we own (vs an external `CAIRN_TEST_SYNC_URL`).
-    /// Only an owned server can be stopped and restarted.
-    pub fn is_owned(&self) -> bool {
-        self.addr.is_some()
-    }
-
-    /// Kill the owned `tursodb` process, simulating a sync-server outage. The
-    /// backing DB file in the temp dir is preserved, so `restart` reattaches the
-    /// same state. No-op for an external server.
+    /// Kill the owned `tursodb` process. No-op for an external server.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
-        }
-    }
-
-    /// Respawn `tursodb` on the same address and backing DB file. Returns `false`
-    /// if this server is not owned or the respawn/listen failed.
-    pub fn restart(&mut self) -> bool {
-        let (Some(addr), Some(db_path)) = (self.addr.clone(), self.db_path.clone()) else {
-            return false;
-        };
-        self.stop();
-        match spawn_tursodb(&db_path, &addr) {
-            Some(child) => {
-                self.child = Some(child);
-                wait_until_listening(&addr).is_some()
-            }
-            None => false,
         }
     }
 }
@@ -169,64 +120,6 @@ fn spawn_tursodb(db_path: &Path, addr: &str) -> Option<Child> {
 /// `tursodb` and the server-backed suites may record a skip instead of failing.
 fn sync_tests_optional() -> bool {
     std::env::var_os("CAIRN_SYNC_TESTS_OPTIONAL").is_some()
-}
-
-/// Whether a team replica's schema can be established at all, probed by doing
-/// exactly what every team-backed test does first: open a synced replica, run
-/// `TEAM_MIGRATIONS`, and push the result to the server.
-///
-/// It currently CANNOT (CAIRN-3178). Note WHERE it fails, because it is not where
-/// you would guess: the local apply SUCCEEDS — the plain engine runs statement by
-/// statement — and `push` is what fails, replaying `turso_migrations/0118`'s
-/// rename-then-copy to the server as one batch whose table names are resolved up
-/// front. So the probe MUST include the push. A migrations-only probe reports the
-/// schema as fine and every test then fails individually, which is exactly how
-/// this helper was wrong on its first attempt.
-///
-/// The answer is a property of the migration set rather than of any one server,
-/// so it is cached for the life of the test process. That shares one answer
-/// only under `cargo test`; nextest runs every test in its own process, so each
-/// gated test pays the full local `TEAM_MIGRATIONS` apply (seconds in a debug
-/// build) before it records its skip. A gated test that runs for minutes is
-/// therefore stuck in this probe or starved by its host, not running its body.
-async fn team_schema_available(url: &str) -> bool {
-    static AVAILABLE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
-    *AVAILABLE
-        .get_or_init(|| async {
-            let Ok(dir) = tempdir() else {
-                return false;
-            };
-            let Ok(db) =
-                LocalDb::open_synced(dir.path().join("team-schema-probe.db"), url, None).await
-            else {
-                return false;
-            };
-            if MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-                .run(&db)
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            db.push().await.is_ok()
-        })
-        .await
-}
-
-/// Record a DECLARED skip and return `true` when a team replica's schema cannot
-/// be established. This is a debt with an owner, not a silence: the skip is
-/// counted in the verdict, `src-tauri/skip-manifest.toml` names CAIRN-3178 as the
-/// issue that owes its removal, and the probe is a measured fact about the
-/// product rather than a guess about the environment — so the day 0118 is fixed,
-/// these 21 tests start running again on their own and the manifest entries
-/// surface as retired.
-pub async fn skip_if_team_schema_unavailable(test: &str, url: &str) -> bool {
-    if team_schema_available(url).await {
-        return false;
-    }
-    eprintln!("skipping {test}: a team replica's schema cannot be established (CAIRN-3178)");
-    super::record_skip(test, "team-schema-replay");
-    true
 }
 
 /// The database crate manifest that declares the `turso` git pin, baked in at compile

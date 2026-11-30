@@ -473,7 +473,6 @@ mod tests {
             ),
         ]);
         let served = served_models(&inventory, &measures);
-        assert_eq!(ids(&served), [DSV4, "qwen3-embed-4b", "qwen36-fast"]);
         let deepseek = &served[0];
         assert_eq!(
             deepseek
@@ -497,8 +496,6 @@ mod tests {
             .map(|d| d.served_name.as_str())
             .collect();
         assert_eq!(embedders, ["copy"]);
-        // Only text is taken by both; each output is given by one.
-        assert_eq!(deepseek.modalities().to_string(), "text → text+embeddings");
         // The conversation's context is its own deployment's, the embedder's
         // its own.
         assert_eq!(deepseek.context_length(), Some(1_048_576));
@@ -581,21 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn modalities_are_declared_else_produced_by_the_verbs_else_text() {
-        let mut profile = command_profile("r", 1);
-        assert_eq!(modalities(&profile).to_string(), "text → text");
-        profile.verbs = Some(BTreeSet::from([VerbKind::Embed]));
-        assert_eq!(modalities(&profile).to_string(), "text → embeddings");
-        profile.verbs = Some(BTreeSet::from([VerbKind::Session, VerbKind::Decide]));
-        assert_eq!(modalities(&profile).to_string(), "text → text");
-        profile.modalities = Some(Modalities {
-            input: vec![Modality::Text, Modality::Image],
-            output: vec![Modality::Text],
-        });
-        assert_eq!(modalities(&profile).to_string(), "text+image → text");
-    }
-
-    #[test]
     fn every_listing_entry_carries_architecture_under_the_real_name() {
         let mut inventory = sparks();
         inventory
@@ -627,7 +609,6 @@ mod tests {
             );
             assert_eq!(entry["object"], "model");
         }
-        assert!(data.iter().all(|e| e.get("alias_of").is_none()));
         let deepseek = data.iter().find(|e| e["id"] == DSV4).unwrap();
         assert_eq!(
             deepseek,

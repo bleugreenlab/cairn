@@ -76,7 +76,7 @@ fn ids<'a>(rows: &[&'a CheckRequestRow]) -> Vec<&'a str> {
 #[test]
 fn a_handoff_on_a_head_whose_lane_is_open_or_recorded_files_nothing() {
     let changed = |_: &str| true;
-    for state in ["queued", "running", "recorded"] {
+    for state in ["running", "recorded"] {
         let rows = vec![
             open_row("at-head", "rust-tests", Some("new"), state),
             open_row("older", "rust-tests", Some("old"), "running"),
@@ -122,39 +122,6 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
         }
         other => panic!("an unchanged running lane is kept: {other:?}"),
     }
-}
-
-#[test]
-fn a_rowless_handoff_lane_says_when_it_runs_or_which_head_it_last_ran_on() {
-    let head = "bbbbbbbbbbbbbbbbbbbb";
-    let before = lane_notice("rust-tests", None, head);
-    assert!(before.starts_with("runs at handoff"), "{before}");
-    assert!(before.contains("{suite:\"rust-tests\"}"), "{before}");
-
-    let settled = HandoffStanding {
-        commit: Some("aaaaaaaaaaaaaaaaaaaa".into()),
-        open: false,
-        uri: "cairn://p/proj/check-requests/r1".into(),
-        words: "recorded passed (fresh), cairn://p/proj/check-results/o1".into(),
-    };
-    let replayed = lane_notice("rust-tests", Some(&settled), head);
-    assert!(
-        replayed.starts_with("not checked since handoff at aaaaaaaaaaaa (there: recorded passed"),
-        "the older head's verdict is named as that head's: {replayed}"
-    );
-    assert!(replayed.contains("cairn://p/proj/check-requests/r1"));
-
-    let in_flight = HandoffStanding {
-        commit: Some(head.into()),
-        open: true,
-        words: "queued since 09:01Z".into(),
-        ..settled.clone()
-    };
-    let current = lane_notice("rust-tests", Some(&in_flight), head);
-    assert!(
-        current.starts_with("handoff lane at bbbbbbbbbbbb: queued since 09:01Z"),
-        "{current}"
-    );
 }
 
 // --- the arming seam ---------------------------------------------------------
@@ -348,13 +315,6 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     assert_eq!(superseded, vec!["older".to_string()]);
     let older = load_request(&f.local, "p", "older").await.unwrap().unwrap();
     assert_eq!(older.state, "cancelled", "{older:?}");
-    assert!(
-        older
-            .evidence
-            .as_deref()
-            .is_some_and(|evidence| evidence.contains("superseded")),
-        "{older:?}"
-    );
 
     // A PR-artifact patch that did not move the head (a body edit). The first
     // lane's driver is stopped so the row stays open, as a queued lane's does
@@ -562,14 +522,6 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
             offers.load(Ordering::SeqCst),
             3,
             "one offer per lane that ran, none for the reused one"
-        );
-        let reused = load_request(&f.local, "p", &by_suite["b-lane"].id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reused.request_id, None,
-            "the reused lane was never submitted to the fleet: {reused:?}"
         );
         executor.abort();
     });

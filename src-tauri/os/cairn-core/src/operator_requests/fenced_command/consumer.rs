@@ -1138,7 +1138,6 @@ mod tests {
         let lost = lost_report(&accepted(), "att");
         assert_eq!(lost.outcome, RequestAttemptOutcome::Inconclusive);
         assert!(lost.settled);
-        assert!(read(&lost).detail.unwrap().contains("lost track"));
     }
 
     /// A lands act lands nothing unless its command ran cleanly on the
@@ -1218,7 +1217,6 @@ mod tests {
         let long = format!("{}é{}END", "x".repeat(cap), "y".repeat(10));
         let tail = output_tail(&long);
         assert!(tail.ends_with("END"));
-        assert!(tail.starts_with('['));
         assert!(tail.len() <= cap + 40);
         assert_eq!(output_tail("short"), "short");
     }

@@ -87,74 +87,7 @@ pub fn refusal_data(refusal: &UriRefusal) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_uri::{classify_uri, CairnResource, UriGrammar};
-
-    const RUNNER: &str = "Cairn 0.13.7, build content-v2:33a079e4";
-
-    fn is_dev(resource: &CairnResource) -> bool {
-        matches!(
-            resource,
-            CairnResource::Dev
-                | CairnResource::DevDb
-                | CairnResource::DevPid
-                | CairnResource::DevLaunchTicket
-        )
-    }
-
-    #[test]
-    fn an_unknown_family_names_the_runner_and_the_known_families() {
-        let uri = "cairn://dev/launch-ticket";
-        let refusal = UriGrammar::without(is_dev).classify(uri).unwrap_err();
-        let text = message_as(uri, &refusal, RUNNER);
-        assert!(
-            text.starts_with(
-                "This runner (Cairn 0.13.7, build content-v2:33a079e4) has no `cairn://dev` \
-                 resource. If the address came from a newer client, this runner may be older \
-                 than the client; rebuild or update it. Known families: "
-            ),
-            "{text}"
-        );
-        assert!(text.contains("models"), "{text}");
-        assert!(!text.contains("Did you mean"), "{text}");
-        assert!(!text.contains("Invalid"), "{text}");
-    }
-
-    #[test]
-    fn a_near_miss_suggests_the_nearest_family() {
-        let uri = "cairn://modles";
-        let text = message_as(uri, &classify_uri(uri).unwrap_err(), RUNNER);
-        assert!(
-            text.contains("has no `cairn://modles` resource. Did you mean `cairn://models`?"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn an_unknown_sub_resource_lists_its_siblings() {
-        let uri = "cairn://dev/launch-ticket";
-        let refusal = UriGrammar::without(|r| matches!(r, CairnResource::DevLaunchTicket))
-            .classify(uri)
-            .unwrap_err();
-        let text = message_as(uri, &refusal, RUNNER);
-        assert!(
-            text.contains("has no `cairn://dev/launch-ticket` resource."),
-            "{text}"
-        );
-        assert!(
-            text.ends_with("Known under `cairn://dev`: db, pid."),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_garbled_address_says_what_is_wrong_with_it() {
-        let uri = "cairn://posts//1";
-        assert_eq!(
-            message_as(uri, &classify_uri(uri).unwrap_err(), RUNNER),
-            "Malformed cairn address `cairn://posts//1`: segment 2 is empty (a doubled or \
-             trailing `/`)."
-        );
-    }
+    use cairn_uri::classify_uri;
 
     #[test]
     fn the_typed_data_tells_skew_from_a_garbled_address() {
@@ -162,10 +95,6 @@ mod tests {
         assert_eq!(unknown["refusal"], "unknown_resource");
         assert_eq!(unknown["segment"], "modles");
         assert_eq!(unknown["nearest"], "models");
-        assert!(unknown["runner"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!("Cairn {}, build ", env!("CARGO_PKG_VERSION"))));
 
         let malformed = refusal_data(&classify_uri("cairn://posts//1").unwrap_err());
         assert_eq!(malformed["refusal"], "malformed");

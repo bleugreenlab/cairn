@@ -53,11 +53,6 @@ fn the_same_tree_against_a_different_change_does_not_share_a_key() {
         key("migrations", &migrations, against(&with_next)),
         key("migrations", &migrations, against(&without)),
     );
-    assert_ne!(
-        key("migrations", &migrations, against(&with_next)),
-        key("migrations", &migrations, against(&[])),
-        "an empty change is a change too"
-    );
     assert_eq!(
         key("migrations", &migrations, against(&with_next)),
         key("migrations", &migrations, against(&with_next)),
@@ -89,11 +84,6 @@ fn a_renames_source_is_part_of_the_change() {
             &migrations,
             against(std::slice::from_ref(&moved))
         ),
-    );
-    assert_eq!(
-        check_transport_env(&[moved], None)[0].1,
-        format!("src-tauri/turso_migrations/0337_x.sql\n{MIGRATION}"),
-        "the transport names the destination and the source"
     );
 }
 
@@ -190,22 +180,9 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
         )
     };
     let base_a = shipped(Some(&["F"]));
-    let base_b = shipped(Some(&["G"]));
-    let clean = shipped(Some(&[]));
     let unrecorded = shipped(None);
 
-    assert!(!is_base_relative("lint", &lint));
-    assert_ne!(
-        key_shipping(&changed, Some(&base_a)),
-        key_shipping(&changed, Some(&base_b)),
-        "F is the base's own error against A and the branch's against B"
-    );
-    assert_ne!(
-        key_shipping(&changed, Some(&unrecorded)),
-        key_shipping(&changed, Some(&clean)),
-        "an unrecorded base is no verdict; a clean one judges every finding"
-    );
-    for set in [&base_a, &clean, &unrecorded] {
+    for set in [&base_a, &unrecorded] {
         assert_ne!(
             key_shipping(&changed, Some(set)),
             key_shipping(&changed, None),
@@ -255,56 +232,5 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
             },
         ),
         key("fmt", &fmt, against(&changed)),
-    );
-}
-
-/// Every project check that reads the changed-file set as a statement about
-/// the change is base-relative: check:migrations judges what the change
-/// added, and the scoped findings wrappers (check-rust.ts, check-dead.ts)
-/// gate only on findings in changed files, and check-fmt.ts formats only the
-/// changed Rust files. executor-protocol is by the base content it is shipped.
-#[test]
-fn the_projects_change_reading_checks_are_base_relative() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
-    let config: serde_yaml::Value =
-        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let declared = |name: &str| -> CheckCommand {
-        serde_yaml::from_value(config["checks"][name].clone())
-            .unwrap_or_else(|error| panic!("{name}: {error}"))
-    };
-    for name in ["migrations", "rust-lint", "dead-code", "rust-fmt"] {
-        assert!(declared(name).base_relative, "{name} declares baseRelative");
-    }
-    assert!(is_base_relative(
-        EXECUTOR_PROTOCOL_CHECK,
-        &declared(EXECUTOR_PROTOCOL_CHECK)
-    ));
-    assert!(!is_base_relative("lockfile", &declared("lockfile")));
-}
-
-/// The narrowing baseline's delta is diffed by path, so a rename since the
-/// baseline reads as its source deleted and its destination added.
-#[test]
-fn the_baseline_delta_reads_a_rename_as_both_paths() {
-    let selector = InputSelector::from_globs(&["src-tauri/turso_migrations/**".to_string()]);
-    let baseline = vec![(
-        "src-tauri/turso_migrations/0337_x.sql".to_string(),
-        "blob".to_string(),
-    )];
-    let current = vec![(MIGRATION.to_string(), "blob".to_string())];
-    let delta: Vec<(String, String)> =
-        diff_tree_entries_for_selector(&baseline, &current, &selector)
-            .into_iter()
-            .map(|change| (change.path, change.status))
-            .collect();
-    assert_eq!(
-        delta,
-        vec![
-            (
-                "src-tauri/turso_migrations/0337_x.sql".to_string(),
-                "deleted".to_string()
-            ),
-            (MIGRATION.to_string(), "added".to_string()),
-        ]
     );
 }

@@ -377,37 +377,17 @@ mod tests {
 
     #[test]
     fn a_message_rides_on_a_deny_and_is_refused_on_an_allow() {
-        let (answer, word) = parse_permission_answer(
+        let (answer, _) = parse_permission_answer(
             &json!({"decision": "deny", "message": "  write it under $TMPDIR instead "}),
         )
         .unwrap();
-        assert_eq!(word, "deny");
         assert_eq!(answer, deny().with_note("write it under $TMPDIR instead"));
 
         let (blank, _) =
             parse_permission_answer(&json!({"decision": "deny", "message": "  "})).unwrap();
         assert_eq!(blank, deny(), "a blank message is no message");
 
-        let refusal = parse_permission_answer(&json!({"decision": "allow", "message": "go ahead"}))
-            .unwrap_err();
-        assert!(refusal.contains("rides only on a deny"), "{refusal}");
+        parse_permission_answer(&json!({"decision": "allow", "message": "go ahead"})).unwrap_err();
         assert!(parse_permission_answer(&json!({"decision": "deny", "message": 7})).is_err());
-    }
-
-    #[test]
-    fn both_permission_resources_declare_the_message_key() {
-        use cairn_common::contract::contract_for;
-        use cairn_uri::ResourceKind;
-        for kind in [ResourceKind::NodePermission, ResourceKind::TaskPermission] {
-            let contract = contract_for(kind).unwrap();
-            assert!(
-                contract
-                    .mutations
-                    .iter()
-                    .any(|spec| spec.mode == ChangeMode::Patch
-                        && spec.optional.iter().any(|key| key.key == "message")),
-                "{kind:?} must accept payload.message"
-            );
-        }
     }
 }

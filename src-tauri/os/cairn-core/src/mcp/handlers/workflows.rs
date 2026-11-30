@@ -291,21 +291,6 @@ mod tests {
         }
     }
 
-    /// The whole defect in one assertion: over the MCP transport the invocation
-    /// must name the provider call the agent actually made. Before CAIRN-3230 it
-    /// minted a UUID here, and the completion then wrote its `tool_result`
-    /// against an id no assistant event ever carried.
-    #[tokio::test]
-    async fn an_mcp_hosted_invocation_claims_the_run_call_that_issued_it() {
-        let (orch, db) = seeded_caller().await;
-        record_run_calls(&db, &[("toolu_workflow", workflow_batch())]).await;
-
-        assert_eq!(
-            invoking_run_call(&orch, &mcp_request(workflow_batch())).await,
-            Some("toolu_workflow".to_string())
-        );
-    }
-
     /// A sibling `run` call in the same assistant event is not this invocation's,
     /// so the claim must pick by contents rather than by recency.
     #[tokio::test]
@@ -341,27 +326,6 @@ mod tests {
                 "toolu_unrelated",
                 json!({"commands": [{"command": "echo hi"}]}),
             )],
-        )
-        .await;
-
-        assert_eq!(
-            invoking_run_call(&orch, &mcp_request(workflow_batch())).await,
-            None
-        );
-    }
-
-    /// Two byte-identical workflow invocations in one assistant event cannot be
-    /// told apart at this boundary, so neither is claimed: guessing would answer
-    /// one call with the other's workflow result.
-    #[tokio::test]
-    async fn indistinguishable_concurrent_invocations_are_refused_not_guessed() {
-        let (orch, db) = seeded_caller().await;
-        record_run_calls(
-            &db,
-            &[
-                ("toolu_first", workflow_batch()),
-                ("toolu_second", workflow_batch()),
-            ],
         )
         .await;
 

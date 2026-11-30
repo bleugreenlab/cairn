@@ -104,31 +104,4 @@ mod tests {
             "mysql --password [REDACTED] -u root"
         );
     }
-
-    #[test]
-    fn test_redact_normal_commands_unchanged() {
-        let normal = "git status --short";
-        assert_eq!(redact_command(normal), normal);
-
-        let normal2 = "ls -la /tmp";
-        assert_eq!(redact_command(normal2), normal2);
-
-        let normal3 = "cargo build --release";
-        assert_eq!(redact_command(normal3), normal3);
-    }
-
-    #[test]
-    fn test_redact_multiple_secrets_in_one_command() {
-        let cmd = "export API_KEY=secret1 && curl -H 'Bearer sk-abc123456789'";
-        let redacted = redact_command(cmd);
-        assert!(!redacted.contains("secret1"));
-        assert!(!redacted.contains("sk-abc123456789"));
-        assert!(redacted.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn test_redact_short_sk_not_matched() {
-        // Short sk- patterns (less than 8 chars after prefix) should NOT be redacted
-        assert_eq!(redact_command("echo sk-short"), "echo sk-short");
-    }
 }

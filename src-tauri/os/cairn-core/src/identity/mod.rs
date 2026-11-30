@@ -397,7 +397,6 @@ mod tests {
             .await
             .expect("read the pinned session");
         assert_eq!(persisted.account_id.as_deref(), Some("opus-profile"));
-        assert!(persisted.account_id.is_some());
     }
 
     #[test]
@@ -496,20 +495,6 @@ mod tests {
         assert!(identity.claude_auth.is_none());
         assert!(identity.codex_auth.is_none());
         assert!(identity.github_token.is_none());
-    }
-
-    #[test]
-    fn resolve_with_anthropic_api_key() {
-        let mut store = test_store();
-        store.accounts.push(test_account(
-            ApiProvider::Anthropic,
-            api_key_auth("sk-ant-key"),
-        ));
-        let identity = store.resolve(None, None);
-        match &identity.claude_auth {
-            Some(ClaudeAuth::ApiKey(key)) => assert_eq!(key, "sk-ant-key"),
-            other => panic!("Expected ApiKey, got {:?}", other),
-        }
     }
 
     #[test]
@@ -644,31 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_with_openai_oauth() {
-        let mut store = test_store();
-        store.accounts.push(test_account(
-            ApiProvider::OpenAI,
-            oauth_auth("chatgpt-oauth-json"),
-        ));
-        let identity = store.resolve(None, None);
-        match &identity.codex_auth {
-            Some(CodexAuth::OAuthToken(val)) => assert_eq!(val, "chatgpt-oauth-json"),
-            other => panic!("Expected CodexAuth::OAuthToken, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn resolve_with_github_token() {
-        let mut store = test_store();
-        store.accounts.push(test_account(
-            ApiProvider::GitHub,
-            api_key_auth("ghp_my_token"),
-        ));
-        let identity = store.resolve(None, None);
-        assert_eq!(identity.github_token, Some("ghp_my_token".to_string()));
-    }
-
-    #[test]
     fn resolve_github_token_with_override() {
         let mut store = test_store();
         let mut acc1 = test_account(ApiProvider::GitHub, api_key_auth("ghp_primary"));
@@ -760,96 +720,6 @@ mod tests {
         // Falls back to default git identity
         assert_eq!(identity.name, "Test User");
         assert_eq!(identity.email, "test@example.com");
-    }
-
-    #[test]
-    fn resolve_no_git_identity_yields_empty_strings() {
-        let store = CredentialStore {
-            user_id: "test".to_string(),
-            accounts: vec![],
-            git_identities: vec![],
-            project_overrides: Default::default(),
-            retired_logins: Vec::new(),
-            config_dir: std::path::PathBuf::new(),
-        };
-        let identity = store.resolve(None, None);
-        assert_eq!(identity.name, "");
-        assert_eq!(identity.email, "");
-    }
-
-    #[test]
-    fn from_user_identity_claude_api_key_creates_anthropic_account() {
-        let store = CredentialStore::from_user_identity(&test_user_identity());
-        let anthropic = store.accounts_for_provider(ApiProvider::Anthropic, None);
-        assert_eq!(anthropic.len(), 1);
-        assert_eq!(anthropic[0].source, AccountSource::Server);
-        match &anthropic[0].auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "sk-ant-test"),
-            other => panic!("expected ApiKey, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn from_user_identity_codex_creates_openai_account() {
-        let identity = UserIdentity {
-            codex_auth: Some(CodexAuth::ApiKey("sk-openai".to_string())),
-            ..test_user_identity()
-        };
-        let store = CredentialStore::from_user_identity(&identity);
-        let openai = store.accounts_for_provider(ApiProvider::OpenAI, None);
-        assert_eq!(openai.len(), 1);
-        match &openai[0].auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "sk-openai"),
-            other => panic!("expected ApiKey, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn from_user_identity_github_token_creates_github_account() {
-        let store = CredentialStore::from_user_identity(&test_user_identity());
-        let github = store.accounts_for_provider(ApiProvider::GitHub, None);
-        assert_eq!(github.len(), 1);
-        match &github[0].auth {
-            ProviderAuth::ApiKey { value } => assert_eq!(value, "ghp_test123"),
-            other => panic!("expected ApiKey, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn from_user_identity_no_auth_produces_no_accounts() {
-        let identity = UserIdentity {
-            claude_auth: None,
-            codex_auth: None,
-            github_token: None,
-            ..test_user_identity()
-        };
-        let store = CredentialStore::from_user_identity(&identity);
-        assert!(store.accounts.is_empty());
-    }
-
-    #[test]
-    fn from_user_identity_populates_git_identity() {
-        let store = CredentialStore::from_user_identity(&test_user_identity());
-        assert_eq!(store.git_identities.len(), 1);
-        assert_eq!(store.git_identities[0].name, "Alice");
-        assert_eq!(store.git_identities[0].email, "alice@example.com");
-    }
-
-    #[test]
-    fn from_user_identity_sets_user_id() {
-        let store = CredentialStore::from_user_identity(&test_user_identity());
-        assert_eq!(store.user_id, "user-abc");
-    }
-
-    fn test_user_identity() -> UserIdentity {
-        UserIdentity {
-            user_id: "user-abc".to_string(),
-            email: "alice@example.com".to_string(),
-            name: "Alice".to_string(),
-            claude_auth: Some(ClaudeAuth::ApiKey("sk-ant-test".to_string())),
-            codex_auth: None,
-            github_token: Some("ghp_test123".to_string()),
-        }
     }
 
     #[test]

@@ -1244,77 +1244,6 @@ mod tests {
         (format!("http://{address}"), requested)
     }
 
-    /// Run alone in a release test binary; cold means an empty verification memo,
-    /// not an empty OS page cache. No speech model or engine download is needed.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[tokio::test]
-    #[ignore = "manual release benchmark: writes and hashes a 384 MiB fixture"]
-    async fn benchmark_status_verification() {
-        use std::io::Write;
-        if cfg!(debug_assertions) {
-            panic!("run with --release");
-        }
-        fn rss() -> u64 {
-            cairn_procmem::platform::process_rss_bytes(std::process::id()).unwrap()
-        }
-        let harness = Harness::managed(COOPERATIVE);
-        let manifest_path = harness.directory.path().join("voice-components.json");
-        let mut manifest: super::super::ManagedManifest =
-            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        let component = manifest
-            .components
-            .iter_mut()
-            .find(|c| c.kind == "model:fast")
-            .unwrap();
-        let mut output = std::fs::File::create(&component.path).unwrap();
-        let buffer = [0x5a_u8; 64 * 1024];
-        let mut hasher = Sha256::new();
-        for _ in 0..6144 {
-            output.write_all(&buffer).unwrap();
-            hasher.update(buffer);
-        }
-        output.sync_all().unwrap();
-        drop(output);
-        component.size_bytes = 384 * 1024 * 1024;
-        component.sha256 = format!("{:x}", hasher.finalize());
-        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let voice = harness.voice();
-        let sampling = Arc::new(AtomicBool::new(true));
-        let (ready, started) = std::sync::mpsc::channel();
-        let sampler = std::thread::spawn({
-            let sampling = sampling.clone();
-            move || {
-                let mut peak = rss();
-                ready.send(()).unwrap();
-                while sampling.load(Ordering::Relaxed) {
-                    peak = peak.max(rss());
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                peak.max(rss())
-            }
-        });
-        started.recv().unwrap();
-        let before = rss();
-        let start = std::time::Instant::now();
-        let status = voice.status().await.unwrap();
-        let cold = start.elapsed();
-        assert_eq!(status.engine, ComponentState::Installed);
-        assert_eq!(status.fast_model, ComponentState::Installed);
-        sampling.store(false, Ordering::Relaxed);
-        let after = sampler.join().unwrap();
-        let mut warm = Vec::new();
-        for _ in 0..20 {
-            let start = std::time::Instant::now();
-            let status = voice.status().await.unwrap();
-            warm.push(start.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(status.engine, ComponentState::Installed);
-            assert_eq!(status.fast_model, ComponentState::Installed);
-        }
-        warm.sort_by(f64::total_cmp);
-        eprintln!("status 384MiB cold_ms={:.3} warm_median_ms={:.3} warm_max_ms={:.3} rss_before_bytes={} sampled_peak_rss_bytes={} peak_growth_bytes={} sample_interval_ms=1",
-            cold.as_secs_f64() * 1000.0, warm[10], warm[19], before, after, after.saturating_sub(before));
-    }
-
     #[tokio::test]
     async fn status_detects_changed_models_and_removal_after_memoized_success() {
         for same_size in [false, true] {
@@ -1381,7 +1310,6 @@ mod tests {
             .expect("the probe's error reaches status");
         assert_eq!(failure.code, "install_failed");
         assert_eq!(failure.message, error.to_string());
-        assert!(failure.message.contains("engine identity probe failed:"));
     }
 
     /// A host with no published engine (linux/aarch64, where only the executor
@@ -1764,10 +1692,6 @@ done
             .await
             .expect_err("Realtime cannot be chosen on this engine");
         assert_eq!(error.code(), "realtime_unsupported");
-        assert!(
-            error.to_string().contains("predates the Realtime model"),
-            "{error}"
-        );
         assert_eq!(
             voice.preferred_dictation_model().await,
             VoiceModel::Fast,

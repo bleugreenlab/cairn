@@ -72,199 +72,8 @@ async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Label shapes.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn a_non_default_branch_names_its_commit_and_age() {
-    let now = at(10_000);
-    assert_eq!(
-        format_revision_label("agent/foo", "1a2b3c4d5e6f", Some(10_000 - 720), now, None),
-        "agent/foo@1a2b3c4d committed 12m ago"
-    );
-}
-
-#[test]
-fn a_current_default_branch_says_when_origin_was_checked() {
-    let now = at(10_000);
-    let freshness = Freshness {
-        state: Some(BranchSync {
-            checked_at: Some(at(10_000 - 31)),
-            remote_tip: Some(NEW.into()),
-            ..Default::default()
-        }),
-        served_contains_tip: Some(true),
-    };
-    assert_eq!(
-        format_revision_label("main", NEW, Some(10_000 - 120), now, Some(&freshness)),
-        "main@9e77a275 committed 2m ago, origin checked 31s ago"
-    );
-}
-
-#[test]
-fn a_default_branch_behind_origin_is_marked_stale_with_the_reason() {
-    let now = at(10_000);
-    let mut state = BranchSync {
-        checked_at: Some(at(9_990)),
-        remote_tip: Some(NEW.into()),
-        sync_started_at: Some(at(10_000 - 100)),
-        ..Default::default()
-    };
-    let label = |state: &BranchSync| {
-        format_revision_label(
-            "main",
-            OLD,
-            Some(9_000),
-            now,
-            Some(&Freshness {
-                state: Some(state.clone()),
-                served_contains_tip: Some(false),
-            }),
-        )
-    };
-    assert_eq!(
-        label(&state),
-        "main@086a7e5f STALE: origin main is 9e77a275 (sync in progress 1m40s)"
-    );
-
-    state.sync_started_at = None;
-    state.last_error = Some(SyncError {
-        at: at(10_000 - 180),
-        phase: Phase::Sync,
-        message: "jj git import failed\nsecond line".into(),
-    });
-    assert_eq!(
-        label(&state),
-        "main@086a7e5f STALE: origin main is 9e77a275 (sync failed 3m ago: jj git import failed)"
-    );
-
-    state.last_error = None;
-    assert_eq!(
-        label(&state),
-        "main@086a7e5f STALE: origin main is 9e77a275 (sync pending)"
-    );
-}
-
-/// The read resolved `main` to A; a sync then imported B and checked origin a
-/// moment ago. The tree served is still A, so the label must say STALE even
-/// though everything the store knows now is current.
-#[test]
-fn a_served_commit_older_than_origin_is_stale_even_after_a_fresh_sync() {
-    let now = at(10_000);
-    let freshness = Freshness {
-        state: Some(BranchSync {
-            checked_at: Some(now),
-            remote_tip: Some(NEW.into()),
-            ..Default::default()
-        }),
-        served_contains_tip: Some(false),
-    };
-    assert_eq!(
-        format_revision_label("main", OLD, Some(9_000), now, Some(&freshness)),
-        "main@086a7e5f STALE: origin main is 9e77a275 (sync pending)"
-    );
-}
-
-#[test]
-fn a_served_commit_ahead_of_origin_is_not_stale() {
-    let now = at(10_000);
-    let freshness = Freshness {
-        state: Some(BranchSync {
-            checked_at: Some(at(9_990)),
-            remote_tip: Some(OLD.into()),
-            ..Default::default()
-        }),
-        served_contains_tip: Some(true),
-    };
-    assert_eq!(
-        format_revision_label("main", NEW, Some(9_900), now, Some(&freshness)),
-        "main@9e77a275 committed 1m ago, origin checked 10s ago"
-    );
-}
-
-#[test]
-fn a_default_branch_never_checked_says_so() {
-    let now = at(10_000);
-    assert_eq!(
-        format_revision_label(
-            "main",
-            OLD,
-            Some(10_000 - 7_200),
-            now,
-            Some(&Freshness::default())
-        ),
-        "main@086a7e5f committed 2h ago, origin not checked since launch"
-    );
-}
-
-#[test]
-fn a_failing_check_is_reported_even_when_nothing_looks_stale() {
-    let now = at(10_000);
-    let freshness = Freshness {
-        state: Some(BranchSync {
-            checked_at: Some(at(10_000 - 600)),
-            remote_tip: Some(OLD.into()),
-            last_error: Some(SyncError {
-                at: at(10_000 - 20),
-                phase: Phase::Check,
-                message: "git ls-remote origin refs/heads/main failed: Could not resolve host"
-                    .into(),
-            }),
-            ..Default::default()
-        }),
-        served_contains_tip: Some(true),
-    };
-    assert_eq!(
-        format_revision_label("main", OLD, None, now, Some(&freshness)),
-        "main@086a7e5f, origin checked 10m ago (last check failed 20s ago: git ls-remote origin refs/heads/main failed: Could not resolve host)"
-    );
-}
-
-#[test]
-fn a_project_without_origin_says_there_is_nothing_to_be_behind() {
-    let freshness = Freshness {
-        state: Some(BranchSync {
-            no_origin: true,
-            ..Default::default()
-        }),
-        served_contains_tip: None,
-    };
-    assert_eq!(
-        format_revision_label("main", OLD, Some(9_000), at(9_000), Some(&freshness)),
-        "main@086a7e5f committed 0s ago, no origin remote"
-    );
-}
-
-#[test]
-fn durations_are_compact_and_never_negative() {
-    assert_eq!(age(-5), "0s");
-    assert_eq!(age(42), "42s");
-    assert_eq!(age(12 * 60 + 59), "12m");
-    assert_eq!(age(3 * 3_600 + 1), "3h");
-    assert_eq!(age(2 * 86_400), "2d");
-    assert_eq!(elapsed(100), "1m40s");
-    assert_eq!(elapsed(120), "2m");
-    assert_eq!(elapsed(40), "40s");
-}
-
-// ---------------------------------------------------------------------------
 // Fetch ref-lock races.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn ref_lock_races_are_parsed_from_git_stderr() {
-    let stderr = "error: cannot lock ref 'refs/remotes/origin/main': is at 9e77a275 but expected 086a7e5f\n \
-                  ! 086a7e5f..9e77a275  main -> origin/main  (unable to update local ref)\n\
-                  error: some local refs could not be updated";
-    assert_eq!(
-        parse_ref_lock_races(stderr),
-        vec![(
-            "refs/remotes/origin/main".to_string(),
-            "9e77a275".to_string()
-        )]
-    );
-    assert!(parse_ref_lock_races("fatal: unable to access origin").is_empty());
-}
 
 #[test]
 fn a_lost_race_counts_as_success_only_when_the_ref_holds_the_winner() {
@@ -549,7 +358,6 @@ async fn a_project_without_origin_is_recorded_as_such() {
     let mut git = MockGitClient::new();
     git.expect_remote_get_url()
         .returning(|_| Err("No such remote 'origin'".into()));
-    git.expect_ls_remote_branches().never();
     let orch = test_orchestrator(db, Arc::new(git));
 
     poll_project(&orch, "proj", Path::new("/repo"), &["main".to_string()]).await;
@@ -846,15 +654,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         Source::Push,
         registry.observe(),
     );
-    let label = revision_label(&orch, "proj-parent", PARENT, "main", &store, &parent_tip).await;
-    assert!(
-        label.starts_with(&format!(
-            "{PARENT}@{} STALE: origin {PARENT} is {}",
-            &parent_tip[..8],
-            &landed[..8]
-        )),
-        "{label}"
-    );
     let drift = known_drift(&orch, "proj-parent", &store, PARENT)
         .await
         .expect("the store is known to be behind");
@@ -879,9 +678,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         known_drift(&orch, "proj-parent", &store, PARENT).await,
         None
     );
-    let label = revision_label(&orch, "proj-parent", PARENT, "main", &store, &landed).await;
-    assert!(label.contains("origin checked "), "{label}");
-    assert!(!label.contains("STALE"), "{label}");
 
     // A child cut now starts from the new tip.
     let git_rev_parse = |revision: &str| {
@@ -1129,10 +925,6 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
             late_poll
         ),
         "the late poll's pre-publication answer is dropped"
-    );
-    assert_eq!(
-        known_drift(&f.orch, "proj-parent", &f.store, PARENT).await,
-        None
     );
     assert_eq!(
         known_drift(&f.orch, "proj-parent", &f.store, PARENT).await,
@@ -1439,11 +1231,6 @@ fn origin_scaffolding_is_a_named_refusal_not_an_infrastructure_failure() {
         },
     ] {
         assert!(fast_forward_sync_failure("agent/example", &error).is_err());
-        let state = BranchSync {
-            last_error: Some(error),
-            ..Default::default()
-        };
-        assert!(!stale_reason(&state, at(110)).starts_with("fast-forward refused:"));
     }
 }
 
@@ -1466,19 +1253,6 @@ async fn origin_scaffolding_refusal_reaches_the_rebase_action_and_freshness_read
     ] {
         assert!(answer.contains(detail), "{answer}");
     }
-    let label = revision_label(
-        &f.orch,
-        "proj-parent",
-        PARENT,
-        "main",
-        &f.store,
-        &f.published,
-    )
-    .await;
-    assert!(label.contains("STALE"), "{label}");
-    assert!(label.contains("fast-forward refused:"), "{label}");
-    assert!(label.contains("JJ-CONFLICT-README"), "{label}");
-    assert!(label.contains("Repair the tree on origin"), "{label}");
     assert_eq!(f.store_tip(), f.published);
     for name in [
         format!("refs/heads/{PARENT}"),

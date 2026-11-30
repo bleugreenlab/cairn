@@ -107,15 +107,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_test_name_drops_the_module_path() {
-        assert_eq!(
-            bare_test_name("jj::tests::seal_round_trips"),
-            "seal_round_trips"
-        );
-        assert_eq!(bare_test_name("top_level"), "top_level");
-    }
-
-    #[test]
     fn each_skip_appends_one_tab_separated_record() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("skips.log");

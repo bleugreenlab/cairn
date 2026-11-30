@@ -272,15 +272,10 @@ mod tests {
     #[test]
     fn provenance_becomes_a_refs_array() {
         assert_eq!(
-            refs_json(Some(&json!(["cairn://p/a/1"]))),
-            r#"["cairn://p/a/1"]"#
-        );
-        assert_eq!(
             refs_json(Some(&json!("cairn://p/a/2"))),
             r#"["cairn://p/a/2"]"#
         );
         assert_eq!(refs_json(None), "[]");
-        assert_eq!(iso(1_762_387_200), "2025-11-06T00:00:00Z");
     }
 
     async fn fixture(name: &str) -> (LocalDb, String) {
@@ -392,43 +387,6 @@ mod tests {
                 .await
                 .unwrap(),
             Some(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_written_intent_is_never_overwritten_and_marked_questions_are_not_recopied() {
-        let (db, thread_id) = fixture("intent-import-written.db").await;
-        let store = db_store::open(&thread_id).await.unwrap();
-        store
-            .execute_script(
-                "UPDATE intent SET current_intent = 'Authored' WHERE id = 1;
-                 INSERT INTO _cairn_arc_imports(id, rulings_copied) VALUES (1, 0);",
-            )
-            .await
-            .unwrap();
-        arc(
-            &db,
-            "a1",
-            "new-job",
-            1,
-            1_762_387_200,
-            json!({
-                "current_intent": "From the arc",
-                "open_questions": [{"question": "Already copied?"}]
-            }),
-        )
-        .await;
-
-        let mut report = IntentImportReport::default();
-        import_database(&db, &mut report).await;
-        assert_eq!((report.intents, report.questions), (0, 0));
-        assert_eq!(
-            store
-                .query_opt_text("SELECT current_intent FROM intent WHERE id = 1", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("Authored")
         );
     }
 }

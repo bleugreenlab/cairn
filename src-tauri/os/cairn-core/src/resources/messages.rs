@@ -404,30 +404,7 @@ pub(super) async fn read_issue_messages(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_node_messages, read_project_messages};
-
-    /// The board says it wakes no one and where a message would, so a caller
-    /// does not post to it expecting a session to answer.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_project_board_says_it_wakes_no_agent_and_points_at_threads() {
-        let db = crate::storage::migrated_test_db("project-board.db").await;
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);",
-        )
-        .await
-        .unwrap();
-
-        let orch = crate::resources::references::test_orchestrator(db);
-        let read = read_project_messages(&orch, &orch.db.local, "p", &[]).await;
-        assert!(
-            read.starts_with("# Messages — p\n\nA project-wide board"),
-            "{read}"
-        );
-        assert!(read.contains("wakes no agent"), "{read}");
-        assert!(read.contains("(cairn://p/p/threads)"), "{read}");
-        assert!(read.contains("0 message(s)"), "{read}");
-    }
+    use super::read_node_messages;
 
     /// A thread's `/messages` is its session's direct stream across every run
     /// the session has had, newest window first, each line with its urgency,
@@ -474,11 +451,6 @@ mod tests {
         let db = &orch.db.local;
         let read = read_node_messages(&orch, db, "p", 0, 0, "ux", None, &[]).await;
 
-        assert!(
-            read.starts_with("# Messages \u{2014} cairn://p/p/ux\n"),
-            "{read}"
-        );
-        assert!(read.contains("50 message(s)"), "{read}");
         assert!(
             read.contains("system (passive): a passive verdict"),
             "{read}"

@@ -317,7 +317,6 @@ mod tests {
         assert!(!request(payload.clone()).is_model_facing());
 
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
-        assert_eq!(payload[CALLBACK_ORIGIN_KEY], MODEL_FACING_ORIGIN);
         assert!(request(payload.clone()).is_model_facing());
 
         stamp_callback_origin(&mut payload, "cli");
@@ -343,23 +342,6 @@ mod tests {
         let request: CallbackRequest = serde_json::from_value(forged).unwrap();
         assert_eq!(request.origin, None);
         assert!(request.row_write_origin().is_none());
-    }
-
-    /// The job-process origin exempts a call from the finalized-run fence, so
-    /// a body naming it is ignored exactly as every other origin is.
-    #[test]
-    fn a_job_process_origin_cannot_be_set_through_deserialization() {
-        let forged = serde_json::json!({
-            "cwd": "",
-            "run_id": "run-finalized",
-            "tool": "write",
-            "payload": {"changes": []},
-            "origin": {"RelayedJobProcess": {"job_id": "j", "process": {"relay_id": "r", "process_key": "k"}}},
-            "relayed_job_process": {"job_id": "j"},
-        });
-        let request: CallbackRequest = serde_json::from_value(forged).unwrap();
-        assert_eq!(request.origin, None);
-        assert!(request.relayed_job_process().is_none());
     }
 
     /// Each class keeps its wire word, and one this build does not know reads

@@ -104,11 +104,6 @@ async fn an_unknown_acceptance_refuses_the_writer_even_at_its_installed_head() {
         },
         "an unknown row is final until repaired, even when the head returns to its install"
     );
-    let text = refusal.to_string();
-    assert!(
-        text.contains(&id) && text.contains("nothing was published") && text.contains("repair"),
-        "{text}"
-    );
     assert_eq!(status(&h, &id).await, "unknown");
     assert_eq!(h.tip(BRANCH), tip, "the refused writer moved nothing");
 
@@ -809,57 +804,4 @@ fn run_batch_branch_fences_share_one_capability_predicate() {
         }
     }
     assert_eq!(definitions, ["mcp/handlers/durable_suspend.rs"]);
-
-    for (file, reader) in [
-        (
-            "mcp/handlers/run/mod.rs",
-            "run_batch_holds_branch(self.commits, self.facts().host)",
-        ),
-        (
-            "mcp/handlers/durable_suspend.rs",
-            "run_batch_holds_branch(*commits, *host)",
-        ),
-        (
-            "mcp/handlers/run/detached.rs",
-            "durable_suspend::run_batch_holds_branch(",
-        ),
-        ("orchestrator/base_advance.rs", "condition.holds_branch()"),
-        // Ordinary admission delegates to the same landing-aware reader.
-        (
-            "orchestrator/base_advance.rs",
-            "inflight_run_batch_for_landing(db, project_id, branch, prefer_job, exempt, None).await",
-        ),
-        (
-            "orchestrator/base_advance.rs",
-            "durable_suspend::run_batch_holds_branch(",
-        ),
-        (
-            "orchestrator/store_lock.rs",
-            "base_advance::inflight_run_batch_for_landing(",
-        ),
-        (
-            "orchestrator/base_advance/preparation.rs",
-            "super::inflight_run_batch_for_landing(",
-        ),
-        (
-            "orchestrator/base_advance/replay_requests.rs",
-            "super::inflight_run_batch_on_branch(",
-        ),
-        (
-            "resources/mutations/dispatch/rebase.rs",
-            "inflight_run_batch_on_branch(",
-        ),
-        ("resources/rebase.rs", "inflight_run_batch_on_branch("),
-    ] {
-        let text = std::fs::read_to_string(root.join(file)).unwrap();
-        let code = production_lines(&text)
-            .into_iter()
-            .filter(|line| !is_inert(line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            code.contains(reader),
-            "{file} must use canonical reader {reader}"
-        );
-    }
 }

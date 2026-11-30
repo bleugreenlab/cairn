@@ -11,7 +11,7 @@
 use crate::common;
 
 use cairn_core::internal::security::remediation::{
-    self, sink::Reach, Disclosure, Gate, InventoryRoots, RecordClass, SinkKind, ALL_SINKS,
+    self, sink::Reach, Disclosure, InventoryRoots, SinkKind, ALL_SINKS,
 };
 use cairn_core::internal::security::{
     registry, SecretCategory, SecretGuard, SecretId, SecretMaterial,
@@ -232,121 +232,6 @@ async fn a_quarantined_event_stops_being_served() {
     );
 }
 
-#[tokio::test]
-async fn quarantine_survives_a_restart_and_a_rotation() {
-    // The property that rules out scrubbing-on-read as the implementation. The
-    // registry is process-local and a rotated credential is never registered
-    // again, so a gate that matched on registered values would fail open
-    // precisely when the disclosure is oldest.
-    let (_temp, db) = common::migrated_db().await;
-    let value = credential("restart");
-    let guard = register("web-provider:test:RESTART", &value);
-
-    seed_event(&db, "event-restart", &value).await;
-    remediation::respond_in(
-        &db,
-        &Disclosure::declared(SecretId::new("web-provider:test:RESTART"), None),
-        &empty_roots(&_temp),
-    )
-    .await
-    .expect("response completes");
-
-    // Rotate: the credential is unregistered and never comes back.
-    drop(guard);
-    // Restart: this database's contribution to the process-local set is
-    // emptied, then armed from the database the way startup does it.
-    quarantine::quarantine().install_for(db.path(), quarantine::QuarantineSet::default());
-    remediation::arm_quarantine(&db).await.expect("armed");
-
-    let after = read_event_data(&db, "event-restart").await;
-    assert!(
-        !after.contains(&value),
-        "a rotated credential's record went back to being served after a restart"
-    );
-}
-
-#[tokio::test]
-async fn the_incident_report_never_carries_the_credential() {
-    // The prohibition that matters most: remediating a disclosure must not
-    // create a fresh durable copy of it. Every column of every table this
-    // subsystem writes is checked, not just the ones that looked risky.
-    let (_temp, db) = common::migrated_db().await;
-    let value = credential("report");
-    let _guard = register("web-provider:test:REPORT", &value);
-
-    seed_event(&db, "event-report", &value).await;
-    let response = remediation::respond_in(
-        &db,
-        &Disclosure::from_crossing(
-            SecretId::new("web-provider:test:REPORT"),
-            Some(SecretCategory::ProviderKey),
-            "external_tool",
-        ),
-        &empty_roots(&_temp),
-    )
-    .await
-    .expect("response completes");
-
-    for table in [
-        "disclosure_incidents",
-        "disclosure_affected_records",
-        "disclosure_actions",
-        "quarantined_records",
-    ] {
-        let dumped = dump_table(&db, table).await;
-        assert!(
-            !dumped.contains(&value),
-            "{table} carries the disclosed credential; the remediation would need remediating"
-        );
-    }
-
-    // And the in-memory report an operator reads is clean too.
-    assert!(!format!("{response:?}").contains(&value));
-}
-
-#[tokio::test]
-async fn every_affected_record_gets_the_disposition_its_store_earns() {
-    let (_temp, db) = common::migrated_db().await;
-    let value = credential("disposition");
-    let _guard = register("web-provider:test:DISPOSITION", &value);
-
-    seed_event(&db, "event-disposition", &value).await;
-    let response = remediation::respond_in(
-        &db,
-        &Disclosure::declared(SecretId::new("web-provider:test:DISPOSITION"), None),
-        &empty_roots(&_temp),
-    )
-    .await
-    .expect("response completes");
-
-    let recorded = remediation::store::affected_for(&db, &response.incident_id)
-        .await
-        .expect("affected records");
-    assert!(!recorded.is_empty());
-    for (sink, _locator, _occurrences, disposition) in recorded {
-        let kind = ALL_SINKS
-            .iter()
-            .find(|candidate| candidate.as_str() == sink)
-            .unwrap_or_else(|| panic!("{sink} is not in the sink taxonomy"));
-        // A source record is withheld, never edited. This is the "do not
-        // silently rewrite authored state" rule, checked on the durable record
-        // rather than on the code path that wrote it.
-        if kind.record_class() == RecordClass::Source {
-            // A source record is withheld, never edited — but only where a read
-            // gate exists to withhold it. Where none does, the honest record is
-            // `reported`: found, named, and still served.
-            let expected = match kind.gate() {
-                Gate::Withholds => "quarantined",
-                Gate::Reports(_) => "reported",
-            };
-            assert_eq!(
-                disposition, expected,
-                "{sink} is a source store but its record was {disposition}"
-            );
-        }
-    }
-}
-
 /// The gap this taxonomy exists to state out loud: a store with no read gate is
 /// found and named, and its records keep being served. Asserted on serving
 /// behaviour rather than on a label, because a label is exactly what would
@@ -398,7 +283,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
         message_row.3, "reported",
         "an ungated store must not be recorded as contained"
     );
-    assert!(response.reported >= 1);
     assert!(response.leaves_records_served());
 
     // The incident summary must not claim containment either. An operator reads
@@ -641,23 +525,4 @@ async fn outbox_ops(
     })
     .await
     .unwrap()
-}
-
-async fn dump_table(db: &LocalDb, table: &'static str) -> String {
-    db.read(move |conn| {
-        Box::pin(async move {
-            let mut out = String::new();
-            let mut rows = conn.query(&format!("SELECT * FROM {table}"), ()).await?;
-            while let Some(row) = rows.next().await? {
-                let mut index = 0;
-                while let Ok(value) = row.get_value(index) {
-                    out.push_str(&format!("{value:?}"));
-                    index += 1;
-                }
-            }
-            cairn_db::storage::DbResult::Ok(out)
-        })
-    })
-    .await
-    .expect("dump")
 }

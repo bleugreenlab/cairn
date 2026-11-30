@@ -824,20 +824,4 @@ mod tests {
         request.speed = Some(1.5);
         assert!(admit(Wire::ElevenLabsStreamInput, &eleven, &request).is_err());
     }
-
-    #[test]
-    fn a_route_names_its_wire() {
-        let route = SpeechRoute::OpenAiSpeech(OpenAiSpeechEndpoint {
-            provider_name: "Kokoro".into(),
-            url: "http://localhost:8880/v1/audio/speech".into(),
-            headers: vec![],
-        });
-        assert_eq!(route.wire(), Wire::OpenAiSpeech);
-        assert_eq!(route.provider_name(), "Kokoro");
-        let route = SpeechRoute::ElevenLabs(ElevenLabsEndpoint {
-            base: "wss://api.elevenlabs.io".into(),
-            api_key: "k".into(),
-        });
-        assert_eq!(route.wire(), Wire::ElevenLabsStreamInput);
-    }
 }

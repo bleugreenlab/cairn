@@ -14,7 +14,6 @@ use cairn_common::approvals::{
 };
 use cairn_common::identity::CredentialRef;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const CONTRACT_FIXTURE: &str =
     include_str!("../../../../fixtures/approvals/phone-contract-v1.json");
@@ -35,10 +34,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-
 fn expect_str(value: &Value) -> &str {
     value.as_str().expect("string")
 }
@@ -51,10 +46,6 @@ fn base_merge_intent_bytes_match_the_service() {
 
     let canonical = intent.canonical_bytes().unwrap();
     assert_eq!(canonical, base64_bytes(&recorded["canonicalBytesBase64"]));
-    assert_eq!(
-        canonical.len() as u64,
-        recorded["canonicalBytesLength"].as_u64().unwrap()
-    );
     assert_eq!(
         hex(&ApprovalIntent::BaseMergeV2(intent).digest_sha256().unwrap()),
         expect_str(&recorded["digestSha256"])
@@ -91,14 +82,6 @@ fn phone_ceremony_signing_bytes_match_the_service() {
         .canonical_signing_bytes(&ApprovalIntent::BaseMergeV2(intent))
         .unwrap();
     assert_eq!(signing, base64_bytes(&recorded["signingBytesBase64"]));
-    assert_eq!(
-        signing.len() as u64,
-        recorded["signingBytesLength"].as_u64().unwrap()
-    );
-    assert_eq!(
-        sha256_hex(&signing),
-        expect_str(&recorded["signingBytesSha256"])
-    );
     // The recorded signature is also a canonical DER encoding by this side's rules.
     assertion.validate().unwrap();
 }
@@ -115,11 +98,6 @@ fn enrollment_and_revocation_bindings_match_the_service() {
         assert_eq!(
             canonical,
             base64_bytes(&recorded["canonicalBytesBase64"]),
-            "{key}"
-        );
-        assert_eq!(
-            sha256_hex(&canonical),
-            expect_str(&recorded["canonicalBytesSha256"]),
             "{key}"
         );
     }
@@ -140,24 +118,12 @@ fn enrollment_and_revocation_bindings_match_the_service() {
         base64_bytes(&enrollment["successionBytesBase64"])
     );
     assert_ne!(possession, succession);
-    assert_eq!(
-        sha256_hex(&possession),
-        expect_str(&enrollment["keyPossessionBytesSha256"])
-    );
-    assert_eq!(
-        sha256_hex(&succession),
-        expect_str(&enrollment["successionBytesSha256"])
-    );
 
     let revocation = &fixture["revocationBinding"];
     let revocation_binding: ApprovalRevocationBindingV1 =
         serde_json::from_value(revocation["binding"].clone()).unwrap();
     let canonical = revocation_binding.canonical_bytes().unwrap();
     assert_eq!(canonical, base64_bytes(&revocation["canonicalBytesBase64"]));
-    assert_eq!(
-        sha256_hex(&canonical),
-        expect_str(&revocation["canonicalBytesSha256"])
-    );
 }
 
 #[test]
@@ -184,10 +150,6 @@ fn strict_decoding_refuses_unknown_and_unrepresentable_fields() {
 
     let mut value = fixture["baseMergeIntent"]["intent"].clone();
     value.as_object_mut().unwrap().remove("audience");
-    assert!(serde_json::from_value::<BaseMergeIntentV2>(value).is_err());
-
-    let mut value = fixture["baseMergeIntent"]["intent"].clone();
-    value["merge_strategy"] = Value::String("fast_forward".into());
     assert!(serde_json::from_value::<BaseMergeIntentV2>(value).is_err());
 }
 

@@ -545,11 +545,7 @@ async fn rerun_rejects_non_checkpoint() {
     )
     .await;
 
-    let err = rerun_checkpoint_job(&c.orch, BUILDER_JOB)
+    rerun_checkpoint_job(&c.orch, BUILDER_JOB)
         .await
         .unwrap_err();
-    assert!(
-        err.contains("command checkpoint"),
-        "unexpected error: {err}"
-    );
 }

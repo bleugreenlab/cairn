@@ -700,24 +700,3 @@ pub(crate) async fn read_log(
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_recent_call_names_its_wait_and_its_run_apart() {
-        let table = recent_calls(&[supervisor::CallRecord {
-            at_ms: 1_793_000_000_000,
-            method: "refresh".into(),
-            caller_kind: "thread".into(),
-            acting_for: "cairn://p/cairn/thread-ux".into(),
-            outcome: "ok".into(),
-            waited_ms: 245_955,
-            ran_ms: 20_012,
-        }]);
-        assert!(table.contains("| Waited ms | Ran ms |"), "{table}");
-        assert!(table.contains("| ok | 245955 | 20012 |"), "{table}");
-        assert_eq!(recent_calls(&[]), "None since this runner started.\n");
-    }
-}

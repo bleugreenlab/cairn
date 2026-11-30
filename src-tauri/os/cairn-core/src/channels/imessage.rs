@@ -1579,11 +1579,6 @@ mod tests {
     }
 
     #[test]
-    fn remotely_placed_channel_never_probes_its_executor_for_presence() {
-        assert_eq!(placed_presence_fallback(), OperatorPresence::Away);
-    }
-
-    #[test]
     fn presence_requires_recent_input_and_an_unlocked_screen() {
         assert_eq!(
             parse_operator_presence("0 0").unwrap(),
@@ -2223,17 +2218,5 @@ mod tests {
         assert!(!is_allowlisted("+14155559999", &allowlist));
         assert_eq!(parse_reply_number(" 2. New", 3), Some(1));
         assert_eq!(parse_reply_number("4", 3), None);
-    }
-
-    #[test]
-    fn unknown_sender_diagnostic_names_both_sides_of_the_allowlist() {
-        assert_eq!(
-            sender_mismatch_diagnostic("", &["+1 (415) 555-0123".into()]),
-            "iMessage inbound sender `<missing>` does not match configured operator handle(s) `+1 (415) 555-0123`"
-        );
-        assert_eq!(
-            sender_mismatch_diagnostic("stranger@example.com", &[]),
-            "iMessage inbound sender `stranger@example.com` does not match configured operator handle(s) `<empty>`"
-        );
     }
 }

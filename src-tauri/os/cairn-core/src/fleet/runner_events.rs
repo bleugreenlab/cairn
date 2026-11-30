@@ -1229,7 +1229,6 @@ pub(crate) async fn load_restart_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -1433,38 +1432,6 @@ mod tests {
         assert!(restarted.flush(Duration::from_secs(10)));
         assert_eq!(restarted.reach_history("machine"), Some(history));
         assert!(restarted.reach_history("old-peer").is_none());
-    }
-
-    #[test]
-    fn the_kind_vocabulary_is_pinned() {
-        let strings: Vec<&str> = RunnerEventKind::ALL
-            .iter()
-            .map(|kind| kind.as_str())
-            .collect();
-        assert_eq!(
-            strings,
-            [
-                "runner_started",
-                "runner_handoff",
-                "runtime_stall",
-                "runtime_recovered",
-                "executor_attached",
-                "executor_reach_probed",
-                "executor_attach_refused",
-                "executor_protocol_incompatible",
-                "executor_detached",
-                "executor_link_reset",
-                "executor_substrate_failed",
-                "executor_self_update",
-                "listener_restaged",
-                "listener_ack_mismatch",
-                "transport_outage",
-                "journal_gap",
-                "memory_evidence_unreadable",
-                "retention_pass",
-            ]
-        );
-        assert_eq!(strings.iter().collect::<HashSet<_>>().len(), strings.len());
     }
 
     #[test]

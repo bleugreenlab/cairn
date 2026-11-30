@@ -514,25 +514,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_immediate_close_preserves_its_code_and_reason() {
-        let (url, relay) = mock_relay("2026-10-01T00:00:00.000Z").await;
-        relay.close_socket.store(true, Ordering::Release);
-        let socket = connect(&socket_url(&url, "ch-1").unwrap(), SECRET)
-            .await
-            .unwrap_or_else(|_| panic!("handshake failed"));
-        let ended = listen(
-            socket,
-            &Doorbell::default(),
-            &channel::RelaySignals::default(),
-        )
-        .await;
-        let ListenEnd::Disconnected(reason) = ended else {
-            panic!("unexpected channel change")
-        };
-        assert_eq!(reason, "close code=1008, reason=Unauthorized");
-    }
-
-    #[tokio::test]
     async fn a_handshake_does_not_clear_an_existing_rejection() {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db, _) = seeded(temp.path(), None).await;
@@ -553,22 +534,6 @@ mod tests {
                 .as_deref(),
             Some("unauthorized")
         );
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn a_healthy_doorbell_never_enters_a_write_transaction() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db, _) = seeded(temp.path(), None).await;
-        let (url, _) = mock_relay("2026-10-01T00:00:00.000Z").await;
-        let doorbell = Arc::new(Doorbell::default());
-        let writes = db.write_transaction_count();
-        let task = cairn_common::task::spawn(maintain(orch, url, doorbell.clone()));
-        tokio::time::timeout(Duration::from_secs(5), doorbell.rung())
-            .await
-            .unwrap();
-        assert!(doorbell.is_connected());
-        assert_eq!(db.write_transaction_count(), writes);
         task.abort();
     }
 

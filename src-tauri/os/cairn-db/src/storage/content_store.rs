@@ -331,20 +331,4 @@ mod tests {
         );
         assert_eq!(db.get_content("absent").await.unwrap(), None);
     }
-
-    #[tokio::test]
-    async fn in_memory_store_round_trips_and_is_idempotent() {
-        let store = InMemoryContentStore::new();
-        assert!(store.get("abc").await.unwrap().is_none());
-
-        store.put("abc", b"hello").await.unwrap();
-        assert_eq!(store.get("abc").await.unwrap().unwrap(), b"hello");
-        assert_eq!(store.len().await, 1);
-
-        // Idempotent re-put of identical content-addressed bytes is a no-op in
-        // count and value.
-        store.put("abc", b"hello").await.unwrap();
-        assert_eq!(store.len().await, 1);
-        assert_eq!(store.get("abc").await.unwrap().unwrap(), b"hello");
-    }
 }

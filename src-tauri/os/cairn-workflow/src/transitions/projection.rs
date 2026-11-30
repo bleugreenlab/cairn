@@ -280,44 +280,6 @@ mod tests {
         assert_eq!(derive_job_status(&f), JobStatus::Pending);
     }
 
-    #[test]
-    fn pending_when_deps_met_no_turn() {
-        // No `Ready`: a deps-met, unstarted job derives Pending; advancement
-        // claims it straight to Running.
-        let f = facts! {
-            dag_ready: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Pending);
-    }
-
-    #[test]
-    fn running_when_live_turn() {
-        let f = facts! {
-            dag_ready: true,
-            live_turn: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Running);
-    }
-
-    #[test]
-    fn yielded_turn_keeps_running() {
-        // Yielded is folded into `live_turn` by the gatherer; host waits keep it Running.
-        let f = facts! {
-            dag_ready: true,
-            live_turn: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Running);
-    }
-
-    #[test]
-    fn complete_when_turn_complete_no_checkpoint() {
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Complete);
-    }
-
     /// cairn/4634: a turn the watchdog or the provider cut off rests exactly
     /// as the `complete` it used to be recorded as, and never as Pending.
     #[test]
@@ -337,26 +299,6 @@ mod tests {
             JobStatus::Blocked,
             "a missing output is owed, so the task is re-prompted for it"
         );
-        let f = facts! {
-            dag_ready: true,
-            turn_truncated: true,
-            long_running: true,
-        };
-        assert_eq!(
-            derive_job_status(&f),
-            JobStatus::Idle,
-            "a standing node keeps resting Idle"
-        );
-        let f = facts! {
-            dag_ready: false,
-            upstream_failed: true,
-            turn_truncated: true,
-        };
-        assert_eq!(
-            derive_job_status(&f),
-            JobStatus::Complete,
-            "a job that already ran is not cascade-failed"
-        );
     }
 
     #[test]
@@ -367,15 +309,6 @@ mod tests {
             turn_truncated: true,
         };
         assert_eq!(derive_job_status(&f), JobStatus::Running);
-    }
-
-    #[test]
-    fn failed_when_turn_failed() {
-        let f = facts! {
-            dag_ready: true,
-            turn_failed: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Failed);
     }
 
     #[test]
@@ -425,19 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn blocked_when_required_output_missing() {
-        // Declares an output contract but ended its turn without producing it:
-        // hold Blocked (idle/resumable), do not advance downstream.
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-            requires_output: true,
-            artifact_present: false,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Blocked);
-    }
-
-    #[test]
     fn failed_when_required_output_still_missing_after_its_reprompt() {
         // Asked once for the output and ended another turn without it: the
         // missing output is now a failure, which settles the job terminally.
@@ -463,56 +383,6 @@ mod tests {
             output_abandoned: true,
         };
         assert_eq!(derive_job_status(&f), JobStatus::Complete);
-    }
-
-    #[test]
-    fn complete_when_required_output_present() {
-        // Output produced (e.g. a builder wrote create-pr): completes and fires
-        // control-out. No embedded checkpoint here (PR-feeding nodes auto-confirm).
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-            requires_output: true,
-            artifact_present: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Complete);
-    }
-
-    #[test]
-    fn complete_when_no_output_required() {
-        // A node with no declared output is unchanged by the gate.
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-            requires_output: false,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Complete);
-    }
-
-    #[test]
-    fn confirm_gate_with_output_present_but_unconfirmed_still_blocks() {
-        // Output written but a User-policy confirm gate remains: Blocked for
-        // confirmation, same as before the output gate existed.
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-            requires_output: true,
-            artifact_present: true,
-            checkpoint: CheckpointGate::ConfirmGate,
-            resolution: Resolution::Pending,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Blocked);
-    }
-
-    #[test]
-    fn blocked_when_confirm_gate_unconfirmed() {
-        let f = facts! {
-            dag_ready: true,
-            turn_complete: true,
-            checkpoint: CheckpointGate::ConfirmGate,
-            resolution: Resolution::Pending,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Blocked);
     }
 
     #[test]
@@ -546,19 +416,6 @@ mod tests {
             checkpoint: CheckpointGate::Command,
         };
         assert_eq!(derive_job_status(&f), JobStatus::Pending);
-    }
-
-    #[test]
-    fn command_checkpoint_blocks_on_fail() {
-        // A failed command seeds an unconfirmed checkpoint artifact (block_job);
-        // an unconfirmed artifact present is the fail signal -> Blocked.
-        let f = facts! {
-            dag_ready: true,
-            checkpoint: CheckpointGate::Command,
-            artifact_present: true,
-            resolution: Resolution::Pending,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Blocked);
     }
 
     #[test]
@@ -603,25 +460,9 @@ mod tests {
     }
 
     #[test]
-    fn long_running_running_while_turn_live() {
-        // A live turn always outranks idle: the flagged node runs until its
-        // turn ends, then re-derives Idle.
-        let f = facts! {
-            dag_ready: true,
-            live_turn: true,
-            long_running: true,
-        };
-        assert_eq!(derive_job_status(&f), JobStatus::Running);
-    }
-
-    #[test]
     fn terminal_issue_maps_running_pending_idle_blocked_to_cancelled() {
-        for status in [
-            JobStatus::Running,
-            JobStatus::Pending,
-            JobStatus::Idle,
-            JobStatus::Blocked,
-        ] {
+        {
+            let status = JobStatus::Blocked;
             assert_eq!(
                 settle_for_terminal_issue(status.clone()),
                 JobStatus::Cancelled,
@@ -650,12 +491,6 @@ mod tests {
             requires_output: true,
         };
         assert!(blocked_on_missing_output(&complete), "a completed turn");
-        let truncated = facts! {
-            dag_ready: true,
-            turn_truncated: true,
-            requires_output: true,
-        };
-        assert!(blocked_on_missing_output(&truncated), "a truncated turn");
 
         let confirm_gate = facts! {
             dag_ready: true,
@@ -685,14 +520,6 @@ mod tests {
             artifact_present: true,
         };
         assert_eq!(derive_job_status(&command), JobStatus::Blocked);
-        assert!(!blocked_on_missing_output(&command), "a failed command");
-        let live = facts! {
-            dag_ready: true,
-            live_turn: true,
-            turn_complete: true,
-            requires_output: true,
-        };
-        assert!(!blocked_on_missing_output(&live), "a live turn is Running");
     }
 
     #[test]

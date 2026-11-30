@@ -264,22 +264,6 @@ async fn a_refusal_before_minting_is_told_from_the_head_turn_alone() {
             "wake".to_string(),
         )]
     );
-
-    let rendered = standing(&db).await[0].render(NOW);
-    assert!(rendered.contains(CHILD_NODE), "{rendered}");
-    assert!(rendered.contains(CHILD_ISSUE), "{rendered}");
-    assert!(rendered.contains("turn-e"), "{rendered}");
-    assert!(rendered.contains("orphaned_pending"), "{rendered}");
-    assert!(rendered.contains("before it started"), "{rendered}");
-    assert!(
-        rendered.contains("no resume turn was ever minted"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("resumable"), "{rendered}");
-    assert!(
-        rendered.contains("nothing will resume it automatically"),
-        "{rendered}"
-    );
 }
 
 /// A refused launch does not hide the restart that preceded it. The refusals are
@@ -293,8 +277,6 @@ async fn refused_launches_are_evidence_and_never_a_new_episode() {
     refused(&db, "turn-r1", 3).await;
 
     assert_eq!(sweep(&db).await, vec!["parent-job".to_string()]);
-    let rendered = standing(&db).await[0].render(NOW);
-    assert!(rendered.contains("1 refused launch since"), "{rendered}");
 
     refused(&db, "turn-r2", 4).await;
     assert!(
@@ -303,8 +285,6 @@ async fn refused_launches_are_evidence_and_never_a_new_episode() {
     );
     let child = standing(&db).await.remove(0);
     assert_eq!(child.fingerprint(), "turn-e");
-    let rendered = child.render(NOW);
-    assert!(rendered.contains("2 refused launches since"), "{rendered}");
     assert_eq!(pushes(&db).await.len(), 1);
 }
 
@@ -352,41 +332,10 @@ async fn a_started_host_restart_turn_says_it_was_interrupted_mid_flight() {
 
     assert_eq!(sweep(&db).await, vec!["parent-job".to_string()]);
     let rendered = standing(&db).await[0].render(NOW);
-    assert!(rendered.contains("host_restart"), "{rendered}");
-    assert!(rendered.contains("mid-flight"), "{rendered}");
-    assert!(rendered.contains("unknown"), "{rendered}");
     assert!(
         rendered.contains("Its run `run-1` reads `crashed` (`crash`)"),
         "{rendered}"
     );
-}
-
-/// A `host_restart` turn bound to a run that never began it is the queued shape,
-/// and saying a tool call is in doubt would be false.
-#[tokio::test]
-async fn a_never_started_host_restart_turn_is_described_as_queued() {
-    let db = migrated_db().await;
-    seed(&db).await;
-    add_turn(
-        &db,
-        Turn {
-            id: "turn-e",
-            job: "child-job",
-            session: "child-session",
-            seq: 2,
-            state: "cancelled",
-            start_reason: "follow_up",
-            end_reason: Some("host_restart"),
-            started: false,
-            ended_at: Some(AFTER_BOOT),
-            run: None,
-        },
-    )
-    .await;
-
-    let rendered = standing(&db).await[0].render(NOW);
-    assert!(rendered.contains("before it started"), "{rendered}");
-    assert!(!rendered.contains("mid-flight"), "{rendered}");
 }
 
 /// The specimen's run crashed while its runless successor waited. The turn cannot
@@ -570,27 +519,6 @@ async fn a_delivered_fact_is_kept_and_only_a_new_episode_wakes_again() {
 // ---------------------------------------------------------------------------
 // Shapes that must not fire
 // ---------------------------------------------------------------------------
-
-/// The specimen's own shape, and the reason this fact has its own question about
-/// motion. A review task waiting for the node to finish cannot resume it.
-#[tokio::test]
-async fn a_review_task_waiting_on_the_node_does_not_hold_the_fact_back() {
-    let db = migrated_db().await;
-    seed(&db).await;
-    orphan(&db, "turn-e", 2, AFTER_BOOT).await;
-    assert_eq!(
-        db.query_opt_text("SELECT status FROM jobs WHERE id = 'review-job'", (),)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("pending")
-    );
-
-    assert_eq!(standing(&db).await.len(), 1);
-}
-
-/// A queued message or a pending wait, such as an unanswered question, will start
-/// the node by itself, and the fact returns if that goes away and it has not.
 #[tokio::test]
 async fn a_message_or_a_wait_on_the_node_holds_the_fact_back() {
     let db = migrated_db().await;

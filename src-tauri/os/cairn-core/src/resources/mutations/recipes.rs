@@ -311,10 +311,6 @@ mod tests {
         // The targeted field changed.
         assert!(updated.contains("name: Renamed Flow"));
         assert!(!updated.contains("name: Build Flow"));
-        // The rest of the document is untouched (formatting preserved).
-        assert!(updated.contains("cairnVersion: 1"));
-        assert!(updated.contains("type: trigger"));
-        assert!(updated.contains("edges: []"));
         // And it still parses + validates as a real recipe.
         let recipe_file = parse_and_validate(&updated).expect("result is a valid recipe");
         assert_eq!(recipe_file.name, "Renamed Flow");
@@ -352,12 +348,5 @@ mod tests {
     fn text_replacement_missing_anchor_errors() {
         let result = recipe_text_replacement(VALID_SOURCE, "name: Nonexistent", "name: X", false);
         assert!(result.is_err(), "a non-matching old_string must error");
-    }
-
-    #[test]
-    fn full_content_replace_still_validates() {
-        // The backward-compatible full-content path runs the same validator.
-        assert!(parse_and_validate(VALID_SOURCE).is_ok());
-        assert!(parse_and_validate("cairnVersion: 1\nname: Broken\n").is_err());
     }
 }

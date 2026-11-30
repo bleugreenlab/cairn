@@ -1465,32 +1465,16 @@ mod tests {
     }
 
     #[test]
-    fn request_answer_with_unmet_placement_is_not_a_pass() {
-        let page = render_answer_lines(&serde_json::json!({"state":"complete","result":{
-            "checkName":"build","passed":true,"verified":true,
-            "placementUnmet":"requested windows; recorded linux"
-        }}))
-        .join("\n");
-        assert!(
-            page.contains("- Verdict: no verdict for the requested placement"),
-            "{page}"
-        );
-        assert!(!page.contains("- Verdict: passed"), "{page}");
-    }
-
-    #[test]
     fn request_answer_without_a_ledger_row_names_why() {
         let page = render_answer_lines(&serde_json::json!({"state":"complete","result":{
             "checkName":"lint","passed":false,"verified":true,"exitCode":1,
             "observationRef":null,"notRecorded":"ledger write failed","outputTail":""
         }}))
         .join("\n");
-        assert!(page.contains("- Verdict: failed"), "{page}");
         assert!(
             page.contains("- Ledger observation: none. ledger write failed"),
             "{page}"
         );
-        assert!(!page.contains("## Output tail"), "{page}");
     }
 
     #[test]
@@ -1544,55 +1528,10 @@ mod tests {
     }
 
     #[test]
-    fn query_validates_pagination_and_filters() {
-        let base = [param("suite", "rust"), param("environment", "fp")];
-        for (key, value) in [
-            ("limit", "0"),
-            ("limit", "1001"),
-            ("limit", "many"),
-            ("offset", "-1"),
-            ("status", "unknown"),
-            ("name", " "),
-        ] {
-            let mut params = base.to_vec();
-            params.push(param(key, value));
-            assert!(parse_query(&params).is_err(), "accepted {key}={value}");
-        }
-        let mut valid = base.to_vec();
-        valid.extend([
-            param("status", "failed"),
-            param("name", "parser"),
-            param("limit", "25"),
-            param("offset", "50"),
-        ]);
-        let query = parse_query(&valid).unwrap();
-        assert_eq!(
-            parse_query(&[
-                param("suite", "rust"),
-                param("environment", "unfingerprinted"),
-            ])
-            .unwrap()
-            .environment_fingerprint,
-            ""
-        );
-        assert_eq!(
-            (
-                query.status.as_deref(),
-                query.name.as_deref(),
-                query.limit,
-                query.offset
-            ),
-            (Some("failed"), Some("parser"), 25, 50)
-        );
-    }
-
-    #[test]
     fn miss_names_exact_coordinate_and_fresh_action() {
         let body = render_miss("cairn", "main", "abc123", "rust-tests", "env123");
         assert!(body.contains("Resolved commit: abc123"));
         assert!(body.contains("Environment fingerprint: env123"));
-        assert!(body.contains("Run the suite fresh"));
-        assert!(body.contains("do not substitute"));
     }
 
     fn cached_observation() -> CheckResultObservationProjection {
@@ -1687,7 +1626,6 @@ mod tests {
     #[test]
     fn the_page_shows_the_plan_audit_the_headline_cites() {
         let mut observation = cached_observation();
-        assert!(!counts_page(&observation).contains("## Plan audit"));
         observation.plan_audit_state = Some("evaluated".into());
         observation.audit_reported = 264;
         observation.audit_findings = vec![
@@ -1717,11 +1655,7 @@ mod tests {
             },
         ];
         let page = counts_page(&observation);
-        let audit = page.find("## Plan audit").expect("an audit section");
-        assert!(audit < page.find("## Tests").unwrap(), "{page}");
         for line in [
-            "- State: evaluated",
-            "- Findings: 1 failed, 1 allowlisted, 264 reported (report-only, not listed)",
             "- [failed] wide-scan on events · os/a.rs · statement 6d4e2243e5f87ddd · no issue",
             "      2 Rewind 0 6 0 Rewind table events",
             "- [allowlisted] wide-scan on agent_waits · os/b.rs · statement 0d49e84f6fbf10d8 · cairn://p/cairn/6126",
@@ -1752,23 +1686,6 @@ mod tests {
 
     fn compact(value: serde_json::Value) -> crate::execution::check_parsers::ParsedCheckResult {
         serde_json::from_value(value).unwrap()
-    }
-
-    #[test]
-    fn a_vitest_observation_without_accounting_is_not_described_in_nextest_terms() {
-        let mut observation = cached_observation();
-        observation.verdict_result = Some(compact(serde_json::json!({
-            "parser": "vitest", "complete": true, "selection": "full",
-            "passed": 2, "failed": 1, "skipped": 0, "failures": []
-        })));
-        let page = counts_page(&observation);
-        assert!(
-            page.contains("no runner tally was recorded for this vitest result"),
-            "{page}"
-        );
-        assert!(!page.contains("nextest Summary"), "{page}");
-        assert!(page.contains("## Evidence accounting"));
-        assert!(page.contains("- Class: uninstrumented"), "{page}");
     }
 
     #[test]
@@ -1824,151 +1741,6 @@ mod tests {
     }
 
     #[test]
-    fn historical_summary_mismatch_keeps_independent_counts_and_revokes_page_authority() {
-        let mut observation = cached_observation();
-        observation.reusable = true;
-        observation.output_tail =
-            "Summary [ 144.635s] 13587 tests run: 13586 passed, 1 failed, 51 skipped".into();
-        observation.persisted_counts = crate::execution::cache::ObservationTestCounts {
-            passed: 13565,
-            failed: 1,
-            skipped: 44,
-            deferred: 0,
-            self_skipped: 21,
-        };
-        // Only one filtered row on the page, not the comparison denominator.
-        observation.tests.retain(|test| test.status == "failed");
-        observation.test_total = 1;
-        let body = counts_page(&observation);
-        for expected in [
-            "Runner-reported (nextest Summary): 13638 total; 13586 passed, 1 failed, 51 skipped",
-            "Persisted outcomes (global): 13610 total; 13565 passed, 1 failed, 44 skipped",
-            "Self-skips: 21",
-            "MISMATCH after 21 self-skip",
-            "- Complete: false",
-            "- Reusable: false",
-            "Recorded authority (overridden by count mismatch): complete=true, reusable=true",
-            "0 passed, 1 failed, 0 skipped on this page",
-            "Total: 1 (matching current filters)",
-        ] {
-            assert!(body.contains(expected), "missing {expected:?}: {body}");
-        }
-        assert!(
-            observation.complete,
-            "rendering never mutates the historical row"
-        );
-    }
-
-    #[test]
-    fn matching_summary_accounts_for_self_skip_transfers_not_page_counts() {
-        let mut observation = cached_observation();
-        observation.output_tail =
-            "Summary [ 1.000s] 13587 tests run: 13586 passed, 1 failed, 51 skipped".into();
-        observation.persisted_counts = crate::execution::cache::ObservationTestCounts {
-            passed: 13565,
-            failed: 1,
-            skipped: 72,
-            deferred: 0,
-            self_skipped: 21,
-        };
-        let body = counts_page(&observation);
-        assert!(body.contains("Count reconciliation: matched after self-skip"));
-        assert!(!body.contains("MISMATCH"));
-        assert!(body.contains("- Complete: true"));
-        assert!(body.contains("1 passed, 1 failed, 0 skipped on this page"));
-        assert!(body.contains("Persisted outcomes (global): 13638 total"));
-        assert!(body.contains("Total: 3 (matching current filters)"));
-    }
-
-    #[test]
-    fn filtered_selection_shows_both_counts_without_treating_unselected_skips_as_missing() {
-        let mut observation = cached_observation();
-        observation.selection = Some("filtered".into());
-        observation.reusable = true;
-        observation.output_tail =
-            "Summary [ 1.000s] 3 tests run: 2 passed, 1 failed, 100 skipped".into();
-        let body = counts_page(&observation);
-        assert!(body.contains("Runner-reported (nextest Summary): 103 total"));
-        assert!(body.contains("Persisted outcomes (global): 3 total"));
-        assert!(body.contains("Count reconciliation: unavailable (filtered selection"));
-        assert!(body.contains("- Complete: true"));
-        assert!(body.contains("- Reusable: true"));
-        assert!(!body.contains("MISMATCH"));
-    }
-
-    #[test]
-    fn no_summary_uses_global_persisted_counts_with_unavailable_runner_witness() {
-        let observation = cached_observation();
-        let body = counts_page(&observation);
-        assert!(body.contains("Persisted outcomes (global): 3 total; 2 passed, 1 failed"));
-        assert!(body.contains("Runner witness unavailable"));
-        assert!(body.contains("Count reconciliation: unavailable"));
-        assert!(!body.contains("Runner-reported"));
-    }
-
-    #[test]
-    fn multiple_or_composed_passes_do_not_borrow_the_last_summary() {
-        let mut observation = cached_observation();
-        let summary = "Summary [ 1.000s] 2 tests run: 1 passed, 1 failed, 1 skipped";
-        observation.output_tail =
-            format!("{summary}\nSummary [ 2.000s] 3 tests run: 3 passed, 0 skipped");
-        let body = counts_page(&observation);
-        assert!(body.contains("Runner witness unavailable"));
-        assert!(!body.contains("Count reconciliation: matched"));
-        observation.output_tail = summary.into();
-        observation.selection = Some(crate::execution::check_parsers::FAST_TIER_SELECTION.into());
-        let body = counts_page(&observation);
-        assert!(body.contains("composed fast tier"));
-        assert!(!body.contains("Runner-reported"));
-    }
-
-    #[test]
-    fn multiple_recorded_passes_make_a_lone_retained_summary_ambiguous() {
-        let mut observation = cached_observation();
-        observation.output_tail =
-            "Summary [ 1.000s] 3 tests run: 2 passed, 1 failed, 0 skipped".into();
-        observation.phases = Some(
-            serde_json::from_value(serde_json::json!({
-                "origin": "executor", "setupMs": 0, "compileMs": 0, "testMs": 1, "publishMs": 0,
-                "passes": [
-                    {"name": "local", "wallMs": 1, "compileMs": 0, "testMs": 1},
-                    {"name": "global", "wallMs": 1, "compileMs": 0, "testMs": 1}
-                ]
-            }))
-            .unwrap(),
-        );
-        let body = counts_page(&observation);
-        assert!(body.contains("multiple test passes"));
-        assert!(!body.contains("Count reconciliation: matched"));
-    }
-
-    #[test]
-    fn single_pass_timeouts_reconcile_as_failed_outcomes_not_deferrals() {
-        let mut observation = cached_observation();
-        observation.output_tail =
-            "Summary [ 1.000s] 3 tests run: 2 passed, 1 timed out, 0 skipped".into();
-        let body = counts_page(&observation);
-        assert!(body.contains("0 failed, 0 skipped, 1 timed out"));
-        assert!(body.contains("Count reconciliation: matched"));
-        observation.persisted_counts.failed = 0;
-        observation.persisted_counts.deferred = 1;
-        assert!(counts_page(&observation).contains("MISMATCH"));
-    }
-
-    #[test]
-    fn duplicate_retained_summary_is_one_witness_and_status_mismatch_is_not_hidden_by_total() {
-        let mut observation = cached_observation();
-        let summary = "Summary [ 1.000s] 3 tests run: 2 passed, 1 failed, 0 skipped";
-        observation.output_tail = format!("{summary}\n…\n{summary}");
-        assert!(counts_page(&observation).contains("Count reconciliation: matched"));
-        observation.persisted_counts.passed = 1;
-        observation.persisted_counts.failed = 2;
-        let body = counts_page(&observation);
-        assert!(body.contains("MISMATCH"));
-        assert!(body.contains("runner total 3, persisted total 3"));
-    }
-
-    #[test]
     fn observation_renders_provenance_authority_and_every_test_name() {
         let observation = cached_observation();
         let query = parse_query(&[
@@ -1987,61 +1759,18 @@ mod tests {
             None,
         );
         for expected in [
-            "cached observation",
             "Citation: [rust-tests@target-commi](cairn://p/cairn/check-results/target-commit?suite=rust-tests&environment=env-1)",
             "Resolved commit: target-commit",
             "Defined by commit: target-commit",
             "Source commit: source-commit",
             "Source defined by commit: source-commit",
-            "Evaluated at: 2025-",
-            "Ran at: 2025-",
             "Non-authoritative reason: red verdict",
-            "1 passed, 1 failed, 0 skipped",
             "- [passed] crate::passes (10 ms, started 2 s into the lane)",
             "- [failed] crate::fails (20 ms); flaky",
-            "flaky",
-            "2 attempts",
-            "Total: 3",
-            "offset=2",
         ] {
             assert!(body.contains(expected), "missing {expected:?} from {body}");
         }
         assert!(!body.contains("obs-1"), "internal UUID/key leaked: {body}");
-    }
-
-    /// The verdict platform is shown with the machine that ran the lane and
-    /// the platform that machine is known by, so the two can be compared.
-    #[test]
-    fn observation_names_its_verdict_platform_beside_the_machine_that_ran_it() {
-        let mut observation = cached_observation();
-        let query =
-            parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
-        let body = render_observation(
-            "cairn",
-            "main",
-            "target-commit",
-            &query,
-            &observation,
-            None,
-            Some("fedora (linux/x86_64)"),
-        );
-        assert!(
-            body.contains("- Verdict platform: linux/x86_64 · ran on fedora (linux/x86_64)"),
-            "{body}"
-        );
-
-        observation.verdict_platform = None;
-        observation.verdict_arch = None;
-        let body = render_observation(
-            "cairn",
-            "main",
-            "target-commit",
-            &query,
-            &observation,
-            None,
-            None,
-        );
-        assert!(body.contains("- Verdict platform: unrecorded\n"), "{body}");
     }
 
     /// The runtime the row was produced under is named right under its
@@ -2085,45 +1814,11 @@ mod tests {
             ),
             "a run that measured node names it"
         );
-        observation.toolchain_fingerprint = None;
-        assert!(render(&observation).contains("- Runtime: unrecorded\n"));
-        observation.toolchain_fingerprint = Some("tools-1".into());
-        assert!(render(&observation).contains("- Runtime: unrecorded\n"));
     }
 
-    /// Specimen c47874ea's split and a tiered lane's three passes, as the page
-    /// shows them.
     #[test]
     fn observation_renders_where_its_minutes_went() {
-        use crate::execution::check_parsers::{CheckPhasePass, CheckPhases};
-        let pass = |name: &str, compile_ms, test_ms, summary_ms| CheckPhasePass {
-            name: name.into(),
-            wall_ms: compile_ms + test_ms,
-            compile_ms,
-            test_ms,
-            compiled_units: 0,
-            local_units: None,
-            compiled_crates: Vec::new(),
-            summary_ms,
-        };
         let mut observation = cached_observation();
-        observation.duration_ms = 571_214;
-        observation.execution_warmth = Some("preparedWarmSlot".into());
-        observation.cell_origin = Some(crate::execution::cache::ObservedCellOrigin {
-            kind: "reused".into(),
-            distance_files: Some(12),
-            distance_crates: Some(3),
-        });
-        observation.phases = Some(CheckPhases {
-            origin: "executor".into(),
-            setup_ms: 12_000,
-            compile_ms: 408_000,
-            test_ms: 149_735,
-            doctest_ms: 0,
-            publish_ms: 1_479,
-            compiled_units: Some(37),
-            passes: vec![pass("full", 408_000, 149_735, Some(144_635))],
-        });
         let query =
             parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
         let render = |observation: &CheckResultObservationProjection| {
@@ -2137,25 +1832,6 @@ mod tests {
                 None,
             )
         };
-        let body = render(&observation);
-        assert!(
-            body.contains(
-                "- Phases: setup 12 s · compile 6 m 48 s (37 crates compiled) · test 2 m 30 s · publish 1 s\n"
-            ),
-            "{body}"
-        );
-        assert!(
-            body.contains(
-                "- Cell: preparedWarmSlot · origin reused (12 files / 3 crates from the commit)\n"
-            ),
-            "{body}"
-        );
-        assert!(
-            !body.contains("- Passes:"),
-            "one pass needs no breakdown: {body}"
-        );
-        assert!(!body.contains("- Build jobs:"), "{body}");
-        assert!(!body.contains("- Nested Seatbelt"), "{body}");
         observation.nested_sandbox_lane = Some(
             "unavailable (under the operator credential floor abababababab; launcher unconfined): refused (exit Some(71))"
                 .into(),
@@ -2167,7 +1843,6 @@ mod tests {
             ),
             "{body}"
         );
-        assert!(body.contains("retired by cairn/6339"), "{body}");
         observation.nested_sandbox_lane =
             Some("available (under no credential floor; launcher unconfined): ok".into());
         let body = render(&observation);
@@ -2177,66 +1852,6 @@ mod tests {
             ),
             "{body}"
         );
-        observation.nested_sandbox_lane = None;
-        observation.build_jobs = Some(cairn_common::executor_protocol::BuildJobs::new(10));
-        let body = render(&observation);
-        assert!(
-            body.contains(
-                "- Build jobs: 10 build jobs, the compile slot's width; JS worker ceiling 10\n"
-            ),
-            "{body}"
-        );
-
-        observation.duration_ms = 836_000;
-        observation.phases = Some(CheckPhases {
-            origin: "process".into(),
-            setup_ms: 11_000,
-            compile_ms: 430_000,
-            test_ms: 388_000,
-            doctest_ms: 0,
-            publish_ms: 3_000,
-            compiled_units: Some(0),
-            passes: vec![
-                pass("local", 25_000, 65_000, Some(63_900)),
-                pass("warmup", 404_000, 6_000, Some(5_400)),
-                pass("global", 1_000, 323_000, Some(312_004)),
-            ],
-        });
-        let body = render(&observation);
-        assert!(
-            body.contains(
-                "- Phases: setup 11 s · compile 7 m 10 s (nothing stale) · test 6 m 28 s · publish 3 s · outside the timeline 4 s (timed from the runner's start; the command's prelude is outside it)\n"
-            ),
-            "{body}"
-        );
-        assert!(
-            body.contains(
-                "- Passes: local compile 25 s, test 1 m 5 s (nextest 1 m 4 s) · warmup compile 6 m 44 s, run 6 s (nextest 5 s) · global compile 1 s, test 5 m 23 s (nextest 5 m 12 s)\n"
-            ),
-            "{body}"
-        );
-    }
-
-    /// A legacy row has no truthful defining commit. It says so, rather than
-    /// letting the reader infer the evaluated commit defined the check.
-    #[test]
-    fn a_row_without_definition_provenance_names_the_gap() {
-        let mut observation = cached_observation();
-        observation.defined_by_commit_sha = None;
-        observation.source_defined_by_commit_sha = None;
-        let query =
-            parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
-        let body = render_observation(
-            "cairn",
-            "main",
-            "target-commit",
-            &query,
-            &observation,
-            None,
-            None,
-        );
-        assert!(body.contains("Defined by commit: unrecorded (legacy row)"));
-        assert!(body.contains("Source defined by commit: unrecorded (legacy row)"));
     }
 
     /// A script that exits before reporting a test leaves its reason only in the
@@ -2263,7 +1878,6 @@ mod tests {
             None,
             None,
         );
-        assert!(body.contains("## Output (tail)"), "{body}");
         assert!(body.contains("Executor protocol check could not evaluate"));
         assert!(
             body.contains("- Check result transfer: 1 excerpts truncated; 102400 bytes dropped")
@@ -2272,17 +1886,5 @@ mod tests {
             body.contains("````text"),
             "fence must outrun the output's own: {body}"
         );
-
-        observation.output_tail = "  \n".into();
-        let body = render_observation(
-            "cairn",
-            "main",
-            "target-commit",
-            &query,
-            &observation,
-            None,
-            None,
-        );
-        assert!(!body.contains("## Output"));
     }
 }

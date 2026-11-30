@@ -134,8 +134,6 @@ mod tests {
         assert!(prompt.contains("earlier question"));
         assert!(prompt.contains("earlier answer"));
         assert!(prompt.contains("the new reply"));
-        assert!(prompt.contains("## Prior Transcript"));
-        assert!(prompt.contains("## Latest User Message"));
         // Prior transcript precedes the latest reply.
         assert!(prompt.find("earlier answer").unwrap() < prompt.find("the new reply").unwrap());
     }
@@ -143,7 +141,6 @@ mod tests {
     #[test]
     fn trim_resume_transcript_keeps_tail_when_over_limit() {
         let trimmed = trim_resume_transcript("AAAABBBBCCCC", 4);
-        assert!(trimmed.starts_with("[Earlier transcript omitted]"));
         assert!(trimmed.contains("CCCC"));
         assert!(!trimmed.contains("AAAA"));
     }

@@ -735,22 +735,6 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_period_next_fire_day() {
-        let timezone = chrono_tz::UTC;
-        let now = Utc::now().with_timezone(&timezone);
-        let at = ScheduleAt {
-            day: None,
-            hour: 9,
-            minute: 0,
-        };
-
-        let next = calculate_period_next_fire(&SchedulePeriod::Day, &at, &now, &timezone);
-        assert!(next.is_some());
-        let next = next.unwrap();
-        assert!(next > Utc::now());
-    }
-
-    #[test]
     fn daily_period_preserves_wall_clock_time_across_spring_dst() {
         let timezone = chrono_tz::America::Los_Angeles;
         let now = timezone

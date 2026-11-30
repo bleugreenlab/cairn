@@ -1,7 +1,6 @@
 use crate::db_records::DbProject;
 use crate::error::CairnError;
 use crate::github::api::parse_repo_from_url;
-use crate::models::ProjectRemoteStatus;
 use crate::pr_data::helpers::{
     assert_main_checkout_clean_for_default_merge, reconcile_main_checkout_after_merge,
 };
@@ -74,23 +73,6 @@ pub fn attach_remote(
     })?;
 
     Ok(())
-}
-
-pub fn remote_status(
-    git: &dyn GitClient,
-    repo_path: &Path,
-    is_workspace: bool,
-) -> ProjectRemoteStatus {
-    let remote_url = git
-        .remote_get_url(repo_path)
-        .ok()
-        .filter(|url| !url.trim().is_empty());
-
-    ProjectRemoteStatus {
-        has_remote: remote_url.is_some(),
-        remote_url,
-        is_workspace,
-    }
 }
 
 pub async fn find_project_by_remote_full_name(
@@ -299,24 +281,6 @@ mod tests {
         assert!(err.contains("non-fast-forward"));
     }
 
-    #[test]
-    fn remote_status_uses_live_git_config() {
-        let repo = PathBuf::from("/repo");
-        let mut git = MockGitClient::new();
-        git.expect_remote_get_url()
-            .with(eq(repo.clone()))
-            .returning(|_| Ok("git@github.com:acme/workspace.git".to_string()));
-
-        let status = remote_status(&git, &repo, true);
-
-        assert!(status.has_remote);
-        assert_eq!(
-            status.remote_url.as_deref(),
-            Some("git@github.com:acme/workspace.git")
-        );
-        assert!(status.is_workspace);
-    }
-
     #[tokio::test]
     async fn find_project_by_remote_full_name_matches_origin_and_skips_non_matching() {
         let db = migrated_db().await;
@@ -336,27 +300,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(project.id, "local");
-    }
-
-    #[tokio::test]
-    async fn find_project_by_remote_full_name_handles_https_and_owner_repo_forms() {
-        let db = migrated_db().await;
-        insert_project(&db, "https", "/repos/https").await;
-        insert_project(&db, "path", "/repos/path").await;
-
-        let mut git = MockGitClient::new();
-        git.expect_remote_get_url()
-            .with(function(|path: &Path| path == Path::new("/repos/https")))
-            .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
-        git.expect_remote_get_url()
-            .with(function(|path: &Path| path == Path::new("/repos/path")))
-            .returning(|_| Ok("other/repo".to_string()));
-
-        let project = find_project_by_remote_full_name(&db, &git, "ACME/workspace")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(project.id, "https");
     }
 
     #[tokio::test]

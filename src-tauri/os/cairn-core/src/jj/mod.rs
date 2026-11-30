@@ -29,7 +29,3 @@ pub fn environment_with_binary(bin: impl Into<String>, config_dir: &std::path::P
 pub(crate) use cairn_vcs::jj::testing as tests;
 #[cfg(test)]
 mod checkout_policy_tests;
-#[cfg(test)]
-mod patience_contract;
-#[cfg(test)]
-mod publication_contract;

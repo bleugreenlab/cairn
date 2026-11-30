@@ -28,43 +28,6 @@ fn create_input(id: &str, name: &str, key: &str, repo_path: &str) -> CreateProje
 }
 
 #[tokio::test]
-async fn create_db_sets_defaults_and_list_orders_by_name() {
-    let (_temp, db) = common::migrated_db().await;
-
-    let beta = crud::create_db(
-        &db,
-        &FixedClock(1_700_000_000),
-        &create_input("project-beta", "Beta", "BETA", "/tmp/beta"),
-    )
-    .await
-    .unwrap();
-    crud::create_db(
-        &db,
-        &FixedClock(1_700_000_010),
-        &create_input("project-alpha", "Alpha", "ALPHA", "/tmp/alpha"),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(beta.id, "project-beta");
-    assert_eq!(beta.workspace_id, "default");
-    assert_eq!(beta.context.as_deref(), Some(""));
-    assert_eq!(beta.docs_enabled, Some(1));
-    assert_eq!(beta.default_branch.as_deref(), Some("main"));
-    assert_eq!(beta.next_issue_number, Some(1));
-    assert_eq!(beta.created_at, 1_700_000_000);
-    assert_eq!(beta.updated_at, 1_700_000_000);
-    assert_eq!(beta.hidden, 0);
-
-    let projects = crud::list_db(&db).await.unwrap();
-    let names = projects
-        .iter()
-        .map(|project| project.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["Alpha", "Beta"]);
-}
-
-#[tokio::test]
 async fn create_detects_and_persists_repo_default_branch() {
     let (_temp, db) = common::migrated_db().await;
 

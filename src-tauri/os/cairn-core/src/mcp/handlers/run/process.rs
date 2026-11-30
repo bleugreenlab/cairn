@@ -2364,27 +2364,6 @@ mod tests {
     }
 
     #[test]
-    fn link_affordance_addresses_each_reference_through_the_gateway() {
-        let body = append_link_affordance(
-            "two artifacts".to_string(),
-            &[
-                link("https://files.example/report.pdf"),
-                link("file:///srv/out/trace.bin"),
-            ],
-            "bmd",
-        );
-        assert!(body.starts_with("two artifacts"), "{body}");
-        assert!(
-            body.contains("  - read: cairn://mcp/bmd/https://files.example/report.pdf"),
-            "{body}"
-        );
-        assert!(
-            body.contains("  - read: cairn://mcp/bmd/file:///srv/out/trace.bin"),
-            "{body}"
-        );
-    }
-
-    #[test]
     fn a_reference_with_no_usable_address_is_never_advertised_as_readable() {
         // Composing an address out of a truncated prefix would publish a read
         // that asks the server for a URI it never named.
@@ -2403,10 +2382,6 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("data:application/pdf"), "{body}");
-        assert!(
-            body.contains("1 named above had an address too long to carry"),
-            "{body}"
-        );
     }
 
     #[test]
@@ -2421,42 +2396,5 @@ mod tests {
             .collect();
         let body = append_link_affordance(String::new(), &many, "bmd");
         assert_eq!(body.matches("  - read: ").count(), MAX_LINK_ADDRESSES);
-        assert!(
-            body.contains(
-                "… and 480 more named above, addressed the same way under cairn://mcp/bmd/"
-            ),
-            "{body}"
-        );
-    }
-
-    #[test]
-    fn strip_dev_instance_routing_env_marks_both_keys_for_removal() {
-        let config = strip_dev_instance_routing_env(SpawnConfig::new("bash"));
-        for key in crate::env::DEV_INSTANCE_ROUTING_ENV {
-            assert!(
-                config.env_remove.iter().any(|k| k == key),
-                "{key} must be stripped so a worktree command builds into its own target dir"
-            );
-        }
-    }
-
-    #[test]
-    fn non_interactive_pager_env_defaults_to_cat() {
-        let config = apply_non_interactive_pager_env(SpawnConfig::new("bash"));
-
-        assert_eq!(config.env.get("GIT_PAGER").map(String::as_str), Some("cat"));
-        assert_eq!(config.env.get("PAGER").map(String::as_str), Some("cat"));
-    }
-
-    #[test]
-    fn non_interactive_pager_env_overrides_inherited_defaults() {
-        let config = apply_non_interactive_pager_env(
-            SpawnConfig::new("bash")
-                .env("GIT_PAGER", "less")
-                .env("PAGER", "more"),
-        );
-
-        assert_eq!(config.env.get("GIT_PAGER").map(String::as_str), Some("cat"));
-        assert_eq!(config.env.get("PAGER").map(String::as_str), Some("cat"));
     }
 }

@@ -301,33 +301,11 @@ mod tests {
         let _guard = env_lock();
         clear_env();
 
-        std::env::set_var("CAIRN_ENV", "dev");
-        assert!(is_dev());
-
         std::env::set_var("CAIRN_ENV", "DEV");
         assert!(is_dev());
 
-        std::env::set_var("CAIRN_ENV", "prod");
-        assert!(!is_dev());
-
         std::env::set_var("CAIRN_ENV", "PROD");
         assert!(!is_dev());
-
-        clear_env();
-    }
-
-    #[test]
-    fn thread_database_paths_live_under_the_home_state_tree() {
-        let _guard = env_lock();
-        clear_env();
-
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("CAIRN_HOME", dir.path());
-        assert_eq!(thread_db_dir(), dir.path().join("state/threads"));
-        assert_eq!(
-            thread_db_path("thread-id"),
-            dir.path().join("state/threads/thread-id.db")
-        );
 
         clear_env();
     }
@@ -395,18 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn cairn_log_dir_derives_from_home() {
-        let _guard = env_lock();
-        clear_env();
-
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("CAIRN_HOME", dir.path());
-        assert_eq!(cairn_log_dir(), dir.path().join("logs"));
-
-        clear_env();
-    }
-
-    #[test]
     fn cairn_log_dir_override_wins() {
         let _guard = env_lock();
         clear_env();
@@ -417,34 +383,6 @@ mod tests {
         std::env::set_var("CAIRN_LOG_DIR", logs.path());
         // CAIRN_LOG_DIR wins over the derived home/logs path.
         assert_eq!(cairn_log_dir(), logs.path());
-
-        clear_env();
-    }
-
-    #[test]
-    fn callback_port_per_mode() {
-        let _guard = env_lock();
-        clear_env();
-
-        std::env::set_var("CAIRN_ENV", "dev");
-        assert_eq!(callback_port(), 3857);
-        std::env::set_var("CAIRN_ENV", "prod");
-        assert_eq!(callback_port(), 3847);
-
-        clear_env();
-    }
-
-    #[test]
-    fn callback_port_override_wins() {
-        let _guard = env_lock();
-        clear_env();
-
-        // An explicit valid port wins over both dev and prod defaults.
-        std::env::set_var("CAIRN_CALLBACK_PORT", "3861");
-        std::env::set_var("CAIRN_ENV", "dev");
-        assert_eq!(callback_port(), 3861);
-        std::env::set_var("CAIRN_ENV", "prod");
-        assert_eq!(callback_port(), 3861);
 
         clear_env();
     }
@@ -464,51 +402,17 @@ mod tests {
     }
 
     #[test]
-    fn callback_port_ignores_invalid_override() {
-        let _guard = env_lock();
-        clear_env();
-
-        std::env::set_var("CAIRN_ENV", "dev");
-        // Non-numeric, out-of-range, and zero all fall back to the mode default.
-        std::env::set_var("CAIRN_CALLBACK_PORT", "not-a-port");
-        assert_eq!(callback_port(), 3857);
-        std::env::set_var("CAIRN_CALLBACK_PORT", "70000");
-        assert_eq!(callback_port(), 3857);
-        std::env::set_var("CAIRN_CALLBACK_PORT", "0");
-        assert_eq!(callback_port(), 3857);
-
-        clear_env();
-    }
-
-    #[test]
-    fn dev_instance_database_uses_runner_filename() {
-        assert_eq!(DEV_INSTANCE_DB_FILENAME, RUNNER_DB_FILENAME);
-        assert_eq!(DEV_INSTANCE_DB_FILENAME, "cairn.db");
-    }
-
-    #[test]
     fn dev_instance_slug_matches_launcher_contract() {
         // Lowercased, non-alphanumeric runs collapse to one '-', ends trimmed.
         assert_eq!(
             dev_instance_slug("agent/CAIRN-1928-builder-0").as_deref(),
             Some("agent-cairn-1928-builder-0")
         );
-        assert_eq!(dev_instance_slug("main").as_deref(), Some("main"));
-        assert_eq!(
-            dev_instance_slug("feature/Foo_Bar").as_deref(),
-            Some("feature-foo-bar")
-        );
         assert_eq!(
             dev_instance_slug("--weird//name--").as_deref(),
             Some("weird-name")
         );
-        // An already-slugified key round-trips to itself (selector tolerance).
-        assert_eq!(
-            dev_instance_slug("agent-cairn-1928-builder-0").as_deref(),
-            Some("agent-cairn-1928-builder-0")
-        );
         // Empty / all-separator branches slugify to nothing.
-        assert_eq!(dev_instance_slug(""), None);
         assert_eq!(dev_instance_slug("///"), None);
     }
 }

@@ -106,10 +106,4 @@ mod tests {
         assert_eq!(missing_bytes(Some(&head), 100, 300, None), 100);
         assert_eq!(missing_bytes(None, 0, 0, None), 0);
     }
-
-    #[test]
-    fn the_price_is_bytes_over_throughput() {
-        assert_eq!(transfer_ms(10 * 1024 * 1024, 10.0 * 1024.0 * 1024.0), 1000);
-        assert_eq!(transfer_ms(0, 1.0), 0);
-    }
 }

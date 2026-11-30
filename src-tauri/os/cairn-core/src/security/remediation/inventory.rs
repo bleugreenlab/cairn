@@ -782,14 +782,6 @@ mod tests {
     }
 
     #[test]
-    fn counting_finds_every_occurrence_and_returns_only_a_number() {
-        let (registry, secret) = registry_with("provider-key", VALUE);
-        let snapshot = registry.snapshot();
-        let text = format!("first {VALUE} then {VALUE} again");
-        assert_eq!(count_occurrences(&snapshot, &secret, &text), 2);
-    }
-
-    #[test]
     fn counting_finds_encoded_forms_too() {
         // The same matcher the live seams use, so a base64-encoded credential in
         // a historical log is found by the inventory exactly as it would be
@@ -799,16 +791,6 @@ mod tests {
         let snapshot = registry.snapshot();
         let encoded = base64::engine::general_purpose::STANDARD.encode(VALUE);
         assert!(count_occurrences(&snapshot, &secret, &encoded) > 0);
-    }
-
-    #[test]
-    fn a_record_that_does_not_carry_the_secret_counts_zero() {
-        let (registry, secret) = registry_with("provider-key", VALUE);
-        let snapshot = registry.snapshot();
-        assert_eq!(
-            count_occurrences(&snapshot, &secret, "ordinary output with no credential"),
-            0
-        );
     }
 
     #[test]

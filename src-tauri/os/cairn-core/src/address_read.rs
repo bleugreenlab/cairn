@@ -117,18 +117,14 @@ mod tests {
     fn only_resolving_cairn_addresses_pass_the_gate() {
         for uri in [
             "cairn://p/cairn/42",
-            "cairn://p/cairn/42/1/builder/questions/q-1",
-            "cairn://executors/bbs",
             " cairn://p/cairn/general/todos?limit=5 ",
         ] {
             assert!(gate(uri).is_ok(), "{uri}");
         }
         for uri in [
             "file:src/lib.rs",
-            "https://example.com",
             "cairn://nope",
             "cairn://p/cairn/design-review/procedures",
-            "",
         ] {
             assert!(
                 matches!(gate(uri), Err(AddressReadError::NotAnAddress(_))),

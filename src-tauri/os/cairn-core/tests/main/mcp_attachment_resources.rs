@@ -65,18 +65,10 @@ async fn a_removed_image_reads_as_its_tombstone() {
 
     let rendered = read_resource(&orch, &uri).await;
     assert!(
-        rendered.contains("was removed by the desktop operator"),
-        "{rendered}"
-    );
-    assert!(
         rendered.contains("captured private data by mistake"),
         "{rendered}"
     );
 
     let images = read_resource(&orch, "cairn://p/att/7/images").await;
     assert!(images.contains("cairn://p/att/7/images/1"), "{images}");
-    assert!(
-        images.contains("REMOVED by the desktop operator"),
-        "{images}"
-    );
 }

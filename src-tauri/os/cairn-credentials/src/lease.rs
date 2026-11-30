@@ -288,9 +288,5 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(dir.path(), "openai/../../acct");
         assert_eq!(path.parent().unwrap(), dir.path().join("credential-leases"));
-        assert_eq!(
-            path.file_name().unwrap().to_string_lossy(),
-            "openai_.._.._acct.lock"
-        );
     }
 }

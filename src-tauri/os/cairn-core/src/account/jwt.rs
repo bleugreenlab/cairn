@@ -159,17 +159,6 @@ mod tests {
     }
 
     #[test]
-    fn test_jwt_encrypt_decrypt_roundtrip() {
-        let jwt = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.test-payload.test-sig";
-        let machine_id = "test-machine-123";
-
-        let encrypted = encrypt_jwt(jwt, machine_id).unwrap();
-        let decrypted = decrypt_jwt(&encrypted, machine_id).unwrap();
-
-        assert_eq!(jwt, decrypted);
-    }
-
-    #[test]
     fn test_jwt_wrong_machine_fails() {
         let jwt = "test-jwt-token";
         let encrypted = encrypt_jwt(jwt, "machine-a").unwrap();

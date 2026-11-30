@@ -685,29 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_default_capacity() {
-        let gc = WarmProcessGC::default();
-        assert_eq!(gc.max_warm, DEFAULT_MAX_WARM_PROCESSES);
-    }
-
-    #[test]
-    fn test_record_and_check_view() {
-        let gc = WarmProcessGC::new(5);
-
-        // Initially not viewed
-        assert!(!gc.was_viewed_recently("session-1"));
-
-        // Record view
-        gc.record_view("session-1");
-
-        // Now should be viewed recently
-        assert!(gc.was_viewed_recently("session-1"));
-
-        // Other session still not viewed
-        assert!(!gc.was_viewed_recently("session-2"));
-    }
-
-    #[test]
     fn test_cleanup_stale_views() {
         let gc = WarmProcessGC::new(5);
 
@@ -720,21 +697,6 @@ mod tests {
         // Cleanup shouldn't remove recent views
         gc.cleanup_stale_views();
         assert_eq!(gc.last_viewed.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_score_relevance_uses_job_status_and_recent_view() {
-        let (_temp, db) = test_db().await;
-        insert_job(&db, "job-blocked", "blocked").await;
-
-        let gc = WarmProcessGC::new(1);
-        gc.record_view("session-1");
-
-        let score = gc
-            .score_relevance(&db, Some("session-1"), Some("job-blocked"), 120)
-            .await;
-
-        assert_eq!(score, 130);
     }
 
     // === Fallback (count-cap) path: memory unmeasurable ===

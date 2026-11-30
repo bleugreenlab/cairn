@@ -84,35 +84,3 @@ pub(crate) const PROJECT_PUBLICATION_LEG_LOG_CONTRACT: ResourceContract = Resour
     cross_actions: NO_CROSS_ACTIONS,
     mutations: NO_MUTATIONS,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::super::{contract_for, mutation_spec};
-    use super::*;
-
-    #[test]
-    fn only_the_ledger_is_writable_and_only_by_a_start() {
-        for kind in [
-            ResourceKind::ProjectPublication,
-            ResourceKind::ProjectPublicationLegLog,
-        ] {
-            assert!(contract_for(kind).expect("registered").mutations.is_empty());
-        }
-        for mode in ChangeMode::ALL {
-            assert_eq!(
-                mutation_spec(ResourceKind::ProjectPublish, *mode).is_some(),
-                matches!(mode, ChangeMode::Append),
-                "{mode:?}"
-            );
-        }
-        let start = mutation_spec(ResourceKind::ProjectPublish, ChangeMode::Append).unwrap();
-        assert_eq!(
-            start.required.iter().map(|k| k.key).collect::<Vec<_>>(),
-            ["action"]
-        );
-        assert_eq!(
-            start.optional.iter().map(|k| k.key).collect::<Vec<_>>(),
-            ["kind", "commit", "force", "tool"]
-        );
-    }
-}

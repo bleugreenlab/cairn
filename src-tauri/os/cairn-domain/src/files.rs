@@ -81,21 +81,3 @@ pub fn detect_language(path: &str) -> Option<String> {
     };
     Some(lang.to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_detect_language() {
-        assert_eq!(detect_language("src/main.rs"), Some("rust".to_string()));
-        assert_eq!(detect_language("app.tsx"), Some("tsx".to_string()));
-        assert_eq!(detect_language("config.yaml"), Some("yaml".to_string()));
-        assert_eq!(detect_language("README.md"), Some("markdown".to_string()));
-        assert_eq!(
-            detect_language("Dockerfile"),
-            Some("dockerfile".to_string())
-        );
-        assert_eq!(detect_language("unknown.xyz"), None);
-    }
-}

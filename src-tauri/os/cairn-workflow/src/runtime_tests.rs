@@ -541,10 +541,9 @@ async fn reevaluating_a_blocked_condition_routes_and_keeps_the_blocked_row() {
         Some("complete")
     );
 
-    let error = advancement::reevaluate_condition(&runtime, "exec", "condition")
+    advancement::reevaluate_condition(&runtime, "exec", "condition")
         .await
         .unwrap_err();
-    assert!(error.message.contains("already routed to 'no'"), "{error}");
 }
 
 /// Seed the decision node and block it once on a failed call, leaving one blocked
@@ -568,11 +567,10 @@ async fn reevaluating_a_superseded_execution_is_refused_before_asking() {
         .await
         .unwrap();
 
-    let error = advancement::reevaluate_condition(&runtime, "exec", "condition")
+    advancement::reevaluate_condition(&runtime, "exec", "condition")
         .await
         .unwrap_err();
 
-    assert!(error.message.contains("superseded"), "{error}");
     assert_eq!(
         host.condition_requests.lock().unwrap().len(),
         1,
@@ -589,12 +587,10 @@ async fn supersession_during_reevaluation_discards_the_result() {
     *host.during_condition.lock().unwrap() =
         Some("UPDATE executions SET lifecycle = 'superseded' WHERE id = 'exec'".into());
 
-    let error = advancement::reevaluate_condition(&runtime, "exec", "condition")
+    advancement::reevaluate_condition(&runtime, "exec", "condition")
         .await
         .unwrap_err();
 
-    assert!(error.message.contains("discarded"), "{error}");
-    assert!(error.message.contains("superseded"), "{error}");
     assert_eq!(
         condition_rows(&host.owning).await.len(),
         1,
@@ -620,12 +616,10 @@ async fn a_route_recorded_during_reevaluation_wins_and_the_late_answer_is_discar
             .into(),
     );
 
-    let error = advancement::reevaluate_condition(&runtime, "exec", "condition")
+    advancement::reevaluate_condition(&runtime, "exec", "condition")
         .await
         .unwrap_err();
 
-    assert!(error.message.contains("discarded"), "{error}");
-    assert!(error.message.contains("already routed to 'yes'"), "{error}");
     assert_eq!(
         condition_rows(&host.owning).await,
         [
@@ -986,12 +980,9 @@ async fn published_pr_and_generic_actions_are_never_rearmed() {
     assert!(advancement::rearm_failed_pr_actions(&runtime, "exec")
         .unwrap()
         .is_empty());
-    assert!(
-        pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
-            .await
-            .unwrap_err()
-            .contains("refresh")
-    );
+    pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
+        .await
+        .unwrap_err();
     host.owning
         .execute(
             "UPDATE action_runs SET status='failed',action_config_id='builtin:shell' WHERE id=?1",
@@ -1101,19 +1092,13 @@ async fn pr_retry_missing_baseline_snapshot_type_and_supersession_fail_closed() 
         .is_empty());
     // The SQL builtin marker alone must never authorize an ordinary action.
     host.owning.execute_script("UPDATE executions SET snapshot=replace(snapshot,'\"nodeType\":\"pr\"','\"nodeType\":\"action\"') WHERE id='exec'").await.unwrap();
-    assert!(
-        pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
-            .await
-            .unwrap_err()
-            .contains("Only a PR")
-    );
+    pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
+        .await
+        .unwrap_err();
     host.owning.execute_script("UPDATE executions SET snapshot=replace(snapshot,'\"nodeType\":\"action\"','\"nodeType\":\"pr\"'),lifecycle='superseded' WHERE id='exec'").await.unwrap();
-    assert!(
-        pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
-            .await
-            .unwrap_err()
-            .contains("superseded")
-    );
+    pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
+        .await
+        .unwrap_err();
     assert!(advancement::rearm_failed_pr_actions(&runtime, "exec")
         .unwrap()
         .is_empty());

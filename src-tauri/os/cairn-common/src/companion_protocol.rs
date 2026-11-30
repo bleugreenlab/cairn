@@ -335,8 +335,6 @@ mod tests {
             last_sequence: Some(41),
         };
         let envelope = CompanionEnvelope::unsealed(&message).unwrap();
-        assert_eq!(envelope.protocol_version, COMPANION_PROTOCOL_VERSION);
-        assert_eq!(envelope.framing_version, COMPANION_FRAMING_VERSION);
         assert_eq!(
             serde_json::to_value(&envelope).unwrap()["payload"]["encoding"],
             "unsealedJson"

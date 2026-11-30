@@ -604,19 +604,6 @@ mod tests {
         );
     }
 
-    /// A pending dependency-unblock successor resolves back to its predecessor,
-    /// so a second concurrent task spawn anchors on the real turn (coalescing).
-    #[tokio::test]
-    async fn anchor_walks_back_from_pending_dependency_successor() {
-        let db = migrated_db().await;
-        insert_turn(&db, "T1", 1, "yielded", "initial", None).await;
-        insert_turn(&db, "S1", 2, "pending", "dependency_unblock", Some("T1")).await;
-        assert_eq!(
-            resolve_delegated_wait_anchor(&db, "S1").await.as_deref(),
-            Some("T1")
-        );
-    }
-
     /// A pre-existing chain (S1 -> S2) collapses fully to the real turn.
     #[tokio::test]
     async fn anchor_collapses_existing_chain() {

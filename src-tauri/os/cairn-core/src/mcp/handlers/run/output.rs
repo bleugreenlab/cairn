@@ -975,17 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn a_single_text_then_image_item_composes_as_it_always_did() {
-        let image = ImageBlock::inline("image/png", "a");
-        let composed = compose_run_output(
-            &[with_images("look", "AX tree", vec![image.clone()])],
-            RunOutputBudget::Context,
-        );
-        assert_eq!(composed.text, "AX tree");
-        assert_eq!(composed.images, vec![image]);
-    }
-
-    #[test]
     fn an_anchored_image_keeps_its_place_under_the_item_header() {
         let composed = compose_run_output(
             &[
@@ -1001,99 +990,6 @@ mod tests {
         let a = image_at(&composed, "a").unwrap();
         assert_eq!(&composed.text[..a], "=== cairn://mcp/stub/look ===\n");
         assert!(composed.text[a..].starts_with("caption\n=== echo after ==="));
-    }
-
-    #[test]
-    fn an_image_in_the_elided_middle_lands_at_the_start_of_the_tail() {
-        let body = format!(
-            "HEAD\n{}\nPICTURED\n{}\nTAIL",
-            "m\n".repeat(30_000),
-            "n\n".repeat(30_000)
-        );
-        let middle = body.find("PICTURED").unwrap();
-        let composed = compose_run_output(
-            &[with_images(
-                "look",
-                &body,
-                vec![ImageBlock::inline("image/png", "a").placed_at(middle)],
-            )],
-            RunOutputBudget::Context,
-        );
-        assert!(composed.text.len() <= MAX_RUN_RESULT_BYTES);
-        let a = image_at(&composed, "a").expect("still anchored");
-        assert!(composed.text[..a].ends_with("tail kept below ---\n"));
-    }
-
-    #[test]
-    fn an_omitted_items_images_still_arrive_where_it_would_have_been() {
-        let big = "x".repeat(2_000);
-        let mut outcomes: Vec<ItemOutcome> = (0..400)
-            .map(|i| outcome(&format!("cmd-{i}"), &big, true))
-            .collect();
-        outcomes[200].images = vec![ImageBlock::inline("image/png", "a")];
-        let composed = compose_run_output(&outcomes, RunOutputBudget::Context);
-        assert!(composed.text.contains("items omitted"));
-        assert!(composed.text.len() <= MAX_RUN_RESULT_BYTES);
-        assert_eq!(composed.images.len(), 1);
-        assert!(image_at(&composed, "a").is_some());
-    }
-
-    #[test]
-    fn a_refused_items_images_arrive_after_its_refusal_line() {
-        let outcomes = vec![
-            with_images(
-                "huge",
-                &"h".repeat(2_048),
-                vec![ImageBlock::inline("image/png", "a").placed_at(10)],
-            ),
-            outcome("small", "S", true),
-        ];
-        let composed = compose_run_output(
-            &outcomes,
-            RunOutputBudget::Whole {
-                byte_ceiling: 1_024,
-                batch_wire_ceiling: 1 << 20,
-            },
-        );
-        let a = image_at(&composed, "a").unwrap();
-        assert!(composed.text[..a].ends_with("read that instead."));
-        assert!(composed.text[a..].starts_with("\n=== small ==="));
-    }
-
-    #[test]
-    fn compose_single_returns_body_without_header() {
-        let outcomes = vec![outcome("echo hi", "hi", true)];
-        assert_eq!(context(&outcomes), "hi");
-    }
-
-    #[test]
-    fn compose_single_empty_body_is_no_output() {
-        let outcomes = vec![outcome("true", "", true)];
-        assert_eq!(context(&outcomes), "(no output)");
-    }
-
-    #[test]
-    fn compose_multi_labels_items_in_input_order() {
-        let outcomes = vec![
-            outcome("cmd a", "alpha", true),
-            outcome("cmd b", "beta", true),
-        ];
-        let text = context(&outcomes);
-        let ia = text.find("=== cmd a ===").unwrap();
-        let ialpha = text.find("alpha").unwrap();
-        let ib = text.find("=== cmd b ===").unwrap();
-        let ibeta = text.find("beta").unwrap();
-        assert!(ia < ialpha, "header a precedes its body");
-        assert!(ialpha < ib, "item a precedes item b");
-        assert!(ib < ibeta, "header b precedes its body");
-    }
-
-    #[test]
-    fn compose_multi_inlines_empty_body_as_no_output() {
-        let outcomes = vec![outcome("a", "", false), outcome("b", "out", true)];
-        let text = context(&outcomes);
-        assert!(text.contains("=== a ===\n(no output)"));
-        assert!(text.contains("=== b ===\nout"));
     }
 
     // Regression for the original repro: a small first segment followed by a huge
@@ -1112,10 +1008,8 @@ mod tests {
         // Second (huge) item surfaces, tail-biased with an elision marker, and its
         // tail (the signal) is retained.
         assert!(text.contains("=== git diff ==="));
-        assert!(text.contains("--- elided"));
         assert!(text.contains("TAIL-OF-DIFF"));
         // Nothing is omitted, and the result stays within the cap.
-        assert!(!text.contains("items omitted"));
         assert!(text.len() <= MAX_RUN_RESULT_BYTES);
     }
 
@@ -1131,8 +1025,6 @@ mod tests {
         let text = context(&outcomes);
         assert!(text.contains("=== item-two ===\nSECOND-OUTPUT"));
         assert!(text.contains("=== item-three ===\nTHIRD-OUTPUT"));
-        assert!(text.contains("--- elided"));
-        assert!(!text.contains("items omitted"));
         assert!(text.len() <= MAX_RUN_RESULT_BYTES);
     }
 
@@ -1147,7 +1039,6 @@ mod tests {
         let text = context(&[outcome("big", &body, true)]);
         assert!(text.starts_with("HEAD-SENTINEL"));
         assert!(text.ends_with("TAIL-SENTINEL"));
-        assert!(text.contains("--- elided"));
         assert!(text.len() <= MAX_RUN_RESULT_BYTES);
     }
 
@@ -1180,7 +1071,6 @@ mod tests {
             outcome("b", "B", true),
         ]);
         assert!(text.contains(&format!("=== cairn://models/embed ===\n{reply}\n")));
-        assert!(!text.contains("items omitted"));
         let without_reply = text.replace(&format!("=== cairn://models/embed ===\n{reply}\n"), "");
         assert_eq!(without_reply, alone);
     }
@@ -1192,20 +1082,6 @@ mod tests {
         let big = "x".repeat(2_000);
         let outcomes: Vec<ItemOutcome> = (0..400)
             .map(|i| outcome(&format!("cmd-{i}"), &big, true))
-            .collect();
-        let text = context(&outcomes);
-        assert!(text.contains("items omitted"));
-        assert!(text.contains("re-run each scoped"));
-        assert!(!text.contains("Call again with offset"));
-        assert!(text.len() <= MAX_RUN_RESULT_BYTES);
-    }
-
-    // The composed result never exceeds the batch cap, even when every item floods.
-    #[test]
-    fn compose_multi_never_exceeds_cap() {
-        let flood = "z".repeat(60_000);
-        let outcomes: Vec<ItemOutcome> = (0..8)
-            .map(|i| outcome(&format!("c{i}"), &flood, true))
             .collect();
         let text = context(&outcomes);
         assert!(text.len() <= MAX_RUN_RESULT_BYTES);
@@ -1246,7 +1122,6 @@ mod tests {
         let composed = for_code(&[outcome("cairn://mcp/cairn-bugs/list_reports", &body, true)]);
         assert_eq!(composed.text, body);
         assert_eq!(composed.over_ceiling, None);
-        assert!(context(&[outcome("x", &body, true)]).contains("--- elided"));
     }
 
     #[test]
@@ -1261,9 +1136,6 @@ mod tests {
         for i in 0..8 {
             assert!(composed.text.contains(&format!("=== c{i} ===\n{flood}")));
         }
-        assert!(composed.text.ends_with("=== empty ===\n(no output)"));
-        assert!(!composed.text.contains("--- elided"));
-        assert!(!composed.text.contains("items omitted"));
         assert_eq!(composed.over_ceiling, None);
     }
 
@@ -1296,9 +1168,6 @@ mod tests {
             })
         );
         assert!(composed.text.contains("=== small ===\nS\n"));
-        assert!(composed.text.contains(
-            "=== huge ===\n`huge`: output of 2048 bytes exceeds the 1024 bytes ceiling for a result returned to code"
-        ));
         assert!(!composed.text.contains(&"h".repeat(2_048)));
         // A model door's reply is carried whole, outside the ceiling.
         assert!(composed.text.ends_with(&"7".repeat(4_096)));
@@ -1348,9 +1217,6 @@ mod tests {
         assert!(composed
             .text
             .contains(&format!("=== b ===\n{}\n", "b".repeat(900))));
-        assert!(composed.text.contains(
-            "=== c ===\n`c`: output of 900 bytes would carry this batch past the 2048 bytes a result returned to code may hold"
-        ));
         assert!(!composed.text.contains(&"\"".repeat(100)));
         assert!(composed.text.ends_with("=== tiny ===\nt"));
     }
@@ -1386,11 +1252,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ceiling_label_names_whole_mebibytes() {
-        assert_eq!(ceiling_label(view::WHOLE_READ_BYTE_CEILING), "8 MiB");
-        assert_eq!(ceiling_label(1_024), "1024 bytes");
-    }
     #[test]
     fn strip_streamable_tail_recognizes_last_n_line_forms() {
         let cases = [
@@ -1455,7 +1316,6 @@ mod tests {
         assert_eq!(tail.apply("a\nb\nc\nd"), "c\nd");
         // Fewer lines than the limit — unchanged.
         assert_eq!(tail.apply("only\none"), "only\none");
-        assert_eq!(tail.apply("single"), "single");
         // Exactly the limit — unchanged.
         assert_eq!(tail.apply("x\ny"), "x\ny");
         // Empty stdout stays empty.

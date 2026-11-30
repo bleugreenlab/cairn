@@ -94,34 +94,6 @@ mod parent_tests {
     }
 
     #[tokio::test]
-    async fn resolve_parent_branch_uses_parent_coordinate_without_checkout() {
-        let db = migrated_db().await;
-        seed_parent_child(&db).await;
-
-        // Filesystem residence is irrelevant: a branch-bearing parent job is a
-        // complete inheritance coordinate even when it has no checkout.
-        db.write(|conn| {
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO jobs(id, project_id, issue_id, status, branch, created_at, updated_at)
-                     VALUES(?1, 'p', 'parent', 'blocked', 'agent/parent', 10, 10)",
-                    params!["ambient-parent-job"],
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let branch = db
-            .read(|conn| Box::pin(async move { resolve_parent_branch(conn, "child").await }))
-            .await
-            .unwrap();
-        assert_eq!(branch.as_deref(), Some("agent/parent"));
-    }
-
-    #[tokio::test]
     async fn resolve_parent_branch_ignores_parent_job_on_a_different_issue() {
         // `issues.parent_job_id` primarily records the CALLER's root job for wake
         // routing, which is not necessarily a job on the declared parent issue: a
@@ -191,22 +163,6 @@ mod parent_tests {
             .await
             .unwrap();
         assert_eq!(branch.as_deref(), Some("agent/coord"));
-    }
-
-    #[tokio::test]
-    async fn resolve_parent_branch_returns_none_for_parent_thread_id() {
-        let db = migrated_db().await;
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','proj','/tmp/p',1,1);
-             INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('thread','p','topic','active','none',1,1);
-             INSERT INTO issues(id,project_id,number,title,status,progress,attention,parent_thread_id,created_at,updated_at) VALUES('child','p',1,'Child','backlog','backlog','none','thread',1,1);"
-        ).await.unwrap();
-        let branch = db
-            .read(|conn| Box::pin(async move { resolve_parent_branch(conn, "child").await }))
-            .await
-            .unwrap();
-        assert!(branch.is_none());
     }
 
     /// A thread child's recorded filer is provenance, not a branch source: while

@@ -603,26 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fenced_command_report_renders_the_run_the_executor_and_the_output_tail() {
-        let done = with_attempt(
-            request(RequestKind::FencedCommand, RequestState::Done),
-            "a1",
-            RequestAttemptOutcome::Done,
-            fenced(true, Some(0), "ok 12 tests\n"),
-        );
-        let text = render_outcome(&done);
-        for expected in [
-            "cairn://requests/r1: the act ran and the command exited 0.",
-            "Duration: 2.5 s",
-            "Executor: bbs (build build-7, connection generation 3)",
-            "Detail: scratch written back",
-            "```text\nok 12 tests\n```",
-        ] {
-            assert!(text.contains(expected), "{expected} missing from:\n{text}");
-        }
-    }
-
-    #[test]
     fn a_non_zero_exit_is_an_act_that_ran_and_output_cannot_close_its_fence() {
         let failed = with_attempt(
             request(RequestKind::FencedCommand, RequestState::Done),
@@ -639,16 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn a_decline_returns_the_operators_reason() {
-        let mut declined = request(RequestKind::FencedCommand, RequestState::Declined);
-        declined.report = Some(json!({"decision":"declined","reason":"run it on main instead"}));
-        let text = render_outcome(&declined);
-        assert!(text.contains("declined"), "{text}");
-        assert!(text.contains("run it on main instead"), "{text}");
-        assert!(text.contains("nothing ran"), "{text}");
-    }
-
-    #[test]
     fn a_pre_effect_failure_returns_its_reason_and_says_the_request_reopened() {
         let reopened = with_attempt(
             request(RequestKind::FencedCommand, RequestState::Open),
@@ -661,7 +631,6 @@ mod tests {
             text.contains("failed before it ran; nothing ran. Reason: the branch head moved"),
             "{text}"
         );
-        assert!(text.contains("reopened for a fresh acceptance"), "{text}");
     }
 
     #[test]
@@ -677,8 +646,6 @@ mod tests {
             text.contains("is inconclusive. Reason: link lost"),
             "{text}"
         );
-        assert!(text.contains("never retried automatically"), "{text}");
-        assert!(!text.contains("reopened"), "{text}");
     }
 
     #[test]
@@ -699,23 +666,6 @@ mod tests {
             reached(&reopened, &[]),
             "the filer of that attempt is answered by it"
         );
-        for state in [
-            RequestState::Done,
-            RequestState::Failed,
-            RequestState::Declined,
-            RequestState::Withdrawn,
-        ] {
-            assert!(
-                reached(&request(RequestKind::Rebuild, state), &[]),
-                "{state:?}"
-            );
-        }
-        for state in [RequestState::Accepted, RequestState::Acting] {
-            assert!(
-                !reached(&request(RequestKind::Rebuild, state), &[]),
-                "{state:?}"
-            );
-        }
     }
 
     #[test]

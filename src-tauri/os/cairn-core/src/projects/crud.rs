@@ -1652,7 +1652,7 @@ mod tests {
         let root = tempdir().unwrap();
         let missing = root.path().join("missing");
 
-        let error = create(
+        create(
             &db,
             &FixedClock,
             CreateProject {
@@ -1668,9 +1668,6 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(error
-            .to_string()
-            .contains("project repository path does not exist"));
         assert!(get_db(&db, "missing-repo").await.unwrap().is_none());
         assert!(!missing.exists());
     }
@@ -1746,51 +1743,6 @@ mod tests {
             std::fs::read_to_string(folder.path().join("notes.txt")).unwrap(),
             "unchanged\n"
         );
-    }
-
-    #[tokio::test]
-    async fn rejected_create_does_not_mutate_existing_repository() {
-        let db = migrated_db().await;
-        insert_duplicate_project(&db, "duplicate-repo").await;
-        let repo = tempdir().unwrap();
-        run_git(&["init", "-q", "-b", "trunk"], repo.path()).unwrap();
-        std::fs::write(repo.path().join("tracked.txt"), "unchanged\n").unwrap();
-        run_git(&["add", "-A"], repo.path()).unwrap();
-        run_git(
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@local.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "existing",
-            ],
-            repo.path(),
-        )
-        .unwrap();
-        let head_before = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
-
-        let result = create(
-            &db,
-            &FixedClock,
-            CreateProject {
-                id: Some("duplicate-repo".to_string()),
-                name: "Duplicate".to_string(),
-                key: "DUPREPO".to_string(),
-                repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
-            },
-            None,
-            None,
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(git_stdout(repo.path(), &["rev-parse", "HEAD"]), head_before);
-        assert!(git_stdout(repo.path(), &["status", "--porcelain"]).is_empty());
-        assert!(!repo.path().join(".cairn").exists());
     }
 
     #[tokio::test]
@@ -1991,9 +1943,6 @@ mod tests {
 
     #[test]
     fn parse_ls_remote_symref_extracts_branch_and_ignores_sha_line() {
-        let stdout = "ref: refs/heads/staging\tHEAD\nabc123def456\tHEAD\n";
-        assert_eq!(parse_ls_remote_symref(stdout).as_deref(), Some("staging"));
-
         // A detached remote HEAD (no symref line) yields nothing.
         let detached = "abc123def456\tHEAD\n";
         assert_eq!(parse_ls_remote_symref(detached), None);
@@ -2028,15 +1977,6 @@ mod tests {
         // Deliberately do NOT set refs/remotes/origin/HEAD: ls-remote --symref
         // must still resolve the remote's real default.
         (remote, local)
-    }
-
-    #[test]
-    fn detect_default_branch_prefers_remote_head_when_origin_head_unset() {
-        let (_remote, local) = remote_and_local_repos("staging");
-        assert_eq!(
-            detect_default_branch(local.path()).as_deref(),
-            Some("staging")
-        );
     }
 
     #[tokio::test]

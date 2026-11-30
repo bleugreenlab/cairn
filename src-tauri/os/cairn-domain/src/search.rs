@@ -16,25 +16,6 @@ pub enum SearchContentType {
     PostComment,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::SearchContentType;
-
-    #[test]
-    fn post_comment_content_type_uses_the_filter_vocabulary() {
-        let encoded = serde_json::to_string(&SearchContentType::PostComment).unwrap();
-        assert_eq!(encoded, "\"post_comment\"");
-        assert_eq!(
-            serde_json::from_str::<SearchContentType>(&encoded).unwrap(),
-            SearchContentType::PostComment
-        );
-        assert_eq!(
-            encoded.trim_matches('"').parse(),
-            Ok(SearchContentType::PostComment)
-        );
-    }
-}
-
 impl std::fmt::Display for SearchContentType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

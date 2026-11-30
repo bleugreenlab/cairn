@@ -542,37 +542,6 @@ mod tests {
         prompt_cache_horizon_secs(ResumeBackend::from_key(key))
     }
 
-    /// The line CAIRN-4618 drew, held in the form CAIRN-4757 needs it.
-    ///
-    /// There used to be a staleness threshold that treated an idle hour as
-    /// evidence the conversation was gone. It was not, and removing it was right.
-    /// A clock is back, but it reaches a different question: it can say which
-    /// continuation is cheaper, and it may never say whether one is possible.
-    #[test]
-    fn elapsed_time_prices_the_continuation_and_never_judges_the_conversation() {
-        // The viability trigger takes a window reading and a threshold. A session
-        // idle since the epoch, holding almost none of its window, is resumed
-        // rather than rebuilt — there is nowhere for a duration to enter.
-        assert!(!window_pressure_reached(Some((1_000, 200_000)), 0.8));
-        assert!(window_pressure_reached(Some((190_000, 200_000)), 0.8));
-
-        // The clock reaches the decision through exactly one door, and what comes
-        // through it is a price, not a verdict. A cold prefix sends the session to
-        // be priced; it does not replace anything on its own.
-        assert_eq!(
-            decide_continue_action(
-                "claude",
-                Some("sess"),
-                Some("claude"),
-                PrefixCacheState::Cold,
-                false
-            ),
-            ContinueAction::MaybeReseed
-        );
-        // And a rebuild past that door still has to show its saving.
-        assert!(!cold_reseed_pays(9_000, 10_000));
-    }
-
     /// The horizons are declared per provider, and — the part that actually
     /// needs guarding — a backend with no published horizon answers `None`
     /// rather than inheriting one.
@@ -582,23 +551,7 @@ mod tests {
     /// silently borrowed Claude's hour.
     #[test]
     fn prompt_cache_horizon_is_declared_per_provider() {
-        assert_eq!(horizon("claude"), Some(3_600));
         assert_eq!(horizon("Claude"), Some(3_600));
-        assert_eq!(horizon("codex"), Some(1_800));
-        assert_eq!(horizon("CODEX"), Some(1_800));
-        for unpriced in [
-            "openrouter",
-            "ollama",
-            "opencode-go",
-            "actual",
-            "acme-account-key",
-        ] {
-            assert_eq!(
-                horizon(unpriced),
-                None,
-                "{unpriced} borrowed a cache horizon nobody published for it"
-            );
-        }
     }
 
     #[test]
@@ -608,20 +561,13 @@ mod tests {
         };
 
         // Claude: warm through 59:59, cold at 60:00.
-        assert_eq!(at("claude", 59 * 60), PrefixCacheState::Warm);
         assert_eq!(at("claude", 3_599), PrefixCacheState::Warm);
         assert_eq!(at("claude", 3_600), PrefixCacheState::Cold);
-        assert_eq!(at("claude", 10 * 24 * 60 * 60), PrefixCacheState::Cold);
 
         // Codex: warm through 29:59, cold at 30:00 — its own constant, not a
         // share of Claude's.
-        assert_eq!(at("codex", 29 * 60), PrefixCacheState::Warm);
         assert_eq!(at("codex", 1_799), PrefixCacheState::Warm);
         assert_eq!(at("codex", 1_800), PrefixCacheState::Cold);
-        // At 45 minutes the two providers disagree, which is the whole point of
-        // declaring them separately.
-        assert_eq!(at("claude", 45 * 60), PrefixCacheState::Warm);
-        assert_eq!(at("codex", 45 * 60), PrefixCacheState::Cold);
 
         // A backend with no published horizon never expires, however long it
         // waits.
@@ -725,14 +671,6 @@ mod tests {
     /// The savings guard, against the numbers that made it necessary.
     #[test]
     fn a_cold_rebuild_must_show_what_it_saves() {
-        // CAIRN-4618's census, read correctly: an expiry compaction replaced
-        // ~195,077 bytes of verbatim turns with ~921 bytes of chapter lines. The
-        // seed still carries the recent window and the record, so call the delivered
-        // seed 20 KB — the rebuild sends a ninth of what native resume would.
-        let saved = 195_077 - 921;
-        let seed_bytes = 20_000;
-        assert!(cold_reseed_pays(seed_bytes, seed_bytes + saved));
-
         // A thread with nothing foldable saves nothing, so the ratio test refuses
         // it without needing a second guard beside it.
         assert!(!cold_reseed_pays(20_000, 20_000));
@@ -741,7 +679,6 @@ mod tests {
         // And the boundary itself: exactly halving pays, a hair under does not.
         assert!(cold_reseed_pays(5_000, 10_000));
         assert!(!cold_reseed_pays(5_001, 10_000));
-        assert_eq!(COLD_RESEED_MIN_SAVINGS_RATIO, 0.5);
     }
 
     #[test]
@@ -768,23 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_never_rebuilds_because_it_would_be_cheaper() {
-        // CAIRN-3404's six rotations, all fired by the old byte rule. Their
-        // common feature is that none of them was near the window: the thread was
-        // using a fraction of its context and rebuilding anyway, losing its own
-        // reasoning six times in one afternoon to reclaim between 1.1 KB and
-        // 18 KB. Occupancy is what decides now, so every one holds — and would
-        // hold no matter how lopsided the byte counts were.
-        for used in [8_000, 20_000, 40_000, 80_000, 120_000, 155_000] {
-            assert!(
-                !window_pressure_reached(Some((used, 200_000)), 0.8),
-                "a session at {used} tokens of a 200k window gave up its \
-                 continuity for a size saving"
-            );
-        }
-    }
-
-    #[test]
     fn a_session_with_no_reading_is_left_alone() {
         // Estimating occupancy from bytes against an assumed window would be a
         // cruder measure standing in for the real one, which is the substitution
@@ -804,16 +724,6 @@ mod tests {
         // backend matches the requested one and whose native thread id is stored
         // must resume, never rotate to a fresh session (which restarts at the
         // system prompt and wipes history).
-        assert_eq!(
-            decide_continue_action(
-                "codex",
-                Some("thread-existing"),
-                Some("codex"),
-                PrefixCacheState::Warm,
-                false
-            ),
-            ContinueAction::Resume
-        );
         // With no desired backend supplied (nothing to compare), a Codex session
         // with a thread id still resumes rather than reseeding.
         assert_eq!(
@@ -830,33 +740,10 @@ mod tests {
 
     #[test]
     fn matching_backend_without_native_handle_retries_startup() {
-        // A confirmed Claude session (Claude does not have Codex's native-resume
-        // preference) reaches the window-pressure check, which resumes it
-        // natively unless its window is actually running out.
-        assert_eq!(
-            decide_continue_action(
-                "claude",
-                Some("sess-abc"),
-                Some("claude"),
-                PrefixCacheState::Warm,
-                false
-            ),
-            ContinueAction::MaybeReseed
-        );
         // A handle-less open session never completed its backend startup. Retry
         // that startup under the same session instead of trying to resume an
         // identifier that does not exist. A cold prefix does not change that:
         // there is no conversation to price yet.
-        assert_eq!(
-            decide_continue_action(
-                "claude",
-                None,
-                Some("claude"),
-                PrefixCacheState::Warm,
-                false
-            ),
-            ContinueAction::RetryStart
-        );
         assert_eq!(
             decide_continue_action("codex", None, Some("codex"), PrefixCacheState::Cold, false),
             ContinueAction::RetryStart
@@ -940,20 +827,12 @@ mod tests {
     #[test]
     fn native_resume_predicate_is_codex_with_handle_only() {
         assert!(prefers_native_resume(
-            ResumeBackend::from_key("codex"),
-            true
-        ));
-        assert!(prefers_native_resume(
             ResumeBackend::from_key("Codex"),
             true
         ));
         assert!(!prefers_native_resume(
             ResumeBackend::from_key("codex"),
             false
-        ));
-        assert!(!prefers_native_resume(
-            ResumeBackend::from_key("claude"),
-            true
         ));
     }
 

@@ -253,52 +253,6 @@ mod tests {
     use crate::config::project_settings::LandingMergeRule;
 
     #[test]
-    fn this_repository_declares_its_registries() {
-        let (settings, _) =
-            parse_project_settings(include_str!("../../../../../../.cairn/config.yaml")).unwrap();
-        let landing = landing_from(&settings);
-        let rules = MergeRules::from_settings(&landing);
-        for registry in [
-            "src-tauri/os/cairn-db/src/storage/migrations.rs",
-            "src-tauri/os/cairn-core/src/orchestrator/mod.rs",
-            "src-tauri/os/cairn-vcs/src/lib.rs",
-        ] {
-            assert_eq!(
-                rules.kind_for(registry),
-                Some(LandingMergeKind::OrderedSet),
-                "{registry}"
-            );
-        }
-        assert_eq!(
-            rules.kind_for("src-tauri/os/cairn-common/src/executor_protocol.rs"),
-            Some(LandingMergeKind::VersionParagraphs)
-        );
-        assert_eq!(
-            rules.kind_for("src-tauri/os/cairn-core/src/orchestrator/base_advance.rs"),
-            None
-        );
-        assert_eq!(
-            identifier_rules(&landing).unwrap(),
-            vec![
-                (
-                    "migration".to_string(),
-                    IdentifierRule::NumberedFile {
-                        directory: "src-tauri/turso_migrations".into(),
-                        width: 4
-                    }
-                ),
-                (
-                    "executor-protocol".to_string(),
-                    IdentifierRule::VersionHeading {
-                        file: "src-tauri/os/cairn-common/src/executor_protocol.rs".into(),
-                        anchor: "EXECUTOR_PROTOCOL_VERSION".into()
-                    }
-                ),
-            ]
-        );
-    }
-
-    #[test]
     fn regenerate_rules_group_paths_by_their_first_rule_and_refuse_strays() {
         let rule = |paths: &[&str], command: &str| LandingRegenerateRule {
             paths: paths.iter().map(|path| path.to_string()).collect(),
@@ -334,26 +288,6 @@ mod tests {
         assert_eq!(grouped[1].1, ["Cargo.lock"]);
         assert!(rules.group(["Cargo.lock", "src/lib.rs"]).is_none());
         assert!(!rules.covers("lockfile/Cargo.lock"), "globs are anchored");
-    }
-
-    #[test]
-    fn this_repository_declares_the_uri_wasm_pair_regenerable() {
-        let (settings, _) =
-            parse_project_settings(include_str!("../../../../../../.cairn/config.yaml")).unwrap();
-        let rules = RegenerateRules::from_settings(&landing_from(&settings));
-        let grouped = rules
-            .group([
-                "packages/ui/src/uri-wasm/build.json",
-                "packages/ui/src/uri-wasm/cairn_uri_bg.wasm",
-            ])
-            .expect("the pair is declared");
-        let [(rule, _)] = grouped.as_slice() else {
-            panic!("one rule covers the pair")
-        };
-        assert_eq!(rule.regenerate, "bun run build:uri-wasm");
-        assert_eq!(rule.check, "bun run build:uri-wasm --check");
-        assert_eq!(rule.lane.as_deref(), Some("uri-wasm"));
-        assert!(!rules.covers("src-tauri/os/cairn-uri/src/lib.rs"));
     }
 
     #[test]

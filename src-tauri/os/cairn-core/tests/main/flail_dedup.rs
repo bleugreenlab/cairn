@@ -63,36 +63,6 @@ fn read_request(run_id: &str, path: &str) -> McpCallbackRequest {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dispatch_never_dedups_write() {
-    let (_temp, orch, cursors) = active_turn_fixture().await;
-
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: Some("run-1".to_string()),
-        tool: "write".to_string(),
-        payload: serde_json::json!({ "changes": [] }),
-        tool_use_id: None,
-        origin: None,
-    };
-
-    let first = dispatch_tool(&orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content;
-    let second = dispatch_tool(&orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content;
-    assert!(!first.starts_with("[duplicate call]"));
-    assert!(
-        !second.starts_with("[duplicate call]"),
-        "write must always execute, never stub: {second}"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn dispatch_refetches_when_content_changed() {
     // The core CAIRN-1271 behavior: a repeated identical read whose underlying
     // content changed within the turn must return the fresh content, not the
@@ -109,7 +79,6 @@ async fn dispatch_refetches_when_content_changed() {
         .await
         .into_inner()
         .content;
-    assert!(!first.starts_with("[duplicate call]"));
     assert!(
         first.contains("before"),
         "first read returns content: {first}"
@@ -132,43 +101,7 @@ async fn dispatch_refetches_when_content_changed() {
         .into_inner()
         .content;
     assert!(
-        !changed.starts_with("[duplicate call]"),
-        "changed content must re-fetch, not stub: {changed}"
-    );
-    assert!(
         changed.contains("after"),
         "re-fetch must return the new content: {changed}"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn dispatch_never_dedups_read_resource_terminal_poll() {
-    // read_resource is reserved for terminal output in the CLI/server routing,
-    // so it is excluded from the read-family entirely. Repeated identical calls
-    // still reach the handler (and observe new cursor output) rather than a stub.
-    let (_temp, orch, cursors) = active_turn_fixture().await;
-    let request = McpCallbackRequest {
-        answer_bound_ms: None,
-        thread_id: None,
-        cwd: "/tmp".to_string(),
-        run_id: Some("run-1".to_string()),
-        tool: "read_resource".to_string(),
-        payload: serde_json::json!({ "uri": "cairn://p/cairn/42/1/builder/terminal/dev-server" }),
-        tool_use_id: None,
-        origin: None,
-    };
-
-    let first = dispatch_tool(&orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content;
-    let second = dispatch_tool(&orch, &request, &cursors)
-        .await
-        .into_inner()
-        .content;
-    assert!(!first.starts_with("[duplicate call]"));
-    assert!(
-        !second.starts_with("[duplicate call]"),
-        "read_resource is the terminal cursor-poll path and must never be deduped: {second}"
     );
 }

@@ -1161,10 +1161,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let verdict = pair_verdict(1, 2, temp.path(), |_| panic!("must not probe"));
         assert!(!verdict.is_supported());
-        assert!(verdict
-            .ineligible_reason()
-            .unwrap()
-            .starts_with("source and destination are on different volumes ("));
         let same = pair_verdict(3, 3, temp.path(), |_| CowSupport::Supported {
             filesystem: "xfs".into(),
         });

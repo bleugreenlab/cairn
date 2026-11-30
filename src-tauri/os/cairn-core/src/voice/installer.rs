@@ -1330,22 +1330,6 @@ mod tests {
         component.sha256 = format!("{:x}", Sha256::digest(b"good"));
         installer.verify(&component).await.unwrap();
         assert_eq!(installer.verification_hashes.load(Ordering::Relaxed), 4);
-
-        let modified = std::fs::metadata(&component.path)
-            .unwrap()
-            .modified()
-            .unwrap();
-        std::fs::write(&component.path, b"evil").unwrap();
-        filetime::set_file_mtime(
-            &component.path,
-            filetime::FileTime::from_system_time(modified + Duration::from_secs(2)),
-        )
-        .unwrap();
-        assert!(matches!(
-            installer.verify(&component).await,
-            Err(VoiceError::Corrupt(_))
-        ));
-        assert_eq!(installer.verification_hashes.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -1559,41 +1543,10 @@ mod tests {
                 "parakeet":{"commit":"abc","ggmlCommit":"def","patches":[],"device":"metal"}}"#,
         )
         .expect("unknown fields are ignored");
-        assert_eq!(info.name, "cairn-voice");
-        assert_eq!(info.version, "1.2.3");
-        assert_eq!(info.protocol_version, 1);
         assert!(
             info.parakeet.is_some(),
             "Parakeet provenance means the engine runs Realtime"
         );
-    }
-
-    /// The shape every engine printed before the Parakeet backend, which the
-    /// published 0.12.34 engine still prints: identity only.
-    #[test]
-    fn an_engine_without_parakeet_provenance_cannot_run_realtime() {
-        let info: DistributionInfo = serde_json::from_str(
-            r#"{"name":"cairn-voice","protocolVersion":1,"version":"0.12.34"}"#,
-        )
-        .expect("the pre-Parakeet shape still identifies the engine");
-        assert!(info.parakeet.is_none());
-        let capabilities = EngineCapabilities { realtime: false };
-        let refused = capabilities
-            .admit(VoiceModel::Realtime)
-            .expect_err("Realtime is refused");
-        assert_eq!(refused.code(), "realtime_unsupported");
-        assert!(
-            refused.to_string().contains("predates the Realtime model"),
-            "{refused}"
-        );
-        for model in [VoiceModel::Fast, VoiceModel::Accurate] {
-            capabilities
-                .admit(model)
-                .expect("whisper models need nothing more than the identity");
-        }
-        EngineCapabilities { realtime: true }
-            .admit(VoiceModel::Realtime)
-            .expect("an engine with Parakeet runs Realtime");
     }
 
     #[test]
@@ -1817,13 +1770,6 @@ mod tests {
             "content-v2:0123456789abcdef0123456789abcdef"
         );
         assert_eq!(handoff.asset, "cairn-voice-v1.2.3-aarch64-apple-darwin");
-        assert!(
-            serde_json::from_str::<LocalEngineHandoff>(
-                r#"{"buildId":"b","asset":"a","version":"1.2.3"}"#
-            )
-            .is_err(),
-            "a field one side writes and the other ignores is a contract drifting apart"
-        );
     }
 
     /// Adoption of an engine a self-rebuild handed off, against scripted

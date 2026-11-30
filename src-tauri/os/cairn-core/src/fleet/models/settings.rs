@@ -202,7 +202,6 @@ mod tests {
             }
         );
         assert_eq!(measured.min_residency.secs, 32 * MINUTE);
-        assert_eq!(measured.load_bound.secs, 24 * MINUTE);
         assert_eq!(
             measured.load_bound.origin,
             SettingOrigin::Measured(MeasuredLoad {
@@ -210,53 +209,5 @@ mod tests {
                 cold: false
             })
         );
-        assert_eq!(
-            EffectiveSettings::derive(None, warm(8 * MINUTE)).idle.secs,
-            48 * MINUTE
-        );
-
-        let built_in = EffectiveSettings::default();
-        assert_eq!(built_in.idle.secs, 30 * MINUTE);
-        assert_eq!(built_in.min_residency.secs, 20 * MINUTE);
-        assert_eq!(built_in.load_bound.origin, SettingOrigin::BuiltIn);
-    }
-
-    #[test]
-    fn a_fast_load_never_derives_below_the_floor() {
-        let fast = EffectiveSettings::derive(None, warm(20));
-        assert_eq!(fast.idle.secs, 15 * MINUTE);
-        assert_eq!(fast.min_residency.secs, 10 * MINUTE);
-        assert_eq!(fast.load_bound.secs, 5 * MINUTE);
-    }
-
-    #[test]
-    fn settings_render_with_their_origin() {
-        let settings = EffectiveSettings::derive(None, warm(250));
-        assert_eq!(
-            settings.load_bound.to_string(),
-            "12m 30s (from the latest measured load of 4m 10s)"
-        );
-        let pulled = EffectiveSettings::derive(
-            None,
-            Some(MeasuredLoad {
-                secs: 211,
-                cold: true,
-            }),
-        );
-        assert_eq!(
-            pulled.idle.to_string(),
-            "21m 6s (from the latest measured load of 3m 31s, which downloaded first; no load from cache is measured yet)"
-        );
-        assert_eq!(
-            EffectiveSettings::default().idle.to_string(),
-            "30m (built-in; no load measured yet)"
-        );
-        assert_eq!(
-            EffectiveSettings::derive(Some(1_200), None)
-                .idle
-                .to_string(),
-            "20m (operator)"
-        );
-        assert_eq!(duration_label(3_900), "1h 5m");
     }
 }

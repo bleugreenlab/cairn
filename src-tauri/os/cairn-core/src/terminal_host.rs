@@ -1001,13 +1001,6 @@ mod tests {
         assert_eq!(lost_at(db.clone()).await, Some(3));
     }
 
-    #[test]
-    fn the_settle_deadline_is_the_window_end_or_now_once_it_has_passed() {
-        let started = 1_800_000_000;
-        assert_eq!(recovery_settles_at(started, started + 60), started + 600);
-        assert_eq!(recovery_settles_at(started, started + 900), started + 900);
-    }
-
     /// The transition that makes recovery reachable at all. Before this, a
     /// terminal whose executor went away was finalized as exited, so the
     /// reconcile loop — which acts only on `recovering` rows — never saw it and

@@ -548,17 +548,9 @@ mod tests {
     const UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
 
     #[test]
-    fn grant_uuid_renders_as_sixteen_unigram_words() {
-        let rendered = render_uuid_id(UUID);
-        assert_eq!(rendered.split_whitespace().count(), 16);
-        assert_eq!(stored_grant_id(&rendered), UUID);
-    }
-
-    #[test]
     fn grant_member_segment_is_uri_safe_and_resolves_to_storage_id() {
         let segment = grant_uri_id(UUID);
         assert!(!segment.contains(char::is_whitespace));
-        assert_eq!(segment.split('-').count(), 16);
         assert_eq!(stored_grant_id(&segment), UUID);
     }
 

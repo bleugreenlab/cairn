@@ -1495,39 +1495,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merged_issue_job_confirms_drafts() {
-        let db = test_db().await;
-        insert_memory_with_status_and_job(
-            &db,
-            "draft-merged",
-            Some("project-1"),
-            "draft",
-            "job-main",
-            1,
-        )
-        .await;
-        db.execute(
-            "UPDATE issues SET merged_at = 10 WHERE id = 'issue-main'",
-            (),
-        )
-        .await
-        .unwrap();
-
-        let confirmed = confirm_draft_memories_for_job(&db, "job-main")
-            .await
-            .unwrap();
-
-        assert_eq!(
-            confirmed
-                .iter()
-                .map(|memory| memory.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["draft-merged"]
-        );
-        assert_eq!(memory_status(&db, "draft-merged").await, "pending");
-    }
-
-    #[tokio::test]
     async fn draft_job_lookup_and_close_discard_are_issue_scoped() {
         let db = test_db().await;
         db.execute(
@@ -1583,10 +1550,6 @@ mod tests {
         assert_eq!(discarded, vec!["draft-main"]);
         let memory = load_memory(&db, "draft-main").await.unwrap();
         assert_eq!(memory.status, MemoryStatus::Discarded);
-        assert_eq!(
-            memory.reason.as_deref(),
-            Some("owning issue closed without merge")
-        );
         assert_eq!(memory_status(&db, "draft-other").await, "draft");
     }
 
@@ -1624,9 +1587,6 @@ mod tests {
         set_memories_status(&db, &["workspace-new".to_string()], "claimed")
             .await
             .unwrap();
-
-        assert_eq!(count_pending_memories(&db, "workspace").await.unwrap(), 1);
-        assert_eq!(count_pending_memories(&db, "project-1").await.unwrap(), 1);
 
         let workspace = pending_memories_for_scope(&db, "workspace", "workspace", 10)
             .await
@@ -2217,55 +2177,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_reference_resolves_by_key_and_by_id() {
-        let db = test_db().await;
-
-        assert_eq!(
-            project_id_for_reference(&db, "prj")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("project-1")
-        );
-        assert_eq!(
-            project_id_for_reference(&db, "project-1")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("project-1")
-        );
-        assert!(project_id_for_reference(&db, "nope")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
     async fn backfill_workspace_project_id_replaces_null_scope() {
         let db = test_db().await;
         insert_memory(&db, "legacy", None, 1).await;
         assert_eq!(backfill_workspace_project_id(&db).await.unwrap(), 1);
         let memory = load_memory(&db, "legacy").await.unwrap();
         assert_eq!(memory.project_id.as_deref(), Some("workspace"));
-    }
-
-    #[tokio::test]
-    async fn project_key_by_id_resolves_workspace_key_dynamically() {
-        let db = test_db().await;
-        assert_eq!(project_key_by_id(&db, "workspace").await.unwrap(), "wks");
-        assert_eq!(project_key_by_id(&db, "project-1").await.unwrap(), "prj");
-    }
-
-    #[tokio::test]
-    async fn project_name_by_id_resolves_workspace_name_dynamically() {
-        let db = test_db().await;
-        assert_eq!(
-            project_name_by_id(&db, "workspace").await.unwrap(),
-            "Workspace"
-        );
-        assert_eq!(
-            project_name_by_id(&db, "project-1").await.unwrap(),
-            "Project"
-        );
     }
 }

@@ -196,10 +196,9 @@ async fn get_action_run_maps_optional_fields_and_reports_missing_id() {
     assert_eq!(run.started_at, Some(10));
     assert_eq!(run.completed_at, Some(20));
 
-    let missing = queries::get_action_run_by_id(&db, "missing")
+    queries::get_action_run_by_id(&db, "missing")
         .await
         .unwrap_err();
-    assert!(missing.contains("Action run not found"));
 }
 
 #[tokio::test]

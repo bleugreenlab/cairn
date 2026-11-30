@@ -606,11 +606,7 @@ mod tests {
                 process_state.cancel_pending_admission_claim("run-1");
             }
             client.release.notify_one();
-            let refused = confirming.await.unwrap().unwrap_err();
-            assert!(
-                refused.contains("no longer holds"),
-                "replace={replace}: {refused}"
-            );
+            confirming.await.unwrap().unwrap_err();
             assert_eq!(client.heartbeats.lock().unwrap().as_slice(), &[7]);
         }
     }

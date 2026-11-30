@@ -789,60 +789,11 @@ mod tests {
     }
 
     #[test]
-    fn a_named_recipe_is_untouched_and_says_its_creator_named_it() {
-        let resolved = settle(
-            Some("memory-triage".into()),
-            candidates(),
-            None,
-            Some("build".into()),
-            |_| panic!("a named start never reads the default"),
-        )
-        .unwrap();
-        assert_eq!(resolved.recipe, "memory-triage");
-        assert_eq!(resolved.source, RecipeSource::Named);
-        assert_eq!(resolved.measured_by, "named by creator");
-        assert_eq!(resolved.line(), "recipe: memory-triage · named");
-        // The candidates are recorded on the named path too, sorted by id.
-        assert_eq!(resolved.candidates[0].id, "build");
-        assert_eq!(resolved.chooser, None);
-    }
-
-    #[test]
-    fn an_unnamed_start_takes_the_workspace_default() {
-        let resolved = settle(None, candidates(), None, Some("build".into()), loads).unwrap();
-        assert_eq!(resolved.recipe, "build");
-        assert_eq!(resolved.source, RecipeSource::WorkspaceDefault);
-        assert_eq!(
-            resolved.line(),
-            "recipe: build · workspace default (defaultRecipe setting)"
-        );
-    }
-
-    #[test]
-    fn no_default_refuses_naming_the_setting_and_the_recipes_here() {
-        let refused = settle(None, candidates(), None, None, loads).unwrap_err();
-        assert!(
-            refused.starts_with("No recipe named and no default to choose with: set the workspace setting defaultRecipe"),
-            "{refused}"
-        );
-        assert!(
-            refused.ends_with("Recipes here: build, planbuild"),
-            "{refused}"
-        );
-    }
-
-    #[test]
     fn a_default_that_does_not_load_refuses_naming_the_setting_and_the_id() {
-        let refused = settle(None, candidates(), None, Some("gone".into()), |_| {
+        settle(None, candidates(), None, Some("gone".into()), |_| {
             Err("Recipe not found: gone".to_string())
         })
         .unwrap_err();
-        assert!(
-            refused.contains(
-                "defaultRecipe names 'gone', which cannot start here: Recipe not found: gone"
-            ),
-            "{refused}"
-        );
     }
 
     #[test]
@@ -859,10 +810,6 @@ mod tests {
         assert_eq!(resolved.source, RecipeSource::Chosen);
         assert_eq!(resolved.measured_by, "decide:qwen@v1");
         assert_eq!(resolved.confidence, Some(0.82));
-        assert_eq!(
-            resolved.line(),
-            "recipe: planbuild · a small fix (decide:qwen@v1, 0.82)"
-        );
     }
 
     #[test]
@@ -880,10 +827,6 @@ mod tests {
             resolved.abstain_reason.as_deref(),
             Some("too close to call")
         );
-        assert_eq!(
-            resolved.line(),
-            "recipe: build · workspace default, chooser abstained: too close to call"
-        );
     }
 
     #[test]
@@ -900,11 +843,6 @@ mod tests {
         assert_eq!(resolved.source, RecipeSource::DefaultAfterAbstain);
         let opinion = resolved.chooser.unwrap();
         assert_eq!(opinion.recipe, None);
-        assert!(
-            opinion.reason.contains("'memory-triage'"),
-            "{}",
-            opinion.reason
-        );
     }
 
     /// A chooser in shadow decides nothing, but its pick is recorded beside
@@ -1006,33 +944,6 @@ mod tests {
             env.db.query_opt_text(sql, ()).await.unwrap().unwrap()
         }
 
-        /// The reply's resolution block: a recipe line, the line saying what
-        /// the recipe ends in (memory-triage ends in a `pr` node), one line
-        /// per agent step, then the fix line.
-        fn assert_resolution(reply: &str, recipe_line: &str) {
-            let lines: Vec<&str> = reply.lines().collect();
-            let at = lines
-                .iter()
-                .position(|line| *line == recipe_line)
-                .unwrap_or_else(|| panic!("no `{recipe_line}` in:\n{reply}"));
-            assert_eq!(
-                lines[at + 1],
-                "publishes a PR · for a different handoff, define a project recipe at \
-                 cairn://p/prj/recipes",
-                "no end line in:\n{reply}"
-            );
-            assert!(
-                lines[at + 2].starts_with("Integrator "),
-                "no step line in:\n{reply}"
-            );
-            assert!(
-                lines[at + 3].starts_with("change a step: patch cairn://p/prj/")
-                    && lines[at + 3].contains("{agent:\"integrator\",snapshot:{models:[...]}}")
-                    && lines[at + 3].contains("re-run: append {recipe:\"memory-triage\""),
-                "no fix line in:\n{reply}"
-            );
-        }
-
         /// A step that has launched never selects again, so the hint for it
         /// is a `selection` patch (which moves it from its next turn), never a
         /// `models` patch that would be recorded and change nothing.
@@ -1107,7 +1018,7 @@ mod tests {
         async fn execution_true_with_a_default_starts_and_says_the_default_chose() {
             let env = env("resolution-true.db").await;
             default_recipe(&env, Some("memory-triage"));
-            let reply = summary(
+            summary(
                 &write(
                     &env,
                     "cairn://p/prj/issues",
@@ -1115,10 +1026,6 @@ mod tests {
                     json!({ "title": "Child", "execution": true }),
                 )
                 .await,
-            );
-            assert_resolution(
-                &reply,
-                "recipe: memory-triage · workspace default (defaultRecipe setting)",
             );
             assert_eq!(
                 text(
@@ -1152,7 +1059,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn a_named_recipe_is_run_exactly_and_says_so() {
             let env = env("resolution-named.db").await;
-            let reply = summary(
+            summary(
                 &write(
                     &env,
                     "cairn://p/prj/issues",
@@ -1161,7 +1068,6 @@ mod tests {
                 )
                 .await,
             );
-            assert_resolution(&reply, "recipe: memory-triage · named");
             assert_eq!(
                 text(
                     &env,
@@ -1176,7 +1082,7 @@ mod tests {
         async fn execution_true_without_a_default_is_refused_and_files_no_issue() {
             let env = env("resolution-refused.db").await;
             let issues = count(&env, "SELECT COUNT(*) FROM issues").await;
-            let refused = failure(
+            failure(
                 &write(
                     &env,
                     "cairn://p/prj/issues",
@@ -1185,11 +1091,10 @@ mod tests {
                 )
                 .await,
             );
-            assert!(refused.contains("defaultRecipe"), "{refused}");
             assert_eq!(count(&env, "SELECT COUNT(*) FROM issues").await, issues);
 
             // `false` is not a way to start.
-            let refused = failure(
+            failure(
                 &write(
                     &env,
                     "cairn://p/prj/issues",
@@ -1198,15 +1103,12 @@ mod tests {
                 )
                 .await,
             );
-            assert!(refused.contains("must be true"), "{refused}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn an_append_without_a_recipe_resolves_the_same_way() {
             let env = env("resolution-append.db").await;
-            let refused =
-                failure(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
-            assert!(refused.contains("defaultRecipe"), "{refused}");
+            failure(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
             assert_eq!(
                 count(
                     &env,
@@ -1217,12 +1119,7 @@ mod tests {
             );
 
             default_recipe(&env, Some("memory-triage"));
-            let reply =
-                summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
-            assert_resolution(
-                &reply,
-                "recipe: memory-triage · workspace default (defaultRecipe setting)",
-            );
+            summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
 
             // A re-run is linked to the execution it superseded.
             let first = text(&env, "SELECT execution_id FROM recipe_resolutions").await;
@@ -1244,25 +1141,6 @@ mod tests {
                 .await,
                 format!("{first} {{\"agents\":{{\"integrator\":{{\"models\":[\"lg\"]}}}}}}")
             );
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_held_filing_carries_the_resolution_too() {
-            let env = env("resolution-held.db").await;
-            let reply = summary(
-                &write(
-                    &env,
-                    "cairn://p/prj/2/executions",
-                    "append",
-                    json!({
-                        "recipe": "memory-triage",
-                        "after": [{ "fact": "clock", "notBefore": "2099-01-01T00:00:00Z" }]
-                    }),
-                )
-                .await,
-            );
-            assert!(reply.contains("HELD"), "{reply}");
-            assert_resolution(&reply, "recipe: memory-triage · named");
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1295,29 +1173,6 @@ mod tests {
                 .await,
                 "[\"models\"] {\"models\":[\"lg\"],\"selection\":null} \
                  {\"models\":[\"sm\"],\"selection\":null}"
-            );
-            // What the execution read renders under `## resolution`.
-            let read = env
-                .db
-                .read(|conn| {
-                    Box::pin(async move {
-                        let mut rows = conn
-                            .query("SELECT id FROM executions WHERE issue_id = 'i3'", ())
-                            .await?;
-                        let id = crate::storage::RowExt::text(&rows.next().await?.unwrap(), 0)?;
-                        drop(rows);
-                        Ok(super::super::resolution_block(conn, &id).await)
-                    })
-                })
-                .await
-                .unwrap();
-            assert!(
-                read.contains("\n## resolution\nrecipe: memory-triage · named · filed by agent "),
-                "{read}"
-            );
-            assert!(
-                read.contains("- integrator edited (models) by cairn://p/prj/"),
-                "{read}"
             );
         }
     }

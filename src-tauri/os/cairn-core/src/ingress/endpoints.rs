@@ -442,6 +442,8 @@ pub(crate) mod tests {
     use crate::routes::fixture::orchestrator;
     use std::sync::{Arc, Mutex};
 
+    type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
+
     #[test]
     fn endpoint_names_are_short_lowercase_slugs() {
         for good in ["bugs", "a", "ci-2", &"x".repeat(63)] {
@@ -451,8 +453,6 @@ pub(crate) mod tests {
             assert!(!valid_endpoint_name(bad), "{bad}");
         }
     }
-
-    type Seen = Arc<Mutex<Vec<(String, String, String, serde_json::Value)>>>;
 
     /// The secret the stand-in api generates for an external mint.
     pub(crate) const MINTED_SECRET: &str = "Generated-by-the-api-7Qw2Lp9Xz4Rk";

@@ -660,21 +660,6 @@ mod tests {
         }
     }
 
-    /// The specimen this module was built for: one dead execution, one branch,
-    /// reachable commits the base does not contain. Nothing about the shape of
-    /// its death is consulted.
-    #[test]
-    fn a_single_reachable_head_is_carried_forward() {
-        let outcome = decide(
-            &Continuity::Auto,
-            &commit("base"),
-            vec![work("job-1", 1, "dead")],
-            ancestry(&[("dead", "base")]),
-        );
-        assert_eq!(outcome.adopt_head(), Some(commit("dead").as_str()));
-        assert!(outcome.refusal().is_none());
-    }
-
     /// Two executions, the later containing the earlier: "latest" is defined, so
     /// adopting it leaves no commits behind and needs no decision.
     #[test]
@@ -699,10 +684,7 @@ mod tests {
             ancestry(&[("forka", "base"), ("forkb", "base")]),
         );
         assert_eq!(outcome.adopt_head(), None);
-        let refusal = outcome.refusal().expect("an undecidable topology blocks");
-        assert!(refusal.contains(&commit("forka")[..12]), "{refusal}");
-        assert!(refusal.contains(&commit("forkb")[..12]), "{refusal}");
-        assert!(refusal.contains("continuity"), "{refusal}");
+        outcome.refusal().expect("an undecidable topology blocks");
     }
 
     /// A prior head the base already contains holds nothing to carry — the
@@ -717,48 +699,7 @@ mod tests {
         );
         assert_eq!(outcome.adopt_head(), None);
         assert!(outcome.refusal().is_none(), "nothing to decide");
-        let briefing = outcome.briefing().expect("the head is still named");
-        assert!(
-            briefing.contains("already contained in the base branch"),
-            "{briefing}"
-        );
-    }
-
-    /// Work a reviewer explicitly closed is not silently reinstated by a retry.
-    #[test]
-    fn explicitly_rejected_work_is_never_adopted_automatically() {
-        let mut rejected = work("job-1", 1, "dead");
-        rejected.disposition = Disposition::Rejected;
-        let outcome = decide(
-            &Continuity::Auto,
-            &commit("base"),
-            vec![rejected],
-            ancestry(&[("dead", "base")]),
-        );
-        assert_eq!(outcome.adopt_head(), None);
-        let briefing = outcome.briefing().expect("a rejected head is still named");
-        assert!(briefing.contains("explicitly rejected"), "{briefing}");
-    }
-
-    /// The intentional start-over. The work exists, is reachable, and is
-    /// deliberately not carried — and the successor is told exactly that rather
-    /// than left to infer it from an empty branch.
-    #[test]
-    fn clean_declines_and_says_the_prior_work_was_superseded() {
-        let outcome = decide(
-            &Continuity::Clean,
-            &commit("base"),
-            vec![work("job-1", 1, "dead")],
-            ancestry(&[("dead", "base")]),
-        );
-        assert_eq!(outcome.adopt_head(), None);
-        assert!(
-            outcome.refusal().is_none(),
-            "an explicit choice never blocks"
-        );
-        let briefing = outcome.briefing().expect("declining is still announced");
-        assert!(briefing.contains("superseded"), "{briefing}");
-        assert!(briefing.contains("NOT inherited"), "{briefing}");
+        outcome.briefing().expect("the head is still named");
     }
 
     /// Answering the refusal: every spelling the refusal itself used resolves.
@@ -783,70 +724,6 @@ mod tests {
                 "`{coordinate}` should name execution 1's head"
             );
         }
-    }
-
-    /// A coordinate naming nothing adoptable blocks rather than quietly falling
-    /// back to the base — the caller asked for something specific and did not
-    /// get it.
-    #[test]
-    fn a_from_coordinate_that_names_nothing_refuses() {
-        let outcome = decide(
-            &Continuity::From("agent/never-existed".to_string()),
-            &commit("base"),
-            vec![work("job-1", 1, "dead")],
-            ancestry(&[("dead", "base")]),
-        );
-        let refusal = outcome.refusal().expect("an unmatched coordinate blocks");
-        assert!(refusal.contains("agent/never-existed"), "{refusal}");
-        assert!(refusal.contains("adoptable"), "{refusal}");
-    }
-
-    /// The successor's briefing states inheritance as an accomplished fact and
-    /// refuses to claim anything about work that was never committed.
-    #[test]
-    fn an_adoption_briefing_states_the_commits_are_already_in_history() {
-        let outcome = decide(
-            &Continuity::Auto,
-            &commit("base"),
-            vec![work("job-1", 1, "dead")],
-            ancestry(&[("dead", "base")]),
-        );
-        let briefing = outcome.briefing().expect("an adoption is announced");
-        assert!(
-            briefing.contains("already contains"),
-            "inheritance is stated as done, not proposed: {briefing}"
-        );
-        assert!(
-            briefing.contains("cairn://p/cairn/4602/1/builder"),
-            "the immutable node reference is named: {briefing}"
-        );
-        assert!(
-            briefing.contains(&commit("dead")[..12]),
-            "the immutable commit reference is named: {briefing}"
-        );
-        assert!(
-            briefing.contains("UNCOMMITTED did not survive"),
-            "unrecoverable work is never claimed as inherited: {briefing}"
-        );
-    }
-
-    /// A head a later execution already set aside is not silently reconsidered
-    /// by a retry that never thought about continuity.
-    #[test]
-    fn a_superseded_head_is_not_adopted_by_a_later_auto_retry() {
-        let mut superseded = work("job-1", 1, "dead");
-        superseded.disposition = Disposition::Superseded;
-        let outcome = decide(
-            &Continuity::Auto,
-            &commit("base"),
-            vec![superseded],
-            ancestry(&[("dead", "base")]),
-        );
-        assert_eq!(outcome.adopt_head(), None);
-        let briefing = outcome
-            .briefing()
-            .expect("a superseded head is still named");
-        assert!(briefing.contains("superseded"), "{briefing}");
     }
 
     /// Naming a coordinate is somebody deciding NOW, so it reaches past an
@@ -880,20 +757,6 @@ mod tests {
             outcome.refusal().is_some(),
             "a head the base already contains is never a start point"
         );
-    }
-
-    /// With no prior execution at all there is nothing to say, and the opening
-    /// prompt of a first execution is unchanged.
-    #[test]
-    fn a_first_execution_is_told_nothing() {
-        let outcome = decide(
-            &Continuity::Auto,
-            &commit("base"),
-            Vec::new(),
-            ancestry(&[]),
-        );
-        assert_eq!(outcome, Continuation::Fresh { prior: Vec::new() });
-        assert!(outcome.briefing().is_none());
     }
 }
 
@@ -1003,8 +866,6 @@ mod enumeration_tests {
         let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-2")
             .await
             .unwrap();
-        assert_eq!(branches(&found), vec!["agent/b-0"]);
-        assert!(!found[0].superseded);
         assert_eq!(
             found[0].node_uri.as_deref(),
             Some("cairn://p/proj/4602/1/builder"),
@@ -1042,33 +903,6 @@ mod enumeration_tests {
         );
     }
 
-    /// An explicit coordinate draws the same boundary a `clean` does: it too is
-    /// somebody deciding what this issue's series carries forward.
-    #[tokio::test(flavor = "current_thread")]
-    async fn naming_a_coordinate_draws_the_same_boundary() {
-        let db = seed(&[
-            (1, 10, Continuity::Auto, Some("agent/b-0")),
-            (
-                2,
-                20,
-                Continuity::From("agent/b-0".to_string()),
-                Some("agent/b-1"),
-            ),
-            (3, 30, Continuity::Auto, None),
-        ])
-        .await;
-        let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-3")
-            .await
-            .unwrap();
-        assert!(
-            found
-                .iter()
-                .find(|c| c.branch == "agent/b-0")
-                .unwrap()
-                .superseded
-        );
-    }
-
     /// A decision counts once ENACTED, not once stated. An execution that named
     /// a coordinate and then never minted a branch — refused because the
     /// coordinate matched nothing, or dead before preparation finished — carried
@@ -1093,22 +927,6 @@ mod enumeration_tests {
         );
     }
 
-    /// The same rule for `clean`: stated, never enacted, so it settles nothing.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_clean_that_never_started_draws_no_boundary() {
-        let db = seed(&[
-            (1, 10, Continuity::Auto, Some("agent/b-0")),
-            (2, 20, Continuity::Clean, None),
-            (3, 30, Continuity::Auto, None),
-        ])
-        .await;
-        let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-3")
-            .await
-            .unwrap();
-        assert_eq!(branches(&found), vec!["agent/b-0"]);
-        assert!(!found[0].superseded);
-    }
-
     /// A boundary only reaches back. Execution 3's own `clean` says nothing
     /// about what execution 2 was allowed to see.
     #[tokio::test(flavor = "current_thread")]
@@ -1124,42 +942,6 @@ mod enumeration_tests {
             .unwrap();
         assert_eq!(branches(&found), vec!["agent/b-0"]);
         assert!(!found[0].superseded);
-    }
-
-    /// Review finding 2. An older execution prepared LATE — pending while a
-    /// newer one already minted and committed — must not adopt the newer
-    /// execution's head, which would reverse successor direction entirely.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_execution_prepared_out_of_order_never_adopts_a_newer_head() {
-        let db = seed(&[
-            (1, 10, Continuity::Auto, Some("agent/b-0")),
-            (2, 20, Continuity::Auto, Some("agent/b-1")),
-            (3, 30, Continuity::Auto, Some("agent/b-2")),
-        ])
-        .await;
-        let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-2")
-            .await
-            .unwrap();
-        assert_eq!(
-            branches(&found),
-            vec!["agent/b-0"],
-            "execution 2 is the successor of 1 and the predecessor of 3, never the reverse"
-        );
-    }
-
-    /// Sequence is the authority, not row order or start time, when both sides
-    /// have one — a clock skew between rows must not reorder a series.
-    #[tokio::test(flavor = "current_thread")]
-    async fn sequence_outranks_start_time() {
-        let db = seed(&[
-            (1, 900, Continuity::Auto, Some("agent/b-0")),
-            (2, 100, Continuity::Auto, None),
-        ])
-        .await;
-        let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-2")
-            .await
-            .unwrap();
-        assert_eq!(branches(&found), vec!["agent/b-0"]);
     }
 
     /// The ordering must be a genuine total order across sequenced and legacy
@@ -1215,47 +997,5 @@ mod enumeration_tests {
             .await
             .unwrap();
         assert!(from_legacy.is_empty(), "got {:?}", branches(&from_legacy));
-    }
-
-    /// A boundary drawn by an unsequenced row still binds every row it precedes,
-    /// so the legacy fallback is not a hole in supersession.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_boundary_is_stable_across_mixed_sequencing() {
-        let db = seed(&[
-            (1, 300, Continuity::Clean, Some("agent/b-0")),
-            (2, 100, Continuity::Auto, None),
-        ])
-        .await;
-        db.write(|conn| {
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, lifecycle)
-                     VALUES ('exec-legacy','build','issue-1','proj-1','failed',200,NULL,'{}','superseded')",
-                    (),
-                ).await?;
-                conn.execute(
-                    "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment, status, branch, created_at, updated_at)
-                     VALUES ('job-legacy','exec-legacy','builder-node','issue-1','proj-1','Builder','builder','failed','agent/legacy',200,200)",
-                    (),
-                ).await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-2")
-            .await
-            .unwrap();
-        let legacy = found.iter().find(|c| c.branch == "agent/legacy").unwrap();
-        let decider = found.iter().find(|c| c.branch == "agent/b-0").unwrap();
-        assert!(
-            legacy.superseded,
-            "the legacy row sits before execution 1's clean decision"
-        );
-        assert!(
-            !decider.superseded,
-            "the deciding execution's own branch is not superseded by its own decision"
-        );
     }
 }

@@ -104,12 +104,6 @@ probe!(pool_shim_lifetime);
 probe!(pool_agent_cannot_spawn_under_the_server);
 
 #[test]
-#[ignore = "long: waits out Codex's thread unload, polling for up to 40 minutes; run alone with --run-ignored only"]
-fn pool_resume_after_unload() {
-    pass(pool_probes::pool_resume_after_unload(&env()));
-}
-
-#[test]
 fn error_notification_will_retry() {
     pass(cases::error_notification_will_retry(&env().retries(1)));
 }

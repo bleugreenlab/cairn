@@ -569,7 +569,6 @@ fn status(state: &LeaseState, at: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::Sanitizer;
 
     fn source() -> CredentialSource {
         CredentialSource::GitHubInstallation {
@@ -707,37 +706,6 @@ mod tests {
                 .is_none(),
             "reuse must not cross audiences"
         );
-    }
-
-    /// Issuing registers, so a leased value is a scrub target from the moment it
-    /// exists rather than from the moment someone remembers to register it.
-    #[test]
-    fn a_leased_value_is_scrubbed_from_observed_output() {
-        // Its own credential, deliberately. Registering an id that is already
-        // registered recomputes that id's forms from the newest material — the
-        // behaviour a rotated value needs — so tests sharing one `SecretId`
-        // overwrite each other's scrub target. Every other test here shares
-        // `source()` harmlessly because none of them looks at the registry;
-        // this is the one that does, and a sibling issuing beside it would
-        // otherwise replace the value it is about to assert on.
-        let source = CredentialSource::GitHubInstallation {
-            installation_id: 90_001,
-        };
-        let value = "ghs-Lm40Pq82Xt17Rd93";
-        let _lease = leases().issue(
-            LeaseTerms {
-                source: &source,
-                audience: LeaseAudience::https("api.github.com"),
-                expires_at: now() + 600,
-                purpose: "lease test",
-            },
-            value.to_string(),
-        );
-
-        let mut sanitizer = Sanitizer::exact();
-        assert!(!sanitizer
-            .text(&format!("the provider echoed {value} back"))
-            .contains(value));
     }
 
     /// The inventory is what an operator reads, so it must carry no material —

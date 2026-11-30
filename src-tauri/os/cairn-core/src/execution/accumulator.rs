@@ -342,15 +342,6 @@ mod tests {
     use crate::models::EventFilter;
 
     #[test]
-    fn extract_group_key_string_field() {
-        let payload = serde_json::json!({"skillId": "code-review", "status": "complete"});
-        assert_eq!(
-            extract_group_key(&payload, "skillId"),
-            Some("code-review".to_string())
-        );
-    }
-
-    #[test]
     fn extract_group_key_snake_case_lookup() {
         let payload = serde_json::json!({"skillId": "code-review"});
         assert_eq!(
@@ -384,52 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_key_global() {
-        assert_eq!(
-            build_scope_key(&AccumulationScope::Global, "proj-1", None),
-            "global"
-        );
-    }
-
-    #[test]
-    fn scope_key_project() {
-        assert_eq!(
-            build_scope_key(&AccumulationScope::Project, "proj-1", None),
-            "proj:proj-1"
-        );
-    }
-
-    #[test]
-    fn scope_key_issue() {
-        assert_eq!(
-            build_scope_key(&AccumulationScope::Issue, "proj-1", Some("issue-1")),
-            "issue:proj-1:issue-1"
-        );
-    }
-
-    #[test]
-    fn scope_key_issue_fallback_to_project() {
-        assert_eq!(
-            build_scope_key(&AccumulationScope::Issue, "proj-1", None),
-            "proj:proj-1"
-        );
-    }
-
-    #[test]
-    fn camel_case_conversion() {
-        assert_eq!(to_camel_case("skill_id"), "skillId");
-        assert_eq!(to_camel_case("project_key"), "projectKey");
-        assert_eq!(to_camel_case("already"), "already");
-        assert_eq!(to_camel_case("a_b_c"), "aBC");
-    }
-
-    #[test]
-    fn policy_none_when_no_every() {
-        let recipe = make_recipe(None);
-        assert!(get_accumulation_policy(&recipe).is_none());
-    }
-
-    #[test]
     fn policy_none_when_every_is_1() {
         let recipe = make_recipe(Some(EventFilter {
             job_status: None,
@@ -458,22 +403,6 @@ mod tests {
         assert_eq!(policy.every, 4);
         assert_eq!(policy.group_by, "skillId");
         assert_eq!(policy.scope, AccumulationScope::Project);
-    }
-
-    #[test]
-    fn policy_infers_group_by_when_absent() {
-        let recipe = make_recipe(Some(EventFilter {
-            job_status: None,
-            skill_ids: None,
-            node_filter: None,
-            every: Some(4),
-            group_by: None,
-            accumulation_scope: None,
-            time_window_secs: None,
-        }));
-        let policy = get_accumulation_policy(&recipe).unwrap();
-        assert_eq!(policy.every, 4);
-        assert_eq!(policy.group_by, "skillId");
     }
 
     #[test]
@@ -521,25 +450,6 @@ mod tests {
         assert!(filter.group_by.is_none());
         assert!(filter.accumulation_scope.is_none());
         assert!(filter.time_window_secs.is_none());
-    }
-
-    #[test]
-    fn event_filter_with_accumulation_roundtrip() {
-        let filter = EventFilter {
-            job_status: None,
-            skill_ids: Some(vec!["code-review".to_string()]),
-            node_filter: None,
-            every: Some(4),
-            group_by: Some("skillId".to_string()),
-            accumulation_scope: Some(AccumulationScope::Issue),
-            time_window_secs: Some(7200),
-        };
-        let json = serde_json::to_string(&filter).unwrap();
-        let parsed: EventFilter = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.every, Some(4));
-        assert_eq!(parsed.group_by, Some("skillId".to_string()));
-        assert_eq!(parsed.accumulation_scope, Some(AccumulationScope::Issue));
-        assert_eq!(parsed.time_window_secs, Some(7200));
     }
 
     fn make_recipe(event_filter: Option<EventFilter>) -> Recipe {

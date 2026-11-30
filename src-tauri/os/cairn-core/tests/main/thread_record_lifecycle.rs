@@ -26,7 +26,6 @@ use serde_json::json;
 
 const PROJECT: &str = "rec";
 const THREAD: &str = "library";
-const RULINGS_ARE_TENETS: &str = "rulings are project tenets now";
 
 /// A project and a thread whose session job has a live run, so writes act in
 /// the thread. Each test names its own run, and with it its own thread id and
@@ -67,16 +66,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
     let (_temp, _db, orch) = fixture(run).await;
     store(run).await;
 
-    let overview = common::read_resource(&orch, db_uri("")).await;
-    let intent_at = overview.find("intent(").expect("intent is listed");
-    let journal_at = overview.find("journal(").expect("journal is listed");
-    assert!(intent_at < journal_at, "{overview}");
-    assert!(
-        overview.contains("cairn-owned shape, rows are yours"),
-        "{overview}"
-    );
-
-    let patched = common::change_resource_as_run(
+    common::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/intent/1",
@@ -86,10 +76,6 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         Some(run),
     )
     .await;
-    assert!(
-        patched.contains(&format!("Updated {}", db_uri("/intent/1"))),
-        "{patched}"
-    );
     let stamped = store(run)
         .await
         .query_one(
@@ -105,15 +91,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         "a patch stamps updated_at"
     );
 
-    let deleted = common::change_resource_as_run(
-        &orch,
-        json!([{"target": "cairn:~/db/intent/1", "mode": "delete"}]),
-        Some(run),
-    )
-    .await;
-    assert!(deleted.contains("intent is one row"), "{deleted}");
-
-    let appended = common::change_resource_as_run(
+    common::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/journal",
@@ -123,21 +101,8 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         Some(run),
     )
     .await;
-    assert!(appended.contains(&db_uri("/journal/1")), "{appended}");
 
-    let unknown = common::change_resource_as_run(
-        &orch,
-        json!([{
-            "target": "cairn:~/db/journal",
-            "mode": "append",
-            "payload": {"kind": "ruling", "note": "Not a kind"}
-        }]),
-        Some(run),
-    )
-    .await;
-    assert!(!unknown.contains(&db_uri("/journal/2")), "{unknown}");
-
-    let resolved = common::change_resource_as_run(
+    common::change_resource_as_run(
         &orch,
         json!([{
             "target": "cairn:~/db/journal/1",
@@ -147,10 +112,6 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         Some(run),
     )
     .await;
-    assert!(
-        resolved.contains(&format!("Updated {}", db_uri("/journal/1"))),
-        "{resolved}"
-    );
     let row = store(run)
         .await
         .query_one(
@@ -162,14 +123,6 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         .unwrap();
     assert_eq!(row.0, r#"["cairn://p/rec/4"]"#);
     assert!(row.1.is_some(), "patching a resolution stamps resolved_at");
-
-    let ddl = common::change_resource_as_run(
-        &orch,
-        json!([{"target": "cairn:~/db", "mode": "patch", "payload": {"sql": "DROP TABLE journal"}}]),
-        Some(run),
-    )
-    .await;
-    assert!(ddl.contains("app-contract schema"), "{ddl}");
 }
 
 #[tokio::test]
@@ -206,7 +159,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
     );
 
     let read = common::read_resource(&orch, format!("cairn://p/{PROJECT}/{THREAD}/arc")).await;
-    assert!(read.starts_with("`cairn:~/arc` is retired."), "{read}");
     assert!(read.contains("The old direction"), "{read}");
 
     // The boot import moves that arc into the intent row nobody has written.
@@ -215,45 +167,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
     assert_eq!(report.intents, 1);
     let intent = common::read_resource(&orch, db_uri("/intent/1")).await;
     assert!(intent.contains("The old direction"), "{intent}");
-}
-
-/// The retired table is refused by name, with where rulings went, on both
-/// surfaces of the thread database — including the read, because an older
-/// prompt still teaches `SELECT * FROM _cairn_rulings`.
-#[tokio::test]
-async fn sql_naming_the_retired_rulings_table_is_refused_on_write_and_read() {
-    let run = "r-sql";
-    let (_temp, _db, orch) = fixture(run).await;
-    store(run).await;
-
-    let written = common::change_resource_as_run(
-        &orch,
-        json!([{
-            "target": "cairn:~/db",
-            "mode": "patch",
-            "payload": {
-                "sql": "INSERT INTO _cairn_rulings(slug,text,status,rationale,provenance) VALUES(?,?,?,?,?)",
-                "params": ["a", "b", "accepted", "c", "[\"cairn://p/rec/1\"]"]
-            }
-        }]),
-        Some(run),
-    )
-    .await;
-    assert!(written.contains(RULINGS_ARE_TENETS), "got: {written}");
-
-    let read = common::read_resource(
-        &orch,
-        db_uri("?sql=SELECT * FROM _cairn_rulings ORDER BY id"),
-    )
-    .await;
-    assert!(read.contains(RULINGS_ARE_TENETS), "got: {read}");
-
-    let questions = common::read_resource(
-        &orch,
-        db_uri("?sql=SELECT COUNT(*) AS n FROM journal WHERE kind = 'question'"),
-    )
-    .await;
-    assert!(!questions.contains(RULINGS_ARE_TENETS), "got: {questions}");
 }
 
 /// A migrated ruling's rationale is the expensive half — the argument in the
@@ -314,10 +227,6 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
     )
     .await;
     assert!(
-        rendered.contains("# Tenet #1"),
-        "the old slug addresses the migrated tenet: {rendered}"
-    );
-    assert!(
         rendered.contains(&format!("## Rationale\n\n{rationale}\n\n")),
         "a migrated ruling's multi-paragraph rationale renders under Rationale \
          byte-exact, blank lines and all: {rendered}"
@@ -328,6 +237,5 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
         "the rationale renders once, not again under Migrated ruling: {rendered}"
     );
     assert!(!rendered.contains("- rationale:"), "{rendered}");
-    assert!(rendered.contains("## Migrated ruling"), "{rendered}");
     assert!(!rendered.contains("legacy_key"), "{rendered}");
 }

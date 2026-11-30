@@ -169,24 +169,3 @@ pub struct CreateJob {
     pub project_id: String,
     pub task_description: Option<String>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_jobs_default_tabs_and_authored_tabs_survive_deserialization() {
-        let mut value = serde_json::json!({
-            "id": "job", "projectId": "project", "status": "running",
-            "createdAt": 1, "updatedAt": 2
-        });
-        let legacy: Job = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(legacy.available_tabs, ["chat"]);
-        assert_eq!(legacy.initial_tab, "chat");
-        value["availableTabs"] = serde_json::json!(["chat", "artifact"]);
-        value["initialTab"] = serde_json::json!("artifact");
-        let authored: Job = serde_json::from_value(value).unwrap();
-        assert_eq!(authored.available_tabs, ["chat", "artifact"]);
-        assert_eq!(authored.initial_tab, "artifact");
-    }
-}

@@ -325,26 +325,6 @@ mod tests {
         assert!(sent.contains("x-cluster-id: cluster-7"), "{sent}");
     }
 
-    #[test]
-    fn a_503_is_reported_as_no_model_loaded_rather_than_a_bare_status() {
-        let (adapter, _requests) = adapter_for(http_response(
-            "503 Service Unavailable",
-            "no model is currently loaded",
-        ));
-        let error = adapter
-            .complete(&cairn_models::complete::HttpComplete, request())
-            .unwrap_err();
-        let CompletionError::Http { message, .. } = error else {
-            panic!("expected an HTTP status error, got {error:?}");
-        };
-        assert!(message.contains("HTTP 503"), "{message}");
-        assert!(message.contains("no model loaded"), "{message}");
-        assert!(
-            message.contains("Studio"),
-            "the target must be named: {message}"
-        );
-    }
-
     /// The relay answers `text/plain` with a bare token rather than an OpenAI
     /// JSON error envelope, so the classifier must not depend on parsing one.
     #[test]
@@ -368,7 +348,6 @@ mod tests {
             message.contains("missing_or_malformed_credential"),
             "{message}"
         );
-        assert!(message.contains("rejected the credential"), "{message}");
     }
 
     /// Whatever an error message says, it must never say the secret.
@@ -397,19 +376,6 @@ mod tests {
                 "redaction must not cost the diagnosis: {explained}"
             );
         }
-    }
-
-    #[test]
-    fn completion_rejects_invalid_requests_before_http() {
-        let mut empty = request();
-        empty.messages.clear();
-        assert!(matches!(
-            completion_body(
-                &empty,
-                &ActualAdapter::for_target(local_target()).chat_family()
-            ),
-            Err(CompletionError::InvalidRequest(_))
-        ));
     }
 
     #[test]

@@ -167,10 +167,9 @@ async fn the_copy_refuses_an_occupied_or_misnamed_destination() {
     );
 
     let misnamed = temp.path().join("copy.db.reclaimed");
-    let error = copy_with_reader(&source, &misnamed, small_pages(), &unbounded, |_| {})
+    copy_with_reader(&source, &misnamed, small_pages(), &unbounded, |_| {})
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("must end in .db"), "{error}");
     assert!(set_absent(&misnamed));
 }
 

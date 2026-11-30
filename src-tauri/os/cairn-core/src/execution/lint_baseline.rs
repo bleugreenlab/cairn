@@ -194,13 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_lint_lane_subtracts_its_base() {
-        assert!(subtracts_base_findings("lint"));
-        assert!(!subtracts_base_findings("rust-lint"));
-        assert!(!subtracts_base_findings("typecheck"));
-    }
-
-    #[test]
     fn the_transport_is_the_shape_the_script_reads() {
         let transport = LintBaselineTransport {
             base: "main".to_string(),

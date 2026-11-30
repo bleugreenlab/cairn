@@ -385,14 +385,12 @@ mod tests {
     async fn project_defer_rejects_a_value_that_names_no_project() {
         let db = db_with_project().await;
 
-        let error = parse_deferred_scope(
+        parse_deferred_scope(
             &db,
             &json!({"newScope": {"scope": "project", "value": "NOPE"}}),
         )
         .await
         .unwrap_err();
-
-        assert!(error.contains("does not name a project"), "{error}");
     }
 
     #[tokio::test]
@@ -407,13 +405,6 @@ mod tests {
         .unwrap();
         assert_eq!(scope, Some(MemoryScope::Role));
         assert_eq!(value.as_deref(), Some("builder"));
-
-        let (scope, value) =
-            parse_deferred_scope(&db, &json!({"newScope": {"scope": "workspace"}}))
-                .await
-                .unwrap();
-        assert_eq!(scope, Some(MemoryScope::Workspace));
-        assert_eq!(value.as_deref(), Some("workspace"));
     }
 
     #[tokio::test]

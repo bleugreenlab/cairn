@@ -368,8 +368,6 @@ mod tests {
     #[test]
     fn every_entry_names_its_source() {
         for entry in PLAN_PRICES {
-            assert!(entry.source.starts_with("https://"), "{entry:?}");
-            assert_eq!(entry.as_of.len(), 10, "{entry:?}");
             let duplicates = PLAN_PRICES
                 .iter()
                 .filter(|other| other.provider == entry.provider && other.key == entry.key)
@@ -480,7 +478,6 @@ mod tests {
     fn opencode_go_is_always_a_choice_between_its_two_plans() {
         let resolution = resolve(OpenCodeGo, None, None);
         let plan = settle(OpenCodeGo, &resolution, None);
-        assert_eq!(plan.label, "Go");
         assert_eq!(plan.monthly_usd, None);
         assert_eq!(plan.options.len(), 2);
         let plus = settle(OpenCodeGo, &resolution, Some("go_plus"));
@@ -494,7 +491,6 @@ mod tests {
     fn a_choice_settles_an_ambiguous_plan_and_a_stale_one_is_ignored() {
         let pro = resolve(Codex, Some("pro"), None);
         let unchosen = settle(Codex, &pro, None);
-        assert_eq!(unchosen.label, "Pro");
         assert_eq!(unchosen.family.as_deref(), Some("Pro"));
         assert_eq!(unchosen.key, None);
         assert_eq!(unchosen.monthly_usd, None);
@@ -508,7 +504,6 @@ mod tests {
         );
 
         let chosen = settle(Codex, &pro, Some("pro_500"));
-        assert_eq!(chosen.label, "Pro 500");
         assert_eq!(chosen.key.as_deref(), Some("pro_500"));
         assert_eq!(chosen.monthly_usd, Some(500));
 

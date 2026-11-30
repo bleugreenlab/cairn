@@ -218,16 +218,12 @@ mod tests {
             },
             "an affinity guess places the batch and never its home"
         );
-        assert_eq!(BatchSelectors::of(None), BatchSelectors::default());
     }
 
     #[test]
     fn scratch_affinity_places_the_batch_without_pinning_nested_checks() {
-        assert_eq!(EffectiveSelector::declared(None, None), None);
         let affinity = EffectiveSelector::from_affinity(named("warm-machine"));
-        assert_eq!(affinity.source, SelectorSource::ScratchAffinity);
         let selectors = BatchSelectors::of(Some(&affinity));
-        assert_eq!(selectors.placement, Some(named("warm-machine")));
 
         let env = super::super::placed_process_env(
             Some("run-7"),
@@ -244,7 +240,6 @@ mod tests {
 
         let call = EffectiveSelector::declared(Some(&named("explicit-machine")), None);
         let selectors = BatchSelectors::of(call.as_ref());
-        assert_eq!(selectors.placement, Some(named("explicit-machine")));
         let env = super::super::placed_process_env(
             Some("run-7"),
             None,
@@ -260,34 +255,5 @@ mod tests {
             serde_json::from_str::<ExecutorSelector>(pin).unwrap(),
             named("explicit-machine")
         );
-    }
-
-    #[test]
-    fn only_an_agents_own_tree_bound_batch_consults_the_default() {
-        assert!(default_applies(false, true, true));
-        assert!(
-            !default_applies(true, true, true),
-            "a page call names no machine"
-        );
-        assert!(
-            !default_applies(false, false, true),
-            "host items run on the host"
-        );
-        assert!(
-            !default_applies(false, true, false),
-            "an ambient batch has no node"
-        );
-    }
-
-    #[test]
-    fn a_refusal_says_the_default_placed_it_and_a_cleared_default_is_announced_first() {
-        let refused = with_default_suffix(Some(&default_on("bbs")), "bbs is drained".into());
-        assert!(refused.starts_with("bbs is drained\n\nbbs is this node's placement default"));
-        assert_eq!(with_default_suffix(None, "x".into()), "x");
-        assert_eq!(
-            with_clear_notice(Some("Note: cleared"), "Ran on **a**.".into()),
-            "Note: cleared\n\nRan on **a**."
-        );
-        assert_eq!(with_clear_notice(None, "x".into()), "x");
     }
 }

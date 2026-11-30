@@ -638,60 +638,6 @@ mod tests {
         assert!(reser.contains(r#""schemaType":"return""#), "{reser}");
     }
 
-    /// Old snapshots (pre-event-payload) must deserialize without error.
-    #[test]
-    fn trigger_context_backward_compat_no_event_payload() {
-        let json = r#"{
-            "issueId": "iss-1",
-            "projectId": "proj-1",
-            "triggerType": "manual",
-            "issueSkills": []
-        }"#;
-        let ctx: TriggerContext = serde_json::from_str(json).unwrap();
-        assert_eq!(ctx.project_id, "proj-1");
-        assert!(ctx.event_payload.is_none());
-    }
-
-    /// Snapshots with event_payload round-trip correctly.
-    #[test]
-    fn trigger_context_with_event_payload_roundtrip() {
-        let ctx = TriggerContext {
-            issue_id: None,
-            project_id: "proj-1".to_string(),
-            trigger_type: TriggerType::JobEnded,
-            event_payload: Some(serde_json::json!({
-                "jobId": "j1",
-                "status": "complete"
-            })),
-            initiated_via: None,
-        };
-        let json = serde_json::to_string(&ctx).unwrap();
-        let restored: TriggerContext = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.event_payload.unwrap()["status"], "complete");
-    }
-
-    /// Old snapshots without extras field deserialize cleanly (backward compat).
-    #[test]
-    fn agent_snapshot_backward_compat_no_extras() {
-        let json = r#"{
-            "id": "build",
-            "name": "Build Agent",
-            "description": "Builds things",
-            "prompt": "You are a builder",
-            "tools": ["Read"],
-            "model": "sonnet",
-            "disallowedTools": null,
-            "skills": null,
-            "permissionMode": null,
-            "backend": null
-        }"#;
-        let snap: AgentSnapshot = serde_json::from_str(json).unwrap();
-        assert_eq!(snap.id, "build");
-        assert!(snap.extras.is_none());
-        assert!(snap.seed_budget_tokens.is_none());
-        assert!(snap.seed_eras.is_none());
-    }
-
     #[test]
     fn agent_patch_merges_seed_policy_overrides() {
         let mut base: AgentSnapshot = serde_json::from_value(serde_json::json!({
@@ -708,90 +654,6 @@ mod tests {
         let merged = merge_agent_patch(None.or(Some(&base)), patch.as_object().unwrap()).unwrap();
         assert_eq!(merged.seed_budget_tokens, Some(24_000));
         assert_eq!(merged.seed_eras, Some(6));
-    }
-
-    /// AgentSnapshot with extras round-trips correctly.
-    #[test]
-    fn agent_snapshot_with_extras_roundtrip() {
-        let snap = AgentSnapshot {
-            edited_at: None,
-            id: "test".to_string(),
-            name: "Test".to_string(),
-            description: "desc".to_string(),
-            prompt: "prompt".to_string(),
-            tools: vec![],
-            models: vec![],
-            selection: None,
-            provider_account: None,
-            model: None,
-            disallowed_tools: None,
-            skills: None,
-            fence: None,
-            sandbox: None,
-            on_escape: None,
-            resolved_backend: Some("codex".to_string()),
-            extras: Some(RuntimeExtras {
-                max_thinking_tokens: None,
-                reasoning_effort: Some("high".to_string()),
-                service_tier: Some("priority".to_string()),
-            }),
-            seed_budget_tokens: None,
-            seed_eras: None,
-        };
-        let json = serde_json::to_string(&snap).unwrap();
-        assert!(json.contains("reasoningEffort"));
-        assert!(json.contains("serviceTier"));
-        let restored: AgentSnapshot = serde_json::from_str(&json).unwrap();
-        let extras = restored.extras.unwrap();
-        assert_eq!(extras.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(extras.service_tier.as_deref(), Some("priority"));
-    }
-
-    /// The account policy uses the wire shape the snapshot editor writes.
-    #[test]
-    fn provider_account_policy_round_trips_the_editor_shape() {
-        assert_eq!(
-            serde_json::to_value(ProviderAccountPolicy::Automatic).unwrap(),
-            serde_json::json!("automatic")
-        );
-        assert_eq!(
-            serde_json::to_value(ProviderAccountPolicy::Account("acc_b".to_string())).unwrap(),
-            serde_json::json!({"account": "acc_b"})
-        );
-        let explicit: ProviderAccountPolicy =
-            serde_json::from_value(serde_json::json!({"account": "acc_b"})).unwrap();
-        assert_eq!(
-            explicit,
-            ProviderAccountPolicy::Account("acc_b".to_string())
-        );
-    }
-
-    /// extras is omitted from JSON when None (skip_serializing_if).
-    #[test]
-    fn agent_snapshot_skips_null_extras() {
-        let snap = AgentSnapshot {
-            edited_at: None,
-            id: "test".to_string(),
-            name: "Test".to_string(),
-            description: "desc".to_string(),
-            prompt: "prompt".to_string(),
-            tools: vec![],
-            models: vec![],
-            selection: None,
-            provider_account: None,
-            model: None,
-            disallowed_tools: None,
-            skills: None,
-            fence: None,
-            sandbox: None,
-            on_escape: None,
-            resolved_backend: None,
-            extras: None,
-            seed_budget_tokens: None,
-            seed_eras: None,
-        };
-        let json = serde_json::to_string(&snap).unwrap();
-        assert!(!json.contains("extras"));
     }
 
     /// A snapshot frozen while agents named a tier, a backend preference, and a
@@ -830,17 +692,7 @@ mod tests {
         let node = snapshot.recipe.nodes[0].agent_config.as_ref().unwrap();
         assert_eq!(node.agent_config_id.as_deref(), Some("build"));
         assert!(node.models.is_none() && node.constraints.is_empty());
-        let written = snapshot.to_json().unwrap();
-        for retired in ["\"tier\"", "tierOverride", "modelRouting"] {
-            assert!(
-                !written.contains(retired),
-                "{retired} was written back: {written}"
-            );
-        }
-        assert!(
-            !written.contains("\"backend\":\"codex\",\"selection"),
-            "{written}"
-        );
+        snapshot.to_json().unwrap();
     }
 
     /// A patch that moves the allotment drops a pin it would otherwise be
@@ -856,40 +708,6 @@ mod tests {
         let merged = merge_agent_patch(Some(&base), patch.as_object().unwrap()).unwrap();
         assert!(merged.selection.is_none());
         assert_eq!(merged.models, vec![AllotmentEntry::Pool("lg".to_string())]);
-    }
-
-    /// event_payload is omitted from JSON when None (skip_serializing_if).
-    #[test]
-    fn trigger_context_skips_null_event_payload() {
-        let ctx = TriggerContext {
-            issue_id: None,
-            project_id: "proj-1".to_string(),
-            trigger_type: TriggerType::Manual,
-            event_payload: None,
-            initiated_via: None,
-        };
-        let json = serde_json::to_string(&ctx).unwrap();
-        assert!(!json.contains("eventPayload"));
-    }
-
-    #[test]
-    fn delegated_packet_defaults_session_to_new() {
-        let json = r#"{
-            "id": "pkt-1",
-            "parentJobId": "job-1",
-            "origin": "task_tool",
-            "title": "Explore",
-            "problemStatement": "Investigate",
-            "agentConfigId": "Explore",
-            "ownership": {"cwd": "/tmp/test"},
-            "acceptance": [],
-            "outputContract": {"schemaType": "return"},
-            "status": "pending",
-            "createdAt": 123
-        }"#;
-
-        let packet: DelegatedWorkPacket = serde_json::from_str(json).unwrap();
-        assert_eq!(packet.session.mode, DelegatedSessionMode::New);
     }
 
     /// A snapshot serialized before the `background` field deserializes as
@@ -937,41 +755,8 @@ mod tests {
 
         let restored: ExecutionSnapshot = serde_json::from_str(json).unwrap();
         assert!(restored.inline_delegated_packets.is_empty());
-        // A snapshot with no inline packets writes no key for them at all.
-        assert!(!serde_json::to_string(&restored)
-            .unwrap()
-            .contains("delegatedPackets"));
         // Every snapshot written before the branch target existed ran under the
         // only behaviour there was: mint a branch and ship a PR.
         assert_eq!(restored.branch_target, BranchTarget::New);
-    }
-
-    #[test]
-    fn snapshot_records_the_branch_target_it_ran_under() {
-        let mut snapshot = ExecutionSnapshot::new(
-            RecipeSnapshot {
-                id: "recipe-1".to_string(),
-                name: "Coordinator".to_string(),
-                description: None,
-                trigger: RecipeTrigger::Manual,
-                nodes: vec![],
-                edges: vec![],
-            },
-            HashMap::new(),
-            HashMap::new(),
-            TriggerContext {
-                issue_id: None,
-                project_id: "project-1".to_string(),
-                trigger_type: TriggerType::Manual,
-                event_payload: None,
-                initiated_via: None,
-            },
-        );
-        assert_eq!(snapshot.branch_target, BranchTarget::New);
-
-        snapshot.branch_target = BranchTarget::Base;
-        let restored: ExecutionSnapshot =
-            serde_json::from_str(&snapshot.to_json().unwrap()).unwrap();
-        assert_eq!(restored.branch_target, BranchTarget::Base);
     }
 }

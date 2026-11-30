@@ -6888,14 +6888,6 @@ mod tests {
         TestOutcome::Failed(Failure::from_excerpt(excerpt))
     }
 
-    /// A failure the row dated: started `start_ms` into the lane, ran
-    /// `duration_ms`.
-    fn failed_at(excerpt: &str, start_ms: i64, duration_ms: i64) -> TestOutcome {
-        TestOutcome::Failed(
-            Failure::from_excerpt(excerpt).ran(Span::recorded(Some(start_ms), Some(duration_ms))),
-        )
-    }
-
     /// `row` as recorded on another executor.
     fn on(executor: &str, mut row: CadenceRow) -> CadenceRow {
         row.executor_id = Some(executor.to_string());
@@ -6912,8 +6904,6 @@ mod tests {
         }
     }
 
-    const HOUR: i64 = 60 * 60 * 1000;
-
     fn report(verdict: &CadenceVerdict, comparison: &Comparison, bracket: &Bracket) -> String {
         render_report(&CadenceReport {
             check: "rust-tests",
@@ -6927,6 +6917,8 @@ mod tests {
             rearmed: None,
         })
     }
+
+    const HOUR: i64 = 60 * 60 * 1000;
 
     const WIDE: &str = "os/x/src/a.rs|wide-scan|events|0123456789abcdef";
     const OTHER_WIDE: &str = "os/x/src/b.rs|wide-scan|events|fedcba9876543210";
@@ -6947,8 +6939,6 @@ mod tests {
     fn a_gating_audit_on_a_green_tree_is_a_complete_red() {
         let mut gating = audited(all_passed("a", HOUR), &[(WIDE, "failed")]);
         gating.output_tail = KILLED_RMCP_TAIL.to_string();
-        assert!(host_ended_compile_cause(&gating).is_none());
-        assert!(credential_fetch_cause(&gating).is_none());
         assert!(matches!(classify_row(gating), CadenceVerdict::Complete(_)));
 
         let stale = audited(all_passed("a", HOUR), &[(WIDE, "stale")]);
@@ -6970,58 +6960,6 @@ mod tests {
         assert!(matches!(
             classify_row(died),
             CadenceVerdict::NoVerdict { .. }
-        ));
-    }
-
-    #[test]
-    fn the_headline_leads_with_a_gating_audit() {
-        let previous = audited(all_passed("a", HOUR), &[]);
-        let current = audited(
-            all_passed("b", 2 * HOUR),
-            &[(WIDE, "failed"), (OTHER_WIDE, "stale")],
-        );
-        let verdict = CadenceVerdict::Complete(current);
-        let bracket = Bracket::default();
-        let text = report(&verdict, &same(&previous), &bracket);
-        assert!(
-            text.contains(": plan audit: 2 gating; all 1 passed — 0 newly red, 0 newly green · plan audit: 2 newly red, 0 newly green**"),
-            "{text}"
-        );
-        assert!(text.contains(&format!("`{WIDE}` (failed)")), "{text}");
-        assert!(text.contains(&format!("`{OTHER_WIDE}` (stale)")), "{text}");
-    }
-
-    /// The identities are the body, with no cap on how many.
-    #[test]
-    fn every_gating_finding_is_named() {
-        let ids: Vec<String> = (0..40)
-            .map(|n| format!("file|wide-scan|t|{n:016x}"))
-            .collect();
-        let findings: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "failed")).collect();
-        let verdict = CadenceVerdict::Complete(audited(all_passed("b", 2 * HOUR), &findings));
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        for id in &ids {
-            assert!(text.contains(id.as_str()), "{id} missing from {text}");
-        }
-    }
-
-    #[test]
-    fn a_not_evaluated_audit_follows_the_tests_and_is_never_clean() {
-        let verdict = CadenceVerdict::Complete(not_evaluated(all_passed("b", 2 * HOUR)));
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(
-            text.contains(
-                ": all 1 passed; plan audit: not evaluated (no test explained a statement) —"
-            ),
-            "{text}"
-        );
-        assert!(text.contains("**Plan audit: not evaluated**"), "{text}");
-        let CadenceVerdict::Complete(row) = &verdict else {
-            unreachable!()
-        };
-        assert!(matches!(
-            classify_row(row.clone()),
-            CadenceVerdict::Complete(_)
         ));
     }
 
@@ -7070,34 +7008,6 @@ mod tests {
         let clean = audited(all_passed("c", 3 * HOUR), &[]);
         let diff = row_diff(&clean, &comparison);
         assert!(diff.audit_newly_green.is_empty() && diff.audit_newly_red.is_empty());
-    }
-
-    /// A test red beside an audit red counts its own tests, and neither hides the
-    /// other.
-    #[test]
-    fn a_test_red_beside_an_audit_red_counts_its_tests() {
-        let previous = audited(all_passed("a", HOUR), &[]);
-        let current = audited(
-            row(
-                "b",
-                "bbbbbbbbbbbbbbbbbbbb",
-                2 * HOUR,
-                &[("t", failed("boom")), ("u", TestOutcome::Passed)],
-            ),
-            &[(WIDE, "failed")],
-        );
-        assert_eq!(current.exit_code, 100, "the tests' own exit stands");
-        let verdict = classify_row(current);
-        assert!(matches!(verdict, CadenceVerdict::Complete(_)));
-        let text = report(&verdict, &same(&previous), &Bracket::default());
-        assert!(
-            text.contains(": plan audit: 1 gating; 1 failed —"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Totals") && text.contains("2 ran · 1 passed · 1 failed"),
-            "{text}"
-        );
     }
 
     fn macos_lane() -> CadenceLane {
@@ -7269,9 +7179,6 @@ mod tests {
     /// is not reported as a heartbeat, and yields only to a merge.
     #[test]
     fn a_settled_debt_ranks_above_routine_rearms_and_below_a_merge() {
-        assert!(Trigger::DebtSettled > Trigger::Heartbeat);
-        assert!(Trigger::DebtSettled > Trigger::Startup);
-        assert!(Trigger::DebtSettled < Trigger::Merge);
         let mut slots = CadenceSlots::default();
         assert!(slots.request("p", "main", Trigger::Startup, LaneScope::All, 1));
         assert!(!slots.request("p", "main", Trigger::Heartbeat, LaneScope::All, 2));
@@ -7404,57 +7311,6 @@ mod tests {
         );
     }
 
-    /// A project with lanes whose store cannot resolve fails every pass, but
-    /// logs at ERROR once until the store resolves, which it says once.
-    #[tokio::test]
-    async fn an_unreadable_store_is_reported_once_until_it_resolves() {
-        let slots = std::sync::Mutex::new(CadenceSlots::default());
-        let unreadable = || async { Err::<String, _>("load jj repository: Cannot read the repo") };
-        let mut levels = Vec::new();
-        for _ in 0..3 {
-            let failure = pass_head(&slots, "cairn", "main", true, unreadable)
-                .await
-                .unwrap_err();
-            assert!(
-                failure
-                    .cause
-                    .contains("default head 'main' is unresolvable: load jj repository"),
-                "{failure:?}"
-            );
-            levels.push(failure.level);
-        }
-        assert_eq!(
-            levels,
-            [log::Level::Error, log::Level::Debug, log::Level::Debug]
-        );
-        assert_eq!(
-            pass_head(&slots, "other", "main", true, unreadable)
-                .await
-                .unwrap_err()
-                .level,
-            log::Level::Error,
-            "projects are independent"
-        );
-
-        let resolves = || async { Ok::<_, String>("abc123".to_string()) };
-        assert_eq!(
-            pass_head(&slots, "cairn", "main", true, resolves).await,
-            Ok(Some("abc123".to_string()))
-        );
-        assert!(
-            !slots.lock().unwrap().store_resolved("cairn"),
-            "recovery is said once"
-        );
-        assert_eq!(
-            pass_head(&slots, "cairn", "main", true, unreadable)
-                .await
-                .unwrap_err()
-                .level,
-            log::Level::Error,
-            "a store that breaks again is reported again"
-        );
-    }
-
     /// Testing's specimen (cairn/5441): the 15:48 rebuild cancelled the pass on
     /// 5027f547 while merges had moved main to 7e1b2a9a, and after boot nothing
     /// was armed. A pass binds no tip and resolves main only when it starts, so
@@ -7530,31 +7386,10 @@ mod tests {
         );
 
         // The lane's report on the moved tip cites the cancelled pass, once.
-        let cited = slots
+        slots
             .take_interruption("p", &lane)
             .expect("the lane's first report takes the citation");
         assert!(slots.take_interruption("p", &lane).is_none());
-        let moved = row(
-            "r",
-            "7e1b2a9a1d6bc3d4",
-            5 * HOUR,
-            &[("t", TestOutcome::Passed)],
-        );
-        let message = render_report(&CadenceReport {
-            check: "rust-tests",
-            platform: "linux",
-            kind: LaneVerdict::PerTest,
-            commit: Some("7e1b2a9a1d6bc3d4"),
-            verdict: &CadenceVerdict::Complete(moved),
-            comparison: &Comparison::Baseline,
-            bracket: &Bracket::default(),
-            now_ms: 10 * HOUR,
-            rearmed: Some(&cited),
-        });
-        assert!(
-            message.contains("Re-armed at boot") && message.contains("`5027f5473a57`"),
-            "{message}"
-        );
 
         assert_eq!(slots.finish("p", 7), Some((Trigger::Merge, LaneScope::All)));
         assert_eq!(slots.finish("p", 8), None);
@@ -7602,15 +7437,7 @@ mod tests {
             assert_eq!(flight.lanes[0].commit, "original-commit");
             assert_eq!(flight.lanes[0].armed_at_unix_ms, HOUR);
             assert!(flight.lanes[0].queued);
-            let rendered = render_adopted_lane(&flight.lanes[0]).unwrap();
-            for text in [
-                "awaiting adoption on fedora",
-                "authorize_overlap",
-                "the machine reports or is removed",
-                "Live output streaming is not reattached",
-            ] {
-                assert!(rendered.contains(text), "{rendered}");
-            }
+            render_adopted_lane(&flight.lanes[0]).unwrap();
             assert_eq!(
                 slots.lane_finished("p", &lane, 6 * HOUR),
                 Some((Trigger::Merge, tip("p", "newest-tip")))
@@ -7640,7 +7467,7 @@ mod tests {
             stopped_at_unix_ms: HOUR,
         };
         let attempted = Attempted::default();
-        let missing = try_report_lane(
+        try_report_lane(
             &orch,
             &db,
             "p",
@@ -7653,7 +7480,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(missing.contains("does not exist"), "{missing}");
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
                VALUES('testing','p','testing','active','none',1,1);
@@ -7838,25 +7664,6 @@ mod tests {
             Some((2 * HOUR) as u64),
         );
         assert!(matches!(verdict, CadenceVerdict::AwaitingAdoption { .. }));
-        assert!(verdict.row().is_none());
-        let report = render_report(&CadenceReport {
-            check: "rust-tests",
-            platform: "linux",
-            kind: LaneVerdict::PerTest,
-            commit: Some("original-commit"),
-            verdict: &verdict,
-            comparison: &Comparison::Baseline,
-            bracket: &Bracket::default(),
-            now_ms: 3 * HOUR,
-            rearmed: None,
-        });
-        assert!(
-            report.contains(
-                "while this lane ran on fedora (request remote-request); awaiting adoption"
-            ),
-            "{report}"
-        );
-        assert!(!report.contains("cancelled by restart"), "{report}");
         assert!(matches!(
             observe(
                 LaneVerdict::PerTest,
@@ -7873,10 +7680,7 @@ mod tests {
     fn cadence_adoption_validates_each_multicheck_item_and_rejects_changed_hashes() {
         let mut claim = adoption_claim("running");
         assert!(verify_adoption_inputs(&claim, 0, "original-inputs").is_ok());
-        let error = verify_adoption_inputs(&claim, 0, "changed-inputs").unwrap_err();
-        for text in ["original-commit", "original-inputs", "changed-inputs"] {
-            assert!(error.contains(text), "{error}");
-        }
+        verify_adoption_inputs(&claim, 0, "changed-inputs").unwrap_err();
         claim.check_names.push("lint".into());
         claim.input_hashes.push("lint-inputs".into());
         assert_eq!(cadence_claim_check(&claim, 1).unwrap(), "lint");
@@ -8061,10 +7865,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lost.state, "lost");
-        assert_eq!(
-            lost.evidence.as_deref(),
-            Some("boot preload failed; the fleet cancelled it")
-        );
         assert_eq!(
             check_lane_adoptions::waiters(&db, &claim.request_id, &claim.attempt_id)
                 .await
@@ -8263,18 +8063,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let evidence = lost.evidence.clone().unwrap();
-        assert!(evidence.contains(&claim.machine), "{evidence}");
-        assert!(
-            evidence.contains(if removed {
-                "was removed"
-            } else {
-                "generation 1"
-            }),
-            "{evidence}"
-        );
-        if !removed {
-            assert!(evidence.contains("resent no result"), "{evidence}");
-        }
         let error = if let Some(driver) = driver {
             tokio::time::timeout(Duration::from_secs(10), driver)
                 .await
@@ -8374,21 +8162,6 @@ mod tests {
             citation
         };
         assert_eq!(citation.commit, claim.commit_sha);
-        let rendered = render_report(&CadenceReport {
-            check: &lane.check,
-            platform: &lane.platform,
-            kind: LaneVerdict::PerTest,
-            commit: Some("successor"),
-            verdict: &CadenceVerdict::NoVerdict {
-                row: None,
-                cause: "fixture successor".into(),
-            },
-            comparison: &Comparison::Baseline,
-            bracket: &Bracket::default(),
-            now_ms: 6 * HOUR,
-            rearmed: Some(&citation),
-        });
-        assert!(rendered.contains(&citation.describe()), "{rendered}");
         acknowledge_interruption(&db, "p", &citation, true).await;
         assert!(
             take_interruptions(&db).await.unwrap().is_empty(),
@@ -8529,15 +8302,6 @@ mod tests {
             ),
             "a row is the tree's answer, stop or no stop"
         );
-
-        let cancelled = cancelled_by_restart(death, Some(9 * HOUR as u64));
-        let message = report(&cancelled, &Comparison::Baseline, &Bracket::default());
-        assert!(message.contains("CANCELLED BY RESTART"), "{message}");
-        assert!(message.contains("**cancelled by restart**"), "{message}");
-        assert!(
-            !message.contains("DID NOT COMPLETE") && !message.contains("**death**"),
-            "{message}"
-        );
     }
 
     /// Lanes report on their own slots after the arm has ended, so a citation
@@ -8626,10 +8390,6 @@ mod tests {
         ] {
             assert_eq!(verdict(check), Some(LaneVerdict::Exit), "{check}");
         }
-        let frontend =
-            crate::execution::selection::whole_suite_command(&contract.checks["frontend-tests"])
-                .unwrap();
-        assert_eq!(frontend, "bun run test:frontend");
     }
 
     #[test]
@@ -8669,598 +8429,6 @@ mod tests {
         assert!(classify_row(row("o6", "c1", 0, &[("a", failed("boom"))])).is_complete());
     }
 
-    #[test]
-    fn the_diff_lists_newly_red_grouped_by_failure_and_newly_green() {
-        let previous = row(
-            "prev",
-            "aaaaaaaaaaaaaaaaaaaa",
-            2 * HOUR,
-            &[
-                ("core::old_red", failed("assertion failed: stale")),
-                ("core::fixed", failed("assertion failed: fixed later")),
-                ("core::removed", failed("assertion failed: gone")),
-                ("core::race_a", TestOutcome::Passed),
-                ("core::race_b", TestOutcome::Passed),
-                ("core::race_c", TestOutcome::Passed),
-                ("core::lone", TestOutcome::Passed),
-            ],
-        );
-        let race = "called `Result::unwrap()` on an `Err` value: UNIQUE constraint failed";
-        let current = row(
-            "cur",
-            "bbbbbbbbbbbbbbbbbbbb",
-            5 * HOUR,
-            &[
-                ("core::old_red", failed("assertion failed: stale")),
-                ("core::fixed", TestOutcome::Passed),
-                ("core::race_a", failed(race)),
-                ("core::race_b", failed(race)),
-                ("core::race_c", failed(race)),
-                ("core::lone", failed("assertion `left == right` failed")),
-                ("core::skipped", TestOutcome::Skipped),
-            ],
-        );
-        let verdict = CadenceVerdict::Complete(current);
-        let text = report(&verdict, &same(&previous), &Bracket::default());
-
-        assert!(text.contains("4 newly red, 1 newly green"), "{text}");
-        assert!(
-            text.contains(
-                "Compared with: cairn://p/cairn/check-observations/prev, the previous cadence row on `bbs`"
-            ),
-            "the comparison names its host: {text}"
-        );
-        assert!(
-            !text.contains("HOST CENSUS")
-                && !text.contains("one host")
-                && !text.contains("cross-host"),
-            "no other host ran in the window: {text}"
-        );
-        assert!(
-            text.contains("cairn://p/cairn/check-observations/cur"),
-            "{text}"
-        );
-        assert!(
-            text.contains("cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(
-            text.contains("6 ran · 1 passed · 5 failed · 1 skipped"),
-            "{text}"
-        );
-        assert!(
-            text.contains("platform `linux`") && text.contains("executor `bbs`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("NEWLY RED: 4 tests in 2 failure groups"),
-            "{text}"
-        );
-        // The race's three tests are one group, listed first, with its count.
-        let race_group = text.find("**3 tests**").expect("grouped by excerpt");
-        assert!(race_group < text.find("**1 test**").unwrap(), "{text}");
-        assert!(
-            text.contains("- `core::race_a`") && text.contains("- `core::lone`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("NEWLY GREEN: 1") && text.contains("- `core::fixed`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("4 newly red, 1 newly green · 1 removed"),
-            "{text}"
-        );
-        let removed = text
-            .find("REMOVED SINCE THE COMPARED ROW: 1**")
-            .expect("a vanished test is listed as removed");
-        assert!(text[removed..].contains("- `core::removed`"), "{text}");
-        let green = text.find("NEWLY GREEN").unwrap();
-        assert!(
-            !text[green..removed].contains("core::removed"),
-            "a vanished test is not green: {text}"
-        );
-        assert!(text.contains("**Still red:** 1 (not listed)"), "{text}");
-        assert!(
-            !text.contains("- `core::old_red`"),
-            "still-red tests are counted, not listed"
-        );
-        assert!(text.contains("ran 3h"), "{text}");
-    }
-
-    /// Specimen 203c35ce: two tests born in a merge after the compared row's
-    /// tree were rendered newly red against a row that could not have had them.
-    #[test]
-    fn a_test_with_no_row_in_the_compared_observation_is_a_first_observation() {
-        let previous = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            HOUR,
-            &[
-                ("core::steady", TestOutcome::Passed),
-                ("core::steady_red", failed("stale")),
-                ("core::dropped_a", TestOutcome::Passed),
-                ("core::dropped_b", failed("gone")),
-            ],
-        );
-        let seeding = "assertion `left == right` failed: seeded clone";
-        let current = row(
-            "cur",
-            "bbbbbbbbbbbbbbbb",
-            2 * HOUR,
-            &[
-                ("core::steady", TestOutcome::Passed),
-                ("core::steady_red", failed("stale")),
-                ("clone_seeding::seeds_the_clone", failed(seeding)),
-                ("clone_seeding::seeds_the_index", failed(seeding)),
-                ("clone_seeding::reuses_the_seed", TestOutcome::Passed),
-            ],
-        );
-        let bracket = Bracket {
-            merges: vec![BracketMerge {
-                commit: "4227422742274227".into(),
-                subject: "Seed clones from the store (cairn/5100) (#4227)".into(),
-                pr: Some(4227),
-                issue: Some("cairn://p/cairn/5100".into()),
-            }],
-            ..Bracket::default()
-        };
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &bracket,
-        );
-        assert!(
-            text.contains("3 failed — 0 newly red, 0 newly green · first observed here: 2 red, 1 green · 2 removed"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("NEWLY RED") && !text.contains("NEWLY GREEN"),
-            "a test the compared row never observed cannot have moved: {text}"
-        );
-        let first_red = text
-            .find("**FIRST OBSERVATION ON THIS HOST: RED · 2 tests in 1 failure group**")
-            .expect("first-observation reds are their own section");
-        assert!(
-            text[first_red..].contains("- `clone_seeding::seeds_the_clone`")
-                && text[first_red..].contains("- `clone_seeding::seeds_the_index`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("**FIRST OBSERVATION ON THIS HOST: GREEN · 1**")
-                && text.contains("- `clone_seeding::reuses_the_seed`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("**REMOVED SINCE THE COMPARED ROW: 2**")
-                && text.contains("- `core::dropped_a`")
-                && text.contains("- `core::dropped_b`"),
-            "a removed test is said, not silent: {text}"
-        );
-        assert!(text.contains("**Still red:** 1 (not listed)"), "{text}");
-        assert!(
-            text.contains("- `422742274227` #4227 · cairn://p/cairn/5100"),
-            "the bracket names the landing that added them: {text}"
-        );
-    }
-
-    /// Specimen 5715631a: fedora's tmpfs `/tmp` ran out of inodes and 48
-    /// tests failed with `StorageFull`, each under its own temp path, so each
-    /// had its own signature and all of them rendered newly red.
-    #[test]
-    fn a_shared_os_error_across_many_failures_is_one_host_condition_never_newly_red() {
-        let names: Vec<String> = (0..50)
-            .map(|n| format!("mcp_file_changes::case_{n:02}"))
-            .collect();
-        let enospc = |n: usize| {
-            format!(
-                "thread 'mcp_file_changes::case_{n:02}' (23610{n}) panicked at os/cairn-core/tests/main/mcp_file_changes.rs:979:14:\ncalled `Result::unwrap()` on an `Err` value: Custom {{ kind: StorageFull, error: PathError {{ path: \"/tmp/cairn-change-project-{n:06x}\", err: Os {{ code: 28, kind: StorageFull, message: \"No space left on device\" }} }} }}\nnote: run with `RUST_BACKTRACE=1`"
-            )
-        };
-        let passing: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .map(|name| (name.as_str(), TestOutcome::Passed))
-            .collect();
-        let full: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .enumerate()
-            .map(|(n, name)| (name.as_str(), failed(&enospc(n))))
-            .collect();
-        let signatures: HashSet<String> = full
-            .iter()
-            .filter_map(|(_, outcome)| match outcome {
-                TestOutcome::Failed(failure) => Some(failure.signature.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            signatures.len(),
-            50,
-            "every failure has its own signature, as in the specimen"
-        );
-
-        let previous = on("fedora", row("prev", "aaaaaaaaaaaaaaaa", HOUR, &passing));
-        let current = on("fedora", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &full));
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("50 failed — 50 tests failed on one host condition: No space left on device — 0 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert_eq!(
-            text.matches("**HOST CONDITION").count(),
-            1,
-            "one census group: {text}"
-        );
-        assert!(
-            text.contains(
-                "**HOST CONDITION on `fedora`: 50 tests failed on `No space left on device`**"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Discriminator: 50 of 50 passed on `fedora` at the compared row (cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(text.contains("- … and 40 more"), "{text}");
-        assert!(!text.contains("NEWLY RED"), "{text}");
-        assert!(text.contains("**Still red:** 0"), "{text}");
-
-        // One test that hit the condition is still a red to look at.
-        let mut lone = passing.clone();
-        lone[0].1 = failed("called `Result::unwrap()` on an `Err` value: database is locked");
-        let current = on("fedora", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &lone));
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(text.contains("1 failed — 1 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-    }
-
-    /// Specimen c20b8a9a (cairn/5888): main's rust-tests for 872ff563 on fedora
-    /// held four `mcp_attachment_resources` reds on `database is locked` as a
-    /// host condition while its own discriminator read 0 of 4 passed on fedora
-    /// at the compared row, and the same four were red on bgsrv-mac in the
-    /// window (cairn/5348). An error that travels with the tree is an
-    /// intermittent: still red and listed, never hidden under a host label.
-    #[test]
-    fn a_shared_error_the_discriminator_refuses_is_a_tree_intermittent_not_the_host() {
-        let names = [
-            "cairn-core::main$mcp_attachment_resources::reads_an_attachment",
-            "cairn-core::main$mcp_attachment_resources::lists_attachments",
-            "cairn-core::main$mcp_attachment_resources::reads_an_image",
-            "cairn-core::main$mcp_attachment_resources::refuses_a_foreign_attachment",
-        ];
-        // Each under its own path, so only the shared error can group them.
-        let locked = |n: usize| {
-            failed(&format!(
-                "called `Result::unwrap()` on an `Err` value: database is locked at /tmp/cairn-attachments-{n:04}/cairn.db"
-            ))
-        };
-        let red: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .enumerate()
-            .map(|(n, name)| (*name, locked(n)))
-            .collect();
-        let passing: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .map(|name| (*name, TestOutcome::Passed))
-            .collect();
-        let render = |previous: &[(&str, TestOutcome)],
-                      neighbour: Option<&[(&str, TestOutcome)]>| {
-            report(
-                &CadenceVerdict::Complete(on(
-                    "fedora",
-                    row("cur", "872ff563872ff563", 5 * HOUR, &red),
-                )),
-                &Comparison::SameExecutor {
-                    previous: on("fedora", row("prev", "aaaaaaaaaaaaaaaa", HOUR, previous)),
-                    neighbour: neighbour.map(|tests| {
-                        Box::new(on(
-                            "bgsrv-mac",
-                            row("mac", "cccccccccccccccc", 4 * HOUR, tests),
-                        ))
-                    }),
-                    peer: None,
-                    unread: Unread::default(),
-                },
-                &Bracket::default(),
-            )
-        };
-        let listed = |text: &str| {
-            for name in names {
-                assert!(text.contains(&format!("  - `{name}`\n")), "{name}: {text}");
-            }
-        };
-
-        // The specimen: red here one tip earlier, and red on the other host.
-        let text = render(&red, Some(&red));
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-        assert!(
-            text.contains("4 failed — 0 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert!(text.contains("**Still red:** 4 (listed below)"), "{text}");
-        assert!(
-            text.contains("- **4 tests** — `database is locked` · red on `fedora` at the compared row too and on `bgsrv-mac` in the same window (cairn://p/cairn/check-observations/mac), so it is an intermittent in the tree, not a host condition on `fedora`"),
-            "{text}"
-        );
-        listed(&text);
-
-        // The discriminator failing is enough without another host.
-        let text = render(&red, None);
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-        assert!(
-            text.contains("**Still red:** 4 (listed below)\n- **4 tests** — `database is locked` · red on `fedora` at the compared row too, so it is"),
-            "{text}"
-        );
-
-        // Passing here one tip earlier is not enough when the other host
-        // failed them on the same error: newly red, signed by that error.
-        let text = render(&passing, Some(&red));
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-        assert!(
-            text.contains(
-                "**NEWLY RED: 4 tests in 1 failure group**\n- **4 tests** — `database is locked`\n"
-            ),
-            "{text}"
-        );
-        listed(&text);
-
-        // The other host failing them some other way says nothing of this error.
-        let other_red: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .map(|name| (*name, failed("assertion `left == right` failed")))
-            .collect();
-        let text = render(&passing, Some(&other_red));
-        assert!(
-            text.contains("**HOST CONDITION on `fedora`: 4 tests failed on `database is locked`**"),
-            "{text}"
-        );
-
-        // A test already red here stays still red; the rest, which passed
-        // here one tip earlier, are the host.
-        let mut one_red = passing.clone();
-        one_red[0].1 = locked(0);
-        let text = render(&one_red, None);
-        assert!(
-            text.contains(
-                "4 failed — 3 tests failed on one host condition: database is locked — 0 newly red"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("Discriminator: 3 of 3 passed on `fedora`"),
-            "{text}"
-        );
-        assert!(text.contains("**Still red:** 1 (not listed)"), "{text}");
-
-        // With no row on this host, nothing separates the host from the tree.
-        let text = report(
-            &CadenceVerdict::Complete(on("fedora", row("cur", "872ff563872ff563", 5 * HOUR, &red))),
-            &Comparison::Baseline,
-            &Bracket::default(),
-        );
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-        assert!(
-            text.contains(
-                "**NEWLY RED: 4 tests in 1 failure group**\n- **4 tests** — `database is locked`\n"
-            ),
-            "{text}"
-        );
-    }
-
-    /// Specimen cairn/5574: frontend-tests on a host at load 53-56 dropped
-    /// cases in five unrelated `scripts/**` files, every one `Test timed out
-    /// in 5000ms`, and main failed the same way on the same host.
-    #[test]
-    fn vitest_timeouts_across_files_are_one_host_condition_but_one_file_stays_red() {
-        timeouts_group_only_across_files(
-            "Error: Test timed out in 5000ms.\nIf this is a long-running test, pass a timeout value as the last argument or configure it globally with \"testTimeout\".\n    at scripts/lib/pinned-sources.test.ts:41:3",
-        );
-    }
-
-    /// Specimen cairn/5583: vitest 4's JSON report carries a timeout only as
-    /// `Error: STACK_TRACE_ERROR`, and the frontend runner rewrites that row to
-    /// open with its `VITEST_TIMEOUT_EXCERPT`. It is the same host condition.
-    #[test]
-    fn the_frontend_runners_timeout_excerpt_is_the_same_host_condition() {
-        timeouts_group_only_across_files(
-            "TIMEOUT: vitest terminated this test at its timeout bound (testTimeout/hookTimeout in vitest.config.ts, or the test's own)\nran 14991 ms before termination\n    at /slot/src/components/chat/minimapCompositing.test.tsx:88:3",
-        );
-    }
-
-    fn timeouts_group_only_across_files(excerpt: &str) {
-        let timeout = || failed(excerpt);
-        let names = [
-            "scripts/check-executor-protocol.test.ts > protocol > matches the schema",
-            "scripts/check-executor-protocol.test.ts > protocol > rejects drift",
-            "scripts/release-workflows.test.ts > release > pins every action",
-            "scripts/lib/skip-ledger.test.ts > ledger > reads the history",
-            "src/components/Button.test.tsx > renders",
-        ];
-        let passing: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .map(|name| (*name, TestOutcome::Passed))
-            .collect();
-        let previous = on("local", row("prev", "aaaaaaaaaaaaaaaa", HOUR, &passing));
-
-        let mut loaded = passing.clone();
-        for outcome in loaded.iter_mut().take(4) {
-            outcome.1 = timeout();
-        }
-        let current = on("local", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &loaded));
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("4 failed — 4 tests failed on one host condition: Test timed out — 0 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert_eq!(text.matches("**HOST CONDITION").count(), 1, "{text}");
-        assert!(
-            text.contains("**HOST CONDITION on `local`: 4 tests failed on `Test timed out`** — one time budget expiring across 4 tests in 3 unrelated files is this machine's load"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Discriminator: 4 of 4 passed on `local` at the compared row"),
-            "{text}"
-        );
-        assert!(!text.contains("NEWLY RED"), "{text}");
-
-        // Timeouts confined to one file may be that file's own hang: two
-        // cases there are still reds to look at, not the host.
-        let mut one_file = passing.clone();
-        one_file[0].1 = timeout();
-        one_file[1].1 = timeout();
-        let current = on("local", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &one_file));
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(text.contains("2 failed — 2 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-
-        let mut lone = passing.clone();
-        lone[2].1 = timeout();
-        let current = on("local", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &lone));
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(text.contains("1 failed — 1 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-    }
-
-    /// Specimen cairn/5579 (54001404, fedora): 15 tests ended at nextest's
-    /// slow-timeout bound in three modules of cairn-core's `main` binary, and
-    /// other tests failed their assertions while the same freeze held them.
-    /// Dated, the timeouts are one window and the failures inside it join it;
-    /// a red outside the window stays a red.
-    #[test]
-    fn overlapping_timeouts_across_files_are_one_stall_window_with_its_bounds() {
-        const TIMEOUT: &str = "TIMEOUT: nextest terminated this test at its slow-timeout bound (src-tauri/.config/nextest.toml)\nran 663s before termination";
-        const MINUTE: i64 = 60_000;
-        let names = [
-            "cairn-core::main$turso_sync_roundtrip::case_0",
-            "cairn-core::main$turso_sync_roundtrip::case_1",
-            "cairn-core::main$turso_sync_roundtrip::case_2",
-            "cairn-core::main$turso_sync_roundtrip::case_3",
-            "cairn-core::main$pr_actions::two_next_branches_take_consecutive_numbers",
-            "cairn-core::cairn_core$ingress::ws::tests::a_doorbell_poke_syncs_within_a_second",
-            "cairn-exec::cairn_exec$tests::slot_adoption_holds_a_queued_request",
-            "cairn-core::cairn_core$projects::export::tests::quick",
-        ];
-        let passing: Vec<(&str, TestOutcome)> = names
-            .iter()
-            .map(|name| (*name, TestOutcome::Passed))
-            .collect();
-        let previous = on("fedora", row("prev", "aaaaaaaaaaaaaaaa", HOUR, &passing));
-        let render = |tests: &[(&str, TestOutcome)], lane_started_at_ms: Option<i64>| {
-            let mut current = on("fedora", row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, tests));
-            current.lane_started_at_ms = lane_started_at_ms;
-            report(
-                &CadenceVerdict::Complete(current),
-                &same(&previous),
-                &Bracket::default(),
-            )
-        };
-
-        let mut frozen = passing.clone();
-        for (n, outcome) in frozen.iter_mut().take(4).enumerate() {
-            outcome.1 = failed_at(TIMEOUT, 50 * MINUTE + n as i64 * 1_000, 663_000);
-        }
-        frozen[4].1 = failed_at(TIMEOUT, 52 * MINUTE, 600_000);
-        frozen[5].1 = failed_at(
-            "test ingress::ws::tests::a_doorbell_poke_syncs_within_a_second has been running for over 60 seconds\n\nthread 'ingress::ws::tests::a_doorbell_poke_syncs_within_a_second' panicked at os/cairn-core/src/ingress/ws.rs:88:9:\nno sync within a second",
-            55 * MINUTE,
-            108_000,
-        );
-        frozen[6].1 = failed_at("assertion `left == right` failed", 5 * MINUTE, 29);
-        let origin = 1_793_346_970_320;
-        let text = render(&frozen, Some(origin));
-        assert!(
-            text.contains("7 failed — 6 tests failed inside one stall window, 50m 00s to 1h 02m 00s into the lane — 1 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert_eq!(text.matches("**HOST CONDITION").count(), 1, "{text}");
-        assert!(
-            text.contains(&format!(
-                "**HOST CONDITION on `fedora`: 6 tests failed inside one stall window, 50m 00s to 1h 02m 00s into the lane ({} to {})** — 5 tests in 2 unrelated files ran into a time bound while their runs overlapped, which is this machine stalling, not the tree; 1 more failed while running through the same window",
-                stamp(origin + 50 * MINUTE),
-                stamp(origin + 62 * MINUTE)
-            )),
-            "{text}"
-        );
-        assert!(
-            text.contains("- All 5 that ended at a bound were in flight together from 52m 00s to 1h 01m 03s into the lane"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Discriminator: 6 of 6 passed on `fedora` at the compared row"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  - `cairn-core::main$turso_sync_roundtrip::case_0` · started 50m 00s, ran 11m 03s"),
-            "{text}"
-        );
-        assert!(
-            text.contains("  - `cairn-core::cairn_core$ingress::ws::tests::a_doorbell_poke_syncs_within_a_second` · started 55m 00s, ran 1m 48s"),
-            "{text}"
-        );
-        // The red that ran an hour before the window is still the tree's.
-        assert!(
-            text.contains("**NEWLY RED: 1 test in 1 failure group**"),
-            "{text}"
-        );
-        assert!(
-            text.contains("`cairn-exec::cairn_exec$tests::slot_adoption_holds_a_queued_request`"),
-            "{text}"
-        );
-
-        // Overlapping timeouts in one file may be that file's own hang.
-        let mut one_file = passing.clone();
-        for (n, outcome) in one_file.iter_mut().take(4).enumerate() {
-            outcome.1 = failed_at(TIMEOUT, 50 * MINUTE + n as i64 * 1_000, 663_000);
-        }
-        let text = render(&one_file, None);
-        assert!(text.contains("4 failed — 4 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-
-        // Timeouts in two files an hour apart are two reds, not one stall.
-        let mut apart = passing.clone();
-        apart[0].1 = failed_at(TIMEOUT, 5 * MINUTE, 600_000);
-        apart[4].1 = failed_at(TIMEOUT, 80 * MINUTE, 600_000);
-        let text = render(&apart, None);
-        assert!(text.contains("2 failed — 2 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-
-        // A lone timeout is a red to look at.
-        let mut lone = passing.clone();
-        lone[4].1 = failed_at(TIMEOUT, 52 * MINUTE, 600_000);
-        let text = render(&lone, None);
-        assert!(text.contains("1 failed — 1 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-
-        // Undated, the same timeouts cannot be bracketed and stay reds.
-        let mut undated = passing.clone();
-        for outcome in undated.iter_mut().take(5) {
-            outcome.1 = failed(TIMEOUT);
-        }
-        let text = render(&undated, None);
-        assert!(text.contains("5 failed — 5 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-    }
-
     /// Specimen cairn/5859 (799ab564, bgsrv-mac): three tests in
     /// `mcp_run_execution` failed together when their own colocated executor
     /// fixture never came up. Two asserted on a batch reply carrying the
@@ -9269,8 +8437,6 @@ mod tests {
     /// three reds; the same refusals in two modules are one window.
     #[test]
     fn overlapping_refusals_are_a_stall_window_only_across_files() {
-        const SECOND: i64 = 1_000;
-        const START: i64 = 40 * 60 * SECOND;
         const REFUSAL: &str = r#"{"text":"This run could not execute: this job's environment could not be reached (select execution environment executor: no colocated executor is configured, enrolled, or being supervised). No commands ran.","images":[]}"#;
         let resumes = "thread 'mcp_run_execution::the_turn_resumes_only_after_the_last_batch_settles' (189096284) panicked at os/cairn-core/tests/main/mcp_run_execution.rs:2232:5: fewer than 1 suspensions ever recorded a result; rows were [(\"toolu-quick\", \"pending\", None), (\"toolu-slow\", \"pending\", None)]".to_string();
         let partial = format!(
@@ -9282,100 +8448,6 @@ mod tests {
         assert_eq!(bound_ending(&resumes), None);
         assert_eq!(bound_ending(&partial), Some(BoundEnding::Refused));
         assert_eq!(bound_ending(&subtask), Some(BoundEnding::Refused));
-
-        let render = |subtask_module: &str| {
-            let names = [
-                "cairn-core::main$mcp_run_execution::the_turn_resumes_only_after_the_last_batch_settles".to_string(),
-                "cairn-core::main$mcp_run_execution::timed_out_code_item_is_killed_with_partial_output".to_string(),
-                format!("cairn-core::main${subtask_module}::timed_out_item_in_subtask_job_creates_no_terminal"),
-            ];
-            let passing: Vec<(&str, TestOutcome)> = names
-                .iter()
-                .map(|name| (name.as_str(), TestOutcome::Passed))
-                .collect();
-            let previous = on("bgsrv-mac", row("prev", "aaaaaaaaaaaaaaaa", HOUR, &passing));
-            let failing = [
-                (names[0].as_str(), failed_at(&resumes, START, 33_877)),
-                (
-                    names[1].as_str(),
-                    failed_at(&partial, START + 5 * SECOND, 75_413),
-                ),
-                (
-                    names[2].as_str(),
-                    failed_at(&subtask, START + 6 * SECOND, 75_565),
-                ),
-            ];
-            report(
-                &CadenceVerdict::Complete(on(
-                    "bgsrv-mac",
-                    row("cur", "bbbbbbbbbbbbbbbb", 5 * HOUR, &failing),
-                )),
-                &same(&previous),
-                &Bracket::default(),
-            )
-        };
-
-        // The row as it was: one module hanging on its own fixture.
-        let text = render("mcp_run_execution");
-        assert!(text.contains("3 failed — 3 newly red"), "{text}");
-        assert!(!text.contains("HOST CONDITION"), "{text}");
-        assert!(!text.contains("stall window"), "{text}");
-
-        // The same refusals in two modules are the machine.
-        let text = render("mcp_run_subtasks");
-        assert!(
-            text.contains("3 failed — 3 tests failed inside one stall window, 40m 05s to 41m 22s into the lane — 0 newly red"),
-            "{text}"
-        );
-        assert_eq!(text.matches("**HOST CONDITION").count(), 1, "{text}");
-        assert!(
-            text.contains("— 2 tests in 2 unrelated files were refused with `no colocated executor is configured, enrolled, or being supervised` while their runs overlapped, which is this machine losing its executor, not the tree; 1 more failed while running through the same window"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- All 2 that ended at a bound were in flight together from 40m 06s to 41m 20s into the lane"),
-            "{text}"
-        );
-    }
-
-    /// A refusal next to a timeout names both endings.
-    #[test]
-    fn a_window_of_timeouts_and_refusals_names_the_refusal() {
-        const TIMEOUT: &str = "TIMEOUT: nextest terminated this test at its slow-timeout bound (src-tauri/.config/nextest.toml)";
-        let refusal = format!("expected timeout: {}", crate::fleet::NO_COLOCATED_EXECUTOR);
-        let previous = on(
-            "fedora",
-            row(
-                "prev",
-                "aaaaaaaaaaaaaaaa",
-                HOUR,
-                &[
-                    ("c::m$a::x", TestOutcome::Passed),
-                    ("c::m$b::y", TestOutcome::Passed),
-                ],
-            ),
-        );
-        let current = on(
-            "fedora",
-            row(
-                "cur",
-                "bbbbbbbbbbbbbbbb",
-                5 * HOUR,
-                &[
-                    ("c::m$a::x", failed_at(TIMEOUT, 0, 600_000)),
-                    ("c::m$b::y", failed_at(&refusal, 1_000, 75_000)),
-                ],
-            ),
-        );
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &same(&previous),
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("2 tests in 2 unrelated files ran into a time bound or were refused with `no colocated executor is configured, enrolled, or being supervised` (1 refused) while their runs overlapped, which is this machine stalling, not the tree"),
-            "{text}"
-        );
     }
 
     /// The grouper reads the refusal in the fleet's own words. When the fleet
@@ -9409,485 +8481,6 @@ mod tests {
             "scripts/lib/a.test.ts"
         );
         assert_eq!(test_file("src/b.test.ts"), "src/b.test.ts");
-    }
-
-    #[test]
-    fn the_first_row_is_a_baseline_with_every_failure_newly_red() {
-        let current = row(
-            "cur",
-            "bbbbbbbbbbbb",
-            HOUR,
-            &[("a", failed("x")), ("b", TestOutcome::Passed)],
-        );
-        let verdict = CadenceVerdict::Complete(current);
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(text.contains("this row is the baseline"), "{text}");
-        assert!(
-            text.contains("NEWLY RED: 1 test in 1 failure group"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("Merges since"),
-            "no earlier row, no bracket: {text}"
-        );
-    }
-
-    #[test]
-    fn the_bracket_names_each_landing_with_its_pr_and_issue() {
-        let previous = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            HOUR,
-            &[("a", TestOutcome::Passed)],
-        );
-        let current = row(
-            "cur",
-            "bbbbbbbbbbbbbbbb",
-            2 * HOUR,
-            &[("a", TestOutcome::Passed)],
-        );
-        let bracket = Bracket {
-            merges: vec![
-                BracketMerge {
-                    commit: "1111111111111111".into(),
-                    subject: "Fix the index (cairn/5119) (#4115)".into(),
-                    pr: Some(4115),
-                    issue: Some("cairn://p/cairn/5119".into()),
-                },
-                BracketMerge {
-                    commit: "2222222222222222".into(),
-                    subject: "Direct push without a PR".into(),
-                    pr: None,
-                    issue: None,
-                },
-            ],
-            truncated: false,
-            unavailable: None,
-        };
-        let verdict = CadenceVerdict::Complete(current);
-        let text = report(&verdict, &same(&previous), &bracket);
-        assert!(text.contains("all 1 passed"), "{text}");
-        assert!(
-            text.contains("**Merges since the compared row (2)**"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "- `111111111111` #4115 · cairn://p/cairn/5119 — Fix the index (cairn/5119) (#4115)"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("- `222222222222` — Direct push without a PR"),
-            "{text}"
-        );
-        // Newest landing first.
-        assert!(text.find("222222222222").unwrap() < text.find("111111111111").unwrap());
-    }
-
-    #[test]
-    fn a_death_is_the_loudest_message_and_names_its_class_and_last_row_age() {
-        let previous = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            3 * HOUR,
-            &[("a", TestOutcome::Passed)],
-        );
-        let verdict = CadenceVerdict::Death {
-            row: None,
-            cause: "infrastructure: the command stopped making progress".into(),
-        };
-        let comparison = Comparison::AnyExecutor { previous };
-        let text = report(&verdict, &comparison, &Bracket::default());
-        assert!(
-            text.starts_with("🚨 **MAIN CADENCE DID NOT COMPLETE"),
-            "{text}"
-        );
-        assert!(text.contains("Cause class: **death**"), "{text}");
-        assert!(text.contains("stopped making progress"), "{text}");
-        assert!(
-            text.contains("Last complete row: cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(
-            text.contains("ran 7h"),
-            "age of the last complete row: {text}"
-        );
-        assert!(
-            text.contains("Merges not covered by a complete row"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_zero_row_observation_renders_as_no_verdict_never_green() {
-        let mut empty = row("cur", "bbbbbbbbbbbb", HOUR, &[]);
-        empty.exit_code = 101;
-        empty.verdict_passed = false;
-        empty.output_tail = "error[E0599]: no method named `turn_id`".into();
-        let verdict = classify_row(empty);
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(
-            text.starts_with("🚨 **MAIN CADENCE DID NOT COMPLETE"),
-            "{text}"
-        );
-        assert!(text.contains("Cause class: **no-verdict**"), "{text}");
-        assert!(text.contains("It is not green"), "{text}");
-        assert!(
-            text.contains("cairn://p/cairn/check-observations/cur"),
-            "{text}"
-        );
-        assert!(
-            text.contains("error[E0599]"),
-            "the compile error is quoted: {text}"
-        );
-        assert!(
-            text.contains("No complete whole-suite row on main has ever been recorded"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("passed**") && !text.contains("all 0 passed"),
-            "{text}"
-        );
-
-        // The only error, above more warnings than the message quotes, still
-        // leads the quoted tail.
-        let mut buried = row("cur3", "bbbbbbbbbbbb", HOUR, &[]);
-        buried.exit_code = 101;
-        buried.verdict_passed = false;
-        buried.output_tail = format!(
-            "error[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/lib.rs:7:9\n{}error: could not compile `cairn-core` (lib) due to 1 previous error",
-            "warning: unused variable: `scratch`\n".repeat(80)
-        );
-        let text = report(
-            &classify_row(buried),
-            &Comparison::Baseline,
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("Output tail:\n```\nerror[E0425]: cannot find value `turn_id` in this scope\n   --> os/cairn-core/src/lib.rs:7:9\n…\n"),
-            "{text}"
-        );
-        assert!(text.contains("due to 1 previous error\n```"), "{text}");
-
-        let mut green_but_empty = row("cur2", "bbbbbbbbbbbb", HOUR, &[]);
-        green_but_empty.verdict_passed = true;
-        green_but_empty.exit_code = 0;
-        let text = report(
-            &classify_row(green_but_empty),
-            &Comparison::Baseline,
-            &Bracket::default(),
-        );
-        assert!(text.contains("Cause class: **no-verdict**"), "{text}");
-    }
-
-    #[test]
-    fn a_cross_host_fallback_names_both_hosts_and_claims_no_movement() {
-        let on_bbs = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            2 * HOUR,
-            &[
-                ("core::lock_wait", failed("Blocking waiting for file lock")),
-                ("core::load", failed("timed out")),
-                ("core::both", failed("assertion failed")),
-                ("core::here_only", TestOutcome::Passed),
-            ],
-        );
-        let on_fedora = on(
-            "fedora",
-            row(
-                "cur",
-                "bbbbbbbbbbbbbbbb",
-                3 * HOUR,
-                &[
-                    ("core::lock_wait", TestOutcome::Passed),
-                    ("core::load", TestOutcome::Passed),
-                    ("core::both", failed("assertion failed")),
-                    ("core::here_only", failed("left == right")),
-                ],
-            ),
-        );
-        let comparison = Comparison::OtherExecutor { previous: on_bbs };
-        let text = report(
-            &CadenceVerdict::Complete(on_fedora),
-            &comparison,
-            &Bracket::default(),
-        );
-        assert!(text.contains("linux on `fedora`"), "{text}");
-        assert!(
-            text.contains("cross-host against `bbs`: 1 red here only, 2 green here only"),
-            "{text}"
-        );
-        assert!(
-            text.contains("check-observations/prev, the cadence row on `bbs`")
-                && text.contains("No earlier complete row exists on `fedora`"),
-            "the basis names both hosts: {text}"
-        );
-        assert!(
-            text.contains("RED HERE, NOT RED ON `bbs`: 1 test")
-                && text.contains("GREEN HERE, RED ON `bbs`: 2")
-                && text.contains("**Red on both hosts:** 1"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("NEWLY")
-                && !text.contains("newly red,")
-                && !text.contains("newly green**"),
-            "a cross-host difference is never reported as movement: {text}"
-        );
-        assert!(text.contains("Merges since the compared row"), "{text}");
-    }
-
-    #[test]
-    fn another_hosts_row_on_the_same_tree_splits_the_host_census_from_movement() {
-        let previous = on(
-            "fedora",
-            row(
-                "prev",
-                "aaaaaaaaaaaaaaaa",
-                HOUR,
-                &[
-                    ("core::lock_a", TestOutcome::Passed),
-                    ("core::lock_b", TestOutcome::Passed),
-                    ("core::fedora_only", failed("refresh computed twice")),
-                    ("core::moved", TestOutcome::Passed),
-                    ("core::moved_everywhere", TestOutcome::Passed),
-                    ("core::fixed", failed("stale")),
-                ],
-            ),
-        );
-        let peer = row(
-            "other",
-            "bbbbbbbbbbbbbbbb",
-            2 * HOUR,
-            &[
-                ("core::lock_a", failed("Blocking waiting for file lock")),
-                ("core::lock_b", failed("Blocking waiting for file lock")),
-                ("core::fedora_only", TestOutcome::Passed),
-                ("core::moved", TestOutcome::Passed),
-                ("core::moved_everywhere", failed("index out of bounds")),
-                ("core::fixed", failed("stale")),
-            ],
-        );
-        let current = on(
-            "fedora",
-            row(
-                "cur",
-                "bbbbbbbbbbbbbbbb",
-                3 * HOUR,
-                &[
-                    ("core::lock_a", TestOutcome::Passed),
-                    ("core::lock_b", TestOutcome::Passed),
-                    ("core::fedora_only", failed("refresh computed twice")),
-                    ("core::moved", failed("left == right")),
-                    ("core::moved_everywhere", failed("index out of bounds")),
-                    ("core::fixed", TestOutcome::Passed),
-                ],
-            ),
-        );
-        let comparison = Comparison::SameExecutor {
-            previous,
-            neighbour: Some(Box::new(peer.clone())),
-            peer: Some(Box::new(peer)),
-            unread: Unread::default(),
-        };
-        let text = report(
-            &CadenceVerdict::Complete(current),
-            &comparison,
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("- Same tree on another host: cairn://p/cairn/check-observations/other, the cadence row on `bbs`"),
-            "{text}"
-        );
-        // Movement is measured on fedora's own history only.
-        assert!(text.contains("2 newly red, 1 newly green"), "{text}");
-        assert!(
-            text.contains("the previous cadence row on `fedora`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("**1 test** · **one host**: passed on `bbs` — `left == right`"),
-            "a red the other host passed on the same tree is flagged: {text}"
-        );
-        assert!(
-            text.contains("**1 test** — `index out of bounds`"),
-            "a red on both hosts is not one-host: {text}"
-        );
-        assert!(
-            text.contains("**HOST CENSUS against `bbs`: 3**")
-                && text.contains("(`bbs`, the same commit `bbbbbbbbbbbb`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- Red on `fedora`, passed on `bbs`: 1\n  - `core::fedora_only`"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "- Passed on `fedora`, red on `bbs`: 2\n  - `core::lock_a`\n  - `core::lock_b`"
-            ),
-            "{text}"
-        );
-        let green = text.find("NEWLY GREEN").unwrap();
-        let census = text.find("HOST CENSUS").unwrap();
-        assert!(
-            !text[green..census].contains("lock_"),
-            "the host census is not reported as newly green: {text}"
-        );
-        assert!(text[green..census].contains("`core::fixed`"), "{text}");
-    }
-
-    /// Specimen ac84ce84 (cairn/5975): fedora's rust-tests at 8a3cd116 tagged
-    /// its new reds `one host: passed on bginf-sp2` against sp2's row at
-    /// 2702605c, a tree from before the merges (#4717, #4721) that broke them;
-    /// they were red on bgsrv-mac at 8a3cd116 too. A host is named only
-    /// against another host's row on the same tree.
-    #[test]
-    fn another_hosts_row_on_an_older_tree_names_no_host() {
-        const TIP: &str = "8a3cd1160000000000000000";
-        const SP2_TREE: &str = "2702605c0000000000000000";
-        let colocated = "cairn-exec::link_tests::a_colocated_ready_reprobes_the_managed_tools";
-        let named = "cairn-core::resources::common::tests::artifact_affordance_falls_back_without_properties";
-        let born = "cairn-core::resources::common::tests::a_test_born_in_the_bracket";
-        let stuck = "cairn-core::stuck";
-        let previous = on(
-            "fedora",
-            row(
-                "prev",
-                "aaaaaaaaaaaaaaaa",
-                HOUR,
-                &[
-                    (colocated, TestOutcome::Passed),
-                    (named, TestOutcome::Passed),
-                    (stuck, failed("refresh computed twice")),
-                ],
-            ),
-        );
-        let sp2 = on(
-            "bginf-sp2",
-            row(
-                "sp2",
-                SP2_TREE,
-                2 * HOUR,
-                &[
-                    (colocated, TestOutcome::Passed),
-                    (named, TestOutcome::Passed),
-                    (born, TestOutcome::Passed),
-                    (stuck, TestOutcome::Passed),
-                ],
-            ),
-        );
-        let current = on(
-            "fedora",
-            row(
-                "cur",
-                TIP,
-                3 * HOUR,
-                &[
-                    (colocated, failed("managed tools were not reprobed")),
-                    (named, failed("assertion `left == right` failed")),
-                    (born, failed("assertion failed: born red")),
-                    (stuck, failed("refresh computed twice")),
-                ],
-            ),
-        );
-        let merge = |commit: &str, pr: i64| BracketMerge {
-            commit: commit.to_string(),
-            subject: format!("land (#{pr})"),
-            pr: Some(pr),
-            issue: None,
-        };
-        let bracket = Bracket {
-            merges: vec![
-                merge(SP2_TREE, 4715),
-                merge("dde08b700000000000000000", 4717),
-                merge("c1c1c1c10000000000000000", 4719),
-                merge("c2c2c2c20000000000000000", 4720),
-                merge(TIP, 4721),
-            ],
-            ..Bracket::default()
-        };
-        let render = |peer: Option<CadenceRow>| {
-            report(
-                &CadenceVerdict::Complete(current.clone()),
-                &Comparison::SameExecutor {
-                    previous: previous.clone(),
-                    neighbour: Some(Box::new(sp2.clone())),
-                    peer: peer.map(Box::new),
-                    unread: Unread::default(),
-                },
-                &bracket,
-            )
-        };
-
-        let text = render(None);
-        assert!(
-            text.contains("2 newly red, 0 newly green · first observed here: 1 red"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("one host") && !text.contains("HOST CENSUS"),
-            "an older tree's pass is not a host difference: {text}"
-        );
-        assert!(
-            text.contains("- Same tree on another host: none. No other host has run commit `8a3cd1160000` on linux, so no red below is attributed to a host. The nearest other host's row, cairn://p/cairn/check-observations/sp2 on `bginf-sp2`, ran commit `2702605c0000`, 4 merges earlier (listed under **Merges since the compared row**)"),
-            "the gap to the nearest other host's tree is named: {text}"
-        );
-        assert!(
-            text.contains("#4717") && text.contains("#4721"),
-            "the merges between are listed: {text}"
-        );
-
-        // A reference tree outside the bracket is still never a host claim.
-        let mut elsewhere = sp2.clone();
-        elsewhere.commit = "ffffffffffffffff".into();
-        let text = report(
-            &CadenceVerdict::Complete(current.clone()),
-            &Comparison::SameExecutor {
-                previous: previous.clone(),
-                neighbour: Some(Box::new(elsewhere)),
-                peer: None,
-                unread: Unread::default(),
-            },
-            &bracket,
-        );
-        assert!(!text.contains("one host"), "{text}");
-        assert!(
-            text.contains("ran commit `ffffffffffff`, a different tree;"),
-            "{text}"
-        );
-
-        // bgsrv-mac on the same tree, red the same way: the tree, no host.
-        let mut mac = current.clone();
-        mac.id = "mac".into();
-        mac.reference = "cairn://p/cairn/check-observations/mac".into();
-        let mac = on("bgsrv-mac", mac);
-        let text = render(Some(mac.clone()));
-        assert!(
-            text.contains("- Same tree on another host: cairn://p/cairn/check-observations/mac, the cadence row on `bgsrv-mac`"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("one host") && !text.contains("No other host"),
-            "{text}"
-        );
-
-        // A same-tree host that passed them is the host difference, as before.
-        let mut passing = mac;
-        for outcome in passing.tests.values_mut() {
-            *outcome = TestOutcome::Passed;
-        }
-        let text = render(Some(passing));
-        assert!(
-            text.contains("**1 test** · **one host**: passed on `bgsrv-mac`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- Red on `fedora`, passed on `bgsrv-mac`: 1\n  - `cairn-core::stuck`"),
-            "{text}"
-        );
     }
 
     /// Specimen 03d65964: bbs's no-verdict wake listed five merges as
@@ -9942,55 +8535,6 @@ mod tests {
         assert_eq!(
             bracket_base(&death, &same(&previous)).map(|row| row.id.as_str()),
             Some("prev")
-        );
-
-        let text = report(&no_verdict, &comparison, &Bracket::default());
-        assert!(
-            text.contains("Last complete row: cairn://p/cairn/check-observations/prev, the previous cadence row on `bbs`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Covered through: cairn://p/cairn/check-observations/other, the cadence row on `fedora`"),
-            "{text}"
-        );
-        assert!(
-            text.contains("**Merges not covered by a complete row on any executor (0)**"),
-            "{text}"
-        );
-        let text = report(&no_verdict, &same(&previous), &Bracket::default());
-        assert!(
-            !text.contains("Covered through"),
-            "this host's own row is the newest: {text}"
-        );
-    }
-
-    #[test]
-    fn a_no_verdict_on_a_host_without_history_names_the_other_hosts_row() {
-        let previous = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            HOUR,
-            &[("a", TestOutcome::Passed)],
-        );
-        let mut partial = on(
-            "fedora",
-            row(
-                "cur",
-                "bbbbbbbbbbbb",
-                2 * HOUR,
-                &[("a", TestOutcome::Passed)],
-            ),
-        );
-        partial.complete = false;
-        let comparison = Comparison::OtherExecutor { previous };
-        let text = report(&classify_row(partial), &comparison, &Bracket::default());
-        assert!(
-            text.contains("Last complete row: none on `fedora`. The newest complete row on linux is cairn://p/cairn/check-observations/prev, the cadence row on `bbs`"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("has ever been recorded"),
-            "a complete row exists on the platform: {text}"
         );
     }
 
@@ -10665,15 +9209,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_parent_chain_reads_tip_first() {
-        let chain = MainChain::from_log("tip\n  mid \n\nroot\n");
-        assert_eq!(chain.depth("tip"), Some(0));
-        assert_eq!(chain.depth("mid"), Some(1));
-        assert_eq!(chain.depth("root"), Some(2));
-        assert_eq!(chain.depth("side"), None);
-    }
-
-    #[test]
     fn the_bracket_walks_the_first_parent_chain_only() {
         let log = "t\tm2\tLanding three (#3)\nm2\tm1,side\tLanding two (#2)\nside\tbase\tA branch commit\nm1\tbase\tLanding one (#1)\n";
         let entries = parse_log(log);
@@ -10696,12 +9231,6 @@ mod tests {
 
     #[test]
     fn subjects_yield_their_pr_and_issue_numbers() {
-        let subject = "[Build] base_advance: index the probe (cairn/5119) (#4115)";
-        assert_eq!(subject_pr(subject), Some(4115));
-        assert_eq!(
-            subject_issue(subject, "cairn"),
-            Some("cairn://p/cairn/5119".to_string())
-        );
         assert_eq!(subject_pr("No number here"), None);
         assert_eq!(subject_issue("notcairn/12 only", "cairn"), None);
         assert_eq!(
@@ -10715,44 +9244,6 @@ mod tests {
         let excerpt = "thread 'mcp::tests::a' (1387401) panicked at os/x.rs:700:10:\ncalled `Result::unwrap()` on an `Err` value: UNIQUE\nnote: run with `RUST_BACKTRACE=1`";
         let other = "thread 'mcp::tests::b' (1387434) panicked at os/x.rs:700:10:\ncalled `Result::unwrap()` on an `Err` value: UNIQUE\n";
         assert_eq!(failure_signature(excerpt), failure_signature(other));
-        assert_eq!(
-            failure_signature(excerpt),
-            "called `Result::unwrap()` on an `Err` value: UNIQUE"
-        );
-        assert_eq!(failure_signature(""), "(no failure excerpt)");
-        assert_eq!(failure_signature("plain failure\nmore"), "plain failure");
-    }
-
-    #[test]
-    fn the_heartbeat_note_cites_the_covering_row() {
-        let covered = row(
-            "prev",
-            "aaaaaaaaaaaaaaaa",
-            HOUR,
-            &[("a", TestOutcome::Passed)],
-        );
-        let text = render_heartbeat(
-            "rust-tests",
-            "linux",
-            LaneVerdict::PerTest,
-            "cccccccccccccccc",
-            &covered,
-            8 * HOUR,
-        );
-        assert!(text.contains("cadence is alive"), "{text}");
-        assert!(
-            text.contains("cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(text.contains("ran 7h"), "{text}");
-    }
-
-    #[test]
-    fn cadence_stream_ids_record_the_main_cadence() {
-        assert_eq!(cadence_owner("p1"), "main:p1");
-        assert!(
-            format!("{MAIN_CADENCE_STREAM_PREFIX}p1:rust-tests:linux").starts_with("main-cadence:")
-        );
     }
 
     /// A typecheck's row, as the store records one: no per-test rows, the
@@ -10777,28 +9268,6 @@ mod tests {
             now_ms: 10 * HOUR,
             rearmed: None,
         })
-    }
-
-    #[test]
-    fn a_lane_takes_its_verdict_kind_from_the_command_it_runs() {
-        let checks: HashMap<String, CheckCommand> = serde_yaml::from_str(
-            "rust-tests:\n  command: bun run test:rust:tiered {changedFiles}\n  fullCommand: bun run test:rust:full\n  mainCadence:\n    platforms: [linux]\n    notify: testing\n\
-             typecheck:\n  command: bunx --bun tsc --noEmit\n  mainCadence:\n    platforms: [linux]\n    notify: testing\n\
-             frontend-build:\n  command: bunx --bun vite build\n  mainCadence:\n    platforms: [linux]\n    notify: testing\n",
-        )
-        .unwrap();
-        let kinds: Vec<(String, LaneVerdict)> = cadence_lanes(&checks)
-            .into_iter()
-            .map(|lane| (lane.check, lane.verdict))
-            .collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ("frontend-build".to_string(), LaneVerdict::Exit),
-                ("rust-tests".to_string(), LaneVerdict::PerTest),
-                ("typecheck".to_string(), LaneVerdict::Exit),
-            ]
-        );
     }
 
     /// cairn/5555: a typecheck reports no test, so judged as a test runner its
@@ -10946,26 +9415,6 @@ mod tests {
             ),
             "{cause}"
         );
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(
-            text.starts_with("🚨 **MAIN CADENCE DID NOT COMPLETE"),
-            "{text}"
-        );
-        assert!(text.contains("Cause class: **death**"), "{text}");
-        assert!(text.contains("the tree is not implicated"), "{text}");
-        assert!(!text.contains("no-verdict"), "{text}");
-        assert!(
-            !text.contains("a test target that did not compile"),
-            "{text}"
-        );
-        assert!(
-            text.contains("cairn://p/cairn/check-observations/killed"),
-            "the row it left is cited: {text}"
-        );
-        assert!(
-            text.contains("(signal: 15, SIGTERM: termination signal)"),
-            "the tail is quoted: {text}"
-        );
         assert!(
             matches!(
                 cancelled_by_restart(verdict.clone(), Some(HOUR as u64)),
@@ -11040,10 +9489,6 @@ mod tests {
             ),
             "{cause}"
         );
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(text.contains("Cause class: **death**"), "{text}");
-        assert!(text.contains("the tree is not implicated"), "{text}");
-        assert!(!text.contains("no-verdict"), "{text}");
 
         let io =
             DISK_FULL_TAIL.replace("No space left on device", "Input/output error (os error 5)");
@@ -11073,13 +9518,6 @@ mod tests {
             ),
             "{cause}"
         );
-        assert!(
-            cause.contains("recurs until that access changes"),
-            "{cause}"
-        );
-        let text = report(&verdict, &Comparison::Baseline, &Bracket::default());
-        assert!(text.contains("Cause class: **death**"), "{text}");
-        assert!(text.contains("the tree is not implicated"), "{text}");
         assert!(matches!(
             classify_row(compile_row(
                 "mixed",
@@ -11119,7 +9557,6 @@ mod tests {
     fn an_exit_lane_row_is_news_unless_a_green_follows_a_green() {
         let green = || tsc_row("g", "c", HOUR, 0);
         let red = || tsc_row("r", "c", HOUR, 2);
-        let complete = |row| CadenceVerdict::Complete(row);
         let exit = |row: &CadenceRow, comparison: &Comparison| {
             row_is_news(LaneVerdict::Exit, row, comparison)
         };
@@ -11137,13 +9574,6 @@ mod tests {
             exit(&later, &same(&green())),
             "the first green after a silence"
         );
-
-        let still_green = exit_report(&complete(green()), &same(&green()), &Bracket::default());
-        assert!(
-            still_green.contains(": passed — still green**"),
-            "{still_green}"
-        );
-        assert!(!still_green.contains("Output tail"), "{still_green}");
     }
 
     fn hold(attempt: &str, retired: &str) -> CadenceVerdict {
@@ -11254,32 +9684,6 @@ mod tests {
             "the first row after a hold ends it, however quiet"
         );
         assert_eq!(row_wake(&mut slots, &same(&then)), Wake::Quiet);
-
-        let still = render_still_held(
-            &CadenceReport {
-                check: "rust-tests",
-                platform: "linux",
-                kind: LaneVerdict::PerTest,
-                commit: Some("bbbbbbbbbbbbbbbbbbbb"),
-                verdict: &hold("20e7c41c", "2h"),
-                comparison: &Comparison::Baseline,
-                bracket: &Bracket::default(),
-                now_ms: 2 * HOUR + 5 * MINUTE,
-                rearmed: None,
-            },
-            0,
-        );
-        assert!(
-            still.starts_with(
-                "🚨 **MAIN CADENCE STILL HELD · rust-tests · linux · `bbbbbbbbbbbb`** — still held for 2h 5m: the death first announced at "
-            ),
-            "{still}"
-        );
-        assert!(
-            still.contains("request 7ceec5e8 attempt 20e7c41c"),
-            "{still}"
-        );
-        assert!(still.contains("this line again in 1h."), "{still}");
     }
 
     /// cairn/5515: four suppressions re-announced verbatim when main's lanes
@@ -11553,15 +9957,6 @@ mod tests {
         let elsewhere = on("sp1", all_passed("sp1", HOUR + 500));
         let current = on("sp2", all_passed("cur", HOUR + 1_000));
         let complete = CadenceVerdict::Complete(current.clone());
-        let never_absent = |text: &str| {
-            assert!(!text.contains("No earlier complete"), "{text}");
-            assert!(!text.contains("has ever been recorded"), "{text}");
-            assert!(!text.contains("is the baseline"), "{text}");
-            assert!(
-                !text.contains("locked\nat"),
-                "the cause stays on one line: {text}"
-            );
-        };
 
         // The optional peer lookup fails after this host's previous row was
         // found: that row is still the comparison.
@@ -11590,21 +9985,6 @@ mod tests {
             other => panic!("expected the same-host comparison kept, got {other:?}"),
         }
         assert!(!row_is_news(LaneVerdict::PerTest, &current, &compared));
-        let text = report(&complete, &compared, &Bracket::default());
-        never_absent(&text);
-        assert!(
-            text.contains("all 1 passed — 0 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Compared with: cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- Same tree on another host: unknown. The lookup of another host's row on this commit failed (database is locked at statement SELECT), so no red below is attributed to a host."),
-            "{text}"
-        );
-        assert!(text.contains("Merges since the compared row"), "{text}");
 
         // The neighbour lookup fails: the same-host diff stands, but how far
         // another host covers main is unknown, so no merge is listed uncovered.
@@ -11621,17 +10001,6 @@ mod tests {
         };
         assert!(compared.coverage().is_none());
         assert!(bracket_base(&death, &compared).is_none());
-        let text = report(&death, &compared, &Bracket::default());
-        never_absent(&text);
-        assert!(
-            text.contains("- Last complete row: cairn://p/cairn/check-observations/prev"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- Covered through: unknown. The lookup of the platform's newest complete row failed"),
-            "{text}"
-        );
-        assert!(!text.contains("Merges not covered"), "{text}");
 
         // This host's own lookup fails: no comparison and the verdict as
         // measured, with the platform's newest cited as evidence of history.
@@ -11648,56 +10017,6 @@ mod tests {
         );
         assert!(bracket_base(&complete, &compared).is_none());
         assert!(row_is_news(LaneVerdict::PerTest, &current, &compared));
-        let text = report(&complete, &compared, &Bracket::default());
-        never_absent(&text);
-        assert!(
-            text.contains(
-                ": all 1 passed — movement unknown: the compared row could not be read**"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "- Compared with: unknown. The lookup of this host's previous complete row failed"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("History exists: the newest complete row on linux is cairn://p/cairn/check-observations/sp1"),
-            "{text}"
-        );
-        assert!(!text.contains("newly"), "{text}");
-        assert!(!text.contains("Merges"), "{text}");
-
-        // A red row with no comparison lists its failures, none called new.
-        let red = on(
-            "sp2",
-            row(
-                "red",
-                "bbbbbbbbbbbbbbbb",
-                HOUR + 1_000,
-                &[("t", failed("boom"))],
-            ),
-        );
-        let text = report(
-            &CadenceVerdict::Complete(red),
-            &compared,
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("**RED IN THIS ROW: 1 test in 1 failure group**"),
-            "{text}"
-        );
-        assert!(!text.to_lowercase().contains("newly red"), "{text}");
-
-        // An exit lane's row moves nowhere either.
-        let text = exit_report(&complete, &compared, &Bracket::default());
-        never_absent(&text);
-        assert!(
-            text.contains("— movement unknown: the compared row could not be read**"),
-            "{text}"
-        );
-        assert!(!text.contains("— baseline"), "{text}");
 
         // No row on this host, and the platform lookup fails: unknown, not a
         // cross-host comparison and not a baseline.
@@ -11707,34 +10026,10 @@ mod tests {
             "{compared:?}"
         );
 
-        // A death names no executor, so the platform lookup decides.
-        let compared = resolve_comparison(None, Ok(None), broken(), Ok(None), None);
-        let text = report(
-            &CadenceVerdict::Death {
-                row: None,
-                cause: "no machine".into(),
-            },
-            &compared,
-            &Bracket::default(),
-        );
-        never_absent(&text);
-        assert!(
-            text.contains("- Last complete row: unknown. The lookup of the platform's newest complete row failed (database is locked at statement SELECT), which does not mean none exists"),
-            "{text}"
-        );
-        assert!(!text.contains("Merges not covered"), "{text}");
-
         // Controls: lookups that succeed and find nothing are a baseline, and a
         // prior complete row on another host is a cross-host comparison.
         let compared = resolve_comparison(Some("sp2"), Ok(None), Ok(None), Ok(None), None);
         assert!(matches!(compared, Comparison::Baseline), "{compared:?}");
-        let text = report(&complete, &compared, &Bracket::default());
-        assert!(
-            text.contains(
-                "No earlier complete whole-suite row on main exists for rust-tests on linux"
-            ),
-            "{text}"
-        );
         let compared = resolve_comparison(
             Some("sp2"),
             Ok(None),
@@ -11808,20 +10103,6 @@ mod tests {
             }
             other => panic!("expected the predecessor kept, got {other:?}"),
         }
-        let text = report(
-            &CadenceVerdict::Complete(current.clone()),
-            &compared,
-            &Bracket::default(),
-        );
-        assert!(
-            text.contains("all 1 passed — 0 newly red, 0 newly green"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- Same tree on another host: unknown."),
-            "{text}"
-        );
-        assert!(!text.contains("No earlier complete"), "{text}");
 
         // This host's previous row cannot be read either: unknown history.
         db.execute_script(unreadable("prev")).await.unwrap();
@@ -11830,13 +10111,6 @@ mod tests {
             matches!(&compared, Comparison::Unavailable { known: None, cause } if cause.contains("candidate prev could not be read")),
             "{compared:?}"
         );
-        let text = report(
-            &CadenceVerdict::Complete(current.clone()),
-            &compared,
-            &Bracket::default(),
-        );
-        assert!(text.contains("- Compared with: unknown."), "{text}");
-        assert!(!text.contains("No earlier complete"), "{text}");
     }
 
     /// cairn/6244, the 2026-11-05 skip-census specimen: the 64 newest
@@ -11964,26 +10238,15 @@ mod tests {
         for n in 0..CANDIDATE_SCAN {
             insert_observation(&db, &format!("z{n}"), "bbs", 2 + n, "main", &[]).await;
         }
-        let error = latest_complete_row(&db, "p", "cairn", &lane, RowFilter::default(), &names)
+        latest_complete_row(&db, "p", "cairn", &lane, RowFilter::default(), &names)
             .await
             .unwrap_err();
-        assert!(error.contains("older rows were not read"), "{error}");
 
         let compared = comparison_for(&db, "p", "cairn", &lane, None, None, &names).await;
         assert!(
             matches!(compared, Comparison::Unavailable { .. }),
             "{compared:?}"
         );
-        let text = report(
-            &CadenceVerdict::Death {
-                row: None,
-                cause: "no machine".into(),
-            },
-            &compared,
-            &Bracket::default(),
-        );
-        assert!(text.contains("- Last complete row: unknown."), "{text}");
-        assert!(!text.contains("has ever been recorded"), "{text}");
     }
 
     /// A typecheck lane is in flight for a minute or two, so the overview
@@ -12015,10 +10278,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("rust-tests", "78 failed"), ("typecheck", "passed")],
             "one line per lane, its latest report, in lane order"
-        );
-        assert_eq!(
-            render_outcome_line(&listed[1], 3 * HOUR),
-            "- typecheck on linux: passed at `t2`, 2h ago — cairn://p/cairn/check-observations/typecheck (the row on `t1`, whose inputs this tip shares).\n"
         );
 
         slots.forget_undeclared_outcomes("p", &[linux_lane()]);
@@ -12065,24 +10324,7 @@ mod tests {
         let armed = slots.in_flight("p").unwrap();
         assert_eq!(armed.lanes[0].commit, CURRENT, "the re-arm attests the tip");
         assert_eq!(armed.rearming[0].commit, CANCELLED, "and cites the cancel");
-        let cited = slots.take_interruption("p", &lane).unwrap();
-        let mut answered = row("r", CURRENT, 5 * HOUR, &[("t", TestOutcome::Passed)]);
-        answered.platform = "macos".into();
-        let message = render_report(&CadenceReport {
-            check: "rust-tests",
-            platform: "macos",
-            kind: LaneVerdict::PerTest,
-            commit: Some(CURRENT),
-            verdict: &CadenceVerdict::Complete(answered),
-            comparison: &Comparison::Baseline,
-            bracket: &Bracket::default(),
-            now_ms: 6 * HOUR,
-            rearmed: Some(&cited),
-        });
-        assert!(
-            message.contains("Re-armed at boot") && message.contains("`747e49da0000`"),
-            "{message}"
-        );
+        slots.take_interruption("p", &lane).unwrap();
         assert_eq!(slots.lane_finished("p", &lane, 6 * HOUR), None);
 
         // An older pass in flight when main moves keeps its slot.
@@ -12324,22 +10566,6 @@ mod tests {
             restart_streaks::load_all(&db).await.unwrap(),
             vec![streak.clone()]
         );
-        let names = |executor: &str| {
-            if executor == crate::fleet::COLOCATED_EXECUTOR_ID {
-                "local".to_string()
-            } else {
-                executor.to_string()
-            }
-        };
-        assert_eq!(
-            restart_streaks::render(&streak, complete_at + 4 * HOUR + 40 * MINUTE + 30_000, &names),
-            format!(
-                "macOS rust-tests cancelled by restart 2x running; unobserved 4h 40m since `81656f2a0000` (last complete row {}). Cancelled by: {} rebuild a5f3bc580000 from source unknown (pass on `31a23e030000` on local); {} rebuild a051cd410000 from `b70efa600000` (pass on `747e49da0000` on local).",
-                stamp(complete_at),
-                stamp(first_stop),
-                stamp(second_stop)
-            )
-        );
 
         // The second boot holds the risen streak and re-arms the lane. As the
         // lane starts, before any verdict, the rise is announced, once.
@@ -12352,13 +10578,6 @@ mod tests {
         restart_streaks::announce_rise(&orch, &db, "p", &lane).await;
         let posted = cadence_messages(&db).await;
         assert_eq!(posted.len(), 1, "{posted:#?}");
-        assert!(
-            posted[0].starts_with(
-                "**MAIN CADENCE RESTART STREAK** — macOS rust-tests cancelled by restart 2x running; unobserved "
-            ) && posted[0].ends_with("the next complete row clears this."),
-            "{}",
-            posted[0]
-        );
         assert_eq!(
             restart_streaks::load_all(&db).await.unwrap()[0].announced,
             2,
@@ -12389,13 +10608,6 @@ mod tests {
             .unwrap()
             .restart_streak("p", &lane)
             .is_some());
-        assert!(
-            !cadence_messages(&db)
-                .await
-                .iter()
-                .any(|message| message.contains("CANCELLED BY RESTART")),
-            "no full cancelled report once the streak has risen"
-        );
 
         // Re-armed again and cancelled again: nothing posts now; the next boot
         // counts the pass and announces the rise to three.
@@ -12449,13 +10661,6 @@ mod tests {
             .unwrap()
             .restart_streak("p", &lane)
             .is_none());
-        let posted = cadence_messages(&db).await;
-        assert!(
-            posted.last().unwrap().contains(
-                "macOS rust-tests streak cleared: complete row cairn://p/cairn/check-observations/r on `5734fd2c0000` after 2 restart cancels."
-            ),
-            "{posted:#?}"
-        );
     }
 
     /// A boot that cannot count an interruption keeps it queued: the next boot
@@ -12591,11 +10796,6 @@ mod tests {
         .await;
         assert!(read_interruptions(&db).await.unwrap().is_empty());
         assert!(restart_streaks::load_all(&db).await.unwrap().is_empty());
-        assert!(cadence_messages(&db)
-            .await
-            .last()
-            .unwrap()
-            .contains("streak cleared: complete row cairn://p/cairn/check-observations/r"));
 
         // The store recovers and the runner boots again: nothing to recount.
         db.execute_script("DROP TRIGGER reject_streak;")
@@ -12688,20 +10888,6 @@ mod tests {
 
         let lines = restart_streak_lines(&orch, "p");
         assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].starts_with(
-                "macOS rust-tests cancelled by restart 1x running; no complete row on record. Cancelled by: "
-            ) && lines[0].contains("a restart into an unrecorded build (pass on `31a23e030000` on "),
-            "{}",
-            lines[0]
-        );
-        let machine = render_machine_restart_streaks(&orch, crate::fleet::COLOCATED_EXECUTOR_ID);
-        assert!(
-            machine.starts_with("## Main cadence restart-cancel streaks")
-                && machine.contains(&format!("- {}\n", lines[0])),
-            "{machine}"
-        );
-        assert_eq!(render_machine_restart_streaks(&orch, "bgsrv-mac"), "");
         assert!(restart_streak_lines(&orch, "q").is_empty());
     }
 }

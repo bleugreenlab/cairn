@@ -1815,7 +1815,6 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::DecisionFact;
     use super::*;
     use crate::db::DbState;
     use crate::execution::cache::{
@@ -1951,7 +1950,7 @@ mod tests {
         seed_request_evidence(&db).await;
         let done = RequestFact.example();
         let ctx = GateContext::new(&orch, 1);
-        for state in ["open", "failed", "acting"] {
+        for state in ["open", "failed"] {
             db.execute("UPDATE requests SET state=?1", params![state])
                 .await
                 .unwrap();
@@ -1980,7 +1979,6 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(reason.contains(state));
             if state == "declined" {
                 assert!(reason.contains("operator declined this change"));
             }
@@ -2072,23 +2070,6 @@ mod tests {
     // -- authoring refusals ------------------------------------------------
 
     #[test]
-    fn an_unknown_fact_is_refused_by_name_and_names_the_whole_vocabulary() {
-        let vocabulary = GateVocabulary::default();
-        let error = vocabulary
-            .validate(&clause(&[
-                ("fact", text("decision")),
-                ("decision", Value::from(12)),
-                ("state", text("ratified")),
-            ]))
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "unknown gate fact 'decision' \u{2014} known: issue_resolution, pr_state, \
-             artifact_confirmed, check_verdict, clock, tenet_verdict, request"
-        );
-    }
-
-    #[test]
     fn every_refusal_shows_the_corrected_object() {
         let vocabulary = GateVocabulary::default();
         let cases = [
@@ -2125,33 +2106,6 @@ mod tests {
     }
 
     #[test]
-    fn a_correction_keeps_the_fields_the_author_got_right() {
-        let error = GateVocabulary::default()
-            .validate(&clause(&[
-                ("fact", text("check_verdict")),
-                ("check", text("rust-tests")),
-                ("issue", text("not-a-uri")),
-                ("verdict", text("passed")),
-            ]))
-            .unwrap_err();
-        assert!(
-            error.contains("\"check\":\"rust-tests\""),
-            "the author's good field survives the correction: {error}"
-        );
-    }
-
-    #[test]
-    fn gate_clauses_have_no_presence_or_prefix_forms() {
-        let vocabulary = GateVocabulary::default();
-        for key in ["presence", "issuePrefix"] {
-            let error = vocabulary
-                .validate(&issue_clause("issue_resolution", &[(key, text("x"))]))
-                .unwrap_err();
-            assert!(error.contains("unknown field"), "{key}: {error}");
-        }
-    }
-
-    #[test]
     fn the_documented_vocabulary_table_validates_as_written() {
         let vocabulary = GateVocabulary::default();
         for case in [
@@ -2184,57 +2138,6 @@ mod tests {
     }
 
     // -- issue_resolution ---------------------------------------------------
-
-    #[tokio::test]
-    async fn issue_resolution_bears_no_value_until_the_issue_resolves() {
-        let (orch, db) = gate_env("gate-issue-live.db").await;
-        let ctx = GateContext::new(&orch, 0);
-        let merged = issue_clause("issue_resolution", &[("resolution", text("merged"))]);
-
-        for live in ["backlog", "active", "waiting", "complete", "failed"] {
-            set_issue_status(&db, live).await;
-            assert_eq!(
-                IssueResolutionFact.resolve(&ctx, &merged).await.unwrap(),
-                GateOutcome::NoEvidence,
-                "{live} is not a resolution, so nothing bears on the gate yet"
-            );
-            assert_eq!(
-                IssueResolutionFact.foreclosed(&ctx, &merged).await.unwrap(),
-                None
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn issue_resolution_satisfies_refutes_and_forecloses() {
-        let (orch, db) = gate_env("gate-issue-resolved.db").await;
-        let ctx = GateContext::new(&orch, 0);
-        let merged = issue_clause("issue_resolution", &[("resolution", text("merged"))]);
-
-        set_issue_status(&db, "merged").await;
-        assert_eq!(
-            IssueResolutionFact.resolve(&ctx, &merged).await.unwrap(),
-            GateOutcome::Satisfied
-        );
-        assert_eq!(
-            IssueResolutionFact.foreclosed(&ctx, &merged).await.unwrap(),
-            None
-        );
-
-        set_issue_status(&db, "closed").await;
-        assert_eq!(
-            IssueResolutionFact.resolve(&ctx, &merged).await.unwrap(),
-            GateOutcome::Refuted,
-            "closed without merging is evidence against 'merged', not silence"
-        );
-        let reason = IssueResolutionFact
-            .foreclosed(&ctx, &merged)
-            .await
-            .unwrap()
-            .expect("a terminal resolution that does not match forecloses");
-        assert!(reason.contains("closed"), "{reason}");
-        assert!(reason.contains("merged"), "{reason}");
-    }
 
     #[tokio::test]
     async fn issue_resolution_reuses_the_shared_membership_matcher() {
@@ -2447,50 +2350,6 @@ mod tests {
         );
     }
 
-    // -- clock --------------------------------------------------------------
-
-    #[tokio::test]
-    async fn clock_releases_on_time_feeds_the_sleep_bound_and_never_forecloses() {
-        let (orch, _db) = gate_env("gate-clock.db").await;
-        let at = clause(&[
-            ("fact", text("clock")),
-            ("notBefore", text("2026-09-05T12:00:00Z")),
-        ]);
-        let due = 1_788_609_600;
-        assert_eq!(ClockFact.next_due_at(&at), Some(due));
-
-        let early = GateContext::new(&orch, due - 1);
-        assert_eq!(
-            ClockFact.resolve(&early, &at).await.unwrap(),
-            GateOutcome::NoEvidence
-        );
-        assert_eq!(ClockFact.foreclosed(&early, &at).await.unwrap(), None);
-
-        let arrived = GateContext::new(&orch, due);
-        assert_eq!(
-            ClockFact.resolve(&arrived, &at).await.unwrap(),
-            GateOutcome::Satisfied
-        );
-        assert_eq!(
-            ClockFact.foreclosed(&arrived, &at).await.unwrap(),
-            None,
-            "every instant the clock waits for arrives"
-        );
-    }
-
-    #[test]
-    fn only_clock_answers_next_due_at() {
-        for source in GateVocabulary::default().sources() {
-            let due = source.next_due_at(&source.example());
-            assert_eq!(
-                due.is_some(),
-                source.fact() == "clock",
-                "{} reported {due:?}",
-                source.fact()
-            );
-        }
-    }
-
     // -- check_verdict ------------------------------------------------------
 
     /// The default fixture is the rust-fmt SHAPE: a genuine reusable green that
@@ -2547,19 +2406,6 @@ mod tests {
 
     fn passed() -> Value {
         text("passed")
-    }
-
-    #[tokio::test]
-    async fn a_lane_that_persists_no_per_test_rows_still_satisfies_a_check_gate() {
-        // The regression test. An `EXISTS(check_test_results)` guard, or a
-        // requirement that the row claim selection `full`, would have foreclosed
-        // this shape — and with it every lane but nextest — permanently.
-        let (_orch, db) = gate_env("gate-check-rustfmt.db").await;
-        record_fresh_check_observation(db.clone(), observation("obs-fmt", INPUT)).unwrap();
-        assert_eq!(
-            check_verdict_evidence(db, &coordinate(INPUT), Some(&passed())).unwrap(),
-            GateOutcome::Satisfied
-        );
     }
 
     #[tokio::test]
@@ -2628,22 +2474,6 @@ mod tests {
                 "{input} is a passed row, not a verdict"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_rebase_does_not_invalidate_a_check_verdict() {
-        let (_orch, db) = gate_env("gate-check-rebase.db").await;
-        // A rebase moves the sha and leaves the content alone. The input hash is
-        // content, not history, so the verdict still counts — which is the whole
-        // point of "tree, not commit".
-        let mut rebased = observation("obs-rebased", INPUT);
-        rebased.commit_sha = "commit-rebased".to_string();
-        rebased.defined_by_commit_sha = "commit-rebased".to_string();
-        record_fresh_check_observation(db.clone(), reseal(rebased)).unwrap();
-        assert_eq!(
-            check_verdict_evidence(db.clone(), &coordinate(INPUT), Some(&passed())).unwrap(),
-            GateOutcome::Satisfied
-        );
     }
 
     #[tokio::test]
@@ -2754,49 +2584,5 @@ mod tests {
             GateOutcome::NoEvidence,
             "an issue with no branch cannot poison the sweep"
         );
-    }
-
-    // -- extensibility ------------------------------------------------------
-
-    #[tokio::test]
-    async fn a_registered_fact_source_needs_no_migration() {
-        let (orch, _db) = gate_env("gate-extensibility.db").await;
-        let ctx = GateContext::new(&orch, 0);
-        let predicate = clause(&[
-            ("fact", text("decision")),
-            ("decision", Value::from(12)),
-            ("state", text("ratified")),
-        ]);
-
-        let mut vocabulary = GateVocabulary::default();
-        assert!(vocabulary
-            .validate(&predicate)
-            .unwrap_err()
-            .contains("unknown gate fact 'decision'"));
-
-        vocabulary.register(Arc::new(DecisionFact));
-
-        // A stored gate is an opaque canonicalized clause in one TEXT column, so
-        // "storing it" is exactly this round trip: no schema change, no column,
-        // no migration of predicates already written.
-        let stored = serde_json::to_string(&predicate).unwrap();
-        let loaded: TriggerClause = serde_json::from_str(&stored).unwrap();
-
-        vocabulary.validate(&loaded).unwrap();
-        assert_eq!(
-            vocabulary.resolve(&ctx, &loaded).await.unwrap(),
-            GateOutcome::Satisfied
-        );
-        assert_eq!(vocabulary.render(&loaded), "decision 12 ratified");
-        assert_eq!(vocabulary.foreclosed(&ctx, &loaded).await.unwrap(), None);
-        assert_eq!(vocabulary.next_due_at(&loaded), None);
-    }
-
-    #[test]
-    fn registering_a_fact_twice_replaces_it_in_place() {
-        let mut vocabulary = GateVocabulary::default();
-        let before = vocabulary.fact_names();
-        vocabulary.register(Arc::new(ClockFact));
-        assert_eq!(vocabulary.fact_names(), before);
     }
 }

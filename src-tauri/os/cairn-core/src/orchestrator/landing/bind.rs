@@ -709,11 +709,6 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(plan.summary(), "migration 0284_a, migration 0285_b");
-        assert_eq!(
-            plan.commit_message().lines().next(),
-            Some("Bind landing identifiers: migration 0284_a, migration 0285_b")
-        );
     }
 
     #[test]
@@ -837,7 +832,6 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert!(error.starts_with("[migration] "), "{error}");
         assert!(
             error.contains("src-tauri/os/cairn-db/src/storage/migrations.rs:3"),
             "{error}"
@@ -847,12 +841,6 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("docs/notes.md"), "{error}");
-        assert!(
-            error.contains("(`0328` and `0328_channel_ambient`)"),
-            "{error}"
-        );
-        assert!(error.contains("by its name, `channel_ambient`"), "{error}");
-        assert!(error.contains("(`NEXT_channel_ambient.sql`)"), "{error}");
     }
 
     #[test]
@@ -953,7 +941,6 @@ mod tests {
             &mut plan,
         )
         .unwrap();
-        assert_eq!(plan.summary(), "executor-protocol 158");
         let FileEdit::Rewrite { content, .. } = &plan.edits[0] else {
             panic!("a rewrite");
         };

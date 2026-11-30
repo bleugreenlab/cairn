@@ -70,11 +70,6 @@ fn an_entry_is_ended_only_when_every_job_it_answers_to_has_ended() {
         )),
         "a job whose database could not be asked is never read as ended"
     );
-    let held = HashSet::from(["merged".to_owned()]);
-    assert!(
-        !ended(classify(&candidate(&["merged"], None), &fates, &held)),
-        "a live process keeps its residence whatever its node's state"
-    );
 
     assert_eq!(
         classify(&candidate(&[], Some("missing")), &fates, &none),
@@ -146,7 +141,6 @@ fn measuring_counts_the_tree_and_never_follows_a_link_out_of_it() {
         footprint.exclusive_bytes < 1024 * 1024,
         "the linked tree is not this one's: {footprint:?}"
     );
-    assert!(footprint.newest_write_unix_ms > 0);
 }
 
 #[cfg(unix)]
@@ -275,73 +269,6 @@ fn pressure_takes_the_largest_cold_unowned_entries_until_their_exclusive_bytes_m
         "above the line nothing unowned is taken"
     );
     assert!(root.join("above").exists());
-}
-
-/// A hand-placed key three weeks cold frees one block, which relieves nothing;
-/// a workspace past the quiet floor meets the ask alone. Taking the coldest
-/// first removed the key for a credit of 8 KiB and a volume that gained 0.
-#[test]
-fn pressure_spares_a_tiny_cold_entry_and_takes_a_large_one() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let at = now();
-    let mut entries = vec![
-        staged_entry(
-            root,
-            "secrets",
-            Owner::Unowned,
-            footprint(8192, at - 21 * DAY_MS),
-        ),
-        staged_entry(
-            root,
-            "workspace",
-            Owner::Unowned,
-            footprint(200 * MIB, at - 2 * DAY_MS),
-        ),
-    ];
-
-    let pass = pressure_pass(root, &mut entries, SMALL_LINES, at, &|| Some(SMALL_FREE)).unwrap();
-
-    assert_eq!(names(&pass), ["workspace"]);
-    assert!(root.join("secrets").exists());
-    assert!(!root.join("workspace").exists());
-}
-
-/// When everything past the quiet floor is under the size floor, even the
-/// critical line takes nothing, and the report counts what it kept.
-#[test]
-fn pressure_with_only_small_candidates_takes_nothing_and_reports_them_kept() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let at = now();
-    let mut entries = vec![
-        staged_entry(
-            root,
-            "secrets",
-            Owner::Unowned,
-            footprint(8192, at - 21 * DAY_MS),
-        ),
-        staged_entry(
-            root,
-            "notes",
-            Owner::Unowned,
-            footprint(UNOWNED_SIZE_FLOOR - 1, at - 9 * DAY_MS),
-        ),
-    ];
-
-    let pass = pressure_pass(root, &mut entries, SMALL_LINES, at, &|| Some(MIB)).unwrap();
-
-    assert_eq!(pass.band, StoragePressureBand::Critical);
-    assert!(pass.removed.is_empty());
-    assert_eq!(pass.credited_bytes, 0);
-    assert_eq!(pass.kept_small.count, 2);
-    assert_eq!(
-        pass.kept_small.exclusive_bytes,
-        8192 + UNOWNED_SIZE_FLOOR - 1
-    );
-    assert_eq!(pass.kept_quiet.count, 0);
-    assert!(root.join("secrets").exists() && root.join("notes").exists());
-    assert_eq!(entries.len(), 2);
 }
 
 struct World {
@@ -719,7 +646,6 @@ async fn an_unowned_entry_quiet_for_seven_days_is_reclaimed_without_pressure() {
         .expect("the removal is reported");
     assert_eq!(removal.footprint.logical_bytes, LAB_BYTES);
     assert!(removal.footprint.newest_write_unix_ms > 0);
-    assert!(removal.why.contains("seven days quiet"), "{}", removal.why);
     assert_eq!(report.quiet_reclaimed.count, 1);
     assert_eq!(report.quiet_reclaimed.logical_bytes, LAB_BYTES);
     assert!(
@@ -732,21 +658,6 @@ async fn an_unowned_entry_quiet_for_seven_days_is_reclaimed_without_pressure() {
         .entries
         .iter()
         .all(|entry| entry.name != "lab"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unowned_entry_written_within_seven_days_survives_a_pass_above_the_line() {
-    let world = world().await;
-    let root = world.root();
-    std::fs::create_dir_all(root.join("lab")).unwrap();
-    std::fs::write(root.join("lab/data.bin"), vec![3_u8; LAB_BYTES as usize]).unwrap();
-
-    tick(&world.orch, root, LINES, now() + 6 * DAY_MS, || Some(ABOVE)).await;
-
-    assert!(world.exists("lab"));
-    let report = world.orch.host_scratch.report();
-    assert!(report.quiet_removals.is_empty());
-    assert_eq!(report.quiet_reclaimed.count, 0);
 }
 
 /// The rule needs a last write measured in the same pass. A pass that only

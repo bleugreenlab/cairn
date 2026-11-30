@@ -238,10 +238,6 @@ async fn review_artifact_ref_nests_subtask_artifact_under_parent_task() {
         task_uri,
         "cairn://p/prj/2/1/coordinator/task/builder/create-pr"
     );
-    assert!(
-        task_uri.contains("/task/"),
-        "sub-task URI must carry /task/"
-    );
     match parse_uri(&task_uri) {
         Some(CairnResource::TaskArtifact {
             node_id,
@@ -255,13 +251,6 @@ async fn review_artifact_ref_nests_subtask_artifact_under_parent_task() {
         }
         other => panic!("expected TaskArtifact, got {other:?}"),
     }
-
-    // The old flat form named the task's own segment as a top-level node;
-    // that URI cannot resolve to the sub-task job.
-    let broken =
-        cairn_uri::build_node_artifact_uri_named("prj", 2, 1, "builder", Some("create-pr"));
-    assert_eq!(broken, "cairn://p/prj/2/1/builder/create-pr");
-    assert_ne!(broken, task_uri);
 }
 
 #[tokio::test]

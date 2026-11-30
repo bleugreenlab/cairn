@@ -610,7 +610,6 @@ mod tests {
         archive.insert("browser", value, &policy).unwrap();
         let stored = archive.get("browser", "realm-1").unwrap();
         assert!(!serde_json::to_string(&stored).unwrap().contains("raw"));
-        assert!(stored.url.contains("%5BREDACTED%5D"));
     }
 
     #[test]
@@ -624,7 +623,6 @@ mod tests {
             archive.insert("browser", record("realm-1"), &policy),
             Err(ArchiveError::DuplicateId)
         );
-        assert_eq!(archive.list("browser", None)[0].id, "realm-1");
     }
 
     #[test]

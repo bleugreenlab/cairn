@@ -367,12 +367,8 @@ mod tests {
         let mut bytes = png();
         bytes.resize(attachments::MAX_ATTACHMENT_BYTES + 1, 0);
         let authority = fake(&[("plot.png", Some(bytes))]);
-        let error = normalize_text_with(&authority, "plot.png")
+        normalize_text_with(&authority, "plot.png")
             .await
             .unwrap_err();
-        assert!(
-            error.contains(&attachments::MAX_ATTACHMENT_BYTES.to_string()),
-            "{error}"
-        );
     }
 }

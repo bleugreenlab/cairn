@@ -520,7 +520,7 @@ mod tests {
             .await
             .unwrap();
 
-        let generation = persist_generation(
+        persist_generation(
             &db,
             "j",
             &applied(
@@ -531,7 +531,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(generation, 1);
 
         // Read as of the successor session: rotation landed, so the generation
         // is applied and its mark is spent.

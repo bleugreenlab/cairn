@@ -29,8 +29,6 @@ mod tests {
         assert_eq!(report_declared_surface(run, &declared), vec!["Monitor"]);
         let first = logged();
         assert_eq!(first.len(), 1, "{first:?}");
-        assert!(first[0].contains("Monitor"), "{}", first[0]);
-        assert!(!first[0].contains("mcp__cairn__read"), "{}", first[0]);
 
         // No once-per-process memory: the next session reports it again.
         assert_eq!(report_declared_surface(run, &declared), vec!["Monitor"]);

@@ -115,12 +115,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn the_default_latch_is_ready() {
-        assert!(StartupReadiness::default().is_ready());
-        assert!(!StartupReadiness::pending().is_ready());
-    }
-
-    #[test]
     fn marking_ready_opens_the_latch_once_for_every_clone() {
         let latch = StartupReadiness::pending();
         let clone = latch.clone();

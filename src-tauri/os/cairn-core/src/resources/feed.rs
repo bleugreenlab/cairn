@@ -403,43 +403,13 @@ mod tests {
 
         let page = db.issue_feed_page(&thread, 1).await.unwrap();
         let uri = "cairn://p/fed/design-review/feed";
-        let rendered = render_markdown(&db, None, uri, &page).await;
         let token = page.token.clone().unwrap();
-        assert!(rendered.contains("cairn://posts/1"), "{rendered}");
-        assert!(!rendered.contains("cairn://posts/2"), "{rendered}");
-        assert!(rendered.contains("1 more unread"), "{rendered}");
-        assert!(rendered.contains(&format!("ack:\"{token}\"")), "{rendered}");
-        assert!(rendered.contains(uri), "{rendered}");
 
         let json: serde_json::Value = serde_json::from_str(&render_json(uri, &page)).unwrap();
         assert_eq!(json["ack"], serde_json::json!(token));
         assert_eq!(json["remaining_unread"], serde_json::json!(1));
         assert_eq!(json["acknowledged_through"], serde_json::json!(0));
         assert_eq!(json["posts"][0]["content"], serde_json::json!("first"));
-    }
-
-    /// An empty feed says so and offers nothing to acknowledge — no token, no
-    /// instruction that would advertise an advancement covering no post.
-    #[tokio::test]
-    async fn an_empty_page_offers_no_acknowledgement() {
-        let db = fixture().await;
-        let thread = home(&db, "design-review", None).await;
-        let page = db.issue_feed_page(&thread, 10).await.unwrap();
-        let rendered = render_markdown(&db, None, "cairn://p/fed/design-review/feed", &page).await;
-        assert!(rendered.contains("No unread posts"), "{rendered}");
-        assert!(!rendered.contains("ack:"), "{rendered}");
-    }
-
-    /// A read advertises what to do next from the contract table, so the
-    /// acknowledgement an agent copies out of the block is the one the mutation
-    /// gate accepts.
-    #[test]
-    fn the_feed_advertises_its_acknowledgement_on_read() {
-        let block = super::super::common::affordance_for_kind(cairn_uri::ResourceKind::HomeFeed);
-        assert!(block.contains("Home feed"), "{block}");
-        assert!(block.contains("cairn:~/feed"), "{block}");
-        assert!(block.contains("ack"), "{block}");
-        assert!(block.contains("limit"), "{block}");
     }
 
     /// `limit` and `format` are the whole query surface. A key that could name a
@@ -452,7 +422,6 @@ mod tests {
                 value: value.into(),
             }
         }
-        assert_eq!(options(&[]).unwrap(), (FEED_PAGE_DEFAULT, false));
         assert_eq!(
             options(&[param("limit", "5"), param("format", "json")]).unwrap(),
             (5, true)

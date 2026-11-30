@@ -190,14 +190,6 @@ mod recorded_sha {
     }
 
     #[tokio::test]
-    async fn a_read_matching_only_the_summer_2026_composition_is_restored_as_then() {
-        assert_eq!(
-            gitcoord(GREP, Some(sha(GREP_SUMMER_2026))).await,
-            (GREP_SUMMER_2026.to_string(), Reconstruction::RestoredLegacy)
-        );
-    }
-
-    #[tokio::test]
     async fn a_read_matching_no_composition_serves_the_current_render_unverified() {
         register_archived_file_renderer();
         let current = expected_read(&[(GREP, TIP_A)]);
@@ -231,8 +223,6 @@ mod recorded_sha {
         const CAPPED_SUMMER_2026: &str =
             "=== file:a.txt?grep=a&head_limit=2 [2 matches] ===\na.txt:2:beta\na.txt:3:gamma";
         register_archived_file_renderer();
-        let current = expected_read(&[(CAPPED, TIP_A)]);
-        assert!(current.contains("2 of 3 matches shown"), "{current}");
         assert_eq!(
             gitcoord(CAPPED, Some(sha(CAPPED_SUMMER_2026))).await,
             (

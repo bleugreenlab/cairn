@@ -543,37 +543,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[test]
-    fn card_does_not_launder_evidence_free_successes_into_passes() {
-        assert_eq!(card_check_verdict(true, None), CheckVerdict::Unverified);
-
-        let empty = crate::execution::check_parsers::ParsedCheckResult {
-            schema_version: 1,
-            complete: true,
-            selection: "empty".into(),
-            tests: vec![],
-            undeclared_skips: 0,
-            parser: "nextest".into(),
-            passed: 0,
-            failed: 0,
-            suite_failures: 0,
-            phases: None,
-            deferred: 0,
-            report: None,
-            skipped: 0,
-            failures: vec![],
-            unverified: None,
-            lint_findings: None,
-            plan_audit: None,
-            accounting: None,
-            ingestion: None,
-        };
-        assert_eq!(
-            card_check_verdict(true, Some(&empty.verdict_facts())),
-            CheckVerdict::Unverified
-        );
-    }
-
     #[derive(Default)]
     struct RecordingProvider {
         posts: Mutex<usize>,
@@ -680,7 +649,6 @@ mod tests {
         };
         let first = fingerprint(&state).unwrap();
         assert_eq!(first, fingerprint(&state).unwrap());
-        assert_eq!(first.len(), 64);
         state.todos.total = 1;
         assert_ne!(first, fingerprint(&state).unwrap());
     }

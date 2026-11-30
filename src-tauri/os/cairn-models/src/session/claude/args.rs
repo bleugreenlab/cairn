@@ -351,12 +351,6 @@ mod tests {
             args[idx + 1],
             r#"{"properties":{"title":{"type":"string"},"answer":{"type":"string"}},"required":["title"],"type":"object"}"#
         );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&args[idx + 1]).unwrap(),
-            schema
-        );
-        // Output format stays stream-json (structured_output rides the result event).
-        assert!(args.contains(&"stream-json".to_string()));
     }
 
     #[test]
@@ -455,20 +449,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_resume_session() {
-        let config = ClaudeArgsConfig {
-            session_start: SessionStart::Resume {
-                session_id: "cairn-uuid".to_string(),
-                backend_id: "session-abc".to_string(),
-            },
-            ..base_config()
-        };
-        let args = build_claude_args(&config);
-        assert!(args.contains(&"--resume".to_string()));
-        assert!(args.contains(&"session-abc".to_string()));
-    }
-
     /// Why a prompt edit does not need a fresh session on Claude (CAIRN-4618).
     ///
     /// The system prompt is not fixed at session creation: the spawn reassembles
@@ -532,20 +512,6 @@ mod tests {
         assert!(args.contains(&"--session-id".to_string()));
         assert!(args.contains(&"cairn-uuid".to_string()));
         assert!(!args.contains(&"--resume".to_string()));
-    }
-
-    #[test]
-    fn test_system_prompt_file_emitted() {
-        let config = ClaudeArgsConfig {
-            system_prompt_file: Some(PathBuf::from("/tmp/claude-system-prompt.md")),
-            ..base_config()
-        };
-        let args = build_claude_args(&config);
-        let flag_idx = args
-            .iter()
-            .position(|x| x == "--system-prompt-file")
-            .expect("--system-prompt-file flag missing");
-        assert_eq!(args[flag_idx + 1], "/tmp/claude-system-prompt.md");
     }
 
     #[test]

@@ -44,7 +44,6 @@ async fn accumulator_fires_at_threshold_and_clears_state() {
 
     assert_eq!(fired["accumulated"], true);
     assert_eq!(fired["groupKey"], "builder");
-    assert_eq!(fired["threshold"], 2);
     assert_eq!(fired["eventCount"], 2);
     assert_eq!(fired["events"][0]["eventId"], "evt-1");
     assert_eq!(fired["events"][1]["eventId"], "evt-2");

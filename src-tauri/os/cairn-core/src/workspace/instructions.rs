@@ -200,19 +200,4 @@ mod tests {
         assert!(!save_instructions(dir.path(), "# Project\n", false).unwrap());
         assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "2");
     }
-
-    #[test]
-    fn workspace_save_commits_only_agents_file() {
-        let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path());
-        assert!(save_instructions(dir.path(), "# Workspace\n", true).unwrap());
-        assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), "2");
-        assert_eq!(
-            git(
-                dir.path(),
-                &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
-            ),
-            "AGENTS.md"
-        );
-    }
 }

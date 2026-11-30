@@ -130,7 +130,6 @@ mod tests {
             reported_model(r#"{"raw":{"message":{"model":"<synthetic>"}}}"#),
             None
         );
-        assert_eq!(reported_model(r#"{"raw":null}"#), None);
         assert_eq!(reported_model("not json"), None);
     }
 

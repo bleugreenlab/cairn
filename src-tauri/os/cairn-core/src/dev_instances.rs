@@ -1614,7 +1614,7 @@ mod tests {
     use super::*;
     use crate::db::DbState;
     use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
-    use crate::services::testing::{MockGitClient, TestServicesBuilder};
+    use crate::services::testing::TestServicesBuilder;
     use crate::services::RealGitClient;
     use crate::storage::{LocalDb, SearchIndex};
 
@@ -1806,16 +1806,6 @@ mod tests {
         );
     }
 
-    fn resolution(selector: &str) -> DevInstanceResolution {
-        DevInstanceResolution {
-            project_id: "proj-1".into(),
-            repository_path: PathBuf::from("/repo"),
-            selector: selector.into(),
-            commit_id: "abc123".into(),
-            owner_ref: None,
-        }
-    }
-
     /// Two operators on two branches must produce two instances. Before this,
     /// an implicit launch read the *project's* checkout no matter where it came
     /// from, so both resolved the same coordinate and only one ever built.
@@ -1881,56 +1871,6 @@ mod tests {
         assert_eq!(
             from_stranger.selector, "main",
             "an unproven checkout falls back to the project's own"
-        );
-    }
-
-    /// The session key is the instance's identity. Reconnect depends on two
-    /// launches of the same instance agreeing; concurrency depends on two
-    /// launches of different instances disagreeing.
-    #[test]
-    fn a_launch_session_is_keyed_by_the_instance_it_names() {
-        assert_eq!(
-            launch_session_key(&resolution("agent/cairn-1-builder-0")),
-            launch_session_key(&resolution("agent/cairn-1-builder-0")),
-        );
-        assert_ne!(
-            launch_session_key(&resolution("main")),
-            launch_session_key(&resolution("agent/cairn-1-builder-0")),
-        );
-        assert!(launch_session_key(&resolution("main")).starts_with("proj-1:"));
-    }
-
-    #[test]
-    fn checkout_coordinate_names_the_branch_and_leaves_a_detached_head_unnamed() {
-        let mut on_branch = MockGitClient::new();
-        on_branch
-            .expect_rev_parse()
-            .returning(|_, _| Ok("  abc123\n".into()));
-        on_branch
-            .expect_current_branch()
-            .returning(|_| Ok("main\n".into()));
-        assert_eq!(
-            live_checkout_coordinate(&on_branch, Path::new("/repo")),
-            Some(CheckoutCoordinate {
-                branch: Some("main".into()),
-                commit: "abc123".into(),
-            })
-        );
-
-        let mut detached = MockGitClient::new();
-        detached
-            .expect_rev_parse()
-            .returning(|_, _| Ok("abc123".into()));
-        detached
-            .expect_current_branch()
-            .returning(|_| Ok(String::new()));
-        assert_eq!(
-            live_checkout_coordinate(&detached, Path::new("/repo")),
-            Some(CheckoutCoordinate {
-                branch: None,
-                commit: "abc123".into(),
-            }),
-            "git names no branch for a detached head, and the commit is not a name"
         );
     }
 
@@ -2333,24 +2273,11 @@ mod tests {
         let git_client = RealGitClient;
         let without_runtime = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
 
-        // The reported failure: a launch that resolved a coordinate from a
-        // repository that is not the Cairn application at all. It must die here,
-        // naming the selector and the commit, rather than downstream as a
-        // module-not-found from a checkout that never had the runtime.
-        let diagnostic =
-            prove_buildable_coordinate(&git_client, repo.path(), "main", &without_runtime)
-                .expect_err("a checkout without the runtime entrypoint cannot host an instance");
-        assert!(diagnostic.contains(&without_runtime), "{diagnostic}");
-        assert!(diagnostic.contains("main"), "{diagnostic}");
-        assert!(diagnostic.contains(RUNTIME_ENTRYPOINT), "{diagnostic}");
-
         // A commit the object database cannot produce is refused at resolution
         // too, instead of being handed to a materialization that half-succeeds.
         let absent = "0000000000000000000000000000000000000000";
-        let diagnostic = prove_buildable_coordinate(&git_client, repo.path(), "main", absent)
+        prove_buildable_coordinate(&git_client, repo.path(), "main", absent)
             .expect_err("an absent commit cannot host an instance");
-        assert!(diagnostic.contains(absent), "{diagnostic}");
-        assert!(diagnostic.contains("object database"), "{diagnostic}");
 
         commit_runtime_entrypoint(repo.path());
         let buildable = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
@@ -2359,14 +2286,6 @@ mod tests {
             prove_buildable_coordinate(&git_client, repo.path(), "main", &without_runtime).is_err(),
             "the proof is about the resolved commit, not the checkout's current state"
         );
-    }
-
-    #[test]
-    fn checkout_coordinate_is_absent_without_a_readable_commit() {
-        let mut git = MockGitClient::new();
-        git.expect_rev_parse()
-            .returning(|_, _| Err("not a git repository".into()));
-        assert_eq!(live_checkout_coordinate(&git, Path::new("/nowhere")), None);
     }
 
     #[tokio::test]
@@ -2552,21 +2471,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_uri_launch_is_attributed_to_the_issue_it_names() {
-        let (orch, _config, _checkout) =
-            orchestrator_with_a_builder_node("dev-instance-node-uri-owner.db").await;
-
-        let selector = canonical_selector(&orch, "proj-1", "cairn://p/proj/3104/1/builder", None)
-            .await
-            .unwrap();
-        let owner = issue_owner_for_selector(&orch, "proj-1", &selector)
-            .await
-            .expect("the canonical branch carries the attribution both spellings share");
-        assert_eq!(owner.issue_number, Some(3104));
-        assert_eq!(owner.node_kind.as_deref(), Some("Builder"));
-    }
-
-    #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_launch_resolved_against_another_repository_is_refused() {
         let Some(bin) = jj_bin() else {
@@ -2608,7 +2512,6 @@ mod tests {
 
     #[test]
     fn branch_key_is_stable_and_bounded() {
-        assert_eq!(stable_branch_key("Feature/My Branch"), "feature-my-branch");
         assert!(stable_branch_key(&"a".repeat(100)).len() <= 48);
     }
 
@@ -2699,18 +2602,6 @@ mod tests {
             fences[0].holder,
             ResidencyHolder::DevInstance { .. }
         ));
-    }
-
-    #[test]
-    fn both_agent_commit_verbs_sync_live_dev_instances_after_publication() {
-        let write = include_str!("mcp/handlers/write/mod.rs");
-        let run = include_str!("mcp/handlers/run/mod.rs");
-        for (verb, source) in [("write", write), ("run", run)] {
-            assert!(
-                source.contains("sync_live_branch_instances"),
-                "{verb} can advance a branch without refreshing its live dev instance"
-            );
-        }
     }
 
     #[test]

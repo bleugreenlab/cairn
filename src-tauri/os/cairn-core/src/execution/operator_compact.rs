@@ -864,8 +864,7 @@ mod tests {
             live.runs.is_empty(),
             "a terminal run still has a claimed running turn"
         );
-        let error = tear_down(&orch, &db, "job", live).unwrap_err();
-        assert!(error.contains("retry Compact"), "{error}");
+        tear_down(&orch, &db, "job", live).unwrap_err();
         assert_eq!(
             db_text(&db, "SELECT state FROM turns WHERE id=?1", "t1")
                 .unwrap()

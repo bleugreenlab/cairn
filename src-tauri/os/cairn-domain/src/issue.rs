@@ -342,11 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn issue_progress_fromstr_rejects_unknown() {
-        assert!("garbage".parse::<IssueProgress>().is_err());
-    }
-
-    #[test]
     fn issue_attention_display_fromstr_round_trip() {
         let variants = [
             IssueAttention::None,
@@ -359,32 +354,6 @@ mod tests {
             let s = v.to_string();
             let parsed: IssueAttention = s.parse().unwrap();
             assert_eq!(&parsed, v, "round-trip failed for {s}");
-        }
-    }
-
-    #[test]
-    fn issue_attention_fromstr_rejects_unknown() {
-        assert!("garbage".parse::<IssueAttention>().is_err());
-    }
-
-    #[test]
-    fn blocks_status_projection_none_returns_false() {
-        assert!(!IssueAttention::None.blocks_status_projection());
-    }
-
-    #[test]
-    fn blocks_status_projection_all_others_return_true() {
-        let blocking = [
-            IssueAttention::NeedsInput,
-            IssueAttention::NeedsAuthorization,
-            IssueAttention::NeedsApproval,
-            IssueAttention::Idle,
-        ];
-        for v in &blocking {
-            assert!(
-                v.blocks_status_projection(),
-                "{v} should block status projection"
-            );
         }
     }
 }

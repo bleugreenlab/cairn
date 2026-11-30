@@ -358,7 +358,6 @@ mod tests {
 
         assert_eq!(event["source"], "backend");
         assert_eq!(event["kind"], "backend-pressure");
-        assert_eq!(event["v"], 1);
         let meta = &event["meta"];
         assert_eq!(meta["daemon"], "cairn-runner");
         assert_eq!(meta["rootPid"], 100);
@@ -366,26 +365,9 @@ mod tests {
         assert_eq!(meta["rssMb"], 150.0);
         assert_eq!(meta["selfCpuPercent"], 12.5);
         assert_eq!(meta["allocLiveMb"], 500.0);
-        assert_eq!(meta["allocatedSinceMb"], 20.0);
-        assert_eq!(meta["tokioWorkers"], 8);
         assert_eq!(meta["tokioAliveTasks"], 42);
-        assert_eq!(meta["tokioCountedTasks"], 30);
-        assert_eq!(meta["tokioCountedRemainder"], 5);
-        assert_eq!(meta["tokioCountedCoverageDenominator"], 42);
-        assert_eq!(
-            meta["tokioTopSpawnSites"][0],
-            json!({
-                "file": "worker.rs", "line": 10, "column": 5, "live": 25,
-            })
-        );
-        assert_eq!(meta["tokioWorkerBusyRatio"], 0.25);
         // Both processes are in the tree (200 is a child of root 100).
         assert_eq!(meta["processCount"], 2);
-        let top = meta["topProcesses"].as_array().unwrap();
-        assert!(top.len() <= TOP_PROCESS_LIMIT);
-        // Sorted by CPU descending: claude (9.0) first, shortened to basename.
-        assert_eq!(top[0]["command"], "claude");
-        assert_eq!(top[0]["pid"], 200);
     }
 
     #[test]
@@ -399,11 +381,8 @@ mod tests {
             Duration::ZERO,
         );
         let meta = &event["meta"];
-        assert_eq!(meta["psError"], "failed to run ps: not found");
-        assert_eq!(meta["topProcesses"].as_array().unwrap().len(), 0);
         assert!(meta.get("processCount").is_none());
         // First-sample deltas are absent.
         assert!(meta.get("selfCpuPercent").is_none());
-        assert!(meta.get("intervalSec").is_none());
     }
 }

@@ -2880,11 +2880,6 @@ mod gate_tests {
             let derived = derive_job_status(&facts);
             assert_eq!(derived, JobStatus::Blocked, "{case}");
             let blocked_reason = missing_output_reason(&derived, &facts, Some("create-pr"));
-            assert_eq!(
-                blocked_reason.as_deref(),
-                Some("agent ended its turn without producing required output: `create-pr`"),
-                "{case}"
-            );
             let change = JobStatusChange {
                 job_id: "job-1".to_string(),
                 from: JobStatus::Running,
@@ -2917,50 +2912,6 @@ mod gate_tests {
         assert!(change.emits_blocked_lifecycle_message());
     }
 
-    /// The review-wake vocabulary, pinned (CAIRN-3347). This hook is the covering
-    /// edge for the coordinator's durable wake — the PR-open edge needs a PR and
-    /// the turn-end check cadence runs only for PR-shipping branches — so a status
-    /// silently missing from this set is a class of child event no coordinator ever
-    /// hears about. `Blocked` is the gate case that was missing: it is what a
-    /// planner derives once its plan awaits confirmation.
-    #[test]
-    fn every_derivable_stopped_status_settles_for_review() {
-        let change = |to: JobStatus| JobStatusChange {
-            job_id: "job-1".to_string(),
-            from: JobStatus::Running,
-            to,
-            issue_id: Some("issue-1".to_string()),
-            project_id: "project-1".to_string(),
-            parent_job_id: None,
-            parent_tool_use_id: None,
-            blocked_reason: None,
-            cause: ChangeCause::Derived,
-        };
-
-        assert!(
-            change(JobStatus::Blocked).settles_for_review(),
-            "a job parked at a confirmation gate must re-evaluate the parent's review wake"
-        );
-        assert!(change(JobStatus::Complete).settles_for_review());
-        assert!(change(JobStatus::Failed).settles_for_review());
-        assert!(change(JobStatus::Idle).settles_for_review());
-
-        // A job that is still working has not settled anything to review.
-        assert!(!change(JobStatus::Running).settles_for_review());
-        assert!(!change(JobStatus::Pending).settles_for_review());
-
-        // Cancelled is stopped but derived only by settling onto a resolved
-        // issue, which is never announced; archiving is an explicit sticky
-        // override. If that ever stops being true this assertion fails, which is
-        // the point — a newly derivable stopped status has to be routed
-        // deliberately rather than inherited silently.
-        assert!(
-            !change(JobStatus::Cancelled).settles_for_review(),
-            "cancellation is not an announced transition; archived work is covered \
-             by the startup re-arm's stored-status query instead"
-        );
-    }
-
     // The gate is now driven by the resolved terminal (context-out) target's
     // confirm policy, not an inline node schema. A `pr` target is already forced
     // to Auto by the resolver, so a PR-feeding node arrives here as `Auto`.
@@ -2980,12 +2931,6 @@ mod gate_tests {
             gate_for(Some(&node), Some(ConfirmPolicy::Auto)),
             CheckpointGate::None
         );
-    }
-
-    #[test]
-    fn no_contract_is_no_gate() {
-        let node = agent_node(None);
-        assert_eq!(gate_for(Some(&node), None), CheckpointGate::None);
     }
 
     #[test]

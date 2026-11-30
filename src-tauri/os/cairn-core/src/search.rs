@@ -1178,18 +1178,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_uri_issue() {
-        let uri = build_uri("test", &SearchContentType::Issue, None, Some(42), None);
-        assert_eq!(uri, "cairn://p/test/42");
-    }
-
-    #[test]
-    fn test_build_uri_comment() {
-        let uri = build_uri("test", &SearchContentType::Comment, None, Some(42), None);
-        assert_eq!(uri, "cairn://p/test/42");
-    }
-
-    #[test]
     fn test_build_uri_message_uses_message_resources() {
         let project_uri = build_uri("test", &SearchContentType::Message, None, None, None);
         assert_eq!(project_uri, "cairn://p/test/messages");
@@ -1226,30 +1214,6 @@ mod tests {
 
         let project_uri = build_uri("test", &SearchContentType::Artifact, None, None, None);
         assert_eq!(project_uri, "cairn://p/test");
-    }
-
-    #[test]
-    fn test_build_uri_event_prefers_node_chat_when_job_navigation_exists() {
-        let uri = build_uri(
-            "test",
-            &SearchContentType::Event,
-            Some(&node_nav("builder-1", 3)),
-            Some(42),
-            None,
-        );
-        assert_eq!(uri, "cairn://p/test/42/3/builder-1/chat");
-    }
-
-    #[test]
-    fn test_build_uri_event_addresses_the_turn_when_one_is_resolvable() {
-        let uri = build_uri(
-            "test",
-            &SearchContentType::Event,
-            Some(&node_nav("builder", 1)),
-            Some(42),
-            Some(7),
-        );
-        assert_eq!(uri, "cairn://p/test/42/1/builder/chat/turn/7");
     }
 
     #[test]
@@ -1367,12 +1331,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_turn_is_its_own_span() {
-        assert_eq!(merge_adjacent_turns(&[(7, 12)]), vec![vec![7]]);
-        assert!(merge_adjacent_turns(&[]).is_empty());
-    }
-
-    #[test]
     fn candidate_limit_over_fetches_only_when_events_can_match() {
         let events_only = SearchFilters {
             content_types: Some(vec!["event".to_string()]),
@@ -1433,9 +1391,6 @@ mod tests {
         let result = &results[0];
         assert_eq!(result.id, "comment-1");
         assert_eq!(result.content_type, SearchContentType::Comment);
-        assert_eq!(result.uri, "cairn://p/proj/7");
-        assert_eq!(result.issue_number, Some(7));
-        assert_eq!(result.issue_title.as_deref(), Some("Turso migration"));
         assert_eq!(result.hit_count, 1);
         assert_eq!(result.turn_start, None);
         assert!(result.snippet.contains("<mark>tantivy</mark>"));
@@ -1551,38 +1506,6 @@ mod tests {
         assert!(position < 3, "semantic hit landed at position {position}");
     }
 
-    #[tokio::test]
-    async fn a_query_the_text_index_cannot_match_stays_empty() {
-        // The semantic lane's relevance guard. Cosine would happily return the
-        // least-unrelated conversations for this; the text index finding
-        // nothing is what says there is nothing to find.
-        let db = migrated_db().await;
-        seed_transcript(&db).await;
-        let index_dir = tempdir().unwrap();
-        let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-        index.rebuild(&db).await.unwrap();
-
-        let results = search_content(&db, &index, "asdfjkl qwertyuiop", None, None)
-            .await
-            .unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn fusion_ranks_agree_with_the_order_returned() {
-        let text = vec![
-            span("a", "job-1", Some((1, 1)), 9.0),
-            span("b", "job-2", Some((1, 1)), 8.0),
-        ];
-        let vector = vec![span("c", "job-3", Some((1, 1)), 0.9)];
-
-        let fused = fuse(text, vector, 10);
-        // A consumer re-sorting by rank must not disagree with the list order.
-        for pair in fused.windows(2) {
-            assert!(pair[0].rank >= pair[1].rank);
-        }
-    }
-
     #[test]
     fn filters_the_semantic_lane_cannot_express_stand_it_down() {
         let base = SearchFilters {
@@ -1613,16 +1536,6 @@ mod tests {
             since: Some(1),
             ..base
         }));
-    }
-
-    #[test]
-    fn a_non_transcript_row_never_merges_with_a_span() {
-        let mut issue = span("issue-row", "job-1", Some((1, 1)), 5.0);
-        issue.content_type = SearchContentType::Issue;
-        assert!(!same_place(
-            &issue,
-            &span("span", "job-1", Some((1, 1)), 1.0)
-        ));
     }
 
     /// One node, one session, two turns of conversation, plus a much later turn

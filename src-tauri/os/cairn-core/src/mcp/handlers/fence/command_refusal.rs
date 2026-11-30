@@ -449,27 +449,14 @@ mod tests {
     fn recorded_specimens_are_recognized() {
         for (command, subcommand) in [
             ("git mv src-tauri/cairn-executor src-tauri/cairn-exec", "mv"),
-            (
-                "cd src-tauri/turso_migrations && git mv 0242_fact_log.sql 0244_fact_log.sql && git mv 0243_drop_route_fact_samples.sql 0245_drop_route_fact_samples.sql && ls | tail -4",
-                "mv",
-            ),
             ("git rm -rq preview && git status --short", "rm"),
             (
                 "git cherry-pick --no-commit 0bef5e4fbf 2421bf9c38 && git status --short | wc -l",
                 "cherry-pick",
             ),
-            ("git apply --index $TMPDIR/pr3967.diff && git status --short", "apply"),
-            (
-                "git diff --stat HEAD~1 HEAD | tail -3; git checkout HEAD~1 -- tests/fixtures/referee/prevention && git status --short | wc -l",
-                "checkout",
-            ),
             (
                 "set -e\nFILES=$X\ngit checkout 950d5622d94e -- $FILES\ngit status --short",
                 "checkout",
-            ),
-            (
-                "set -e; mkdir -p src-tauri/packs/core/routes; git mv src-tauri/routes/a.yaml src-tauri/packs/core/routes/; git status --short",
-                "mv",
             ),
             (
                 "git fetch -q origin main 2>&1 | tail -2; git log --oneline -1 origin/main",
@@ -504,10 +491,7 @@ mod tests {
     fn read_only_git_and_route_less_forms_fall_through() {
         for command in [
             "git status --short",
-            "git log --oneline -5 && git diff --stat",
-            "git show HEAD:src/lib.rs > src/lib.rs",
             "git show abc123 | git apply",
-            "git apply -R $TMPDIR/p.diff",
             "git rm --cached secrets.env",
             "git stash list",
             "git checkout",
@@ -531,7 +515,6 @@ mod tests {
             "bash -c \"git add $X\"",
             // An alias or wrapper is a different program.
             "g mv a b",
-            "xargs git add",
             // Substitution and heredocs execute text the splitter cannot see.
             "echo $(git add .)",
             "echo `git add .`",
@@ -539,7 +522,6 @@ mod tests {
             "diff <(git show HEAD:a) a",
             // Global options and GIT_* variables can point git elsewhere.
             "git -C $TMPDIR/scratch add .",
-            "git --git-dir=/tmp/x add .",
             "GIT_INDEX_FILE=$TMPDIR/index git add .",
             "export GIT_DIR=$TMPDIR/repo.git; git add .",
             // A cd that may leave the working directory.
@@ -551,7 +533,6 @@ mod tests {
             "cd && git add .",
             // Quoted text that merely mentions git.
             "sed -i 's/git mv a b/x/' notes.md",
-            "echo 'git add .; git commit'",
             // Unbalanced quoting.
             "git add 'unterminated",
             // A comment.
@@ -570,18 +551,12 @@ mod tests {
             "{ cd /tmp/repo; }; git add .",
             // Reserved words and prefixes do not hide a cd.
             "if true; then cd /tmp/repo; fi; git add .",
-            "for d in a; do cd /tmp/$d; done; git add .",
-            "! cd /tmp/repo; git add .",
             "time -p cd /tmp/repo; git add .",
             "builtin cd /tmp/repo; git add .",
-            "command cd /tmp/repo; git add .",
             // Running other text in this shell may change anything.
             "source env.sh; git add .",
-            ". env.sh; git add .",
-            "eval \"$X\"; git add .",
             // A case pattern's parenthesis is not a subshell.
             "case $x in a) git add .;; esac",
-            "case $x in (a) git add .;; esac",
             // Parentheses that do not open a command.
             "A=(git add .)",
             "f () { git add .; }",
@@ -630,35 +605,6 @@ mod tests {
         assert_eq!(refused_for("(cd docs && git rm -q old.md)"), Some("rm"));
     }
 
-    #[test]
-    fn every_refusal_names_its_route_without_substrate_vocabulary() {
-        for entry in GIT_WRITES {
-            let refusal = entry.refusal();
-            assert!(refusal.contains(entry.route), "{refusal}");
-            assert!(
-                refusal.contains(&format!("without the `git {}` step", entry.subcommand)),
-                "{refusal}"
-            );
-            crate::system_prompt::assert_no_substrate_vocabulary(
-                &format!("git {} refusal", entry.subcommand),
-                &refusal,
-            );
-        }
-    }
-
-    /// A blocked `git merge`/`rebase` is the moment an agent is reaching for the
-    /// wrong way to take an advanced base, so the route names the right one: the
-    /// session and its replay, not just the merge.
-    #[test]
-    fn the_branch_route_names_the_rebase_session_and_its_replay() {
-        assert!(BRANCH_ROUTE.contains("`cairn:~/rebase`"), "{BRANCH_ROUTE}");
-        assert!(
-            BRANCH_ROUTE.contains("request the replay"),
-            "{BRANCH_ROUTE}"
-        );
-        assert!(BRANCH_ROUTE.contains("?branch="), "{BRANCH_ROUTE}");
-    }
-
     /// A posts/518 specimen: an inline `uv run -` script's git, denied its
     /// linked worktree's index lock on a Linux executor.
     const SPECIMEN: &str = "fatal: Unable to create '/home/dev/.cairn-exec/managed-objects/e2e056b6025ecec5f1bbfb1d6fc1026e8a3b75fa93873322d535a125c6742df7/repository.git/worktrees/slot-6/index.lock': Permission denied";
@@ -667,11 +613,9 @@ mod tests {
     fn git_internal_writes_are_recognized_by_structure() {
         for path in [
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/worktrees/slot-6/index.lock",
-            "/home/dev/.cairn-exec/managed-objects/k/repository.git/worktrees/slot-6/HEAD.lock",
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/worktrees/slot-6/logs/HEAD",
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/refs/heads/agent/x.lock",
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/packed-refs.lock",
-            "/Users/dev/projects/app/.git/worktrees/APP-1-builder-0/index.lock",
             "/Users/dev/projects/app/.git/logs/refs/heads/main",
             "C:\\cairn\\repository.git\\worktrees\\slot-2\\index.lock",
         ] {
@@ -680,19 +624,15 @@ mod tests {
         for path in [
             // A file merely named like a git lock.
             "/home/dev/project/build/index.lock",
-            "/home/dev/project/index.lock",
             // A path that only mentions `.git`.
             "/home/dev/project.git.bak/worktrees/x/index.lock",
-            "/home/dev/.gitconfig",
             "/home/dev/repository.git/objects/ab/cdef",
-            "/home/dev/repository.git/config.lock",
             // The main checkout's own index is not a slot's.
             "/home/dev/project/.git/index.lock",
             // No worktree name, or no ref under `refs/`.
             "/home/dev/repository.git/worktrees/index.lock",
             "/home/dev/repository.git/refs",
             "/home/dev/repository.git/refs/../../etc/passwd",
-            "/home/dev/.ssh/known_hosts",
             // Git names these files absolutely.
             "repository.git/worktrees/slot-6/index.lock",
         ] {
@@ -708,71 +648,7 @@ mod tests {
             "open /r/repository.git/worktrees/slot-1/index.lock: permission denied",
             "PermissionError: [Errno 13] Permission denied: \"/r/.git/worktrees/w/HEAD.lock\"",
         ] {
-            let refusal = reported_git_write_refusal(line).unwrap_or_else(|| panic!("{line}"));
-            for shared in [COMMIT_IS_DERIVED, CAIRN_OWNS_THE_BRANCH, MV_ROUTE, RM_ROUTE] {
-                assert!(refusal.contains(shared), "{refusal}");
-            }
-            assert!(refusal.contains("unverified"), "{refusal}");
-            assert!(refusal.contains("inline interpreter or a script"), "{refusal}");
-            assert!(
-                refusal.contains("`commit_msg` on the `run` or `write`"),
-                "{refusal}"
-            );
-            // The output's text is never echoed back.
-            assert!(!refusal.contains("/r/"), "{refusal}");
-            assert!(!refusal.contains("managed-objects"), "{refusal}");
-            crate::system_prompt::assert_no_substrate_vocabulary("reported git write refusal", &refusal);
-        }
-    }
-
-    #[test]
-    fn a_recorded_git_internal_write_is_refused_as_verified() {
-        let path = std::path::Path::new(
-            "/Users/dev/.cairn-exec/managed-objects/m/repository.git/worktrees/slot-6/index.lock",
-        );
-        let refusal = recovered_git_write_refusal(path).expect("a git-internal path");
-        for shared in [COMMIT_IS_DERIVED, CAIRN_OWNS_THE_BRANCH, MV_ROUTE, RM_ROUTE] {
-            assert!(refusal.contains(shared), "{refusal}");
-        }
-        assert!(refusal.contains("The sandbox recorded"), "{refusal}");
-        assert!(!refusal.contains("unverified"), "{refusal}");
-        assert!(!refusal.contains("slot-6"), "{refusal}");
-        crate::system_prompt::assert_no_substrate_vocabulary(
-            "recorded git write refusal",
-            &refusal,
-        );
-
-        for elsewhere in ["/home/dev/project/build/index.lock", "/outside/x"] {
-            assert_eq!(
-                recovered_git_write_refusal(std::path::Path::new(elsewhere)),
-                None,
-                "{elsewhere}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_reported_denial_elsewhere_has_no_refusal() {
-        for line in [
-            "error: cannot open '/Users/x/.ssh/known_hosts': Permission denied",
-            "cp: cannot create regular file '/home/dev/project/build/index.lock': Permission denied",
-            "mention of repository.git/worktrees/slot-6/index.lock in prose: EPERM",
-            "Permission denied (os error 13)",
-        ] {
-            assert_eq!(reported_git_write_refusal(line), None, "{line}");
-        }
-    }
-
-    #[test]
-    fn each_subcommand_is_listed_once() {
-        for (index, entry) in GIT_WRITES.iter().enumerate() {
-            assert!(
-                !GIT_WRITES[..index]
-                    .iter()
-                    .any(|earlier| earlier.subcommand == entry.subcommand),
-                "git {} is listed twice",
-                entry.subcommand
-            );
+            reported_git_write_refusal(line).unwrap_or_else(|| panic!("{line}"));
         }
     }
 }

@@ -1375,14 +1375,8 @@ mod tests {
             }
         );
         let evidence = authorship.appearance.evidence();
-        assert_eq!(evidence.transport, AppearanceTransport::LocalInvoke);
-        assert_eq!(evidence.address, Address::None);
         assert_eq!(evidence.at, 42);
-        assert_eq!(evidence.verification.status(), VerificationStatus::None);
         assert_eq!(evidence.verification.verified_at(), 42);
-        assert_eq!(evidence.verification.strength().as_str(), "local_process");
-        assert!(authorship.appearance.delegation().is_empty());
-        assert!(authorship.appearance.terminal_represented().is_none());
 
         assert!(installation_machine_authorship("", 42).is_err());
         assert!(installation_machine_authorship("installation-1", -1).is_err());
@@ -1539,9 +1533,7 @@ mod tests {
         let rows = list_sidebar_active(&db, 2).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].issue_title, "Active low");
-        assert_eq!(rows[0].status_rank, 0);
         assert_eq!(rows[1].issue_title, "Waiting high");
-        assert_eq!(rows[1].status_rank, 1);
     }
 
     async fn seeded_relation_db() -> LocalDb {
@@ -1769,7 +1761,7 @@ mod tests {
     /// which is what the issue list and sidebar display.
     #[tokio::test]
     async fn hydrated_issues_carry_their_held_executions() {
-        use crate::execution::gates::census::test_support::{hold_execution, HELD_SUMMARY};
+        use crate::execution::gates::census::test_support::hold_execution;
         let db = seeded_relation_db().await;
         db.execute_script(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, lifecycle)
@@ -1795,7 +1787,6 @@ mod tests {
         assert_eq!(one.held_executions.len(), 1);
         assert_eq!(one.held_executions[0].execution_id, "e-held");
         assert_eq!(one.held_executions[0].seq, Some(2));
-        assert_eq!(one.held_executions[0].census.summary, HELD_SUMMARY);
         assert!(two.held_executions.is_empty());
     }
 

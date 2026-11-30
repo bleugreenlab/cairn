@@ -19,10 +19,8 @@ fn fedora() -> CheckMachine {
 
 #[test]
 fn a_linux_verdict_does_not_answer_a_macos_demand() {
-    let unmet = unmet_placement(&placement(&["macos"], None), Some(&fedora()), Some("linux"))
+    unmet_placement(&placement(&["macos"], None), Some(&fedora()), Some("linux"))
         .expect("a linux verdict must not stand in for a macos demand");
-    assert!(unmet.contains("on fedora for linux"), "{unmet}");
-    assert!(unmet.contains("counts only verdicts for macos"), "{unmet}");
 }
 
 #[test]

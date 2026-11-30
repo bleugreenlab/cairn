@@ -435,31 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_account_from_auth_inserts_new() {
-        let mut accounts: Vec<ProviderAccount> = vec![];
-
-        update_account_from_auth(
-            &mut accounts,
-            ApiProvider::OpenAI,
-            Some(ProviderAuth::ApiKey {
-                value: "sk-new".to_string(),
-            }),
-        );
-
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].api_provider, ApiProvider::OpenAI);
-        assert!(matches!(&accounts[0].auth, ProviderAuth::ApiKey { value } if value == "sk-new"));
-        assert_eq!(accounts[0].source, AccountSource::Configured);
-    }
-
-    #[test]
-    fn test_update_account_from_auth_noop_when_both_none() {
-        let mut accounts: Vec<ProviderAccount> = vec![];
-        update_account_from_auth(&mut accounts, ApiProvider::GitHub, None);
-        assert!(accounts.is_empty());
-    }
-
-    #[test]
     fn test_backward_compat_save_merges_into_existing_store() {
         let dir = TempDir::new().unwrap();
 

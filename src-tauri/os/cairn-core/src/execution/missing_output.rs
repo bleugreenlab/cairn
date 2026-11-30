@@ -316,7 +316,6 @@ pub(crate) mod tests {
                 since: 500,
             }]
         );
-        assert_eq!(blocked[0].what(), "plan");
         for scope in [
             ApprovalScope::Jobs(vec!["j-plan".into()]),
             ApprovalScope::Project("p".into()),

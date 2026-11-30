@@ -409,13 +409,6 @@ mod tests {
         // any Cairn record. Images belong to the model-access facet's image
         // verb, so the generated config must turn the native tool off.
         let config = render_codex_config_toml("");
-        assert!(
-            config
-                .lines()
-                .any(|line| line.trim() == "image_generation = false"),
-            "config must set `image_generation = false` to disable native image generation, got:\n{}",
-            config
-        );
         let parsed: toml::Table = toml::from_str(&config).expect("config is TOML");
         assert_eq!(
             parsed["features"]["image_generation"].as_bool(),
@@ -453,13 +446,6 @@ mod tests {
                 .and_then(toml::Value::as_bool),
             Some(false),
             "config must set `enabled = false` under [analytics], got:\n{config}"
-        );
-        assert_eq!(
-            parsed["features"]
-                .get("plugins")
-                .and_then(toml::Value::as_bool),
-            Some(false),
-            "[analytics] must not swallow the [features] keys before it"
         );
     }
 

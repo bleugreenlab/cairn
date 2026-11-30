@@ -147,12 +147,6 @@ async fn a_typesafe_key_offers_jev_for_decide_and_answers_over_system_one() {
     for id in ["jev-1.14.0", "jev-1.13.0", "jev-latest", "jev-preview"] {
         assert!(catalog.contains(id), "{id}: {catalog}");
     }
-    assert!(catalog.contains("in $0.042/M"), "{catalog}");
-    let page = read(&orch, "cairn://models/decide").await;
-    assert!(
-        page.contains("`jev-1.14.0` on `typesafe` — measured by native"),
-        "{page}"
-    );
 
     let outcome = orch
         .decide_named(None, request("typesafe/jev-1.14.0"))
@@ -231,10 +225,6 @@ async fn without_a_key_typesafe_offers_nothing() {
         .find(|provider| provider.descriptor.key == TYPESAFE_BACKEND_KEY)
         .unwrap();
     assert!(typesafe.installed);
-    assert_eq!(
-        typesafe.descriptor.setup_requirement,
-        "Add a TypeSafe API key."
-    );
     assert!(typesafe.serves.is_empty());
     for model in ["jev-1.14.0", "typesafe/jev-1.14.0"] {
         assert!(

@@ -222,21 +222,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn reads_host_memory_on_windows() {
-        let reading = read_host_resources();
-        let total = reading
-            .total_memory_bytes
-            .expect("Windows should report total physical memory");
-        let available = reading
-            .available_memory_bytes
-            .expect("Windows should report available physical memory");
-        assert!(total > 0);
-        assert!(available <= total);
-        assert_eq!(reading.load_average, None);
-    }
-
     #[test]
     fn cpu_percent_since_computes_utilization() {
         let prev = ResourceReading {

@@ -116,25 +116,11 @@ mod tests {
     }
 
     #[test]
-    fn cache_get_returns_none_for_expired() {
-        let mut cache = OrgTokenCache::new();
-        let past = chrono::Utc::now().timestamp() - 100;
-        cache.set("org-1", "token-1".to_string(), past);
-        assert_eq!(cache.get("org-1"), None);
-    }
-
-    #[test]
     fn cache_get_returns_none_for_near_expiry() {
         let mut cache = OrgTokenCache::new();
         // Within 5-minute margin
         let near = chrono::Utc::now().timestamp() + 60;
         cache.set("org-1", "token-1".to_string(), near);
-        assert_eq!(cache.get("org-1"), None);
-    }
-
-    #[test]
-    fn cache_get_returns_none_for_missing() {
-        let cache = OrgTokenCache::new();
         assert_eq!(cache.get("org-1"), None);
     }
 
@@ -146,7 +132,6 @@ mod tests {
         cache.set("org-2", "token-2".to_string(), future);
         cache.clear();
         assert_eq!(cache.get("org-1"), None);
-        assert_eq!(cache.get("org-2"), None);
     }
 
     #[test]

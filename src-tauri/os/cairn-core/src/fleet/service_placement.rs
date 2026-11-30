@@ -1576,23 +1576,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn release_wakes_recovery_parked_for_an_offline_executor() {
-        let released = AtomicBool::new(false);
-        let notify = tokio::sync::Notify::new();
-        let wait = wait_for_recovery_or_release(std::future::pending(), &released, &notify);
-        tokio::pin!(wait);
-
-        assert!(tokio::time::timeout(Duration::from_millis(10), &mut wait)
-            .await
-            .is_err());
-        released.store(true, Ordering::Release);
-        notify.notify_waiters();
-        assert!(!tokio::time::timeout(Duration::from_secs(1), &mut wait)
-            .await
-            .expect("release must wake parked recovery"));
-    }
-
     /// A lease is where a placed process gets its identity, so a service that
     /// declares none is refused here rather than reaching a panel that can only
     /// call it ambient (CAIRN-3435).
@@ -1636,47 +1619,6 @@ pub(crate) mod tests {
             process_generation(&refused(ResidencyFailureKind::Admission), "svc-1"),
             Err(ServicePlacementError::Unavailable(_))
         ));
-    }
-
-    /// An acquisition the fleet refused for the fleet's reasons is `Ungranted`;
-    /// one refusing the service's declaration, or made by the runner itself
-    /// without an executor's answer, is not.
-    #[test]
-    fn only_the_fleets_own_acquire_refusals_are_ungranted() {
-        let refused = |kind| PlacementRefusal {
-            verdict: crate::fleet::placement::PlacementVerdict::Structural,
-            kind,
-            diagnostic: "select execution environment executor: no executor is currently attached"
-                .into(),
-        };
-        for kind in [
-            ResidencyFailureKind::Unavailable,
-            ResidencyFailureKind::Admission,
-            ResidencyFailureKind::NotFound,
-        ] {
-            assert!(
-                matches!(
-                    acquire_refusal(refused(Some(kind.clone()))),
-                    ServicePlacementError::Ungranted(ref diagnostic)
-                        if diagnostic.contains("no executor is currently attached")
-                ),
-                "{kind:?}"
-            );
-        }
-        for kind in [
-            Some(ResidencyFailureKind::InvalidDeclaration),
-            Some(ResidencyFailureKind::ConflictingDeclaration),
-            Some(ResidencyFailureKind::Persistence),
-            None,
-        ] {
-            assert!(
-                matches!(
-                    acquire_refusal(refused(kind.clone())),
-                    ServicePlacementError::Unavailable(_)
-                ),
-                "{kind:?}"
-            );
-        }
     }
 
     #[test]

@@ -271,13 +271,6 @@ impl SchemaView {
     pub fn object_at_root(&self, root: i64) -> Option<&Object> {
         self.by_root.get(&root)
     }
-
-    #[cfg(test)]
-    pub(super) fn with_root_for_test(root: i64, table: &str) -> Self {
-        let mut view = Self::default();
-        view.by_root.insert(root, Object::Table(table.to_string()));
-        view
-    }
 }
 
 fn is_unique_index_sql(sql: &str) -> bool {

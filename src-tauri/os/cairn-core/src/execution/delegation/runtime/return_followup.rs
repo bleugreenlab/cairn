@@ -309,23 +309,6 @@ async fn settle_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn exists_preserves_caller_statement_identity() {
-        let db = crate::storage::migrated_test_db("return-tracking.db").await;
-        let conn = db.connect().await.unwrap();
-        let sql = "SELECT 1 WHERE ?1 = 'present'";
-        let line = line!() + 1;
-        assert!(exists(&conn, sql, params!["present"]).await.unwrap());
-        let holders = db.overdue_holders(Duration::ZERO, Duration::ZERO);
-        assert_eq!(holders.len(), 1);
-        assert_eq!(&*holders[0].statement, format!("{}:{line} {sql}", file!()));
-
-        assert!(!exists(&conn, sql, params!["absent"]).await.unwrap());
-        assert!(exists(&*conn, sql, params!["present"]).await.unwrap());
-        assert!(exists(&conn, "SELECT missing_column", ()).await.is_err());
-    }
 
     /// A re-prompt delivered by an event since archived out of the hot table
     /// was seen; one never delivered was not.

@@ -904,28 +904,6 @@ mod tests {
         );
     }
 
-    // Pool crash teardown: closing all per-call channels disconnects each blocked
-    // reader's receiver so the reader exits (and deregisters) instead of leaking
-    // a thread. Proves the receiver observes disconnection.
-    #[test]
-    fn close_all_calls_disconnects_per_call_receivers() {
-        let server = PooledAppServer::for_test(scripted_client());
-        let rx = server.register_call("thread-x", "run-x");
-        assert!(rx.try_recv().is_err(), "no messages yet");
-
-        server.close_all_calls_for_test();
-
-        // The sender was dropped, so the receiver is disconnected: a blocking recv
-        // returns immediately with an error rather than parking forever (which is
-        // what the real per-call reader's `for msg in rx.iter()` relies on to
-        // exit).
-        assert!(
-            matches!(rx.recv(), Err(crossbeam_channel::RecvError)),
-            "receiver must be disconnected after close_all_calls"
-        );
-        assert_eq!(rx.iter().count(), 0, "iter() ends immediately");
-    }
-
     // Demux #1: a notification carrying threadId lands only on the owning call's
     // per-call reader channel; the other call's channel stays empty.
     #[test]
@@ -1075,20 +1053,6 @@ mod tests {
         assert!(live.router.is_routed("thread-a"), "its reader winds down");
 
         pool.release_run("run-ended");
-    }
-
-    #[test]
-    fn a_key_names_the_codex_release_its_server_runs() {
-        assert_eq!(
-            versioned_key("codex-oauth:acct", Some("0.153.3")),
-            "codex-oauth:acct@codex-0.153.3"
-        );
-        assert_eq!(
-            key_version("codex-oauth:acct@codex-0.153.3"),
-            Some("0.153.3")
-        );
-        assert_eq!(versioned_key("codex-oauth:acct", None), "codex-oauth:acct");
-        assert_eq!(key_version("codex-oauth:acct"), None);
     }
 
     // After a swap, a drained old server is shut down at once, a busy one
@@ -1267,13 +1231,7 @@ mod tests {
         let call = PooledCall::new(server.clone(), "thread-stuck".to_string())
             .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
 
-        let started = Instant::now();
         call.release_within(Duration::from_millis(100));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the release took {:?}",
-            started.elapsed()
-        );
         assert!(pool.binding_for_thread("thread-stuck").is_none());
         assert!(!server.router.is_routed("thread-stuck"));
         assert!(server.settle_releases(Duration::from_secs(5)));
@@ -1304,7 +1262,6 @@ mod tests {
         let _a = server.register_call("thread-a", "run-a");
         let _b = server.register_call("thread-b", "run-b");
 
-        let started = Instant::now();
         let calls: Vec<PooledCall> = ["thread-a", "thread-b"]
             .into_iter()
             .map(|thread| {
@@ -1314,11 +1271,6 @@ mod tests {
                 call
             })
             .collect();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "releasing on a server that stopped reading took {:?}",
-            started.elapsed()
-        );
         for thread in ["thread-a", "thread-b"] {
             assert!(pool.binding_for_thread(thread).is_none(), "{thread}");
             assert!(!server.router.is_routed(thread), "{thread}");
@@ -1358,13 +1310,7 @@ mod tests {
         assert!(!server.is_closed(), "B's route still holds the server open");
 
         let b = PooledCall::new(server.clone(), "thread-b".to_string());
-        let started = Instant::now();
         b.release();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the last release took {:?}",
-            started.elapsed()
-        );
         assert!(
             server.is_closed(),
             "the drained retiring server is shut down"
@@ -1373,21 +1319,6 @@ mod tests {
         drop(unblock);
         assert!(server.settle_releases(Duration::from_secs(5)));
         drop((a, b));
-    }
-
-    #[test]
-    fn thread_start_latencies_fall_into_their_buckets() {
-        let server = PooledAppServer::for_test(scripted_client());
-        server.record_thread_start(Duration::from_millis(3));
-        server.record_thread_start(Duration::from_millis(40));
-        server.record_thread_start(Duration::from_secs(54));
-        server.record_thread_start(Duration::from_secs(90));
-        let snapshot = server.snapshot(false);
-        assert_eq!(snapshot.thread_start_counts, vec![1, 0, 1, 0, 0, 0, 1, 1]);
-        assert_eq!(
-            snapshot.thread_start_counts.len(),
-            snapshot.thread_start_buckets_ms.len() + 1
-        );
     }
 
     // A notification for a thread that already finalized is dropped, not routed

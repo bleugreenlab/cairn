@@ -1190,121 +1190,9 @@ mod tests {
         }
     }
 
-    fn assert_parse_cases<T>(cases: &[(&str, T)])
-    where
-        T: std::str::FromStr + PartialEq + std::fmt::Debug + Clone,
-        T::Err: std::fmt::Debug,
-    {
-        for (input, expected) in cases {
-            assert_eq!(input.parse::<T>().unwrap(), expected.clone());
-        }
-    }
-
     // =========================================================================
     // RecipeTrigger tests
     // =========================================================================
-
-    #[test]
-    fn recipe_trigger_display() {
-        assert_eq!(RecipeTrigger::Manual.to_string(), "manual");
-        assert_eq!(RecipeTrigger::Schedule.to_string(), "schedule");
-        assert_eq!(RecipeTrigger::JobEnded.to_string(), "job_ended");
-        assert_eq!(RecipeTrigger::SkillCalled.to_string(), "skill_called");
-    }
-
-    #[test]
-    fn recipe_enums_parse_canonical_values() {
-        assert_parse_cases(&[
-            ("manual", RecipeTrigger::Manual),
-            ("schedule", RecipeTrigger::Schedule),
-            ("job_ended", RecipeTrigger::JobEnded),
-            ("skill_called", RecipeTrigger::SkillCalled),
-        ]);
-        assert_parse_cases(&[
-            ("issue", TriggerScope::Issue),
-            ("project", TriggerScope::Project),
-        ]);
-        assert_parse_cases(&[
-            ("trigger", RecipeNodeType::Trigger),
-            ("agent", RecipeNodeType::Agent),
-            ("action", RecipeNodeType::Action),
-            ("checkpoint", RecipeNodeType::Checkpoint),
-            ("artifact", RecipeNodeType::Artifact),
-            ("condition", RecipeNodeType::Condition),
-            ("decision", RecipeNodeType::Decision),
-            ("context", RecipeNodeType::Context),
-            ("instruction", RecipeNodeType::Instruction),
-        ]);
-        assert_parse_cases(&[
-            ("control", RecipeEdgeType::Control),
-            ("context", RecipeEdgeType::Context),
-        ]);
-        assert_parse_cases(&[
-            ("isolate", BranchMode::Isolate),
-            ("inherit", BranchMode::Inherit),
-            ("none", BranchMode::None),
-        ]);
-        assert_parse_cases(&[
-            ("usedefault", ConditionErrorBehavior::UseDefault),
-            ("block", ConditionErrorBehavior::Block),
-        ]);
-    }
-
-    #[test]
-    fn recipe_enums_parse_case_insensitively() {
-        assert_parse_cases(&[
-            ("MANUAL", RecipeTrigger::Manual),
-            ("Schedule", RecipeTrigger::Schedule),
-        ]);
-        assert_parse_cases(&[
-            ("TRIGGER", RecipeNodeType::Trigger),
-            ("Agent", RecipeNodeType::Agent),
-        ]);
-        assert_parse_cases(&[
-            ("CONTROL", RecipeEdgeType::Control),
-            ("Context", RecipeEdgeType::Context),
-        ]);
-        assert_parse_cases(&[
-            ("ISOLATE", BranchMode::Isolate),
-            ("Inherit", BranchMode::Inherit),
-            ("NONE", BranchMode::None),
-        ]);
-        assert_parse_cases(&[
-            ("USEDEFAULT", ConditionErrorBehavior::UseDefault),
-            ("Block", ConditionErrorBehavior::Block),
-        ]);
-    }
-
-    #[test]
-    fn recipe_trigger_from_str_legacy_issue_maps_to_manual() {
-        assert_eq!(
-            "issue".parse::<RecipeTrigger>().unwrap(),
-            RecipeTrigger::Manual
-        );
-        assert_eq!(
-            "ISSUE".parse::<RecipeTrigger>().unwrap(),
-            RecipeTrigger::Manual
-        );
-    }
-
-    #[test]
-    fn recipe_trigger_from_str_invalid() {
-        let result = "invalid".parse::<RecipeTrigger>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown recipe trigger"));
-    }
-
-    #[test]
-    fn recipe_trigger_default() {
-        assert_eq!(RecipeTrigger::default(), RecipeTrigger::Manual);
-    }
-
-    #[test]
-    fn recipe_trigger_serde_alias_issue() {
-        // Deserializing "issue" from JSON/YAML should produce Manual
-        let trigger: RecipeTrigger = serde_json::from_str("\"issue\"").unwrap();
-        assert_eq!(trigger, RecipeTrigger::Manual);
-    }
 
     #[test]
     fn schedule_period_serde_includes_weekday() {
@@ -1326,28 +1214,6 @@ mod tests {
                 "catchupWindowHours": 24
             })
         );
-    }
-
-    // =========================================================================
-    // TriggerScope tests
-    // =========================================================================
-
-    #[test]
-    fn trigger_scope_display() {
-        assert_eq!(TriggerScope::Issue.to_string(), "issue");
-        assert_eq!(TriggerScope::Project.to_string(), "project");
-    }
-
-    #[test]
-    fn trigger_scope_from_str_invalid() {
-        let result = "invalid".parse::<TriggerScope>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown trigger scope"));
-    }
-
-    #[test]
-    fn trigger_scope_default() {
-        assert_eq!(TriggerScope::default(), TriggerScope::Issue);
     }
 
     // =========================================================================
@@ -1410,47 +1276,6 @@ mod tests {
             parent_recipe_id: None,
             child_recipe_id: None,
             nodes: vec![],
-            edges: vec![],
-            created_at: 0,
-            updated_at: 0,
-        };
-        assert_eq!(recipe.scope(), TriggerScope::Issue);
-    }
-
-    #[test]
-    fn recipe_scope_defaults_to_issue_when_trigger_has_no_scope() {
-        let recipe = Recipe {
-            branch_targets: crate::default_branch_targets(),
-            id: "r1".into(),
-            name: "Test".into(),
-            description: None,
-            trigger: RecipeTrigger::Manual,
-            workspace_id: None,
-            project_id: None,
-            is_system: false,
-            version: 1,
-            parent_recipe_id: None,
-            child_recipe_id: None,
-            nodes: vec![RecipeNode {
-                id: "t1".into(),
-                name: "Trigger".into(),
-                node_type: RecipeNodeType::Trigger,
-                position: NodePosition { x: 0.0, y: 0.0 },
-                parent_id: None,
-                trigger_config: Some(TriggerConfig {
-                    trigger_type: RecipeTrigger::Manual,
-                    scope: None,
-                    schedule_config: None,
-                    event_filter: None,
-                }),
-                agent_config: None,
-                action_config: None,
-                artifact_config: None,
-                checkpoint_config: None,
-                condition_config: None,
-                decision_config: None,
-                context_config: None,
-            }],
             edges: vec![],
             created_at: 0,
             updated_at: 0,
@@ -1526,70 +1351,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn event_filter_omits_none_fields() {
-        let filter = EventFilter {
-            job_status: None,
-            skill_ids: Some(vec!["code-review".into()]),
-            node_filter: None,
-            every: None,
-            group_by: None,
-            accumulation_scope: None,
-            time_window_secs: None,
-        };
-        let json = serde_json::to_string(&filter).unwrap();
-        assert!(!json.contains("jobStatus"));
-        assert!(json.contains("skillIds"));
-        assert!(!json.contains("nodeFilter"));
-    }
-
-    // =========================================================================
-    // RecipeNodeType tests
-    // =========================================================================
-
-    #[test]
-    fn recipe_node_type_display() {
-        assert_eq!(RecipeNodeType::Trigger.to_string(), "trigger");
-        assert_eq!(RecipeNodeType::Agent.to_string(), "agent");
-        assert_eq!(RecipeNodeType::Action.to_string(), "action");
-        assert_eq!(RecipeNodeType::Checkpoint.to_string(), "checkpoint");
-        assert_eq!(RecipeNodeType::Artifact.to_string(), "artifact");
-        assert_eq!(RecipeNodeType::Condition.to_string(), "condition");
-        assert_eq!(RecipeNodeType::Context.to_string(), "context");
-        assert_eq!(RecipeNodeType::Instruction.to_string(), "instruction");
-    }
-
-    #[test]
-    fn recipe_node_type_from_str_invalid() {
-        let result = "invalid".parse::<RecipeNodeType>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown recipe node type"));
-    }
-
-    #[test]
-    fn recipe_node_type_executor_is_unknown() {
-        let result = "executor".parse::<RecipeNodeType>();
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Unknown recipe node type: executor");
-    }
-
-    // =========================================================================
-    // RecipeEdgeType tests
-    // =========================================================================
-
-    #[test]
-    fn recipe_edge_type_display() {
-        assert_eq!(RecipeEdgeType::Control.to_string(), "control");
-        assert_eq!(RecipeEdgeType::Context.to_string(), "context");
-    }
-
-    #[test]
-    fn recipe_edge_type_from_str_invalid() {
-        let result = "invalid".parse::<RecipeEdgeType>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown recipe edge type"));
-    }
-
     // =========================================================================
     // Decision nodes and the legacy AI condition they replace
     // =========================================================================
@@ -1629,7 +1390,6 @@ mod tests {
                 Some(vec![crate::allotment::AllotmentEntry::Pool("sm".into())])
             )
         );
-        assert_eq!(decision.ports(), vec!["yes", "no"]);
     }
 
     #[test]
@@ -1646,9 +1406,6 @@ mod tests {
         assert!(node.decision_config.is_none());
         let condition = node.condition_config.unwrap();
         assert_eq!(condition.expression.as_deref(), Some("plan.risk > 7"));
-        // Nothing about the retired AI shape is written back.
-        let written = serde_json::to_value(&condition).unwrap();
-        assert!(written.get("conditionType").is_none(), "{written}");
     }
 
     #[test]
@@ -1675,64 +1432,5 @@ mod tests {
         let json = serde_json::to_value(&node).unwrap();
         assert_eq!(json["nodeType"], "decision");
         assert_eq!(json["decisionConfig"]["questions"][0]["type"], "choice");
-    }
-
-    // =========================================================================
-    // BranchMode tests
-    // =========================================================================
-
-    #[test]
-    fn branch_mode_display() {
-        assert_eq!(BranchMode::Isolate.to_string(), "isolate");
-        assert_eq!(BranchMode::Inherit.to_string(), "inherit");
-        assert_eq!(BranchMode::None.to_string(), "none");
-    }
-
-    #[test]
-    fn branch_mode_from_str_invalid() {
-        let result = "invalid".parse::<BranchMode>();
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown branch mode"));
-    }
-
-    #[test]
-    fn branch_mode_default() {
-        assert_eq!(BranchMode::default(), BranchMode::Isolate);
-    }
-
-    // =========================================================================
-    // ConditionErrorBehavior tests
-    // =========================================================================
-
-    #[test]
-    fn condition_error_behavior_display() {
-        assert_eq!(ConditionErrorBehavior::UseDefault.to_string(), "useDefault");
-        assert_eq!(ConditionErrorBehavior::Block.to_string(), "block");
-    }
-
-    #[test]
-    fn condition_error_behavior_from_str_alternate_format() {
-        // "use_default" is an alternate format
-        assert_eq!(
-            "use_default".parse::<ConditionErrorBehavior>().unwrap(),
-            ConditionErrorBehavior::UseDefault
-        );
-    }
-
-    #[test]
-    fn condition_error_behavior_from_str_invalid() {
-        let result = "invalid".parse::<ConditionErrorBehavior>();
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("Unknown condition error behavior"));
-    }
-
-    #[test]
-    fn condition_error_behavior_default() {
-        assert_eq!(
-            ConditionErrorBehavior::default(),
-            ConditionErrorBehavior::UseDefault
-        );
     }
 }

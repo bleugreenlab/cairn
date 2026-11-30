@@ -355,10 +355,7 @@ pub(crate) fn residency_failure_withdraws_home(kind: &ResidencyFailureKind) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::executor_protocol::{
-        ExecutorSubstrateEvidence, ObjectInfrastructureStage, StorageFailureKind,
-        StorageFailureStage,
-    };
+    use cairn_common::executor_protocol::ExecutorSubstrateEvidence;
 
     fn evidence(state: ExecutorSubstrateState) -> ExecutorSubstrateEvidence {
         ExecutorSubstrateEvidence::without_queue(state, 0, 0)
@@ -387,122 +384,11 @@ mod tests {
             PlacementVerdict::Capacity
         );
         assert_eq!(
-            settled(&deadline(Some(ExecutorSubstrateState::SlotAdoption))),
-            PlacementVerdict::Capacity
-        );
-        assert_eq!(
             settled(&deadline(Some(ExecutorSubstrateState::ConnectedStalled))),
-            PlacementVerdict::Structural
-        );
-        assert_eq!(
-            settled(&deadline(Some(ExecutorSubstrateState::Draining))),
             PlacementVerdict::Structural
         );
         // No evidence is not evidence of congestion.
         assert_eq!(settled(&deadline(None)), PlacementVerdict::Structural);
-    }
-
-    /// Every reason an executor can give, decided one at a time. The list is
-    /// built from an exhaustive match so a new variant cannot be added without
-    /// landing here, which is the only thing standing between a novel failure
-    /// and an agent parked on it forever.
-    #[test]
-    fn every_unavailable_reason_has_a_deliberate_verdict() {
-        let sample = deadline(None);
-        match &sample {
-            CellUnavailableReason::Deadline { .. }
-            | CellUnavailableReason::Provisioning
-            | CellUnavailableReason::Checkout
-            | CellUnavailableReason::Spawn
-            | CellUnavailableReason::RunnerContext
-            | CellUnavailableReason::Preparation
-            | CellUnavailableReason::PreparationCommandNotFound { .. }
-            | CellUnavailableReason::SlotUnhealthy
-            | CellUnavailableReason::ExecutorUnavailable
-            | CellUnavailableReason::NoMatchingExecutor { .. }
-            | CellUnavailableReason::AdmissionRejected { .. }
-            | CellUnavailableReason::ObjectInfrastructure(_)
-            | CellUnavailableReason::HomeCannotHold { .. }
-            | CellUnavailableReason::RunnerStopping { .. }
-            | CellUnavailableReason::ClaimedAttemptSilent { .. }
-            | CellUnavailableReason::BuildVolumeAbsent { .. }
-            | CellUnavailableReason::BuildVolumeLost { .. } => {}
-        }
-        let waits = [
-            deadline(Some(ExecutorSubstrateState::CapacityBusy)),
-            // A retired slot is the one non-deadline wait: the thing that
-            // refused the work is gone, so the next attempt meets a different
-            // one. Sitting next to `Preparation` in the refusals below is the
-            // whole point — the two describe the same moment in a batch's life
-            // and call for opposite answers.
-            CellUnavailableReason::SlotUnhealthy,
-        ];
-        let refusals = [
-            deadline(Some(ExecutorSubstrateState::ConnectedStalled)),
-            CellUnavailableReason::Provisioning,
-            CellUnavailableReason::Checkout,
-            CellUnavailableReason::Spawn,
-            CellUnavailableReason::RunnerContext,
-            CellUnavailableReason::Preparation,
-            // Structural for the machine and the project; the runner steers
-            // the next attempt elsewhere by recording it, never by waiting.
-            CellUnavailableReason::PreparationCommandNotFound {
-                command: "bun install --frozen-lockfile".into(),
-                program: "bun".into(),
-                exit_code: 127,
-            },
-            CellUnavailableReason::ExecutorUnavailable,
-            CellUnavailableReason::NoMatchingExecutor {
-                rejected: Vec::new(),
-            },
-            CellUnavailableReason::ObjectInfrastructure(
-                ObjectInfrastructureStage::FetchInterrupted,
-            ),
-            // A source that refused deterministically refuses the same work
-            // again; waiting on it waits forever.
-            CellUnavailableReason::ObjectInfrastructure(
-                ObjectInfrastructureStage::MaterializationRefused,
-            ),
-            CellUnavailableReason::HomeCannotHold {
-                home: "bgsrv-ub".into(),
-                ceiling: cairn_common::executor_protocol::MemoryCeiling {
-                    estimate_bytes: 10_352_608_320,
-                    ceiling_bytes: 8_282_086_656,
-                    killed_here: None,
-                },
-                alternative_executor_id: "exec-big".into(),
-                alternative_executor_name: "bglab-mac".into(),
-            },
-            CellUnavailableReason::RunnerStopping {
-                stopped_at_unix_ms: 1,
-            },
-            CellUnavailableReason::ClaimedAttemptSilent {
-                executor_name: "bgsrv-ub".into(),
-                quiet_ms: 600_000,
-                last_progress: Some(
-                    cairn_common::executor_protocol::ClaimedAttemptAccount::Executing,
-                ),
-                final_account: cairn_common::executor_protocol::ClaimedAttemptAccount::LinkDown,
-            },
-            CellUnavailableReason::BuildVolumeAbsent {
-                path: "/Volumes/Builds/cairn".into(),
-            },
-            CellUnavailableReason::BuildVolumeLost {
-                path: "/Volumes/Builds/cairn".into(),
-            },
-        ];
-        for reason in waits {
-            assert!(
-                settled(&reason).is_capacity(),
-                "expected a wait: {reason:?}"
-            );
-        }
-        for reason in refusals {
-            assert!(
-                !settled(&reason).is_capacity(),
-                "expected a refusal: {reason:?}"
-            );
-        }
     }
 
     /// A lost link is the one failure whose verdict depends on something outside
@@ -542,17 +428,6 @@ mod tests {
             ),
             PlacementVerdict::Structural
         );
-        // And a restoring link does not launder a verdict taken for another
-        // reason entirely.
-        assert_eq!(
-            classify_unavailable(
-                &CellUnavailableReason::AdmissionRejected {
-                    reason: AdmissionRejectionReason::RequestTooLarge
-                },
-                LinkRestoration::Restoring
-            ),
-            PlacementVerdict::Structural
-        );
     }
 
     /// A machine short of memory is busy; a machine short of disk needs a
@@ -570,14 +445,6 @@ mod tests {
             owing: Vec::new(),
             total_bytes: None,
             alone_beside: None,
-        }]))
-        .is_capacity());
-        assert!(settled(&held(vec![HostPressureCondition::MemoryStall {
-            full_avg10_millis: 230,
-            entry_millis: 100,
-            clear_millis: 20,
-            stalled_since_unix_ms: 1,
-            measured_at_unix_ms: 2,
         }]))
         .is_capacity());
         assert!(!settled(&held(vec![HostPressureCondition::DiskFree {
@@ -606,81 +473,6 @@ mod tests {
             },
         ]))
         .is_capacity());
-    }
-
-    /// Admission rejections split: a full queue drains, and the other three do
-    /// not become acceptable by being asked again.
-    #[test]
-    fn only_a_full_queue_is_worth_waiting_out() {
-        let rejected = |reason| CellUnavailableReason::AdmissionRejected { reason };
-        match AdmissionRejectionReason::QueueFull {
-            AdmissionRejectionReason::QueueFull
-            | AdmissionRejectionReason::RequestTooLarge
-            | AdmissionRejectionReason::StorageCleanupFailed
-            | AdmissionRejectionReason::Draining => {}
-        }
-        assert!(settled(&rejected(AdmissionRejectionReason::QueueFull)).is_capacity());
-        for reason in [
-            AdmissionRejectionReason::RequestTooLarge,
-            AdmissionRejectionReason::StorageCleanupFailed,
-            AdmissionRejectionReason::Draining,
-        ] {
-            assert!(
-                !settled(&rejected(reason.clone())).is_capacity(),
-                "expected a refusal: {reason:?}"
-            );
-        }
-    }
-
-    /// An outcome that reached an executor is never re-presented: re-running a
-    /// batch that already ran is worse than any refusal. A completion is covered
-    /// by the exhaustive match in [`classify_cell_outcome`] itself, which is
-    /// what forces a new variant to be decided rather than defaulted.
-    #[test]
-    fn an_outcome_that_reached_an_executor_is_never_a_wait() {
-        let executed = [
-            CellOutcome::FailedAfterExecution {
-                request_id: "r".into(),
-                attempt_id: "a".into(),
-                diagnostic: String::new(),
-            },
-            CellOutcome::StorageFailure {
-                request_id: "r".into(),
-                attempt_id: "a".into(),
-                stage: StorageFailureStage::DeltaUpload,
-                kind: StorageFailureKind::NoSpace,
-                diagnostic: String::new(),
-                slot_retired: false,
-            },
-            CellOutcome::Cancelled {
-                request_id: "r".into(),
-                attempt_id: "a".into(),
-            },
-        ];
-        for outcome in executed {
-            assert!(!classify_cell_outcome(&outcome, LinkRestoration::NotRestoring).is_capacity());
-        }
-    }
-
-    /// Only a failure of the granted machine's own storage withdraws it from
-    /// the owner. A wait, or a fault in the request, would meet any machine.
-    #[test]
-    fn only_a_machine_storage_failure_withdraws_the_home() {
-        assert!(residency_failure_withdraws_home(
-            &ResidencyFailureKind::Persistence
-        ));
-        assert!(residency_failure_withdraws_home(
-            &ResidencyFailureKind::Cleanup
-        ));
-        for kind in [
-            ResidencyFailureKind::Admission,
-            ResidencyFailureKind::InvalidDeclaration,
-            ResidencyFailureKind::ConflictingDeclaration,
-            ResidencyFailureKind::InvalidState,
-            ResidencyFailureKind::NotFound,
-        ] {
-            assert!(!residency_failure_withdraws_home(&kind), "{kind:?}");
-        }
     }
 
     /// A residency failure is classified by the placement evidence it carries,

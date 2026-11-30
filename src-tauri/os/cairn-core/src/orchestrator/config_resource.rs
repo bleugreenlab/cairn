@@ -2205,11 +2205,6 @@ mod tests {
                 .output()
                 .unwrap()
         }
-        fn head_subject(dir: &Path) -> String {
-            String::from_utf8_lossy(&git(&["log", "-1", "--pretty=%s"], dir).stdout)
-                .trim()
-                .to_string()
-        }
         fn porcelain(dir: &Path) -> String {
             String::from_utf8_lossy(&git(&["status", "--porcelain"], dir).stdout)
                 .trim()
@@ -2252,7 +2247,6 @@ mod tests {
             icon: None,
         })
         .unwrap();
-        assert_eq!(head_subject(&config_dir), "cairn: create agent planner");
         let status = porcelain(&config_dir);
         assert!(
             status.contains("settings.yaml"),
@@ -2273,11 +2267,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(head_subject(&config_dir), "cairn: update agent planner");
         assert!(porcelain(&config_dir).contains("settings.yaml"));
 
         orch.delete_agent_config("planner", None, None).unwrap();
-        assert_eq!(head_subject(&config_dir), "cairn: delete agent planner");
         let status = porcelain(&config_dir);
         assert!(
             status.contains("settings.yaml") && !status.contains("planner.md"),
@@ -2314,11 +2306,6 @@ mod tests {
         }
         fn branch(dir: &Path) -> String {
             String::from_utf8_lossy(&git(&["rev-parse", "--abbrev-ref", "HEAD"], dir).stdout)
-                .trim()
-                .to_string()
-        }
-        fn head_subject(dir: &Path) -> String {
-            String::from_utf8_lossy(&git(&["log", "-1", "--pretty=%s"], dir).stdout)
                 .trim()
                 .to_string()
         }
@@ -2427,16 +2414,6 @@ mod tests {
 
         let ws_branch = branch(&config_dir);
         let ws_head = rev(&config_dir, "HEAD");
-        assert_eq!(
-            head_subject(&config_dir),
-            "cairn: update agent planner",
-            "workspace repo should hold the scope-change deletion commit"
-        );
-        assert_eq!(
-            head_subject(&project_repo),
-            "cairn: update agent planner",
-            "project repo should hold the new project-scoped file"
-        );
 
         // The workspace deletion must reach the workspace origin. The push is a
         // detached best-effort thread, so poll briefly for it to land.

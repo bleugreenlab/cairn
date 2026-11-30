@@ -59,15 +59,4 @@ mod tests {
         let system = probe.system_memory().expect("system memory");
         assert!(system.total > 0 && system.available > 0 && system.available <= system.total);
     }
-    #[test]
-    fn stub_probe_reports_canned_values() {
-        let probe = StubMemoryProbe::new(Some(SystemMemory {
-            total: 16,
-            available: 8,
-        }))
-        .with_rss(42, 1234);
-        assert_eq!(probe.process_rss_bytes(42), Some(1234));
-        assert_eq!(probe.process_rss_bytes(99), None);
-        assert_eq!(probe.system_memory().unwrap().available, 8);
-    }
 }

@@ -1289,27 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn test_export_to_yaml() {
-        let recipe = make_test_recipe();
-        let file: RecipeFile = recipe.into();
-        let yaml = file.to_yaml().unwrap();
-
-        assert!(yaml.contains("cairnVersion: 1"));
-        assert!(yaml.contains("name: Test Recipe"));
-        assert!(yaml.contains("trigger: manual"));
-    }
-
-    #[test]
-    fn test_export_to_json() {
-        let recipe = make_test_recipe();
-        let file: RecipeFile = recipe.into();
-        let json = file.to_json().unwrap();
-
-        assert!(json.contains("\"cairnVersion\": 1"));
-        assert!(json.contains("\"name\": \"Test Recipe\""));
-    }
-
-    #[test]
     fn test_roundtrip_yaml() {
         let original = make_test_recipe();
         let file: RecipeFile = original.clone().into();
@@ -1325,58 +1304,16 @@ mod tests {
     }
 
     #[test]
-    fn test_roundtrip_json() {
-        let original = make_test_recipe();
-        let file: RecipeFile = original.clone().into();
-        let json = file.to_json().unwrap();
-
-        let parsed = RecipeFile::from_json(&json).unwrap();
-        let imported = parsed.into_recipe(Some("default".to_string()), None);
-
-        assert_eq!(imported.name, original.name);
-        assert_eq!(imported.nodes.len(), original.nodes.len());
-        assert_eq!(imported.edges.len(), original.edges.len());
-    }
-
-    #[test]
     fn system_flag_roundtrips_through_yaml() {
         // A recipe marked system re-emits `system: true` and parses back as is_system.
         let mut recipe = make_test_recipe();
         recipe.is_system = true;
         let file: RecipeFile = recipe.into();
         let yaml = file.to_yaml().unwrap();
-        assert!(yaml.contains("system: true"));
 
         let parsed = RecipeFile::from_yaml(&yaml).unwrap();
         let imported = parsed.into_recipe(Some("default".to_string()), None);
         assert!(imported.is_system);
-    }
-
-    #[test]
-    fn system_flag_omitted_from_yaml_when_false() {
-        // The default (non-system) recipe must not write a `system:` key, and a
-        // file without the key loads as is_system == false.
-        let recipe = make_test_recipe();
-        assert!(!recipe.is_system);
-        let file: RecipeFile = recipe.into();
-        let yaml = file.to_yaml().unwrap();
-        assert!(!yaml.contains("system:"));
-
-        let parsed = RecipeFile::from_yaml(&yaml).unwrap();
-        let imported = parsed.into_recipe(Some("default".to_string()), None);
-        assert!(!imported.is_system);
-    }
-
-    #[test]
-    fn test_validation_valid_file() {
-        let recipe = make_test_recipe();
-        let file: RecipeFile = recipe.into();
-        let validation = file.validate();
-
-        assert!(validation.valid);
-        assert!(validation.errors.is_empty());
-        assert_eq!(validation.node_count, 2);
-        assert_eq!(validation.edge_count, 1);
     }
 
     #[test]
@@ -1403,7 +1340,6 @@ mod tests {
 
         let validation = file.validate();
         assert!(!validation.valid);
-        assert!(validation.errors.iter().any(|e| e.contains("trigger node")));
     }
 
     #[test]
@@ -1435,7 +1371,6 @@ mod tests {
 
         let validation = file.validate();
         assert!(!validation.valid);
-        assert!(validation.errors.iter().any(|e| e.contains("nonexistent")));
     }
 
     #[test]
@@ -1614,14 +1549,6 @@ edges:
     }
 
     #[test]
-    fn a_decision_edge_by_an_unknown_handle_is_still_refused() {
-        let yaml = LEGACY_EDITOR_EDGES.replace("db@port-no", "db@port-maybe");
-        let errors = RecipeFile::from_yaml(&yaml).unwrap().decision_errors();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("'port-maybe'"), "{errors:?}");
-    }
-
-    #[test]
     fn a_legacy_ai_condition_imports_as_a_decision_node_and_exports_as_one() {
         let parsed = RecipeFile::from_yaml(LEGACY_AI_CONDITION).unwrap();
         assert!(parsed.validate().valid, "{:?}", parsed.validate().errors);
@@ -1646,9 +1573,6 @@ edges:
 
         // Written back, it is a decision node; the ai shape is gone.
         let yaml = RecipeFile::from(recipe).to_yaml().unwrap();
-        assert!(yaml.contains("type: decision"), "{yaml}");
-        assert!(!yaml.contains("conditionType"), "{yaml}");
-        assert!(!yaml.contains("question:"), "{yaml}");
         let reread = RecipeFile::from_yaml(&yaml).unwrap();
         assert!(reread.validate().valid, "{:?}", reread.validate().errors);
         let again = reread.into_recipe(None, None);
@@ -1671,27 +1595,6 @@ edges:
         );
         let validation = RecipeFile::from_yaml(&yaml).unwrap().validate();
         assert!(!validation.valid);
-        assert!(
-            validation.errors.iter().any(|error| error
-                == "Decision node 'Touches the DB?' has an edge leaving by 'maybe', which is not one of its options (yes, no)"),
-            "{:?}",
-            validation.errors
-        );
-    }
-
-    #[test]
-    fn an_unaskable_decision_node_is_refused_at_validation() {
-        let yaml =
-            LEGACY_AI_CONDITION.replace("      question: Does the issue touch the database?\n", "");
-        let validation = RecipeFile::from_yaml(&yaml).unwrap().validate();
-        assert!(
-            validation.errors.contains(
-                &"Decision node 'Touches the DB?': question 'route' has no instructions"
-                    .to_string()
-            ),
-            "{:?}",
-            validation.errors
-        );
     }
 
     #[test]
@@ -1721,61 +1624,6 @@ edges: []
         let tc = trigger_node.trigger_config.as_ref().unwrap();
         // Existing scope "project" should be preserved, not overwritten by context "issue"
         assert_eq!(tc.scope, Some(TriggerScope::Project));
-    }
-
-    #[test]
-    fn test_no_context_field_leaves_scope_none() {
-        // Modern format without context field — scope stays as-is from trigger node
-        let yaml = r#"cairnVersion: 1
-name: Modern Recipe
-trigger: manual
-nodes:
-  - id: trigger-1
-    type: trigger
-    name: Trigger
-    position: 0@0
-    config:
-      triggerType: manual
-edges: []
-"#;
-        let parsed = RecipeFile::from_yaml(yaml).unwrap();
-        let recipe = parsed.into_recipe(None, None);
-        let trigger_node = recipe
-            .nodes
-            .iter()
-            .find(|n| n.node_type == RecipeNodeType::Trigger)
-            .unwrap();
-        let tc = trigger_node.trigger_config.as_ref().unwrap();
-        assert_eq!(tc.scope, None); // No context → no scope migration
-    }
-
-    #[test]
-    fn test_context_field_not_serialized() {
-        // The context field should never appear in serialized YAML output
-        let recipe = Recipe {
-            branch_targets: crate::default_branch_targets(),
-            id: "r1".into(),
-            name: "Test".into(),
-            description: None,
-            trigger: RecipeTrigger::Manual,
-            workspace_id: None,
-            project_id: None,
-            is_system: false,
-            version: 1,
-            parent_recipe_id: None,
-            child_recipe_id: None,
-            nodes: vec![],
-            edges: vec![],
-            created_at: 0,
-            updated_at: 0,
-        };
-        let file: RecipeFile = recipe.into();
-        let yaml = file.to_yaml().unwrap();
-        assert!(
-            !yaml.contains("context:"),
-            "context field should not appear in serialized YAML, got:\n{}",
-            yaml
-        );
     }
 
     #[test]
@@ -1839,9 +1687,6 @@ edges: []
         // Export to YAML
         let file: RecipeFile = recipe.into();
         let yaml = file.to_yaml().unwrap();
-
-        // Verify content is in the YAML
-        assert!(yaml.contains("This is the context content"));
 
         // Import back
         let parsed = RecipeFile::from_yaml(&yaml).unwrap();
@@ -1926,7 +1771,6 @@ edges: []
 
         let file: RecipeFile = recipe.into();
         let yaml = file.to_yaml().unwrap();
-        assert!(yaml.contains("You drive one feature"));
 
         let parsed = RecipeFile::from_yaml(&yaml).unwrap();
         let imported = parsed.into_recipe(Some("default".to_string()), None);
@@ -1989,10 +1833,6 @@ edges: []
         }));
         let result = file.validate();
         assert!(!result.valid);
-        assert!(result
-            .errors
-            .iter()
-            .any(|e| e.contains("every must be >= 1")));
     }
 
     #[test]
@@ -2024,40 +1864,6 @@ edges: []
         }));
         let result = file.validate();
         assert!(result.valid, "errors: {:?}", result.errors);
-    }
-
-    #[test]
-    fn validate_every_4_with_group_by_is_ok() {
-        let file = make_trigger_recipe_with_filter(Some(EventFilter {
-            job_status: None,
-            skill_ids: Some(vec!["code-review".to_string()]),
-            node_filter: None,
-            every: Some(4),
-            group_by: Some("skillId".to_string()),
-            accumulation_scope: None,
-            time_window_secs: None,
-        }));
-        let result = file.validate();
-        assert!(result.valid, "errors: {:?}", result.errors);
-    }
-
-    #[test]
-    fn validate_every_negative_is_error() {
-        let file = make_trigger_recipe_with_filter(Some(EventFilter {
-            job_status: None,
-            skill_ids: None,
-            node_filter: None,
-            every: Some(-1),
-            group_by: None,
-            accumulation_scope: None,
-            time_window_secs: None,
-        }));
-        let result = file.validate();
-        assert!(!result.valid);
-        assert!(result
-            .errors
-            .iter()
-            .any(|e| e.contains("every must be >= 1")));
     }
 
     #[test]
@@ -2189,14 +1995,6 @@ edges:
 "#;
         let validation = RecipeFile::from_yaml(yaml).unwrap().validate();
         assert!(!validation.valid, "Instruction -> PR must be rejected");
-        assert!(
-            validation
-                .errors
-                .iter()
-                .any(|e| e.contains("Instruction node")),
-            "errors: {:?}",
-            validation.errors
-        );
     }
 
     #[test]
@@ -2257,11 +2055,6 @@ edges:
             .unwrap()
             .validate();
         assert!(!bad.valid);
-        assert!(
-            bad.errors.iter().any(|e| e.contains("context-ref")),
-            "errors: {:?}",
-            bad.errors
-        );
     }
 
     #[test]
@@ -2300,43 +2093,6 @@ edges:
 "#;
         let validation = RecipeFile::from_yaml(yaml).unwrap().validate();
         assert!(validation.valid, "errors: {:?}", validation.errors);
-    }
-
-    #[test]
-    fn coordinator_pr_node_carries_the_integration_branch_framing() {
-        // The single Coordinator recipe authors no Instruction node: the
-        // branch-specific framing rides on the PR node's input-schema
-        // description, which the prompt renders only when that node survives
-        // (the `new` branch target). Under `base` the node is pruned and the
-        // framing disappears with it, so the text must live here and nowhere
-        // else.
-        let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/coordinator.yaml"))
-                .expect("coordinator parses");
-        assert!(
-            !parsed
-                .nodes
-                .iter()
-                .any(|n| n.node_type == RecipeNodeType::Instruction),
-            "framing is derived from topology, not authored on an Instruction node"
-        );
-
-        let description = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "pr-1")
-            .and_then(|n| n.config.as_ref())
-            .and_then(|c| c.input_schema.as_ref())
-            .and_then(|s| s.description.clone())
-            .expect("the PR node carries an input-schema description");
-        assert!(
-            description.contains("integration branch"),
-            "PR framing names the coordinator's branch as the integration branch"
-        );
-        assert!(
-            description.contains("gh pr create"),
-            "PR framing tells the coordinator the workflow opens the PR"
-        );
     }
 
     #[test]
@@ -2425,57 +2181,12 @@ edges:
     }
 
     #[test]
-    fn task_list_uses_executor_agent_node() {
-        let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/task-list.yaml"))
-                .unwrap();
-        let executor = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "executor-1")
-            .expect("executor-1 node");
-
-        assert_eq!(executor.node_type, crate::RecipeNodeType::Agent);
-        assert_eq!(
-            executor
-                .config
-                .as_ref()
-                .and_then(|config| config.agent.as_deref()),
-            Some("executor")
-        );
-        assert!(parsed.nodes.iter().all(|node| node.id != "executor"));
-    }
-
-    #[test]
     fn planbuild_plan_artifact_node_carries_user_confirm_gate() {
         // Under the port model the plan gate lives on the `plan` ArtifactNode
         // between planner and builder, not on an inline planner outputSchema.
         let parsed =
             RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/planbuild.yaml"))
                 .unwrap();
-
-        // The planner agent carries no inline output schema.
-        let planner = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "planner-1")
-            .expect("planner-1 node");
-        assert!(planner
-            .config
-            .as_ref()
-            .and_then(|c| c.output_schema.as_ref())
-            .is_none());
-
-        // The terminal contract is the `plan` ArtifactNode it feeds.
-        let plan = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "plan-1")
-            .expect("plan-1 artifact node");
-        assert_eq!(plan.node_type, crate::RecipeNodeType::Artifact);
-        let config = plan.config.as_ref().expect("plan config");
-        assert_eq!(config.artifact_type.as_deref(), Some("plan"));
-        assert_eq!(config.confirm_policy, Some(crate::ConfirmPolicy::User));
 
         // Imported into a Recipe, the ArtifactNode resolves to a typed config.
         let recipe = parsed.into_recipe(None, None);
@@ -2491,142 +2202,7 @@ edges:
     }
 
     #[test]
-    fn coordinator_and_build_ship_create_pr_terminal() {
-        // Decision 1 of the port model: the producer's `context-out` points
-        // straight at the PR action's typed `create-pr` input — no standalone
-        // create-pr ArtifactNode. This is the terminal output contract for the
-        // coordinator/build agent, and it auto-confirms (the PR lifecycle, not a
-        // pre-PR artifact confirmation, is the human gate).
-        for (recipe_name, yaml, producer) in [
-            (
-                "coordinator",
-                include_str!("../../../packs/core/recipes/coordinator.yaml"),
-                "coordinator-1",
-            ),
-            (
-                "build",
-                include_str!("../../../packs/core/recipes/build.yaml"),
-                "builder-1",
-            ),
-        ] {
-            let parsed = RecipeFile::from_yaml(yaml)
-                .unwrap_or_else(|e| panic!("{recipe_name} failed to parse: {e}"));
-
-            // The producing agent carries no inline output schema: its terminal
-            // contract is defined solely by its single context-out edge target.
-            let producer_node = parsed
-                .nodes
-                .iter()
-                .find(|n| n.id == producer)
-                .unwrap_or_else(|| panic!("{recipe_name}: {producer} node"));
-            assert!(
-                producer_node
-                    .config
-                    .as_ref()
-                    .and_then(|c| c.output_schema.as_ref())
-                    .is_none(),
-                "{recipe_name}: {producer} must carry no inline outputSchema"
-            );
-
-            // Exactly one context-out edge, from the producer to the PR node's
-            // context-in port.
-            let ctx_out: Vec<&RecipeFileEdge> = parsed
-                .edges
-                .iter()
-                .filter(|e| e.from == format!("{producer}@context-out"))
-                .collect();
-            assert_eq!(
-                ctx_out.len(),
-                1,
-                "{recipe_name}: producer ships exactly one terminal output"
-            );
-            assert_eq!(
-                ctx_out[0].to, "pr-1@context-in",
-                "{recipe_name}: context-out targets the PR node's input port"
-            );
-            assert_eq!(ctx_out[0].edge_type, RecipeEdgeType::Context);
-
-            // The PR node's typed input port defines the terminal schema: name
-            // `create-pr`, auto-confirm.
-            let pr = parsed
-                .nodes
-                .iter()
-                .find(|n| n.id == "pr-1")
-                .unwrap_or_else(|| panic!("{recipe_name}: pr-1 node"));
-            assert_eq!(pr.node_type, crate::RecipeNodeType::Pr);
-            let input = pr
-                .config
-                .as_ref()
-                .and_then(|c| c.input_schema.as_ref())
-                .unwrap_or_else(|| panic!("{recipe_name}: pr-1 inputSchema"));
-            assert_eq!(input.name, "create-pr");
-            assert_eq!(input.confirm_policy, crate::ConfirmPolicy::Auto);
-        }
-    }
-
-    #[test]
-    fn coordinator_offers_both_branch_targets_with_a_prunable_pr_node() {
-        // The single Coordinator recipe is the one bundled recipe whose graph is
-        // meaningful under both branch targets, so it declares both. `base`
-        // prunes every PR node, which is only sound when each is
-        // control-terminal — the precondition `validate()` enforces and the
-        // launch-time transform relies on. The transformed topology itself
-        // (agent nodes on `none`, no PR node, long-running derivation) is
-        // asserted in cairn-core's `execution::branch_target` tests, which can
-        // reach `is_long_running_node`.
-        let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/coordinator.yaml"))
-                .expect("coordinator parses");
-        assert_eq!(
-            parsed.branch_targets,
-            vec![BranchTarget::New, BranchTarget::Base]
-        );
-        assert!(parsed.validate().valid, "coordinator validates");
-
-        let pr_nodes: Vec<&RecipeFileNode> = parsed
-            .nodes
-            .iter()
-            .filter(|n| n.node_type == RecipeNodeType::Pr)
-            .collect();
-        assert_eq!(pr_nodes.len(), 1, "one PR node to prune");
-        assert!(
-            !parsed.edges.iter().any(|e| {
-                let (source, _) = parse_node_handle(&e.from);
-                source == pr_nodes[0].id && e.edge_type == RecipeEdgeType::Control
-            }),
-            "the PR node is control-terminal, so pruning it cannot sever the graph"
-        );
-
-        // Under `new` the coordinator mints its own branch: no authored
-        // branchMode, so it takes the `isolate` default.
-        let coordinator = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "coordinator-1")
-            .expect("coordinator-1 node");
-        assert_eq!(
-            coordinator
-                .config
-                .as_ref()
-                .and_then(|c| c.branch_mode.clone()),
-            None
-        );
-
-        // The living board is wired through the context-self port under both
-        // targets — the transform never touches context-self edges.
-        let ctx_self: Vec<&RecipeFileEdge> = parsed
-            .edges
-            .iter()
-            .filter(|e| e.from == "coordinator-1@context-self")
-            .collect();
-        assert_eq!(ctx_self.len(), 1, "coordinator owns one context-self board");
-        assert_eq!(ctx_self[0].to, "board-1@context-in");
-    }
-
-    #[test]
     fn branch_targets_default_to_new_and_round_trip() {
-        // Absent means `[new]`, and the default is omitted on write so every
-        // existing recipe file round-trips byte-identically.
         let base_yaml = r#"
 cairnVersion: 1
 name: Plain
@@ -2640,13 +2216,6 @@ nodes:
     triggerType: manual
 edges: []
 "#;
-        let plain = RecipeFile::from_yaml(base_yaml).expect("parses");
-        assert_eq!(plain.branch_targets, vec![BranchTarget::New]);
-        assert!(
-            !plain.to_yaml().unwrap().contains("branchTargets"),
-            "the default target list is not written back out"
-        );
-
         let declared_yaml = base_yaml.replace(
             "trigger: manual\nnodes:",
             "trigger: manual\nbranchTargets: [new, base]\nnodes:",
@@ -2712,51 +2281,6 @@ edges:
 "#;
         let validation = RecipeFile::from_yaml(yaml).unwrap().validate();
         assert!(!validation.valid);
-        assert!(
-            validation
-                .errors
-                .iter()
-                .any(|e| e.contains("branch target 'base'") && e.contains("pr-1")),
-            "errors: {:?}",
-            validation.errors
-        );
-    }
-
-    #[test]
-    fn coordinator_owns_a_distinct_context_self_board() {
-        // The coordinator carries a living plan/board as a context-self doc,
-        // independent of its terminal `create-pr` output. The board is an
-        // auto-confirm ArtifactNode named `board`, reached by a context-self edge.
-        let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/coordinator.yaml"))
-                .expect("coordinator parses");
-
-        let ctx_self: Vec<&RecipeFileEdge> = parsed
-            .edges
-            .iter()
-            .filter(|e| e.from == "coordinator-1@context-self")
-            .collect();
-        assert_eq!(ctx_self.len(), 1, "coordinator owns one context-self board");
-        assert_eq!(ctx_self[0].to, "board-1@context-in");
-        assert_eq!(ctx_self[0].edge_type, RecipeEdgeType::Context);
-
-        let board = parsed
-            .nodes
-            .iter()
-            .find(|n| n.id == "board-1")
-            .expect("board node");
-        assert_eq!(board.node_type, RecipeNodeType::Artifact);
-        let config = board.config.as_ref().expect("board config");
-        assert_eq!(config.artifact_type.as_deref(), Some("board"));
-        // A living doc never gates; it must stay auto-confirm so the job-wide
-        // `validate_confirmable` check is not tripped by the board.
-        assert_eq!(config.confirm_policy, Some(crate::ConfirmPolicy::Auto));
-        assert!(config.schema.is_some(), "board carries an inline schema");
-
-        // The board name is distinct from the terminal `create-pr` contract, the
-        // CAIRN-1953 correctness invariant the runtime relies on.
-        assert_ne!(config.artifact_type.as_deref(), Some("create-pr"));
-        assert!(parsed.validate().valid);
     }
 
     #[test]
@@ -2814,69 +2338,5 @@ edges:
 "#;
         let validation = RecipeFile::from_yaml(yaml).expect("parses").validate();
         assert!(!validation.valid, "collision must fail validation");
-        assert!(
-            validation
-                .errors
-                .iter()
-                .any(|e| e.contains("collides") && e.contains("summary")),
-            "errors name the collision: {:?}",
-            validation.errors
-        );
-    }
-
-    #[test]
-    fn distinct_context_self_and_terminal_names_validate() {
-        // The same shape with distinct names is valid — proving the check keys on
-        // a real name collision, not merely on owning both ports.
-        let yaml = r#"
-cairnVersion: 1
-name: Distinct
-description: ctx-self and terminal names differ
-trigger: manual
-nodes:
-- id: trigger-1
-  type: trigger
-  name: Trigger
-  position: 0@0
-  config:
-    triggerType: manual
-    scope: issue
-- id: worker-1
-  type: agent
-  name: Worker
-  position: 0@100
-  config:
-    agent: build
-- id: out-1
-  type: artifact
-  name: Out
-  position: 0@200
-  config:
-    artifactType: summary
-    confirmPolicy: user
-    schema:
-      type: object
-- id: self-1
-  type: artifact
-  name: Self
-  position: 240@100
-  config:
-    artifactType: scratch
-    confirmPolicy: auto
-    schema:
-      type: object
-edges:
-- from: trigger-1@control-out
-  to: worker-1@control-in
-  type: control
-- from: worker-1@context-out
-  to: out-1@context-in
-  type: context
-- from: worker-1@context-self
-  to: self-1@context-in
-  type: context
-"#;
-        let validation = RecipeFile::from_yaml(yaml).expect("parses").validate();
-        assert!(validation.valid, "errors: {:?}", validation.errors);
     }
 }

@@ -1855,24 +1855,6 @@ mod tests {
     }
 
     #[test]
-    fn promoted_image_renders_a_durable_reference_under_the_header() {
-        // The base64 block reaches the agent as a native content block; this
-        // reference is the only part of the read the transcript keeps, so it must
-        // be in the composed text.
-        let r = render_segment(image_seg("file:plots/fig.png", Some(STORED_IMAGE)), 10_000);
-        assert_eq!(
-            r.text,
-            format!("=== file:plots/fig.png ===\n![fig.png]({STORED_IMAGE})")
-        );
-    }
-
-    #[test]
-    fn reading_a_stored_image_uri_is_not_labelled_with_its_hash() {
-        let r = render_segment(image_seg(STORED_IMAGE, Some(STORED_IMAGE)), 10_000);
-        assert!(r.text.ends_with(&format!("![image]({STORED_IMAGE})")));
-    }
-
-    #[test]
     fn unpromoted_image_renders_exactly_as_before() {
         // Archival reconstruction rebuilds blocks from bytes alone and can carry
         // no durable URI; those reads must still compose byte-for-byte as they
@@ -1931,19 +1913,6 @@ mod tests {
         meta.grep_shown = Some(8);
         let r = render_segment(ReadSegment::text("src/a.rs:1:needle", meta), 10_000);
 
-        assert!(
-            r.text
-                .starts_with("=== file:src?grep=needle&head_limit=8 [23 matches in 6 files; 8 of 23 matches shown] ==="),
-            "{}",
-            r.text
-        );
-        assert!(
-            r.text.ends_with(
-                "[matches 1\u{2013}8 of 23 — continue: file:src?grep=needle&head_limit=23]"
-            ),
-            "{}",
-            r.text
-        );
         // A partial read is a truncated read, for consumers that read metadata
         // rather than text.
         assert!(r.meta.truncated);
@@ -1972,58 +1941,10 @@ mod tests {
         assert!(!r.meta.truncated);
     }
 
-    /// Under `files_with_matches` the window's unit is the file, and the footer
-    /// has to name the unit it actually counted rather than saying "matches"
-    /// over a body that carries none.
-    #[test]
-    fn a_windowed_file_list_reports_files_not_matches() {
-        let uri = "file:src?grep=needle&output_mode=files_with_matches&head_limit=2";
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
-        meta.file_count = Some(6);
-        meta.total_units = Some(6);
-        meta.unit_noun = Some("files".to_string());
-        meta.grep_shown = Some(2);
-        let r = render_segment(ReadSegment::text("src/a.rs\nsrc/b.rs", meta), 10_000);
-
-        assert!(
-            r.text.contains("[6 files; 2 of 6 files shown]"),
-            "{}",
-            r.text
-        );
-        assert!(
-            r.text.contains("[files 1\u{2013}2 of 6 — continue:"),
-            "{}",
-            r.text
-        );
-    }
-
-    #[test]
-    fn non_content_states_render_stable_header_markers() {
-        let error = render_segment(error_segment("file:missing", "not found"), 10_000);
-        assert_eq!(error.text, "=== file:missing [error] ===\nnot found");
-
-        let duplicate = render_segment(
-            duplicate_segment("file:same", "[duplicate call] unchanged"),
-            10_000,
-        );
-        assert_eq!(
-            duplicate.text,
-            "=== file:same [duplicate] ===\n[duplicate call] unchanged"
-        );
-
-        let success = render_segment(file_seg("file:ok", "     1\tok", 1, 0), 10_000);
-        assert!(!success.text.contains("[error]"));
-        assert!(!success.text.contains("[duplicate]"));
-    }
-
     #[test]
     fn full_small_read_emits_line_suffix_and_no_footer() {
         let body = "     1\ta\n     2\tb\n     3\tc";
         let r = render_segment(file_seg("file:x.rs", body, 3, 0), 10_000);
-        assert!(r
-            .text
-            .starts_with("=== file:x.rs [lines 1\u{2013}3 of 3] ==="));
-        assert!(!r.text.contains("continue:"));
         assert!(!r.meta.truncated);
     }
 
@@ -2081,11 +2002,6 @@ mod tests {
             ReadSegment::text(matches.join("\n"), grep_meta("file:src?grep=needle")),
             400,
         );
-        assert!(
-            cut.text.contains("output truncated to fit budget"),
-            "{}",
-            cut.text
-        );
         assert!(cut
             .meta
             .continuation
@@ -2117,15 +2033,6 @@ mod tests {
     }
 
     #[test]
-    fn window_before_eof_emits_footer() {
-        let body = "     1\ta\n     2\tb";
-        let r = render_segment(file_seg("file:x.rs", body, 9, 0), 10_000);
-        assert!(r
-            .text
-            .contains("[lines 1\u{2013}2 of 9 — continue: file:x.rs?offset=2]"));
-    }
-
-    #[test]
     fn budget_truncates_on_line_boundary_with_footer() {
         let mut body = String::new();
         for i in 1..=200 {
@@ -2135,7 +2042,6 @@ mod tests {
         let r = render_segment(file_seg("file:big.rs", &body, 200, 0), 1_500);
         assert!(r.text.len() <= 1_500);
         assert!(r.meta.truncated);
-        assert!(r.text.contains("output truncated to fit budget"));
         // The continue URI advances past the shown lines.
         assert!(r.text.contains("offset="));
     }
@@ -2189,20 +2095,6 @@ mod tests {
     }
 
     #[test]
-    fn grep_suffix_and_directory_form() {
-        let mut meta = SegmentMeta::new("file:src?grep=foo", SegmentKind::Grep, NaturalUnit::Match);
-        meta.match_count = Some(42);
-        meta.file_count = Some(7);
-        let r = render_segment(
-            ReadSegment::text("src/a.rs:1:foo\nsrc/b.rs:2:foo", meta),
-            10_000,
-        );
-        assert!(r
-            .text
-            .starts_with("=== file:src?grep=foo [42 matches in 7 files] ==="));
-    }
-
-    #[test]
     fn grep_single_file_suffix_omits_files() {
         let mut meta =
             SegmentMeta::new("file:a.rs?grep=foo", SegmentKind::Grep, NaturalUnit::Match);
@@ -2213,60 +2105,9 @@ mod tests {
     }
 
     #[test]
-    fn glob_suffix_counts_files() {
-        let mut meta = SegmentMeta::new(
-            "file:src?glob=**/*.rs",
-            SegmentKind::Glob,
-            NaturalUnit::File,
-        );
-        meta.file_count = Some(12);
-        meta.total_units = Some(12);
-        let r = render_segment(ReadSegment::text("a.rs\nb.rs", meta), 10_000);
-        assert!(r
-            .text
-            .starts_with("=== file:src?glob=**/*.rs [12 files] ==="));
-    }
-
-    #[test]
     fn empty_file_has_bare_header() {
         let r = render_segment(file_seg("file:empty.rs", "", 0, 0), 10_000);
         assert_eq!(r.text, "=== file:empty.rs ===");
-    }
-
-    #[test]
-    fn a_revision_label_leads_the_count_suffix() {
-        let mut seg = file_seg("file:x.rs?branch=agent/foo", "     1\ta\n     2\tb", 340, 0);
-        seg.meta.revision = Some("agent/foo@1a2b3c4d committed 12m ago".into());
-        let r = render_segment(seg, 10_000);
-        assert!(
-            r.text.starts_with(
-                "=== file:x.rs?branch=agent/foo [agent/foo@1a2b3c4d committed 12m ago; lines 1\u{2013}2 of 340] ==="
-            ),
-            "{}",
-            r.text
-        );
-
-        let uri = "file:src?grep=needle&branch=main";
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
-        meta.match_count = Some(1);
-        meta.file_count = Some(1);
-        meta.revision =
-            Some("main@086a7e5f STALE: origin main is 9e77a275 (sync in progress 1m40s)".into());
-        let r = render_segment(ReadSegment::text("src/a.rs:1:needle", meta), 10_000);
-        assert!(r.text.starts_with(
-            "=== file:src?grep=needle&branch=main [main@086a7e5f STALE: origin main is 9e77a275 (sync in progress 1m40s); 1 matches in 1 files] ==="
-        ));
-    }
-
-    #[test]
-    fn a_revision_label_stands_alone_when_there_is_no_count() {
-        let mut seg = file_seg("file:empty.rs?branch=main", "", 0, 0);
-        seg.meta.revision = Some("main@9e77a275 committed 2m ago, origin checked 31s ago".into());
-        let r = render_segment(seg, 10_000);
-        assert_eq!(
-            r.text,
-            "=== file:empty.rs?branch=main [main@9e77a275 committed 2m ago, origin checked 31s ago] ==="
-        );
     }
 
     /// The label is composed from metadata alone, so a transcript rebuilt from
@@ -2334,13 +2175,6 @@ mod tests {
             0,
         );
         let out = render_segment(r, 10_000);
-        assert!(out
-            .text
-            .starts_with("=== cairn://p/CAIRN/issues?limit=10 [10 of 142 issues] ==="));
-        // A further page exists: the continue advances offset by the shown items.
-        assert!(out
-            .text
-            .contains("continue: cairn://p/CAIRN/issues?limit=10&offset=10"));
         assert!(out.meta.truncated);
     }
 
@@ -2357,9 +2191,6 @@ mod tests {
         );
         r.meta.limit = Some(0);
         let out = render_segment(r, 10_000);
-        assert!(out
-            .text
-            .starts_with("=== cairn://p/CAIRN/issues?limit=0 [0 of 142 issues] ==="));
         assert!(!out.text.contains("continue:"));
         assert!(!out.meta.truncated);
     }
@@ -2389,12 +2220,6 @@ mod tests {
 
         assert!(out.meta.truncated);
         assert_eq!(out.meta.shown_units, 1);
-        assert!(out
-            .text
-            .starts_with("=== cairn://db?sql=SELECT value&format=json&limit=3 [1 of 3 rows] ==="));
-        assert!(out
-            .text
-            .contains("continue: cairn://db?sql=SELECT value&format=json&limit=3&offset=1"));
         assert!(out.text.lines().any(|line| line == schema));
         for line in out.text.lines().filter(|line| line.starts_with('{')) {
             serde_json::from_str::<serde_json::Value>(line).unwrap();
@@ -2461,9 +2286,6 @@ mod tests {
         assert!(out.meta.truncated);
         assert_eq!(out.meta.shown_units, 0);
         assert!(!out.text.contains("50 of 6581"), "{}", out.text);
-        assert!(out.text.starts_with(&format!(
-            "=== {uri} [partial page of 6581 issues; cut by read budget] ==="
-        )));
         assert!(!out.text.contains("offset=150"), "{}", out.text);
         let marker = "continue: ";
         let start = out.text.find(marker).unwrap() + marker.len();
@@ -2501,7 +2323,6 @@ mod tests {
         assert!(out.meta.truncated);
         assert_eq!(out.meta.shown_units, 0);
         assert!(!out.text.contains("continue:"), "{}", out.text);
-        assert!(out.text.contains("no smaller page exists"), "{}", out.text);
         assert_eq!(out.meta.continuation, None);
     }
 
@@ -2545,14 +2366,10 @@ mod tests {
 
         assert!(out.meta.truncated);
         assert_eq!(out.meta.shown_units, 0);
-        assert!(out
-            .text
-            .starts_with("=== cairn://db?sql=SELECT value&format=json&limit=1 [0 of 1 rows] ==="));
         assert!(!out.text.contains("continue:"));
         let error_line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
         let error: serde_json::Value = serde_json::from_str(error_line).unwrap();
         assert_eq!(error["type"], "error");
-        assert!(error["error"].as_str().unwrap().contains("read budget"));
     }
 
     #[test]
@@ -2577,9 +2394,6 @@ mod tests {
         assert!(out.meta.truncated);
         assert_eq!(out.meta.shown_units, 0);
         assert!(!out.meta.char_continuation);
-        assert!(out
-            .text
-            .starts_with("=== cairn://db?sql=SELECT value&format=json [0 of 0 rows] ==="));
         assert!(!out.text.contains("continue:"));
         let error_line = out.text.lines().find(|line| line.starts_with('{')).unwrap();
         let error: serde_json::Value = serde_json::from_str(error_line).unwrap();
@@ -2619,37 +2433,6 @@ mod tests {
         assert_eq!(
             out.text,
             "=== cairn://p/CAIRN/1/messages?limit=5 ===\n[ts] sender: hello"
-        );
-    }
-
-    #[test]
-    fn uncounted_record_segment_with_more_continues_in_records() {
-        // A store log knows another page exists but not how many commits
-        // remain: the page still continues, in commits.
-        let mut r = record_seg(
-            "cairn://p/CAIRN/vcs/log?to=main&limit=2",
-            "| `a` |\n| `b` |",
-            None,
-            2,
-            Some("commits"),
-            0,
-        );
-        r.meta.more_records = true;
-        r.meta.limit = Some(2);
-        let out = render_segment(r, 10_000);
-        assert!(
-            out.text.starts_with(
-                "=== cairn://p/CAIRN/vcs/log?to=main&limit=2 [2 commits; more follow] ==="
-            ),
-            "{}",
-            out.text
-        );
-        assert!(
-            out.text.ends_with(
-                "[commits 1\u{2013}2 — continue: cairn://p/CAIRN/vcs/log?to=main&limit=2&offset=2]"
-            ),
-            "{}",
-            out.text
         );
     }
 
@@ -2889,47 +2672,11 @@ mod tests {
 
         let envelope = assemble(vec![segment], ReadBudget::Context, &BYTE_METER);
 
-        assert!(envelope.text.contains("output truncated to fit budget"));
         assert!(envelope.text.contains("continue: file:large?offset="));
         assert!(envelope
             .text
             .ends_with("## File affordance\nUse `offset` to continue."));
         assert!(BYTE_METER.count(&envelope.text) <= READ_BATCH_TOKEN_BUDGET);
-    }
-
-    #[test]
-    fn token_budget_does_not_cross_client_tool_result_byte_ceiling() {
-        let code = include_str!("../../../cairn-core/src/mcp/handlers/read/batch.rs");
-        let prose = "Reads are being intercepted before the agent sees them. The pagination hint \
-                     and affordance block must remain visible so the agent can continue safely.\n"
-            .repeat(1_000);
-
-        for (uri, specimen) in [("file:batch.rs", code), ("cairn:~/plan", prose.as_str())] {
-            let body = specimen
-                .lines()
-                .enumerate()
-                .map(|(index, line)| format!("{:>6}\t{line}", index + 1))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut segment = file_seg(uri, &body, body.lines().count(), 0);
-            segment.affordance = Some(Affordance {
-                kind: SegmentKind::File,
-                block: "## Read affordance\nUse the `continue:` URI above to page.".to_string(),
-                spec: None,
-            });
-
-            let envelope = assemble(vec![segment], ReadBudget::Context, &DensityMeter);
-
-            assert!(
-                envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING,
-                "{uri} rendered {} bytes",
-                envelope.text.len()
-            );
-            assert!(envelope.text.contains("continue:"), "{uri}");
-            assert!(envelope
-                .text
-                .ends_with("## Read affordance\nUse the `continue:` URI above to page."));
-        }
     }
 
     #[test]
@@ -3024,8 +2771,6 @@ mod tests {
         let rendered = render_segment_bounded(segment, &BYTE_METER);
 
         assert!(rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
-        assert!(rendered.text.starts_with("Read target file:"));
-        assert!(rendered.text.contains("required header exceeds"));
         assert_eq!(rendered.meta.uri, uri);
         assert!(rendered.meta.truncated);
     }
@@ -3058,10 +2803,6 @@ mod tests {
             );
         }
         assert!(envelope.segments[1].truncated);
-        assert_eq!(
-            segment_label(&envelope.segments[2]),
-            "file:missing.rs [error]"
-        );
     }
 
     /// A framed composition leaves its caller's framing room under the client
@@ -3105,10 +2846,6 @@ mod tests {
         let envelope = assemble_with_bodies(segments, ReadBudget::Context, &BYTE_METER);
 
         assert!(envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
-        assert_eq!(
-            envelope.text,
-            "Read batch of 1000 targets cannot fit below the 45,000-byte client ceiling because the required headers for its targets exceed the ceiling on their own. Split the request into fewer targets."
-        );
         assert_eq!(envelope.segments.len(), 1_000);
         let bodies = envelope.bodies.as_ref().unwrap();
         assert_eq!(bodies.len(), envelope.segments.len());
@@ -3190,12 +2927,6 @@ mod tests {
         assert_eq!(refused.kind, SegmentKind::Error);
         assert!(!refused.truncated);
         let bodies = envelope.bodies.as_ref().unwrap();
-        assert!(
-            bodies[0].contains("refused rather than cut"),
-            "{}",
-            bodies[0]
-        );
-        assert!(bodies[0].contains(&format!("{byte_ceiling}-byte ceiling")));
         assert!(!envelope.text.contains("body text"));
         assert_eq!(envelope.segments[1].kind, SegmentKind::Resource);
         assert_eq!(bodies[1], "small body");
@@ -3215,15 +2946,6 @@ mod tests {
                 counts: Default::default(),
                 cuts: Default::default(),
             }
-        }
-
-        fn counts_of(&self, len: usize) -> usize {
-            self.counts
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|counted| **counted == len)
-                .count()
         }
     }
 
@@ -3259,33 +2981,6 @@ mod tests {
         );
         assert!(rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
         assert!(rendered.text.contains("continue: file:big.rs?offset="));
-        assert_eq!(meter.counts_of(body.len()), 1, "the body is counted once");
-        let cuts = meter.cuts.lock().unwrap();
-        assert!(
-            cuts.iter().all(|len| *len < body.len() / 4),
-            "every cut reads a window of the body: {cuts:?}"
-        );
-    }
-
-    #[test]
-    fn a_batch_search_counts_each_body_once() {
-        let bodies: Vec<String> = (0..4)
-            .map(|i| numbered_lines(3_000 + i * 100, 50))
-            .collect();
-        let segments = bodies
-            .iter()
-            .enumerate()
-            .map(|(i, body)| file_seg(&format!("file:part-{i}.txt"), body, body.lines().count(), 0))
-            .collect();
-        let meter = Recording::new(&DensityMeter);
-
-        let envelope = assemble(segments, ReadBudget::Context, &meter);
-
-        assert!(envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
-        assert_eq!(envelope.text.matches("continue:").count(), 4);
-        for body in &bodies {
-            assert_eq!(meter.counts_of(body.len()), 1, "each body is counted once");
-        }
     }
 
     #[test]

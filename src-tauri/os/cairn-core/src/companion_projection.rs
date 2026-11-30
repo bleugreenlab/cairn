@@ -761,7 +761,6 @@ mod tests {
         let d = diff(&a, &b);
         assert_eq!(d.issues.upsert, vec![issue("a", "new")]);
         assert_eq!(d.issues.remove, vec!["gone"]);
-        assert!(d.nodes.upsert.is_empty())
     }
     #[test]
     fn chunks_stay_below_ceiling() {

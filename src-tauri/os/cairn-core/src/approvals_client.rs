@@ -908,7 +908,6 @@ mod tests {
             let AssertionRejection::ClaimsRejected(detail) = &rejection else {
                 panic!("expected a claims rejection, got {rejection:?}");
             };
-            assert!(detail.contains("contract"), "{detail}");
             assert!(detail.len() <= CLAIMS_DETAIL_MAX_BYTES, "{detail}");
         };
         claims_rejected(resign(

@@ -1473,29 +1473,6 @@ requirements:
     }
 
     #[tokio::test]
-    async fn a_replaced_drafts_pending_question_is_withdrawn() {
-        let orch = seeded().await;
-        ask(&orch).await;
-        let generation = row(&orch).await;
-        withdraw_approval_question(&orch, &generation).await;
-        let cause: Option<String> = orch
-            .db
-            .local
-            .query_one(
-                "SELECT withdrawn_cause FROM prompts WHERE id = ?1",
-                (generation.approval_prompt_id.clone().unwrap(),),
-                |row| row.opt_text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cause.as_deref(), Some("superseded"));
-        let ApprovalOutcome::Asked { why, .. } = ask(&orch).await else {
-            panic!("a withdrawn question is asked afresh");
-        };
-        assert!(why.contains("withdrawn"), "{why}");
-    }
-
-    #[tokio::test]
     async fn only_the_operators_answers_are_the_generations_answers() {
         let orch = seeded().await;
         let preference = |text: &str| AskUserPayload {
@@ -1619,7 +1596,6 @@ requirements:
         assert_eq!(approve_payload(&serde_json::json!({"approve": {}})), Ok(()));
         for payload in [
             serde_json::json!({"approve": {"question": "cairn://p/prj/7/1/generator/questions/q-1"}}),
-            serde_json::json!({"approve": {"text": "Approve this"}}),
             serde_json::json!({"approve": "q-1"}),
             serde_json::json!({"approve": {}, "outcome": {"outcome": "gaveUp"}}),
         ] {

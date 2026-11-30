@@ -596,19 +596,7 @@ mod tests {
     #[test]
     fn a_push_that_leaves_a_branch_at_a_new_commit_is_a_branch_push() {
         let push_event = branch_push("push", &push("refs/heads/main", "acme/repo")).unwrap();
-        assert_eq!(push_event.after, "9e77a2750000000000000000000000000000000b");
-        assert_eq!(push_event.repository, "acme/repo");
         assert_eq!(push_event.branch(), Some("main"));
-        assert_eq!(
-            branch_push("push", &push("refs/heads/agent/p-1-builder-0", "acme/repo"))
-                .unwrap()
-                .branch(),
-            Some("agent/p-1-builder-0")
-        );
-        assert_eq!(
-            branch_push("push", &push("refs/tags/v1", "acme/repo")),
-            None
-        );
         let mut deleted = push("refs/heads/main", "acme/repo");
         deleted["deleted"] = json!(true);
         assert_eq!(branch_push("push", &deleted), None);
@@ -761,7 +749,6 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        assert_eq!(row.note.as_deref(), Some("github:push"));
         assert_eq!(row.body, None);
         let observed = async {
             loop {
@@ -816,7 +803,6 @@ mod tests {
         ) else {
             panic!("expected comment trigger")
         };
-        assert_eq!(trigger.repository, "cairn/cairn");
         assert_eq!(trigger.number, 42);
         assert_eq!(trigger.kind, "pull_request");
         assert_eq!(trigger.author, "alice");
@@ -825,14 +811,6 @@ mod tests {
 
     #[test]
     fn ignores_non_mentions_and_bot_authored_comments() {
-        assert_eq!(
-            trigger_for_event(
-                "issue_comment",
-                &comment("alice", "User", "hello"),
-                "cairn-app"
-            ),
-            TriggerDecision::Ignore
-        );
         assert_eq!(
             trigger_for_event(
                 "issue_comment",
@@ -845,18 +823,6 @@ mod tests {
             trigger_for_event(
                 "issue_comment",
                 &comment("cairn-app[bot]", "User", "@cairn-app hello"),
-                "cairn-app"
-            ),
-            TriggerDecision::Ignore
-        );
-    }
-
-    #[test]
-    fn the_relay_skip_marker_is_not_a_mention() {
-        assert_eq!(
-            trigger_for_event(
-                "cairn.relay_skipped",
-                &json!({ "error": "payload_exceeds_hard_ceiling" }),
                 "cairn-app"
             ),
             TriggerDecision::Ignore

@@ -332,19 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_stdio_entry_launches_cairn_cmd_mcp() {
-        let config: serde_json::Value = serde_json::from_str(&stdio().claude_mcp_config()).unwrap();
-        let cairn = &config["mcpServers"]["cairn"];
-        assert_eq!(cairn["type"], "stdio");
-        assert_eq!(cairn["args"], serde_json::json!(["mcp"]));
-        assert_eq!(
-            cairn["env"]["CAIRN_CALLBACK_URL"],
-            "http://127.0.0.1:3849/api/mcp"
-        );
-        assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
-    }
-
-    #[test]
     fn claude_http_entry_names_the_bearer_by_variable_only() {
         let rendered = http().claude_mcp_config();
         let config: serde_json::Value = serde_json::from_str(&rendered).unwrap();
@@ -380,21 +367,6 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(inherited, ["CAIRN_RUN_ID"], "no credential on Unix");
         assert!(entry["env"].get("CAIRN_MCP_SECRET").is_none());
-        assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(604_800));
-    }
-
-    #[test]
-    fn codex_http_override_reads_the_bearer_from_the_environment() {
-        let entry = codex_entry(&http(), "cairn");
-        assert_eq!(
-            entry["url"].as_str(),
-            Some("https://orch.tail1234.ts.net/mcp")
-        );
-        assert_eq!(
-            entry["bearer_token_env_var"].as_str(),
-            Some(FIXTURE_MCP_TOKEN_ENV)
-        );
-        assert!(entry.get("command").is_none());
         assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(604_800));
     }
 

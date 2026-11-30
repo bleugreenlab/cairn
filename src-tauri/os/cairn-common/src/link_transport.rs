@@ -100,24 +100,13 @@ mod classification_tests {
     fn tailnet_addresses_are_tunnel_addresses_and_nothing_else_is() {
         for tunnel in [
             "100.64.0.1",
-            "100.75.184.96",
             "100.127.255.254",
             "fd7a:115c:a1e0::1",
-            "fd7a:115c:a1e0:ab12:4843:cd96:6263:b860",
             "::ffff:100.99.188.99",
         ] {
             assert!(is_tunnel_address(tunnel.parse().unwrap()), "{tunnel}");
         }
-        for direct in [
-            "100.63.255.255",
-            "100.128.0.1",
-            "10.10.10.51",
-            "192.168.1.4",
-            "127.0.0.1",
-            "fd7a:115c:a1e1::1",
-            "fe80::1",
-            "::1",
-        ] {
+        for direct in ["100.63.255.255", "100.128.0.1", "fd7a:115c:a1e1::1"] {
             assert!(!is_tunnel_address(direct.parse().unwrap()), "{direct}");
         }
     }

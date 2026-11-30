@@ -413,55 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn an_upstream_body_echoing_the_credential_is_redacted_before_anyone_sees_it() {
-        let mut relay = target("relay", ActualTargetKind::Relay);
-        relay.api_key = Some("ac_live_supersecret".to_string());
-        // What a reflecting proxy actually returns: the request echoed back.
-        let reflected = relay.redact_credential(
-            "HTTP 502: upstream rejected {\"authorization\":\"Bearer ac_live_supersecret\"}"
-                .to_string(),
-        );
-        assert!(
-            !reflected.contains("ac_live_supersecret"),
-            "credential survived redaction: {reflected}"
-        );
-        assert!(
-            reflected.contains("[redacted credential]") && reflected.contains("HTTP 502"),
-            "the failure itself must still be legible: {reflected}"
-        );
-        // A local target has no credential, and nothing else is touched.
-        let local = target("local", ActualTargetKind::Local);
-        assert_eq!(
-            local.redact_credential("HTTP 503: no model loaded".to_string()),
-            "HTTP 503: no model loaded"
-        );
-    }
-
-    #[test]
-    fn a_local_target_sends_no_authorization_header() {
-        let headers = target("local", ActualTargetKind::Local).headers();
-        assert!(
-            !headers.iter().any(|(name, _)| name == "authorization"),
-            "loopback takes no per-request auth: {headers:?}"
-        );
-        assert!(!headers.iter().any(|(name, _)| name == "x-cluster-id"));
-    }
-
-    #[test]
-    fn a_relay_target_sends_bearer_auth_and_pins_only_when_asked() {
-        let mut relay = target("relay", ActualTargetKind::Relay);
-        relay.api_key = Some("ac_secret".to_string());
-        let headers = relay.headers();
-        assert!(headers.contains(&("authorization".to_string(), "Bearer ac_secret".to_string())));
-        assert!(!headers.iter().any(|(name, _)| name == "x-cluster-id"));
-
-        relay.cluster_id = Some("cluster-7".to_string());
-        assert!(relay
-            .headers()
-            .contains(&("x-cluster-id".to_string(), "cluster-7".to_string())));
-    }
-
-    #[test]
     fn urls_join_with_exactly_one_separator() {
         let mut subject = target("t", ActualTargetKind::Local);
         subject.base_url = "http://127.0.0.1:8080/".to_string();

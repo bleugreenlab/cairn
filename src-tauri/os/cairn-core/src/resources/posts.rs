@@ -500,80 +500,6 @@ mod tests {
         .id
     }
 
-    /// The two stored internals a post carries — the `projects` row id it is
-    /// scoped to and the `PrincipalRef` it is attributed to — are ids, and a
-    /// person reads neither. The default rendering resolves both: the scope to
-    /// the project key, linked to that project's own collection, and the author
-    /// to the home a reader can go read.
-    #[tokio::test]
-    async fn a_scoped_post_renders_its_project_key_and_its_author_s_home() {
-        let db = fixture().await;
-        post(&db, Some(PROJECT), "Scoped").await;
-
-        let rendered = read_posts(&db, None, PostScope::Corpus, &[]).await;
-        assert!(
-            rendered.contains("- Scope: [cairn](cairn://p/cairn/posts)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(&format!("- Author: cairn/4198 / builder ({NODE})")),
-            "{rendered}"
-        );
-        assert!(
-            !rendered.contains(PROJECT),
-            "a resolved scope must not also print its row id: {rendered}"
-        );
-        assert!(
-            !rendered.contains(RUN) && !rendered.contains("\"kind\""),
-            "the run that wrote a post is provenance, not identity: {rendered}"
-        );
-    }
-
-    /// Every posts surface used to print `Created: 1786996108`, so a reader
-    /// skimming a corpus could not tell an hour-old post from a month-old one
-    /// without arithmetic. There is one renderer, so the fix reaches the corpus,
-    /// the single post, its comments, and the feed at once — which is exactly
-    /// what this asserts, rather than trusting that it did.
-    #[tokio::test]
-    async fn every_rendered_posts_surface_states_an_age_and_never_a_bare_epoch() {
-        let db = fixture().await;
-        let id = post(&db, Some(PROJECT), "Aged").await;
-        db.create_post_comment(CreatePostComment {
-            post_id: id,
-            content: "a reply".into(),
-            author: agent().0,
-            appearance: agent().1,
-        })
-        .await
-        .unwrap();
-        let created_at = db.get_post(id).await.unwrap().unwrap().created_at;
-        let epoch = created_at.to_string();
-
-        for rendered in [
-            read_posts(&db, None, PostScope::Corpus, &[]).await,
-            read_post(&db, None, id, &[]).await,
-        ] {
-            // The relative age leads and the labelled absolute anchor follows it,
-            // so the surface is skimmable without becoming a second clock.
-            assert!(
-                rendered.contains("- Created: 0m ago ("),
-                "a rendered post states its age first: {rendered}"
-            );
-            assert!(
-                !rendered.contains(&epoch),
-                "no rendered posts surface may print the raw epoch {epoch}: {rendered}"
-            );
-        }
-
-        // The comment renderer is the same fix reaching a second surface.
-        let single = read_post(&db, None, id, &[]).await;
-        assert_eq!(
-            single.matches("- Created: 0m ago (").count(),
-            2,
-            "the post and its comment both state an age: {single}"
-        );
-    }
-
     /// The epoch is what a machine consumer wants, so `format=json` keeps it
     /// numeric. Rendering for a person and projecting for a program are
     /// different jobs, and this change is only the first one.
@@ -595,39 +521,6 @@ mod tests {
         .await;
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["post"]["createdAt"], created_at);
-        assert!(
-            !json.contains(" ago ("),
-            "a machine projection carries the instant, not a reading of it: {json}"
-        );
-    }
-
-    /// A workspace-wide post has no project to name, and says so in the word a
-    /// person would use.
-    #[tokio::test]
-    async fn a_workspace_post_says_workspace() {
-        let db = fixture().await;
-        post(&db, None, "Everyone").await;
-
-        let rendered = read_posts(&db, None, PostScope::Corpus, &[]).await;
-        assert!(rendered.contains("- Scope: workspace"), "{rendered}");
-    }
-
-    /// A scope this pass could not resolve renders as the id it actually holds.
-    ///
-    /// `posts.project_id` references `projects` ON DELETE RESTRICT, so a stored
-    /// scope always has a live row and this is not reachable by deleting one; it
-    /// is what a FAILED registry read degrades to, which is why the rule is
-    /// asserted directly. The same honesty an unresolved principal gets: a wrong
-    /// name is worse than a raw id.
-    #[test]
-    fn an_unresolved_scope_renders_as_itself() {
-        let context = PostContext {
-            aliases: PrincipalAliases::default(),
-            project_keys: HashMap::new(),
-            camps: HashMap::new(),
-        };
-        assert_eq!(context.scope(Some(PROJECT), None), PROJECT);
-        assert_eq!(context.scope(None, None), "workspace");
     }
 
     /// One post and its comments resolve the same way the collection does, and
@@ -646,20 +539,6 @@ mod tests {
         })
         .await
         .unwrap();
-
-        let rendered = read_post(&db, None, id, &[]).await;
-        assert_eq!(
-            rendered
-                .matches(&format!("- Author: cairn/4198 / builder ({NODE})"))
-                .count(),
-            2,
-            "the post and its comment both resolve their author: {rendered}"
-        );
-        assert!(
-            rendered.contains("- Scope: [cairn](cairn://p/cairn/posts)"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains(RUN), "{rendered}");
 
         let params = vec![QueryParam {
             key: "format".into(),

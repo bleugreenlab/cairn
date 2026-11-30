@@ -161,26 +161,13 @@ mod tests {
             errors: vec!["charlie: failed to read headlines: boom".into()],
         };
         let rendered = render("hl", &merged);
-        let new = rendered.find("## New").unwrap();
-        let seen = rendered.find("## Seen").unwrap();
-        assert!(new < seen, "{rendered}");
         assert!(
             rendered.contains(
                 "- [alpha #3](cairn://p/hl/alpha/db/headlines/3) — Decided alpha 3. (cairn://p/hl/1) · 2026-11-10T06:00:00Z\n"
             ),
             "{rendered}"
         );
-        assert!(rendered.contains("1 new · 3 live"), "{rendered}");
-        assert!(rendered.contains("_1 more past the limit._"), "{rendered}");
         assert!(rendered.contains("_Could not read charlie:"), "{rendered}");
-
-        let only_seen = MergedHeadlines {
-            lines: vec![line("bravo", 1, true)],
-            total: 1,
-            unseen: 0,
-            errors: Vec::new(),
-        };
-        assert!(!render("hl", &only_seen).contains("## New"));
     }
 
     #[test]

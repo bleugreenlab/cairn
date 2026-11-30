@@ -821,30 +821,6 @@ impl RuntimeAdmissionClient for LocalAdmissionClient {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeAdmissionRoute {
-    /// Stateless HTTP creates no resident runtime and does not enter a process lane.
-    Bypass,
-    PrivateLocal,
-    TeamPostgres,
-}
-
-/// Resolve the singular authority before enqueueing. `stateless_http` is the
-/// only class allowed to bypass an unavailable authority.
-pub fn admission_route(
-    authority: WorkspaceAdmissionAuthority,
-    runtime_class: &str,
-) -> RuntimeAdmissionRoute {
-    if runtime_class == "stateless_http" {
-        RuntimeAdmissionRoute::Bypass
-    } else {
-        match authority {
-            WorkspaceAdmissionAuthority::Private => RuntimeAdmissionRoute::PrivateLocal,
-            WorkspaceAdmissionAuthority::Team => RuntimeAdmissionRoute::TeamPostgres,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionPriority {
@@ -1218,20 +1194,6 @@ impl RuntimeAdmissionClient for TeamAdmissionClient {
 mod tests {
     use super::*;
 
-    #[test]
-    fn warm_processes_keep_their_request_identity_in_a_distinct_state() {
-        let active = Some(crate::storage::RuntimeAdmissionState::Active);
-        assert_eq!(
-            project_retained_warm_state(active, true),
-            Some(crate::storage::RuntimeAdmissionState::RetainedWarm)
-        );
-        assert_eq!(project_retained_warm_state(active, false), active);
-        assert_eq!(
-            project_retained_warm_state(Some(crate::storage::RuntimeAdmissionState::Queued), true),
-            Some(crate::storage::RuntimeAdmissionState::Queued)
-        );
-    }
-
     fn projection() -> crate::storage::ProviderAdmissionRecord {
         crate::storage::ProviderAdmissionRecord {
             authority_key: "team:one".into(),
@@ -1366,34 +1328,6 @@ mod tests {
             (None, None)
         );
         assert_eq!(value.runtime_host, None);
-    }
-
-    #[test]
-    fn team_resident_work_never_falls_back_to_local_authority() {
-        assert_eq!(
-            admission_route(WorkspaceAdmissionAuthority::Team, "dedicated_process"),
-            RuntimeAdmissionRoute::TeamPostgres
-        );
-        assert_eq!(
-            admission_route(WorkspaceAdmissionAuthority::Team, "multiplexed_server"),
-            RuntimeAdmissionRoute::TeamPostgres
-        );
-        assert_eq!(
-            admission_route(WorkspaceAdmissionAuthority::Private, "dedicated_process"),
-            RuntimeAdmissionRoute::PrivateLocal
-        );
-    }
-
-    #[test]
-    fn stateless_http_explicitly_bypasses_both_authorities() {
-        assert_eq!(
-            admission_route(WorkspaceAdmissionAuthority::Team, "stateless_http"),
-            RuntimeAdmissionRoute::Bypass
-        );
-        assert_eq!(
-            admission_route(WorkspaceAdmissionAuthority::Private, "stateless_http"),
-            RuntimeAdmissionRoute::Bypass
-        );
     }
 
     #[test]

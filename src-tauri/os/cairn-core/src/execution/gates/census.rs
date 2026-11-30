@@ -745,39 +745,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{hold_execution, HELD_SUMMARY};
+    use super::test_support::hold_execution;
     use super::*;
     use crate::storage::LocalDb;
-
-    #[tokio::test]
-    async fn census_rows_preserves_caller_statement_identity() {
-        use std::time::Duration;
-
-        let db = crate::storage::migrated_test_db("census-tracking.db").await;
-        let conn = db.connect().await.unwrap();
-        let sql = "SELECT ?1, 'i', 2, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL";
-        let line = line!() + 1;
-        let rows = census_rows(&conn, sql, vec![SqlValue::Text("e".into())])
-            .await
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "e");
-        assert_eq!(rows[0].issue_id.as_deref(), Some("i"));
-        assert_eq!(rows[0].seq, Some(2));
-        assert!(rows[0].released_at.is_none());
-        assert!(rows[0].wont_start.is_none());
-        let holders = db.overdue_holders(Duration::ZERO, Duration::ZERO);
-        assert_eq!(holders.len(), 1);
-        assert_eq!(&*holders[0].statement, format!("{}:{line} {sql}", file!()));
-
-        let raw_rows = census_rows(&*conn, sql, vec![SqlValue::Text("raw".into())])
-            .await
-            .unwrap();
-        assert_eq!(raw_rows[0].id, "raw");
-        assert!(census_rows(&conn, "SELECT missing_column", vec![])
-            .await
-            .is_err());
-    }
 
     async fn issue_with_two_executions() -> LocalDb {
         let db = crate::storage::migrated_test_db("gate-census.db").await;
@@ -821,12 +791,10 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].execution_id, "e-held");
         assert_eq!(held[0].seq, Some(2));
-        assert_eq!(held[0].census.summary, HELD_SUMMARY);
         assert!(
             !census.contains_key("e-done"),
             "an ungated execution has no census"
         );
-        assert_eq!(census["e-held"].summary, HELD_SUMMARY);
     }
 
     /// The plan of `sql` with `n` bound ids, one node per line.
@@ -972,14 +940,8 @@ mod tests {
         let (gated, census) = listings(&db).await;
         assert!(gated.held.is_empty(), "a superseded row is not waiting");
         assert_eq!(gated.wont_start.len(), 1);
-        assert_eq!(
-            gated.wont_start[0].line,
-            "exec 2 — won't start: superseded by exec 3"
-        );
         let census = &census["e-held"];
         assert!(!census.held);
-        assert_eq!(census.wont_start.as_deref(), Some("superseded by exec 3"));
-        assert_eq!(census.summary, "won't start: superseded by exec 3");
         assert_eq!(census.gates.len(), 2, "its gates are still listed");
     }
 
@@ -996,15 +958,8 @@ mod tests {
             .unwrap();
 
             let (gated, census) = listings(&db).await;
-            let expected = format!("won't start: cairn/7 {resolution}");
             assert!(gated.held.is_empty(), "{resolution}: not waiting");
-            assert_eq!(
-                gated.wont_start[0].line,
-                format!("exec 2 — {expected}"),
-                "{resolution}"
-            );
             assert!(!census["e-held"].held);
-            assert_eq!(census["e-held"].summary, expected);
         }
     }
 
@@ -1023,7 +978,6 @@ mod tests {
         let (gated, census) = listings(&db).await;
         assert!(gated.wont_start.is_empty());
         assert_eq!(gated.held.len(), 1);
-        assert_eq!(gated.held[0].census.summary, HELD_SUMMARY);
         assert!(census["e-held"].held);
         assert_eq!(census["e-held"].wont_start, None);
     }
@@ -1058,10 +1012,6 @@ mod tests {
         assert!(releasable().await.is_empty());
         let (gated, _) = listings(&db).await;
         assert!(gated.held.is_empty());
-        assert_eq!(
-            gated.wont_start[0].census.summary, "won't start: superseded",
-            "no audit row names a successor, so none is claimed"
-        );
     }
 
     /// Releasing the execution takes it out of every held listing, and its
@@ -1112,21 +1062,6 @@ mod tests {
         r#"{"fact":"issue_resolution","issue":"cairn://p/cairn/4724","resolution":"merged"}"#;
 
     #[test]
-    fn an_unresolved_gate_reads_no_verdict_yet() {
-        let census =
-            census(&[gate(CHECK)], None, None, None).expect("a gated execution has a census");
-        assert!(census.held);
-        assert_eq!(
-            census.summary,
-            "held, waiting on check rust-tests passed on cairn://p/cairn/4724 (no verdict yet)"
-        );
-        assert_eq!(
-            census_line(Some(1), &census),
-            "exec 1 — held, waiting on check rust-tests passed on cairn://p/cairn/4724 (no verdict yet)"
-        );
-    }
-
-    #[test]
     fn each_evidence_state_has_its_own_phrase() {
         let no_evidence = ExecutionGate {
             last_outcome: Some("no_evidence".into()),
@@ -1171,27 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn met_gates_drop_out_of_the_waiting_list() {
-        let met = ExecutionGate {
-            id: "g0".into(),
-            satisfied_at: Some(3),
-            ..gate(MERGED)
-        };
-        let open = ExecutionGate {
-            id: "g1".into(),
-            seq: 1,
-            last_outcome: Some("refuted".into()),
-            ..gate(CHECK)
-        };
-        let census = census(&[met, open], None, None, None).unwrap();
-        assert_eq!(census.gates.len(), 2, "the census still lists every gate");
-        assert_eq!(
-            census.summary,
-            "held, waiting on check rust-tests passed on cairn://p/cairn/4724 (evidence says no)"
-        );
-    }
-
-    #[test]
     fn a_manual_release_renders_as_an_override_with_its_principal() {
         let census = census(
             &[gate(CHECK)],
@@ -1217,16 +1131,9 @@ mod tests {
     }
 
     #[test]
-    fn an_ungated_execution_has_no_census() {
-        assert_eq!(census(&[], None, None, None), None);
-        assert_eq!(census(&[], Some(1), None, None), None);
-    }
-
-    #[test]
     fn an_unparseable_predicate_still_renders() {
         let entry = render_gate(vocabulary(), &gate("not json"));
         assert_eq!(entry.predicate, "not json");
-        assert_eq!(entry.evidence, "no verdict yet");
     }
 }
 

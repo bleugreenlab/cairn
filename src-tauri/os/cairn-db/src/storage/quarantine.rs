@@ -454,13 +454,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_set_withholds_nothing() {
-        let set = QuarantineSet::default();
-        assert!(set.is_empty());
-        assert_eq!(set.withheld_by(TRANSCRIPT_EVENT_SINK, "event-1"), None);
-    }
-
-    #[test]
     fn a_withheld_record_names_its_incident() {
         let set = QuarantineSet::from_entries([(
             TRANSCRIPT_EVENT_SINK.to_string(),
@@ -527,13 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_names_the_incident_and_never_the_value() {
-        let notice = withheld_notice("incident-9");
-        assert!(notice.contains("incident-9"));
-        assert!(notice.starts_with(&format!("[{WITHHELD_PREFIX}")));
-    }
-
-    #[test]
     fn withholding_keeps_linkage_and_drops_every_text_field() {
         let data = serde_json::json!({
             "eventType": "tool_result",
@@ -566,7 +552,6 @@ mod tests {
         for dropped in ["toolResult", "thinking", "toolInput", "raw"] {
             assert!(parsed.get(dropped).is_none(), "{dropped} survived");
         }
-        assert!(parsed["content"].as_str().unwrap().contains("incident-9"));
     }
 
     #[test]

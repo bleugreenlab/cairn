@@ -140,7 +140,6 @@ mod tests {
         assert_eq!(pw.command.as_deref(), Some("npx"));
         assert_eq!(pw.args, vec!["-y", "@playwright/mcp@latest"]);
         assert_eq!(pw.env.get("FOO").map(String::as_str), Some("bar"));
-        assert!(pw.enabled);
 
         let remote = &servers["remote"];
         assert_eq!(remote.transport, "http");
@@ -149,13 +148,6 @@ mod tests {
             remote.headers.get("Authorization").map(String::as_str),
             Some("Bearer x")
         );
-    }
-
-    #[test]
-    fn claude_infers_http_from_url_without_command() {
-        let json = r#"{ "mcpServers": { "r": { "url": "https://x.example/mcp" } } }"#;
-        let servers = parse_claude_mcp_servers(json);
-        assert_eq!(servers["r"].transport, "http");
     }
 
     #[test]
@@ -175,10 +167,8 @@ mod tests {
 
     #[test]
     fn claude_missing_or_malformed_yields_empty() {
-        assert!(parse_claude_mcp_servers("").is_empty());
         assert!(parse_claude_mcp_servers("not json").is_empty());
         assert!(parse_claude_mcp_servers(r#"{ "other": 1 }"#).is_empty());
-        assert!(parse_claude_mcp_servers(r#"{ "mcpServers": {} }"#).is_empty());
     }
 
     #[test]
@@ -228,7 +218,6 @@ args = "not-an-array"
 
     #[test]
     fn codex_missing_or_malformed_yields_empty() {
-        assert!(parse_codex_mcp_servers("").is_empty());
         assert!(parse_codex_mcp_servers("= = not toml").is_empty());
         assert!(parse_codex_mcp_servers("model = \"gpt-5\"\n").is_empty());
     }

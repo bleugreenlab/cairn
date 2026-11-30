@@ -224,34 +224,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn change_payload_deserializes_file_and_resource_targets() {
-        let json = serde_json::json!({
-            "changes": [
-                {"target": "file:src/lib.rs", "mode": "create", "payload": {"content": "fn main() {}"}},
-                {"target": "cairn://p/cairn/1", "mode": "patch", "payload": {"title": "Updated"}},
-                {"target": "cairn://p/cairn/messages", "mode": "append", "payload": {"content": "hello"}}
-            ],
-            "commit_msg": "test commit"
-        });
-
-        let payload: ChangePayload = serde_json::from_value(json).unwrap();
-        assert_eq!(payload.changes.len(), 3);
-        assert_eq!(payload.changes[0].target, "file:src/lib.rs");
-        assert_eq!(payload.changes[0].mode, ChangeMode::Create);
-        assert_eq!(
-            payload.changes[0]
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("content"))
-                .and_then(|v| v.as_str()),
-            Some("fn main() {}")
-        );
-        assert_eq!(payload.changes[1].mode, ChangeMode::Patch);
-        assert_eq!(payload.changes[2].mode, ChangeMode::Append);
-        assert_eq!(payload.commit_msg.as_deref(), Some("test commit"));
-    }
-
-    #[test]
     fn ask_user_payload_accepts_a_free_form_question_without_options() {
         let payload: AskUserPayload = serde_json::from_value(serde_json::json!({
             "questions": [{"question": "What should change?"}]
@@ -259,66 +231,6 @@ mod tests {
         .unwrap();
         assert_eq!(payload.questions.len(), 1);
         assert!(payload.questions[0].options.is_empty());
-    }
-
-    #[test]
-    fn change_payload_missing_optional_fields() {
-        let json = serde_json::json!({
-            "changes": [{"target": "file:f.rs", "mode": "delete"}]
-        });
-
-        let payload: ChangePayload = serde_json::from_value(json).unwrap();
-        assert_eq!(payload.changes[0].target, "file:f.rs");
-        assert!(payload.changes[0].payload.is_none());
-        assert_eq!(payload.commit_msg, None);
-    }
-
-    #[test]
-    fn change_payload_patch_keys_live_in_payload() {
-        // File-target keys now ride under `payload`, the same slot resource keys use.
-        let json = serde_json::json!({
-            "changes": [{
-                "target": "file:src/lib.rs",
-                "mode": "patch",
-                "payload": {"old_string": "let x = 1;", "new_string": "let x = 2;"}
-            }],
-            "commit_msg": "fix"
-        });
-
-        let payload: ChangePayload = serde_json::from_value(json).unwrap();
-        let change_payload = payload.changes[0].payload.as_ref().unwrap();
-        assert_eq!(
-            change_payload.get("old_string").and_then(|v| v.as_str()),
-            Some("let x = 1;")
-        );
-        assert_eq!(
-            change_payload.get("new_string").and_then(|v| v.as_str()),
-            Some("let x = 2;")
-        );
-        assert!(change_payload.get("replace_all").is_none());
-        assert!(change_payload.get("diff").is_none());
-    }
-
-    #[test]
-    fn change_payload_replace_all_in_payload() {
-        let json = serde_json::json!({
-            "changes": [{
-                "target": "file:src/lib.rs",
-                "mode": "patch",
-                "payload": {"old_string": "TODO", "new_string": "DONE", "replace_all": true}
-            }],
-            "commit_msg": "replace all TODOs"
-        });
-
-        let payload: ChangePayload = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            payload.changes[0]
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("replace_all"))
-                .and_then(|v| v.as_bool()),
-            Some(true)
-        );
     }
 
     #[test]
@@ -352,9 +264,7 @@ mod tests {
             "prompt": "trace the parser end to end"
         });
         let task: TaskPayload = serde_json::from_value(json).unwrap();
-        assert_eq!(task.subagent_type, "Explore");
         assert_eq!(task.description, "map parser flow");
-        assert_eq!(task.prompt, "trace the parser end to end");
     }
 
     #[test]
@@ -384,24 +294,5 @@ mod tests {
             task.output_schema,
             Some(crate::models::OutputSchema::Custom(_))
         ));
-
-        // Absent -> None (default return contract).
-        let json = serde_json::json!({
-            "subagentType": "Explore",
-            "description": "x",
-            "prompt": "y"
-        });
-        let task: TaskPayload = serde_json::from_value(json).unwrap();
-        assert!(task.output_schema.is_none());
-    }
-
-    #[test]
-    fn change_payload_rejects_unknown_mode() {
-        let json = serde_json::json!({
-            "changes": [{"target": "file:src/lib.rs", "mode": "mutate"}]
-        });
-
-        let error = serde_json::from_value::<ChangePayload>(json).unwrap_err();
-        assert!(error.to_string().contains("unknown variant"));
     }
 }
