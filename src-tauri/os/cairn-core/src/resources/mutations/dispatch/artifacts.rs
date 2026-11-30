@@ -238,7 +238,10 @@ pub(super) async fn dispatch(
                     }
                     "close" => {
                         if dry_run {
-                            format!("Would close PR for {node_id}/{artifact_label}")
+                            crate::pr_data::actions::close_preview(
+                                crate::pr_data::actions::assess_close(orch, &job_id).await,
+                                &format!("{node_id}/{artifact_label}"),
+                            )
                         } else {
                             crate::pr_data::actions::close_pr_for_job(
                                 orch,

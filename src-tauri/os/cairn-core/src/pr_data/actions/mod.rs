@@ -9,6 +9,7 @@
 //! `action` key.
 
 mod child_landing;
+mod close;
 mod config_preflight;
 mod conflict;
 mod context;
@@ -28,6 +29,7 @@ mod seal_tests;
 #[cfg(test)]
 mod test_support;
 
+pub use close::{assess_close, close_preview, close_reply, CloseRetirement};
 pub(crate) use conflict::{
     conflict_recovery_hint, format_conflicted_commits, immutable_store_read,
     source_conflict_report, unknown_conflict_note, SourceConflicts, StoreView,
@@ -58,7 +60,8 @@ pub use merge::{
     MergeReply,
 };
 pub use refresh::{
-    close_pr_for_job, refresh_pr_for_job, refresh_pr_for_job_live, render_live_pr_section,
+    close_pr_for_job, close_pr_with_assessment, refresh_pr_for_job, refresh_pr_for_job_live,
+    render_live_pr_section,
 };
 #[cfg(test)]
 pub(crate) use resolution::resolve_pr_node_landed;

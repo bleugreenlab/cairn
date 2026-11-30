@@ -271,6 +271,160 @@ async fn unknown_or_non_string_precondition_is_refused_on_every_merge_surface() 
     );
 }
 
+async fn change(orch: &Orchestrator, payload: serde_json::Value, preview: bool) -> String {
+    change_target(orch, "cairn://p/pra/1/1/builder/pr", payload, preview).await
+}
+
+/// A local merge request for the fixture's `feature` branch: no GitHub number,
+/// so a close runs end to end without touching GitHub.
+async fn insert_local_merge_request(db: &LocalDb, project_id: &str, issue_id: &str) {
+    db.execute(
+        "INSERT INTO merge_requests (
+            id, job_id, project_id, issue_id, title, source_branch, target_branch,
+            status, merge_method, opened_at, updated_at, is_local
+         ) VALUES ('mr-1', 'job-builder', ?1, ?2, 'PR', 'feature', 'main', 'open', 'squash', 1, 1, 1)",
+        params![project_id, issue_id],
+    )
+    .await
+    .unwrap();
+}
+
+fn feature_head(fixture: &RetryFixture) -> Option<String> {
+    let config = common::config_dir(&fixture.temp);
+    let jj = cairn_core::internal::jj::environment(&fixture.orch.jj_binary_path, &config);
+    let store =
+        cairn_core::internal::jj::project_store_dir(&config, &fixture.temp.path().join("repo"));
+    cairn_core::internal::jj::bookmark_commit(&jj, &store, "feature")
+}
+
+async fn close_state(db: &LocalDb) -> (String, String) {
+    let mr = db
+        .query_text("SELECT status FROM merge_requests WHERE id = 'mr-1'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let issue = db
+        .query_text("SELECT status FROM issues WHERE number = 1", ())
+        .await
+        .unwrap()
+        .unwrap();
+    (mr, issue)
+}
+
+/// Calling `close` is the decision: a close of a branch holding commits not on
+/// the target, on an issue with live work, proceeds on the first call. Its
+/// reply names the issue it resolved, the branch and head it retires, and the
+/// work it stopped, and each claim holds afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_of_unmerged_live_work_proceeds_and_reports_what_it_retired() {
+    let fixture = RetryFixture::new().await;
+    fixture.repair_head();
+    insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    fixture
+        .db
+        .execute(
+            "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+             VALUES ('job-reviewer', 'exec-1', 'reviewer', ?1, ?2, 'reviewer', 'pending', 3, 3, 'reviewer')",
+            params![fixture.issue_id.as_str(), fixture.project_id.as_str()],
+        )
+        .await
+        .unwrap();
+    let head = feature_head(&fixture).expect("the sealed branch has a head");
+
+    let result = change(&fixture.orch, json!({ "action": "close" }), false).await;
+    let reported = format!(
+        "Closed the local PR; resolved pra/1 as closed; retired branch feature at {}, which holds commits not on main (never published to GitHub, so no pull request ref holds its commits); stopped its live work: reviewer (queued, never started).",
+        &head[..12]
+    );
+    assert!(
+        result.contains(&reported),
+        "expected {reported:?} in {result}"
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("closed".to_string(), "closed".to_string())
+    );
+    assert_eq!(
+        fixture
+            .db
+            .query_text("SELECT status FROM jobs WHERE id = 'job-reviewer'", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("cancelled"),
+        "the live work the reply names was stopped"
+    );
+
+    await_feature_retired(&fixture).await;
+}
+
+async fn await_feature_retired(fixture: &RetryFixture) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while feature_head(fixture).is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "teardown never retired the branch the reply named"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// A branch whose commits are all on the target is retired too, and the reply
+/// says no unmerged work went with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_of_a_fully_merged_branch_reports_no_unmerged_work_retired() {
+    let fixture = RetryFixture::new().await;
+    insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    let head = feature_head(&fixture).expect("the provisioned branch has a head");
+
+    let result = change(&fixture.orch, json!({ "action": "close" }), false).await;
+    let reported = format!(
+        "Closed the local PR; resolved pra/1 as closed; retired branch feature at {}, whose commits are all on main (",
+        &head[..12]
+    );
+    assert!(
+        result.contains(&reported),
+        "expected {reported:?} in {result}"
+    );
+    assert!(
+        !result.contains("commits not on"),
+        "a merged branch carries no unmerged work: {result}"
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("closed".to_string(), "closed".to_string())
+    );
+    await_feature_retired(&fixture).await;
+}
+
+/// What a close retires is narration: when it cannot be assessed, the close
+/// still runs in full and its reply says the listing was unavailable and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_whose_assessment_fails_still_closes_and_says_so() {
+    let fixture = RetryFixture::new().await;
+    fixture.repair_head();
+    insert_local_merge_request(&fixture.db, &fixture.project_id, &fixture.issue_id).await;
+    assert!(feature_head(&fixture).is_some());
+
+    let reply = cairn_core::pr_data::actions::close_pr_with_assessment(
+        &fixture.orch,
+        "job-builder",
+        None,
+        Err("the branch store was unreadable".to_string()),
+    )
+    .await
+    .expect("a failed assessment never fails the close");
+    assert_eq!(
+        reply,
+        "Closed the local PR; resolved its issue as closed; retired its branches (never published to GitHub, so no pull request ref holds its commits). The listing of what was retired is unavailable: the branch store was unreadable."
+    );
+    assert_eq!(
+        close_state(&fixture.db).await,
+        ("closed".to_string(), "closed".to_string())
+    );
+    await_feature_retired(&fixture).await;
+}
+
 /// The reducer's effects are inspected, never executed: these fixtures prove
 /// redispatch without publishing to GitHub or needing a remote repository.
 async fn reduce_pr(orch: &Orchestrator) -> Vec<String> {

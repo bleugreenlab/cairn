@@ -1360,13 +1360,33 @@ async fn refresh_unbound_pr_for_job(
     })
 }
 
-/// Close a PR without merging, mark the `merge_requests` row closed, and tear
-/// down the issue's worktrees.
+/// Close a PR without merging: abandon the attempt. The `merge_requests` row is
+/// marked closed, the PR's issue resolves as closed (stopping its live work),
+/// and the issue's branches are retired in background teardown. The reply
+/// names what the close did (see [`super::assess_close`]).
 pub async fn close_pr_for_job(
     orch: &Orchestrator,
     job_id: &str,
     attribution: Option<super::PrResolutionAttribution>,
 ) -> Result<String, String> {
+    // Assessed before the close acts: afterwards the issue is terminal and
+    // teardown is already retiring its branches. The assessment only narrates,
+    // so its failure is carried into the reply and never stops the close.
+    let assessment = super::assess_close(orch, job_id).await;
+    close_pr_with_assessment(orch, job_id, attribution, assessment).await
+}
+
+/// [`close_pr_for_job`] with the account of what it retires already taken.
+pub async fn close_pr_with_assessment(
+    orch: &Orchestrator,
+    job_id: &str,
+    attribution: Option<super::PrResolutionAttribution>,
+    assessment: Result<super::CloseRetirement, String>,
+) -> Result<String, String> {
+    if let Err(error) = &assessment {
+        log::warn!("PR close for job {job_id}: what it retires could not be assessed: {error}");
+    }
+
     // Route to the owning database (team replica or private DB); the PR's
     // `merge_requests` row lives there. GitHub credentials stay on the private DB.
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
@@ -1389,7 +1409,9 @@ pub async fn close_pr_for_job(
     // Release runtime resources and apply the established branch cleanup policy.
     // This runs after the cascade above has stopped the issue's agents: killing
     // a live agent's terminals only invites it to open new ones.
-    if let Some(issue_id) = load_mr_issue_id(&db, &mr_id).await? {
+    let issue_id = load_mr_issue_id(&db, &mr_id).await?;
+    let had_issue = issue_id.is_some();
+    if let Some(issue_id) = issue_id {
         let orch_inner = orch.clone();
         cairn_common::task::spawn(async move {
             if let Err(e) = cleanup_issue_jobs(
@@ -1407,7 +1429,11 @@ pub async fn close_pr_for_job(
     // Refresh PR details to get closed state.
     let _ = refresh_pr_for_job(orch, job_id).await;
 
-    Ok("PR closed successfully".to_string())
+    Ok(super::close_reply(
+        &assessment,
+        mr_context.github_pr_number,
+        had_issue,
+    ))
 }
 
 /// The line that dates a render's perishable facts: when the snapshot behind
@@ -1486,13 +1512,13 @@ fn render_unbound_section(
         // A local-only change really is an open PR: it merges through the branch
         // store, so the full action set applies.
         PrState::Open => out.push_str(&format!(
-            "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump).\n- [close]({uri}): patch with action:\"close\".\n- [refresh]({uri}): patch with action:\"refresh\".",
+            "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump).\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed and retires its branch, stopping the issue's live work; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.\n- [refresh]({uri}): patch with action:\"refresh\".",
             uri = artifact_uri
         )),
         // Nothing is open, so there is nothing to merge. `refresh` is the repair:
         // it re-probes and binds the pull request if one now exists.
         PrState::Unpublished => out.push_str(&format!(
-            "\n## actions\n- [refresh]({uri}): patch with action:\"refresh\" to re-check GitHub and bind the pull request if one now exists.\n- [close]({uri}): patch with action:\"close\" to abandon this change.",
+            "\n## actions\n- [refresh]({uri}): patch with action:\"refresh\" to re-check GitHub and bind the pull request if one now exists.\n- [close]({uri}): patch with action:\"close\" to abandon this change: it resolves the issue as closed, stopping its live work, and retires its branch, which is then the only copy of its commits; continuing takes a successor issue.",
             uri = artifact_uri
         )),
         PrState::Merged | PrState::Closed => {}
@@ -1737,7 +1763,7 @@ pub async fn render_live_pr_section(
 /// moved past.
 fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
     let mut actions = format!(
-        "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\". e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
+        "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
     );
     if offer_publish {
         actions.push_str(&format!(

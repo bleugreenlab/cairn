@@ -343,7 +343,7 @@ pub(crate) const PR_PRECONDITION: KeySpec = KeySpec::new(
 pub(crate) const NODE_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "stop|retry|merge|close|refresh|publish — retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced (mutually exclusive with confirmed)",
+    "stop|retry|merge|close|refresh|publish — retry starts a fresh publication attempt cycle on a failed `pr` action node only (published nodes use refresh); stop interrupts the node's active turn and parks the session warm (resumable, not a kill; cascades to child runs); merge|close|refresh|publish operate on the PR a `pr` action node produced; close abandons the attempt on the first call: it closes the PR, resolves its issue as closed (stopping the issue's live work) and retires the issue's branch, and the reply names the branch and head it retired; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing the work takes a successor issue; no route sets a PR aside while keeping its issue, because every close resolves it (mutually exclusive with confirmed)",
 );
 /// Dedicated to the attachment member, and deliberately not shared: no sibling
 /// contract can copy a durable object into a cell.
