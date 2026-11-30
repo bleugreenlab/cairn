@@ -657,6 +657,7 @@ pub(super) async fn preview_change(
             held_publications: Vec::new(),
             advance_pending: None,
             blocking: None,
+            adjustments: Vec::new(),
         })
         .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
     }
@@ -676,6 +677,7 @@ pub(super) async fn preview_change(
         held_publications: Vec::new(),
         advance_pending: None,
         blocking: None,
+        adjustments: Vec::new(),
     })
     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
 }
@@ -702,13 +704,9 @@ pub(super) async fn handle_apply_change(
         return Some("Invalid payload: mode=apply requires current run_id".to_string());
     };
     // Apply is the step that writes, so it — not the read-only preview — carries
-    // the commit_msg that commits the landed edits.
-    let Some(apply_commit_msg) = payload.commit_msg.clone() else {
-        return Some(
-            "Invalid payload: mode=apply requires a commit_msg so the landed edits are committed"
-                .to_string(),
-        );
-    };
+    // the commit_msg that commits the landed edits. Without one, the message
+    // is written from the previewed call's targets once it is loaded.
+    let apply_commit_msg = payload.commit_msg.clone();
     let event_seq = match extract_event_seq_from_apply_target(&payload.changes[0].target) {
         Ok(seq) => seq,
         Err(error) => return Some(error),
@@ -801,7 +799,29 @@ pub(super) async fn handle_apply_change(
     original_payload.preview = Some(false);
     // The apply call's commit_msg lands the edits; the stored preview carried
     // none (a preview writes nothing).
-    original_payload.commit_msg = Some(apply_commit_msg);
+    let derived = apply_commit_msg.is_none();
+    original_payload.commit_msg = apply_commit_msg.or_else(|| {
+        cairn_common::change_validation::derived_commit_message(
+            original_payload.changes.iter().map(|item| {
+                (
+                    item.target.as_str(),
+                    Some(item.mode.as_str()),
+                    item.payload.as_ref(),
+                )
+            }),
+        )
+    });
+    let derived_note = derived
+        .then(|| original_payload.commit_msg.clone())
+        .flatten()
+        .map(|message| {
+            cairn_common::adjustment::Adjustment::new(
+                "commit_msg",
+                "absent",
+                format!("\"{message}\""),
+                "file edits are always committed, so the message was written from the previewed targets; pass commit_msg to word it yourself",
+            )
+        });
 
     let snapshot = if preview_report
         .target_hashes
@@ -870,6 +890,10 @@ pub(super) async fn handle_apply_change(
         ));
     }
 
+    let first_file = original_payload.changes.iter().position(|item| {
+        cairn_common::change_validation::classify_target(&item.target)
+            == cairn_common::change_validation::TargetKind::File
+    });
     let mut apply_request = request.clone();
     apply_request.payload = match serde_json::to_value(original_payload) {
         Ok(value) => value,
@@ -893,7 +917,10 @@ pub(super) async fn handle_apply_change(
                     .await;
         }
     }
-    Some(result)
+    match (derived_note, first_file) {
+        (Some(note), Some(index)) => Some(super::attach_adjustments(result, &[(index, note)])),
+        _ => Some(result),
+    }
 }
 
 /// Carry prepared logical effects forward across resource boundaries and renames

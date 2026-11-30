@@ -546,6 +546,11 @@ pub struct SegmentMeta {
     /// images the same way.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub image_count: usize,
+    /// What the read changed in the request to carry it out, one rendered
+    /// `Adjusted:` line each (`cairn_common::adjustment`), shown directly
+    /// under the segment's header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjustments: Vec<String>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -574,6 +579,7 @@ impl SegmentMeta {
             truncated: false,
             char_continuation: false,
             image_count: 0,
+            adjustments: Vec::new(),
         }
     }
 }

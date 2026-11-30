@@ -87,6 +87,10 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     // Retired project-issues filter: the reader refuses it with a message
     // naming its replacement, which only reaches the caller if it splits.
     "ready",
+    // A read alias [`normalize_read_target`] rewrites before any reader sees
+    // it: `pattern` for `grep`. (`lines`, its other alias, already splits as
+    // the vcs blame contract's own key.)
+    "pattern",
 ];
 
 /// Keys whose value is a free-text payload taken verbatim: the value is NOT
@@ -172,6 +176,415 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Query keys whose value is an integer: a line or record window, a match cap,
+/// and grep context. `offset` may be negative (a tail).
+const INTEGER_READ_KEYS: &[&str] = &["offset", "limit", "head_limit", "context", "-A", "-B", "-C"];
+
+const DEFAULT_APPLIES: &str = "not a whole number, so the key's default applies";
+const LITERAL_PERCENT: &str =
+    "a percent escape is `%` and two hex digits; anything else is the character itself";
+const EMPTY_SEGMENTS: &str = "an empty path segment names nothing";
+const EXECUTION_OVERVIEW: &str = "an execution's page is under its issue's executions";
+const NEAREST_FAMILY: &str = "the one known address that name is close to";
+const ALIAS: &str = "the read key that spelling means";
+const ISSUE_SEARCH: &str =
+    "the issues collection filters; full-text search over issues is the project's search";
+const WINDOWED_GREP: &str = "the window chooses the lines, and grep searches within them";
+const SINGLE_BODY_COUNT: &str =
+    "a single body is one file's worth of text, so its count answers whether it matches";
+const UNKNOWN_OUTPUT_MODE: &str = "a single body's grep renders content";
+
+/// `lines 11–50`, `lines 11 onward` or `the last 5 lines`: the window an
+/// `offset`/`limit` pair names.
+pub fn describe_line_window(offset: i64, limit: Option<usize>) -> String {
+    match limit {
+        _ if offset < 0 => format!("the last {} lines", offset.unsigned_abs()),
+        Some(limit) => format!("lines {}\u{2013}{}", offset + 1, offset + limit as i64),
+        None => format!("lines {} onward", offset + 1),
+    }
+}
+
+/// The adjustment a grep that searched only an `offset`/`limit` window carries.
+/// Named by the reader that applied the window, since only it knows whether
+/// `offset` was a line window (one file, one rendered body) or something else
+/// (a resource's own record paging, a tree of files).
+pub fn windowed_grep_adjustment(
+    offset: i64,
+    limit: Option<usize>,
+) -> crate::adjustment::Adjustment {
+    crate::adjustment::Adjustment::new(
+        "?offset",
+        "beside grep",
+        format!("grep searched {}", describe_line_window(offset, limit)),
+        WINDOWED_GREP,
+    )
+}
+
+/// [`windowed_grep_adjustment`] for a target's query, when it carries both
+/// `grep` and an integer `offset`.
+pub fn windowed_grep_adjustment_for(
+    params: &[QueryParam],
+) -> Option<crate::adjustment::Adjustment> {
+    params.iter().find(|p| p.key == "grep")?;
+    let offset = params
+        .iter()
+        .find(|p| p.key == "offset")?
+        .value
+        .parse::<i64>()
+        .ok()?;
+    let limit = params
+        .iter()
+        .find(|p| p.key == "limit")
+        .and_then(|p| p.value.parse::<usize>().ok());
+    Some(windowed_grep_adjustment(offset, limit))
+}
+
+/// Bring a read target to the form its reader accepts wherever the request
+/// can mean exactly one thing, and return what was changed. A read mutates
+/// nothing and shows what it returned, so a definite rewrite is carried out
+/// and named rather than refused (tenet 1463). The target is returned
+/// unchanged, byte for byte, when nothing applies.
+///
+/// - A `%` not followed by two hex digits is a literal `%`.
+/// - Empty segments (`//`, a trailing `/`) in a `cairn://` address are dropped.
+/// - `cairn://p/P/N/E` reads that execution at `cairn://p/P/N/executions/E`;
+///   an unknown family close to exactly one known one reads that one.
+/// - `pattern` is `grep`; `lines=A-B` is `offset=A-1&limit=B-A+1`.
+/// - A non-integer window or context value is dropped, so its default applies.
+/// - `?search=` on `cairn://p/P/issues` is the project search over issues.
+/// - On a `cairn://` body, grep's `files_with_matches` is `count`, and any other
+///   unknown output mode is dropped.
+/// - grep beside `offset` is left to the reader, which alone knows whether
+///   `offset` is a line window ([`windowed_grep_adjustment`]).
+pub fn normalize_read_target(target: &str) -> (String, Vec<crate::adjustment::Adjustment>) {
+    use crate::adjustment::Adjustment;
+    let mut adjustments = Vec::new();
+    let (identity, raw_query) = match target.split_once('?') {
+        Some((identity, query)) => (identity.to_string(), Some(query.to_string())),
+        None => (target.to_string(), None),
+    };
+    let mut identity = identity;
+    let mut changed = false;
+
+    let mut raw_query = raw_query;
+    if let Some(query) = raw_query.as_deref() {
+        if parse_query_params(query).is_err_and(|error| error.contains("percent")) {
+            let bytes = query.as_bytes();
+            let mut fixed = String::with_capacity(query.len() + 4);
+            for (index, ch) in query.char_indices() {
+                let escape = ch == '%'
+                    && bytes.len() > index + 2
+                    && bytes[index + 1].is_ascii_hexdigit()
+                    && bytes[index + 2].is_ascii_hexdigit();
+                if ch == '%' && !escape {
+                    fixed.push_str("%25");
+                } else {
+                    fixed.push(ch);
+                }
+            }
+            adjustments.push(Adjustment::new(
+                "?",
+                "a `%` not followed by two hex digits",
+                "a literal `%`",
+                LITERAL_PERCENT,
+            ));
+            raw_query = Some(fixed);
+            changed = true;
+        }
+    }
+
+    let canonical = identity.starts_with("cairn://");
+    if canonical {
+        let path = &identity["cairn://".len()..];
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let rebuilt = format!("cairn://{}", segments.join("/"));
+        if rebuilt != identity && !segments.is_empty() {
+            adjustments.push(Adjustment::new(
+                "address",
+                format!("`{identity}`"),
+                format!("`{rebuilt}`"),
+                EMPTY_SEGMENTS,
+            ));
+            identity = rebuilt;
+            changed = true;
+        }
+        if cairn_uri::parse_uri(&identity).is_none() {
+            let segments: Vec<&str> = identity["cairn://".len()..].split('/').collect();
+            if let ["p", project, number, exec] = segments.as_slice() {
+                if number.parse::<u32>().is_ok() && exec.parse::<u32>().is_ok() {
+                    let issue = format!("cairn://p/{project}/{number}/executions/{exec}");
+                    if cairn_uri::parse_uri(&issue).is_some() {
+                        adjustments.push(Adjustment::new(
+                            "address",
+                            format!("`{identity}`"),
+                            format!("`{issue}`"),
+                            EXECUTION_OVERVIEW,
+                        ));
+                        identity = issue;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Err(cairn_uri::UriRefusal::Unknown(unknown)) = cairn_uri::classify_uri(&identity) {
+            if let Some(nearest) = unknown.nearest.as_deref() {
+                let candidate =
+                    identity.replacen(&unknown.address(), &unknown.address_of(nearest), 1);
+                if cairn_uri::parse_uri(&candidate).is_some() {
+                    adjustments.push(Adjustment::new(
+                        "address",
+                        format!("`{}`", unknown.address()),
+                        format!("`{}`", unknown.address_of(nearest)),
+                        NEAREST_FAMILY,
+                    ));
+                    identity = candidate;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut params = match raw_query.as_deref().map(parse_query_params) {
+        Some(Ok(params)) => params,
+        Some(Err(_)) => return (target.to_string(), Vec::new()),
+        None => Vec::new(),
+    };
+    let has = |params: &[QueryParam], key: &str| params.iter().any(|p| p.key == key);
+    // An alias applies only where it cannot be the target's own key: a file
+    // read, or a canonical resource whose contract does not declare it. A
+    // home-relative resource is not resolved here, so it is left alone.
+    let aliasable = |key: &str| {
+        if identity.starts_with("file:") {
+            return true;
+        }
+        canonical
+            && cairn_uri::parse_uri(&identity)
+                .and_then(|resource| crate::contract::contract_for(resource.kind()))
+                .is_some_and(|contract| {
+                    !contract
+                        .read_projections
+                        .iter()
+                        .any(|projection| projection.key == key)
+                })
+    };
+
+    if !has(&params, "grep") && aliasable("pattern") {
+        if let Some(param) = params.iter_mut().find(|p| p.key == "pattern") {
+            param.key = "grep".to_string();
+            adjustments.push(Adjustment::new("?pattern", "`pattern`", "`grep`", ALIAS));
+            changed = true;
+        }
+    }
+    if let Some(at) = params
+        .iter()
+        .position(|p| p.key == "lines")
+        .filter(|_| aliasable("lines"))
+    {
+        let value = params.remove(at).value;
+        let range = match value.split_once(['-', ':']) {
+            Some((start, end)) => start
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .zip(end.trim().parse::<usize>().ok()),
+            None => value.trim().parse::<usize>().ok().map(|line| (line, line)),
+        };
+        match range {
+            Some((start, end))
+                if start >= 1 && end >= start && !has(&params, "offset") && !has(&params, "limit") =>
+            {
+                let (offset, limit) = (start - 1, end - start + 1);
+                params.push(QueryParam { key: "offset".into(), value: offset.to_string() });
+                params.push(QueryParam { key: "limit".into(), value: limit.to_string() });
+                adjustments.push(Adjustment::new(
+                    "?lines",
+                    format!("`lines={value}`"),
+                    format!("`offset={offset}&limit={limit}`"),
+                    ALIAS,
+                ));
+            }
+            _ => adjustments.push(Adjustment::new(
+                "?lines",
+                format!("`lines={value}`"),
+                "ignored",
+                "lines takes A-B (1-based, inclusive) and is ignored beside an explicit offset or limit",
+            )),
+        }
+        changed = true;
+    }
+    params.retain(|param| {
+        if !INTEGER_READ_KEYS.contains(&param.key.as_str()) {
+            return true;
+        }
+        let whole = if param.key == "offset" {
+            param.value.parse::<i64>().is_ok()
+        } else {
+            param.value.parse::<u32>().is_ok()
+        };
+        if !whole {
+            adjustments.push(Adjustment::new(
+                format!("?{}", param.key),
+                format!("`{}`", param.value),
+                "ignored",
+                DEFAULT_APPLIES,
+            ));
+            changed = true;
+        }
+        whole
+    });
+
+    if canonical && has(&params, "search") {
+        let segments: Vec<&str> = identity["cairn://".len()..].split('/').collect();
+        if let ["p", project, "issues"] = segments.as_slice() {
+            let project_uri = format!("cairn://p/{project}");
+            let kept: Vec<QueryParam> = params
+                .iter()
+                .filter(|p| matches!(p.key.as_str(), "search" | "limit" | "offset" | "grep"))
+                .cloned()
+                .chain(std::iter::once(QueryParam {
+                    key: "content_types".into(),
+                    value: "issue".into(),
+                }))
+                .collect();
+            adjustments.push(Adjustment::new(
+                "address",
+                format!("`{identity}?search=`"),
+                format!("`{project_uri}?search=...&content_types=issue`"),
+                ISSUE_SEARCH,
+            ));
+            identity = project_uri;
+            params = kept;
+            changed = true;
+        }
+    }
+
+    if has(&params, "grep") && canonical {
+        if let Some(at) = params.iter().position(|p| p.key == "output_mode") {
+            match params[at].value.as_str() {
+                "content" | "count" => {}
+                "files_with_matches" => {
+                    params[at].value = "count".into();
+                    adjustments.push(Adjustment::new(
+                        "?output_mode",
+                        "`files_with_matches`",
+                        "`count`",
+                        SINGLE_BODY_COUNT,
+                    ));
+                    changed = true;
+                }
+                other => {
+                    adjustments.push(Adjustment::new(
+                        "?output_mode",
+                        format!("`{other}`"),
+                        "ignored",
+                        UNKNOWN_OUTPUT_MODE,
+                    ));
+                    params.remove(at);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return (target.to_string(), adjustments);
+    }
+    let rebuilt = if params.is_empty() {
+        identity
+    } else {
+        format!("{identity}?{}", encode_query_params(&params))
+    };
+    (rebuilt, adjustments)
+}
+
+#[cfg(test)]
+mod normalize_read_target_tests {
+    use super::*;
+
+    fn normalized(target: &str) -> (String, Vec<String>) {
+        let (target, adjustments) = normalize_read_target(target);
+        (
+            target,
+            adjustments.iter().map(ToString::to_string).collect(),
+        )
+    }
+
+    #[test]
+    fn a_well_formed_target_is_returned_byte_for_byte() {
+        for target in [
+            "file:src/lib.rs?offset=10&limit=5",
+            "cairn://p/CAIRN/issues?status=active",
+            "cairn://db?sql=SELECT 1 WHERE x LIKE '%a%'",
+            "https://example.com/a?b=c",
+        ] {
+            assert_eq!(
+                normalized(target),
+                (target.to_string(), Vec::new()),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn aliases_and_bad_integers_are_rewritten_and_named() {
+        let (target, said) = normalized("file:a.rs?lines=10-19");
+        assert_eq!(target, "file:a.rs?offset=9&limit=10");
+        assert!(
+            said[0].contains("`lines=10-19` \u{2192} `offset=9&limit=10`"),
+            "{said:?}"
+        );
+
+        let (target, said) = normalized("file:src?pattern=needle&head_limit=x");
+        assert_eq!(target, "file:src?grep=needle");
+        assert_eq!(said.len(), 2, "{said:?}");
+
+        // A resource whose own key is `lines` keeps it.
+        let blame = "cairn://p/CAIRN/vcs/blame?path=a.rs&lines=3-9";
+        assert_eq!(normalized(blame).0, blame);
+
+        // grep beside offset is the reader's to carry out and name.
+        let windowed = "file:a.rs?grep=foo&offset=10&limit=40";
+        assert_eq!(normalized(windowed), (windowed.to_string(), Vec::new()));
+        let params = split_target_query(windowed).unwrap().params;
+        assert!(windowed_grep_adjustment_for(&params)
+            .unwrap()
+            .to_string()
+            .contains("grep searched lines 11\u{2013}50"));
+        assert_eq!(describe_line_window(-5, Some(3)), "the last 5 lines");
+    }
+
+    #[test]
+    fn addresses_with_one_meaning_are_followed() {
+        assert_eq!(normalized("cairn://p/CAIRN//7/").0, "cairn://p/CAIRN/7");
+        assert_eq!(
+            normalized("cairn://p/CAIRN/7/1").0,
+            "cairn://p/CAIRN/7/executions/1"
+        );
+        let (target, said) = normalized("cairn://p/CAIRN/issues?search=lockleak&limit=5");
+        assert_eq!(
+            target,
+            "cairn://p/CAIRN?search=lockleak&limit=5&content_types=issue"
+        );
+        assert!(said[0].contains("content_types=issue"), "{said:?}");
+        let (target, said) = normalized("cairn://p/CAIRN?search=100%done");
+        let reparsed = split_target_query(&target).unwrap();
+        assert_eq!(reparsed.params[0].value, "100%done");
+        assert!(said[0].contains("literal `%`"), "{said:?}");
+    }
+
+    #[test]
+    fn a_single_body_grep_counts_for_files_with_matches() {
+        let (target, said) = normalized("cairn://p/CAIRN/7?grep=x&output_mode=files_with_matches");
+        assert_eq!(target, "cairn://p/CAIRN/7?grep=x&output_mode=count");
+        assert_eq!(said.len(), 1);
+        let (target, _) = normalized("cairn://p/CAIRN/7?grep=x&output_mode=lines");
+        assert_eq!(target, "cairn://p/CAIRN/7?grep=x");
+        // A tree keeps its modes.
+        let tree = "file:src?grep=x&output_mode=files_with_matches";
+        assert_eq!(normalized(tree).0, tree);
+    }
 }
 
 #[cfg(test)]

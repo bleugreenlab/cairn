@@ -153,6 +153,107 @@ async fn write_as(
         .map_err(|failure| failure.error)
 }
 
+/// The words agents reach for when writing a thread's starter tables are
+/// carried out through the whole write handler on the first call: the rows
+/// are stored, and the reply names every adjustment.
+#[tokio::test]
+async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
+    let (orch, _) = seeded().await;
+    let request = McpCallbackRequest {
+        run_id: Some("roadmap-run".to_string()),
+        tool: "write".to_string(),
+        payload: json!({"changes": [
+            {"target": "cairn://p/prj/roadmap/db/journal", "mode": "append",
+             "payload": {"kind": "decision", "body": "Kept the cap"}},
+            {"target": "cairn://p/prj/roadmap/db/journal", "mode": "decision",
+             "payload": {"note": "The mode was a kind"}},
+            {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
+             "payload": {"line": "word ".repeat(60), "ref": "cairn://p/prj/7"}},
+            {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
+             "payload": {"line": format!("{}Padded headline", "\n".repeat(300)),
+                         "ref": "cairn://p/prj/7"}}
+        ]}),
+        ..request()
+    };
+    let raw = crate::mcp::handlers::write::handle_write(&orch, &request).await;
+    let report: Value = serde_json::from_str(&raw).unwrap_or_else(|_| panic!("{raw}"));
+    assert!(report.get("failures").is_none(), "{report}");
+    let summaries: Vec<&str> = report["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|applied| applied["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(summaries.len(), 4, "{report}");
+    assert!(
+        summaries[0].contains("Adjusted: `payload` `body` \u{2192} column `note`"),
+        "{}",
+        summaries[0]
+    );
+    assert!(
+        summaries[1].contains("Adjusted: `changes[1].mode` `decision` \u{2192} `append`"),
+        "{}",
+        summaries[1]
+    );
+    assert!(
+        summaries[2].contains("Adjusted: `payload.line` 299 characters"),
+        "{}",
+        summaries[2]
+    );
+    assert!(
+        summaries[3].contains("Adjusted: `payload.line` 315 characters"),
+        "{}",
+        summaries[3]
+    );
+
+    let rows = |table: &'static str| {
+        let orch = &orch;
+        async move {
+            let rendered = read(
+                orch,
+                &format!("cairn://p/prj/roadmap/db/{table}?format=json"),
+            )
+            .await;
+            let document: Value = serde_json::Deserializer::from_str(&rendered)
+                .into_iter::<Value>()
+                .next()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| panic!("{rendered}"));
+            document["rows"].as_array().unwrap().clone()
+        }
+    };
+    let notes: Vec<(String, String)> = rows("journal")
+        .await
+        .iter()
+        .map(|row| {
+            (
+                row["kind"].as_str().unwrap().to_string(),
+                row["note"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    for expected in [
+        ("decision".to_string(), "Kept the cap".to_string()),
+        ("decision".to_string(), "The mode was a kind".to_string()),
+    ] {
+        assert!(notes.contains(&expected), "{notes:?}");
+    }
+    let lines: Vec<String> = rows("headlines")
+        .await
+        .iter()
+        .map(|row| row["line"].as_str().unwrap().to_string())
+        .collect();
+    assert!(lines.contains(&"Padded headline".to_string()), "{lines:?}");
+    let long = lines
+        .iter()
+        .find(|line| line.starts_with("word"))
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(
+        long.chars().count() <= 250 && long.ends_with('\u{2026}'),
+        "{long}"
+    );
+}
+
 async fn seed_run(orch: &Orchestrator, run_id: &str, job_id: &str) {
     orch.db
         .local

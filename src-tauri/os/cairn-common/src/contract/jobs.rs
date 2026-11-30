@@ -284,14 +284,19 @@ pub(crate) const NODE_QUESTIONS_CONTRACT: ResourceContract =
                     "default true; false records the question and returns its URI at once, and you keep working: the answer reaches you when it is given, at your next tool call or by resuming you if your turn has ended (it also stays readable at the URI, and ?wait blocks on it)",
                 ),
                 KeySpec::new(
+                    "background",
+                    KeyType::Bool,
+                    "blocking's negation, as a tasks append spells it: background:true is blocking:false",
+                ),
+                KeySpec::new(
                     "ordinal",
                     KeyType::Int,
-                    "a workflow's dispatch ordinal for a non-blocking ask; a replay at the same ordinal returns the same question",
+                    "a workflow's dispatch ordinal for a non-blocking ask (implies blocking:false); a replay at the same ordinal returns the same question",
                 ),
                 KeySpec::new(
                     "context",
                     KeyType::Str,
-                    "what the question is about, in your own words, with the canonical URIs it concerns (at most 2000 characters); shown collapsed beneath the question, so nobody has to re-explain it",
+                    "what the question is about, in your own words, with the canonical URIs it concerns (aim under 2000 characters); shown collapsed beneath the question, so nobody has to re-explain it",
                 ),
                 KeySpec::new(
                     "moot_when",

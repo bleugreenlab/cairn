@@ -270,6 +270,30 @@ async fn logical_write_is_immediately_visible_to_ordinary_read_without_checkout_
     .await;
     assert!(read.contains("after"), "{read}");
     assert!(!read.contains("before"), "{read}");
+
+    // A grep over the store's tree sets a line window aside and says so; over
+    // one stored file it searches the window and names it.
+    let tree = handle_read_file(
+        &repo.orch,
+        &make_read_request(
+            repo.cwd(),
+            "file:?grep=after&offset=5&limit=1&output_mode=content",
+        ),
+    )
+    .await;
+    assert!(
+        tree.contains("beside grep on a directory or glob") && tree.contains("coherent.txt"),
+        "{tree}"
+    );
+    let one = handle_read_file(
+        &repo.orch,
+        &make_read_request(repo.cwd(), "file:coherent.txt?grep=after&offset=0&limit=1"),
+    )
+    .await;
+    assert!(
+        one.contains("grep searched lines 1\u{2013}1") && one.contains("after"),
+        "{one}"
+    );
 }
 
 /// A file write is prepared without the store lock and takes it only to seal
@@ -1210,6 +1234,78 @@ async fn a_thread_cannot_commit_a_tracked_file_and_an_ordinary_issue_still_can()
     );
 }
 
+/// A file write that names no `commit_msg` is given one from its targets, so
+/// what keeps a thread off the base branch is that the thread posture is
+/// asked of the call as it will be served, derived message included. Both
+/// doors that derive one are pinned: a plain write and a `mode:"apply"` of a
+/// preview taken while the job was still issue-owned.
+#[tokio::test]
+async fn a_thread_write_without_commit_msg_is_refused_by_the_thread_posture() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("posture.txt", "before\n");
+    repo.seal_base("seed posture");
+    // The preview is taken while the job is still issue-owned, and its call
+    // and result are recorded as a live turn records them, so the apply finds
+    // it after the job becomes the thread's.
+    let payload = json!({
+        "changes": [{
+            "target": "file:previewed.rs", "mode": "create",
+            "payload": { "content": "previewed();\n" }
+        }],
+        "preview": true
+    });
+    repo.orch
+        .db
+        .local
+        .execute("DELETE FROM events WHERE run_id = 'run-change'", ())
+        .await
+        .unwrap();
+    record_write_call(&repo.orch.db.local, "toolu-thread-preview", &payload).await;
+    let mut request = make_request_as_run(repo.cwd(), payload, Some("run-change"));
+    request.tool_use_id = Some("toolu-thread-preview".to_string());
+    let result = handle_write(&repo.orch, &request).await;
+    let preview = parse_report(&result);
+    assert_successful_change(&preview, 1);
+    repo.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
+         VALUES ('thread-preview-result','run-change','session-change',2,1,'tool_result',?1,1)",
+            params![json!({"toolUseId":"toolu-thread-preview","toolResult":result}).to_string()],
+        )
+        .await
+        .unwrap();
+    repo.become_a_thread().await;
+    let head = repo.branch_head();
+
+    let written = repo
+        .change_raw(json!({
+            "changes": [{
+                "target": "file:posture.txt",
+                "mode": "patch",
+                "payload": { "old_string": "before", "new_string": "from a thread" }
+            }]
+        }))
+        .await;
+    let applied = repo
+        .change_raw(json!({ "changes": [{"target": preview["apply_uri"], "mode": "apply"}] }))
+        .await;
+
+    for (door, reply) in [("write", &written), ("apply", &applied)] {
+        assert!(
+            reply.contains("Refusing to commit from a thread-owned job"),
+            "{door}: the thread posture must refuse: {reply}"
+        );
+    }
+    assert_eq!(repo.read("posture.txt"), "before\n", "{written}");
+    assert!(!repo.dir.path().join("previewed.rs").exists(), "{applied}");
+    assert_eq!(repo.branch_head(), head, "no commit was made");
+}
+
 /// A batch with file edits holds the store lock for its logical transaction and
 /// dispatches its resource items inside that hold. Both `cairn:~/rebase` actions
 /// take the same lock inline, so dispatched there they waited on their own
@@ -1268,8 +1364,9 @@ async fn a_file_batch_with_a_rebase_item_is_refused_before_taking_the_store_lock
         let error = report["failures"][1]["error"].as_str().unwrap();
         assert!(
             error.contains("Refusing cairn:~/rebase in a batch with file edits")
-                && error.contains("as its own write"),
-            "{action}: the refusal must name the rule and the remedy: {error}"
+                && error.contains("as its own write")
+                && error.contains("target:\"cairn:~/rebase\""),
+            "{action}: the refusal must name the rule and the call that follows: {error}"
         );
     }
     assert!(
@@ -1348,8 +1445,9 @@ async fn a_file_batch_with_a_pull_request_action_is_refused_before_anything_appl
             let error = report["failures"][1]["error"].as_str().unwrap();
             assert!(
                 error.contains("Refusing a pull-request action")
-                    && error.contains("as its own write"),
-                "{action} atomic={atomic}: the refusal must name the rule and the remedy: {error}"
+                    && error.contains("as its own write")
+                    && error.contains("target:\"cairn:~/create-pr\""),
+                "{action} atomic={atomic}: the refusal must name the rule and the call that follows: {error}"
             );
             assert!(
                 report["commit"].is_null(),
@@ -1623,6 +1721,68 @@ async fn change_treats_a_blank_marker_reason_as_no_reason() {
     assert_eq!(failure_count(&report), 1, "{report:?}");
 }
 
+/// A file write that names no `commit_msg` commits on its first call, under a
+/// message written from its targets, and a mode synonym is carried out as the
+/// mode it means; the report names both.
+#[tokio::test]
+async fn a_file_write_without_commit_msg_commits_under_a_message_from_its_targets() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    repo.write("lib.rs", "old();\n");
+    repo.seal_base("seed lib");
+    let head = repo.branch_head();
+
+    let report = repo
+        .change_report(json!({
+            "changes": [
+                {
+                    "target": "file:",
+                    "mode": "unified_patch",
+                    "payload": { "patch": "*** Begin Patch\n*** Add File: new.rs\n+new();\n*** End Patch\n" }
+                },
+                {
+                    "target": "file:lib.rs",
+                    "mode": "update",
+                    "payload": { "old_string": "old();", "new_string": "updated();" }
+                }
+            ]
+        }))
+        .await;
+
+    assert_successful_change(&report, 2);
+    assert_ne!(repo.branch_head(), head, "the write committed: {report:?}");
+    assert_eq!(repo.read("new.rs"), "new();");
+    assert_eq!(repo.read("lib.rs"), "updated();\n");
+    let first = report["applied"][0]["summary"].as_str().unwrap();
+    assert!(
+        first.contains("Adjusted: `commit_msg` absent \u{2192} \"Update new.rs, lib.rs\""),
+        "{first}"
+    );
+    let second = report["applied"][1]["summary"].as_str().unwrap();
+    assert!(
+        second.contains("Adjusted: `changes[1].mode` `update` \u{2192} `patch`"),
+        "{second}"
+    );
+    let description = std::process::Command::new(&repo.jj_bin)
+        .args([
+            "log",
+            "-r",
+            "agent/CHG-1-builder-0",
+            "--no-graph",
+            "-T",
+            "description",
+        ])
+        .current_dir(repo.dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&description.stdout).trim(),
+        "Update new.rs, lib.rs"
+    );
+}
+
 #[tokio::test]
 async fn change_atomic_promote_amend_rolls_back_decision() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -1817,32 +1977,65 @@ async fn change_default_non_atomic_failures_are_reported_with_blocking_appends()
     assert!(report.get("blocking").is_none(), "{report:?}");
 }
 
+/// `mode:"apply"` without a `commit_msg` lands the previewed edits under a
+/// message written from the previewed targets, and says so.
 #[tokio::test]
-async fn change_rejects_file_target_without_commit_msg() {
-    // A file-target change with no commit_msg must be rejected before anything is
-    // written — uncommitted worktree edits are lost if the worktree is cleaned up.
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().to_str().unwrap();
-    let orch = test_file_change_orchestrator().await;
+async fn an_apply_without_commit_msg_commits_under_a_message_from_the_preview() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let payload = json!({
+        "changes": [{
+            "target": "file:previewed.rs", "mode": "create",
+            "payload": { "content": "previewed();\n" }
+        }],
+        "preview": true
+    });
+    repo.orch
+        .db
+        .local
+        .execute("DELETE FROM events WHERE run_id = 'run-change'", ())
+        .await
+        .unwrap();
+    record_write_call(&repo.orch.db.local, "toolu-derived-preview", &payload).await;
+    let mut request = make_request_as_run(repo.cwd(), payload, Some("run-change"));
+    request.tool_use_id = Some("toolu-derived-preview".to_string());
+    let result = handle_write(&repo.orch, &request).await;
+    let preview = parse_report(&result);
+    assert_successful_change(&preview, 1);
+    repo.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
+         VALUES ('derived-preview-result','run-change','session-change',2,1,'tool_result',?1,1)",
+            params![json!({"toolUseId":"toolu-derived-preview","toolResult":result}).to_string()],
+        )
+        .await
+        .unwrap();
+    let head = repo.branch_head();
 
-    let request = make_request(
-        cwd,
-        json!({
-            "changes": [{
-                "target": "file:new.rs",
-                "mode": "create",
-                "content": "let x = 1;\n"
-            }]
-        }),
+    let applied = parse_report(
+        &handle_write(
+            &repo.orch,
+            &make_request_as_run(
+                repo.cwd(),
+                json!({ "changes": [{"target": preview["apply_uri"], "mode": "apply"}] }),
+                Some("run-change"),
+            ),
+        )
+        .await,
     );
 
-    let result = handle_write(&orch, &request).await;
-    let report = parse_report(&result);
-
-    assert_eq!(failure_count(&report), 1, "{report:?}");
-    assert_eq!(report["applied"].as_array().unwrap().len(), 0);
-    // Nothing should have been written to disk.
-    assert!(!dir.path().join("new.rs").exists());
+    assert_successful_change(&applied, 1);
+    assert_ne!(repo.branch_head(), head, "the apply committed: {applied:?}");
+    assert_eq!(repo.read("previewed.rs"), "previewed();\n");
+    let summary = applied["applied"][0]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Adjusted: `commit_msg` absent \u{2192} \"Add previewed.rs\""),
+        "{summary}"
+    );
 }
 
 #[tokio::test]

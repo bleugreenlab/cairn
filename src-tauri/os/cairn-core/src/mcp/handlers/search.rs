@@ -278,6 +278,12 @@ pub struct GrepPayload {
     pub head_limit: Option<u32>,
     pub offset: Option<u32>,
     pub multiline: Option<bool>,
+    /// A line window `(offset, limit)` a single-body grep searches within:
+    /// `offset` lines skipped (negative tails), at most `limit` lines. Matches
+    /// keep their own line numbers. Set from a read's `offset`/`limit` beside
+    /// `grep`; never part of the tool payload.
+    #[serde(skip)]
+    pub line_window: Option<(i64, Option<usize>)>,
 }
 
 /// Resolve the search directory from the payload path and the agent cwd.
@@ -1070,15 +1076,36 @@ pub(crate) fn collect_single_file_grep(
     let matcher = build_grep_matcher(payload)?;
     let mut searcher = build_grep_searcher(payload);
     let mut collected: Vec<GrepLine> = Vec::new();
+    // `files_with_matches` stops at a file's first match, which may lie
+    // outside the window while a later one lies inside it; under a window,
+    // every match is collected and the window decides.
+    let collect_mode = match (payload.line_window, output_mode) {
+        (Some(_), "files_with_matches") => "count",
+        _ => output_mode,
+    };
     grep_collect_into(
         &mut searcher,
         &matcher,
         label,
         GrepSource::Bytes(bytes),
-        output_mode,
+        collect_mode,
         None,
         &mut collected,
     )?;
+    if let Some((offset, limit)) = payload.line_window {
+        let total = bytes.split(|byte| *byte == b'\n').count()
+            - usize::from(bytes.ends_with(b"\n") || bytes.is_empty());
+        let start = if offset < 0 {
+            total.saturating_sub(offset.unsigned_abs() as usize)
+        } else {
+            (offset as usize).min(total)
+        };
+        let end = limit.map_or(total, |limit| start.saturating_add(limit).min(total));
+        collected.retain(|line| {
+            let number = line.line_number as usize;
+            number > start && number <= end
+        });
+    }
     Ok(collected)
 }
 
@@ -1148,19 +1175,19 @@ pub(crate) fn build_grep_payload(
             .or(head_limit_fallback),
         offset,
         multiline: grep_opt_bool(grep_query_value(params, "multiline"), "multiline")?,
+        line_window: None,
     })
 }
 
 /// Parse the universal body-grep payload from a target's query params. Returns
 /// `None` when no `grep` is present (the caller renders the body normally).
 ///
-/// A materialized body has no file dimension, so this rejects the tree-only
-/// modes and selectors: `output_mode=files_with_matches|count` (need a
-/// directory/multi-file target), `type` (file-type walk), and `glob` unless the
-/// caller `allow_glob` (only `/changed`, which keeps `glob` as its own pushdown
-/// applied before grep). `offset` is rejected (paginate matches via
-/// `head_limit`); `limit` aliases `head_limit`. The resolved `output_mode` is
-/// always `content`.
+/// A materialized body has no file dimension, so `type` (file-type walk) and
+/// `glob` (unless the caller `allow_glob`, only `/changed`, which keeps `glob`
+/// as its own pushdown applied before grep) are refused. `output_mode=count`
+/// counts the body's matches, and `files_with_matches` is that count too.
+/// `offset` chooses a line window grep searches within, sized by `limit`;
+/// without `offset`, `limit` aliases `head_limit`.
 pub(crate) fn body_grep_payload(
     params: &[QueryParam],
     allow_glob: bool,
@@ -1186,9 +1213,16 @@ pub(crate) fn body_grep_payload_with(
                 .to_string(),
         );
     }
-    if !renderer_pages && grep_query_value(params, "offset").is_some() {
-        return Err("'offset' is a line-window and does not combine with 'grep'; use 'head_limit' or 'limit' to cap the number of matches (the cap counts matches, and a capped read says how many it elided)".to_string());
-    }
+    let line_window = match (renderer_pages, grep_query_value(params, "offset")) {
+        (false, Some(offset)) => {
+            let offset = offset
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid integer for query parameter 'offset': {offset}"))?;
+            let limit = grep_opt_u32(grep_query_value(params, "limit"), "limit")?;
+            Some((offset, limit.map(|limit| limit as usize)))
+        }
+        _ => None,
+    };
     if !allow_glob && grep_query_value(params, "glob").is_some() {
         return Err("'glob' selects files within a tree and does not apply to a single rendered body; grep filters the produced text directly".to_string());
     }
@@ -1198,37 +1232,31 @@ pub(crate) fn body_grep_payload_with(
                 .to_string(),
         );
     }
-    if let Some(mode) = grep_query_value(params, "output_mode") {
-        match mode {
-            "content" => {}
-            "files_with_matches" | "count" => {
-                return Err(format!(
-                    "output_mode '{}' needs a directory or multi-file target; grep over a single body returns line-numbered content",
-                    mode
-                ))
-            }
-            other => {
-                return Err(format!(
-                    "Invalid output_mode '{}'. A single-body grep only supports 'content'.",
-                    other
-                ))
-            }
+    let output_mode = match grep_query_value(params, "output_mode") {
+        None | Some("content") => "content",
+        Some("files_with_matches" | "count") => "count",
+        Some(other) => {
+            return Err(format!(
+                "Invalid output_mode '{}'. A single-body grep renders 'content' or a 'count'.",
+                other
+            ))
         }
-    }
-    let head_limit_fallback = if renderer_pages {
+    };
+    let head_limit_fallback = if renderer_pages || line_window.is_some() {
         None
     } else {
         grep_opt_u32(grep_query_value(params, "limit"), "limit")?
     };
-    let payload = build_grep_payload(
+    let mut payload = build_grep_payload(
         params,
         pattern.to_string(),
         None,
         None,
-        Some("content".to_string()),
+        Some(output_mode.to_string()),
         None,
         head_limit_fallback,
     )?;
+    payload.line_window = line_window;
     Ok(Some(payload))
 }
 
@@ -1546,6 +1574,7 @@ mod tests {
             head_limit: None,
             offset: None,
             multiline: Some(false),
+            line_window: None,
         };
 
         let result = grep_search_with_limits(
@@ -1614,6 +1643,7 @@ mod tests {
                 head_limit: None,
                 offset: None,
                 multiline: Some(false),
+                line_window: None,
             };
             let result = grep_search_with_limits(
                 payload,
@@ -1685,6 +1715,7 @@ mod tests {
             head_limit: None,
             offset: None,
             multiline: None,
+            line_window: None,
         };
 
         let output = grep_search(payload, &file, "content", true, Vec::new()).unwrap();
@@ -1708,15 +1739,9 @@ mod tests {
 
     #[test]
     fn body_grep_payload_rejects_invalid_combinations() {
-        // Empty pattern, offset+grep, and the tree-only output modes/selectors
-        // are all rejected on a single materialized body.
+        // An empty pattern and the file-walk selectors are refused on a single
+        // materialized body.
         assert!(body_grep_payload(&[qp("grep", "")], false).is_err());
-        assert!(body_grep_payload(&[qp("grep", "x"), qp("offset", "2")], false).is_err());
-        assert!(body_grep_payload(
-            &[qp("grep", "x"), qp("output_mode", "files_with_matches")],
-            false
-        )
-        .is_err());
         assert!(body_grep_payload(&[qp("grep", "x"), qp("type", "rust")], false).is_err());
         // glob is rejected unless the caller (only `/changed`) allows it.
         assert!(body_grep_payload(&[qp("grep", "x"), qp("glob", "*.rs")], false).is_err());
@@ -1725,6 +1750,59 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_body_grep_searches_the_offset_window_and_counts_on_request() {
+        let body = "needle one\nhay\nneedle three\nhay\nneedle five\n";
+        let payload = body_grep_payload(
+            &[qp("grep", "needle"), qp("offset", "1"), qp("limit", "3")],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(payload.line_window, Some((1, Some(3))));
+        assert_eq!(payload.head_limit, None, "limit sizes the window");
+        let window = grep_materialized_body(body, &payload).unwrap();
+        assert_eq!(window.body, "3:needle three");
+
+        let tail = body_grep_payload(&[qp("grep", "needle"), qp("offset", "-1")], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            grep_materialized_body(body, &tail).unwrap().body,
+            "5:needle five"
+        );
+
+        for mode in ["count", "files_with_matches"] {
+            let counted =
+                body_grep_payload(&[qp("grep", "needle"), qp("output_mode", mode)], false)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(grep_materialized_body(body, &counted).unwrap().body, "3");
+        }
+    }
+
+    #[test]
+    fn a_windowed_files_with_matches_finds_a_match_after_an_excluded_one() {
+        let body: String = (1..=30)
+            .map(|i| {
+                if i == 1 || i == 20 {
+                    "needle".to_string()
+                } else {
+                    format!("hay {i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut payload = grep_payload("needle");
+        payload.output_mode = Some("files_with_matches".to_string());
+        payload.line_window = Some((10, Some(20)));
+        let window = render_single_file_grep(body.as_bytes(), "x", &payload).unwrap();
+        assert_eq!(window.body, "x", "line 20 matches inside lines 11-30");
+        payload.line_window = Some((1, Some(5)));
+        let window = render_single_file_grep(body.as_bytes(), "x", &payload).unwrap();
+        assert_ne!(window.body, "x", "no match inside lines 2-6");
     }
 
     #[test]
@@ -1834,6 +1912,7 @@ mod tests {
             head_limit: None,
             offset: None,
             multiline: None,
+            line_window: None,
         };
 
         let output = grep_search(payload, dir.path(), mode, true, Vec::new()).unwrap();
@@ -1856,6 +1935,7 @@ mod tests {
             head_limit: None,
             offset: None,
             multiline: None,
+            line_window: None,
         }
     }
 

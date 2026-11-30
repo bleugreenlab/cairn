@@ -746,6 +746,23 @@ async fn seed_suspension_context(db: &LocalDb, orch: &Orchestrator, run_id: &str
     orch.process_state.begin_turn(run_id, &turn_id);
 }
 
+/// A duration below 1ms is waited at the bound rather than refused, and the
+/// run result the agent reads names the bound it waited.
+#[tokio::test]
+async fn a_wait_outside_its_bounds_waits_the_nearest_one_and_the_run_result_says_so() {
+    let run_id = "run-wait-clamped";
+    let (_temp, db, orch, cwd) = setup_without_executor(run_id).await;
+    let batch = json!({ "commands": [{ "waitFor": { "duration": 0 } }] });
+    seed_suspendable_run(&db, &orch, run_id, &batch).await;
+
+    let text = run_text(&handle_run(&orch, &request(&cwd, Some(run_id), batch)).await);
+
+    assert!(
+        text.contains("Adjusted: `waitFor.duration` 0ms \u{2192} 1ms") && text.contains("elapsed"),
+        "{text}"
+    );
+}
+
 // ---- No room to run is a wait, not an error (CAIRN-3258) -----------------
 
 /// A machine that can run `concurrency_units` commands at once, and an

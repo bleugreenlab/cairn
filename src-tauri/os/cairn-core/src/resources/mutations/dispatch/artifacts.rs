@@ -154,7 +154,7 @@ pub(super) async fn dispatch(
                     return Err(build_failure(
                         index,
                         item,
-                        "payload.action and payload.confirmed are mutually exclusive",
+                        "payload.action and payload.confirmed are mutually exclusive: they are two acts, so send the confirmation (payload:{confirmed:true}) and the pull-request action (payload:{action:\"...\"}) as two writes. Nothing was applied.",
                     ));
                 }
                 // The write preflight refuses this shape in a file batch before
@@ -295,12 +295,31 @@ pub(super) async fn dispatch(
                 // instead of editing artifact data. `confirmed` is a column,
                 // never a real artifact schema field, so treating it as
                 // reserved can't collide with a data edit.
-                let confirmed = payload
-                    .get("confirmed")
-                    .and_then(|value| value.as_bool())
-                    .ok_or_else(|| {
-                        build_failure(index, item, "payload.confirmed must be a boolean")
-                    })?;
+                // A boolean written as the string "true" or "false" can mean
+                // only that boolean.
+                let (confirmed, read_from_text) = match payload.get("confirmed") {
+                    Some(serde_json::Value::Bool(value)) => (*value, false),
+                    Some(serde_json::Value::String(text))
+                        if matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "false") =>
+                    {
+                        (text.trim().eq_ignore_ascii_case("true"), true)
+                    }
+                    _ => {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            "payload.confirmed is the boolean true, which confirms the artifact: payload:{confirmed:true}",
+                        ))
+                    }
+                };
+                let confirmed_note = read_from_text.then(|| {
+                    cairn_common::adjustment::Adjustment::new(
+                        "payload.confirmed",
+                        format!("the string \"{confirmed}\""),
+                        format!("the boolean {confirmed}"),
+                        "a string spelling a boolean means that boolean",
+                    )
+                });
                 if !confirmed {
                     return Err(build_failure(
                         index,
@@ -338,7 +357,10 @@ pub(super) async fn dispatch(
                     crate::execution::checkpoints::check_confirmation(orch, &job_id, &confirmer)
                         .await
                         .map_err(|error| build_failure(index, item, error.to_string()))?;
-                    format!("Would confirm artifact {node_id}/{artifact_label}")
+                    cairn_common::adjustment::with_summary(
+                        format!("Would confirm artifact {node_id}/{artifact_label}"),
+                        confirmed_note.as_slice(),
+                    )
                 } else {
                     let job_id = crate::resources::resolve_node_or_task_job_id(
                         &orch.db.local,
@@ -355,12 +377,26 @@ pub(super) async fn dispatch(
                             .await
                             .map_err(|error| build_failure(index, item, error))?;
                     }
-                    crate::execution::checkpoints::confirm_gated_artifact(
+                    let confirmed = crate::execution::checkpoints::confirm_gated_artifact(
                         orch, &job_id, &confirmer,
                     )
                     .await
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
-                    format!("Confirmed artifact {node_id}/{artifact_label}; gate resolved")
+                    let summary = match confirmed {
+                        crate::execution::checkpoints::Confirmed::Now => {
+                            format!("Confirmed artifact {node_id}/{artifact_label}; gate resolved")
+                        }
+                        crate::execution::checkpoints::Confirmed::Already { at } => format!(
+                            "Artifact {node_id}/{artifact_label} was already confirmed{}; nothing changed",
+                            chrono::DateTime::from_timestamp(at, 0)
+                                .map(|at| format!(" at {}", at.format("%Y-%m-%d %H:%M UTC")))
+                                .unwrap_or_default()
+                        ),
+                        crate::execution::checkpoints::Confirmed::Ungated => format!(
+                            "Artifact {node_id}/{artifact_label} has no confirmation gate; nothing changed"
+                        ),
+                    };
+                    cairn_common::adjustment::with_summary(summary, confirmed_note.as_slice())
                 }
             } else if dry_run {
                 comments_artifacts::preview_artifact_change(

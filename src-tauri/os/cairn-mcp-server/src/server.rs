@@ -117,7 +117,7 @@ Targets:
 
 Don't guess a resource's payload: `read` the target URI first — its affordance block lists the exact actions (mode + required/optional payload keys + a copy-paste example) and read filters. If a mutation is unsupported or missing a required key, the rejection enumerates what the resource accepts.
 
-Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` is REQUIRED whenever the batch touches a file target (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place; without a commit_msg the worktree is restored to HEAD) — uncommitted worktree edits are lost if the worktree is cleaned up; task/question appends to `cairn:~/tasks` and `cairn:~/questions` block until results return. Change reports list per-item `applied` and `failures`."#
+Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` names the one commit a batch with file targets makes; without one, the message is written from the targets and the report says so (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place). A mode synonym (`update`, `add`, `insert`, `remove`) is carried out as the mode it means, reported as an `Adjusted:` line; task/question appends to `cairn:~/tasks` and `cairn:~/questions` block until results return. Change reports list per-item `applied` and `failures`."#
     )]
     pub(crate) async fn write(
         &self,
@@ -162,6 +162,12 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             payload_bytes
         );
 
+        // Validated in the form the host will serve: a mode synonym or a
+        // missing commit_msg the host carries out (and reports) is not a
+        // problem to refuse here. The call is forwarded as written, so the
+        // host's report names the adjustments.
+        let mut raw = raw;
+        cairn_common::change_validation::normalize_change_value(&mut raw);
         let validation_errors = cairn_common::change_validation::validate_change_value(&raw);
         if !validation_errors.is_empty() {
             let text =

@@ -18,6 +18,7 @@
 //! rather than stopping at the first — the model should learn every requirement
 //! in a single pass.
 
+use crate::adjustment::Adjustment;
 use crate::contract::ChangeMode;
 use serde_json::Value;
 
@@ -87,6 +88,247 @@ const COMMIT_MSG_GUIDANCE: &str =
     "file-target changes require a commit_msg so the work is committed to git — \
      uncommitted worktree edits are lost permanently if the worktree is cleaned up. \
      Pass a descriptive commit_msg (or \"^\" to commit with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place).";
+
+/// Mode spellings the enum does not define, each with the one mode it means.
+const MODE_SYNONYMS: &[(&str, ChangeMode)] = &[
+    ("update", ChangeMode::Patch),
+    ("add", ChangeMode::Append),
+    ("insert", ChangeMode::Append),
+    ("remove", ChangeMode::Delete),
+];
+
+/// The kinds a thread's starter `journal` row takes; the table's CHECK.
+const JOURNAL_KINDS: &[&str] = &[
+    "event",
+    "decision",
+    "lesson",
+    "practice",
+    "reference",
+    "watch",
+    "question",
+    "queue",
+];
+
+const MODE_MAPPED: &str = "the one mode that spelling means";
+const JOURNAL_KIND_MODE: &str =
+    "a journal kind names the row to append, not a mode, so it is the row's `kind`";
+const COMMIT_MSG_DERIVED: &str = "file edits are always committed, so the message was written from the targets; pass commit_msg to word it yourself";
+
+fn is_journal_collection(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    path.trim_end_matches('/').ends_with("/db/journal")
+}
+
+/// Bring a raw `write` payload to the shape [`validate_change_value`] accepts
+/// wherever an item can mean exactly one thing, and return what was changed,
+/// each keyed to its `changes[]` index. Run before validation by every caller
+/// that validates, so the pre-flight and the host agree.
+///
+/// - A mode synonym (`update`, `add`, `insert`, `remove`) or a mode in another
+///   case becomes the mode it means.
+/// - On a thread's `.../db/journal` collection, a journal kind used as the
+///   mode (`decision`, `watch`, ...) becomes `append` with `kind` set, unless
+///   the payload already names a different kind.
+/// - A write with file targets and no `commit_msg` gets one derived from its
+///   targets ([`derived_commit_message`]), keyed to its first file item. A
+///   preview-shaped call writes nothing and gets none.
+pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
+    let mut adjustments = Vec::new();
+    let Some(obj) = payload.as_object_mut() else {
+        return adjustments;
+    };
+    let Some(Value::Array(items)) = obj.get_mut("changes") else {
+        return adjustments;
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(Value::String(raw)) = item.get("mode").cloned() else {
+            continue;
+        };
+        if parse_mode(&raw).is_some() {
+            continue;
+        }
+        let lowered = raw.trim().to_ascii_lowercase();
+        let target = item.get("target").and_then(Value::as_str).unwrap_or("");
+        let mapped = parse_mode(&lowered).or_else(|| {
+            MODE_SYNONYMS
+                .iter()
+                .find(|(synonym, _)| *synonym == lowered)
+                .map(|(_, mode)| *mode)
+        });
+        if let Some(mode) = mapped {
+            item.insert("mode".into(), Value::String(mode.as_str().into()));
+            adjustments.push((
+                index,
+                Adjustment::new(
+                    format!("changes[{index}].mode"),
+                    format!("`{raw}`"),
+                    format!("`{}`", mode.as_str()),
+                    MODE_MAPPED,
+                ),
+            ));
+            continue;
+        }
+        if is_journal_collection(target) && JOURNAL_KINDS.contains(&lowered.as_str()) {
+            let payload = item
+                .entry("payload")
+                .or_insert_with(|| Value::Object(Default::default()));
+            if payload.is_null() {
+                *payload = Value::Object(Default::default());
+            }
+            let Some(fields) = payload.as_object_mut() else {
+                continue;
+            };
+            match fields.get("kind").and_then(Value::as_str) {
+                Some(kind) if kind != lowered => continue,
+                _ => {}
+            }
+            fields.insert("kind".into(), Value::String(lowered.clone()));
+            item.insert("mode".into(), Value::String("append".into()));
+            adjustments.push((
+                index,
+                Adjustment::new(
+                    format!("changes[{index}].mode"),
+                    format!("`{raw}`"),
+                    format!("`append` with payload.kind `{lowered}`"),
+                    JOURNAL_KIND_MODE,
+                ),
+            ));
+        }
+    }
+
+    let commit_msg_present = obj.get("commit_msg").is_some_and(|value| !value.is_null());
+    if commit_msg_present || is_preview_shaped(obj) {
+        return adjustments;
+    }
+    let Some(Value::Array(items)) = obj.get("changes") else {
+        return adjustments;
+    };
+    let first_file = items.iter().position(|item| {
+        item.get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|target| classify_target(target) == TargetKind::File)
+    });
+    let Some(first_file) = first_file else {
+        return adjustments;
+    };
+    let message = derived_commit_message(items.iter().filter_map(|item| {
+        Some((
+            item.get("target")?.as_str()?,
+            item.get("mode").and_then(Value::as_str),
+            item.get("payload"),
+        ))
+    }))
+    .unwrap_or_else(|| "Update files".to_string());
+    adjustments.push((
+        first_file,
+        Adjustment::new(
+            "commit_msg",
+            "absent",
+            format!("\"{message}\""),
+            COMMIT_MSG_DERIVED,
+        ),
+    ));
+    obj.insert("commit_msg".into(), Value::String(message));
+    adjustments
+}
+
+/// A preview writes nothing, so it carries no commit message: an explicit
+/// `preview:true`, or a bare `mode:"rename"`, which defaults to the preview.
+fn is_preview_shaped(obj: &serde_json::Map<String, Value>) -> bool {
+    match obj.get("preview").and_then(Value::as_bool) {
+        Some(explicit) => explicit,
+        None => obj
+            .get("changes")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("mode").and_then(Value::as_str) == Some("rename"))
+            }),
+    }
+}
+
+/// The commit message a write's file items describe themselves with, or
+/// `None` when it names no file. `Update a.rs, b.rs` for up to three paths,
+/// `Update 7 files under src/` past that (`Add`/`Delete` when every item
+/// creates or deletes), and `Revert <commit>` for a revert. A unified patch
+/// on the bare `file:` target is read for the paths its envelope names.
+pub fn derived_commit_message<'a>(
+    items: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a Value>)>,
+) -> Option<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut modes: Vec<&str> = Vec::new();
+    for (target, mode, payload) in items {
+        if classify_target(target) != TargetKind::File {
+            continue;
+        }
+        let mode = mode.unwrap_or("");
+        if mode == "revert" {
+            let commit = payload
+                .and_then(|payload| payload.get("commit"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return Some(format!(
+                "Revert {}",
+                commit.chars().take(12).collect::<String>()
+            ));
+        }
+        modes.push(mode);
+        let path = target.trim_start_matches("file:");
+        if !path.is_empty() {
+            paths.push(path.to_string());
+            continue;
+        }
+        let envelope = payload
+            .and_then(|payload| payload.get("patch"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        for line in envelope.lines() {
+            for marker in ["*** Add File: ", "*** Update File: ", "*** Delete File: "] {
+                if let Some(path) = line.strip_prefix(marker) {
+                    paths.push(path.trim().to_string());
+                }
+            }
+        }
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    let verb = if modes.iter().all(|mode| *mode == "create") {
+        "Add"
+    } else if modes.iter().all(|mode| *mode == "delete") {
+        "Delete"
+    } else {
+        "Update"
+    };
+    Some(match paths.len() {
+        0 => format!("{verb} files"),
+        1..=3 => format!("{verb} {}", paths.join(", ")),
+        count => {
+            let mut common: Vec<&str> = paths[0].split('/').collect();
+            common.pop();
+            for path in &paths[1..] {
+                let parts: Vec<&str> = path.split('/').collect();
+                let shared = common
+                    .iter()
+                    .zip(&parts)
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                common.truncate(shared);
+            }
+            if common.is_empty() {
+                format!("{verb} {count} files")
+            } else {
+                format!("{verb} {count} files under {}/", common.join("/"))
+            }
+        }
+    })
+}
 
 /// Validate a raw `write` payload and return **every** blocking problem.
 ///
@@ -440,6 +682,87 @@ pub fn render_validation_errors(errors: &[ChangeValidationError]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_file_write_without_commit_msg_is_given_one_from_its_targets() {
+        let mut call = json!({"changes": [
+            {"target": "cairn:~/todos", "mode": "patch", "payload": {}},
+            {"target": "file:src/a.rs", "mode": "patch", "payload": {}},
+            {"target": "file:src/b.rs", "mode": "create", "payload": {}}
+        ]});
+        let adjusted = normalize_change_value(&mut call);
+        assert_eq!(call["commit_msg"], "Update src/a.rs, src/b.rs");
+        assert_eq!(adjusted.len(), 1);
+        assert_eq!(adjusted[0].0, 1, "keyed to the first file item");
+        assert_eq!(
+            adjusted[0].1.to_string(),
+            "Adjusted: `commit_msg` absent \u{2192} \"Update src/a.rs, src/b.rs\" (file edits are always committed, so the message was written from the targets; pass commit_msg to word it yourself)."
+        );
+        assert!(validate_change_value(&call).is_empty());
+
+        // An explicit message wins, and a preview carries none.
+        let mut explicit =
+            json!({"changes": [{"target": "file:a", "mode": "delete"}], "commit_msg": "mine"});
+        assert!(normalize_change_value(&mut explicit).is_empty());
+        assert_eq!(explicit["commit_msg"], "mine");
+        let mut preview =
+            json!({"changes": [{"target": "file:a", "mode": "delete"}], "preview": true});
+        assert!(normalize_change_value(&mut preview).is_empty());
+        assert!(preview.get("commit_msg").is_none());
+    }
+
+    #[test]
+    fn a_derived_message_names_up_to_three_paths_then_their_directory() {
+        let many: Vec<String> = (0..5).map(|n| format!("file:src/ui/f{n}.ts")).collect();
+        assert_eq!(
+            derived_commit_message(many.iter().map(|t| (t.as_str(), Some("delete"), None))),
+            Some("Delete 5 files under src/ui/".to_string())
+        );
+        let patch = json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n@@\n*** Add File: b.rs\n+x\n*** End Patch\n"});
+        assert_eq!(
+            derived_commit_message([("file:", Some("unified_patch"), Some(&patch))]),
+            Some("Update a.rs, b.rs".to_string())
+        );
+        let revert = json!({"commit": "0123456789abcdef0123456789abcdef01234567"});
+        assert_eq!(
+            derived_commit_message([("file:", Some("revert"), Some(&revert))]),
+            Some("Revert 0123456789ab".to_string())
+        );
+        assert_eq!(
+            derived_commit_message([("cairn:~/todos", Some("patch"), None)]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mode_with_one_meaning_is_mapped_and_an_unknown_one_still_refuses() {
+        let mut call = json!({"changes": [
+            {"target": "cairn:~/todos", "mode": "update", "payload": {}},
+            {"target": "cairn:~/db/journal", "mode": "decision", "payload": {"note": "Kept"}},
+            {"target": "cairn:~/todos", "mode": "Append", "payload": {}},
+            {"target": "cairn:~/todos", "mode": "frobnicate", "payload": {}},
+            {"target": "cairn:~/db/journal", "mode": "watch", "payload": {"kind": "event"}}
+        ]});
+        let adjusted = normalize_change_value(&mut call);
+        assert_eq!(call["changes"][0]["mode"], "patch");
+        assert_eq!(call["changes"][1]["mode"], "append");
+        assert_eq!(call["changes"][1]["payload"]["kind"], "decision");
+        assert_eq!(call["changes"][2]["mode"], "append");
+        assert_eq!(
+            adjusted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(adjusted[1]
+            .1
+            .to_string()
+            .contains("payload.kind `decision`"));
+        let errors = validate_change_value(&call);
+        assert_eq!(
+            errors.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [Some(3), Some(4)],
+            "an unknown mode and a kind that contradicts its payload still refuse: {errors:?}"
+        );
+    }
 
     #[test]
     fn absent_changes_reports_not_present() {

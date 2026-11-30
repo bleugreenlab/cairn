@@ -54,7 +54,7 @@ impl FilePayload {
             .collect();
         if suites.iter().any(String::is_empty) || suites.is_empty() {
             return Err(
-                "name at least one configured suite: payload.suite, or payload.suites for several"
+                "name at least one configured suite: payload.suite, or payload.suites for several, e.g. payload:{suite:\"rust-tests\"}. Filing every suite at once would place one lane per suite on the fleet, so a request names the ones it wants; the project's suites are listed by reading cairn:~/checks. Nothing was filed."
                     .into(),
             );
         }
@@ -177,23 +177,39 @@ async fn file(
         Writer::Operator => ("operator".to_string(), None),
         Writer::Run { job_id, home } => (home.clone(), Some(job_id.clone())),
     };
-    if dry_run {
-        // The write refuses this in `requests::accepted_revision` once it reads
-        // the subject's head; a preview reads no head, and the reserved thread
-        // coordinate already says there is none, so it refuses in the same words
-        // rather than promise a filing the write will not make.
-        if payload.revision.is_none()
-            && matches!(
-                cairn_uri::NodeAddress::new(number, exec_seq, node_id),
-                cairn_uri::NodeAddress::Thread { .. }
-            )
+    // A thread owns no branch, so a request from one that names no revision
+    // is about the project's base branch, the one head every thread shares.
+    let mut adjustments = Vec::new();
+    let revision = match payload.revision.clone() {
+        Some(revision) => Some(revision),
+        None if matches!(
+            cairn_uri::NodeAddress::new(number, exec_seq, node_id),
+            cairn_uri::NodeAddress::Thread { .. }
+        ) =>
         {
-            return Err(fail(requests::THREAD_REQUEST_NEEDS_A_REVISION.to_string()));
+            let base =
+                crate::orchestrator::base_advance::load_project_default_branch(&db, &project_id)
+                    .await
+                    .map_err(fail)?
+                    .ok_or_else(|| fail(requests::THREAD_REQUEST_NEEDS_A_REVISION.to_string()))?;
+            adjustments.push(cairn_common::adjustment::Adjustment::new(
+                "payload.revision",
+                "absent",
+                format!("`{base}`, the project's base branch"),
+                "a thread owns no branch, so its check judges the base unless revision names another",
+            ));
+            Some(base)
         }
-        return Ok(Some(format!(
-            "Would file {} check request(s) ({}) on behalf of {requester_ref}",
-            suites.len(),
-            suites.join(", ")
+        None => None,
+    };
+    if dry_run {
+        return Ok(Some(cairn_common::adjustment::with_summary(
+            format!(
+                "Would file {} check request(s) ({}) on behalf of {requester_ref}",
+                suites.len(),
+                suites.join(", ")
+            ),
+            &adjustments,
         )));
     }
     let mut settled = requests::subscribe_settlements();
@@ -206,7 +222,7 @@ async fn file(
             project_id: project_id.clone(),
             project_key: project.clone(),
             suite,
-            revision: payload.revision.clone(),
+            revision: revision.clone(),
             subject_job_id: subject.clone(),
             placement: placement.clone(),
             retry: payload.retry,
@@ -277,7 +293,10 @@ async fn file(
         }));
     }
     *applied_data = Some(serde_json::json!({ "requests": data }));
-    Ok(Some(lines.join("\n")))
+    Ok(Some(cairn_common::adjustment::with_summary(
+        lines.join("\n"),
+        &adjustments,
+    )))
 }
 
 async fn all_settled(db: &LocalDb, project_id: &str, filed: &[requests::FiledRequest]) -> bool {

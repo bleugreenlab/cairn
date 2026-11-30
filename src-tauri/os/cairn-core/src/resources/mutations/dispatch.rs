@@ -195,12 +195,21 @@ fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str]) -> String {
         Some(keys) => format!("Accepted keys: {keys}."),
         None => "This mutation takes no payload keys.".to_string(),
     };
+    let known: Vec<&str> = spec
+        .required
+        .iter()
+        .chain(spec.optional.iter())
+        .map(|key| key.key)
+        .collect();
     format!(
-        "Unknown payload key(s) for '{}': {}. {} Example: {}",
+        "Unknown payload key(s) for '{}': {}. {} Example: {} Nothing was applied.",
         spec.label,
         unknown
             .iter()
-            .map(|key| format!("`{key}`"))
+            .map(|key| match cairn_common::adjustment::nearest(key, &known) {
+                Some(meant) => format!("`{key}` (did you mean `{meant}`?)"),
+                None => format!("`{key}`"),
+            })
             .collect::<Vec<_>>()
             .join(", "),
         accepted,

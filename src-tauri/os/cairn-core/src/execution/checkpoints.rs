@@ -13,7 +13,6 @@ use cairn_common::authorization::{
 };
 use cairn_db::turso::params;
 
-use crate::models::Job;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 pub use cairn_workflow::checkpoints::*;
@@ -85,13 +84,20 @@ pub async fn confirm_gated_artifact(
     orch: &Orchestrator,
     job_id: &str,
     confirmer: &Confirmer,
-) -> Result<Vec<Job>, ConfirmError> {
+) -> Result<Confirmed, ConfirmError> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
-    validate_confirmable(db.as_ref(), job_id)
+    // A gate already confirmed is in the state the confirmer asked for, so
+    // the call succeeds without writing or authorizing anything.
+    match validate_confirmable(db.as_ref(), job_id)
         .await
-        .map_err(ConfirmError::Failed)?;
+        .map_err(ConfirmError::Failed)?
+    {
+        Confirmability::AlreadyConfirmed { at } => return Ok(Confirmed::Already { at }),
+        Confirmability::Ungated => return Ok(Confirmed::Ungated),
+        Confirmability::Pending(_) => {}
+    }
     if let Err(error) = authorize(orch, &db, job_id, confirmer).await {
         if let ConfirmError::Refused(refusal) = &error {
             journal_refusal(orch, &db, job_id, confirmer, refusal).await?;
@@ -112,7 +118,19 @@ pub async fn confirm_gated_artifact(
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
     orch.notifier.artifact(&db, &artifact).await;
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
-    Ok(vec![])
+    Ok(Confirmed::Now)
+}
+
+/// What a confirmation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirmed {
+    /// The gate was pending and is now confirmed.
+    Now,
+    /// The gate was already confirmed, at `at` (unix seconds); nothing was
+    /// written.
+    Already { at: i64 },
+    /// The node has no confirmation gate; nothing was written.
+    Ungated,
 }
 
 /// The authorization [`confirm_gated_artifact`] applies, without confirming or

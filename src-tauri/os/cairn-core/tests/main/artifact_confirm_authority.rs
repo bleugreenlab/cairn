@@ -14,9 +14,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cairn_core::internal::execution::checkpoints::{
-    confirm_gated_artifact, ConfirmError, Confirmer,
-};
+use cairn_core::internal::execution::checkpoints::{confirm_gated_artifact, Confirmed, Confirmer};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
@@ -394,10 +392,12 @@ async fn operator_confirms(orch: &Orchestrator, db: &LocalDb) {
         .expect("the operator confirms any gate");
     assert!(plan_confirmed(db).await);
     assert_eq!(refusals(db).await, before);
-    // A confirmed gate has nothing left to confirm, for anyone.
+    // Confirming a confirmed gate asks for what is already so: it succeeds,
+    // writes nothing, and names when the gate was confirmed.
     let again = confirm_gated_artifact(orch, "job-planner", &operator).await;
     assert!(
-        matches!(&again, Err(ConfirmError::Failed(error)) if error.contains("no unconfirmed artifact")),
+        matches!(&again, Ok(Confirmed::Already { at }) if *at > 1_000_000_000),
         "{again:?}"
     );
+    assert_eq!(refusals(db).await, before);
 }

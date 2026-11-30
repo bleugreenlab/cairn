@@ -185,14 +185,21 @@ async fn credential_shaped_content_that_is_not_registered_reaches_the_handler() 
 
     let output = dispatch_tool(&orch, &request, &cursors).await.into_inner();
     assert!(
-        output.content.contains("\"applied\""),
-        "the write handler must have run and produced its change report: {}",
+        !output.content.contains("was refused"),
+        "structural shapes must never reject an authored write: {}",
         output.content
     );
-    // The report names the target this fixture could not resolve, which is fine:
-    // what matters is that the handler produced one at all. Whether authored
-    // content survives the final-response guard unredacted is covered directly by
+    // The handler derives the commit message the write omitted, then stops at
+    // its commit-posture check because this fixture's run has no job behind
+    // it. Reaching that check is the point: it runs after the secret gate, so
+    // the gate let the content through. Whether authored content survives the
+    // final-response guard unredacted is covered directly by
     // `security::sanitize::tests::exact_mode_leaves_ordinary_content_alone`.
+    assert!(
+        output.content.contains("Refusing to commit"),
+        "the write handler must have run as far as its commit posture: {}",
+        output.content
+    );
     assert!(output.content.contains(&target.display().to_string()));
 }
 

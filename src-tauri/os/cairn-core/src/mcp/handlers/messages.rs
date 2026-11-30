@@ -63,11 +63,37 @@ pub enum MessageAuthor<'a> {
     Route(&'a str),
 }
 
-async fn ensure_issue_accepts_messages(
+/// Why a message to a resolved issue is recorded and nobody is woken.
+const RESOLVED_ISSUE_MESSAGE: &str =
+    "the issue is resolved, so no agent will read it; to have the work picked up, file a successor issue";
+
+/// The reply to a message recorded on a resolved issue's log: what was done,
+/// and the call that files a successor whose agent would read it.
+fn resolved_issue_note(
+    recorded: &str,
+    canonical_key: &str,
+    number: i32,
+    status: &IssueStatus,
+) -> String {
+    let project = cairn_uri::canonical_project(canonical_key);
+    let adjustment = cairn_common::adjustment::Adjustment::new(
+        "target",
+        format!("{canonical_key}-{number} ({status})"),
+        "recorded on its message log, waking nobody",
+        RESOLVED_ISSUE_MESSAGE,
+    );
+    format!(
+        "{recorded}\n{adjustment}\nTo file the successor: write({{changes:[{{target:\"cairn://p/{project}/issues\",mode:\"append\",payload:{{title:\"...\",description:\"Continues cairn://p/{project}/{number}. ...\"}}}}]}})"
+    )
+}
+
+/// The issue's canonical project key and status when it is resolved, `None`
+/// when it is open; an error only when it does not exist.
+async fn resolved_issue(
     db: &LocalDb,
     project_key: &str,
     issue_number: i32,
-) -> Result<(), String> {
+) -> Result<Option<(String, IssueStatus)>, String> {
     let lookup_key = cairn_uri::canonical_project(project_key);
     let requested_key = project_key.to_string();
     db.read(move |conn| {
@@ -92,12 +118,7 @@ async fn ensure_issue_accepts_messages(
             };
             let status: IssueStatus = row.text(0)?.parse().map_err(DbError::Row)?;
             let canonical_key = row.text(1)?;
-            if status.is_terminal() {
-                return Err(DbError::Row(format!(
-                    "Issue {canonical_key}-{issue_number} is terminal ({status}); messages cannot be sent to it or its agents"
-                )));
-            }
-            Ok(())
+            Ok(status.is_terminal().then_some((canonical_key, status)))
         })
     })
     .await
@@ -369,9 +390,13 @@ pub async fn append_project_or_issue_message(
     // in its team replica, and reads are already routed there, so the append must
     // route too or posted messages disappear from the team-replica view.
     let owning_db = orch.db.for_project(project_key).await;
-    if let Some(number) = issue_number {
-        ensure_issue_accepts_messages(&owning_db, project_key, number).await?;
-    }
+    // A message to a resolved issue is still recorded on its log, which is
+    // where anyone reading the issue looks; it wakes nobody, because no
+    // agent works there any more.
+    let resolved = match issue_number {
+        Some(number) => resolved_issue(&owning_db, project_key, number).await?,
+        None => None,
+    };
     let (content, sender_run_id, sender_name, exclude_job_id) = match author {
         MessageAuthor::Mcp(request) => {
             let content =
@@ -419,6 +444,14 @@ pub async fn append_project_or_issue_message(
         serde_json::json!({"table": "messages", "action": "insert"}),
     );
 
+    if let (Some(number), Some((canonical_key, status))) = (issue_number, &resolved) {
+        return Ok(resolved_issue_note(
+            &success_message,
+            canonical_key,
+            number,
+            status,
+        ));
+    }
     if let Some(number) = issue_number {
         let source = if sender_run_id.is_some() {
             "agent"
@@ -616,20 +649,52 @@ async fn resolve_cc_entry(
     })
 }
 
-/// Resolve one recipient, writing nothing: its issue must accept messages,
-/// and its job must exist and have started.
+/// An address on a resolved issue: no agent there takes new messages, so the
+/// message is recorded on that issue's log, where anyone reading the issue
+/// looks, and wakes nobody.
+struct IssueLogRecipient {
+    /// Where the sender named it: `target` or `cc[N]`.
+    location: String,
+    address: DirectAddress,
+    addressed_uri: String,
+}
+
+/// Where one addressed recipient's copy of a message goes.
+enum Recipient {
+    Live(ResolvedRecipient),
+    IssueLog(IssueLogRecipient),
+}
+
+/// Every recipient of one send, resolved and writing nothing yet.
+#[derive(Default)]
+struct Recipients {
+    live: Vec<ResolvedRecipient>,
+    issue_logs: Vec<IssueLogRecipient>,
+}
+
+/// Resolve one recipient, writing nothing: an address on a resolved issue is
+/// that issue's log, and any other job must exist and have started.
 async fn resolve_recipient(
     orch: &Orchestrator,
     entry: String,
+    location: String,
     address: DirectAddress,
-) -> Result<ResolvedRecipient, String> {
+) -> Result<Recipient, String> {
     let (addressed_uri, scope_hint) = address.addressed();
     // The recipient job, its wake subscriptions, the message row, and the
     // attention push all live in the database that owns the target project
     // (CAIRN-2598): a team job lives in its team replica.
     let db = orch.db.for_project(&address.project).await;
-    if !address.is_thread() {
-        ensure_issue_accepts_messages(&db, &address.project, address.number).await?;
+    if !address.is_thread()
+        && resolved_issue(&db, &address.project, address.number)
+            .await?
+            .is_some()
+    {
+        return Ok(Recipient::IssueLog(IssueLogRecipient {
+            location,
+            address,
+            addressed_uri,
+        }));
     }
     let (job_id, run_id) = if address.is_thread() {
         find_thread_recipient_job(
@@ -693,14 +758,14 @@ async fn resolve_recipient(
             }
         }
     };
-    Ok(ResolvedRecipient {
+    Ok(Recipient::Live(ResolvedRecipient {
         entry,
         address,
         addressed_uri,
         job_id,
         run_id,
         db,
-    })
+    }))
 }
 
 /// Resolve the target and every cc entry together, writing nothing. Each
@@ -711,12 +776,23 @@ async fn resolve_recipients(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     send: &DirectSend<'_>,
-) -> Result<Vec<ResolvedRecipient>, String> {
+) -> Result<Recipients, String> {
     let (target_uri, _) = send.target.addressed();
-    let target = resolve_recipient(orch, target_uri.clone(), send.target.clone()).await;
+    let target = resolve_recipient(
+        orch,
+        target_uri.clone(),
+        "target".to_string(),
+        send.target.clone(),
+    )
+    .await;
+    let mut recipients = Recipients::default();
     if send.cc.is_empty() {
         // A single recipient keeps the error text it has always had.
-        return target.map(|recipient| vec![recipient]);
+        match target? {
+            Recipient::Live(recipient) => recipients.live.push(recipient),
+            Recipient::IssueLog(log) => recipients.issue_logs.push(log),
+        }
+        return Ok(recipients);
     }
 
     // A team agent's run lives in its replica, so the sender's job is read
@@ -731,23 +807,30 @@ async fn resolve_recipients(
         None => None,
     };
     let mut failures: Vec<(String, String)> = Vec::new();
-    let mut resolved: Vec<ResolvedRecipient> = Vec::new();
     match target {
-        Ok(recipient) => resolved.push(recipient),
+        Ok(Recipient::Live(recipient)) => recipients.live.push(recipient),
+        Ok(Recipient::IssueLog(log)) => recipients.issue_logs.push(log),
         Err(error) => failures.push((target_uri.clone(), error)),
     }
-    for entry in send.cc {
+    for (index, entry) in send.cc.iter().enumerate() {
         let recipient = match resolve_cc_entry(orch, request, entry).await {
-            Ok(address) => resolve_recipient(orch, entry.clone(), address).await,
+            Ok(address) => {
+                resolve_recipient(orch, entry.clone(), format!("cc[{index}]"), address).await
+            }
             Err(error) => Err(error),
         };
         let recipient = match recipient {
-            Ok(recipient) => recipient,
+            Ok(Recipient::Live(recipient)) => recipient,
+            Ok(Recipient::IssueLog(log)) => {
+                recipients.issue_logs.push(log);
+                continue;
+            }
             Err(error) => {
                 failures.push((entry.clone(), error));
                 continue;
             }
         };
+        let resolved = &recipients.live;
         let same_job = resolved
             .iter()
             .find(|other| other.job_id == recipient.job_id);
@@ -772,11 +855,11 @@ async fn resolve_recipients(
         };
         match refusal {
             Some(reason) => failures.push((entry.clone(), reason)),
-            None => resolved.push(recipient),
+            None => recipients.live.push(recipient),
         }
     }
     if failures.is_empty() {
-        return Ok(resolved);
+        return Ok(recipients);
     }
     let total = send.cc.len() + 1;
     let lines = failures
@@ -876,10 +959,55 @@ pub fn message_uri(project: &str, number: u64) -> String {
     cairn_uri::build_message_uri(project, number)
 }
 
+/// Record `content` once on the log of each resolved issue the send named, and
+/// name every address that was redirected there. A failed record is reported
+/// on its own line rather than failing a send that already delivered.
+async fn record_on_issue_logs(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    content: &str,
+    logs: &[IssueLogRecipient],
+) -> Vec<Result<String, String>> {
+    let mut lines = Vec::new();
+    let mut recorded: Vec<(&str, i32)> = Vec::new();
+    for log in logs {
+        let issue = (log.address.project.as_str(), log.address.number);
+        if !recorded.contains(&issue) {
+            recorded.push(issue);
+            lines.push(
+                append_project_or_issue_message(
+                    orch,
+                    MessageAuthor::Mcp(request),
+                    issue.0,
+                    Some(issue.1),
+                    content,
+                )
+                .await
+                .map_err(|error| {
+                    format!(
+                        "{}: not recorded on its issue's log: {error}",
+                        log.addressed_uri
+                    )
+                }),
+            );
+        }
+        lines.push(Ok(cairn_common::adjustment::Adjustment::new(
+            log.location.clone(),
+            log.addressed_uri.clone(),
+            "its issue's message log",
+            "a resolved issue's agents take no new messages",
+        )
+        .to_string()));
+    }
+    lines
+}
+
 /// Send one direct message to its target and every cc recipient.
 ///
 /// Everything is resolved before anything is written, and any bad address
-/// refuses the whole send. Each recipient's own mute decides its wake; the
+/// refuses the whole send. An address on a resolved issue is recorded on that
+/// issue's log instead, once per issue, and the reply names it. Each live
+/// recipient's own mute decides its wake; the
 /// message row, one recipient row each, and one `direct:{id}` push each are
 /// written in one transaction; recipients whose wake still wakes an idle agent
 /// are nudged after commit.
@@ -893,9 +1021,21 @@ pub async fn send_direct_message(
     if send.content.is_empty() {
         return Err("Message content cannot be empty".to_string());
     }
-    let recipients = resolve_recipients(orch, request, &send).await?;
-    let project_key = send.target.project.as_str();
-    let owning_db = recipients[0].db.clone();
+    let Recipients {
+        live: recipients,
+        issue_logs,
+    } = resolve_recipients(orch, request, &send).await?;
+    let Some(first) = recipients.first() else {
+        // Every address is on a resolved issue: the logs are the whole send.
+        return record_on_issue_logs(orch, request, send.content, &issue_logs)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map(|lines| lines.join("\n"));
+    };
+    let project_key = first.address.project.clone();
+    let project_key = project_key.as_str();
+    let owning_db = first.db.clone();
 
     let content =
         crate::durable_content::normalize_text(orch, request, project_key, send.content).await?;
@@ -1107,10 +1247,20 @@ pub async fn send_direct_message(
         })
         .collect();
 
+    let logged = record_on_issue_logs(orch, request, send.content, &issue_logs).await;
+    let with_logs = |mut reply: String| {
+        for line in &logged {
+            reply.push('\n');
+            reply.push_str(match line {
+                Ok(line) | Err(line) => line,
+            });
+        }
+        reply
+    };
     if planned.len() == 1 {
         let label = planned[0].recipient.address.short_label();
         let (_, wake) = outcomes.into_iter().next().expect("one recipient");
-        return Ok(direct_message_reply(&label, wake));
+        return Ok(with_logs(direct_message_reply(&label, wake)));
     }
     let names = planned
         .iter()
@@ -1124,7 +1274,7 @@ pub async fn send_direct_message(
     for (addressed_uri, wake) in outcomes {
         reply.push_str(&format!("\n- {addressed_uri}: {}", recipient_outcome(wake)));
     }
-    Ok(reply)
+    Ok(with_logs(reply))
 }
 
 /// What the sender of a direct message is told: that it was sent, and what the

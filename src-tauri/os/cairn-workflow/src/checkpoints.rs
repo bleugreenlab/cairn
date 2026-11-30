@@ -19,7 +19,20 @@ use cairn_db::turso::params;
 /// review). A Blocked job with no artifact yet (a command checkpoint, or a
 /// missing-output soft-lock) is also confirmable as an override. Confirmation is
 /// therefore decoupled from `job.status === blocked` (CAIRN-1576).
-pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<DbJob, String> {
+/// Whether a job's gate has something to confirm.
+#[derive(Debug)]
+pub enum Confirmability {
+    /// An unconfirmed artifact (or a blocked checkpoint) waits on the gate.
+    Pending(Box<DbJob>),
+    /// Its gate was already confirmed, at `at` (unix seconds): a second
+    /// confirmation asks for what is already so.
+    AlreadyConfirmed { at: i64 },
+    /// Its node has no confirmation gate (the artifact auto-confirms), so
+    /// there is nothing a confirmation could do.
+    Ungated,
+}
+
+pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirmability, String> {
     let job_id = job_id.to_string();
 
     db.write(|conn| {
@@ -40,17 +53,70 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<DbJob, S
             };
 
             if !has_unconfirmed_artifact && job.status != "blocked" {
-                return Err(DbError::internal(format!(
-                    "Job has no unconfirmed artifact to confirm (current status: {})",
-                    job.status
-                )));
+                // `confirmed = 1` is also how an auto-confirmed artifact is
+                // written, so the flag alone cannot say a gate was confirmed:
+                // the node's gate decides. Confirmation flips the then-newest
+                // version and stamps its `updated_at`; later versions are new
+                // rows written after it, so the earliest confirmed stamp on
+                // the gate's chain is when the gate was confirmed.
+                let gate = confirmation_gate_conn(conn, &job).await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT MIN(updated_at) FROM artifacts
+                         WHERE job_id = ?1 AND confirmed = 1 AND (?2 IS NULL OR output_name = ?2)",
+                        params![job_id.as_str(), gate.clone().flatten()],
+                    )
+                    .await?;
+                let confirmed_at = match rows.next().await? {
+                    Some(row) => row.get::<Option<i64>>(0)?,
+                    None => None,
+                };
+                return match (gate, confirmed_at) {
+                    (Some(_), Some(at)) => Ok(Confirmability::AlreadyConfirmed { at }),
+                    (None, Some(_)) => Ok(Confirmability::Ungated),
+                    (_, None) => Err(DbError::internal(format!(
+                        "Job has no artifact to confirm (current status: {}); a gate is confirmed once its node has written its artifact",
+                        job.status
+                    ))),
+                };
             }
 
-            Ok(job)
+            Ok(Confirmability::Pending(Box::new(job)))
         })
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The confirmation gate a job's node declares, by the rule the recompute
+/// sweep's `gate_for` applies: `Some(None)` for a checkpoint node (its
+/// artifact is unnamed), `Some(name)` for a node whose terminal artifact's
+/// confirm policy is `user`, and `None` when the node has no gate or the job
+/// has no recipe snapshot to declare one.
+async fn confirmation_gate_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &DbJob,
+) -> DbResult<Option<Option<String>>> {
+    let (Some(execution_id), Some(node_id)) =
+        (job.execution_id.as_deref(), job.recipe_node_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let Some(snapshot) = crate::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    else {
+        return Ok(None);
+    };
+    if snapshot.recipe.nodes.iter().any(|node| {
+        node.id == node_id && node.node_type == crate::models::RecipeNodeType::Checkpoint
+    }) {
+        return Ok(Some(None));
+    }
+    let contract =
+        crate::inputs::find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id)
+            .await?;
+    Ok(contract
+        .filter(|contract| matches!(contract.confirm_policy, crate::models::ConfirmPolicy::User))
+        .map(|contract| contract.artifact_name))
 }
 
 async fn load_job_by_id_conn(
@@ -263,15 +329,81 @@ mod confirmable_tests {
         let db = crate::storage::migrated_test_db("confirmable-running.db").await;
         seed_job(&db, "running").await;
         insert_artifact(&db, 0).await;
-        assert!(validate_confirmable(&db, "j").await.is_ok());
+        assert!(matches!(
+            validate_confirmable(&db, "j").await,
+            Ok(Confirmability::Pending(_))
+        ));
+    }
+
+    /// Puts job `j` on a checkpoint node, whose gate waits on a human.
+    async fn gate_job(db: &LocalDb) {
+        let snapshot = serde_json::json!({
+            "recipe": {
+                "id": "r", "name": "r", "trigger": "manual",
+                "nodes": [{
+                    "id": "ckpt", "name": "Checkpoint", "nodeType": "checkpoint",
+                    "position": { "x": 0.0, "y": 0.0 },
+                    "checkpointConfig": { "command": "true" }
+                }],
+                "edges": []
+            },
+            "agents": {}, "skills": {}, "tools": {},
+            "triggerContext": { "projectId": "p", "triggerType": "manual" },
+            "createdAt": 0
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO executions (id,recipe_id,status,started_at,seq,snapshot) VALUES ('e','r','running',1,1,?1)",
+            (snapshot,),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET execution_id = 'e', recipe_node_id = 'ckpt' WHERE id = 'j'",
+            (),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn running_job_with_only_confirmed_artifact_is_not_confirmable() {
+    async fn a_confirmed_gate_names_when_it_was_confirmed() {
         let db = crate::storage::migrated_test_db("confirmable-confirmed.db").await;
         seed_job(&db, "running").await;
+        gate_job(&db).await;
+        // Confirmed at 5; a version written after confirmation keeps the flag
+        // and must not move the answer.
+        db.execute_script(
+            "INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,created_at,updated_at,confirmed)
+             VALUES ('a1','j','checkpoint',1,'{}',1,1,5,1), ('a2','j','checkpoint',1,'{}',2,9,9,1);",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            validate_confirmable(&db, "j").await,
+            Ok(Confirmability::AlreadyConfirmed { at: 5 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_artifact_without_a_gate_is_ungated() {
+        // An auto-confirmed artifact carries the same flag; with no gate there
+        // is no confirmation, and so no time, to report.
+        let db = crate::storage::migrated_test_db("confirmable-ungated.db").await;
+        seed_job(&db, "running").await;
         insert_artifact(&db, 1).await;
-        assert!(validate_confirmable(&db, "j").await.is_err());
+        assert!(matches!(
+            validate_confirmable(&db, "j").await,
+            Ok(Confirmability::Ungated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn running_job_without_any_artifact_has_nothing_to_confirm() {
+        let db = crate::storage::migrated_test_db("confirmable-empty.db").await;
+        seed_job(&db, "running").await;
+        let error = validate_confirmable(&db, "j").await.unwrap_err();
+        assert!(error.contains("no artifact to confirm"), "{error}");
     }
 
     #[tokio::test]
@@ -279,6 +411,9 @@ mod confirmable_tests {
         // Command checkpoint / missing-output override: still confirmable.
         let db = crate::storage::migrated_test_db("confirmable-blocked.db").await;
         seed_job(&db, "blocked").await;
-        assert!(validate_confirmable(&db, "j").await.is_ok());
+        assert!(matches!(
+            validate_confirmable(&db, "j").await,
+            Ok(Confirmability::Pending(_))
+        ));
     }
 }

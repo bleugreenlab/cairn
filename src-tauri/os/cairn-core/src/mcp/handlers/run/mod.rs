@@ -6728,7 +6728,7 @@ impl BatchCoordinate {
         tree_bound: bool,
     ) -> Result<Self, &'static str> {
         if explicit.is_some() && !tree_bound {
-            return Err("The branch option applies only to tree-bound shell or script batches; MCP-tool, response, model, and REPL batches run on the host.");
+            return Err("The branch option applies only to tree-bound shell or script batches; MCP-tool, response, model, and REPL batches run on the host. Drop `branch` to run this batch there.");
         }
         let service = service_branch.is_some();
         let branch = explicit.or(service_branch.filter(|_| tree_bound));

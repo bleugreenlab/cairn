@@ -91,7 +91,7 @@ async fn route_preview_performs_apply_validation_without_writing() {
 }
 
 #[tokio::test]
-async fn merged_issue_refuses_channel_messages() {
+async fn a_message_to_a_merged_issue_is_recorded_and_says_nobody_will_read_it() {
     let orch = seeded_orch().await;
     let (_, number) = seed_issue(&orch).await;
     apply(
@@ -105,7 +105,7 @@ async fn merged_issue_refuses_channel_messages() {
     .await
     .unwrap();
 
-    apply(
+    let summary = apply(
         &orch,
         &change_item(
             &format!("cairn://p/cairn/{number}/messages"),
@@ -114,11 +114,29 @@ async fn merged_issue_refuses_channel_messages() {
         ),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let summary = format!("{summary:?}");
+    assert!(
+        summary.contains("Appended message to issue channel")
+            && summary.contains("(merged)")
+            && summary.contains("no agent will read it")
+            && summary.contains("cairn://p/cairn/issues"),
+        "{summary}"
+    );
+    let stored = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM messages WHERE content = 'too late'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(1));
 }
 
 #[tokio::test]
-async fn agent_on_merged_issue_refuses_direct_messages() {
+async fn a_direct_message_to_a_merged_issues_agent_lands_on_the_issue_log() {
     let orch = seeded_orch().await;
     let (_, number) = seed_issue(&orch).await;
     apply(
@@ -132,7 +150,7 @@ async fn agent_on_merged_issue_refuses_direct_messages() {
     .await
     .unwrap();
 
-    apply(
+    let summary = apply(
         &orch,
         &change_item(
             &format!("cairn://p/cairn/{number}/1/builder/messages"),
@@ -141,7 +159,12 @@ async fn agent_on_merged_issue_refuses_direct_messages() {
         ),
     )
     .await
-    .unwrap_err();
+    .unwrap();
+    let summary = format!("{summary:?}");
+    assert!(
+        summary.contains("its issue's message log") && summary.contains("no agent will read it"),
+        "{summary}"
+    );
 }
 
 /// Seed the `builder` node of a fresh issue as `job-checks`, optionally as a

@@ -138,7 +138,14 @@ pub fn render_grep_lines(
             }
             counts
                 .into_iter()
-                .map(|(path, count)| format!("{path}:{count}"))
+                .map(|(path, count)| {
+                    // An in-memory body has no path: its count is the answer.
+                    if path.is_empty() {
+                        count.to_string()
+                    } else {
+                        format!("{path}:{count}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         }

@@ -104,7 +104,7 @@ fn row_origin_refusal(
         return Some((
             0,
             format!(
-                "a write through {noun} carries only changes and atomic: commit_msg and preview are refused"
+                "a write through {noun} carries only changes and atomic: drop commit_msg and preview (a row write commits nothing and has nothing to preview)"
             ),
         ));
     }
@@ -381,17 +381,73 @@ async fn serve_write(
     request: &McpCallbackRequest,
     expected_hashes: &[types::TargetHash],
 ) -> String {
+    // A write whose items can each mean exactly one thing is carried out in
+    // that form, and the report names what was changed on the way in.
+    let mut normalized = request.payload.clone();
+    let adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
+    let adjusted_request;
+    let request = if adjustments.is_empty() {
+        request
+    } else {
+        adjusted_request = McpCallbackRequest {
+            payload: normalized,
+            ..request.clone()
+        };
+        &adjusted_request
+    };
+    let report = serve_one_step(orch, request, expected_hashes).await;
+    attach_adjustments(report, &adjustments)
+}
+
+/// One write under its commit barrier, with the held commits it drained
+/// settled after the store lock is released.
+async fn serve_one_step(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    expected_hashes: &[types::TargetHash],
+) -> String {
     let mut drained = Vec::new();
     let report = handle_write_under_barrier(orch, request, &mut drained, expected_hashes).await;
     if drained.is_empty() {
+        report
+    } else {
+        // The store lock was released when the write returned, so the held
+        // commits' remaining rungs (the origin push among them) can run now.
+        attach_held_notes(
+            report,
+            super::run::held::settle_drained(orch, drained).await,
+        )
+    }
+}
+
+/// Name each adjustment under the item it was made to: in that item's applied
+/// summary, or beside its failure when it did not apply. One whose item the
+/// report names nowhere rides the report's own `adjustments`, and a report
+/// that is not a change report carries them on the lines before it.
+fn attach_adjustments(
+    report: String,
+    adjustments: &[(usize, cairn_common::adjustment::Adjustment)],
+) -> String {
+    if adjustments.is_empty() {
         return report;
     }
-    // The store lock was released when the write returned, so the held
-    // commits' remaining rungs (the origin push among them) can run now.
-    attach_held_notes(
-        report,
-        super::run::held::settle_drained(orch, drained).await,
-    )
+    let Ok(mut parsed) = serde_json::from_str::<self::types::ChangeReport>(&report) else {
+        let lines: Vec<_> = adjustments.iter().map(|(_, a)| a.clone()).collect();
+        return format!("{}\n\n{report}", cairn_common::adjustment::render(&lines));
+    };
+    for (index, adjustment) in adjustments {
+        if let Some(applied) = parsed.applied.iter_mut().find(|a| a.index == *index) {
+            applied.summary = cairn_common::adjustment::with_summary(
+                std::mem::take(&mut applied.summary),
+                std::slice::from_ref(adjustment),
+            );
+        } else if let Some(failure) = parsed.failures.iter_mut().find(|f| f.index == *index) {
+            failure.error = format!("{}\n{adjustment}", failure.error);
+        } else {
+            parsed.adjustments.push(adjustment.to_string());
+        }
+    }
+    serde_json::to_string(&parsed).unwrap_or(report)
 }
 
 /// Carry what the write's commit barrier republished in its change report.
@@ -880,14 +936,14 @@ async fn handle_write_attempt(
             return deny_change(
                 &payload.changes,
                 index,
-                "Refusing cairn:~/rebase in a batch with file edits: its replay, fast-forward-from-origin and dismiss-acceptance actions take the project's version-control store lock, which this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the cairn:~/rebase patch as its own write.".to_string(),
+                "Refusing cairn:~/rebase in a batch with file edits: its replay, fast-forward-from-origin and dismiss-acceptance actions take the project's version-control store lock, which this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the rebase as its own write: write({changes:[{target:\"cairn:~/rebase\",mode:\"patch\",payload:{action:\"replay\"}}]}).".to_string(),
             );
         }
         if let Some(index) = pr_action_item_index(&payload.changes) {
             return deny_change(
                 &payload.changes,
                 index,
-                "Refusing a pull-request action (merge, close, refresh, publish) in a batch with file edits: it pushes or merges through the project's version-control store, whose lock this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the artifact patch carrying `action` as its own write.".to_string(),
+                "Refusing a pull-request action (merge, close, refresh, publish) in a batch with file edits: it pushes or merges through the project's version-control store, whose lock this batch's file commit holds until it seals. Nothing in this batch was applied. Send the file edits with their commit_msg as one write, then the action as its own write: write({changes:[{target:\"cairn:~/create-pr\",mode:\"patch\",payload:{action:\"publish\"}}]}).".to_string(),
             );
         }
     }

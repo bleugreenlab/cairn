@@ -41,6 +41,10 @@ pub(super) struct ChangeReport {
     /// run it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) advance_pending: Option<String>,
+    /// `Adjusted:` lines for changes to the call that belong to no item the
+    /// report lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) adjustments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +157,7 @@ pub(super) fn empty_change_report(
         replayed: None,
         held_publications: Vec::new(),
         advance_pending: None,
+        adjustments: Vec::new(),
     }
 }
 

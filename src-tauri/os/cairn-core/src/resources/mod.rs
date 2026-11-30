@@ -47,6 +47,7 @@ mod project_map;
 mod publications;
 pub mod queue;
 mod read;
+pub(crate) use read::grep_offset_is_line_window;
 #[cfg(test)]
 mod read_contract_tests;
 mod rebase;

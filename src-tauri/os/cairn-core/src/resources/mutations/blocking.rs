@@ -91,12 +91,12 @@ pub(crate) fn validate_blocking_group(
         (tasks > 0) as u8 + (calls > 0) as u8 + (questions > 0) as u8 + (requests > 0) as u8;
     if categories > 1 {
         return Err(
-            "Cannot mix task, call, question, and waiting request appends in a single change call"
+            "Cannot mix task, call, question, and waiting request appends in a single change call: one call waits on one kind. Send each kind as its own write. Nothing was applied."
                 .to_string(),
         );
     }
     if questions > 1 {
-        return Err("Only one questions append is supported per change call".to_string());
+        return Err("Only one questions append is supported per change call: put every question in one append's `questions` array, or send each append as its own write. Nothing was applied.".to_string());
     }
     if requests > 1 {
         return Err(
@@ -284,12 +284,12 @@ pub(crate) async fn run_blocking_group(
             }
         }
         BlockingKind::Questions => {
-            let Some(payload) = changes[indices[0]].payload.clone() else {
+            let Some(mut payload) = changes[indices[0]].payload.clone() else {
                 return "Question append requires payload with a questions array"
                     .to_string()
                     .into();
             };
-            let mode = match QuestionAskMode::of(&payload) {
+            let mode = match QuestionAskMode::of(&mut payload) {
                 Ok(mode) => mode,
                 Err(refusal) => return refusal.into(),
             };
@@ -366,10 +366,13 @@ pub(crate) async fn run_blocking_group(
             let applied = match outcome.prompt_id.clone() {
                 Some(prompt_id) => vec![BlockingApplied {
                     index: indices[0],
-                    summary: match outcome.uri.as_deref() {
-                        Some(uri) => format!("Asked question {uri}"),
-                        None => "Asked a question that has no addressable home".to_string(),
-                    },
+                    summary: cairn_common::adjustment::with_summary(
+                        match outcome.uri.as_deref() {
+                            Some(uri) => format!("Asked question {uri}"),
+                            None => "Asked a question that has no addressable home".to_string(),
+                        },
+                        &mode.adjustments,
+                    ),
                     data: serde_json::json!({
                         "question": outcome.uri,
                         "promptId": prompt_id,
@@ -387,8 +390,8 @@ pub(crate) async fn run_blocking_group(
     }
 }
 
-/// The longest context a question carries. Past it the asker is pointing at
-/// too little and quoting too much; the canonical URIs carry the rest.
+/// The context length past which an asker is quoting rather than pointing at
+/// the canonical URIs. A longer one is stored and the reply says so.
 const QUESTION_CONTEXT_LIMIT: usize = 2000;
 
 /// How a questions append asks: blocking (the default) or not, the journal
@@ -400,20 +403,49 @@ struct QuestionAskMode {
     ordinal: Option<i64>,
     context: Option<String>,
     moot_when: Option<serde_json::Value>,
+    /// What was read differently from how it was written.
+    adjustments: Vec<cairn_common::adjustment::Adjustment>,
 }
 
 impl QuestionAskMode {
-    fn of(payload: &serde_json::Value) -> Result<Self, String> {
-        if payload.get("background").is_some() {
-            return Err(
-                "A questions append is non-blocking with blocking: false, not background"
-                    .to_string(),
-            );
-        }
-        let blocking = match payload.get("blocking") {
-            None | Some(serde_json::Value::Null) => true,
-            Some(serde_json::Value::Bool(blocking)) => *blocking,
+    /// Read how a questions append asks. `background` is the run verb's word
+    /// for not waiting, so it is read as `blocking`'s negation, and an ordinal
+    /// (which only keys a non-blocking ask) implies `blocking: false`. Both
+    /// are refused only when they contradict an explicit `blocking`.
+    fn of(payload: &mut serde_json::Value) -> Result<Self, String> {
+        use cairn_common::adjustment::Adjustment;
+        let mut adjustments = Vec::new();
+        let background = payload
+            .as_object_mut()
+            .and_then(|fields| fields.remove("background"));
+        let explicit = match payload.get("blocking") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(blocking)) => Some(*blocking),
             Some(_) => return Err("payload.blocking is true or false".to_string()),
+        };
+        let from_background = match background {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(background)) => Some(!background),
+            Some(_) => return Err("payload.background is true or false".to_string()),
+        };
+        let blocking = match (explicit, from_background) {
+            (Some(blocking), Some(implied)) if blocking != implied => {
+                return Err(format!(
+                    "payload.blocking: {blocking} and payload.background: {} say opposite things; give blocking alone",
+                    !implied
+                ))
+            }
+            (Some(blocking), _) => Some(blocking),
+            (None, Some(implied)) => {
+                adjustments.push(Adjustment::new(
+                    "payload.background",
+                    format!("`{}`", !implied),
+                    format!("`blocking: {implied}`"),
+                    "a questions append says whether it waits with blocking",
+                ));
+                Some(implied)
+            }
+            (None, None) => None,
         };
         let ordinal = match payload.get("ordinal") {
             None | Some(serde_json::Value::Null) => None,
@@ -422,11 +454,24 @@ impl QuestionAskMode {
                     .to_string()
             })?),
         };
-        if ordinal.is_some() && blocking {
-            return Err(
-                "payload.ordinal keys a non-blocking ask; set blocking: false with it".to_string(),
-            );
-        }
+        let blocking = match (ordinal, blocking) {
+            (Some(_), Some(true)) => {
+                return Err(
+                    "payload.ordinal keys a non-blocking ask, so it cannot be given with blocking: true; drop one"
+                        .to_string(),
+                );
+            }
+            (Some(_), None) => {
+                adjustments.push(Adjustment::new(
+                    "payload.blocking",
+                    "absent",
+                    "`false`",
+                    "an ordinal keys only a non-blocking ask",
+                ));
+                false
+            }
+            (_, blocking) => blocking.unwrap_or(true),
+        };
         if payload.get("mootWhen").is_some() {
             return Err("payload.mootWhen is spelled moot_when".to_string());
         }
@@ -436,10 +481,11 @@ impl QuestionAskMode {
                 let context = context.trim();
                 let length = context.chars().count();
                 if length > QUESTION_CONTEXT_LIMIT {
-                    return Err(format!(
-                        "payload.context is {length} characters; the limit is \
-                         {QUESTION_CONTEXT_LIMIT}. Say what the question is about and point at \
-                         the canonical URIs rather than quoting them"
+                    adjustments.push(Adjustment::new(
+                        "payload.context",
+                        format!("{length} characters"),
+                        "stored whole",
+                        "context past 2000 characters is quoting what a canonical URI would point at; a shorter one reads faster",
                     ));
                 }
                 (!context.is_empty()).then(|| context.to_string())
@@ -455,6 +501,7 @@ impl QuestionAskMode {
             ordinal,
             context,
             moot_when,
+            adjustments,
         })
     }
 }
@@ -1464,6 +1511,28 @@ mod non_blocking_question_tests {
                 .as_deref(),
             Some("About cairn://p/prj/10, green since noon.")
         );
+        let long = "x".repeat(2001);
+        let stored = thread_ask(&orch, &db, thread_question(Some(&long), None)).await;
+        assert!(
+            stored
+                .to_string()
+                .contains("Adjusted: `payload.context` 2001 characters"),
+            "a long context is stored and reported, not refused: {stored}"
+        );
+
+        let single =
+            crate::resources::node::read_question(&db, "prj", 0, 0, "platform", None, "q-1").await;
+        for expected in [
+            "Status: open · non-blocking",
+            "URI: cairn://p/prj/platform/questions/q-1",
+            "## Context\n\nAbout cairn://p/prj/10",
+            "(awaiting answer)",
+        ] {
+            assert!(
+                single.contains(expected),
+                "missing {expected:?} in {single}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1894,28 +1963,54 @@ mod non_blocking_question_tests {
     {
         let (orch, db) = orch_with_db().await;
         seed(&db).await;
-        ask(
+        let refused = |report: &serde_json::Value| report.to_string();
+        let background = ask(
             &orch,
             "wf-run",
             "flow",
             serde_json::json!({"questions": questions(), "background": true}),
         )
         .await;
-        ask(
+        assert!(
+            refused(&background)
+                .contains("Adjusted: `payload.background` `true` \u{2192} `blocking: false`")
+                && background.to_string().contains("\"blocking\":false"),
+            "background:true asks without waiting and says so: {background}"
+        );
+        let contradicted = ask(
             &orch,
             "wf-run",
             "flow",
-            serde_json::json!({"questions": questions(), "ordinal": 0}),
+            serde_json::json!({"questions": questions(), "background": true, "blocking": true}),
         )
         .await;
-        ask(
+        assert!(
+            refused(&contradicted).contains("say opposite things"),
+            "{contradicted}"
+        );
+        let blocking_ordinal = ask(
+            &orch,
+            "wf-run",
+            "flow",
+            serde_json::json!({"questions": questions(), "ordinal": 0, "blocking": true}),
+        )
+        .await;
+        assert!(
+            refused(&blocking_ordinal).contains("cannot be given with blocking: true"),
+            "{blocking_ordinal}"
+        );
+        let agent_ordinal = ask(
             &orch,
             "ag-run",
             "agent",
             serde_json::json!({"questions": questions(), "blocking": false, "ordinal": 0}),
         )
         .await;
-        ask(
+        assert!(
+            refused(&agent_ordinal).contains("only a workflow node keys its asks by one"),
+            "{agent_ordinal}"
+        );
+        let two_recommended = ask(
             &orch,
             "ag-run",
             "agent",
@@ -1928,7 +2023,15 @@ mod non_blocking_question_tests {
             }]}),
         )
         .await;
-        assert_eq!(prompt_count(&db).await, 0);
+        assert!(
+            refused(&two_recommended).contains("recommends 2 options"),
+            "{two_recommended}"
+        );
+        assert_eq!(
+            prompt_count(&db).await,
+            1,
+            "only the background:true ask was recorded; every refused one wrote nothing"
+        );
     }
 }
 

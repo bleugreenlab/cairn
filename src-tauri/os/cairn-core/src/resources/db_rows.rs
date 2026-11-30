@@ -11,6 +11,7 @@
 //! Every identifier is quoted and every value is bound. No caller-supplied text
 //! is ever spliced into SQL.
 
+use cairn_common::adjustment::{nearest, unique_nearest, Adjustment};
 use cairn_common::contract::ChangeMode;
 use cairn_common::query::QueryParam;
 use cairn_common::read::{
@@ -298,6 +299,23 @@ impl TableShape {
             .find(|column| column.name.eq_ignore_ascii_case(name))
     }
 
+    /// The column a name the table does not have can only mean: a thread
+    /// starter table's fixed alias (`body` for `journal.note`), or the one
+    /// column within two edits of it. `None` when it could mean none or several.
+    pub(crate) fn mapped_column(&self, name: &str) -> Option<&Column> {
+        let folded = cairn_common::adjustment::fold(name);
+        let aliased = STARTER_COLUMN_ALIASES
+            .iter()
+            .find(|(table, aliases, _)| {
+                self.table.eq_ignore_ascii_case(table) && aliases.contains(&folded.as_str())
+            })
+            .and_then(|(_, _, column)| self.column(column));
+        aliased.or_else(|| {
+            let names: Vec<&str> = self.columns.iter().map(|c| c.name.as_str()).collect();
+            unique_nearest(name, &names).and_then(|meant| self.column(meant))
+        })
+    }
+
     /// `id, problem, created_at` — for refusals that name the table's columns.
     pub(crate) fn column_names(&self) -> String {
         self.columns
@@ -456,12 +474,91 @@ pub(crate) const NULL_WORD: &str = "null";
 pub(crate) const WHERE_FORMS: &str =
     "COL=VALUE, COL!=VALUE, COL=null or COL!=null (repeatable, ANDed; LIKE and ranges stay in ?sql=)";
 
+/// The names agents reach for in place of a thread starter table's text
+/// column, as `(table, folded aliases, column)`. A thread database's `journal`
+/// and `headlines` are always the starter tables (a colliding table of the
+/// thread's own is moved aside on open), and the alias applies only when the
+/// table has the column, so another store's table of the same name is never
+/// misread.
+const STARTER_COLUMN_ALIASES: &[(&str, &[&str], &str)] = &[
+    (
+        "journal",
+        &["body", "text", "content", "summary", "entry"],
+        "note",
+    ),
+    ("headlines", &["text", "headline"], "line"),
+];
+
+/// Why a payload key was written to a column of another name.
+const COLUMN_MAPPED: &str =
+    "the table has no column of that name, and this is the one column it can mean";
+
 pub(crate) fn no_column(shape: &TableShape, name: &str) -> String {
+    let names: Vec<&str> = shape.columns.iter().map(|c| c.name.as_str()).collect();
+    let hint = nearest(name, &names)
+        .map(|meant| format!("did you mean `{meant}`? "))
+        .unwrap_or_default();
     format!(
-        "`{}` has no column `{name}`; its columns are: {}",
+        "`{}` has no column `{name}`; {hint}its columns are: {}",
         shape.table,
         shape.column_names()
     )
+}
+
+/// The most characters a headline's `line` holds; the starter table's CHECK.
+pub(crate) const HEADLINE_LINE_MAX: usize = 250;
+
+const HEADLINE_SHORTENED: &str =
+    "a headline line holds at most 250 characters; patch the row's `line` to word it yourself";
+
+/// `text`, trimmed, cut at the last word boundary that leaves room for an
+/// ellipsis within `max` characters.
+fn shorten_at_word(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let budget: String = text.chars().take(max - 1).collect();
+    let cut = match budget.rfind(char::is_whitespace) {
+        Some(at) if !budget[..at].trim().is_empty() => &budget[..at],
+        _ => budget.as_str(),
+    };
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// A headline `line` too long for the starter table's CHECK is shortened
+/// rather than refused: the line is a pointer at its `ref`, so a shortened
+/// line still does its job, and the row can be patched to reword it.
+fn fit_headline_line(
+    shape: &TableShape,
+    columns: &mut [(String, Value)],
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
+) {
+    if !shape.table.eq_ignore_ascii_case("headlines") {
+        return;
+    }
+    for (name, value) in columns.iter_mut() {
+        let Value::Text(text) = value else { continue };
+        // Measured as the CHECK measures it: SQLite's one-argument trim()
+        // strips spaces only, so newline or tab padding counts.
+        let length = text.trim_matches(' ').chars().count();
+        if name != "line" || length <= HEADLINE_LINE_MAX {
+            continue;
+        }
+        // Every kind of surrounding whitespace goes, so what is stored passes
+        // the CHECK however it was padded.
+        *text = shorten_at_word(text, HEADLINE_LINE_MAX);
+        adjustments.push(Adjustment::new(
+            format!("{location}.line"),
+            format!("{length} characters"),
+            format!(
+                "{} characters, trimmed and cut at a word boundary",
+                text.chars().count()
+            ),
+            HEADLINE_SHORTENED,
+        ));
+    }
 }
 
 /// A quoted value for a refusal, cut so a long one cannot bury the fix.
@@ -875,14 +972,45 @@ pub(crate) enum PayloadUse {
 /// Close a structured payload (a column map) against the live shape: every key
 /// must name a column, values must be scalars, and an update may not name the
 /// primary key. Returns `(column, value)` pairs in declared column spelling.
+///
+/// A key the table does not have is written to the one column it can mean
+/// ([`TableShape::mapped_column`]) and the mapping recorded in `adjustments`
+/// at `location`; a key that could mean none or several is refused, as is a
+/// payload whose keys name one column twice. A headline line too long for the
+/// table is shortened ([`fit_headline_line`]).
 pub(crate) fn payload_columns(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
     use_: PayloadUse,
+    location: &str,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<Vec<(String, Value)>, String> {
-    let mut columns = Vec::with_capacity(payload.len());
+    let mut columns: Vec<(String, Value)> = Vec::with_capacity(payload.len());
+    let mut mapped = Vec::new();
+    let mut named_by: Vec<(&str, &str)> = Vec::new();
     for (key, value) in payload {
-        let column = shape.column(key).ok_or_else(|| no_column(shape, key))?;
+        let column = match shape.column(key) {
+            Some(column) => column,
+            None => {
+                let column = shape
+                    .mapped_column(key)
+                    .ok_or_else(|| no_column(shape, key))?;
+                mapped.push(Adjustment::new(
+                    location,
+                    format!("`{key}`"),
+                    format!("column `{}`", column.name),
+                    COLUMN_MAPPED,
+                ));
+                column
+            }
+        };
+        if let Some((_, first)) = named_by.iter().find(|(name, _)| *name == column.name) {
+            return Err(format!(
+                "payload keys `{first}` and `{key}` both name `{}`.`{}`; keep one",
+                shape.table, column.name
+            ));
+        }
+        named_by.push((column.name.as_str(), key.as_str()));
         if use_ == PayloadUse::Update
             && shape.primary_key().is_some_and(|pk| pk.name == column.name)
         {
@@ -895,6 +1023,8 @@ pub(crate) fn payload_columns(
         let value = sql_param(value).map_err(|error| format!("payload.{key}: {error}"))?;
         columns.push((column.name.clone(), value));
     }
+    adjustments.extend(mapped);
+    fit_headline_line(shape, &mut columns, location, adjustments);
     Ok(columns)
 }
 
@@ -1093,6 +1223,8 @@ pub(crate) struct AppendRows {
     /// refusal names the row's index.
     pub bulk: bool,
     pub upsert: bool,
+    /// What was changed on the way in: mapped column names, shortened lines.
+    pub adjustments: Vec<Adjustment>,
 }
 
 /// Parse an append payload: one column map (`{col: value, …}`), or
@@ -1148,20 +1280,32 @@ pub(crate) fn parse_append(
     } else {
         vec![payload]
     };
-    let rows = maps
-        .iter()
-        .enumerate()
-        .map(|(index, map)| {
-            payload_columns(shape, map, PayloadUse::Insert).map_err(|error| {
-                if bulk {
-                    format!("rows[{index}]: {error}")
+    let mut adjustments = Vec::new();
+    let rows =
+        maps.iter()
+            .enumerate()
+            .map(|(index, map)| {
+                let location = if bulk {
+                    format!("payload.rows[{index}]")
                 } else {
-                    error
-                }
+                    "payload".to_string()
+                };
+                payload_columns(shape, map, PayloadUse::Insert, &location, &mut adjustments)
+                    .map_err(|error| {
+                        if bulk {
+                            format!("rows[{index}]: {error}")
+                        } else {
+                            error
+                        }
+                    })
             })
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(AppendRows { rows, bulk, upsert })
+            .collect::<Result<_, _>>()?;
+    Ok(AppendRows {
+        rows,
+        bulk,
+        upsert,
+        adjustments,
+    })
 }
 
 /// One insert (or upsert) statement per row of an append, in row order.
@@ -2045,15 +2189,184 @@ mod tests {
     fn payloads_close_against_the_live_columns() {
         let shape = attempts();
         let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut adjusted = Vec::new();
+        let error = payload_columns(
+            &shape,
+            &payload(serde_json::json!({"nope": 1})),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("no column `nope`") && error.contains("id, problem, lang, created_at"),
+            "{error}"
+        );
+        let error = payload_columns(
+            &shape,
+            &payload(serde_json::json!({"ID": 2})),
+            PayloadUse::Update,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap_err();
+        assert!(error.contains("row's address"), "{error}");
+        // An array binds as its JSON text, which is what a JSON column stores.
+        assert_eq!(
+            payload_columns(
+                &shape,
+                &payload(serde_json::json!({"problem": [1]})),
+                PayloadUse::Insert,
+                "payload",
+                &mut adjusted,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
         assert_eq!(
             payload_columns(
                 &shape,
                 &payload(serde_json::json!({"PROBLEM": "x", "id": true})),
-                PayloadUse::Insert
+                PayloadUse::Insert,
+                "payload",
+                &mut adjusted,
             )
             .unwrap()
             .len(),
             2
+        );
+        assert!(adjusted.is_empty(), "{adjusted:?}");
+    }
+
+    fn journal() -> TableShape {
+        TableShape {
+            table: "journal".to_string(),
+            columns: vec![
+                column("id", "INTEGER", false, None, 1),
+                column("kind", "TEXT", true, None, 0),
+                column("note", "TEXT", true, None, 0),
+                column("refs", "TEXT", true, Some("'[]'"), 0),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_key_with_one_meaning_is_written_to_that_column_and_reported() {
+        let payload = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &journal(),
+            &payload(serde_json::json!({"kind": "decision", "body": "Kept it"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert!(columns.contains(&("note".to_string(), Value::Text("Kept it".into()))));
+        assert_eq!(
+            adjusted
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Adjusted: `payload` `body` \u{2192} column `note` (the table has no column of that name, and this is the one column it can mean)."]
+        );
+
+        // A typo within two edits maps the same way, on any table.
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &attempts(),
+            &payload(serde_json::json!({"problme": "x"})),
+            PayloadUse::Insert,
+            "payload.rows[2]",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert_eq!(columns[0].0, "problem");
+        assert_eq!(adjusted[0].location, "payload.rows[2]");
+
+        // Two keys landing on one column is not one definite row.
+        let error = payload_columns(
+            &journal(),
+            &payload(serde_json::json!({"note": "a", "text": "b"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("both name `journal`.`note`"), "{error}");
+
+        // A name no column is near still refuses, naming the columns.
+        let error = payload_columns(
+            &journal(),
+            &payload(serde_json::json!({"weather": "x"})),
+            PayloadUse::Insert,
+            "payload",
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("its columns are: id, kind, note, refs"),
+            "{error}"
+        );
+        // An alias applies only to the table it belongs to.
+        assert!(attempts().mapped_column("body").is_none());
+    }
+
+    #[test]
+    fn a_headline_too_long_is_shortened_at_a_word_and_reported() {
+        let headlines = TableShape {
+            table: "headlines".to_string(),
+            columns: vec![
+                column("id", "INTEGER", false, None, 1),
+                column("line", "TEXT", true, None, 0),
+                column("ref", "TEXT", true, None, 0),
+            ],
+        };
+        let long = "word ".repeat(60);
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &headlines,
+            &serde_json::json!({"headline": long, "ref": "cairn://p/cairn/1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        let Value::Text(line) = &columns[0].1 else {
+            panic!("{columns:?}")
+        };
+        assert!(line.chars().count() <= HEADLINE_LINE_MAX, "{line}");
+        assert!(line.ends_with("word\u{2026}"), "{line}");
+        assert_eq!(adjusted.len(), 2, "{adjusted:?}");
+        assert!(
+            adjusted[1].to_string().contains("299 characters"),
+            "{adjusted:?}"
+        );
+        assert_eq!(shorten_at_word(&"x".repeat(300), 250).chars().count(), 250);
+
+        // Newline padding counts toward SQLite's length(trim(line)), whose
+        // trim strips spaces only; the stored line carries none of it.
+        let padded = format!("{}Padded headline", "\n".repeat(300));
+        let mut adjusted = Vec::new();
+        let columns = payload_columns(
+            &headlines,
+            &serde_json::json!({"line": padded, "ref": "cairn://p/cairn/1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            PayloadUse::Insert,
+            "payload",
+            &mut adjusted,
+        )
+        .unwrap();
+        assert_eq!(columns[0].1, Value::Text("Padded headline".into()));
+        assert!(
+            adjusted[0].to_string().contains("315 characters"),
+            "{adjusted:?}"
         );
     }
 

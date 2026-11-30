@@ -685,11 +685,20 @@ impl ImageTrailer {
     }
 }
 
+/// The segment's `=== uri [suffix] ===` fence, followed by the adjustments
+/// the read made to carry the request out, one per line. They ride the header
+/// rather than the body, so line counts and continuation offsets are the
+/// body's own.
 fn header(meta: &SegmentMeta, shown: usize, truncated: bool) -> String {
-    header_with_suffix(
+    let fence = header_with_suffix(
         meta,
         segment_suffix(meta, shown).or_else(|| truncated.then(|| "truncated".into())),
-    )
+    );
+    if meta.adjustments.is_empty() {
+        fence
+    } else {
+        format!("{fence}\n{}", meta.adjustments.join("\n"))
+    }
 }
 
 /// The label a composed read frames a rendered segment with: its URI and

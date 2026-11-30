@@ -473,7 +473,7 @@ async fn authorize_workspace_mcp(
         .map_err(|error| format!("Refused: {error}"))?;
     let Some(actor) = crate::authorization::resolve_actor(orch, request).await else {
         return Err(
-            "Denied: a workspace MCP mutation requires an authenticated run to authorize"
+            "Denied: a workspace MCP mutation is authorized for an authenticated run (an agent's own write) or for the operator in the app, and this request carries neither. Nothing changed: send it from an agent's run, or make the change in the app's MCP settings."
                 .to_string(),
         );
     };

@@ -1511,7 +1511,9 @@ pub(crate) fn build_dup_stub(
         "[duplicate call] You already made this exact `{tool}` call this turn (call #{count}): \
          `{target}`, and its content is unchanged since the earlier call — refer to that result. \
          If you need different information, read a different slice (?offset / ?limit / ?grep) or a \
-         different target."
+         different target. To read it again anyway, give it an explicit window, which is never \
+         deduplicated: `{target}{}offset=0`.",
+        if target.contains('?') { '&' } else { '?' }
     );
     if count >= NUDGE_COUNT || distinct_dupes >= NUDGE_DISTINCT {
         stub.push_str(

@@ -400,7 +400,11 @@ fn is_this_writes_call(
 /// target, without weakening target identity: two otherwise identical calls aimed
 /// at different resources remain distinct.
 fn change_identity(input: &serde_json::Value, home_uri: &str) -> Option<serde_json::Value> {
-    let mut payload = serde_json::from_value::<ChangePayload>(input.clone()).ok()?;
+    // The host serves the normalized form of a call while the transcript
+    // records what the agent wrote; both sides are compared normalized.
+    let mut input = input.clone();
+    cairn_common::change_validation::normalize_change_value(&mut input);
+    let mut payload = serde_json::from_value::<ChangePayload>(input).ok()?;
     for item in &mut payload.changes {
         if let Some(suffix) = item
             .target

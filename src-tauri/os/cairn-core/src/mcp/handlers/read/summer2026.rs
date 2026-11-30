@@ -205,6 +205,7 @@ mod tests {
             head_limit,
             offset: None,
             multiline: None,
+            line_window: None,
         }
     }
 

@@ -686,8 +686,26 @@ fn object_target_kind(
     } else if service.bytes().is_ok() {
         Ok(BranchTargetKind::File)
     } else {
+        let candidates = if repo_path.contains("..") {
+            Vec::new()
+        } else {
+            service.paths_ending_with(repo_path).unwrap_or_default()
+        };
+        let hint = match candidates.as_slice() {
+            [only] => format!("\n{}{only}", crate::mcp::file_targets::UNIQUE_SUFFIX_LINE),
+            [] => String::new(),
+            several => format!(
+                "\nFiles whose path ends in it: {}",
+                several
+                    .iter()
+                    .take(5)
+                    .map(|path| format!("file:{path}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
         Err(format!(
-            "Entered path does not exist at branch/rev '{rev}': file:{repo_path}"
+            "Entered path does not exist at branch/rev '{rev}': file:{repo_path}{hint}"
         ))
     }
 }
@@ -1014,6 +1032,45 @@ pub(crate) fn produce_archived_file_segment(
     }
 }
 
+/// The query keys a `file:` read takes, by the projection its keys select:
+/// grep, an ast pattern, an outline, a glob, or a plain (windowed) read.
+pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'static str] {
+    if find_query_value(params, "grep").is_some() {
+        &[
+            "grep",
+            "glob",
+            "type",
+            "output_mode",
+            "context",
+            "-A",
+            "-B",
+            "-C",
+            "-i",
+            "-n",
+            "head_limit",
+            "offset",
+            "limit",
+            "multiline",
+            "branch",
+        ]
+    } else if find_query_value(params, "ast").is_some() {
+        &["ast", "glob", "branch"]
+    } else if find_query_value(params, "outline").is_some() {
+        &["outline", "glob", "branch"]
+    } else if find_query_value(params, "glob").is_some() {
+        &["glob", "offset", "limit", "output_mode", "branch"]
+    } else {
+        &[
+            "offset",
+            "limit",
+            "issue_history",
+            "annotations",
+            "char_offset",
+            "branch",
+        ]
+    }
+}
+
 fn parse_file_projection(
     params: &[QueryParam],
     payload: &ReadFilePayload,
@@ -1060,52 +1117,12 @@ fn parse_file_projection(
                 .to_string(),
         );
     }
-    // grep paginates by matches, not by line window. offset slices raw
-    // lines, so the two combined are ambiguous. `limit` aliases to `head_limit`
-    // when no explicit head_limit is present. Checked
-    // before the allowed-keys scan so the message is specific rather than a
-    // generic "unsupported parameter". offset/limit may arrive via the query
-    // string (direct callers) or the payload (cairn-cmd peels them off); both
-    // are folded into the locals above.
-    if grep.is_some() && offset.is_some() {
-        return Err("'offset' is a line-window and does not combine with 'grep'; use 'head_limit' or 'limit' to cap the number of matches".to_string());
-    }
-
-    let allowed_keys = if grep.is_some() {
-        [
-            "grep",
-            "glob",
-            "type",
-            "output_mode",
-            "context",
-            "-A",
-            "-B",
-            "-C",
-            "-i",
-            "-n",
-            "head_limit",
-            "limit",
-            "multiline",
-            "branch",
-        ]
-        .as_slice()
-    } else if ast.is_some() {
-        ["ast", "glob", "branch"].as_slice()
-    } else if outline.is_some() {
-        ["outline", "glob", "branch"].as_slice()
-    } else if glob.is_some() {
-        ["glob", "offset", "limit", "output_mode", "branch"].as_slice()
-    } else {
-        [
-            "offset",
-            "limit",
-            "issue_history",
-            "annotations",
-            "char_offset",
-            "branch",
-        ]
-        .as_slice()
-    };
+    // Beside grep, `offset` chooses a line window grep searches within, and
+    // `limit` sizes that window; without `offset`, `limit` aliases
+    // `head_limit`. offset/limit may arrive via the query string (direct
+    // callers) or the payload (cairn-cmd peels them off); both are folded into
+    // the locals above.
+    let allowed_keys = file_read_accepted_keys(params);
 
     if let Some(unsupported) = params
         .iter()
@@ -1121,15 +1138,19 @@ fn parse_file_projection(
     let projection = if let Some(pattern) = grep {
         // The grep field mapping is shared with the universal body-grep parser
         // (`search::build_grep_payload`) so there is no frozen second copy.
-        ReadProjection::Grep(crate::mcp::handlers::search::build_grep_payload(
+        let mut payload = crate::mcp::handlers::search::build_grep_payload(
             params,
             pattern.to_string(),
             glob.map(|value| value.to_string()),
             find_query_value(params, "type").map(|value| value.to_string()),
             find_query_value(params, "output_mode").map(|value| value.to_string()),
             None,
-            limit.and_then(|value| u32::try_from(value).ok()),
-        )?)
+            limit
+                .filter(|_| offset.is_none())
+                .and_then(|value| u32::try_from(value).ok()),
+        )?;
+        payload.line_window = offset.map(|offset| (offset, limit));
+        ReadProjection::Grep(payload)
     } else if let Some(pattern) = ast {
         if pattern.is_empty() {
             return Err(
@@ -1608,6 +1629,28 @@ pub(crate) async fn produce_file_segment_with(
             let (single_file, effective_mode) =
                 resolve_grep_target_mode(branch_target, full_path, &grep_payload);
             grep_payload.output_mode = Some(effective_mode.clone());
+            // A line window belongs to one file. Over a tree it is set aside,
+            // `limit` caps matches as it does without `offset`, and the reply
+            // says which it was.
+            let window_note = grep_payload.line_window.map(|(offset, limit)| {
+                if single_file {
+                    cairn_common::query::windowed_grep_adjustment(offset, limit)
+                } else {
+                    grep_payload.line_window = None;
+                    if grep_payload.head_limit.is_none() {
+                        grep_payload.head_limit = limit.and_then(|limit| u32::try_from(limit).ok());
+                    }
+                    cairn_common::adjustment::Adjustment::new(
+                        "?offset",
+                        "beside grep on a directory or glob",
+                        match limit {
+                            Some(limit) => format!("ignored; every line searched, at most {limit} matches shown"),
+                            None => "ignored; every line searched".to_string(),
+                        },
+                        "a line window belongs to one file, so a tree grep searches each file whole",
+                    )
+                }
+            });
 
             // Every producer below returns `Err` for a failed search rather than
             // folding the failure text into its body, so an error can never reach
@@ -1697,6 +1740,8 @@ pub(crate) async fn produce_file_segment_with(
                 &mut meta,
                 !single_file || effective_mode == "files_with_matches",
             );
+            meta.adjustments
+                .extend(window_note.map(|note| note.to_string()));
             Produced::Segment(ReadSegment::text(window.body, meta))
         }
         ReadProjection::Ast { pattern, glob } => {
@@ -2394,6 +2439,7 @@ mod tests {
             head_limit: None,
             offset: None,
             multiline: None,
+            line_window: None,
         };
         let files = service.files().unwrap();
         let object_grep =
@@ -2470,8 +2516,15 @@ mod tests {
     }
 
     #[test]
-    fn grep_with_offset_is_rejected() {
-        project("grep=foo&offset=2").unwrap_err();
+    fn grep_beside_offset_searches_that_window() {
+        let (projection, _, _, _, _, _) = project("grep=foo&offset=2&limit=5").unwrap();
+        match projection {
+            ReadProjection::Grep(grep) => {
+                assert_eq!(grep.line_window, Some((2, Some(5))));
+                assert_eq!(grep.head_limit, None, "limit sizes the window");
+            }
+            other => panic!("expected grep projection, got {other:?}"),
+        }
     }
 
     #[test]

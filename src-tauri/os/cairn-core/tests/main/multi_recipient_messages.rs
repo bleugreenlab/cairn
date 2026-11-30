@@ -436,17 +436,19 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     )
     .await;
 
+    // `done` is on a resolved issue, which is no failure: it would have been
+    // recorded on that issue's log, but the refused send records nothing.
     assert!(
-        reply.contains("6 of the 8 addresses cannot receive this message"),
+        reply.contains("5 of the 8 addresses cannot receive this message"),
         "{reply}"
     );
+    assert!(!reply.contains("- cairn://p/proj/43/1/done:"), "{reply}");
     for (entry, reason) in [
         ("cairn://p/proj/42/1/nobody", "not found"),
         (
             "cairn://p/proj/42/1/waiting",
             "cairn://p/proj/42/1/waiting:",
         ),
-        ("cairn://p/proj/43/1/done", "is terminal"),
         (
             &format!("{ALPHA}/messages") as &str,
             "names the same recipient as",
@@ -465,6 +467,59 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     }
     assert!(!reply.contains(&format!("- {BETA}:")), "{reply}");
     assert_eq!(counts(&db).await, before, "nothing was stored");
+}
+
+/// A cc naming an agent on a resolved issue is no reason to refuse the send:
+/// the live recipients get the message, the resolved issue's log records it
+/// once, and the reply names the address that went to the log.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cc_on_a_resolved_issue_is_recorded_on_its_log_and_the_rest_are_delivered() {
+    let (_temp, orch) = setup().await;
+    let db = orch.db.local.clone();
+
+    let reply = send(
+        &orch,
+        Some("run-sender"),
+        &format!("{ALPHA}/messages"),
+        serde_json::json!({"content": "hello", "cc": [BETA, "cairn://p/proj/43/1/done"]}),
+    )
+    .await;
+
+    assert!(
+        reply.contains("Sent direct message")
+            && reply.contains(&format!("- {ALPHA}:"))
+            && reply.contains(&format!("- {BETA}:"))
+            && reply.contains(
+                "Adjusted: `cc[1]` cairn://p/proj/43/1/done \u{2192} its issue's message log"
+            ),
+        "{reply}"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM message_recipients WHERE recipient_job_id IN ('job-alpha', 'job-beta')"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM message_recipients WHERE recipient_job_id = 'job-done'"
+        )
+        .await,
+        0,
+        "nobody on the resolved issue is woken"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM messages WHERE channel_type = 'issue' AND content = 'hello'"
+        )
+        .await,
+        1,
+        "recorded once on the resolved issue's log"
+    );
 }
 
 /// One message row lives in one database, so a cc in another (a team

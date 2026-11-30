@@ -86,7 +86,7 @@ Read structurally with two ast-grep modifiers: `?ast=` searches by syntax shape 
 
 A `write` call is a coherent, commit-sized move. Group the file edits and resource mutations that form one logical change into a single call with one `commit_msg`.
 
-`commit_msg` is required when the call touches a file target. `"^"` amends the previous commit.
+`commit_msg` names the commit a call with file targets makes. Without one, the message is written from the targets and the report says so. `"^"` amends the previous commit.
 
 Use `mode:"unified_patch"` for multi-file patch envelopes that add, update, or delete one or more files. Carry envelopes with `target:"file:"` and `payload.patch`.
 

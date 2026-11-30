@@ -75,6 +75,21 @@ impl ObjectReadService {
             .read_path_at_commit(&self.commit_id, &self.prefix, &self.limits)
     }
 
+    /// Every file in the commit whose path ends in `/suffix`, for a path
+    /// asked for without its leading directories.
+    pub fn paths_ending_with(&self, suffix: &str) -> Result<Vec<String>, ObjectReadError> {
+        let tail = format!("/{}", suffix.trim_start_matches('/'));
+        Ok(self
+            .store
+            .walk_commit(&self.commit_id, "", &self.limits)?
+            .into_iter()
+            .filter(|item| {
+                item.kind == cairn_codec::objects::TreeEntryKind::Blob && item.path.ends_with(&tail)
+            })
+            .map(|item| item.path)
+            .collect())
+    }
+
     pub fn entries(&self) -> Result<Vec<TreeEntry>, ObjectReadError> {
         self.store
             .entries_at_commit(&self.commit_id, &self.prefix, &self.limits)

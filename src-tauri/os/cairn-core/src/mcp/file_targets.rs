@@ -138,6 +138,11 @@ pub fn normalize_file_uri(target: &str) -> Result<String, String> {
 /// are permitted and the logical-root containment check is skipped (explicit
 /// host reads, including `..`, are allowed); when false (change), absolute
 /// targets are rejected and the resolved path must stay within the supplied root.
+/// The line a missing-path refusal carries when exactly one file's path ends
+/// in the path that was asked for (most often a missing leading directory).
+/// The read batch follows it and names the resolution.
+pub(crate) const UNIQUE_SUFFIX_LINE: &str = "The one file whose path ends in it: file:";
+
 fn resolve_file_target_internal(
     root_path: &Path,
     target: &str,
@@ -288,7 +293,19 @@ fn suggest_similar_paths(root_path: &Path, missing_uri: &str) -> Vec<String> {
 /// `file:` target, or an empty string when there are no close matches. Callers
 /// append it directly to a "does not exist" error message.
 pub(crate) fn did_you_mean_block(root_path: &Path, missing_uri: &str) -> String {
+    let entered = missing_uri
+        .strip_prefix(FILE_URI_SCHEME)
+        .unwrap_or(missing_uri);
     let suggestions = suggest_similar_paths(root_path, missing_uri);
+    let tail = format!("/{entered}");
+    let mut suffixes = suggestions
+        .iter()
+        .filter(|uri| uri.ends_with(&tail) && !entered.contains(".."));
+    if let (Some(only), None) = (suffixes.next(), suffixes.next()) {
+        if let Some(path) = only.strip_prefix(FILE_URI_SCHEME) {
+            return format!("\n{UNIQUE_SUFFIX_LINE}{path}");
+        }
+    }
     if suggestions.is_empty() {
         return String::new();
     }
@@ -489,12 +506,28 @@ mod tests {
         )
         .unwrap();
 
+        // Exactly one file ends in the missing path, so the refusal names it
+        // on the line the read batch follows.
         let err =
             validate_read_path(worktree, "file:turso_migrations/0007_add_uri.sql").unwrap_err();
         assert!(
-            err.contains("file:src-tauri/turso_migrations/0007_add_uri.sql"),
+            err.contains(&format!(
+                "{UNIQUE_SUFFIX_LINE}src-tauri/turso_migrations/0007_add_uri.sql"
+            )),
             "got: {err}"
         );
+
+        // Two files ending in it: no single meaning, so both are suggested.
+        std::fs::create_dir_all(worktree.join("other/turso_migrations")).unwrap();
+        std::fs::write(
+            worktree.join("other/turso_migrations/0007_add_uri.sql"),
+            "sql",
+        )
+        .unwrap();
+        let err =
+            validate_read_path(worktree, "file:turso_migrations/0007_add_uri.sql").unwrap_err();
+        assert!(err.contains("Did you mean:"), "got: {err}");
+        assert!(!err.contains(UNIQUE_SUFFIX_LINE), "got: {err}");
     }
 
     #[test]

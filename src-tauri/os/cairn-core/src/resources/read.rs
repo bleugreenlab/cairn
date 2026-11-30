@@ -460,6 +460,12 @@ fn parse_db_sql_projection_with(
 
 use super::sql_policy::validate_read_only_sql;
 
+/// Whether `offset`/`limit` beside `grep` on this kind choose a line window
+/// of its rendered body, rather than the page of records its renderer owns.
+pub(crate) fn grep_offset_is_line_window(kind: cairn_uri::ResourceKind) -> bool {
+    !paging(kind).renderer_owns_offset()
+}
+
 async fn produce_schema_overview(
     db: &LocalDb,
     params: &[QueryParam],
@@ -1649,7 +1655,7 @@ pub(crate) async fn produce_cairn_resource(
     );
     // A renderer that pages its own records keeps `offset`/`limit` under grep:
     // they choose the page grep searches, and only `head_limit` caps matches.
-    let renderer_pages = paging(resource.kind()).renderer_owns_offset();
+    let renderer_pages = !grep_offset_is_line_window(resource.kind());
     match crate::mcp::handlers::search::body_grep_payload_with(
         &split.params,
         allow_glob,

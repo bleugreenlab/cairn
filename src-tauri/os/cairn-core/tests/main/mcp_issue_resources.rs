@@ -843,6 +843,28 @@ async fn confirm_change_with_confirmed_false_is_rejected() {
     assert_eq!(job_status(&fixture.db, "job-planner").await, "blocked");
 }
 
+#[tokio::test]
+async fn confirm_change_on_an_ungated_artifact_changes_nothing() {
+    let fixture = gated_artifact_fixture("Gated plan").await;
+
+    // The builder's artifact carries the confirmed flag but its node declares
+    // no gate (the fixture has no recipe snapshot), so the confirmation is a
+    // no-op that says so and names no confirmation time it does not have.
+    let result = apply_change(
+        &fixture.orch,
+        "cairn://p/mcp/1/1/builder/pr",
+        "patch",
+        json!({ "confirmed": true }),
+    )
+    .await;
+    assert!(
+        result.contains("has no confirmation gate; nothing changed"),
+        "unexpected: {result}"
+    );
+    assert!(!result.contains("1970"), "no fabricated time: {result}");
+    assert_eq!(job_status(&fixture.db, "job-builder").await, "complete");
+}
+
 // --- Schema-named artifact URIs (CAIRN-1219) ---
 
 #[tokio::test]

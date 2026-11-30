@@ -17,6 +17,8 @@
 
 use serde_json::{Map, Value};
 
+use crate::adjustment::nearest;
+
 /// Keys a `run` call accepts beside `commands`.
 pub const RUN_CALL_KEYS: &[&str] = &[
     "commands",
@@ -229,43 +231,6 @@ fn compact(value: &Value) -> String {
         Value::Object(_) => "{...}".to_string(),
         _ => rendered,
     }
-}
-
-/// The valid key the caller most plausibly meant: the same key in another case
-/// convention (`commitMsg` for `commit_msg`), or one within two edits. A
-/// suggestion further away than that teaches the wrong key, so none is made.
-fn nearest<'a>(key: &str, valid: &[&'a str]) -> Option<&'a str> {
-    let wanted = fold(key);
-    let mut best: Option<(usize, &'a str)> = None;
-    for &candidate in valid {
-        let distance = edit_distance(&wanted, &fold(candidate));
-        let close = distance == 0 || (distance <= 2 && wanted.len() >= 4);
-        if close && best.is_none_or(|(seen, _)| distance < seen) {
-            best = Some((distance, candidate));
-        }
-    }
-    best.map(|(_, candidate)| candidate)
-}
-
-fn fold(key: &str) -> String {
-    key.chars()
-        .filter(|c| *c != '_' && *c != '-')
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn edit_distance(left: &str, right: &str) -> usize {
-    let right: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
-    for (i, l) in left.chars().enumerate() {
-        let mut current = vec![i + 1; right.len() + 1];
-        for (j, r) in right.iter().enumerate() {
-            let substitution = previous[j] + usize::from(l != *r);
-            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
-        }
-        previous = current;
-    }
-    previous[right.len()]
 }
 
 #[cfg(test)]

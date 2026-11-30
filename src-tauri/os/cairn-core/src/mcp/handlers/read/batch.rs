@@ -279,24 +279,145 @@ async fn produce_segment(
     if is_web_target(target) {
         return Produced::Segment(produce_web_segment(orch, request, target).await);
     }
+    // A read mutates nothing and shows what it returned, so a request with
+    // one meaning is read in that form and the header names each change.
+    let (normalized, mut adjustments) = cairn_common::query::normalize_read_target(target);
+    let target = normalized.as_str();
     if is_cairn_resource_target(target) {
-        return Produced::Segment(
-            produce_resource_segment(orch, request, read_cursors, target).await,
-        );
+        let segment = produce_resource_segment(orch, request, read_cursors, target).await;
+        return with_adjustments(Produced::Segment(segment), &adjustments);
     }
     if target.starts_with("file:") {
-        let file_payload = crate::mcp::types::ReadFilePayload {
-            path: target.to_string(),
-            offset: None,
-            limit: None,
-            issue_history: None,
+        let (target, dropped) = drop_unread_file_keys(target);
+        adjustments.extend(dropped);
+        let produced = produce_file_target(orch, request, &target, fence_ask).await;
+        let produced = match unique_suffix_resolution(&produced, &target) {
+            Some((resolved, adjustment)) => {
+                adjustments.push(adjustment);
+                produce_file_target(orch, request, &resolved, fence_ask).await
+            }
+            None => produced,
         };
-        return super::produce_file_segment_with(orch, request, &file_payload, fence_ask).await;
+        return with_adjustments(produced, &adjustments);
     }
     Produced::Segment(error_segment(
         target,
         format!("Invalid target: expected cairn://…, file:…, or an http(s) URL, got '{target}'"),
     ))
+}
+
+async fn produce_file_target(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    target: &str,
+    fence_ask: FenceAsk,
+) -> Produced {
+    let file_payload = crate::mcp::types::ReadFilePayload {
+        path: target.to_string(),
+        offset: None,
+        limit: None,
+        issue_history: None,
+    };
+    super::produce_file_segment_with(orch, request, &file_payload, fence_ask).await
+}
+
+/// The segment's adjustments, led by the read's own.
+fn with_adjustments(
+    produced: Produced,
+    adjustments: &[cairn_common::adjustment::Adjustment],
+) -> Produced {
+    match produced {
+        Produced::Segment(mut segment) if !adjustments.is_empty() => {
+            let mut lines: Vec<String> = adjustments.iter().map(ToString::to_string).collect();
+            lines.append(&mut segment.meta.adjustments);
+            segment.meta.adjustments = lines;
+            Produced::Segment(segment)
+        }
+        other => other,
+    }
+}
+
+/// A `file:` target without the query keys its read does not take, each
+/// named; a read changes nothing, so a key it cannot use is set aside rather
+/// than refusing the read.
+fn drop_unread_file_keys(target: &str) -> (String, Vec<cairn_common::adjustment::Adjustment>) {
+    let Ok(split) = split_target_query(target) else {
+        return (target.to_string(), Vec::new());
+    };
+    let accepted = super::file::file_read_accepted_keys(&split.params);
+    let unread: Vec<&str> = split
+        .params
+        .iter()
+        .map(|param| param.key.as_str())
+        .filter(|key| !accepted.contains(key))
+        .collect();
+    if unread.is_empty() {
+        return (target.to_string(), Vec::new());
+    }
+    let adjustments = unread
+        .iter()
+        .map(|key| {
+            cairn_common::adjustment::Adjustment::new(
+                format!("?{key}"),
+                format!("`{key}`"),
+                format!("ignored (this file read takes {})", accepted.join(", ")),
+                "a file read does not read that key",
+            )
+        })
+        .collect();
+    (strip_query_keys(target, &unread), adjustments)
+}
+
+/// A missing `file:` path that exactly one file's path ends in: that file's
+/// target, carrying the same query, and the adjustment that names it.
+fn unique_suffix_resolution(
+    produced: &Produced,
+    target: &str,
+) -> Option<(String, cairn_common::adjustment::Adjustment)> {
+    let Produced::Segment(segment) = produced else {
+        return None;
+    };
+    if segment.meta.kind != SegmentKind::Error {
+        return None;
+    }
+    let marker = crate::mcp::file_targets::UNIQUE_SUFFIX_LINE;
+    let at = segment.body.find(marker)?;
+    let path = segment.body[at + marker.len()..].lines().next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let (identity, query) = match target.split_once('?') {
+        Some((identity, query)) => (identity, format!("?{query}")),
+        None => (target, String::new()),
+    };
+    Some((
+        format!("file:{path}{query}"),
+        cairn_common::adjustment::Adjustment::new(
+            "path",
+            format!("`{identity}`"),
+            format!("`file:{path}`"),
+            "the path does not exist, and exactly one file's path ends in it",
+        ),
+    ))
+}
+
+/// The query key a resource reader refused as one it does not read, when the
+/// refusal names a key the target carries.
+fn refused_query_key(content: &str, target: &str) -> Option<String> {
+    let first = content.trim_start().lines().next()?;
+    if !first.starts_with("Unsupported query parameter") {
+        return None;
+    }
+    let split = split_target_query(target).ok()?;
+    split
+        .params
+        .iter()
+        .map(|param| param.key.clone())
+        .find(|key| {
+            first.contains(&format!("'{key}'"))
+                || first.contains(&format!("`{key}`"))
+                || first.contains(&format!(": {key}"))
+        })
 }
 
 /// An `http(s)://` URL. A local PDF is not a web target: it is a `file:` read,
@@ -536,9 +657,23 @@ async fn produce_resource_segment(
     // router carried its own copy of the thread-path vocabulary, and it knew
     // only the session-level shape.
     let terminal_resource = super::super::terminal_ref::terminal_resource(&identity).is_some();
+    // grep beside offset searched a line window wherever the body is not a
+    // page of records its renderer owns; the reply names it there.
+    let window_note = split_target_query(&resolved_target)
+        .ok()
+        .and_then(|split| cairn_common::query::windowed_grep_adjustment_for(&split.params))
+        .filter(|_| {
+            terminal_resource
+                || classify_resource(&resolved_target).is_some_and(|(resource, _)| {
+                    crate::resources::grep_offset_is_line_window(resource.kind())
+                })
+        })
+        .map(|note| note.to_string());
     if terminal_resource {
-        return produce_terminal_segment(orch, request, read_cursors, target, &resolved_target)
-            .await;
+        let mut segment =
+            produce_terminal_segment(orch, request, read_cursors, target, &resolved_target).await;
+        segment.meta.adjustments.extend(window_note);
+        return segment;
     }
 
     // Name a malformed task-terminal shape instead of failing with a generic
@@ -549,9 +684,52 @@ async fn produce_resource_segment(
         }
     }
 
-    let rendered = crate::resources::produce_cairn_resource(orch, request, &resolved_target).await;
+    // A key the resource does not read is set aside and the read made again,
+    // naming it: the reader's own refusal is what says it does not read it,
+    // so no key it does read is ever dropped.
+    let mut resolved_target = resolved_target;
+    let mut ignored: Vec<String> = Vec::new();
+    let rendered = loop {
+        let rendered =
+            crate::resources::produce_cairn_resource(orch, request, &resolved_target).await;
+        match refused_query_key(&rendered.content, &resolved_target) {
+            Some(key) if ignored.len() < 8 => {
+                resolved_target = strip_query_keys(&resolved_target, &[key.as_str()]);
+                ignored.push(key);
+            }
+            _ => break rendered,
+        }
+    };
+    let reads = classify_resource(&resolved_target)
+        .and_then(|(resource, _)| cairn_common::contract::contract_for(resource.kind()))
+        .map(|contract| {
+            contract
+                .read_projections
+                .iter()
+                .map(|projection| projection.key)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|keys| !keys.is_empty());
+    let ignored_lines: Vec<String> = ignored
+        .iter()
+        .map(|key| {
+            cairn_common::adjustment::Adjustment::new(
+                format!("?{key}"),
+                format!("`{key}`"),
+                match &reads {
+                    Some(keys) => format!("ignored (this resource reads {keys})"),
+                    None => "ignored".to_string(),
+                },
+                "this resource does not read that key",
+            )
+            .to_string()
+        })
+        .collect();
     if rendered.failed {
-        return error_segment(target, rendered.content);
+        let mut segment = error_segment(target, rendered.content);
+        segment.meta.adjustments = ignored_lines;
+        return segment;
     }
     let affordance = rendered.affordance;
     // Image blocks (e.g. a browser screenshot) ride alongside the text body into
@@ -559,7 +737,7 @@ async fn produce_resource_segment(
     // each as an MCP image content block.
     let images = rendered.images;
 
-    match rendered.natural_unit {
+    let mut segment = match rendered.natural_unit {
         NaturalUnit::Match => {
             // Universal grep already paginated the body by head_limit, so the
             // view must not re-window it. Emit a Grep segment; the view renders
@@ -637,7 +815,12 @@ async fn produce_resource_segment(
                 meta,
             }
         }
+    };
+    segment.meta.adjustments = ignored_lines;
+    if segment.meta.kind == SegmentKind::Grep {
+        segment.meta.adjustments.extend(window_note);
     }
+    segment
 }
 
 /// A terminal resource segment. The terminal handler returns a structured
@@ -1784,6 +1967,135 @@ mod tests {
         assert_eq!(seg.match_count, Some(1), "{}", envelope.text);
         assert!(envelope.text.contains("keep.rs"), "{}", envelope.text);
         assert!(!envelope.text.contains("notes.md"), "{}", envelope.text);
+    }
+
+    #[tokio::test]
+    async fn grep_beside_offset_searches_the_window_and_an_unread_key_is_set_aside() {
+        let orch = seeded_orch().await;
+        seed_project(&orch).await;
+        exec(
+            &orch,
+            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
+             VALUES ('issue-rb-1', 'proj-rb', 1, 'First', 'active', 1, 1)",
+        )
+        .await;
+
+        let text = read_batch_text(
+            &orch,
+            serde_json::json!(["cairn://p/RB/1?grep=First&offset=0&limit=5"]),
+        )
+        .await;
+        assert!(
+            text.contains(
+                "Adjusted: `?offset` beside grep \u{2192} grep searched lines 1\u{2013}5"
+            ) && text.contains("First")
+                && !text.contains("does not combine"),
+            "{text}"
+        );
+
+        // The issues collection pages its own records, so `offset` beside grep
+        // chooses the page and no line window is claimed.
+        let text = read_batch_text(
+            &orch,
+            serde_json::json!(["cairn://p/RB/issues?grep=First&offset=0"]),
+        )
+        .await;
+        assert!(!text.contains("grep searched"), "{text}");
+
+        // The issues collection does not read `bogus`: it reads the rest and
+        // names the key it set aside, with the keys it does read.
+        let text = read_batch_text(
+            &orch,
+            serde_json::json!(["cairn://p/RB/issues?bogus=1&status=active"]),
+        )
+        .await;
+        assert!(
+            text.contains(
+                "Adjusted: `?bogus` `bogus` \u{2192} ignored (this resource reads status"
+            ) && text.contains("First")
+                && !text.contains("[error]"),
+            "{text}"
+        );
+    }
+
+    /// A file read in the shapes agents reach for is carried out on the first
+    /// call: grep within a window, `lines=`, an unread key, and a path missing
+    /// its leading directory.
+    #[tokio::test]
+    async fn a_file_read_in_the_shapes_agents_reach_for_reads() {
+        let orch = seeded_orch().await;
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(worktree.path().join("src/deep")).unwrap();
+        let body: String = (1..=60)
+            .map(|i| {
+                if i % 10 == 0 {
+                    format!("foo {i}")
+                } else {
+                    format!("line {i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(worktree.path().join("src/deep/x.rs"), &body).unwrap();
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: worktree.path().display().to_string(),
+            run_id: None,
+            tool: "read_batch".to_string(),
+            payload: serde_json::json!({ "paths": [
+                "file:src/deep/x.rs?grep=foo&offset=10&limit=40",
+                "file:src/deep/x.rs?lines=20-22",
+                "file:src/deep/x.rs?offset=0&limit=1&sql=x",
+                "file:deep/x.rs?offset=0&limit=1"
+            ]}),
+            tool_use_id: None,
+            origin: None,
+        };
+        let cursors = Mutex::new(HashMap::new());
+        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+        let text = envelope.text;
+        assert!(!text.contains("[error]"), "{text}");
+        // grep searched lines 11-50: foo 20, 30, 40, 50, not 10 or 60.
+        assert!(
+            text.contains("20:foo 20") && text.contains("50:foo 50") && !text.contains("foo 60"),
+            "{text}"
+        );
+        assert!(!text.contains("10:foo 10"), "{text}");
+        assert!(
+            text.contains("`lines=20-22` \u{2192} `offset=19&limit=3`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Adjusted: `?sql` `sql` \u{2192} ignored"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Adjusted: `path` `file:deep/x.rs` \u{2192} `file:src/deep/x.rs`"),
+            "{text}"
+        );
+        assert!(text.contains("grep searched lines 11\u{2013}50"), "{text}");
+
+        // Over a directory a line window means nothing: every line of every
+        // file is searched, `limit` caps matches, and the reply says so
+        // rather than claiming a window it did not apply.
+        std::fs::write(worktree.path().join("src/deep/y.rs"), &body).unwrap();
+        let request = McpCallbackRequest {
+            payload: serde_json::json!({ "paths": [
+                "file:src?grep=foo&offset=10&limit=2&output_mode=content"
+            ]}),
+            ..request
+        };
+        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+        let text = envelope.text;
+        assert!(
+            text.contains("`?offset` beside grep on a directory or glob \u{2192} ignored; every line searched, at most 2 matches shown")
+                && !text.contains("grep searched"),
+            "{text}"
+        );
+        assert_eq!(envelope.segments[0].grep_shown, Some(2), "{text}");
     }
 
     async fn seed_project_terminal(orch: &Orchestrator) {

@@ -459,7 +459,7 @@ pub(super) async fn dispatch(
                 let unaddressed = format!(
                     "`{table}` has a composite (or no) primary key, so its rows have no URI"
                 );
-                if append.bulk {
+                let summary = if append.bulk {
                     *applied_data = Some(serde_json::json!({
                         "uris": outcome.rows,
                         "count": count,
@@ -481,7 +481,8 @@ pub(super) async fn dispatch(
                         }
                         None => format!("{verb} one row into {collection}; {unaddressed}"),
                     }
-                }
+                };
+                cairn_common::adjustment::with_summary(summary, &append.adjustments)
             }
         }
         (
@@ -525,9 +526,16 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?;
             let filters = db_rows::parse_write_filters(&params, &shape, &collection, mode_name)
                 .map_err(|error| build_failure(index, item, error))?;
+            let mut adjustments = Vec::new();
             let (sql, params, action) = if mode == ChangeMode::Patch {
-                let columns = db_rows::payload_columns(&shape, &payload, PayloadUse::Update)
-                    .map_err(|error| build_failure(index, item, error))?;
+                let columns = db_rows::payload_columns(
+                    &shape,
+                    &payload,
+                    PayloadUse::Update,
+                    "payload",
+                    &mut adjustments,
+                )
+                .map_err(|error| build_failure(index, item, error))?;
                 let (sql, params) = db_rows::update_where_sql(&shape, &filters, &columns);
                 (sql, params, RowAction::Update)
             } else {
@@ -562,7 +570,10 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 *applied_data = Some(serde_json::json!({ "count": outcome.changed }));
-                format!("{verb} {} row(s) of {scoped}", outcome.changed)
+                cairn_common::adjustment::with_summary(
+                    format!("{verb} {} row(s) of {scoped}", outcome.changed),
+                    &adjustments,
+                )
             }
         }
         (
@@ -598,9 +609,16 @@ pub(super) async fn dispatch(
             let key = shape.primary_key().ok_or_else(|| {
                 build_failure(index, item, db_rows::rows_have_no_uri(&root, table))
             })?;
+            let mut adjustments = Vec::new();
             let (sql, params, action) = if mode == ChangeMode::Patch {
-                let columns = db_rows::payload_columns(&shape, &payload, PayloadUse::Update)
-                    .map_err(|error| build_failure(index, item, error))?;
+                let columns = db_rows::payload_columns(
+                    &shape,
+                    &payload,
+                    PayloadUse::Update,
+                    "payload",
+                    &mut adjustments,
+                )
+                .map_err(|error| build_failure(index, item, error))?;
                 let (sql, params) = db_rows::update_sql(&shape, key, pk, &columns);
                 (sql, params, RowAction::Update)
             } else {
@@ -632,7 +650,7 @@ pub(super) async fn dispatch(
                     .map_err(|error| build_failure(index, item, error))?;
                 let summary = format!("{verb} {row_uri}");
                 *applied_data = Some(serde_json::json!({ "uri": row_uri }));
-                summary
+                cairn_common::adjustment::with_summary(summary, &adjustments)
             }
         }
         (CairnResource::ProjectThreads { project }, ChangeMode::Append) => {

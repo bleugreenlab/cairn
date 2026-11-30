@@ -152,7 +152,63 @@ async fn claim_wait_tool_use_id(
     .await
 }
 
+/// Serve a `waitFor`. A duration outside 1ms..7d waits the nearest bound and
+/// the answer says so; nothing about the wait is unclear.
 pub(crate) async fn handle_owned_wait(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    wait: &WaitFor,
+) -> String {
+    let (wait, note) = clamp_wait_duration(wait);
+    let answer = serve_owned_wait(orch, request, &wait).await;
+    match note {
+        None => answer,
+        Some(note) => match serde_json::from_str::<serde_json::Value>(&answer) {
+            Ok(serde_json::Value::Object(mut fields)) => {
+                fields.insert("adjusted".into(), note.to_string().into());
+                serde_json::Value::Object(fields).to_string()
+            }
+            _ => format!("{note}\n{answer}"),
+        },
+    }
+}
+
+/// A duration wait's length brought inside 1ms..7d, with the adjustment that
+/// names it; any other wait, or a duration that does not parse, unchanged.
+fn clamp_wait_duration(wait: &WaitFor) -> (WaitFor, Option<cairn_common::adjustment::Adjustment>) {
+    let WaitFor::Duration { duration } = wait else {
+        return (wait.clone(), None);
+    };
+    let ms = match duration {
+        WaitDuration::Milliseconds(ms) => *ms,
+        WaitDuration::Human(text) => match crate::duration::parse_duration_ms(text) {
+            Ok(ms) => ms,
+            Err(_) => return (wait.clone(), None),
+        },
+    };
+    let (clamped, bound) = match ms {
+        0 => (1, "1ms"),
+        ms if ms > MAX_MS => (MAX_MS, "7d"),
+        _ => return (wait.clone(), None),
+    };
+    let received = match duration {
+        WaitDuration::Milliseconds(ms) => format!("{ms}ms"),
+        WaitDuration::Human(text) => format!("`{text}`"),
+    };
+    (
+        WaitFor::Duration {
+            duration: WaitDuration::Milliseconds(clamped),
+        },
+        Some(cairn_common::adjustment::Adjustment::new(
+            "waitFor.duration",
+            received,
+            bound,
+            "a wait lasts from 1ms to 7d",
+        )),
+    )
+}
+
+async fn serve_owned_wait(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     wait: &WaitFor,
@@ -1232,6 +1288,33 @@ mod tests {
             created: chrono::Utc::now().timestamp_millis(),
         }
     }
+    #[test]
+    fn a_duration_outside_its_bounds_waits_the_nearest_one_and_says_so() {
+        let human = |text: &str| WaitFor::Duration {
+            duration: WaitDuration::Human(text.into()),
+        };
+        let (wait, note) = clamp_wait_duration(&human("8d"));
+        assert_eq!(
+            wait,
+            WaitFor::Duration {
+                duration: WaitDuration::Milliseconds(MAX_MS)
+            }
+        );
+        assert!(note.unwrap().to_string().contains("`8d` \u{2192} 7d"));
+        let (wait, note) = clamp_wait_duration(&WaitFor::Duration {
+            duration: WaitDuration::Milliseconds(0),
+        });
+        assert_eq!(
+            wait,
+            WaitFor::Duration {
+                duration: WaitDuration::Milliseconds(1)
+            }
+        );
+        assert!(note.is_some());
+        assert_eq!(clamp_wait_duration(&human("3m")), (human("3m"), None));
+        assert_eq!(clamp_wait_duration(&human("soon")), (human("soon"), None));
+    }
+
     #[test]
     fn duration_bounds() {
         assert_eq!(

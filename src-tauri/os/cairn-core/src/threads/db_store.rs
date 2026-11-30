@@ -563,6 +563,9 @@ async fn failure_fix(
         let shape = db_rows::load_shape(db, &target()?).await.ok()??;
         return db_rows::malformed_json_hint(&shape);
     }
+    if engine.contains(CHECK_FAILED) {
+        return check_failure_fix(engine, target().as_deref());
+    }
     None
 }
 
@@ -1157,6 +1160,83 @@ fn validate_write_sql(sql: &str) -> Result<Vec<String>, String> {
     Ok(statements)
 }
 
+/// The starter tables' CHECK rules, as `(table, SQL the engine reports, what
+/// the rule asks of a row)`. The engine names a broken CHECK by its
+/// expression, which tells a writer the rule but not the column's allowed
+/// values or what to do instead. A rule is explained only for a statement on
+/// its own table: a thread's own table may carry a CHECK that reads alike and
+/// means something else, and that is said as the expression it is.
+const STARTER_CHECKS: &[(&str, &str, &str)] = &[
+    (
+        "journal",
+        "resolution IS NULL OR kind IN",
+        "`journal.resolution` is set only on an open kind (watch, question, queue); record the outcome of any other kind as a new journal row",
+    ),
+    (
+        "journal",
+        "resolved_at IS NULL OR kind IN",
+        "`journal.resolved_at` is set only on an open kind (watch, question, queue); record the outcome of any other kind as a new journal row",
+    ),
+    (
+        "journal",
+        "kind IN",
+        "`journal.kind` is one of event, decision, lesson, practice, reference, watch, question, queue",
+    ),
+    (
+        "journal",
+        "length(trim(note))",
+        "`journal.note` is non-empty text",
+    ),
+    (
+        "journal",
+        "json_valid(refs)",
+        "`journal.refs` is a JSON array of URIs, like [\"cairn://p/cairn/1\"]",
+    ),
+    (
+        "headlines",
+        "length(trim(line))",
+        "`headlines.line` is 1 to 250 characters (a structured append or patch shortens a longer one for you)",
+    ),
+    (
+        "headlines",
+        "ref LIKE",
+        "`headlines.ref` starts with cairn:// or https://",
+    ),
+    (
+        "headlines",
+        "until >= ts",
+        "`headlines.until` is no earlier than the row's `ts`",
+    ),
+    (
+        "intent",
+        "id = 1",
+        "`intent` holds exactly one row, id 1: patch cairn:~/db/intent/1 rather than appending",
+    ),
+];
+
+const CHECK_FAILED: &str = "CHECK constraint failed: ";
+
+/// The fix for a row the engine refused for a broken CHECK on `table`, said as
+/// the column, the rule and its allowed values when it is a starter table's
+/// rule, and as the table's own expression otherwise. `None` for any other
+/// failure. The write is one transaction, so nothing of it was applied.
+fn check_failure_fix(engine: &str, table: Option<&str>) -> Option<String> {
+    let at = engine.find(CHECK_FAILED)?;
+    let expression = engine[at + CHECK_FAILED.len()..].trim();
+    let expression = expression.strip_suffix("(19)").unwrap_or(expression).trim();
+    let rule = STARTER_CHECKS
+        .iter()
+        .find(|(starter, sql, _)| {
+            table.is_some_and(|table| table.eq_ignore_ascii_case(starter))
+                && expression.contains(sql)
+        })
+        .map(|(_, _, rule)| (*rule).to_string())
+        .unwrap_or_else(|| format!("the table's CHECK rule `{expression}` holds for every row"));
+    Some(format!(
+        "the row breaks a rule of its table: {rule}. Nothing in this write was applied"
+    ))
+}
+
 pub fn sanitize_error(error: impl std::fmt::Display) -> String {
     let mut message = error.to_string();
     let mut sensitive = vec![cairn_common::paths::thread_db_dir()];
@@ -1264,6 +1344,45 @@ mod tests {
         ] {
             assert!(validate_write_statement(sql).is_ok(), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_broken_check_is_said_as_its_column_and_rule() {
+        let explained = check_failure_fix(
+            "CHECK constraint failed: resolution IS NULL OR kind IN ('watch','question','queue')",
+            Some("journal"),
+        );
+        assert_eq!(
+            explained.as_deref(),
+            Some("the row breaks a rule of its table: `journal.resolution` is set only on an open kind (watch, question, queue); record the outcome of any other kind as a new journal row. Nothing in this write was applied")
+        );
+        let explained = check_failure_fix(
+            "CHECK constraint failed: kind IN ('event','decision') (19)",
+            Some("journal"),
+        )
+        .unwrap();
+        assert!(
+            explained.contains("one of event, decision, lesson"),
+            "{explained}"
+        );
+
+        // A thread's own table with a CHECK that reads like a starter rule is
+        // said as its own expression, never as the starter rule.
+        let explained =
+            check_failure_fix("CHECK constraint failed: kind IN ('a','b')", Some("tasks")).unwrap();
+        assert!(
+            explained.contains("`kind IN ('a','b')`") && !explained.contains("journal"),
+            "{explained}"
+        );
+        let explained =
+            check_failure_fix("CHECK constraint failed: parent_id = 1", Some("nodes")).unwrap();
+        assert!(
+            explained.contains("`parent_id = 1`") && !explained.contains("intent"),
+            "{explained}"
+        );
+        let explained = check_failure_fix("CHECK constraint failed: total >= 0", None).unwrap();
+        assert!(explained.contains("`total >= 0`"), "{explained}");
+        assert_eq!(check_failure_fix("no such table: x", None), None);
     }
 
     #[test]

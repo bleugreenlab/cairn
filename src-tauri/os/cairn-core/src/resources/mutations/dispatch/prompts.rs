@@ -33,6 +33,70 @@ use cairn_uri::CairnResource;
 /// way a refusal does, so a message on one is refused rather than dropped.
 ///
 /// Returns the parsed answer alongside the raw decision word for the summary.
+/// An `answers[]` that answers one question more than once keeps the last
+/// answer given for it, and names each one it replaced. A question takes one
+/// answer; the later one is the asker's correction of the earlier.
+fn keep_last_answer_per_question(
+    payload: &serde_json::Value,
+) -> (serde_json::Value, Vec<cairn_common::adjustment::Adjustment>) {
+    let Some(answers) = payload.get("answers").and_then(serde_json::Value::as_array) else {
+        return (payload.clone(), Vec::new());
+    };
+    let index_of =
+        |entry: &serde_json::Value| entry.get("index").and_then(serde_json::Value::as_u64);
+    let mut kept: Vec<serde_json::Value> = Vec::with_capacity(answers.len());
+    let mut adjustments = Vec::new();
+    for entry in answers {
+        if let Some(index) = index_of(entry) {
+            if let Some(earlier) = kept.iter().position(|seen| index_of(seen) == Some(index)) {
+                let replaced = kept.remove(earlier);
+                adjustments.push(cairn_common::adjustment::Adjustment::new(
+                    format!("payload.answers (index {index})"),
+                    format!("`{replaced}` then `{entry}`"),
+                    "the last answer",
+                    "a question takes one answer, so a later one replaces an earlier",
+                ));
+            }
+        }
+        kept.push(entry.clone());
+    }
+    if adjustments.is_empty() {
+        return (payload.clone(), adjustments);
+    }
+    let mut payload = payload.clone();
+    payload["answers"] = serde_json::Value::Array(kept);
+    (payload, adjustments)
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::keep_last_answer_per_question;
+
+    #[test]
+    fn a_question_answered_twice_keeps_the_last_answer_and_says_so() {
+        let payload = serde_json::json!({"answers": [
+            {"index": 0, "selection": "Yes"},
+            {"index": 1, "text": "why"},
+            {"index": 0, "selection": "No"}
+        ]});
+        let (kept, adjusted) = keep_last_answer_per_question(&payload);
+        assert_eq!(
+            kept["answers"],
+            serde_json::json!([{"index": 1, "text": "why"}, {"index": 0, "selection": "No"}])
+        );
+        assert_eq!(adjusted.len(), 1);
+        assert!(
+            adjusted[0].to_string().contains("(index 0)"),
+            "{adjusted:?}"
+        );
+        let once = serde_json::json!({"answers": [{"index": 0, "selection": "Yes"}]});
+        assert_eq!(
+            keep_last_answer_per_question(&once),
+            (once.clone(), Vec::new())
+        );
+    }
+}
+
 fn parse_permission_answer(
     payload: &serde_json::Value,
 ) -> Result<(PermissionAnswer, &'static str), String> {
@@ -226,6 +290,7 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?
                         .home;
+                let (payload, replaced) = keep_last_answer_per_question(payload);
                 let outcome = planning::answer_node_question_with_provenance(
                     orch,
                     project,
@@ -234,7 +299,7 @@ pub(super) async fn dispatch(
                     node_id,
                     task_name,
                     segment,
-                    payload,
+                    &payload,
                     crate::turns::queries::ResolutionProvenance::new(
                         cairn_common::identity::AppearanceTransport::ResourcePatch,
                         Some(actor),
@@ -242,13 +307,14 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                if let Some(notice) = outcome.withdrawn {
+                let summary = if let Some(notice) = outcome.withdrawn {
                     notice
                 } else if outcome.duplicate {
                     outcome.duplicate_summary(segment)
                 } else {
                     outcome.answered_summary(segment)
-                }
+                };
+                cairn_common::adjustment::with_summary(summary, &replaced)
             }
         }
         (

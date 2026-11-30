@@ -624,7 +624,9 @@ pub(crate) async fn accepted_revision(
     }
 }
 
-/// Why a check request from a thread that names no revision is refused.
+/// Why a check request from a thread that names no revision is refused: only
+/// when no base branch could be read to stand in for it (the agent path files
+/// one on the base, see `dispatch::checks`).
 pub(crate) const THREAD_REQUEST_NEEDS_A_REVISION: &str = "Nothing was filed: a thread has no \
      branch of its own, so a check request filed from one has no head to judge and must name \
      the revision it is about. Add revision to the payload, a branch name (`main`), a commit id, \
