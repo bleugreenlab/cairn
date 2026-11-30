@@ -105,6 +105,15 @@ async fn issue_targets(
     Ok((job_ids, targets))
 }
 
+/// The branches an issue's jobs hold: the ones [`cleanup_issue_jobs`] decides
+/// whether to retire.
+pub(crate) async fn issue_branches(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
+    let (_, targets) = issue_targets(db, issue_id).await?;
+    let mut branches: Vec<String> = targets.into_iter().map(|target| target.branch).collect();
+    branches.dedup();
+    Ok(branches)
+}
+
 /// Settle processes independently of the producing job's projected status.
 /// Terminal rows live on the runner; job coordinates and durable batches belong
 /// to the issue's metadata database. A stop acknowledgement is not an exit event.

@@ -226,28 +226,6 @@ pub(super) async fn dispatch(
                     Some(status.to_string())
                 }
             };
-            // `confirm` acknowledges that resolving the issue stops the work
-            // still live on it (CAIRN-3212). It has meaning only alongside a
-            // resolution, so it is rejected on its own rather than silently
-            // ignored.
-            let confirm = match payload.get("confirm") {
-                None | Some(serde_json::Value::Null) => false,
-                Some(serde_json::Value::Bool(value)) => *value,
-                Some(_) => {
-                    return Err(build_failure(
-                        index,
-                        item,
-                        "payload.confirm must be a boolean",
-                    ))
-                }
-            };
-            if confirm && status.is_none() {
-                return Err(build_failure(
-                    index,
-                    item,
-                    "payload.confirm applies to a resolution; pass it with payload.status",
-                ));
-            }
             // Re-parenting: absent leaves the parent untouched, null/empty
             // orphans the issue, a string adopts it under that canonical issue
             // or thread URI. Only the URI's shape is decided here; which edge it
@@ -301,7 +279,7 @@ pub(super) async fn dispatch(
                     ),
                     None => None,
                 };
-                issues::update_issue_by_project_number(
+                let mut reply = issues::update_issue_by_project_number(
                     orch,
                     request,
                     project,
@@ -311,12 +289,19 @@ pub(super) async fn dispatch(
                         description,
                         labels,
                         status,
-                        confirm,
                         parent,
                     },
                 )
                 .await
-                .map_err(|error| build_failure(index, item, error))?
+                .map_err(|error| build_failure(index, item, error))?;
+                // `confirm` is a retired key the dispatcher still accepts; the
+                // reply says it was ignored rather than drop it without a word.
+                if payload.get("confirm").is_some() {
+                    reply.push_str(
+                        "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
+                    );
+                }
+                reply
             }
         }
         (CairnResource::Issue { project, number }, ChangeMode::Delete) => {

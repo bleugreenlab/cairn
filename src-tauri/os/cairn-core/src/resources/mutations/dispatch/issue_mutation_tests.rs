@@ -1163,7 +1163,12 @@ async fn patch_status_closed_resolves_issue() {
         ChangeMode::Patch,
         Some(serde_json::json!({"status": "closed"})),
     );
-    apply(&orch, &item).await.unwrap();
+    let summary = apply(&orch, &item).await.unwrap();
+    // With nothing live and no branch, the reply is the status alone.
+    assert_eq!(
+        summary,
+        format!("Patched issue cairn/{number} (status=closed)")
+    );
     let issue = issue_crud::get(&orch.db.local, &issue_id)
         .await
         .unwrap()
@@ -1209,78 +1214,111 @@ async fn issue_by_number(orch: &Orchestrator, number: i32) -> crate::models::Iss
     issue_crud::get(&orch.db.local, &id).await.unwrap().unwrap()
 }
 
-/// Live work turns a close into a confirmation: the first attempt changes
-/// nothing and comes back naming both the work and the key that confirms it.
+/// A running node and a queued one beside it.
+async fn seed_running_and_queued(orch: &Orchestrator) -> (i32, String) {
+    let (number, _job_id, run_id) = seed_running_node(orch).await;
+    exec_sql(
+        orch,
+        "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment) \
+         SELECT 'job-queued', 'exec-stop', 'reviewer', issue_id, project_id, 'Reviewer', 'pending', 2, 2, 'reviewer' \
+         FROM jobs WHERE id = 'job-stop'"
+            .to_string(),
+    )
+    .await;
+    (number, run_id)
+}
+
+async fn job_status_for(orch: &Orchestrator, job_id: &'static str) -> Option<String> {
+    orch.db
+        .local
+        .query_opt_text("SELECT status FROM jobs WHERE id = ?1", (job_id,))
+        .await
+        .unwrap()
+}
+
+/// Live work does not hold a resolution back: the first write stops what is
+/// running, cancels what never started, and its reply names both.
 #[tokio::test]
-async fn patch_status_closed_with_live_work_asks_to_confirm() {
+async fn patch_status_closed_with_live_work_resolves_and_reports_it() {
     let orch = seeded_orch().await;
-    let (number, _job_id, run_id) = seed_running_node(&orch).await;
+    let (number, run_id) = seed_running_and_queued(&orch).await;
     let item = change_item(
         &format!("cairn://p/cairn/{number}"),
         ChangeMode::Patch,
         Some(serde_json::json!({"status": "closed"})),
     );
 
-    apply(&orch, &item).await.unwrap_err();
+    let summary = apply(&orch, &item).await.unwrap();
+
+    assert!(
+        summary.starts_with(&format!("Patched issue cairn/{number} (status=closed)")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Stopped: Builder (running now)."),
+        "names the running work it stopped: {summary}"
+    );
+    assert!(
+        summary.contains("Cancelled: Reviewer (queued, never started)."),
+        "names the queued work it cancelled: {summary}"
+    );
+    assert!(
+        summary.contains("`agent/builder`"),
+        "names the branch handed to teardown: {summary}"
+    );
+    assert!(!summary.contains("confirm"), "{summary}");
 
     assert_eq!(
         issue_by_number(&orch, number).await.status,
-        IssueStatus::Backlog
+        IssueStatus::Closed
     );
-    assert_eq!(
-        run_status_for(&orch, &run_id).await.as_deref(),
-        Some("live")
-    );
-}
-
-/// A refusal has to be true of the whole write. A combined patch that renames
-/// the issue and closes it must leave the title alone when the close is refused,
-/// or a caller retrying "the same write" repeats the rename.
-#[tokio::test]
-async fn a_refused_resolution_leaves_the_rest_of_the_patch_unapplied() {
-    let orch = seeded_orch().await;
-    let (number, _job_id, _run_id) = seed_running_node(&orch).await;
-    let item = change_item(
-        &format!("cairn://p/cairn/{number}"),
-        ChangeMode::Patch,
-        Some(serde_json::json!({"title": "Renamed", "status": "closed"})),
-    );
-
-    apply(&orch, &item).await.unwrap_err();
-
-    let issue = issue_by_number(&orch, number).await;
-    assert_eq!(
-        issue.title, "Test issue",
-        "a refused write applies none of its fields"
-    );
-    assert_eq!(issue.status, IssueStatus::Backlog);
-}
-
-/// The confirmed close resolves the issue and stops the work it named.
-#[tokio::test]
-async fn patch_status_closed_with_confirm_resolves_and_stops_live_work() {
-    let orch = seeded_orch().await;
-    let (number, _job_id, run_id) = seed_running_node(&orch).await;
-    let item = change_item(
-        &format!("cairn://p/cairn/{number}"),
-        ChangeMode::Patch,
-        Some(serde_json::json!({"status": "closed", "confirm": true})),
-    );
-
-    apply(&orch, &item).await.unwrap();
-
-    let issue = issue_by_number(&orch, number).await;
-    assert_eq!(issue.status, IssueStatus::Closed);
     assert_ne!(
         run_status_for(&orch, &run_id).await.as_deref(),
         Some("live"),
-        "the confirmed close stops the run it named"
+        "the close stops the run"
+    );
+    assert_eq!(
+        job_status_for(&orch, "job-queued").await.as_deref(),
+        Some("cancelled")
     );
 }
 
-/// `confirm` answers a resolution; on its own it is a typo worth naming.
+/// `confirm` is a retired key: a caller still sending it gets exactly what a
+/// caller without it gets, whatever its value.
 #[tokio::test]
-async fn patch_confirm_without_a_resolution_is_rejected() {
+async fn a_payload_still_carrying_confirm_behaves_as_one_without_it() {
+    for confirm in [serde_json::json!(true), serde_json::json!(false)] {
+        let orch = seeded_orch().await;
+        let (number, run_id) = seed_running_and_queued(&orch).await;
+        let item = change_item(
+            &format!("cairn://p/cairn/{number}"),
+            ChangeMode::Patch,
+            Some(serde_json::json!({"status": "closed", "confirm": confirm})),
+        );
+
+        let summary = apply(&orch, &item).await.unwrap();
+
+        assert!(
+            summary.contains("Stopped: Builder (running now).")
+                && summary.contains("Cancelled: Reviewer (queued, never started)."),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with(CONFIRM_IGNORED),
+            "says the key was ignored: {summary}"
+        );
+        assert_eq!(
+            issue_by_number(&orch, number).await.status,
+            IssueStatus::Closed
+        );
+        assert_ne!(
+            run_status_for(&orch, &run_id).await.as_deref(),
+            Some("live")
+        );
+    }
+
+    // Without a resolution it changes nothing either: the rest of the write
+    // applies as written.
     let orch = seeded_orch().await;
     let (_issue_id, number) = seed_issue(&orch).await;
     let item = change_item(
@@ -1288,8 +1326,55 @@ async fn patch_confirm_without_a_resolution_is_rejected() {
         ChangeMode::Patch,
         Some(serde_json::json!({"title": "Renamed", "confirm": true})),
     );
+    assert_eq!(
+        apply(&orch, &item).await.unwrap(),
+        format!("Patched issue cairn/{number}\n{CONFIRM_IGNORED}")
+    );
+    assert_eq!(issue_by_number(&orch, number).await.title, "Renamed");
 
-    apply(&orch, &item).await.unwrap_err();
+    // Without the key, the line is absent.
+    let item = change_item(
+        &format!("cairn://p/cairn/{number}"),
+        ChangeMode::Patch,
+        Some(serde_json::json!({"title": "Renamed again"})),
+    );
+    let summary = apply(&orch, &item).await.unwrap();
+    assert!(!summary.contains("confirm"), "{summary}");
+}
+
+const CONFIRM_IGNORED: &str =
+    "`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.";
+
+/// A refusal has to be true of the whole write. A combined patch that renames
+/// the issue and marks it merged over an open PR must leave the title alone,
+/// or a caller retrying "the same write" repeats the rename.
+#[tokio::test]
+async fn a_refused_resolution_leaves_the_rest_of_the_patch_unapplied() {
+    let orch = seeded_orch().await;
+    let (issue_id, number) = seed_issue(&orch).await;
+    exec_sql(
+        &orch,
+        format!(
+            "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, merge_method, opened_at, updated_at) \
+             SELECT 'mr-open', 'job-x', project_id, id, 'PR', 'feature', 'main', 'open', 'squash', 1, 1 FROM issues WHERE id = '{issue_id}'"
+        ),
+    )
+    .await;
+    let item = change_item(
+        &format!("cairn://p/cairn/{number}"),
+        ChangeMode::Patch,
+        Some(serde_json::json!({"title": "Renamed", "status": "merged"})),
+    );
+
+    let err = apply(&orch, &item).await.unwrap_err();
+
+    assert!(err.error.contains("OPEN pull request"), "{}", err.error);
+    let issue = issue_by_number(&orch, number).await;
+    assert_eq!(
+        issue.title, "Test issue",
+        "a refused write applies none of its fields"
+    );
+    assert_eq!(issue.status, IssueStatus::Backlog);
 }
 
 #[tokio::test]

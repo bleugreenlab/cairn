@@ -354,7 +354,6 @@ async fn marking_issue_closed_stops_active_runs() {
         "issue-1",
         "closed",
         cairn_core::issues::status::ResolutionActor::User,
-        cairn_core::issues::status::Confirmation::Given,
     )
     .await
     .unwrap();

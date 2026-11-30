@@ -209,14 +209,16 @@ fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str]) -> String {
 }
 
 /// Collect the top-level payload keys the spec neither requires nor accepts.
-/// Aliases count as known, mirroring `missing_required_keys`. A non-object or
-/// absent payload contributes no keys.
+/// Aliases count as known, mirroring `missing_required_keys`, and so do the
+/// mutation's [`retired_noop_keys`]. A non-object or absent payload
+/// contributes no keys.
 ///
 /// Only the top level is checked: the contract enumerates a mutation's payload
 /// shape, while the interior of a nested value (`{snapshot:{...}}`, a todo item,
 /// a settings sub-object) stays the handler's to validate.
 fn unknown_payload_keys<'a>(
     spec: &MutationSpec,
+    retired: &[&str],
     payload: Option<&'a serde_json::Value>,
 ) -> Vec<&'a str> {
     payload
@@ -224,10 +226,23 @@ fn unknown_payload_keys<'a>(
         .map(|map| {
             map.keys()
                 .map(String::as_str)
-                .filter(|key| !spec.accepts_key(key))
+                .filter(|key| !spec.accepts_key(key) && !retired.contains(key))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Keys a mutation no longer reads but still accepts, unadvertised, because
+/// callers written against the older contract send them and the behaviour they
+/// asked for is now the default. Refusing one would cost the caller a turn and
+/// teach it nothing; the handler ignores it.
+fn retired_noop_keys(kind: ResourceKind, mode: ChangeMode) -> &'static [&'static str] {
+    match (kind, mode) {
+        // `confirm` once answered a refusal of a resolution over live work. A
+        // resolution now stops that work on the first call and reports it.
+        (ResourceKind::Issue, ChangeMode::Patch) => &["confirm"],
+        _ => &[],
+    }
 }
 
 /// Table-authoritative gate: confirm the (kind, mode) pair is supported, then
@@ -292,6 +307,7 @@ fn gate_resource_change(
         ));
     }
     let schema_resolved = cairn_common::contract::payload_keys_are_schema_resolved(kind);
+    let retired = retired_noop_keys(kind, item.mode);
     let payload = item.payload.as_ref();
 
     // Track the closest near-miss so a rejection quotes the shape the caller was
@@ -302,7 +318,7 @@ fn gate_resource_change(
         let unknown = if schema_resolved {
             Vec::new()
         } else {
-            unknown_payload_keys(spec, payload)
+            unknown_payload_keys(spec, retired, payload)
         };
         if missing.is_empty() && unknown.is_empty() {
             return Ok(spec);

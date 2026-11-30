@@ -10,8 +10,9 @@ use cairn_db::turso::params;
 /// at that lever; a person marking an issue merged in the UI has no such lever
 /// and is not redirected.
 ///
-/// Live work is deliberately NOT gated on the actor. Stopping it is a
-/// confirmation both callers give the same way — see [`Confirmation`].
+/// Live work is deliberately NOT gated on the actor, or at all: a resolution
+/// stops the issue's running work and cancels its queued work on the first
+/// call, for every caller, and the [`StatusUpdate`] it returns names that work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionActor {
     /// A person acting through the UI.
@@ -19,34 +20,6 @@ pub enum ResolutionActor {
     /// An agent/recipe via the MCP write path — refuse a `merged` resolution
     /// while a PR is open and name the real merge lever (CAIRN-2287).
     Agent,
-}
-
-/// Whether the caller has acknowledged that resolving this issue will stop the
-/// work still live on it.
-///
-/// Live work makes a terminal resolution a confirmation, never a wall
-/// (CAIRN-3212). The first unconfirmed attempt is refused with the live work
-/// enumerated and the confirming key named; a confirmed attempt stops that work
-/// and resolves. Deliberateness lives in the explicit key rather than in the
-/// species of caller: the MCP write path sends `payload.confirm`, and the UI
-/// sends the same flag once its dialog is accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Confirmation {
-    /// Not confirmed. Live work refuses the resolution and names the key.
-    Absent,
-    /// Confirmed. Live work is stopped, then the issue resolves.
-    Given,
-}
-
-impl Confirmation {
-    /// Lift a caller's boolean confirm flag into the typed confirmation.
-    pub fn from_flag(confirmed: bool) -> Self {
-        if confirmed {
-            Self::Given
-        } else {
-            Self::Absent
-        }
-    }
 }
 
 /// A job still live on an issue when a terminal resolution is requested.
@@ -70,9 +43,9 @@ impl LiveJob {
         matches!(self.status.as_str(), "running" | "idle")
     }
 
-    /// One plain-language line naming the work and its state, for a refusal or a
-    /// confirmation dialog. No DAG or job-state vocabulary beyond what the
-    /// reader can act on.
+    /// One plain-language line naming the work and the state it was in, for the
+    /// report of what a resolution stopped. No DAG or job-state vocabulary
+    /// beyond what the reader can act on.
     pub fn summary(&self) -> String {
         let state = match self.status.as_str() {
             "running" => "running now",
@@ -89,19 +62,75 @@ impl LiveJob {
     }
 }
 
-/// Why a status update did not apply.
+/// What a status update did beyond recording the status, for the caller's
+/// reply. Empty for a reopen, and for a resolution of an issue with nothing
+/// live and no branches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusUpdate {
+    /// The live work the resolution settled, as the cascade found it. A started
+    /// job was stopped; one that never started was cancelled.
+    pub settled: Vec<LiveJob>,
+    /// The branches the issue's jobs held, handed to the background teardown.
+    /// Teardown retires each one unless other work still uses it or, for a
+    /// `merged` resolution, its commits have not landed.
+    pub retiring_branches: Vec<String>,
+    /// Why the issue's branches could not be listed for the reply. Teardown
+    /// runs regardless, so the reply says the listing failed rather than read
+    /// as if the issue held no branches.
+    pub branches_unlisted: Option<String>,
+}
+
+impl StatusUpdate {
+    /// The settled jobs that had started, and so were stopped.
+    pub fn stopped(&self) -> impl Iterator<Item = &LiveJob> {
+        self.settled.iter().filter(|job| job.is_started())
+    }
+
+    /// The settled jobs that never started, and so were cancelled.
+    pub fn cancelled(&self) -> impl Iterator<Item = &LiveJob> {
+        self.settled.iter().filter(|job| !job.is_started())
+    }
+
+    /// One plain-language line per kind of thing the resolution touched; none
+    /// when it touched nothing beyond the status.
+    pub fn report_lines(&self) -> Vec<String> {
+        fn listed<'a>(jobs: impl Iterator<Item = &'a LiveJob>) -> String {
+            jobs.map(LiveJob::summary).collect::<Vec<_>>().join(", ")
+        }
+        let mut lines = Vec::new();
+        let stopped = listed(self.stopped());
+        if !stopped.is_empty() {
+            lines.push(format!("Stopped: {stopped}."));
+        }
+        let cancelled = listed(self.cancelled());
+        if !cancelled.is_empty() {
+            lines.push(format!("Cancelled: {cancelled}."));
+        }
+        if !self.retiring_branches.is_empty() {
+            let branches: Vec<String> = self
+                .retiring_branches
+                .iter()
+                .map(|branch| format!("`{branch}`"))
+                .collect();
+            lines.push(format!(
+                "Retiring in the background: {}. A branch other work still uses, or whose commits have not landed on a merged resolution, is kept.",
+                branches.join(", ")
+            ));
+        }
+        if let Some(error) = &self.branches_unlisted {
+            lines.push(format!(
+                "Branches: could not be listed ({error}); teardown still retires them."
+            ));
+        }
+        lines
+    }
+}
+
+/// Why a status update did not apply: an agent's `merged` resolution while a
+/// PR is open, a status that is not settable, live work that could not be
+/// stopped, or a storage failure. Live work alone never refuses a resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionRefusal {
-    /// The issue still has live work and the caller has not confirmed stopping
-    /// it. Carries the work itself so a caller can enumerate it rather than
-    /// re-deriving it.
-    NeedsConfirmation {
-        /// The resolution that was requested (`merged` or `closed`).
-        status: String,
-        live_work: Vec<LiveJob>,
-    },
-    /// Refused for a reason a confirmation cannot clear: an open PR on a
-    /// `merged` resolution, a status that is not settable, or a storage failure.
     Rejected(String),
 }
 
@@ -109,14 +138,6 @@ impl std::fmt::Display for ResolutionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rejected(message) => write!(f, "{message}"),
-            Self::NeedsConfirmation { status, live_work } => {
-                let listed: Vec<String> = live_work.iter().map(LiveJob::summary).collect();
-                write!(
-                    f,
-                    "This issue still has live work: {}. Marking it {status} stops that work — running work is stopped and cancelled, and anything that never started is cancelled. Send the same write again with confirm: true to go ahead.",
-                    listed.join(", ")
-                )
-            }
         }
     }
 }
@@ -127,11 +148,8 @@ impl From<String> for ResolutionRefusal {
     }
 }
 
-/// Whether a status resolution may proceed, and what it would have to stop.
-///
-/// Returns the live work a confirmed resolution will stop — empty when the
-/// status is not a resolution, or when nothing is live. Every refusal a
-/// resolution can raise is raised here and nowhere else.
+/// Whether a status update may proceed. Every refusal a status update can raise
+/// before anything is written is raised here and nowhere else.
 ///
 /// Two callers share it. [`update_status`] calls it as its own gate. The MCP
 /// issue-patch handler calls it *before* applying any other field of the same
@@ -143,13 +161,12 @@ pub async fn check_resolution(
     id: &str,
     status: &str,
     actor: ResolutionActor,
-    confirmation: Confirmation,
-) -> Result<Vec<LiveJob>, ResolutionRefusal> {
+) -> Result<(), ResolutionRefusal> {
     match status {
         // A resolution: keep checking below.
         "merged" | "closed" => {}
-        // Unresolving has no live work to stop.
-        "backlog" => return Ok(Vec::new()),
+        // Unresolving is always allowed.
+        "backlog" => return Ok(()),
         // Every other status is derived from execution state. This is checked
         // here, not only where the status is applied, so that the invariant
         // holds for the whole surface: a caller that pre-checks gets the same
@@ -170,31 +187,27 @@ pub async fn check_resolution(
         }
     }
 
-    // Live work on the issue is a confirmation, not a blocker (CAIRN-3212).
-    // Unconfirmed, the refusal enumerates the work and names the key.
-    // content→execution boundary (CAIRN-2181): this queries runs/jobs, which
-    // stay private until CAIRN-2182.
-    let live_work = live_work_for_issue(orch, id).await?;
-    if !live_work.is_empty() && matches!(confirmation, Confirmation::Absent) {
-        return Err(ResolutionRefusal::NeedsConfirmation {
-            status: status.to_string(),
-            live_work,
-        });
-    }
-    Ok(live_work)
+    Ok(())
 }
 
+/// Record a status: resolve the issue (`merged`/`closed`) or reopen it
+/// (`backlog`).
+///
+/// A resolution proceeds on the first call even while work is live on the
+/// issue. The cascade stops the work that started and cancels the work that
+/// never did, and the returned [`StatusUpdate`] names that work and the
+/// branches teardown was handed, so the caller can report what the resolution
+/// touched rather than ask beforehand.
 pub async fn update_status(
     orch: &Orchestrator,
     id: &str,
     status: &str,
     actor: ResolutionActor,
-    confirmation: Confirmation,
-) -> Result<(), ResolutionRefusal> {
+) -> Result<StatusUpdate, ResolutionRefusal> {
     let is_terminal_state = status == "merged" || status == "closed";
 
-    // Every refusal comes from here, before anything is written.
-    check_resolution(orch, id, status, actor, confirmation).await?;
+    // Every refusal before anything is written comes from here.
+    check_resolution(orch, id, status, actor).await?;
 
     // The issue row lives in its owning database — the private DB for a local
     // project, the team replica for a team project (CAIRN-2181). resolve/unresolve
@@ -204,30 +217,33 @@ pub async fn update_status(
         .await
         .map_err(|e| e.to_string())?;
 
+    let mut update = StatusUpdate::default();
     match status {
-        // A confirmed resolution runs the cascade, which stops the live work
-        // before the rows move — and only proceeds if that succeeded, so a
-        // failed stop leaves the issue open rather than closing it over work
-        // that is still running.
+        // A resolution runs the cascade, which stops the live work before the
+        // rows move — and only proceeds if that succeeded, so a failed stop
+        // leaves the issue open rather than closing it over work that is still
+        // running.
         "merged" => {
-            resolve_terminal(
+            update.settled = resolve_terminal(
                 orch,
                 &owning_db,
                 id,
                 Resolution::Merged,
                 StopFailure::Refuses,
             )
-            .await?;
+            .await?
+            .settled;
         }
         "closed" => {
-            resolve_terminal(
+            update.settled = resolve_terminal(
                 orch,
                 &owning_db,
                 id,
                 Resolution::Closed,
                 StopFailure::Refuses,
             )
-            .await?;
+            .await?
+            .settled;
         }
         "backlog" => {
             crud::unresolve(&owning_db, &*orch.services.clock, id)
@@ -307,6 +323,15 @@ pub async fn update_status(
         } else {
             crate::execution::teardown::TeardownReason::Discarded
         };
+        // Read before teardown starts so the reply can name what it was handed;
+        // whether each branch actually goes is teardown's own decision.
+        match crate::execution::teardown::issue_branches(&owning_db, id).await {
+            Ok(branches) => update.retiring_branches = branches,
+            Err(error) => {
+                log::warn!("Could not list the branches of resolved issue {id}: {error}");
+                update.branches_unlisted = Some(error);
+            }
+        }
 
         cairn_common::task::spawn(async move {
             log::info!(
@@ -327,7 +352,7 @@ pub async fn update_status(
         });
     }
 
-    Ok(())
+    Ok(update)
 }
 
 /// The observed outcome of settling a resource, not merely its job projection.
@@ -352,6 +377,10 @@ pub(crate) struct SettlementResource {
 pub(crate) struct SettlementReport {
     pub resolution: Resolution,
     pub resources: Vec<SettlementResource>,
+    /// The live work the cascade's census found and settled, in the reader's
+    /// vocabulary, for a caller that reports what its resolution stopped.
+    #[serde(skip)]
+    pub settled: Vec<LiveJob>,
 }
 
 impl SettlementReport {
@@ -359,6 +388,7 @@ impl SettlementReport {
         Self {
             resolution,
             resources: Vec::new(),
+            settled: Vec::new(),
         }
     }
 
@@ -374,6 +404,7 @@ impl SettlementReport {
                 outcome: SettlementOutcome::CleanupPending,
                 diagnostic: Some(diagnostic.into()),
             }],
+            settled: Vec::new(),
         }
     }
 
@@ -575,6 +606,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         if report.has_pending() && on_stop_failure == StopFailure::Refuses {
             return Err(report.refusal());
         }
+        report.settled = live_work;
 
         if let Err(error) =
             crate::execution::teardown::release_issue_dev_instances(orch, issue_id).await
@@ -601,7 +633,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
         let revocation = match revocation_store_lock(orch, owning_db, issue_id).await {
             Ok(revocation) => revocation,
             // Not recorded: an unordered resolution is the state this hold exists
-            // to prevent. The resolution's own retries (the confirmed write sent
+            // to prevent. The resolution's own retries (the status write sent
             // again, the next PR refresh observing the merge) record it once the
             // project can be read.
             Err(error) => {
@@ -1066,7 +1098,7 @@ async fn open_merge_request_for_issue(
 /// `cancelled` — refuses the resolution, so a transient storage or interrupt
 /// failure can never leave live work running against a closed issue. Both steps
 /// are idempotent (stopping a stopped job and cancelling a cancelled one are
-/// no-ops), so the caller can simply send the confirmed write again.
+/// no-ops), so the caller can simply send the same write again.
 ///
 /// Archival is verified by re-reading every row. The cancelled state revokes
 /// resumption authority independently of process-exit reconciliation.
@@ -1239,9 +1271,9 @@ async fn job_is_cancelled(db: &LocalDb, job_id: &str) -> bool {
 /// archived node is not live work, and counting it kept already-dispositioned
 /// issues from resolving.
 ///
-/// Three consumers share this one enumeration: the confirmation refusal in
-/// [`update_status`], the work [`stop_live_work`] stops once confirmed, and the
-/// recipe close-issue guard in `execution::actions`. Recipe merges proceed
+/// Two consumers share this one enumeration: the resolution cascade, which
+/// settles exactly this work and reports it through [`update_status`]'s
+/// [`StatusUpdate`], and the recipe close-issue guard in `execution::actions`. Recipe merges proceed
 /// through the same canonical settlement as every other merge. Recipe action
 /// nodes are not job rows and the implementation
 /// job is `complete` by merge time, so the action performing a resolution never
@@ -1450,6 +1482,23 @@ mod tests {
         );
     }
 
+    /// A branch listing that failed is reported, not dropped: without the line
+    /// the reply would read as if the issue held no branches at all.
+    #[test]
+    fn a_failed_branch_listing_is_reported_in_the_reply() {
+        let update = StatusUpdate {
+            branches_unlisted: Some("database is locked".to_string()),
+            ..StatusUpdate::default()
+        };
+        assert_eq!(
+            update.report_lines(),
+            vec![
+                "Branches: could not be listed (database is locked); teardown still retires them."
+                    .to_string()
+            ]
+        );
+    }
+
     /// The preflight is total over statuses, not just over resolutions. A caller
     /// that checks before writing must get the same refusal it would get later,
     /// or a combined `{title, status}` write applies the title and then refuses.
@@ -1458,28 +1507,15 @@ mod tests {
         let orch = orch_with_queued_job().await;
 
         for status in ["active", "waiting", "frobnicate"] {
-            check_resolution(
-                &orch,
-                "issue-1",
-                status,
-                ResolutionActor::Agent,
-                Confirmation::Given,
-            )
-            .await
-            .expect_err("a derived status is not settable");
+            check_resolution(&orch, "issue-1", status, ResolutionActor::Agent)
+                .await
+                .expect_err("a derived status is not settable");
         }
 
-        // Unresolving stays allowed and has no live work to stop.
-        assert!(check_resolution(
-            &orch,
-            "issue-1",
-            "backlog",
-            ResolutionActor::Agent,
-            Confirmation::Absent,
-        )
-        .await
-        .expect("backlog is settable")
-        .is_empty());
+        // Unresolving stays allowed.
+        check_resolution(&orch, "issue-1", "backlog", ResolutionActor::Agent)
+            .await
+            .expect("backlog is settable");
     }
 
     #[cfg(feature = "test-utils")]
@@ -2155,15 +2191,9 @@ mod projection_tests {
             Some("cancelled")
         );
 
-        update_status(
-            &orch,
-            "issue-t",
-            "backlog",
-            ResolutionActor::User,
-            Confirmation::Absent,
-        )
-        .await
-        .expect("reopening is always allowed");
+        update_status(&orch, "issue-t", "backlog", ResolutionActor::User)
+            .await
+            .expect("reopening is always allowed");
 
         assert_eq!(
             text(&orch, "SELECT status FROM jobs WHERE id = ?1", "builder")

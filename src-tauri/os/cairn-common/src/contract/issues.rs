@@ -27,12 +27,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                     KeySpec::new(
                         "status",
                         KeyType::Str,
-                        "record a resolution (merged | closed); to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
-                    ),
-                    KeySpec::new(
-                        "confirm",
-                        KeyType::Bool,
-                        "resolve even though the issue still has live work: running work is stopped (resumable) and work that never started is cancelled; the first unconfirmed attempt lists what is live",
+                        "record a resolution (merged | closed): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
                     ),
                     KeySpec::new(
                         "parent",

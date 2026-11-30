@@ -1,18 +1,16 @@
 //! Terminal issue resolution at the mutation seam.
 //!
-//! Two guards live here and they are different in kind. An agent marking an
-//! issue `merged` while its PR is still open is refused outright and pointed at
-//! the real merge lever (CAIRN-2287) — a confirmation cannot make that right.
-//! An issue that still has live work is a *confirmation* (CAIRN-3212): the first
-//! attempt is refused with the work enumerated and the confirming key named, and
-//! the confirmed attempt stops that work cleanly before resolving. Both callers
-//! — the agent write path and the UI — confirm the same way.
+//! One guard lives here: an agent marking an issue `merged` while its PR is
+//! still open is refused and pointed at the real merge lever (CAIRN-2287),
+//! because recording that resolution would strand the branch's commits. Live
+//! work is not a guard. A resolution stops it cleanly on the first call and
+//! reports what it stopped, for the agent write path and the UI alike.
 
 use crate::common;
 
 use cairn_core::internal::storage::LocalDb;
 use cairn_core::issues::status::{
-    live_work_for_issue, update_status, Confirmation, ResolutionActor, ResolutionRefusal,
+    live_work_for_issue, update_status, ResolutionActor, StatusUpdate,
 };
 use cairn_db::turso::params;
 
@@ -130,20 +128,10 @@ async fn agent_status_merged_with_open_pr_is_refused() {
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
     insert_open_mr(&orch.db.local, &project_id, "issue-1").await;
 
-    let refusal = update_status(
-        &orch,
-        "issue-1",
-        "merged",
-        ResolutionActor::Agent,
-        Confirmation::Absent,
-    )
-    .await
-    .expect_err("an open PR must refuse a status:merged resolution");
+    update_status(&orch, "issue-1", "merged", ResolutionActor::Agent)
+        .await
+        .expect_err("an open PR must refuse a status:merged resolution");
 
-    assert!(
-        matches!(refusal, ResolutionRefusal::Rejected(_)),
-        "an open PR is not something a confirmation clears: {refusal:?}"
-    );
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "active");
 }
 
@@ -154,15 +142,9 @@ async fn agent_status_merged_without_pr_resolves() {
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
 
     // No merge_requests row — a record-only resolution is legitimate.
-    update_status(
-        &orch,
-        "issue-1",
-        "merged",
-        ResolutionActor::Agent,
-        Confirmation::Absent,
-    )
-    .await
-    .expect("merged with no PR is allowed");
+    update_status(&orch, "issue-1", "merged", ResolutionActor::Agent)
+        .await
+        .expect("merged with no PR is allowed");
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "merged");
 }
 
@@ -175,63 +157,14 @@ async fn user_status_merged_with_open_pr_overrides() {
 
     // A person has no create-pr merge lever to be redirected to, so the open-PR
     // guard does not apply to the UI path.
-    update_status(
-        &orch,
-        "issue-1",
-        "merged",
-        ResolutionActor::User,
-        Confirmation::Absent,
-    )
-    .await
-    .expect("the user path resolves regardless of an open PR");
+    update_status(&orch, "issue-1", "merged", ResolutionActor::User)
+        .await
+        .expect("the user path resolves regardless of an open PR");
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "merged");
 }
 
 #[tokio::test]
-async fn unconfirmed_close_enumerates_live_work_and_names_the_key() {
-    let (_temp, orch) = common::test_orchestrator().await;
-    let project_id = common::create_project(&orch.db.local, "res").await;
-    insert_issue(&orch.db.local, &project_id, "issue-1").await;
-    insert_running_job(&orch.db.local, &project_id).await;
-    insert_job(
-        &orch.db.local,
-        &project_id,
-        "job-reviewer",
-        "reviewer",
-        "pending",
-        2,
-    )
-    .await;
-
-    let refusal = update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::Agent,
-        Confirmation::Absent,
-    )
-    .await
-    .expect_err("live work must ask for a confirmation");
-
-    match &refusal {
-        ResolutionRefusal::NeedsConfirmation { status, live_work } => {
-            assert_eq!(status, "closed");
-            let named: Vec<&str> = live_work.iter().map(|job| job.name.as_str()).collect();
-            assert_eq!(named, vec!["builder", "reviewer"]);
-        }
-        other => panic!("expected a confirmation refusal, got {other:?}"),
-    }
-
-    assert_eq!(
-        issue_status(&orch.db.local, "issue-1").await,
-        "active",
-        "a refused close changes nothing"
-    );
-    assert_eq!(job_status(&orch.db.local, "job-reviewer").await, "pending");
-}
-
-#[tokio::test]
-async fn confirmed_close_stops_running_work_and_cancels_queued_work() {
+async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
     let (_temp, orch) = common::test_orchestrator().await;
     let project_id = common::create_project(&orch.db.local, "res").await;
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
@@ -255,17 +188,25 @@ async fn confirmed_close_stops_running_work_and_cancels_queued_work() {
     )
     .await;
 
-    update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::Agent,
-        Confirmation::Given,
-    )
-    .await
-    .expect("a confirmed close proceeds");
+    let update = update_status(&orch, "issue-1", "closed", ResolutionActor::Agent)
+        .await
+        .expect("live work does not hold a close back");
 
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
+
+    // The report names what the cascade settled, split by what happened to it.
+    let stopped: Vec<&str> = update.stopped().map(|job| job.name.as_str()).collect();
+    let cancelled: Vec<&str> = update.cancelled().map(|job| job.name.as_str()).collect();
+    assert_eq!(stopped, vec!["builder"]);
+    assert_eq!(cancelled, vec!["reviewer", "approval"]);
+    assert_eq!(
+        update.report_lines(),
+        vec![
+            "Stopped: builder (running now).".to_string(),
+            "Cancelled: reviewer (queued, never started), approval (waiting for an approval)."
+                .to_string(),
+        ]
+    );
 
     // Work that never started is cancelled, transcript preserved.
     assert_eq!(
@@ -322,11 +263,34 @@ async fn confirmed_close_stops_running_work_and_cancels_queued_work() {
     let remaining = live_work_for_issue(&orch, "issue-1").await.unwrap();
     assert!(
         remaining.is_empty(),
-        "no live work survives a confirmed close: {remaining:?}"
+        "no live work survives a close: {remaining:?}"
     );
     // Terminal issue resolution archives the stopped builder as well as queued
     // work. A normal Stop is resumable; resolving the issue is terminal.
     assert_eq!(job_status(&orch.db.local, "job-builder").await, "cancelled");
+}
+
+#[tokio::test]
+async fn close_with_no_live_work_reports_nothing_beyond_the_status() {
+    let (_temp, orch) = common::test_orchestrator().await;
+    let project_id = common::create_project(&orch.db.local, "res").await;
+    insert_issue(&orch.db.local, &project_id, "issue-1").await;
+    insert_job(
+        &orch.db.local,
+        &project_id,
+        "job-done",
+        "builder",
+        "complete",
+        1,
+    )
+    .await;
+
+    let update = update_status(&orch, "issue-1", "closed", ResolutionActor::Agent)
+        .await
+        .expect("an issue with nothing live closes");
+    assert_eq!(update, StatusUpdate::default());
+    assert!(update.report_lines().is_empty());
+    assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
 }
 
 #[tokio::test]
@@ -335,7 +299,7 @@ async fn archived_jobs_are_not_live_work() {
     let project_id = common::create_project(&orch.db.local, "res").await;
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
     // A node removed from the snapshot is archived, not live: it would never run
-    // again, and counting it taxed every later close with a confirmation.
+    // again, and counting it would report work the close never stopped.
     insert_job(
         &orch.db.local,
         &project_id,
@@ -350,14 +314,9 @@ async fn archived_jobs_are_not_live_work() {
         .await
         .unwrap()
         .is_empty());
-    update_status(
-        &orch,
-        "issue-1",
-        "closed",
-        ResolutionActor::Agent,
-        Confirmation::Absent,
-    )
-    .await
-    .expect("an archived job is not live work");
+    let update = update_status(&orch, "issue-1", "closed", ResolutionActor::Agent)
+        .await
+        .expect("an archived job is not live work");
+    assert!(update.settled.is_empty());
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
 }

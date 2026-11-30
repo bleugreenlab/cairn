@@ -612,7 +612,6 @@ mod tests {
             "i1",
             "merged",
             crate::issues::status::ResolutionActor::Agent,
-            crate::issues::status::Confirmation::from_flag(true),
         )
         .await
         .unwrap();

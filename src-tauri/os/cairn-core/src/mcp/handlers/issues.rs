@@ -550,10 +550,6 @@ pub(crate) struct IssuePatchFields {
     /// `merged`/`closed` are accepted at the URI layer; callers validate before
     /// setting this. `None` leaves the resolution untouched.
     pub(crate) status: Option<String>,
-    /// Whether the caller confirmed stopping the work still live on the issue.
-    /// Only meaningful with `status`; the first unconfirmed resolution of an
-    /// issue with live work is refused and names this key (CAIRN-3212).
-    pub(crate) confirm: bool,
     /// Re-parenting. `None` leaves parent untouched; `Some(None)` orphans the
     /// issue (clears both parent columns); `Some(Some(uri))` adopts under the
     /// given canonical issue or thread URI. The URI is resolved to the edge it
@@ -725,7 +721,6 @@ pub(crate) async fn update_issue_by_project_number(
     let embed_description = patch.description.clone();
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
-    let confirm = patch.confirm;
 
     // A resolution is checked before any field of this write is applied. The
     // resolution itself is applied last (see below), so checking it there too
@@ -746,7 +741,6 @@ pub(crate) async fn update_issue_by_project_number(
             &issue_id,
             status,
             crate::issues::status::ResolutionActor::Agent,
-            crate::issues::status::Confirmation::from_flag(confirm),
         )
         .await
         .map_err(|refusal| refusal.to_string())?;
@@ -786,24 +780,29 @@ pub(crate) async fn update_issue_by_project_number(
     // Apply a resolution change last so update_status's own sync/emit carries the
     // final issue state; the field sync above would otherwise overwrite it with a
     // stale (pre-resolution) snapshot.
-    if let Some(status) = status.as_deref() {
-        crate::issues::status::update_status(
+    let update = match status.as_deref() {
+        Some(status) => crate::issues::status::update_status(
             orch,
             &issue.id,
             status,
             crate::issues::status::ResolutionActor::Agent,
-            crate::issues::status::Confirmation::from_flag(confirm),
         )
         .await
-        .map_err(|refusal| refusal.to_string())?;
-    }
+        .map_err(|refusal| refusal.to_string())?,
+        None => crate::issues::status::StatusUpdate::default(),
+    };
 
-    Ok(format!(
+    let mut reply = format!(
         "Patched issue {}/{}{}",
         ctx.project_key,
         issue.number,
         status.map(|s| format!(" (status={s})")).unwrap_or_default()
-    ))
+    );
+    for line in update.report_lines() {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    Ok(reply)
 }
 
 /// Hang issue `number` of `project_key` from thread `thread_id` when it has no
@@ -964,7 +963,6 @@ mod tests {
                 description: None,
                 labels: None,
                 status: None,
-                confirm: false,
                 parent: Some(Some("cairn://p/proj/1".to_string())),
             },
         )
@@ -997,7 +995,6 @@ mod tests {
                 description: None,
                 labels: None,
                 status: None,
-                confirm: false,
                 parent: Some(None),
             },
         )
