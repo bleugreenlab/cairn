@@ -7,8 +7,10 @@
 //! operator, or the run's own node. The node the address names is whose head
 //! the request judges when it names no revision.
 //!
-//! A cancel is the requester's, a node sharing the requester's branch, or the
-//! operator's to make. Anyone else is refused, naming who can.
+//! A cancel of a live request is the requester's, a node sharing the
+//! requester's branch, or the operator's to make. Anyone else is refused,
+//! naming who can. A cancel of a request that already finished changes
+//! nothing, so any caller is told how it ended.
 
 use super::super::{build_failure, payload_non_empty_str, ResourceMutationResult};
 use super::Writer;
@@ -358,8 +360,27 @@ async fn cancel(
         })
         .into_iter()
         .collect();
+    // A finished request is a fact anyone may learn: reporting how it ended
+    // changes nothing, so it needs no authority.
+    if !row.is_open() {
+        let ended = requests::CheckRequestAnswer::of_settled(&row)
+            .map(|answer| requests::verdict_words(&answer))
+            .unwrap_or_else(|| requests::standing(&row));
+        return Ok(Some(cairn_common::adjustment::with_summary(
+            format!(
+                "Nothing to cancel: check request {} ({}, {}) had already finished as {}: {ended}.",
+                row.number,
+                row.uri(project),
+                row.suite,
+                row.state
+            ),
+            &adjustments,
+        )));
+    }
     let writer = super::writer(orch, request).await.map_err(fail)?;
-    authorize(&request_db, &writer, &row).await.map_err(fail)?;
+    authorize(&request_db, &writer, &row, project)
+        .await
+        .map_err(fail)?;
     if dry_run {
         return Ok(Some(cairn_common::adjustment::with_summary(
             format!(
@@ -387,6 +408,7 @@ async fn authorize(
     db: &LocalDb,
     writer: &Writer,
     row: &requests::CheckRequestRow,
+    project: &str,
 ) -> Result<(), String> {
     let Writer::Run { job_id, .. } = writer else {
         return Ok(());
@@ -399,7 +421,9 @@ async fn authorize(
         }
     }
     Err(format!(
-        "Refused: check request `{}` was filed by {}. Only that node, a node sharing its branch, or the operator may cancel it. Nothing was cancelled.",
-        row.id, row.requester_ref
+        "Refused: check request {} ({}) was filed by {}. Only that node, a node sharing its branch, or the operator may cancel it. Nothing was cancelled.",
+        row.number,
+        row.uri(project),
+        row.requester_ref
     ))
 }
