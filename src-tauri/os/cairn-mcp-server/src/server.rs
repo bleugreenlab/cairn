@@ -373,7 +373,7 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             .and_then(|item| item.get("command").or_else(|| item.get("target")))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let redacted = redact_command(&first);
+        let redacted = redact_command(first);
         tracing::info!(
             "run called: {} item(s), first={}",
             commands.map_or(0, Vec::len),
