@@ -2810,6 +2810,11 @@ async fn alias_names_an_answer(
 /// own immutable observation; an infrastructure death also writes its
 /// head-scoped infrastructure row, which lane readers choose between with the
 /// answer it did not displace.
+///
+/// The observation's address number is drawn before the write, in its own
+/// transaction: the write holds the whole test manifest, and taking the
+/// project's one counter row inside it made concurrent lanes fail each other
+/// until a completed verdict exhausted its retries (cairn/7866).
 #[allow(dead_code)]
 pub(crate) fn record_fresh_check_observation(
     db: Arc<LocalDb>,
@@ -2820,6 +2825,23 @@ pub(crate) fn record_fresh_check_observation(
             "reusable check observation does not match its sealed check coordinate".to_string(),
         );
     }
+    run_checkpoint_cache_db(async move {
+        use cairn_db::storage::address_numbers::{reserve, Numbered};
+        let number = reserve(&db, Numbered::CheckObservation, &observation.project_id).await?;
+        write_fresh_check_observation(&db, observation, number).await
+    })?;
+    crate::execution::gates::sweep::notify_gate_evidence_changed();
+    Ok(())
+}
+
+/// The one transaction of [`record_fresh_check_observation`], inserting the
+/// observation under the `number` already drawn for it. A re-recording of a
+/// stored observation keeps the number it has.
+async fn write_fresh_check_observation(
+    db: &LocalDb,
+    observation: FreshCheckObservationWrite,
+    number: u64,
+) -> Result<(), String> {
     let compact = compact_verdict_result(observation.target_results_json.as_deref());
     let observation = observation.claiming_only_what_its_rows_carry(compact.as_deref());
     // The hot row keeps the result without its plain passes; the lane-answer
@@ -2827,8 +2849,7 @@ pub(crate) fn record_fresh_check_observation(
     let stored_result = crate::execution::check_parsers::stored_result_json(
         observation.target_results_json.clone(),
     );
-    run_checkpoint_cache_db(async move {
-        db.write(|conn| {
+    db.write(|conn| {
             let observation = observation.clone();
             let compact = compact.clone();
             let stored_result = stored_result.clone();
@@ -2868,6 +2889,7 @@ pub(crate) fn record_fresh_check_observation(
                     "planAuditState": observation.plan_audit_state,
                     "planAuditNote": observation.plan_audit_note,
                     "nestedSandboxLane": observation.nested_sandbox_lane,
+                    "number": number,
                 })
                 .to_string();
                 let mut existing = conn
@@ -2979,7 +3001,7 @@ pub(crate) fn record_fresh_check_observation(
                         execution_warmth, cell_origin_kind, cell_origin_distance_files,
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
                         failure_signature, placement_facts, substrate_shape, verdict_result_json, publication_id,
-                        plan_audit_state, plan_audit_note, nested_sandbox_lane
+                        plan_audit_state, plan_audit_note, nested_sandbox_lane, number
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
                               ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,
                               json_extract(?31,'$.definedByCommitSha'),
@@ -3010,7 +3032,8 @@ pub(crate) fn record_fresh_check_observation(
                               json_extract(?31,'$.publicationId'),
                               json_extract(?31,'$.planAuditState'),
                               json_extract(?31,'$.planAuditNote'),
-                              json_extract(?31,'$.nestedSandboxLane'))
+                              json_extract(?31,'$.nestedSandboxLane'),
+                              json_extract(?31,'$.number'))
                        ON CONFLICT(id) DO NOTHING",
                     Vec::<cairn_db::turso::Value>::from([
                         observation.id.as_str().into(), observation.project_id.as_str().into(),
@@ -3220,9 +3243,6 @@ pub(crate) fn record_fresh_check_observation(
                 Ok(())
             })
         }).await.map_err(|e| format!("Failed to record fresh check observation: {e}"))
-    })?;
-    crate::execution::gates::sweep::notify_gate_evidence_changed();
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4191,6 +4211,46 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(rows, vec!["publication-source".to_string()]);
+    }
+
+    /// An observation's write takes its number as drawn and never writes the
+    /// project's address counter, so a transaction holding that counter, as
+    /// another lane's insert does, cannot fail it, however many tests it
+    /// carries. Each recording draws a number of its own.
+    #[tokio::test]
+    async fn an_observation_write_never_holds_the_address_counter() {
+        let db = cache_db().await;
+        record_fresh_check_observation(db.clone(), observation("obs-first", "commit-1", "env-a"))
+            .unwrap();
+
+        let holder = db.connect().await.unwrap();
+        holder.execute("BEGIN CONCURRENT", ()).await.unwrap();
+        holder
+            .execute(
+                "UPDATE address_counters SET last = last + 1
+                  WHERE kind = 'check_observation' AND scope = 'project-a'",
+                (),
+            )
+            .await
+            .unwrap();
+        let parsed = many_passes_result(500);
+        write_fresh_check_observation(&db, red_observation("obs-held", "env-b", &parsed), 40)
+            .await
+            .unwrap();
+        holder.execute("COMMIT", ()).await.unwrap();
+        drop(holder);
+
+        record_fresh_check_observation(db.clone(), observation("obs-after", "commit-2", "env-a"))
+            .unwrap();
+        let numbers = db
+            .query_all(
+                "SELECT id || ':' || number FROM check_result_observations ORDER BY number",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(numbers, ["obs-first:1", "obs-after:3", "obs-held:40"]);
     }
 
     /// A complete, reusable `rust` observation in `project-a`, ready for

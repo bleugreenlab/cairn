@@ -6002,6 +6002,80 @@ mod tests {
         ] {
             assert_eq!(query_text(&db, sql).await.unwrap(), expected, "{sql}");
         }
+
+        // cairn/7866: any number still repeated is renumbered past its scope
+        // (the earliest holder keeping it), and the private store then
+        // refuses a repeat outright.
+        db.execute_script(
+            "
+            INSERT INTO check_requests(id, project_id, suite, consumer, requester_ref, priority, state,
+                                       accepted_at_ms, state_since_ms, updated_ms, number)
+              VALUES('f','p','s','requested','operator','review_check','recorded',60,60,60,5);
+            INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                   environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
+                   result_schema_version,ran_at,duration_ms,cadence,output_tail,number)
+              VALUES('o3','p','c','t','rust','i3','env',0,'passed',1,1,1,1,9,1,'manual','ok',2);
+            INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+              VALUES('r7','j','run','p',7,5);
+            INSERT INTO messages(id, channel_type, sender_name, content, created_at, number)
+              VALUES('m6','project','a','sixth',6,5);
+            ",
+        )
+        .await
+        .unwrap();
+        let unique = TURSO_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.name() == "address_numbers_unique")
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(unique.len(), 1);
+        MigrationRunner::new(unique).run(&db).await.unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT group_concat(id || ':' || number, ' ') FROM (SELECT * FROM check_requests WHERE id IN ('e','f') ORDER BY id)",
+                "e:5 f:6",
+            ),
+            (
+                "SELECT group_concat(id || ':' || number, ' ') FROM (SELECT * FROM check_result_observations WHERE project_id = 'p' ORDER BY id)",
+                "o1:1 o2:2 o3:3",
+            ),
+            (
+                "SELECT group_concat(request_id || ':' || number, ' ') FROM (SELECT * FROM run_batch_requests WHERE request_id IN ('r6','r7') ORDER BY request_id)",
+                "r6:5 r7:6",
+            ),
+            (
+                "SELECT group_concat(id || ':' || number, ' ') FROM (SELECT * FROM messages WHERE id IN ('m5','m6') ORDER BY id)",
+                "m5:5 m6:6",
+            ),
+        ] {
+            assert_eq!(query_text(&db, sql).await.unwrap(), expected, "{sql}");
+        }
+        db.execute(
+            "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                   environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
+                   result_schema_version,ran_at,duration_ms,cadence,output_tail)
+              VALUES('o4','p','c','t','rust','i4','env',0,'passed',1,1,1,1,10,1,'manual','ok')",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            query_i64(
+                &db,
+                "SELECT number FROM check_result_observations WHERE id = 'o4'"
+            )
+            .await
+            .unwrap(),
+            4
+        );
+        assert!(db
+            .execute(
+                "INSERT INTO messages(id, channel_type, sender_name, content, created_at, number)
+                 VALUES('m7','project','a','seventh',7,6)",
+                ()
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -6592,6 +6666,24 @@ mod tests {
                 }
                 // `projects` is re-rooted (above), so its owner-key index is
                 // the private one under the same transform.
+                // A short address number is UNIQUE in its scope on the
+                // private store; a team replica's two runners can mint one
+                // number before a pull, so there the index is plain
+                // (cairn/7866).
+                if matches!(
+                    name.as_str(),
+                    "idx_check_requests_number"
+                        | "idx_check_result_observations_number"
+                        | "idx_messages_number"
+                        | "idx_run_batch_requests_number"
+                ) {
+                    assert_eq!(
+                        norm(&priv_objs[name]),
+                        norm(sql).replace("CREATE INDEX", "CREATE UNIQUE INDEX"),
+                        "address-number index `{name}` drifted from its team counterpart"
+                    );
+                    continue;
+                }
                 if name == "idx_projects_team_id" {
                     assert_eq!(
                         norm(sql),

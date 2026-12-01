@@ -7,6 +7,16 @@
 //! canonical address renders. A legacy address naming the storage id still
 //! resolves to the same row, and its reply names the mapping on one
 //! `Adjusted:` line ([`legacy_adjustment`]).
+//!
+//! On the private store each number is UNIQUE within its scope, so a writer
+//! that would repeat one fails rather than aliasing two rows. A team replica
+//! keeps non-unique indexes, because two runners writing one replica before a
+//! pull can mint the same number; there [`id_for_number`] refuses the
+//! ambiguity instead.
+//!
+//! A writer whose transaction runs long draws its number first with
+//! [`reserve`] and inserts the row carrying it, so the trigger never fires
+//! inside that transaction.
 
 use cairn_common::adjustment::Adjustment;
 
@@ -45,6 +55,18 @@ impl Numbered {
         match self {
             Self::RunBatch => "request_id",
             _ => "id",
+        }
+    }
+
+    /// The `address_counters.kind` this kind counts under.
+    fn counter_kind(self) -> &'static str {
+        match self {
+            Self::CheckRequest => "check_request",
+            Self::CheckObservation => "check_observation",
+            Self::Message => "message",
+            Self::OperatorMessage => "operator_message",
+            Self::OperatorRequest => "operator_request",
+            Self::RunBatch => "run_batch",
         }
     }
 
@@ -144,6 +166,61 @@ pub async fn id_for_number(
         "{} {number} is ambiguous: more than one row took that number ({listed}{more}). Address the one you mean by its storage id.",
         kind.noun()
     ))
+}
+
+/// Draw the next number of `scope` (the empty string for a kind counted per
+/// database) in its own short transaction, for a writer that then inserts its
+/// row with that number set, which the insert trigger leaves alone.
+///
+/// The trigger bumps the scope's one counter row inside the insert's own
+/// transaction, and Turso raises a write-write conflict eagerly: a long
+/// transaction holding that row fails every other writer of the scope until it
+/// commits, and itself fails whenever another writer committed a bump after its
+/// snapshot began, re-running its whole body each time. A fresh check
+/// observation writes its whole test manifest in one transaction, and under
+/// concurrent lanes that exhausted its retries and threw the verdict away.
+/// Drawn here, the counter is held for two statements. A transaction that fails
+/// after drawing leaves a gap, which numbering already allows: a counter never
+/// moves back.
+pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> Result<u64, String> {
+    let counter = kind.counter_kind();
+    let scope_value = scope.to_string();
+    let last = db
+        .write(move |conn| {
+            let binds = vec![
+                turso::Value::Text(counter.to_string()),
+                turso::Value::Text(scope_value.clone()),
+            ];
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO address_counters (kind, scope, last)
+                     SELECT ?1, ?2, 0
+                      WHERE NOT EXISTS (SELECT 1 FROM address_counters
+                                         WHERE kind = ?1 AND scope = ?2)",
+                    binds.clone(),
+                )
+                .await?;
+                conn.execute(
+                    "UPDATE address_counters SET last = last + 1 WHERE kind = ?1 AND scope = ?2",
+                    binds.clone(),
+                )
+                .await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT last FROM address_counters WHERE kind = ?1 AND scope = ?2",
+                        binds,
+                    )
+                    .await?;
+                let row = rows
+                    .next()
+                    .await?
+                    .ok_or_else(|| super::DbError::internal("address counter vanished"))?;
+                row.i64(0)
+            })
+        })
+        .await
+        .map_err(|error| format!("draw a {} number in {scope:?}: {error}", kind.noun()))?;
+    u64::try_from(last).map_err(|error| format!("{} counter {last}: {error}", kind.noun()))
 }
 
 /// The number a stored row took, or `None` when no row has that id (in
@@ -364,12 +441,24 @@ mod tests {
             );
         }
 
-        // A number two rows share (a team replica's race) is refused, naming
-        // both, never resolved to either; each still opens by its storage id.
-        db.execute(
-            "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
-             VALUES('twin', 'job', 'run', 'p', 2, 2)",
-            (),
+        // The private store refuses a row that repeats its scope's number.
+        let repeated = db
+            .execute(
+                "INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+                 VALUES('twin', 'job', 'run', 'p', 2, 2)",
+                (),
+            )
+            .await;
+        assert!(repeated.is_err(), "a repeated run batch number was stored");
+
+        // A number two rows share (a team replica's race, whose indexes are
+        // not unique) is refused, naming both, never resolved to either; each
+        // still opens by its storage id.
+        db.execute_script(
+            "DROP INDEX idx_run_batch_requests_number;
+             CREATE INDEX idx_run_batch_requests_number ON run_batch_requests(job_id, number);
+             INSERT INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms, number)
+               VALUES('twin', 'job', 'run', 'p', 2, 2);",
         )
         .await
         .unwrap();
@@ -389,5 +478,95 @@ mod tests {
                 .map(|r| (r.id, r.number)),
             Some(("twin".to_string(), 2))
         );
+    }
+
+    /// Writers racing on one scope from several threads each take their own
+    /// number, whether the insert trigger mints it or the writer drew it with
+    /// [`reserve`], and none of them fails for it.
+    #[test]
+    fn racing_writers_each_take_their_own_number() {
+        const WRITERS: usize = 6;
+        const ROUNDS: usize = 20;
+        let runtime = crate::storage::race_runtime();
+        let db = runtime.block_on(async {
+            let db = crate::storage::migrated_test_db("address-numbers-race").await;
+            db.execute_script(
+                "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                   VALUES('p','default','P','p','/tmp/p',1,1);",
+            )
+            .await
+            .unwrap();
+            db
+        });
+        let observe = |id: String, number: Option<u64>| {
+            let number = number.map_or(turso::Value::Null, |n| turso::Value::Integer(n as i64));
+            db.execute(
+                "INSERT INTO check_result_observations(id, project_id, commit_sha, tree_hash, check_name,
+                    input_hash, environment_fingerprint, exit_code, verdict, complete, reusable,
+                    parser_version, result_schema_version, ran_at, duration_ms, cadence, output_tail, number)
+                 VALUES(?1, 'p', 'c', 't', 'rust', ?1, 'env', 0, 'passed', 1, 1, 1, 1, 1, 1, 'manual', 'ok', ?2)",
+                vec![turso::Value::Text(id), number],
+            )
+        };
+        for round in 0..ROUNDS {
+            let handle = runtime.handle();
+            let outcomes = crate::storage::race_on_threads((0..WRITERS).map(|writer| {
+                let db = &db;
+                let observe = &observe;
+                move || {
+                    handle.block_on(async move {
+                        let key = format!("{round}-{writer}");
+                        db.execute(
+                            "INSERT INTO messages(id, channel_type, sender_name, content, created_at)
+                             VALUES(?1, 'project', 'a', 'raced', 1)",
+                            (format!("m{key}"),),
+                        )
+                        .await
+                        .map_err(|error| format!("message {key}: {error}"))?;
+                        db.execute(
+                            "INSERT OR IGNORE INTO run_batch_requests(request_id, job_id, run_id, project_id, received_ms)
+                             VALUES(?1, 'job', 'run', 'p', 1)",
+                            (format!("b{key}"),),
+                        )
+                        .await
+                        .map_err(|error| format!("batch {key}: {error}"))?;
+                        observe(format!("t{key}"), None)
+                            .await
+                            .map_err(|error| format!("triggered observation {key}: {error}"))?;
+                        let drawn = reserve(db, Numbered::CheckObservation, "p").await?;
+                        observe(format!("r{key}"), Some(drawn))
+                            .await
+                            .map_err(|error| format!("drawn observation {key}: {error}"))?;
+                        Ok::<_, String>(())
+                    })
+                }
+            }));
+            for outcome in outcomes {
+                outcome.unwrap();
+            }
+        }
+
+        let written = (WRITERS * ROUNDS) as i64;
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*), COUNT(DISTINCT number), MAX(number) FROM messages",
+                written,
+            ),
+            (
+                "SELECT COUNT(*), COUNT(DISTINCT number), MAX(number) FROM run_batch_requests WHERE job_id = 'job'",
+                written,
+            ),
+            (
+                "SELECT COUNT(*), COUNT(DISTINCT number), MAX(number) FROM check_result_observations WHERE project_id = 'p'",
+                2 * written,
+            ),
+        ] {
+            let counts = runtime
+                .block_on(db.query_one(sql, (), |row| {
+                    Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?))
+                }))
+                .unwrap();
+            assert_eq!(counts, (expected, expected, expected), "{sql}");
+        }
     }
 }
