@@ -1602,7 +1602,6 @@ pub(crate) async fn cancel_requests_of_stopped_job(orch: &Orchestrator, job_id: 
 /// requests other runners drive, and their lanes are theirs.
 pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
     orch.fleet.await_restart_adoptions_loaded().await;
-    planned::import_legacy(orch).await;
     for db in orch.db.all_dbs().await {
         let rows = match db
             .query_all(

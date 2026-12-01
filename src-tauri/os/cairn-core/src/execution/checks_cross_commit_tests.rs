@@ -304,14 +304,14 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     if crash {
         db.execute_script(
             "CREATE TRIGGER cross_commit_crash BEFORE UPDATE OF state ON check_lane_adoption_waiters
-             WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'cross-commit crash after observation'); END;"
+             WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'cross-commit crash after observation (Write-write conflict)'); END;"
         ).await.unwrap();
     }
     if abort_consumer {
         db.execute_script(format!(
             "CREATE TRIGGER cross_commit_abort BEFORE UPDATE OF state ON check_lane_adoption_waiters
              WHEN NEW.state='delivered' AND NEW.consumer_ref='{}' BEGIN
-             SELECT RAISE(ABORT,'cross-commit consumer held before delivery'); END;", handles[1],
+             SELECT RAISE(ABORT,'cross-commit consumer held before delivery (Write-write conflict)'); END;", handles[1],
         ))
         .await
         .unwrap();

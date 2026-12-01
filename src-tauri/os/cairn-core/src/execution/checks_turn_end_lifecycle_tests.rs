@@ -39,7 +39,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::execution::cache::{FreshCheckObservationWrite, InfraScopes, SealedCheckCoordinate};
+use crate::execution::cache::{
+    FreshCheckObservationWrite, InfraScopes, ObservationWriteError, SealedCheckCoordinate,
+};
 
 const JOB: &str = "j-1";
 const PROJECT: &str = "p";
@@ -538,11 +540,13 @@ impl Boundary {
             match admission {
                 Admission::Crashed => {
                     record(Effect::Crashed);
-                    Err(PROCESS_STOPPED.into())
+                    Err(ObservationWriteError::Transient(PROCESS_STOPPED.into()))
                 }
                 Admission::Fail => {
                     record(Effect::Failed);
-                    Err(format!("injected observation write failure for {member}"))
+                    Err(ObservationWriteError::Transient(format!(
+                        "injected observation write failure for {member}"
+                    )))
                 }
                 Admission::Proceed | Admission::LostResponse => {
                     boundary.misattribute(&mut observation);
@@ -551,16 +555,16 @@ impl Boundary {
                             record(Effect::Failed);
                             Err(error)
                         }
-                        Ok(()) if admission == Admission::LostResponse => {
+                        Ok(_) if admission == Admission::LostResponse => {
                             record(Effect::LostResponse);
-                            Err(format!(
+                            Err(ObservationWriteError::Transient(format!(
                                 "injected lost response: {member}'s observation committed and \
                                  its writer reported failure"
-                            ))
+                            )))
                         }
-                        Ok(()) => {
+                        Ok(attachment) => {
                             record(Effect::Wrote);
-                            Ok(())
+                            Ok(attachment)
                         }
                     }
                 }

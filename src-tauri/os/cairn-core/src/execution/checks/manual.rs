@@ -1459,6 +1459,18 @@ pub(crate) async fn execute_adopted_check_item(
             .record_check_claim_observation(&identity, &recording.plan.name, &observation.id)
             .await?;
     }
+    // A refusal the recorder met settled the claim `lost`; the request answers
+    // that loss rather than a verdict whose recording was refused.
+    if let Some(lost) =
+        crate::storage::check_lane_adoptions::lookup(&orch.db.local, &identity.0, &identity.1)
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|claim| claim.state == "lost")
+    {
+        return Err(lost
+            .evidence
+            .unwrap_or_else(|| "the adopted grant was settled lost while recording".into()));
+    }
     Ok(manual_configured_check_result(
         &recording.plan.name,
         &project_key,
@@ -1468,6 +1480,66 @@ pub(crate) async fn execute_adopted_check_item(
         Some(&recording.plan.command),
         outcome,
     ))
+}
+
+/// Whether a claim carries everything [`record_unowned_adoption`] needs: a
+/// complete recording contract for every item, and no recorded reason it
+/// cannot be adopted.
+pub(crate) fn recordable_without_adopter(
+    claim: &crate::storage::check_lane_adoptions::Claim,
+) -> bool {
+    claim.recording_plans.len() == claim.check_names.len()
+        && !claim.recording_plans.iter().any(serde_json::Value::is_null)
+        && !claim
+            .evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.starts_with("not adoptable:"))
+}
+
+/// Record the retained result of a claim no live consumer is left to adopt:
+/// every consumer withdrew, or the request that owned it was settled and then
+/// deleted by retention. The run happened at the sealed coordinates its
+/// recording contract names, so each item is recorded through the same
+/// recorder an adopter uses, unattached to any handle that is gone; no request
+/// or write continuation is re-filed. Once every item is recorded the claim
+/// finishes and the executor's result is acknowledged. An item that cannot be
+/// recorded settles the claim `lost` naming why, which also releases it.
+pub(crate) async fn record_unowned_adoption(
+    orch: &Orchestrator,
+    claim: crate::storage::check_lane_adoptions::Claim,
+) {
+    let identity = (claim.request_id.clone(), claim.attempt_id.clone());
+    let db = match super::requests::request_db(orch, &claim.project_id).await {
+        Ok(db) => db,
+        Err(error) => {
+            super::planning::lose_check_claim(
+                orch,
+                &identity,
+                &format!(
+                    "no live consumer remained, and its project store is unavailable: {error}"
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+    for index in 0..claim.check_names.len() {
+        if let Err(error) = execute_adopted_check_item(orch, db.clone(), &claim, index).await {
+            log::warn!(
+                "retained result of request {} with no live consumer was not recorded: {error}",
+                claim.request_id
+            );
+            super::planning::lose_check_claim(
+                orch,
+                &identity,
+                &format!(
+                    "no live consumer remained, and its result could not be recorded: {error}"
+                ),
+            )
+            .await;
+            return;
+        }
+    }
 }
 
 /// The producer a configured check run records itself as.

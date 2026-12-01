@@ -4077,8 +4077,10 @@ type ReviewObservationWriter = std::sync::Arc<
     dyn Fn(
             std::sync::Arc<LocalDb>,
             crate::execution::cache::FreshCheckObservationWrite,
-        ) -> Result<(), String>
-        + Send
+        ) -> Result<
+            crate::execution::cache::HandleAttachment,
+            crate::execution::cache::ObservationWriteError,
+        > + Send
         + Sync,
 >;
 type ReviewLogWriter = std::sync::Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
@@ -6358,7 +6360,9 @@ pinBumps:
                         panic!("later member writer panic");
                     }
                     if step == "observation" {
-                        return Err("first observation failed before later panic".into());
+                        return Err(crate::execution::cache::ObservationWriteError::Transient(
+                            "first observation failed before later panic".into(),
+                        ));
                     }
                     crate::execution::cache::record_fresh_check_observation(db, observation)
                 }),
@@ -6657,7 +6661,9 @@ pinBumps:
                 if observation.check_name == "fast-a"
                     && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    return Err("injected early observation failure".into());
+                    return Err(crate::execution::cache::ObservationWriteError::Transient(
+                        "injected early observation failure".into(),
+                    ));
                 }
                 crate::execution::cache::record_fresh_check_observation(db, observation)
             }),
@@ -6704,7 +6710,9 @@ pinBumps:
         crate::test_support::capture_log(TARGET);
         let steps = ReviewPersistenceSteps {
             observation: std::sync::Arc::new(|_, _| {
-                Err("injected-observation-and-fact-sink".into())
+                Err(crate::execution::cache::ObservationWriteError::Transient(
+                    "injected-observation-and-fact-sink".into(),
+                ))
             }),
             fact: std::sync::Arc::new(|_, _, _, _| {
                 Box::pin(async { Err("injected fact sink failure".into()) })

@@ -14,13 +14,12 @@ pub(crate) enum WriteLanePhase {
     Fixer,
     Convergence,
     Verifier,
-    LegacyFixer,
 }
 
 impl WriteLanePhase {
     fn mutation_policy(self) -> MutationPolicy {
         match self {
-            Self::Fixer | Self::Convergence | Self::LegacyFixer => MutationPolicy::AllowDelta,
+            Self::Fixer | Self::Convergence => MutationPolicy::AllowDelta,
             Self::Verifier => MutationPolicy::PureVerdict,
         }
     }
@@ -712,9 +711,6 @@ async fn drive_inner(
         };
     }
     if c.recorded {
-        if c.write_lane.phase == WriteLanePhase::LegacyFixer {
-            return finish_legacy(orch, &db, &row, &c).await;
-        }
         if let Some(mut terminal) = c.terminal.clone() {
             terminal.observation_id = row.observation_id.clone();
             settle(
@@ -855,17 +851,6 @@ async fn drive_inner(
         checkpoint(&db, id, "returned", &returned).await?;
         c.returned = Some(returned);
     }
-    if c.write_lane.phase == WriteLanePhase::LegacyFixer {
-        checkpoint(&db, id, "legacy_discarded_delta", &LEGACY_PHASE_UNKNOWN).await?;
-        checkpoint(
-            &db,
-            id,
-            "legacy_successor_tool",
-            &format!("legacy-write-upgrade:{id}"),
-        )
-        .await?;
-        c.final_recording = request.item.recording_plan.clone();
-    }
     if c.write_lane.phase != WriteLanePhase::Verifier && c.final_recording.is_none() {
         SETTLED.send_modify(|g| *g += 1);
         return Ok(());
@@ -917,6 +902,33 @@ async fn drive_inner(
         .into_iter()
         .next()
         .ok_or("write recorder returned no outcome")?;
+    // A refused recording, projection or claim settlement settles the
+    // physical claim `lost`, naming the refusal. The request answers with
+    // that loss, never with a verdict whose recording was refused.
+    if let (None, Some(identity)) = (outcome.left_running.as_ref(), returned.identity.as_ref()) {
+        let claim =
+            crate::storage::check_lane_adoptions::lookup(&orch.db.local, &identity.0, &identity.1)
+                .await
+                .map_err(|error| error.to_string())?;
+        if let Some(claim) = claim.filter(|claim| claim.state == "lost") {
+            let evidence = claim
+                .evidence
+                .clone()
+                .or_else(|| outcome.not_recorded.clone())
+                .unwrap_or_else(|| "the lane's result was not recorded".into());
+            settle(
+                orch,
+                &db,
+                &row,
+                CheckRequestAnswer::Lost {
+                    evidence: lost_evidence(&claim, &evidence),
+                },
+            )
+            .await;
+            SETTLED.send_modify(|g| *g += 1);
+            return Ok(());
+        }
+    }
     let manual = super::super::manual::manual_configured_check_result(
         &row.suite,
         &c.write_lane.project_key,
@@ -930,15 +942,6 @@ async fn drive_inner(
     // retained deliveries may release custody, but never before this checkpoint.
     checkpoint(&db, id, "terminal", &manual).await?;
     checkpoint(&db, id, "recorded", &true).await?;
-    if c.write_lane.phase == WriteLanePhase::LegacyFixer {
-        let c = context(&db, id)
-            .await?
-            .ok_or("legacy context disappeared")?;
-        let row = load_request_by_id(&db, id)
-            .await?
-            .ok_or("legacy row disappeared")?;
-        return finish_legacy(orch, &db, &row, &c).await;
-    }
     settle(
         orch,
         &db,
@@ -1095,10 +1098,6 @@ pub(super) async fn rearm_deliveries(orch: &Orchestrator, db: &Arc<LocalDb>) {
     if let Ok(rows) = rows {
         for row in rows {
             if let Ok(Some(c)) = context(db, &row.id).await {
-                if c.write_lane.phase == WriteLanePhase::LegacyFixer && c.recorded {
-                    spawn(orch, db.clone(), row.id.clone(), Drive::Planned(None));
-                    continue;
-                }
                 if let Err(error) =
                     deliver_checkpointed(orch, &row, &c, row.observation_id.as_deref()).await
                 {
@@ -1147,258 +1146,8 @@ async fn submit_with_progress(
     result
 }
 
-/// Old granted write lanes predate wave snapshots. Their grant is still
-/// authoritative: import its immutable contract, never place it a second time.
-/// A legacy fixer records its old evidence but discards the unknown-phase
-/// delta, then resumes as a fresh current-head wave for the same suite. Old
-/// claims cannot distinguish an initial fold from non-folding convergence.
-pub(super) async fn import_legacy(orch: &Orchestrator) {
-    let claims = match crate::storage::check_lane_adoptions::open(&orch.db.local).await {
-        Ok(claims) => claims,
-        Err(error) => {
-            log::error!("legacy write claims unreadable: {error}");
-            return;
-        }
-    };
-    for claim in claims.into_iter().filter(|c| c.consumer == "write") {
-        if let Err(error) = import_legacy_claim(orch, &claim).await {
-            log::error!(
-                "legacy write grant {} retained without restart cancellation: {error}",
-                claim.request_id
-            );
-        }
-    }
-}
-
-async fn import_legacy_claim(
-    orch: &Orchestrator,
-    claim: &crate::storage::check_lane_adoptions::Claim,
-) -> Result<(), String> {
-    let db = request_db(orch, &claim.project_id).await?;
-    if load_request_by_id(&db, &claim.consumer_ref)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let project_key = db
-        .query_text(
-            "SELECT key FROM projects WHERE id=?1",
-            (claim.project_id.clone(),),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("legacy write project missing")?;
-    let repository = db
-        .query_text(
-            "SELECT repo_path FROM projects WHERE id=?1",
-            (claim.project_id.clone(),),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("legacy write repository missing")?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
-    // jj coordinates live in `store`, but their Git objects live in the
-    // project's backing repository, including commits never checked out there.
-    let contract = super::super::load_checks_contract_at_commit_detailed(
-        std::path::Path::new(&repository),
-        &claim.commit_sha,
-    )
-    .await
-    .map_err(|error| error.manual_diagnostic(&claim.commit_sha))?;
-    for (ordinal, name) in claim.check_names.iter().enumerate() {
-        let mut recording: super::super::CheckAdoptionRecordingPlan = serde_json::from_value(
-            claim
-                .recording_plans
-                .get(ordinal)
-                .cloned()
-                .ok_or("legacy recording plan missing")?,
-        )
-        .map_err(|e| format!("legacy recording contract cannot be adopted: {e}"))?;
-        if recording.evaluated_commit != claim.commit_sha
-            || claim.input_hashes.get(ordinal) != Some(&recording.input_hash)
-            || recording.plan.name != *name
-        {
-            return Err("legacy recording contract disagrees with granted coordinates".into());
-        }
-        let configured = contract
-            .contract
-            .checks
-            .get(name)
-            .ok_or("legacy suite absent from immutable declaration")?
-            .clone();
-        let phase = if configured.fixes {
-            WriteLanePhase::LegacyFixer
-        } else {
-            WriteLanePhase::Verifier
-        };
-        let key = format!("legacy:{}:{}:{name}", claim.request_id, claim.attempt_id);
-        let id = filing_id(&claim.project_id, &key);
-        recording.producer = CheckProducer {
-            consumer: CheckConsumer::Write,
-            consumer_ref: id.clone(),
-            request_id: Some(id.clone()),
-        };
-        let request = PlannedCheckRequest {
-            producer: recording.producer.clone(),
-            project_id: claim.project_id.clone(),
-            repository: repository.clone(),
-            store_dir: store.clone(),
-            sealed_commit: claim.commit_sha.clone(),
-            requesting_job_id: recording.job_id.clone(),
-            owner: CellOwnerRef {
-                project_id: claim.project_id.clone(),
-                project_key: Some(project_key.clone()),
-                issue_number: None,
-                job_id: Some(recording.job_id.clone()),
-                execution_seq: None,
-                node_kind: Some("recovered-write-check".into()),
-            },
-            affinity_key: None,
-            priority: CellPriority::WriteCheck,
-            env: Vec::new(),
-            item: PlannedCheckBatchItem {
-                recording_plan: Some(recording.clone()),
-                index: ordinal,
-                name: name.clone(),
-                input_hash: recording.input_hash.clone(),
-                resource_identity: super::super::CheckResourceIdentityInput::Configured {
-                    name: name.clone(),
-                    check: configured.clone(),
-                },
-                command: recording.plan.command.clone(),
-                stream_id: recording.tool_use_id.clone(),
-                env: Vec::new(),
-                verdict_environment_names: recording.plan.verdict_environment_names.clone(),
-                timeout_ms: 0,
-                executor: configured.executor.clone(),
-                verdict_platforms: recording.plan.verdict_platforms.clone(),
-                resource_class: recording.plan.resource_class,
-                infra_scopes: crate::execution::cache::InfraScopes::head_only(
-                    &recording.job_id,
-                    &claim.commit_sha,
-                ),
-                avoid_executor_ids: Vec::new(),
-            },
-            run_context: None,
-            status_board: None,
-            on_complete: None,
-            purpose: None,
-            publication: None,
-        };
-        let snapshot = Snapshot::capture(&request, phase)?;
-        let json = serde_json::to_string(&Context {
-            write_lane: snapshot,
-            returned: None,
-            recorded: false,
-            fold: None,
-            final_recording: None,
-            terminal: None,
-        })
-        .map_err(|e| e.to_string())?;
-        let spec = CheckRequestSpec {
-            consumer: CheckConsumer::Write,
-            cadence: Some("write"),
-            priority: CellPriority::WriteCheck,
-            project_id: claim.project_id.clone(),
-            project_key: project_key.clone(),
-            suite: name.clone(),
-            revision: Some(claim.commit_sha.clone()),
-            subject_job_id: recording.job_id.clone(),
-            placement: None,
-            retry: false,
-            requester_ref: claim.consumer_ref.clone(),
-            requester_job_id: Some(recording.job_id.clone()),
-        };
-        accept_with_context(
-            &db,
-            &spec,
-            name,
-            &Coordinate::Commit(claim.commit_sha.clone()),
-            Some(&id),
-            Some(&json),
-        )
-        .await?;
-        db.execute("UPDATE check_requests SET request_id=?2,attempt_id=?3,state='running',executor=?4,tree_hash=?5,input_hash=?6,waiting_to_learn=?7 WHERE id=?1 AND state IN ('accepted','queued','running','granted')",
-            cairn_db::turso::params![id.as_str(),claim.request_id.as_str(),claim.attempt_id.as_str(),claim.machine.as_str(),
-                recording.tree_hash.as_str(),recording.input_hash.as_str(),"legacy granted write lane imported; waiting for retained result or explicit death evidence"])
-            .await.map_err(|e|e.to_string())?;
-        crate::storage::check_lane_adoptions::transfer_legacy_write_waiter(
-            &orch.db.local,
-            &crate::storage::check_lane_adoptions::Waiter {
-                request_id: claim.request_id.clone(),
-                attempt_id: claim.attempt_id.clone(),
-                check_name: name.clone(),
-                item_index: ordinal,
-                consumer: "write".into(),
-                consumer_ref: id.clone(),
-                state: "running".into(),
-                observation_id: None,
-                evidence: None,
-                updated_ms: now_ms(),
-            },
-            &claim.consumer_ref,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        // The new waiter exists first. Refreshing the fleet's consumer view
-        // cannot release custody between the legacy and durable owners.
-        orch.fleet
-            .withdraw_check_consumer(
-                &(claim.request_id.clone(), claim.attempt_id.clone()),
-                name,
-                "write",
-                &claim.consumer_ref,
-                "legacy write consumer transferred to its durable check request",
-            )
-            .await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;
-
-const LEGACY_PHASE_UNKNOWN: &str = "granted before durable wave continuations; phase unknown";
-
-async fn finish_legacy(
-    orch: &Orchestrator,
-    db: &Arc<LocalDb>,
-    row: &CheckRequestRow,
-    c: &Context,
-) -> Result<(), String> {
-    let existing=db.query_opt_text("SELECT json_extract(context_json,'$.legacy_successor_wave') FROM check_requests WHERE id=?1",
-        (row.id.clone(),)).await.map_err(|e|e.to_string())?;
-    let successor = match existing {
-        Some(wave) => Ok(wave),
-        None => {
-            let job = row
-                .subject_job_id
-                .as_deref()
-                .ok_or("legacy write job disappeared")?;
-            super::super::write_wave::resume_legacy_write(
-                orch,
-                job,
-                &format!("legacy-write-upgrade:{}", row.id),
-                &row.suite,
-            )
-            .await
-        }
-    };
-    let reason=match successor {
-        Ok(wave)=>{
-            checkpoint(db,&row.id,"legacy_successor_wave",&wave).await?;
-            format!("superseded: {LEGACY_PHASE_UNKNOWN}; old delta discarded unfolded; successor wave {wave}")
-        },
-        Err(reason) if reason.starts_with("superseded:")=>{
-            checkpoint(db,&row.id,"legacy_successor_retired",&reason).await?;
-            format!("{reason}; {LEGACY_PHASE_UNKNOWN}; old delta discarded unfolded")
-        },
-        Err(error)=>return Err(format!("legacy result is durable and its old delta will not fold; automatically filing its same-suite durable successor: {error}")),
-    };
-    settle(orch, db, row, CheckRequestAnswer::Cancelled { reason }).await;
-    deliver_checkpointed(orch, row, c, row.observation_id.as_deref()).await
-}
 
 #[cfg(test)]
 pub(crate) async fn install_granted_write_for_test(

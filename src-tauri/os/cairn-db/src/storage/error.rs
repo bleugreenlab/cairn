@@ -114,6 +114,20 @@ impl DbError {
         matches!(self, Self::Turso(turso::Error::Interrupt(_)))
     }
 
+    /// Whether the same operation may succeed if it is repeated unchanged:
+    /// the engine lost a race (busy, a write-write conflict, a transaction it
+    /// ended under us), retried that until its budget ran out, or was
+    /// interrupted or ran past its read bound. Every other error is the store
+    /// refusing the operation itself, and repeating it cannot succeed.
+    pub fn is_transient(&self) -> bool {
+        self.is_retryable()
+            || self.is_interrupt()
+            || matches!(
+                self,
+                Self::RetryExhausted { .. } | Self::ReadBoundExceeded { .. }
+            )
+    }
+
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
             Self::Turso(turso::Error::Busy(_)) | Self::Turso(turso::Error::BusySnapshot(_)) => true,

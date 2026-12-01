@@ -9,13 +9,6 @@ static DRIVERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(
 pub(super) struct DriverGuard((usize, String));
 
 impl DriverGuard {
-    pub(super) fn active(db: &Arc<LocalDb>, id: &str) -> bool {
-        DRIVERS
-            .lock()
-            .unwrap()
-            .contains(&(Arc::as_ptr(db) as usize, id.to_string()))
-    }
-
     pub(super) fn acquire(db: &Arc<LocalDb>, id: &str) -> Option<Self> {
         let key = (Arc::as_ptr(db) as usize, id.to_string());
         let acquired = DRIVERS.lock().unwrap().insert(key.clone());

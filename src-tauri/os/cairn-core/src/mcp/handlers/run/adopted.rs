@@ -277,6 +277,25 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
                     .send_result_ack(&executor_id, &request_id, &attempt_id);
                 return Adoption::Unclaimed;
             }
+            // No live consumer is left (every one withdrew, or the request
+            // that owned it was settled and deleted), but the run completed at
+            // the sealed coordinates its recording contract names. Record it
+            // from that contract; the claim then finishes and the result is
+            // acknowledged.
+            if checks.is_empty()
+                && orch
+                    .fleet
+                    .check_claim(&(request_id.clone(), attempt_id.clone()))
+                    .is_some()
+                && crate::execution::checks::recordable_without_adopter(&claim)
+            {
+                orch.fleet.hold_check_adoption(result);
+                let recorder = orch.clone();
+                cairn_common::task::spawn(async move {
+                    crate::execution::checks::record_unowned_adoption(&recorder, claim).await;
+                });
+                return Adoption::HeldForCheckLane;
+            }
             let evidence = claim
                 .evidence
                 .clone()

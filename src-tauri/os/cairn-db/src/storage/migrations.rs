@@ -4233,6 +4233,63 @@ mod tests {
         assert!(db.execute_script("INSERT INTO executions(id,issue_id,lifecycle,status,seq) VALUES('duplicate','i','pending','held',4);").await.is_err());
     }
 
+    /// The write requests the retired legacy import misfiled are deleted, and
+    /// the consumers it moved onto them end. Every other request and consumer
+    /// is untouched.
+    #[tokio::test]
+    async fn misfired_legacy_write_requests_are_deleted_and_their_consumers_cancelled() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open(temp.path().join("legacy-write-misfire.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            r#"CREATE TABLE check_requests(id TEXT PRIMARY KEY, consumer TEXT, requester_ref TEXT, context_json TEXT);
+             CREATE TABLE check_lane_adoption_waiters(request_id TEXT, attempt_id TEXT, consumer TEXT, consumer_ref TEXT, state TEXT, evidence TEXT, updated_ms INTEGER);
+             INSERT INTO check_requests VALUES
+                ('misfired', 'write', 'retired-handle', '{"write_lane":{"phase":"legacy_fixer"}}'),
+                ('verifier', 'write', 'live-job', '{"write_lane":{"phase":"verifier"}}'),
+                ('requested', 'requested', 'live-job', NULL);
+             INSERT INTO check_lane_adoption_waiters VALUES
+                ('r', 'a', 'write', 'misfired', 'running', NULL, 5),
+                ('r', 'a', 'write', 'retired-handle', 'cancelled', 'branch_retired', 4),
+                ('s', 'b', 'write', 'verifier', 'running', NULL, 5);"#,
+        )
+        .await
+        .unwrap();
+        for script in [
+            include_str!(
+                "../../../../turso_migrations/0534_retire_misfired_legacy_write_waiters.sql"
+            ),
+            include_str!(
+                "../../../../turso_migrations/0535_retire_misfired_legacy_write_requests.sql"
+            ),
+        ] {
+            db.execute_script(script).await.unwrap();
+        }
+        assert_eq!(
+            db.query_all("SELECT id FROM check_requests ORDER BY id", (), |row| row
+                .text(0))
+                .await
+                .unwrap(),
+            ["requested", "verifier"]
+        );
+        assert_eq!(
+            db.query_all(
+                "SELECT consumer_ref || ':' || state || ':' || COALESCE(evidence, '')
+                   FROM check_lane_adoption_waiters ORDER BY consumer_ref",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap(),
+            [
+                "misfired:cancelled:legacy import misfire: original write consumer retired-handle was already settled; re-filed request retired",
+                "retired-handle:cancelled:branch_retired",
+                "verifier:running:",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn private_migrations_apply_in_order() {
         let temp = tempdir().unwrap();

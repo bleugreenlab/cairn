@@ -7279,6 +7279,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/7863 does not move the number. The runner classifies why recording a
+/// retained check result failed, records it unattached when its request handle
+/// is gone, and settles the claim `lost` when the write is refused outright.
+/// Each is a runner-side durable decision that ends in the same `ResultAck` or
+/// `Cancel` frames; no frame or field changes.
+///
 /// cairn/7871 does not move the number. The executor logs a start line for
 /// every storage sweep, and its completion line carries the sweep's start
 /// time. Both are local log output; no frame or field changes, and an older

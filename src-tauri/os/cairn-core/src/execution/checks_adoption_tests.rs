@@ -465,7 +465,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .execute_script(
             "CREATE TRIGGER fail_claim_commit BEFORE UPDATE OF state ON check_lane_adoption_waiters
          WHEN NEW.state='recorded' BEGIN
-         SELECT RAISE(ABORT,'fixture crash after observation commit'); END;",
+         SELECT RAISE(ABORT,'fixture crash after observation commit (Write-write conflict)'); END;",
         )
         .await
         .unwrap();
@@ -639,6 +639,16 @@ async fn requested_lane(home: &Path) -> (Orchestrator, String) {
 }
 
 async fn durable_lane(home: &Path, consumer: CheckConsumer) -> (Orchestrator, String) {
+    durable_lane_recording_for(home, consumer, None).await
+}
+
+/// [`durable_lane`], whose physical recording contract names `recorded_for`
+/// as its producer's handle instead of the request now driving it.
+async fn durable_lane_recording_for(
+    home: &Path,
+    consumer: CheckConsumer,
+    recorded_for: Option<&str>,
+) -> (Orchestrator, String) {
     let local = Arc::new(
         LocalDb::open_migrated_for_test(home.join("runner.db"))
             .await
@@ -653,17 +663,18 @@ async fn durable_lane(home: &Path, consumer: CheckConsumer) -> (Orchestrator, St
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
+    let recorded_for = recorded_for.map_or_else(|| id.clone(), str::to_string);
     let mut physical = claim("running", consumer.as_str());
     physical.consumer_ref = id.clone();
     physical.recording_plans = vec![recording_plan(
         "smoke",
         "original-input",
         "job-a",
-        &format!("manual-check:job-a:handle={id}:smoke"),
+        &format!("manual-check:job-a:handle={recorded_for}:smoke"),
         &CheckProducer {
             consumer,
-            consumer_ref: id.clone(),
-            request_id: Some(id.clone()),
+            consumer_ref: recorded_for.clone(),
+            request_id: Some(recorded_for.clone()),
         },
     )];
     claims::insert_grant(&local, &physical, &[waiter(&physical)])
@@ -864,6 +875,296 @@ async fn a_granted_request_adopts_its_retained_result_and_records_once_for(
         take_frames_contain_ack(&mut frames),
         "the delivered request releases the retained result"
     );
+}
+
+/// The live write request adopting a lane whose recording contract still
+/// names a handle retention has since deleted: the evidence records
+/// unattached on the first attempt, the live request settles with it, and the
+/// retained result is released. Nothing is retried.
+#[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
+async fn a_retained_result_naming_a_retired_handle_records_unattached_without_retrying() {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, id) =
+        durable_lane_recording_for(home.path(), CheckConsumer::Write, Some("retired-handle")).await;
+    let (_retry_guard, mut retries) =
+        observe_retry(format!("remote-check:{REQUEST}:{ATTEMPT}:smoke"));
+    let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+    let retained = result(&orch);
+    orch.fleet.handle_executor_message(
+        REMOTE,
+        1,
+        ExecutorMessage::Result {
+            request_id: REQUEST.into(),
+            attempt_id: ATTEMPT.into(),
+            outcome: retained.outcome.clone(),
+        },
+    );
+    assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
+    orch.fleet
+        .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
+    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    until_settled(&orch, &id).await;
+    let row = request_row(&orch, &id).await;
+    assert_eq!(row.state, "recorded", "{:?}", row.evidence);
+    assert_eq!(
+        row.observation_id.as_deref(),
+        Some(format!("remote-check:{REQUEST}:{ATTEMPT}:smoke").as_str())
+    );
+    assert!(
+        retries.try_recv().is_err(),
+        "a retired handle is an outcome, not a retry"
+    );
+    assert!(orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT id FROM check_requests WHERE id='retired-handle'",
+            ()
+        )
+        .await
+        .unwrap()
+        .is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        take_frames_contain_ack(&mut frames),
+        "the settled request releases the retained result"
+    );
+}
+
+/// A recording the recorder itself refuses (its id already names different
+/// immutable evidence, or the store rejects the write outright, whether the
+/// observation's own write or the claim settlement after it) can never
+/// succeed. It is not retried: the claim settles `lost` naming the refusal,
+/// and the request answers with that loss, never with a verdict.
+#[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
+async fn a_refused_recording_settles_the_request_lost_without_retrying() {
+    for fault in [
+        Refusal::ConflictingObservation,
+        Refusal::StoreRefusesObservation,
+        Refusal::StoreRefusesClaimSettlement,
+    ] {
+        for consumer in [CheckConsumer::Requested, CheckConsumer::Write] {
+            a_refused_recording_settles_the_request_lost_without_retrying_for(consumer, fault)
+                .await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    ConflictingObservation,
+    StoreRefusesObservation,
+    StoreRefusesClaimSettlement,
+}
+
+async fn a_refused_recording_settles_the_request_lost_without_retrying_for(
+    consumer: CheckConsumer,
+    fault: Refusal,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, id) = durable_lane(home.path(), consumer).await;
+    let observation = format!("remote-check:{REQUEST}:{ATTEMPT}:smoke");
+    let refusal = match fault {
+        Refusal::ConflictingObservation => {
+            let mut conflicting = reusable_smoke_observation("conflicting-input", "env".into());
+            conflicting.id = observation.clone();
+            conflicting.project_id = "project-a".into();
+            record_fresh_check_observation(orch.db.local.clone(), conflicting).unwrap();
+            "already exists with different immutable fields"
+        }
+        Refusal::StoreRefusesObservation => {
+            orch.db
+                .local
+                .execute_script(
+                    "CREATE TRIGGER refuse_observation BEFORE INSERT ON check_result_observations
+                     BEGIN SELECT RAISE(ABORT,'fixture store refuses the observation'); END;",
+                )
+                .await
+                .unwrap();
+            "fixture store refuses the observation"
+        }
+        Refusal::StoreRefusesClaimSettlement => {
+            orch.db
+                .local
+                .execute_script(
+                    "CREATE TRIGGER refuse_settlement BEFORE UPDATE OF state ON check_lane_adoption_waiters
+                     WHEN NEW.state='recorded'
+                     BEGIN SELECT RAISE(ABORT,'fixture store refuses claim settlement'); END;",
+                )
+                .await
+                .unwrap();
+            "fixture store refuses claim settlement"
+        }
+    };
+    let (_retry_guard, mut retries) = observe_retry(observation.clone());
+    let _frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+    let retained = result(&orch);
+    orch.fleet.handle_executor_message(
+        REMOTE,
+        1,
+        ExecutorMessage::Result {
+            request_id: REQUEST.into(),
+            attempt_id: ATTEMPT.into(),
+            outcome: retained.outcome.clone(),
+        },
+    );
+    assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
+    orch.fleet
+        .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
+    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    until_settled(&orch, &id).await;
+    let row = request_row(&orch, &id).await;
+    assert_eq!(
+        row.state, "lost",
+        "{consumer:?} {fault:?}: {:?}",
+        row.evidence
+    );
+    assert!(
+        row.evidence
+            .as_deref()
+            .is_some_and(|evidence| evidence.contains(refusal)),
+        "{consumer:?} {fault:?}: {:?}",
+        row.evidence
+    );
+    let outcome: serde_json::Value = serde_json::from_str(&row.outcome_json.unwrap()).unwrap();
+    assert_eq!(
+        outcome["state"], "lost",
+        "{consumer:?} {fault:?}: no verdict, never pass or fail"
+    );
+    let claim = claims::lookup(&orch.db.local, REQUEST, ATTEMPT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.state, "lost");
+    assert!(
+        retries.try_recv().is_err(),
+        "{consumer:?} {fault:?}: a refusal is not retried"
+    );
+    // Once the claim is lost, the executor's next resend of the result is
+    // acknowledged and dropped.
+    assert_eq!(adopt(&orch, result(&orch)).await, Adoption::Unclaimed);
+}
+
+/// The incident's boot: a `write` claim still open on its machine, whose
+/// request was settled and then deleted by retention, so no request row
+/// remains and its one consumer was cancelled. Nothing adopts it, yet the run
+/// completed at sealed coordinates. The resent result is recorded from the
+/// claim's own recording contract, unattached to the retired handle and
+/// without filing any request; the claim finishes, and the result is
+/// acknowledged exactly once.
+#[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
+async fn a_retained_result_with_no_consumer_left_is_recorded_unattached_and_acknowledged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        LocalDb::open_migrated_for_test(home.path().join("runner.db"))
+            .await
+            .unwrap(),
+    );
+    local
+        .execute(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES('project-a','default','A','PA','/fixture',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+    let retired = CheckProducer {
+        consumer: CheckConsumer::Write,
+        consumer_ref: "retired-handle".into(),
+        request_id: Some("retired-handle".into()),
+    };
+    let mut physical = claim("joined", "write");
+    physical.consumer_ref = "retired-handle".into();
+    physical.recording_plans = vec![recording_plan(
+        "smoke",
+        "original-input",
+        "job-a",
+        "manual-check:job-a:handle=retired-handle:smoke",
+        &retired,
+    )];
+    let mut consumer = waiter(&physical);
+    consumer.state = "cancelled".into();
+    consumer.evidence = Some("branch_retired (issue_merged)".into());
+    claims::insert_grant(&local, &physical, &[consumer])
+        .await
+        .unwrap();
+    let orch = boot(home.path(), local.clone()).await;
+    let observation = format!("remote-check:{REQUEST}:{ATTEMPT}:smoke");
+    let (_retry_guard, mut retries) = observe_retry(observation.clone());
+    let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+    let retained = result(&orch);
+    orch.fleet.handle_executor_message(
+        REMOTE,
+        1,
+        ExecutorMessage::Result {
+            request_id: REQUEST.into(),
+            attempt_id: ATTEMPT.into(),
+            outcome: retained.outcome.clone(),
+        },
+    );
+    assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
+    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let claim = claims::lookup(&local, REQUEST, ATTEMPT)
+                .await
+                .unwrap()
+                .unwrap();
+            if claim.state != "joined" {
+                break claim;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the unowned result is recorded and its claim finishes");
+    assert_eq!(settled.state, "recorded", "{:?}", settled.evidence);
+    assert_eq!(
+        settled.observation_id.as_deref(),
+        Some(observation.as_str())
+    );
+    assert_eq!(
+        local
+            .query_opt(
+                "SELECT COUNT(*) FROM check_result_observations WHERE id=?1 AND verdict='passed'",
+                (observation.clone(),),
+                |row| row.i64(0)
+            )
+            .await
+            .unwrap(),
+        Some(1),
+        "the sealed run's evidence is kept"
+    );
+    assert_eq!(
+        local
+            .query_opt("SELECT COUNT(*) FROM check_requests", (), |row| row.i64(0))
+            .await
+            .unwrap(),
+        Some(0),
+        "no request is filed for a retired consumer"
+    );
+    let waiter = claims::waiters(&local, REQUEST, ATTEMPT).await.unwrap();
+    assert_eq!(waiter[0].state, "cancelled");
+    assert_eq!(
+        waiter[0].observation_id.as_deref(),
+        Some(observation.as_str())
+    );
+    assert!(retries.try_recv().is_err(), "nothing is retried");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut acks = 0;
+    while let Ok(frame) = frames.try_recv() {
+        match frame {
+            ExecutorMessage::ResultAck { .. } => acks += 1,
+            ExecutorMessage::Cancel { .. } => {
+                panic!("a recorded result is acknowledged, not cancelled")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(acks, 1, "the retained result is acknowledged exactly once");
 }
 
 fn recording_plan(
@@ -1302,14 +1603,14 @@ async fn shared_manual_grant(
         local.execute_script(
             "CREATE TRIGGER reject_second_observation BEFORE INSERT ON check_result_observations
              WHEN NEW.check_name='second' BEGIN
-             SELECT RAISE(ABORT,'fixture rejects second observation'); END;"
+             SELECT RAISE(ABORT,'fixture rejects second observation (Write-write conflict)'); END;"
         ).await.unwrap();
     }
     if reject_finalization {
         local.execute_script(
             "CREATE TRIGGER reject_physical_finalization BEFORE UPDATE OF state ON check_lane_adoptions
              WHEN NEW.state='recorded' BEGIN
-             SELECT RAISE(ABORT,'fixture rejects physical finalization'); END;"
+             SELECT RAISE(ABORT,'fixture rejects physical finalization (Write-write conflict)'); END;"
         ).await.unwrap();
     }
     let restarted_home = home.path().join("restarted-shared");

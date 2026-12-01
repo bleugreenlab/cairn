@@ -2811,6 +2811,12 @@ async fn alias_names_an_answer(
 /// head-scoped infrastructure row, which lane readers choose between with the
 /// answer it did not displace.
 ///
+/// A request handle the write names is associated in the same transaction when
+/// it can still take this observation. One that cannot (retired, or already
+/// answered otherwise) does not stop the evidence from committing: the run
+/// happened at a sealed coordinate, and the returned [`HandleAttachment`] says
+/// what became of the handle.
+///
 /// The observation's address number is drawn before the write, in its own
 /// transaction: the write holds the whole test manifest, and taking the
 /// project's one counter row inside it made concurrent lanes fail each other
@@ -2819,19 +2825,28 @@ async fn alias_names_an_answer(
 pub(crate) fn record_fresh_check_observation(
     db: Arc<LocalDb>,
     observation: FreshCheckObservationWrite,
-) -> Result<(), String> {
+) -> Result<HandleAttachment, ObservationWriteError> {
     if observation.reusable && !observation.sealed_coordinate.matches(&observation) {
-        return Err(
+        return Err(ObservationWriteError::Refused(
             "reusable check observation does not match its sealed check coordinate".to_string(),
-        );
+        ));
     }
-    run_checkpoint_cache_db(async move {
+    let attachment = run_checkpoint_cache_db(async move {
         use cairn_db::storage::address_numbers::{reserve, Numbered};
-        let number = reserve(&db, Numbered::CheckObservation, &observation.project_id).await?;
-        write_fresh_check_observation(&db, observation, number).await
-    })?;
+        let number = match reserve(&db, Numbered::CheckObservation, &observation.project_id).await {
+            Ok(number) => number,
+            Err(error) => {
+                return Ok(Err(ObservationWriteError::from_store(
+                    "draw a check observation number",
+                    error,
+                )))
+            }
+        };
+        Ok(write_fresh_check_observation(&db, observation, number).await)
+    })
+    .map_err(ObservationWriteError::Transient)??;
     crate::execution::gates::sweep::notify_gate_evidence_changed();
-    Ok(())
+    Ok(attachment)
 }
 
 /// The one transaction of [`record_fresh_check_observation`], inserting the
@@ -2841,7 +2856,7 @@ async fn write_fresh_check_observation(
     db: &LocalDb,
     observation: FreshCheckObservationWrite,
     number: u64,
-) -> Result<(), String> {
+) -> Result<HandleAttachment, ObservationWriteError> {
     let compact = compact_verdict_result(observation.target_results_json.as_deref());
     let observation = observation.claiming_only_what_its_rows_carry(compact.as_deref());
     // The hot row keeps the result without its plain passes; the lane-answer
@@ -2849,7 +2864,8 @@ async fn write_fresh_check_observation(
     let stored_result = crate::execution::check_parsers::stored_result_json(
         observation.target_results_json.clone(),
     );
-    db.write(|conn| {
+    let written = db
+        .write(|conn| {
             let observation = observation.clone();
             let compact = compact.clone();
             let stored_result = stored_result.clone();
@@ -2979,10 +2995,9 @@ async fn write_fresh_check_observation(
                             observation.id
                         )));
                     }
-                    attach_manual_check_observation_conn(conn, &observation.project_id,
+                    return attach_manual_check_observation_conn(conn, &observation.project_id,
                         observation.manual_handle.as_deref(), &observation.id, &observation.commit_sha,
-                        &observation.tree_hash, &observation.input_hash, "fresh").await?;
-                    return Ok(());
+                        &observation.tree_hash, &observation.input_hash, "fresh").await;
                 }
 
                 conn.execute(
@@ -3239,10 +3254,71 @@ async fn write_fresh_check_observation(
                 }
                 attach_manual_check_observation_conn(conn, &observation.project_id,
                     observation.manual_handle.as_deref(), &observation.id, &observation.commit_sha,
-                    &observation.tree_hash, &observation.input_hash, "fresh").await?;
-                Ok(())
+                    &observation.tree_hash, &observation.input_hash, "fresh").await
             })
-        }).await.map_err(|e| format!("Failed to record fresh check observation: {e}"))
+        }).await;
+    written.map_err(|error| {
+        ObservationWriteError::from_store("Failed to record fresh check observation", error)
+    })
+}
+
+/// What a recording did with the request handle it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HandleAttachment {
+    /// The write names no handle.
+    NoHandle,
+    /// The handle now cites this observation.
+    Attached,
+    /// The handle already cited this exact observation and coordinate.
+    AlreadyAttached,
+    /// The handle can never take this observation: it was retired, or it is
+    /// already answered otherwise. Its settled answer is left as it was.
+    Unavailable { handle: String, reason: String },
+}
+
+/// Why a recording, its projection, or its claim settlement did not commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObservationWriteError {
+    /// The store lost a race or ran out of time
+    /// ([`DbError::is_transient`](crate::storage::DbError::is_transient)), so
+    /// the same write may still succeed.
+    Transient(String),
+    /// The write was refused: it contradicts what is already stored (an
+    /// observation id naming different immutable evidence, a sealed
+    /// coordinate it does not match), or the store rejected it outright.
+    /// Repeating it can never succeed.
+    Refused(String),
+}
+
+impl ObservationWriteError {
+    pub(crate) fn from_store(context: &str, error: crate::storage::DbError) -> Self {
+        let message = format!("{context}: {error}");
+        if error.is_transient() {
+            Self::Transient(message)
+        } else {
+            Self::Refused(message)
+        }
+    }
+}
+
+impl From<crate::storage::DbError> for ObservationWriteError {
+    fn from(error: crate::storage::DbError) -> Self {
+        Self::from_store("check store", error)
+    }
+}
+
+impl std::fmt::Display for ObservationWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(message) | Self::Refused(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<ObservationWriteError> for String {
+    fn from(error: ObservationWriteError) -> Self {
+        error.to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3255,9 +3331,9 @@ async fn attach_manual_check_observation_conn(
     tree_hash: &str,
     input_hash: &str,
     disposition: &str,
-) -> DbResult<()> {
+) -> DbResult<HandleAttachment> {
     let Some(handle) = handle else {
-        return Ok(());
+        return Ok(HandleAttachment::NoHandle);
     };
     let changed = conn
         .execute(
@@ -3279,20 +3355,49 @@ async fn attach_manual_check_observation_conn(
             ],
         )
         .await?;
-    if changed != 1 {
-        // A replay can reach a handle whose response was already persisted.
-        // Accept only the exact association; never rewrite a settled answer.
-        let mut existing = conn.query(
-            "SELECT 1 FROM check_requests WHERE project_id=?1 AND id=?2 AND observation_id=?3 AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6",
-            params![project_id, handle, observation_id, commit_sha, tree_hash, input_hash],
-        ).await?;
-        if existing.next().await?.is_none() {
-            return Err(crate::storage::DbError::internal(format!(
-                "persist manual check source for {handle}: handle or project-owned observation is missing, or already settled"
-            )));
-        }
+    if changed == 1 {
+        return Ok(HandleAttachment::Attached);
     }
-    Ok(())
+    // A replay can reach a handle whose response was already persisted.
+    // Accept only the exact association; never rewrite a settled answer.
+    let mut existing = conn.query(
+        "SELECT 1 FROM check_requests WHERE project_id=?1 AND id=?2 AND observation_id=?3 AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6",
+        params![project_id, handle, observation_id, commit_sha, tree_hash, input_hash],
+    ).await?;
+    if existing.next().await?.is_some() {
+        return Ok(HandleAttachment::AlreadyAttached);
+    }
+    drop(existing);
+    let mut source = conn
+        .query(
+            "SELECT 1 FROM check_result_observations WHERE project_id=?1 AND id=?2",
+            params![project_id, observation_id],
+        )
+        .await?;
+    if source.next().await?.is_none() {
+        return Err(crate::storage::DbError::internal(format!(
+            "persist manual check source for {handle}: observation {observation_id} is not in project {project_id}"
+        )));
+    }
+    drop(source);
+    let mut current = conn
+        .query(
+            "SELECT observation_id FROM check_requests WHERE project_id=?1 AND id=?2",
+            params![project_id, handle],
+        )
+        .await?;
+    let reason = match current.next().await? {
+        None => "no check request has this handle in the project; it was retired or never filed"
+            .to_string(),
+        Some(row) => match row.opt_text(0)? {
+            Some(other) => format!("the request is already answered by observation {other}"),
+            None => "the request is already settled at a different coordinate".to_string(),
+        },
+    };
+    Ok(HandleAttachment::Unavailable {
+        handle: handle.to_string(),
+        reason,
+    })
 }
 
 /// Attach a coalesced request once the publisher names its canonical source.
@@ -3308,7 +3413,7 @@ pub(crate) async fn attach_manual_check_observation(
     tree_hash: &str,
     input_hash: &str,
     disposition: &str,
-) -> Result<(), String> {
+) -> Result<HandleAttachment, ObservationWriteError> {
     let values = (
         project_id.to_string(),
         handle.to_string(),
@@ -3335,7 +3440,12 @@ pub(crate) async fn attach_manual_check_observation(
         })
     })
     .await
-    .map_err(|error| format!("persist manual check source for {handle}: {error}"))
+    .map_err(|error| {
+        ObservationWriteError::from_store(
+            &format!("persist manual check source for {handle}"),
+            error,
+        )
+    })
 }
 
 /// Preserve only the facts the manual verdict classifier reads. Deserializing a
@@ -3422,13 +3532,14 @@ fn compact_result(
 pub(crate) fn record_cached_check_observation(
     db: Arc<LocalDb>,
     observation: CachedCheckObservationWrite,
-) -> Result<(), String> {
-    run_checkpoint_cache_db(async move {
-        db.write(|conn| {
-            let observation = observation.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO check_result_commit_aliases (
+) -> Result<HandleAttachment, ObservationWriteError> {
+    let attachment = run_checkpoint_cache_db(async move {
+        Ok(db
+            .write(|conn| {
+                let observation = observation.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "INSERT INTO check_result_commit_aliases (
                         project_id, commit_sha, check_name, environment_fingerprint,
                         result_schema_version, source_observation_id, tree_hash, input_hash,
                         disposition, evaluated_at, defined_by_commit_sha
@@ -3440,39 +3551,44 @@ pub(crate) fn record_cached_check_observation(
                             AND input_hash=?8 AND reusable=1)
                      ON CONFLICT(project_id, commit_sha, check_name, environment_fingerprint,
                                  result_schema_version) DO NOTHING",
-                    params![
-                        observation.project_id.as_str(),
-                        observation.commit_sha.as_str(),
-                        observation.check_name.as_str(),
-                        observation.environment_fingerprint.as_str(),
-                        observation.result_schema_version,
-                        observation.source_observation_id.as_str(),
-                        observation.tree_hash.as_str(),
-                        observation.input_hash.as_str(),
-                        observation.evaluated_at,
-                        observation.defined_by_commit_sha.as_str()
-                    ],
-                )
-                .await?;
-                attach_manual_check_observation_conn(
-                    conn,
-                    &observation.project_id,
-                    observation.manual_handle.as_deref(),
-                    &observation.source_observation_id,
-                    &observation.commit_sha,
-                    &observation.tree_hash,
-                    &observation.input_hash,
-                    "cached",
-                )
-                .await?;
-                Ok(())
+                        params![
+                            observation.project_id.as_str(),
+                            observation.commit_sha.as_str(),
+                            observation.check_name.as_str(),
+                            observation.environment_fingerprint.as_str(),
+                            observation.result_schema_version,
+                            observation.source_observation_id.as_str(),
+                            observation.tree_hash.as_str(),
+                            observation.input_hash.as_str(),
+                            observation.evaluated_at,
+                            observation.defined_by_commit_sha.as_str()
+                        ],
+                    )
+                    .await?;
+                    attach_manual_check_observation_conn(
+                        conn,
+                        &observation.project_id,
+                        observation.manual_handle.as_deref(),
+                        &observation.source_observation_id,
+                        &observation.commit_sha,
+                        &observation.tree_hash,
+                        &observation.input_hash,
+                        "cached",
+                    )
+                    .await
+                })
             })
-        })
-        .await
-        .map_err(|e| format!("Failed to record cached check observation: {e}"))
-    })?;
+            .await
+            .map_err(|error| {
+                ObservationWriteError::from_store(
+                    "Failed to record cached check observation",
+                    error,
+                )
+            }))
+    })
+    .map_err(ObservationWriteError::Transient)??;
     crate::execution::gates::sweep::notify_gate_evidence_changed();
-    Ok(())
+    Ok(attachment)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7210,8 +7326,11 @@ pub(crate) mod tests {
         assert!(compact_verdict_result(Some("{broken")).is_none());
     }
 
+    /// A handle that can take the observation is attached in the recording's
+    /// own transaction. One that cannot (another project's, or one retention
+    /// already deleted) leaves the evidence recorded and the handle untouched.
     #[tokio::test]
-    async fn manual_fresh_handle_attachment_is_atomic_with_the_ledger() {
+    async fn manual_fresh_handle_attaches_with_the_ledger_or_records_unattached() {
         let db = cache_db().await;
         db.execute_script(
             "INSERT INTO check_requests(id,project_id,accepted_at_ms,suite,consumer,requester_ref,priority,state,state_since_ms,updated_ms)
@@ -7221,7 +7340,15 @@ pub(crate) mod tests {
         .unwrap();
         let mut write = observation("manual-source", "commit-manual", "env-a");
         write.manual_handle = Some("fresh-handle".into());
-        record_fresh_check_observation(db.clone(), write).unwrap();
+        assert_eq!(
+            record_fresh_check_observation(db.clone(), write.clone()).unwrap(),
+            HandleAttachment::Attached
+        );
+        assert_eq!(
+            record_fresh_check_observation(db.clone(), write).unwrap(),
+            HandleAttachment::Attached,
+            "re-recording against the open handle it already cites is idempotent"
+        );
         let attached = db
             .query_one(
                 "SELECT observation_id,commit_sha,disposition,outcome_json
@@ -7240,20 +7367,40 @@ pub(crate) mod tests {
                 None
             )
         );
-        let mut refused = observation("must-rollback", "commit-refused", "env-a");
-        refused.manual_handle = Some("foreign-handle".into());
-        record_fresh_check_observation(db.clone(), refused).unwrap_err();
-        let count = db
-            .query_one(
-                "SELECT COUNT(*) FROM check_result_observations WHERE id='must-rollback'",
+        for (id, handle) in [
+            ("foreign-handled", "foreign-handle"),
+            ("retired-handled", "retired-handle"),
+        ] {
+            let mut unattached = observation(id, "commit-unattached", "env-a");
+            unattached.manual_handle = Some(handle.into());
+            let recorded = record_fresh_check_observation(db.clone(), unattached).unwrap();
+            assert!(
+                matches!(&recorded, HandleAttachment::Unavailable { handle: named, .. } if named == handle),
+                "{recorded:?}"
+            );
+            assert_eq!(
+                db.query_one(
+                    "SELECT COUNT(*) FROM check_result_observations WHERE id=?1",
+                    (id.to_string(),),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap(),
+                1,
+                "the evidence commits without the handle"
+            );
+        }
+        assert_eq!(
+            db.query_one(
+                "SELECT COUNT(*) FROM check_requests
+                  WHERE id IN ('foreign-handle','retired-handle') AND observation_id IS NOT NULL",
                 (),
                 |row| row.i64(0),
             )
             .await
-            .unwrap();
-        assert_eq!(
-            count, 0,
-            "a durable verdict cannot commit without its handle association"
+            .unwrap(),
+            0,
+            "no handle is created or rewritten"
         );
     }
 
@@ -7275,7 +7422,7 @@ pub(crate) mod tests {
             ("project-a", "commit-1", "wrong-tree", "input-rust"),
             ("project-a", "commit-1", "tree-commit-1", "wrong-input"),
         ] {
-            assert!(attach_manual_check_observation(
+            let attached = attach_manual_check_observation(
                 &db,
                 project,
                 "shutdown-handle",
@@ -7285,8 +7432,15 @@ pub(crate) mod tests {
                 input,
                 "fresh",
             )
-            .await
-            .is_err());
+            .await;
+            if project == "project-b" {
+                assert!(attached.is_err(), "the source is not that project's");
+            } else {
+                assert!(
+                    matches!(attached, Ok(HandleAttachment::Unavailable { .. })),
+                    "{attached:?}"
+                );
+            }
         }
         assert_eq!(
             db.query_one(
@@ -7351,18 +7505,21 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        attach_manual_check_observation(
-            &db,
-            "project-a",
-            "settled-handle",
-            "settled-source",
-            "commit-1",
-            "tree-commit-1",
-            "input-rust",
-            "fresh",
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            attach_manual_check_observation(
+                &db,
+                "project-a",
+                "settled-handle",
+                "settled-source",
+                "commit-1",
+                "tree-commit-1",
+                "input-rust",
+                "fresh",
+            )
+            .await
+            .unwrap(),
+            HandleAttachment::AlreadyAttached
+        );
         for (project, source, commit, tree, input) in [
             (
                 "project-a",
@@ -7400,7 +7557,7 @@ pub(crate) mod tests {
                 "input-rust",
             ),
         ] {
-            assert!(attach_manual_check_observation(
+            let attached = attach_manual_check_observation(
                 &db,
                 project,
                 "settled-handle",
@@ -7410,8 +7567,15 @@ pub(crate) mod tests {
                 input,
                 "fresh",
             )
-            .await
-            .is_err());
+            .await;
+            if project == "project-b" {
+                assert!(attached.is_err(), "the source is not that project's");
+            } else {
+                assert!(
+                    matches!(attached, Ok(HandleAttachment::Unavailable { .. })),
+                    "a settled answer is never rewritten: {attached:?}"
+                );
+            }
         }
         let saved = db
             .query_one(

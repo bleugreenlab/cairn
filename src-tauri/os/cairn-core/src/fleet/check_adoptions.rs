@@ -1,11 +1,13 @@
 //! Runner-local ownership of remote configured checks across a runner restart.
 //! A terminal durable decision precedes cancellation or acknowledgement.
 use super::*;
+use crate::execution::cache::ObservationWriteError;
 use crate::storage::{check_lane_adoptions as store, LocalDb};
 
 /// How long a retained remote check result waits before retrying a durable
-/// write the store refused. The result stays held (no acknowledgement, no
-/// cancellation) until the same write commits. Test builds keep the interval
+/// write the store did not commit for a transient reason. The result stays
+/// held (no acknowledgement, no cancellation) until the same write commits; a
+/// write refused outright settles the claim `lost` instead. Test builds keep the interval
 /// short so a recovered store is observed promptly rather than waited out.
 #[cfg(not(test))]
 pub(crate) const RETAINED_RESULT_RETRY: Duration = Duration::from_secs(5);
@@ -84,7 +86,10 @@ impl CheckConsumerGuard {
         self.settled.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn deliver(&self, observation_id: &str) -> Result<(), String> {
+    pub(crate) async fn deliver(
+        &self,
+        observation_id: &str,
+    ) -> Result<(), crate::execution::cache::ObservationWriteError> {
         self.fleet
             .deliver_check_consumer(
                 &self.identity.physical,
@@ -1097,7 +1102,7 @@ impl Fleet {
         identity: &RequestIdentity,
         check_name: &str,
         observation_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ObservationWriteError> {
         let (gate, db) = {
             let state = self.check_adoptions.lock().unwrap();
             (state.mutation.clone(), state.db.clone())
@@ -1106,34 +1111,25 @@ impl Fleet {
             return Ok(());
         };
         let _mutation = gate.lock().await;
-        let Some(claim) = store::lookup(&db, &identity.0, &identity.1)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
+        let Some(claim) = store::lookup(&db, &identity.0, &identity.1).await? else {
             return Ok(());
         };
         if !claim.check_names.iter().any(|name| name == check_name) {
-            return Err(format!(
+            return Err(ObservationWriteError::Refused(format!(
                 "check {check_name} is not in remote grant {}",
                 identity.0
-            ));
+            )));
         }
-        let consumers = store::waiters(&db, &identity.0, &identity.1)
-            .await
-            .map_err(|e| e.to_string())?;
+        let consumers = store::waiters(&db, &identity.0, &identity.1).await?;
         for waiter in consumers
             .iter()
             .filter(|waiter| waiter.check_name == check_name)
         {
             if waiter.state == "cancelled" {
-                store::record_cancelled_waiter_observation(&db, waiter, observation_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                store::record_cancelled_waiter_observation(&db, waiter, observation_id).await?;
                 continue;
             }
-            store::transition_waiter(&db, waiter, "recorded", None, Some(observation_id))
-                .await
-                .map_err(|e| e.to_string())?;
+            store::transition_waiter(&db, waiter, "recorded", None, Some(observation_id)).await?;
         }
         self.maybe_finish_check_locked(&db, &claim).await
     }
@@ -1145,14 +1141,13 @@ impl Fleet {
         consumer: &str,
         consumer_ref: &str,
         observation_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ObservationWriteError> {
         let db = self.check_adoptions.lock().unwrap().db.clone();
         let Some(db) = db else {
             return Ok(());
         };
         let Some(waiter) = store::waiters(&db, &identity.0, &identity.1)
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .into_iter()
             .find(|waiter| {
                 waiter.check_name == check_name
@@ -1161,16 +1156,15 @@ impl Fleet {
             })
         else {
             if store::lookup(&db, &identity.0, &identity.1)
-                .await
-                .map_err(|error| error.to_string())?
+                .await?
                 .is_none()
             {
                 return Ok(());
             }
-            return Err(format!(
+            return Err(ObservationWriteError::Refused(format!(
                 "no durable {consumer} consumer {consumer_ref} for {check_name} on request {}",
                 identity.0
-            ));
+            )));
         };
         self.deliver_check_waiter(&waiter, observation_id).await
     }
@@ -1179,31 +1173,31 @@ impl Fleet {
         &self,
         waiter: &store::Waiter,
         observation_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ObservationWriteError> {
         let (gate, db) = {
             let state = self.check_adoptions.lock().unwrap();
             (state.mutation.clone(), state.db.clone())
         };
-        let db = db.ok_or_else(|| "check adoption store is not attached".to_string())?;
+        let db = db.ok_or_else(|| {
+            ObservationWriteError::Transient("check adoption store is not attached".to_string())
+        })?;
         let _mutation = gate.lock().await;
         let current = store::waiters(&db, &waiter.request_id, &waiter.attempt_id)
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             .into_iter()
             .find(|candidate| same_waiter(candidate, waiter))
-            .ok_or_else(|| "check consumer no longer exists".to_string())?;
+            .ok_or_else(|| {
+                ObservationWriteError::Refused("check consumer no longer exists".to_string())
+            })?;
         if current.observation_id.as_deref() != Some(observation_id)
             || !matches!(current.state.as_str(), "recorded" | "delivered")
         {
-            return Err("check consumer must have a committed observation before delivery".into());
+            return Err(ObservationWriteError::Refused(
+                "check consumer must have a committed observation before delivery".into(),
+            ));
         }
-        store::transition_waiter(&db, waiter, "delivered", None, Some(observation_id))
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(claim) = store::lookup(&db, &waiter.request_id, &waiter.attempt_id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        store::transition_waiter(&db, waiter, "delivered", None, Some(observation_id)).await?;
+        if let Some(claim) = store::lookup(&db, &waiter.request_id, &waiter.attempt_id).await? {
             self.maybe_finish_check_locked(&db, &claim).await?;
         }
         Ok(())
@@ -1213,10 +1207,8 @@ impl Fleet {
         &self,
         db: &LocalDb,
         claim: &store::Claim,
-    ) -> Result<(), String> {
-        let consumers = store::waiters(db, &claim.request_id, &claim.attempt_id)
-            .await
-            .map_err(|e| e.to_string())?;
+    ) -> Result<(), ObservationWriteError> {
+        let consumers = store::waiters(db, &claim.request_id, &claim.attempt_id).await?;
         let complete = claim.check_names.iter().all(|name| {
             consumers
                 .iter()
@@ -1248,8 +1240,7 @@ impl Fleet {
                     "cancelled",
                     "physical check completed but no live consumer remained to record it",
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
                 self.authorize_check_release(&key);
                 self.cancel_adopted(&key.0, &key.1, &claim.executor_id);
             }
@@ -1265,8 +1256,7 @@ impl Fleet {
             observation,
             None,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let key = (claim.request_id.clone(), claim.attempt_id.clone());
         self.finish_check_claim(&key);
         let delivered = {

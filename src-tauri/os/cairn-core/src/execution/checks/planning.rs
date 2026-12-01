@@ -1725,6 +1725,16 @@ pub(super) async fn submit_single_planned_check_batch(
     })
 }
 
+/// A recorded observation whose request handle could not take it stays
+/// recorded, unattached. Say so once, naming both.
+fn warn_unattached(observation_id: &str, attachment: &crate::execution::cache::HandleAttachment) {
+    if let crate::execution::cache::HandleAttachment::Unavailable { handle, reason } = attachment {
+        log::warn!(
+            "check observation {observation_id} is recorded without its request handle {handle}: {reason}"
+        );
+    }
+}
+
 pub(super) async fn lose_check_claim(
     orch: &Orchestrator,
     identity: &(String, String),
@@ -2075,8 +2085,13 @@ pub(crate) async fn run_planned_checks_selected<F, Fut, N, E>(
     effective_env: &[(String, String)],
     retry: bool,
     selected_indices: Option<&[usize]>,
-    record_observation: &(dyn Fn(Arc<LocalDb>, FreshCheckObservationWrite) -> Result<(), String>
-          + Send
+    record_observation: &(dyn Fn(
+        Arc<LocalDb>,
+        FreshCheckObservationWrite,
+    ) -> Result<
+        crate::execution::cache::HandleAttachment,
+        crate::execution::cache::ObservationWriteError,
+    > + Send
           + Sync),
     execute: F,
     notify: N,
@@ -2564,24 +2579,32 @@ where
                             pending_publication = Some((guard, publication_id));
                         }
                         Some(crate::fleet::PublicationRole::Published(recorded)) => {
-                            let attachment_error =
-                                match (producer.request_id.as_deref(), recorded.as_ref()) {
-                                    (Some(handle), Some(source)) => {
-                                        crate::execution::cache::attach_manual_check_observation(
-                                            db,
-                                            project_id,
-                                            handle,
-                                            &source.id,
-                                            commit.evaluated,
-                                            tree_hash,
-                                            input_hash,
-                                            "fresh",
-                                        )
-                                        .await
-                                        .err()
+                            let attachment_error = match (
+                                producer.request_id.as_deref(),
+                                recorded.as_ref(),
+                            ) {
+                                (Some(handle), Some(source)) => {
+                                    match crate::execution::cache::attach_manual_check_observation(
+                                        db,
+                                        project_id,
+                                        handle,
+                                        &source.id,
+                                        commit.evaluated,
+                                        tree_hash,
+                                        input_hash,
+                                        "fresh",
+                                    )
+                                    .await
+                                    {
+                                        Ok(attachment) => {
+                                            warn_unattached(&source.id, &attachment);
+                                            None
+                                        }
+                                        Err(error) => Some(error.to_string()),
                                     }
-                                    _ => None,
-                                };
+                                }
+                                _ => None,
+                            };
                             let entry = get_check_result(
                                 db.clone(),
                                 project_id,
@@ -2794,7 +2817,7 @@ where
                                     environment_fingerprint: row.text(3)?, executor_id: row.opt_text(4)?,
                                     reusable: row.i64(5)? != 0,
                                 }),
-                            ).await.map_err(|error| error.to_string()),
+                            ).await.map_err(|error| crate::execution::cache::ObservationWriteError::from_store("read the stored observation", error)),
                             None => Ok(None),
                         };
                             let identity = crate::execution::cache::RecordedCheckObservation {
@@ -2810,24 +2833,36 @@ where
                             };
                             let attempt = match existing {
                                 Ok(Some(existing)) => Ok(existing),
-                                Ok(None) => match record_observation(db.clone(), observation.clone()) {
-                                    Ok(()) => cairn_db::storage::address_numbers::number_of(
-                                        db,
-                                        cairn_db::storage::address_numbers::Numbered::CheckObservation,
-                                        None,
-                                        &observation.id,
-                                    )
-                                    .await
-                                    .map(|number| crate::execution::cache::RecordedCheckObservation {
-                                        number: number.unwrap_or_default(),
-                                        ..identity
-                                    }),
-                                    Err(error) => Err(error),
-                                },
+                                Ok(None) => {
+                                    match record_observation(db.clone(), observation.clone()) {
+                                        Ok(attachment) => {
+                                            warn_unattached(&observation.id, &attachment);
+                                            cairn_db::storage::address_numbers::number_of(
+                                            db,
+                                            cairn_db::storage::address_numbers::Numbered::CheckObservation,
+                                            None,
+                                            &observation.id,
+                                        )
+                                        .await
+                                        .map(|number| crate::execution::cache::RecordedCheckObservation {
+                                            number: number.unwrap_or_default(),
+                                            ..identity
+                                        })
+                                        .map_err(crate::execution::cache::ObservationWriteError::Transient)
+                                        }
+                                        Err(error) => Err(error),
+                                    }
+                                }
                                 Err(error) => Err(error),
                             };
-                            if let Err(error) = &attempt {
-                                if retry_recording {
+                            // Only a store that did not commit keeps the result
+                            // retained for the same write. A refusal is evidence:
+                            // the claim settles `lost` naming it, so its result
+                            // is released and every consumer sees no verdict.
+                            match &attempt {
+                                Err(crate::execution::cache::ObservationWriteError::Transient(
+                                    error,
+                                )) if retry_recording => {
                                     log::error!("remote check observation {} could not commit: {error}; retaining its result and retrying the same immutable write", observation.id);
                                     #[cfg(test)]
                                     adoption_tests::notify_observation_retry(
@@ -2837,8 +2872,26 @@ where
                                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                                     continue;
                                 }
+                                Err(crate::execution::cache::ObservationWriteError::Refused(
+                                    error,
+                                )) => {
+                                    log::error!("check observation {} was refused: {error}; it is not recorded", observation.id);
+                                    if let (true, Some(orch), Some(request)) = (
+                                        retry_recording,
+                                        diagnostic_orch,
+                                        request_identity.as_ref(),
+                                    ) {
+                                        lose_check_claim(
+                                            orch,
+                                            request,
+                                            &format!("its observation {} was refused, so the result is not recorded: {error}", observation.id),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                _ => {}
                             }
-                            break attempt;
+                            break attempt.map_err(String::from);
                         };
                         let (recorded, not_recorded) = match recording {
                             Ok(identity) => {
@@ -2900,21 +2953,45 @@ where
                                 })?;
                             }
                             if let Some(handle) = producer.request_id.as_deref() {
-                                crate::execution::cache::attach_manual_check_observation(
+                                let attachment = crate::execution::cache::attach_manual_check_observation(
                                     db, project_id, handle, &source.id,
                                     commit.evaluated, tree_hash, input_hash, "fresh",
                                 ).await?;
+                                warn_unattached(&source.id, &attachment);
                             }
-                            Ok::<_, String>(())
+                            Ok::<_, crate::execution::cache::ObservationWriteError>(())
                         }.await;
                         match projected {
                             Ok(()) => break,
-                            Err(error) if retry_projection => {
+                            Err(crate::execution::cache::ObservationWriteError::Transient(
+                                error,
+                            )) if retry_projection => {
                                 log::error!("check observation {} is durable, but consumer projection failed: {error}; retaining the result and retrying", source.id);
+                                #[cfg(test)]
+                                adoption_tests::notify_observation_retry(&source.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                             }
                             Err(error) => {
-                                not_recorded = Some(error);
+                                if let (
+                                    crate::execution::cache::ObservationWriteError::Refused(reason),
+                                    true,
+                                    Some(orch),
+                                    Some(request),
+                                ) = (
+                                    &error,
+                                    retry_projection,
+                                    diagnostic_orch,
+                                    request_identity.as_ref(),
+                                ) {
+                                    log::error!("check observation {} is durable, but its consumer projection was refused: {reason}", source.id);
+                                    lose_check_claim(
+                                        orch,
+                                        request,
+                                        &format!("observation {} is recorded, but its consumer projection was refused: {reason}", source.id),
+                                    )
+                                    .await;
+                                }
+                                not_recorded = Some(error.to_string());
                                 break;
                             }
                         }
@@ -2954,16 +3031,28 @@ where
                                         .await?;
                                 }
                             }
-                            Ok::<(), String>(())
+                            Ok::<(), crate::execution::cache::ObservationWriteError>(())
                         }
                         .await;
                         match settlement {
                             Ok(()) => break,
-                            Err(error) => {
+                            Err(crate::execution::cache::ObservationWriteError::Transient(
+                                error,
+                            )) => {
                                 log::error!("check observation {} committed, but claim settlement failed: {error}; retaining the result and retrying without acknowledgement", recorded.id);
                                 #[cfg(test)]
                                 adoption_tests::notify_observation_retry(&recorded.id, &error);
                                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+                            }
+                            Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
+                                log::error!("check observation {} committed, but its claim settlement was refused: {error}", recorded.id);
+                                lose_check_claim(
+                                    orch,
+                                    request,
+                                    &format!("observation {} is recorded, but its claim settlement was refused: {error}", recorded.id),
+                                )
+                                .await;
+                                break;
                             }
                         }
                     }

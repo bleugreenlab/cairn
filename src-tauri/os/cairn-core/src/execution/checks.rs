@@ -147,7 +147,8 @@ use manual::{
 };
 pub(crate) use manual::{
     classify_manual_check_revision, execute_adopted_check_item, execute_check_contract,
-    immutable_read_jj, recover_manual_check_result, resolve_check_contract_at_commit,
+    immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
+    recover_manual_check_result, resolve_check_contract_at_commit,
     run_manual_configured_check_with_progress, CheckContractSnapshot, CheckRunProducer,
     CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRevision,
     NO_VERDICT_SUPPRESSED,

@@ -255,28 +255,6 @@ pub(crate) async fn insert_waiter(db: &LocalDb, waiter: &Waiter) -> DbResult<()>
     .await
 }
 
-/// Transfer an upgrade-era job-owned waiter to a request-owned waiter without
-/// a commit at which no durable consumer owns the retained execution.
-pub(crate) async fn transfer_legacy_write_waiter(
-    db: &LocalDb,
-    waiter: &Waiter,
-    legacy_ref: &str,
-) -> DbResult<()> {
-    let waiter = waiter.clone();
-    let legacy_ref = legacy_ref.to_string();
-    db.write(move |conn| {
-        let waiter=waiter.clone();
-        let legacy_ref=legacy_ref.clone();
-        Box::pin(async move {
-            insert_waiter_on(conn,&waiter).await?;
-            conn.execute("UPDATE check_lane_adoption_waiters SET state=CASE WHEN state='recorded' THEN 'recorded_undelivered' ELSE 'cancelled' END,evidence=?6,updated_ms=?7 WHERE request_id=?1 AND attempt_id=?2 AND check_name=?3 AND consumer='write' AND consumer_ref=?4 AND consumer_ref<>?5 AND state IN ('running','awaiting_adoption','joined','recorded')",
-                params![waiter.request_id,waiter.attempt_id,waiter.check_name,legacy_ref,waiter.consumer_ref,
-                    "legacy write consumer transferred to its durable check request",waiter.updated_ms]).await?;
-            Ok(())
-        })
-    }).await
-}
-
 async fn insert_waiter_on(conn: &super::TrackedConnection, waiter: &Waiter) -> DbResult<()> {
     let mut rows = conn
         .query(

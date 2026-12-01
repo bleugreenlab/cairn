@@ -182,7 +182,7 @@ pub async fn id_for_number(
 /// Drawn here, the counter is held for two statements. A transaction that fails
 /// after drawing leaves a gap, which numbering already allows: a counter never
 /// moves back.
-pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> Result<u64, String> {
+pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> super::DbResult<u64> {
     let counter = kind.counter_kind();
     let scope_value = scope.to_string();
     let last = db
@@ -218,9 +218,9 @@ pub async fn reserve(db: &LocalDb, kind: Numbered, scope: &str) -> Result<u64, S
                 row.i64(0)
             })
         })
-        .await
-        .map_err(|error| format!("draw a {} number in {scope:?}: {error}", kind.noun()))?;
-    u64::try_from(last).map_err(|error| format!("{} counter {last}: {error}", kind.noun()))
+        .await?;
+    u64::try_from(last)
+        .map_err(|error| super::DbError::Row(format!("{} counter {last}: {error}", kind.noun())))
 }
 
 /// The number a stored row took, or `None` when no row has that id (in
