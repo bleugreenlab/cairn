@@ -315,6 +315,8 @@ impl CairnResource {
             Self::InferenceTemplate { id } => workspace("Inference template", Some(id)),
             Self::InferenceGenerations => "Inference generations".to_string(),
             Self::InferenceGeneration { id } => workspace("Inference generation", Some(id)),
+            Self::InferenceRuns => "Inference runs".to_string(),
+            Self::InferenceRun { id } => format!("Inference run {id}"),
             Self::Bug => "Bug".to_string(),
             Self::Rebuilds => "Rebuild ledger".to_string(),
             Self::Rebuild { id } => workspace("Rebuild", Some(id)),

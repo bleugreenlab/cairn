@@ -2378,6 +2378,12 @@ async fn render_resource_body(
         CairnResource::InferenceGeneration { id } => {
             crate::resources::inference_generate::render_generation(orch, &id, &params).await
         }
+        CairnResource::InferenceRuns => {
+            crate::resources::inference_run::render_runs(orch, &params).await
+        }
+        CairnResource::InferenceRun { id } => {
+            crate::resources::inference_run::render_run(orch, id, &params).await
+        }
         // The cairn-models facet. Each page renders the facet interface's answer,
         // which the orchestrator composes from what Settings → Providers reads.
         CairnResource::Models => match reject_query_params("cairn://models", &params) {

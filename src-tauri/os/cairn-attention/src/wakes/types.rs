@@ -32,6 +32,10 @@ pub const SOURCE_KIND_ISSUE_MESSAGE: &str = "issue_message";
 /// `source_ref` is the batch's request id; its content is Cairn's own sentence
 /// about the result, never anyone's message.
 pub const SOURCE_KIND_RUN_BATCH: &str = "run_batch";
+/// A verification of a profile generation's draft settled, reported to the
+/// generation's bound agent. The row's `source_ref` is the verification id;
+/// its content is Cairn's own account of the result, never anyone's message.
+pub const SOURCE_KIND_INFERENCE_VERIFICATION: &str = "inference_verification";
 pub const FACT_KIND_MESSAGE: &str = "message";
 pub const FACT_KIND_TERMINAL_EXIT: &str = "terminal_exit";
 pub const FACT_KIND_TERMINAL_OUTPUT: &str = "terminal_output";

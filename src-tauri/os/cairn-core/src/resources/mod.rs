@@ -26,6 +26,8 @@ mod headlines;
 pub mod home;
 mod inference;
 mod inference_generate;
+mod inference_run;
+pub(crate) use inference_run::stage_said as inference_run_stage_said;
 mod issue;
 mod labels;
 pub(crate) mod library_listing;

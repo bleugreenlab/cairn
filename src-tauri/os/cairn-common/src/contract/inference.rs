@@ -199,7 +199,7 @@ const INFERENCE_IMPORT: KeySpec = KeySpec::new(
 const INFERENCE_GENERATED: KeySpec = KeySpec::new(
     "generated",
     KeyType::Object,
-    "{profile, sources?[{url, title}], answers?[{question, answer}], startingTemplate?}: a profile generation's draft, written only by that generation's bound ordinary agent; a digest-pinned container or hash-pinned native profile of its model, its origin stamped from the writer",
+    "{profile, sources?[{url, title}], answers?[{question, answer}], startingTemplate?, rationale?}: a profile generation's draft, written only by that generation's bound ordinary agent; a digest-pinned container or hash-pinned native profile of its model, its origin stamped from the writer. rationale is the agent's one line (at most 300 characters) on why this draft, which its approval shows as the agent's words",
 );
 
 const INFERENCE_VERIFY: KeySpec = KeySpec::new(
@@ -451,6 +451,52 @@ pub(crate) const INFERENCE_GENERATION_CONTRACT: ResourceContract = ResourceContr
         label: "end the generation with its outcome, or raise and then record the operator's approval of its draft (its own agent only)",
         example: r#"write({changes:[{target:"cairn://inference/generations/ID",mode:"patch",payload:{outcome:{outcome:"cannotRun",why:"..."}}}]})"#,
     }],
+};
+
+const RUN_MODEL: KeySpec = KeySpec::new(
+    "model",
+    KeyType::Str,
+    "a registered model's real name, as cairn://inference/models lists it",
+);
+
+const RUN_POOL: KeySpec = KeySpec::new(
+    "pool",
+    KeyType::Str,
+    "a detected pool's key, or its machines joined with + in any order",
+);
+
+const RUN_PROJECT: KeySpec = KeySpec::new(
+    "project",
+    KeyType::Str,
+    "the project a generation is filed in when the run has to generate a profile; the calling agent's own project when absent, and refused when neither names one",
+);
+
+pub(crate) const INFERENCE_RUNS_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::InferenceRuns,
+    uri_template: "cairn://inference/runs",
+    name: "Inference runs",
+    description: "Every run of a model on a pool, newest first, with its stage: choosing, question, approval, downloading {bytes, total} (unknown until the executor reports fetch progress), loading, checking, ready, or failed with its reason, and links to its generation, agent, question or approval, verification, deployment and request. Append {model, pool} to run one: a current verified profile that fits the pool is an ordinary load request (its ordinary deployment written first if it has none there); otherwise a profile generation starts and what its verification passes stays loaded under the model's real name. A repeated run of the same model and pool returns the unfinished one. Settings > Inference starts the same run.",
+    read_projections: &[FORMAT_JSON],
+    related: INFERENCE_BACK,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Append,
+        required: &[RUN_MODEL, RUN_POOL],
+        optional: &[RUN_PROJECT],
+        label: "run a model on a pool: load it, generating and verifying a profile first when none fits",
+        example: r#"write({changes:[{target:"cairn://inference/runs",mode:"append",payload:{model:"Qwen/Qwen3-Embedding-4B",pool:"halo"}}]})"#,
+    }],
+};
+
+pub(crate) const INFERENCE_RUN_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::InferenceRun,
+    uri_template: "cairn://inference/runs/{id}",
+    name: "Inference run",
+    description: "One run of a model on a pool: its stage, read from the generation, approval, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed.",
+    read_projections: &[FORMAT_JSON],
+    related: INFERENCE_BACK,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
 };
 
 pub(crate) const INFERENCE_DEPLOYMENTS_CONTRACT: ResourceContract = ResourceContract {

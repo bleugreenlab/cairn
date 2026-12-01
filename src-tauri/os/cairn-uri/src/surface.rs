@@ -273,6 +273,8 @@ impl CairnResource {
             | Self::InferenceTemplate { .. }
             | Self::InferenceGenerations
             | Self::InferenceGeneration { .. }
+            | Self::InferenceRuns
+            | Self::InferenceRun { .. }
             | Self::Reporters
             | Self::Reporter { .. }
             | Self::Bug

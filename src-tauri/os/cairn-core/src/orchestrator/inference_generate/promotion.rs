@@ -979,6 +979,9 @@ requirements: {{machines: 1}}
             prefill_tps: None,
             embed_tps: None,
             engine_version: None,
+            generation_id: None,
+            run_id: None,
+            created_deployment: false,
         }
     }
 

@@ -218,6 +218,10 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["inference", "generations", id] => Some(CairnResource::InferenceGeneration {
             id: (*id).to_string(),
         }),
+        ["inference", "runs"] => Some(CairnResource::InferenceRuns),
+        ["inference", "runs", id] => Some(CairnResource::InferenceRun {
+            id: id.parse::<i64>().ok().filter(|id| *id > 0)?,
+        }),
         ["models", "sessions"] => Some(CairnResource::ModelsSessions),
         ["models", "sessions", id] => Some(CairnResource::ModelsSession {
             id: (*id).to_string(),

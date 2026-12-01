@@ -35,6 +35,7 @@ use cairn_db::turso::params;
 use cairn_inference::{InferenceProfileId, Inventory, OperatorAnswer};
 use serde_json::Value;
 
+use super::summary::ApprovalSummary;
 use super::{get_generation, runnable_surface, select_generations, surface_digest, GenerationRow};
 use crate::channels::ledger::{self, AskResolution};
 use crate::mcp::handlers::permission::{answerer_label, is_operator_transport, WithdrawalCause};
@@ -60,6 +61,9 @@ pub struct Draft {
     pub revision: i64,
     pub surface: Value,
     pub digest: String,
+    /// What the approval shows beside the surface, snapshotted for this
+    /// revision; explanation only, never part of what is approved.
+    pub summary: Option<ApprovalSummary>,
 }
 
 /// The draft `generation` would have approved, from the inventory as it
@@ -85,17 +89,35 @@ pub fn current_draft(generation: &GenerationRow, inventory: &Inventory) -> Resul
         revision: generation.draft_revision,
         surface,
         digest,
+        summary: None,
     })
 }
 
-/// The one approval question for `draft`: its full runnable surface and
-/// sha256, Approve or Reject, neither recommended.
+/// [`current_draft`] with the summary its approval shows, snapshotted for
+/// its revision the first time it is asked for.
+pub(crate) async fn approval_draft(
+    orch: &Orchestrator,
+    generation: &GenerationRow,
+) -> Result<Draft, String> {
+    let inventory = load_inventory(&orch.db.local).await?;
+    let mut draft = current_draft(generation, &inventory)?;
+    draft.summary = super::summary::snapshot(orch, generation, &inventory).await?;
+    Ok(draft)
+}
+
+/// The one approval question for `draft`: its summary, its full runnable
+/// surface and sha256, Approve or Reject, neither recommended.
 pub fn approval_question(generation: &GenerationRow, draft: &Draft) -> Question {
     let surface =
         serde_json::to_string_pretty(&draft.surface).unwrap_or_else(|_| draft.surface.to_string());
+    let summary = draft
+        .summary
+        .as_ref()
+        .map(|summary| format!("{}\n\n", super::summary::render(summary)))
+        .unwrap_or_default();
     Question {
         question: format!(
-            "Generation {id} asks to verify its draft profile {profile} (revision {revision}) of {model} on pool {pool}. Verifying runs exactly this runnable surface on the pool's machines.\n\nsha256 {digest}\n\n```json\n{surface}\n```\n\n{APPROVE} lets verification run this surface as it stands; any change to it needs approving again. {REJECT} keeps it off the machines.",
+            "Generation {id} asks to verify its draft profile {profile} (revision {revision}) of {model} on pool {pool}. Verifying runs exactly this runnable surface on the pool's machines.\n\n{summary}sha256 {digest}\n\n```json\n{surface}\n```\n\n{APPROVE} lets verification run this surface as it stands; any change to it needs approving again. {REJECT} keeps it off the machines.",
             id = generation.id,
             profile = draft.profile,
             revision = draft.revision,
@@ -288,7 +310,7 @@ pub(crate) async fn request_approval(
             generation.state
         ));
     }
-    let draft = current_draft(&generation, &load_inventory(&orch.db.local).await?)?;
+    let draft = approval_draft(orch, &generation).await?;
     let owning = crate::execution::routing::owning_db_for_job(&orch.db, &generation.job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -400,7 +422,7 @@ pub(crate) async fn approval_answered(orch: &Orchestrator, prompt_id: &str) {
         .filter(|generation| generation.attempts >= LAST_ATTEMPT)
     {
         let settled = async {
-            let draft = current_draft(&generation, &load_inventory(&orch.db.local).await?)?;
+            let draft = approval_draft(orch, &generation).await?;
             let owning = crate::execution::routing::owning_db_for_job(&orch.db, &generation.job_id)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1024,8 +1046,7 @@ requirements:
         assert_eq!(generation.approval_run_id.as_deref(), Some("r-gen"));
         let prompt = generation.approval_prompt_id.clone().unwrap();
 
-        let draft =
-            current_draft(&generation, &load_inventory(&orch.db.local).await.unwrap()).unwrap();
+        let draft = approval_draft(&orch, &generation).await.unwrap();
         let stored: Value = serde_json::from_str(
             &orch
                 .db
@@ -1348,8 +1369,7 @@ requirements:
 
         // The agent asks the operator itself, word for word, and they approve.
         let generation = row(&orch).await;
-        let draft =
-            current_draft(&generation, &load_inventory(&orch.db.local).await.unwrap()).unwrap();
+        let draft = approval_draft(&orch, &generation).await.unwrap();
         let own = ask_questions(
             &orch,
             &agent_request(),

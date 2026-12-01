@@ -367,6 +367,8 @@ impl CairnResource {
             | Self::InferenceTemplate { .. }
             | Self::InferenceGenerations
             | Self::InferenceGeneration { .. }
+            | Self::InferenceRuns
+            | Self::InferenceRun { .. }
             | Self::Bug
             | Self::Rebuilds
             | Self::Rebuild { .. }
@@ -595,6 +597,8 @@ impl CairnResource {
             | Self::InferenceTemplate { .. }
             | Self::InferenceGenerations
             | Self::InferenceGeneration { .. }
+            | Self::InferenceRuns
+            | Self::InferenceRun { .. }
             | Self::Bug
             | Self::Rebuilds
             | Self::Rebuild { .. }

@@ -22,6 +22,23 @@ pub enum SideChannelOrigin {
     RunBatch {
         request_id: String,
     },
+    /// Cairn reporting how a verification of a profile generation's draft
+    /// ended, to that generation's agent. Cairn's own account, rendered as it
+    /// stands: nobody sent it.
+    InferenceVerification {
+        verification: String,
+    },
+}
+
+impl SideChannelOrigin {
+    /// A result Cairn owes the job, which is reason enough to resume an idle
+    /// one: nothing else will carry it.
+    pub(crate) fn is_owed_result(&self) -> bool {
+        matches!(
+            self,
+            Self::RunBatch { .. } | Self::InferenceVerification { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +85,8 @@ impl SideChannelNotice {
                     self.child_uri, self.content
                 )
             }
-            SideChannelOrigin::RunBatch { .. } => self.content.clone(),
+            SideChannelOrigin::RunBatch { .. }
+            | SideChannelOrigin::InferenceVerification { .. } => self.content.clone(),
         }
     }
 
@@ -78,19 +96,21 @@ impl SideChannelNotice {
             SideChannelOrigin::IssueComment { .. } => "issue_comment",
             SideChannelOrigin::IssueMessage { .. } => "issue_message",
             SideChannelOrigin::RunBatch { .. } => "run_batch",
+            SideChannelOrigin::InferenceVerification { .. } => "inference_verification",
         }
     }
 }
 
-/// Whether a detached run batch's result is still waiting for its job, which
-/// is reason enough to resume an idle one.
-pub(crate) async fn pending_run_batch_notice_count(db: &LocalDb, job_id: &str) -> usize {
+/// How many results Cairn owes the job are still waiting for it (a detached
+/// run batch's, a draft verification's), which is reason enough to resume an
+/// idle one.
+pub(crate) async fn pending_owed_result_count(db: &LocalDb, job_id: &str) -> usize {
     peek_pending_side_channel_for_job_async(db, job_id)
         .await
         .map(|notices| {
             notices
                 .iter()
-                .filter(|notice| matches!(notice.origin, SideChannelOrigin::RunBatch { .. }))
+                .filter(|notice| notice.origin.is_owed_result())
                 .count()
         })
         .unwrap_or(0)
@@ -164,6 +184,12 @@ fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideCha
     {
         let request_id = source_ref.unwrap_or_default();
         (SideChannelOrigin::RunBatch { request_id }, rendered)
+    } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION {
+        let verification = source_ref.unwrap_or_default();
+        (
+            SideChannelOrigin::InferenceVerification { verification },
+            rendered,
+        )
     } else if wake.source_kind == "issue_comment" {
         let (source, content) = parse_issue_notice_content(
             rendered,
@@ -721,6 +747,46 @@ mod tests {
         assert_eq!(notice.channel_type(), "issue_message");
     }
 
+    /// A draft verification's result reaches its generation's agent as Cairn's
+    /// own account, rendered verbatim and never as anyone's message; it is
+    /// queued once however often settlement repeats, and it is a result the
+    /// job is owed, which wakes it when idle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_verification_result_is_queued_once_as_cairns_own_and_is_owed() {
+        let db = migrated_db().await;
+        seed_parent_job(&db, "job-a").await;
+        let content =
+            "Cairn: verification v1 of draft profile d on pool box failed: out of memory.";
+        use crate::orchestrator::inference_generate::settlement::queue;
+        assert!(queue(&db, "job-a", "v1", content).await.unwrap());
+        assert!(
+            queue(&db, "job-a", "v1", content).await.unwrap(),
+            "a repeat finds it still owed"
+        );
+        assert_eq!(pending_owed_result_count(&db, "job-a").await, 1);
+        let notice = peek_pending_side_channel_for_job_async(&db, "job-a")
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            notice.origin,
+            SideChannelOrigin::InferenceVerification {
+                verification: "v1".into()
+            }
+        );
+        assert_eq!(notice.render(), content);
+        assert_eq!(notice.channel_type(), "inference_verification");
+        let claimed = claim_pending_side_channel_for_job_async(&db, "job-a")
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(
+            !queue(&db, "job-a", "v1", content).await.unwrap(),
+            "once delivered, a replay neither queues it again nor owes a wake"
+        );
+        assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);
+    }
+
     /// A detached batch's result reaches its job as Cairn's own sentence,
     /// rendered verbatim: no side-channel prefix and no author, because nobody
     /// sent it (cairn/6098, cairn/3162).
@@ -760,13 +826,13 @@ mod tests {
 
         // Reported twice, queued once.
         queue().await.unwrap();
-        assert_eq!(pending_run_batch_notice_count(&db, "job-a").await, 1);
+        assert_eq!(pending_owed_result_count(&db, "job-a").await, 1);
         let claimed = claim_pending_side_channel_for_job_async(&db, "job-a")
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].render(), sentence);
-        assert_eq!(pending_run_batch_notice_count(&db, "job-a").await, 0);
+        assert_eq!(pending_owed_result_count(&db, "job-a").await, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

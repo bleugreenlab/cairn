@@ -651,6 +651,14 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "one row per generation that regenerates a profile in place, kept so its first accepted draft is checked against exactly what was captured",
     ),
     keep(
+        "inference_runs",
+        "one row per run of a model on a pool the operator asked for; each ends ready, failed or cancelled and is kept as the record of what was asked",
+    ),
+    keep(
+        "inference_draft_summaries",
+        "one row per draft revision a generation wrote (at most three per generation), the summary its operator approval showed",
+    ),
+    keep(
         "inference_generation_runs",
         "one row per run a generation scopes, kept so erasing the run, job or issue never releases a live process from its scope",
     ),

@@ -1418,7 +1418,7 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     } else {
         let job_id = job_id.clone();
         run_db_blocking(move || async move {
-            Ok(crate::messages::side_channel::pending_run_batch_notice_count(db, &job_id).await)
+            Ok(crate::messages::side_channel::pending_owed_result_count(db, &job_id).await)
         })
         .unwrap_or(0)
     };

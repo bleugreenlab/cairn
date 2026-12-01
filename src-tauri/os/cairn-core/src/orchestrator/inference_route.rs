@@ -139,7 +139,17 @@ async fn healthy_now(orch: &Orchestrator) -> Result<BTreeSet<DeploymentId>, Stri
 
 /// Every name served now, each healthy engine measured for its current load.
 pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, String> {
-    let inventory = served_inventory(orch).await?;
+    let mut inventory = served_inventory(orch).await?;
+    // A generated draft nothing has promoted as it stands is not offered,
+    // whatever deployment its verification wrote: only verification decides
+    // what serves.
+    let records = load_inventory(&orch.db.local).await?;
+    let unpromoted = super::inference_generate::promotion::Gate::load(&orch.db.local)
+        .await?
+        .unpromoted_profiles(&records);
+    inventory
+        .deployments
+        .retain(|_, deployment| !unpromoted.contains(deployment.profile.as_str()));
     let healthy = healthy_now(orch).await?;
     let network = orch.fleet.network();
     let addresses = Addresses::new(&inventory, &network);

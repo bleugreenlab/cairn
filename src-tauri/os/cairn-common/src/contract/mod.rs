@@ -136,6 +136,8 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     inference::INFERENCE_TEMPLATE_CONTRACT,
     inference::INFERENCE_GENERATIONS_CONTRACT,
     inference::INFERENCE_GENERATION_CONTRACT,
+    inference::INFERENCE_RUNS_CONTRACT,
+    inference::INFERENCE_RUN_CONTRACT,
     globals::MCP_CONTRACT,
     globals::HELP_CONTRACT,
     globals::WEB_SEARCH_CONTRACT,

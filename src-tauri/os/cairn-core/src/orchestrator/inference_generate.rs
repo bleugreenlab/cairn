@@ -35,7 +35,7 @@ use crate::storage::{LocalDb, RowExt};
 
 mod approval;
 pub(crate) use approval::{
-    approval_answered, draft_replaced, request_approval, stamp_operator_answers,
+    approval_answered, approval_draft, draft_replaced, request_approval, stamp_operator_answers,
 };
 pub use approval::{
     approval_holds, approval_question, approve_payload, current_draft, unapproved_draft,
@@ -47,6 +47,10 @@ pub mod promotion;
 
 /// Regenerating a generated profile in place.
 pub(crate) mod replacement;
+/// The orchestrator's settlement of a verification.
+pub(crate) mod settlement;
+/// The summary an approval shows beside a draft's runnable surface.
+pub mod summary;
 
 /// A generation still being worked on.
 pub const RUNNING: &str = "running";
@@ -834,6 +838,10 @@ struct GeneratedWrite {
     answers: Vec<OperatorAnswer>,
     #[serde(default)]
     starting_template: Option<String>,
+    /// The agent's one-line reason for this draft, shown in its approval as
+    /// the agent's words.
+    #[serde(default)]
+    rationale: Option<String>,
 }
 
 /// Write a generation's draft profile, for its bound ordinary agent
@@ -918,8 +926,11 @@ async fn write_generated_held(
     held: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<(String, Value), String> {
     let write: GeneratedWrite = serde_json::from_value(payload.clone()).map_err(|error| {
-        format!("generated is {{profile, sources?, answers?, startingTemplate?}}: {error}")
+        format!(
+            "generated is {{profile, sources?, answers?, startingTemplate?, rationale?}}: {error}"
+        )
     })?;
+    let rationale = summary::rationale(write.rationale.as_deref())?;
     let written: Value = match &write.profile {
         Value::String(yaml) => serde_yaml::from_str(yaml).map_err(|e| e.to_string()),
         other => Ok(other.clone()),
@@ -1053,8 +1064,8 @@ async fn write_generated_held(
     );
     let surface_hash = digest.clone();
     db.write(move |conn| {
-        let (generation_id, profile_id, full_digest, surface_hash, changes) = (
-            generation_id.clone(), profile_id.clone(), full_digest.clone(), surface_hash.clone(), changes.clone(),
+        let (generation_id, profile_id, full_digest, surface_hash, changes, rationale) = (
+            generation_id.clone(), profile_id.clone(), full_digest.clone(), surface_hash.clone(), changes.clone(), rationale.clone(),
         );
         Box::pin(async move {
             let replaces_target = replacement::validate_in(conn, &generation_id, &profile_id).await?;
@@ -1122,6 +1133,7 @@ async fn write_generated_held(
             if owned != 1 {
                 return Err(crate::storage::DbError::Row("profile belongs to another generation".into()));
             }
+            summary::record_rationale_in(conn, &generation_id, revision, rationale.as_deref(), at).await?;
             super::inference::save_rows_in(conn, changes, at, Some(&generation_id)).await
         })
     }).await.map_err(|error| error.to_string())?;
@@ -1178,6 +1190,10 @@ pub struct GenerationView {
     pub surface: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_digest: Option<String>,
+    /// What the approval of its current draft revision showed beside the
+    /// surface, once it was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_summary: Option<summary::ApprovalSummary>,
 }
 
 pub async fn generation_views(orch: &Orchestrator) -> Result<Vec<GenerationView>, String> {
@@ -1194,12 +1210,17 @@ pub async fn generation_view(orch: &Orchestrator, row: GenerationRow) -> Generat
         .await
         .ok()
         .flatten();
+    let approval_summary = match &surface {
+        Some(_) => summary::stored(&orch.db.local, &row).await,
+        None => None,
+    };
     GenerationView {
         status: row.state.clone(),
         row,
         issue_uri,
         surface_digest: surface.as_ref().map(surface_digest),
         surface,
+        approval_summary,
     }
 }
 

@@ -25,6 +25,7 @@ use crate::orchestrator::inference_models::{register, Web};
 use crate::orchestrator::inference_verify;
 use crate::orchestrator::Orchestrator;
 use cairn_common::authorization::AuthorityRequest;
+use cairn_db::storage::RowExt as _;
 use cairn_inference::import::ImportSpec;
 use cairn_inference::RecordSource;
 use cairn_uri::{parse_uri, CairnResource};
@@ -438,9 +439,40 @@ async fn author(
 
 /// Rediscover what Cairn inference offers, now that its records changed.
 fn refresh_offers(orch: &Orchestrator) {
-    orch.spawn_provider_model_catalog_refresh(vec![
-        crate::backends::inference::INFERENCE_BACKEND_KEY.to_string(),
-    ]);
+    crate::orchestrator::inference_catalog::invalidate(orch);
+}
+
+/// The project a run that has to generate files its issue in: the one the
+/// payload names by key or id, else the calling agent's own.
+async fn run_project(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    named: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(named) = named.map(str::trim).filter(|named| !named.is_empty()) {
+        return match crate::fleet::management::resolve_project_ids(orch, &[named.to_string()]).await
+        {
+            Ok(mut ids) => Ok(ids.pop()),
+            // An id names itself.
+            Err(_) => Ok(Some(named.to_string())),
+        };
+    }
+    let Ok(agent) = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await
+    else {
+        return Ok(None);
+    };
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, &agent.job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    owning
+        .query_opt(
+            "SELECT project_id FROM jobs WHERE id = ?1",
+            (agent.job_id.clone(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .map(Option::flatten)
+        .map_err(|error| error.to_string())
 }
 
 /// Authorize a write of Cairn's own records, then run it.
@@ -574,6 +606,42 @@ pub(super) async fn dispatch(
                 handle.pool,
                 status.describe()
             )))
+        }
+        (CairnResource::InferenceRuns, ChangeMode::Append) => {
+            let payload = item
+                .payload
+                .as_ref()
+                .ok_or_else(|| fail("mode=append requires payload {model, pool}".into()))?;
+            let model = payload_str(payload, "model", &[]).ok_or_else(|| {
+                fail("payload.model must name the model to run by its real name".into())
+            })?;
+            let pool = payload_str(payload, "pool", &[])
+                .ok_or_else(|| fail("payload.pool must name the pool to run it on".into()))?;
+            if dry_run {
+                return Ok(Some(format!("Would run {model} on pool {pool}")));
+            }
+            let project = run_project(orch, request, payload_str(payload, "project", &[]))
+                .await
+                .map_err(fail)?;
+            let by = actor(orch, request, None).await;
+            let view = crate::orchestrator::inference_run::start(
+                orch,
+                model,
+                pool,
+                project.as_deref(),
+                &by,
+            )
+            .await
+            .map_err(fail)?;
+            let said = format!(
+                "Run {id} of {} on {}: {}. Read cairn://inference/runs/{id} for its stage.",
+                view.model,
+                view.pool,
+                crate::resources::inference_run_stage_said(&view.stage),
+                id = view.id,
+            );
+            *applied_data = Some(serde_json::json!({ "run": view.id, "view": view }));
+            Ok(Some(said))
         }
         (CairnResource::InferenceRequests, ChangeMode::Patch) => {
             let payload = item
@@ -797,11 +865,26 @@ pub(super) async fn dispatch(
                 generation::write_generated(&orch.db.local, &agent.home, &agent.job_id, &generated)
                     .await
                     .map_err(fail)?;
-            if let Some(id) = data.get("generation").and_then(Value::as_str) {
-                generation::draft_replaced(orch, id).await;
+            let mut data = data;
+            if let Some(id) = data
+                .get("generation")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                generation::draft_replaced(orch, &id).await;
+                // The summary its approval will show, snapshotted now for this
+                // revision.
+                if let Ok(Some(row)) = generation::get_generation(&orch.db.local, &id).await {
+                    if let Ok(draft) = generation::approval_draft(orch, &row).await {
+                        if let Some(summary) = draft.summary {
+                            data["summary"] = serde_json::to_value(summary).unwrap_or(Value::Null);
+                        }
+                    }
+                }
             }
             refresh_offers(orch);
             orch.notifier.emit_change("inference_generations");
+            crate::orchestrator::inference_run::spawn_reconcile(orch);
             *applied_data = Some(data);
             Ok(Some(said))
         }
@@ -851,6 +934,7 @@ pub(super) async fn dispatch(
             generation::withdraw_questions(orch, &ended.job_id).await;
             refresh_offers(orch);
             orch.notifier.emit_change("inference_generations");
+            crate::orchestrator::inference_run::spawn_reconcile(orch);
             *applied_data =
                 Some(serde_json::json!({ "generation": ended.id, "state": ended.state }));
             Ok(Some(said))

@@ -296,6 +296,7 @@ async fn record(
     db: &LocalDb,
     row: &GenerationRow,
     target: Option<&super::replacement::Target>,
+    run: Option<i64>,
 ) -> Result<(), String> {
     let (row, target) = (row.clone(), target.cloned());
     db.write(move |conn| {
@@ -304,6 +305,22 @@ async fn record(
             super::insert_generation_in(conn, &row).await?;
             if let Some(target) = &target {
                 super::replacement::record_in(conn, &row.id, target).await?;
+            }
+            // A run's generation is bound to it before its agent can start,
+            // so the wish to keep what verifies loaded survives any crash.
+            if let Some(run) = run {
+                let bound = conn
+                    .execute(
+                        "UPDATE inference_runs SET generation_id = ?2, updated_at = ?3
+                          WHERE id = ?1 AND outcome IS NULL AND generation_id IS NULL",
+                        cairn_db::turso::params![run, row.id.as_str(), row.started_at],
+                    )
+                    .await?;
+                if bound != 1 {
+                    return Err(crate::storage::DbError::Row(format!(
+                        "run {run} ended or was bound to another generation"
+                    )));
+                }
             }
             Ok(())
         })
@@ -322,6 +339,8 @@ pub struct LaunchedGeneration {
 
 /// Start generating a profile for `model` on `pool` as an ordinary issue in
 /// `project_id`, and answer its generation with the issue's URI.
+/// `run` is an operator's run that wants what it verifies kept loaded: the
+/// generation is bound to it in the transaction that records it.
 /// `replacement` names an existing profile to regenerate in place; only the
 /// operator's start reaches this with one.
 ///
@@ -341,6 +360,7 @@ pub async fn launch(
     model: &str,
     pool: &str,
     replacement: Option<&str>,
+    run: Option<i64>,
 ) -> Result<LaunchedGeneration, String> {
     if let Some(refusal) = team_refusal(project_id) {
         return Err(refusal);
@@ -467,7 +487,7 @@ pub async fn launch(
             ));
         }
     }
-    if let Err(error) = record(&orch.db.local, &row, target.as_ref()).await {
+    if let Err(error) = record(&orch.db.local, &row, target.as_ref(), run).await {
         tell_unrecorded(orch, &owning, &issue.issue_id, &id, regenerating, &error).await;
         return Err(format!(
             "{issue_uri} was filed, but its generation could not be recorded: {error}"
@@ -1275,6 +1295,50 @@ mod tests {
         assert_eq!(longest_backtick_run("none"), 0);
     }
 
+    /// A run's generation is bound to the run in the transaction that records
+    /// it, so no crash can leave it unbound; a run that already ended records
+    /// no generation at all.
+    #[tokio::test]
+    async fn a_runs_generation_is_bound_as_it_is_recorded_or_not_recorded() {
+        let db = seeded("generation-record-run").await;
+        let insert = |outcome: &'static str| {
+            let db = &db;
+            async move {
+                db.query_one(
+                    &format!(
+                        "INSERT INTO inference_runs (model, pool_id, requested_by, outcome, created_at, updated_at)
+                         VALUES ('org/M', 'bbs', 'operator', {outcome}, 1, 1) RETURNING id"
+                    ),
+                    (),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let open = insert("NULL").await;
+        let row = starting("exec-1");
+        record(&db, &row, None, Some(open)).await.unwrap();
+        let bound: Option<String> = db
+            .query_one(
+                "SELECT generation_id FROM inference_runs WHERE id = ?1",
+                (open,),
+                |r| r.opt_text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bound.as_deref(), Some(row.id.as_str()));
+
+        let ended = insert("'failed'").await;
+        let mut other = starting("exec-2");
+        other.id = "g-other".into();
+        assert!(record(&db, &other, None, Some(ended)).await.is_err());
+        assert!(super::super::get_generation(&db, "g-other")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// A capture that no longer holds rolls back the generation row it was
     /// to be recorded with, so nothing is left to dispatch.
     #[tokio::test]
@@ -1282,7 +1346,7 @@ mod tests {
         let db = seeded("generation-record-capture").await;
         let mut other_model = target("{}");
         other_model.model = "other/Model".into();
-        assert!(record(&db, &starting("exec-1"), Some(&other_model))
+        assert!(record(&db, &starting("exec-1"), Some(&other_model), None)
             .await
             .is_err());
         assert!(super::super::get_generation(&db, "g1")
@@ -1290,7 +1354,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        record(&db, &starting("exec-1"), None).await.unwrap();
+        record(&db, &starting("exec-1"), None, None).await.unwrap();
         assert_eq!(current(&db).await.state, STARTING);
     }
 

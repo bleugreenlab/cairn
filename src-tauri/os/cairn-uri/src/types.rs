@@ -1301,6 +1301,13 @@ pub enum CairnResource {
     InferenceGeneration {
         id: String,
     },
+    /// The operator's runs of a model on a pool, newest first.
+    InferenceRuns,
+    /// One run: its stage and the generation, approval, verification,
+    /// deployment and request it links.
+    InferenceRun {
+        id: i64,
+    },
     /// Global bug report sink.
     Bug,
     /// Private per-install rebuild ledger (read-only).
@@ -1502,6 +1509,8 @@ impl CairnResource {
             Self::InferenceTemplate { .. } => ResourceKind::InferenceTemplate,
             Self::InferenceGenerations => ResourceKind::InferenceGenerations,
             Self::InferenceGeneration { .. } => ResourceKind::InferenceGeneration,
+            Self::InferenceRuns => ResourceKind::InferenceRuns,
+            Self::InferenceRun { .. } => ResourceKind::InferenceRun,
             Self::Bug => ResourceKind::Bug,
             Self::Rebuilds => ResourceKind::Rebuilds,
             Self::Rebuild { .. } => ResourceKind::Rebuild,

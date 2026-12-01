@@ -2537,6 +2537,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::InferenceProfiles => "cairn://inference/profiles",
         K::InferenceProfile => "cairn://inference/profiles/embed",
         K::InferenceGeneration => "cairn://inference/generations/g1",
+        K::InferenceRuns => "cairn://inference/runs",
         K::ProjectAttachment => "cairn://p/cairn/4647/attachments/1",
         K::ProjectImage => "cairn://p/cairn/4647/images/1",
         K::ProjectEventEndpoints => "cairn://p/cairn/events/endpoints",

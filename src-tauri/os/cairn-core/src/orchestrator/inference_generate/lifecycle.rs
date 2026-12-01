@@ -409,8 +409,24 @@ pub(crate) async fn verification_settled(db: &LocalDb, verification: &str) {
     }
 }
 
-async fn settle_verification(db: &LocalDb, verification: &str) -> Result<(), String> {
-    promotion::settle(db, verification).await?;
+/// What settling one verification changed: the profile its pass promoted, and
+/// the generation it ended.
+#[derive(Debug, Default)]
+pub(crate) struct Settlement {
+    pub promoted: Option<String>,
+    pub ended: Option<GenerationRow>,
+}
+
+/// The database's half of settling `verification`; the orchestrator's half
+/// (`super::settlement`) acts on what it answers.
+pub(crate) async fn settle_verification(
+    db: &LocalDb,
+    verification: &str,
+) -> Result<Settlement, String> {
+    let mut settled = Settlement {
+        promoted: promotion::settle(db, verification).await?,
+        ended: None,
+    };
     let claimant = select_generations(
         db,
         "WHERE verification_id = ?1",
@@ -426,8 +442,12 @@ async fn settle_verification(db: &LocalDb, verification: &str) -> Result<(), Str
             .find(|row| row.id == verification);
         match row {
             Some(row) if row.outcome == "passed" => {
-                if let Err(why) = finalize(db, &generation.id, VERIFIED, None).await {
-                    log::info!("inference: verification {verification} passed, but {why}");
+                match finalize(db, &generation.id, VERIFIED, None).await {
+                    Ok((row, true)) => settled.ended = Some(row),
+                    Ok(_) => {}
+                    Err(why) => {
+                        log::info!("inference: verification {verification} passed, but {why}")
+                    }
                 }
             }
             Some(row) if row.outcome != "running" && generation.attempts >= 3 => {
@@ -439,13 +459,16 @@ async fn settle_verification(db: &LocalDb, verification: &str) -> Result<(), Str
                         row.reason.map(|reason| format!(": {reason}")).unwrap_or_default()
                     ),
                 });
-                finalize(db, &generation.id, EXHAUSTED, Some(&outcome)).await?;
+                let (row, ended) = finalize(db, &generation.id, EXHAUSTED, Some(&outcome)).await?;
+                if ended {
+                    settled.ended = Some(row);
+                }
             }
             _ => {}
         }
     }
     retry_cleanup(db).await?;
-    Ok(())
+    Ok(settled)
 }
 
 /// End generation `id` as `requested`, then withdraw any question its agent's
@@ -458,19 +481,25 @@ pub(crate) async fn end(
 ) -> Result<GenerationRow, String> {
     let (row, ended) = finalize(&orch.db.local, id, requested, outcome).await?;
     if ended {
-        if !row.job_id.is_empty() {
-            withdraw_questions(orch, &row.job_id).await;
-        }
-        announce(orch);
+        ended_here(orch, &row).await;
     }
     Ok(row)
 }
 
-fn announce(orch: &Orchestrator) {
+/// What follows a generation's ending, whatever ended it: its agent's
+/// questions are withdrawn, Settings and the catalog are told, and a run
+/// waiting on it moves on (loads what it verified, or fails with its why).
+pub(crate) async fn ended_here(orch: &Orchestrator, row: &GenerationRow) {
+    if !row.job_id.is_empty() {
+        withdraw_questions(orch, &row.job_id).await;
+    }
+    announce(orch);
+    crate::orchestrator::inference_run::spawn_reconcile(orch);
+}
+
+pub(crate) fn announce(orch: &Orchestrator) {
     orch.notifier.emit_change("inference_generations");
-    orch.spawn_provider_model_catalog_refresh(vec![
-        crate::backends::inference::INFERENCE_BACKEND_KEY.to_string(),
-    ]);
+    crate::orchestrator::inference_catalog::invalidate(orch);
 }
 
 /// End a generation with the outcome its own agent (`caller_job`) reports.

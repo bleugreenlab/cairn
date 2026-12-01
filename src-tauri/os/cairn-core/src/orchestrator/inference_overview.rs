@@ -759,6 +759,56 @@ impl Sources<'_> {
         )
     }
 
+    /// How a run of `model` on `pool` gets it loaded: a deployment here that
+    /// a load would take as it is, else a profile verified here (its pass
+    /// current, and promoted if generated) that fits, else a generation. A
+    /// profile that fits but nothing has verified here is not taken: a run
+    /// generates rather than quietly verify it.
+    pub(crate) fn run_choice(
+        &self,
+        pool: &PoolKey,
+        model: &str,
+    ) -> Result<super::inference_run::RunChoice, String> {
+        use super::inference_run::RunChoice;
+        let pool = self
+            .models
+            .pools
+            .iter()
+            .find(|p| &p.key == pool)
+            .ok_or_else(|| format!("pool {pool} is not a detected inference pool"))?;
+        let groups = self.model_groups();
+        let Some(group) = groups.iter().find(|g| same_model(&g.name, model)) else {
+            return Ok(RunChoice::Generate);
+        };
+        // Only a current pass on this pool vouches for a profile here: the
+        // load menu also offers a deployment nothing has verified, a run does
+        // not.
+        let passed_here = |profile: &str| {
+            self.verifications.iter().any(|row| {
+                row.profile == profile && row.pool == pool.key.as_str() && row.outcome == "passed"
+            })
+        };
+        let offer = self.offer(pool, &self.deployments_of(pool), group);
+        if let (Some(profile), None, false) = (&offer.profile, &offer.blocked, offer.verifies) {
+            if passed_here(profile) {
+                return Ok(RunChoice::Load {
+                    profile: profile.clone(),
+                });
+            }
+        }
+        let verified = self
+            .verifiable_here(pool, group)
+            .into_iter()
+            .filter(|(_, fits)| *fits)
+            .find(|(profile, _)| passed_here(profile.id.as_str()));
+        Ok(match verified {
+            Some((profile, _)) => RunChoice::Materialize {
+                profile: profile.id.to_string(),
+            },
+            None => RunChoice::Generate,
+        })
+    }
+
     fn profile_offer(
         &self,
         pool: &PoolView,
@@ -1273,6 +1323,16 @@ fn current_verifications(
     (current, edited)
 }
 
+/// How a run of `model` on `pool` gets it loaded, by the same sources and
+/// rules the page and a load read.
+pub(crate) async fn run_choice(
+    orch: &Orchestrator,
+    pool: &PoolKey,
+    model: &str,
+) -> Result<super::inference_run::RunChoice, String> {
+    with_sources(orch, |sources| sources.run_choice(pool, model)).await?
+}
+
 pub async fn overview(orch: &Orchestrator) -> Result<InferenceOverview, String> {
     let mut overview = with_sources(orch, |sources| sources.overview()).await?;
     let generations = super::inference_generate::generation_views(orch).await?;
@@ -1469,11 +1529,28 @@ pub async fn start_generation(
     replacement: Option<&str>,
 ) -> Result<StartedGeneration, String> {
     let launched =
-        super::inference_generate::launch(orch, project_id, model, pool, replacement).await?;
+        super::inference_generate::launch(orch, project_id, model, pool, replacement, None).await?;
     Ok(StartedGeneration {
         generation_id: launched.generation.id,
         issue_uri: launched.issue_uri,
     })
+}
+
+/// Run `model` on `pool` for the operator: the same run the resource action
+/// starts (`inference_run::start`). `project_id` is the project Settings has
+/// open, which a run that has to generate files its issue in.
+pub async fn start_run(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+    model: &str,
+    pool: &str,
+) -> Result<super::inference_run::RunView, String> {
+    super::inference_run::start(orch, model, pool, project_id, OPERATOR).await
+}
+
+/// Every run, newest first, each with its stage.
+pub async fn runs(orch: &Orchestrator) -> Result<Vec<super::inference_run::RunView>, String> {
+    super::inference_run::views(orch).await
 }
 
 /// One profile's record YAML, for its editor.
@@ -2188,6 +2265,9 @@ deployments:
             prefill_tps: None,
             embed_tps: Some(2_400.0),
             engine_version: None,
+            generation_id: None,
+            run_id: None,
+            created_deployment: false,
         }
     }
 
@@ -2380,6 +2460,60 @@ profiles:
         world.machines.insert("sp2".into(), spark(None));
         world.inventory.insert_profile(embed_container(bytes));
         world
+    }
+
+    #[test]
+    fn a_run_loads_what_is_here_writes_what_is_verified_and_otherwise_generates() {
+        use super::super::inference_run::RunChoice;
+        let mut world = sparks_with_embed_container(10 * GIB);
+        let sparks = PoolKey::from(SPARKS);
+        let choice =
+            |world: &World, model: &str| world.sources().run_choice(&sparks, model).unwrap();
+        assert_eq!(
+            choice(&world, DSV4),
+            RunChoice::Generate,
+            "a deployment here that nothing verified is not run as it is, though the load menu offers it"
+        );
+        world.verifications = vec![verification("dsv4f-tp2", SPARKS, "passed")];
+        assert_eq!(
+            choice(&world, DSV4),
+            RunChoice::Load {
+                profile: "dsv4f-tp2".into()
+            },
+            "a verified deployment here a load would take is a plain request"
+        );
+        world.verifications.clear();
+        assert_eq!(
+            choice(&world, EMBED),
+            RunChoice::Generate,
+            "a fitting profile nothing verified here is not quietly verified: the run generates"
+        );
+        world.verifications = vec![verification("qwen3-embed-4b-gguf", SPARKS, "passed")];
+        assert_eq!(
+            choice(&world, EMBED),
+            RunChoice::Materialize {
+                profile: "qwen3-embed-4b-gguf".into()
+            },
+            "verified here with no deployment here: its ordinary deployment is written"
+        );
+        world.verifications = vec![verification("qwen3-embed-4b-gguf", "fedora", "passed")];
+        assert_eq!(
+            choice(&world, EMBED),
+            RunChoice::Generate,
+            "a pass on another pool says nothing about this one"
+        );
+        world.verifications = vec![verification("qwen3-embed-4b-gguf", SPARKS, "passed")];
+        world.unpromoted.insert("qwen3-embed-4b-gguf".into());
+        assert_eq!(
+            choice(&world, EMBED),
+            RunChoice::Generate,
+            "an unpromoted generated draft is never taken"
+        );
+        assert_eq!(choice(&world, "nobody/Unregistered"), RunChoice::Generate);
+        assert!(world
+            .sources()
+            .run_choice(&PoolKey::from("nowhere"), EMBED)
+            .is_err());
     }
 
     #[test]

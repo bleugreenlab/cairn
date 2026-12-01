@@ -2796,6 +2796,18 @@ pub const TABLE_SCOPES: &[(&str, TableScope)] = &[
         "inference_generations",
         TableScope::Private(PrivateReason::RunnerTransient),
     ),
+    // The operator's runs of a model on a pool (cairn/7917): the intent this
+    // install's own Settings or resource action recorded about its own pools.
+    (
+        "inference_runs",
+        TableScope::Private(PrivateReason::RunnerTransient),
+    ),
+    // The summary each generation draft revision's approval showed
+    // (cairn/7917), snapshotted beside the generation row it describes.
+    (
+        "inference_draft_summaries",
+        TableScope::Private(PrivateReason::RunnerTransient),
+    ),
     // Which inventory profiles a generation wrote and whether a verification
     // pass promoted that exact revision (cairn/6093). It follows the profiles
     // it guards, so it is host configuration rather than runner state.

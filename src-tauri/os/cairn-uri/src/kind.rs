@@ -162,6 +162,8 @@ pub enum ResourceKind {
     InferenceTemplate,
     InferenceGenerations,
     InferenceGeneration,
+    InferenceRuns,
+    InferenceRun,
     Bug,
     /// Install-local journal ledger, not a rebuild request endpoint.
     Rebuilds,
@@ -403,6 +405,8 @@ impl ResourceKind {
         ResourceKind::InferenceTemplate,
         ResourceKind::InferenceGenerations,
         ResourceKind::InferenceGeneration,
+        ResourceKind::InferenceRuns,
+        ResourceKind::InferenceRun,
         ResourceKind::Bug,
         ResourceKind::Rebuilds,
         ResourceKind::Rebuild,

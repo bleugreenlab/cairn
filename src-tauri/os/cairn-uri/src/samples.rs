@@ -547,6 +547,8 @@ resource_samples! {
     InferenceTemplate { id: "llamacpp-cuda".to_string() } => Parser,
     InferenceGenerations {} => Parser,
     InferenceGeneration { id: "4f0c1a2b-0000-4000-8000-000000000002".to_string() } => Parser,
+    InferenceRuns {} => Parser,
+    InferenceRun { id: 7 } => Parser,
     Bug {} => Parser,
     Rebuilds {} => Parser,
     Rebuild { id: "rebuild-1".to_string() } => Parser,

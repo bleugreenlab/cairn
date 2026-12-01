@@ -4299,12 +4299,9 @@ fn continue_job_launch_locked_inner(
         };
     // A detached run batch's result is content of its own: a resume that
     // carries one is not the contentless restart the synthetic prompt names.
-    let carries_batch_result = side_channel_notices.iter().any(|notice| {
-        matches!(
-            notice.origin,
-            crate::messages::side_channel::SideChannelOrigin::RunBatch { .. }
-        )
-    });
+    let carries_batch_result = side_channel_notices
+        .iter()
+        .any(|notice| notice.origin.is_owed_result());
     let trigger = resolve_resume_trigger(message, has_queued || carries_batch_result, has_pushes);
     let base_prompt = resolve_skill_slash_command(orch, &trigger.message, project_path.as_deref());
     if !side_channel_notices.is_empty() {

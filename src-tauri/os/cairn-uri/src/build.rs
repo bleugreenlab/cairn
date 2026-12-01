@@ -1897,6 +1897,8 @@ impl CairnResource {
             Self::InferenceTemplate { id } => format!("cairn://inference/templates/{id}"),
             Self::InferenceGenerations => "cairn://inference/generations".to_string(),
             Self::InferenceGeneration { id } => format!("cairn://inference/generations/{id}"),
+            Self::InferenceRuns => "cairn://inference/runs".to_string(),
+            Self::InferenceRun { id } => format!("cairn://inference/runs/{id}"),
             Self::Executor { name } => format!("cairn://executors/{name}"),
             Self::Bug => "cairn://bug".to_string(),
             Self::Rebuilds => build_rebuilds_uri(),
