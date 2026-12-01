@@ -329,6 +329,10 @@ async fn each_recipient_s_own_mute_decides_its_wake() {
 /// escalated send replies at once, saying `gamma` is being woken, and the wake
 /// carries on detached: once the lock frees, `gamma` takes a turn.
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "hold the launch lock across the send to stall the spawn_blocking wake, not the async runtime"
+)]
 async fn a_slow_wake_does_not_hold_the_reply_and_still_delivers() {
     let (_temp, orch) = setup().await;
     let db = orch.db.local.clone();
