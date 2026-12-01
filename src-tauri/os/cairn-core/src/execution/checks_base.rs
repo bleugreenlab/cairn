@@ -1656,10 +1656,11 @@ pub(crate) mod tests {
 
     /// A test red at the exact base that fails another way here is kept
     /// apart, both signatures named. One whose branch signature is unknown, or
-    /// matches, is red at base.
+    /// matches once per-run tokens such as an OS thread id are masked, is red
+    /// at base; differing assertion values still differ.
     #[test]
     fn a_different_failure_signature_at_the_base_is_kept_apart() {
-        let row = main_row(
+        let mut row = main_row(
             BASE,
             &[
                 ("core a", "failed"),
@@ -1667,7 +1668,33 @@ pub(crate) mod tests {
                 ("core c", "failed"),
             ],
         );
+        let overflow = |tid: u32| {
+            format!(
+                "thread 'served resource read within a 1048576-byte stack' ({tid}) has overflowed its stack\n\
+                 fatal runtime error: stack overflow, aborting"
+            )
+        };
+        let rows = |got: u32| {
+            format!("thread 'core e' (17) panicked at src/e.rs:3:5:\nexpected 3 rows, got {got}")
+        };
+        for (test, excerpt) in [("core d", overflow(3480612)), ("core e", rows(2))] {
+            row.tests.insert(
+                test.to_string(),
+                TestOutcome::Failed(Failure {
+                    signature: failure_signature(&excerpt),
+                    host_condition: None,
+                    ending: None,
+                    span: None,
+                }),
+            );
+        }
+        let from_excerpt = |name: &str, excerpt: String| BranchFailure {
+            name: name.to_string(),
+            signature: known_signature(&failure_signature(&excerpt)),
+        };
         let lane = vec![
+            from_excerpt("core d", overflow(851609)),
+            from_excerpt("core e", rows(4)),
             BranchFailure {
                 name: "core a".to_string(),
                 signature: Some("left: 2 right: 1".to_string()),
@@ -1684,13 +1711,23 @@ pub(crate) mod tests {
         let attribution = partition(BASE, "linux", &lane, Some(&row), Some(0));
         assert_eq!(
             attribution.failing_differently,
-            vec![FailingDifferently {
-                name: "core a".to_string(),
-                here: "left: 2 right: 1".to_string(),
-                at_base: "boom".to_string(),
-            }]
+            vec![
+                FailingDifferently {
+                    name: "core e".to_string(),
+                    here: "expected 3 rows, got 4".to_string(),
+                    at_base: "expected 3 rows, got 2".to_string(),
+                },
+                FailingDifferently {
+                    name: "core a".to_string(),
+                    here: "left: 2 right: 1".to_string(),
+                    at_base: "boom".to_string(),
+                },
+            ]
         );
-        assert_eq!(attribution.red_at_base, names(&["core b", "core c"]));
+        assert_eq!(
+            attribution.red_at_base,
+            names(&["core d", "core b", "core c"])
+        );
     }
 
     /// A finding `failed` on the base's row is red at base, one absent from it

@@ -4820,25 +4820,18 @@ async fn comparison_for(
     resolve_comparison(executor_id, same_executor, newest, peer, chain)
 }
 
-/// The line of a failure excerpt that says what went wrong. A Rust panic opens
-/// with `thread '<test>' (<tid>) panicked at <file>:<line>:` — unique to every
-/// test — and states the failure on the next line, so that line is the
-/// signature. Tests that fail the same way share a signature, which is what
-/// lets one intermittent race that flips a dozen tests read as one group.
+/// The line of a failure excerpt that says what went wrong: the first line of
+/// its [`incidents::assertion_signature`], which drops harness lines and the
+/// panic header (`thread '<test>' (<tid>) panicked at <file>:<line>:`, unique
+/// to every test) and masks per-run tokens such as OS thread ids, addresses
+/// and temporary paths. Tests that fail the same way share a signature, which
+/// is what lets one intermittent race that flips a dozen tests read as one
+/// group, and what lets a branch red read as the same red its base recorded.
 pub(crate) fn failure_signature(excerpt: &str) -> String {
-    let mut lines = excerpt
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let Some(first) = lines.next() else {
-        return "(no failure excerpt)".to_string();
-    };
-    let line = if first.starts_with("thread '") && first.contains("panicked at") {
-        lines.next().unwrap_or(first)
-    } else {
-        first
-    };
-    truncate(line, 200)
+    match incidents::assertion_signature(excerpt).lines().next() {
+        Some(line) => truncate(line, 200),
+        None => "(no failure excerpt)".to_string(),
+    }
 }
 
 /// A failure that describes the machine a test ran on rather than the tree it

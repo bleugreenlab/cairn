@@ -28,13 +28,19 @@ fn digest(parts: &[&str]) -> String {
 ///   nextest's status and output-section lines.
 /// - Run nonces in what remains, which become placeholders: temporary-directory
 ///   paths, UUIDs and hex runs of 12 or more characters (SHAs minted by a test's
-///   own temporary repository), Unix-time readings, OS thread and process ids,
-///   and loopback ports.
+///   own temporary repository), `0x` addresses of 8 or more hex digits,
+///   Unix-time readings, OS thread and process ids (including the id in a
+///   `thread '<name>' (<tid>)` header that is not a panic, such as a stack
+///   overflow's), and loopback ports.
 ///
 /// Every other number stays, because expected/actual counts distinguish
 /// mechanisms. Lines are trimmed and blank lines dropped, since which harness
 /// lines surrounded them decides where blanks fall.
-fn assertion_signature(excerpt: &str) -> String {
+///
+/// Main's per-test [`super::failure_signature`] is this text's first line, so
+/// incident fingerprints, row diffs and branch attribution against the base
+/// all see one normalization.
+pub(super) fn assertion_signature(excerpt: &str) -> String {
     static HARNESS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^(?:test \S+ has been running for over \d+ seconds$",
@@ -49,7 +55,7 @@ fn assertion_signature(excerpt: &str) -> String {
         Regex::new(r"^thread '[^']*'(?: \(\d+\))? panicked at (?:\S+?(?::\d+){1,2}:)?\s*")
             .expect("valid panic header regex")
     });
-    static NONCES: LazyLock<[(Regex, &str); 7]> = LazyLock::new(|| {
+    static NONCES: LazyLock<[(Regex, &str); 9]> = LazyLock::new(|| {
         let nonce = |pattern: &str| Regex::new(pattern).expect("valid run nonce regex");
         [
             (
@@ -66,6 +72,7 @@ fn assertion_signature(excerpt: &str) -> String {
                 ),
                 "<id>",
             ),
+            (nonce(r"\b0x[0-9a-fA-F]{8,}\b"), "<addr>"),
             (nonce(r"\b[0-9a-fA-F]{12,}\b"), "<id>"),
             // Seconds, milliseconds, microseconds or nanoseconds since 2001-09-09;
             // a ten-digit Windows status code (2147500037) is not one.
@@ -75,6 +82,7 @@ fn assertion_signature(excerpt: &str) -> String {
                 "${1}${2}<pid>",
             ),
             (nonce(r"\bThreadId\(\d+\)"), "ThreadId(<tid>)"),
+            (nonce(r"(\bthread '[^']*') \(\d+\)"), "${1} (<tid>)"),
             (
                 nonce(r"(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1\]):\d+\b"),
                 "${1}:<port>",
@@ -2536,6 +2544,27 @@ mod tests {
             8,
         );
         assert_eq!(assertion_signature(&a), assertion_signature(&b));
+        // A thread that dies without panicking keeps its header line, its OS
+        // thread id masked; an address is a run nonce, a short hex value is not.
+        let overflow = |tid: u32, addr: &str| {
+            format!(
+                "thread 'served resource read within a 1048576-byte stack' ({tid}) has overflowed its stack\n\
+                 fatal runtime error: stack overflow, aborting at {addr}"
+            )
+        };
+        assert_eq!(
+            assertion_signature(&overflow(851609, "0x7ffd5e2a9c40")),
+            "thread 'served resource read within a 1048576-byte stack' (<tid>) has overflowed its stack\n\
+             fatal runtime error: stack overflow, aborting at <addr>"
+        );
+        assert_eq!(
+            assertion_signature(&overflow(851609, "0x7ffd5e2a9c40")),
+            assertion_signature(&overflow(3480612, "0xffff8b31d0a0"))
+        );
+        assert_ne!(
+            assertion_signature("flags 0x1f"),
+            assertion_signature("flags 0x2f")
+        );
         // A header with nothing after it leaves nothing; an excerpt of only
         // harness lines is an evidence gap, not an assertion.
         assert_eq!(
