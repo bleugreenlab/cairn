@@ -123,31 +123,57 @@ pub(crate) async fn settle_issue_resources(
     issue_id: &str,
     resolution: crate::transitions::Resolution,
 ) -> Vec<crate::issues::status::SettlementResource> {
-    use crate::issues::status::{SettlementOutcome, SettlementResource};
     // Read before anything settles: an acquisition, re-resolution or
     // reopen-then-resolve that enrols the issue while this pass runs writes a
     // new token, and that enrolment must survive our clear.
     let enrolment = crate::execution::resolution_cleanups::issue_enrolment(db, issue_id).await;
-    let issue_uri = db
-        .query_opt_text(
-            "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
-         JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
-            (issue_id.to_string(),),
-        )
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "cairn://".into());
     let job_ids = match issue_resource_jobs(db, issue_id).await {
         Ok(ids) => ids,
         Err(error) => {
-            return vec![SettlementResource {
-                uri: issue_uri.clone(),
-                outcome: SettlementOutcome::CleanupPending,
+            return vec![crate::issues::status::SettlementResource {
+                uri: issue_uri(db, issue_id).await,
+                outcome: crate::issues::status::SettlementOutcome::CleanupPending,
                 diagnostic: Some(error),
             }]
         }
     };
+    let enrolment = enrolment.ok().flatten();
+    settle_job_resources(
+        orch,
+        db,
+        issue_id,
+        &job_ids,
+        resolution,
+        enrolment.as_deref(),
+    )
+    .await
+}
+
+async fn issue_uri(db: &LocalDb, issue_id: &str) -> String {
+    db.query_opt_text(
+        "SELECT 'cairn://p/' || p.key || '/' || i.number FROM issues i
+         JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
+        (issue_id.to_string(),),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "cairn://".into())
+}
+
+/// [`settle_issue_resources`] over `job_ids`, the issue's resource jobs as
+/// [`issue_resource_jobs`] lists them. Nothing pending retires the entry for
+/// `enrolment`, which the caller read before it listed the jobs.
+async fn settle_job_resources(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    job_ids: &[String],
+    resolution: crate::transitions::Resolution,
+    enrolment: Option<&str>,
+) -> Vec<crate::issues::status::SettlementResource> {
+    use crate::issues::status::{SettlementOutcome, SettlementResource};
+    let issue_uri = issue_uri(db, issue_id).await;
     let mut resources = Vec::new();
     let retention = match issue_output_jobs(db, issue_id).await {
         Ok(output_jobs) => {
@@ -169,7 +195,7 @@ pub(crate) async fn settle_issue_resources(
             diagnostic: Some(format!("terminal output retention pending: {error}")),
         });
     }
-    for job_id in &job_ids {
+    for job_id in job_ids {
         let home = crate::jobs::queries::home_uri_for_job(db, job_id)
             .await
             .ok()
@@ -250,12 +276,12 @@ pub(crate) async fn settle_issue_resources(
     }
     resources.extend(
         crate::mcp::handlers::run::cancel::settle_owned_batches(
-            orch, db, &job_ids, resolution, &issue_uri,
+            orch, db, job_ids, resolution, &issue_uri,
         )
         .await,
     );
     match crate::execution::checks::requests::settle_requests_for_resolution(
-        orch, db, &job_ids, resolution,
+        orch, db, job_ids, resolution,
     )
     .await
     {
@@ -266,17 +292,17 @@ pub(crate) async fn settle_issue_resources(
             diagnostic: Some(format!("check-request settlement pending: {error}")),
         }),
     }
-    resources.extend(release_settled_job_environments(orch, db, &job_ids, &issue_uri).await);
+    resources.extend(release_settled_job_environments(orch, db, job_ids, &issue_uri).await);
     let settled = !resources
         .iter()
         .any(|resource| resource.outcome == SettlementOutcome::CleanupPending);
-    if let (true, Ok(Some(enrolment))) = (settled, enrolment) {
+    if let (true, Some(enrolment)) = (settled, enrolment) {
         // An agent process whose job has no environment is not reported
         // above, but is still owed its stop until it exits.
-        match live_processes(orch, db, &job_ids).await {
+        match live_processes(orch, db, job_ids).await {
             Ok(live) if live.is_empty() => {
                 if let Err(error) =
-                    crate::execution::resolution_cleanups::clear_issue(db, issue_id, &enrolment)
+                    crate::execution::resolution_cleanups::clear_issue(db, issue_id, enrolment)
                         .await
                 {
                     log::warn!(
@@ -334,23 +360,32 @@ async fn issue_output_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, 
     .map_err(|error| error.to_string())
 }
 
-async fn issue_resource_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
-    db.query_all(
-        "WITH RECURSIVE owned(id) AS (
-             SELECT j.id FROM jobs j WHERE j.issue_id=?1 OR (
-                 j.issue_id IS NOT NULL AND EXISTS (
-                     SELECT 1 FROM jobs source WHERE source.issue_id=?1
-                         AND source.project_id=j.project_id AND source.branch=j.base_branch
-                 )
-             )
-             UNION SELECT j.id FROM jobs j JOIN owned o ON j.parent_job_id=o.id
-         ) SELECT id FROM owned",
-        (issue_id.to_string(),),
-        |row| row.text(0),
-    )
+/// The jobs whose resources settle under the issue: its own, the issue-owned
+/// work cut from one of their branches, and every delegated descendant of
+/// either. Index seeks from the issue's own jobs
+/// (`issue_resource_jobs_seek_their_indexes` pins the plan): an `OR` across
+/// the two seeds would scan every job.
+pub(crate) async fn issue_resource_jobs(
+    db: &LocalDb,
+    issue_id: &str,
+) -> Result<Vec<String>, String> {
+    db.query_all(ISSUE_RESOURCE_JOBS_SQL, (issue_id.to_string(),), |row| {
+        row.text(0)
+    })
     .await
     .map_err(|error| error.to_string())
 }
+
+/// [`issue_resource_jobs`]' statement, binding the issue id as `?1`.
+pub(crate) const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
+             SELECT id FROM jobs WHERE issue_id=?1
+             UNION SELECT j.id FROM jobs source JOIN jobs j
+                 ON j.project_id=source.project_id AND j.base_branch=source.branch
+                 WHERE source.issue_id=?1 AND j.issue_id IS NOT NULL
+         ), owned(id) AS (
+             SELECT id FROM seed
+             UNION SELECT j.id FROM jobs j JOIN owned o ON j.parent_job_id=o.id
+         ) SELECT id FROM owned";
 
 /// Release only environments whose output and execution owners have settled.
 /// The residency remains the retry evidence while any boundary is unconfirmed.
@@ -519,13 +554,20 @@ async fn resolution_calls_pending(
 
 /// Retry the resolution cleanups still owed, as `resolution_cleanups` records
 /// them. Calls are settled before resources, and live processes are stopped
-/// before resources are settled. An idle pass is one read per database.
+/// before resources are settled. An entry the pass leaves owed is deferred,
+/// and a pass reads only the entries that are due, so an idle pass (nothing
+/// owed, or nothing due) is one read per database.
 pub(crate) async fn reconcile_resolved_resources(orch: &Orchestrator) {
+    reconcile_resolved_resources_at(orch, chrono::Utc::now().timestamp_millis()).await
+}
+
+/// [`reconcile_resolved_resources`] as of `now_ms` (unix milliseconds).
+pub(crate) async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
     use crate::execution::resolution_cleanups::{self, Cleanup};
     use std::time::Instant;
     for db in orch.db.all_dbs().await {
         let started = Instant::now();
-        let owed = match resolution_cleanups::pending(&db).await {
+        let owed = match resolution_cleanups::pending(&db, now_ms).await {
             Ok(owed) => owed,
             Err(error) => {
                 log::warn!("Could not read owed resolution cleanups: {error}");
@@ -536,16 +578,18 @@ pub(crate) async fn reconcile_resolved_resources(orch: &Orchestrator) {
         let db_name = db.path().display().to_string();
         if owed.is_empty() {
             tracing::debug!(target: "execution::teardown", db = %db_name, read_ms,
-                trigger = "terminal_lifecycle", "resolved resource reconcile pass");
+                trigger = "lifecycle_tick", "resolved resource reconcile pass");
             continue;
         }
-        let (mut calls, mut issues) = (0usize, 0usize);
+        let (mut calls, mut issues, mut deferred) = (0usize, 0usize, 0usize);
         let calls_started = Instant::now();
         for cleanup in &owed {
             let Cleanup::Calls {
                 turn_id,
                 run_id,
                 resolution,
+                attempts,
+                pending_reason,
             } = cleanup
             else {
                 continue;
@@ -559,7 +603,21 @@ pub(crate) async fn reconcile_resolved_resources(orch: &Orchestrator) {
             {
                 continue;
             }
-            settle_resolution_calls(orch, &db, turn_id, run_id, *resolution).await;
+            let Some(reason) =
+                settle_resolution_calls(orch, &db, turn_id, run_id, *resolution).await
+            else {
+                continue;
+            };
+            match resolution_cleanups::defer_calls(&db, turn_id, *attempts, now_ms, &reason).await {
+                Ok(true) => {
+                    deferred += 1;
+                    log_deferral("calls", turn_id, *attempts, pending_reason, &reason);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("Could not defer resolution calls of turn {turn_id}: {error}")
+                }
+            }
         }
         let calls_ms = calls_started.elapsed().as_millis() as u64;
         let settle_started = Instant::now();
@@ -569,38 +627,65 @@ pub(crate) async fn reconcile_resolved_resources(orch: &Orchestrator) {
                 resolution,
                 generation,
                 token,
+                attempts,
+                pending_reason,
             } = cleanup
             else {
                 continue;
             };
             issues += 1;
-            retry_issue_cleanup(orch, &db, issue_id, *resolution, *generation, token).await;
+            let Some(reason) =
+                retry_issue_cleanup(orch, &db, issue_id, *resolution, *generation, token).await
+            else {
+                continue;
+            };
+            match resolution_cleanups::defer_issue(&db, issue_id, token, *attempts, now_ms, &reason)
+                .await
+            {
+                Ok(true) => {
+                    deferred += 1;
+                    log_deferral("issue", issue_id, *attempts, pending_reason, &reason);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("Could not defer resolution cleanup for {issue_id}: {error}")
+                }
+            }
         }
         let settle_ms = settle_started.elapsed().as_millis() as u64;
-        tracing::info!(target: "execution::teardown", db = %db_name, issues, calls, read_ms,
-            calls_ms, settle_ms, total_ms = started.elapsed().as_millis() as u64,
-            trigger = "terminal_lifecycle", "resolved resource reconcile pass");
+        tracing::info!(target: "execution::teardown", db = %db_name, issues, calls, deferred,
+            read_ms, calls_ms, settle_ms, total_ms = started.elapsed().as_millis() as u64,
+            trigger = "lifecycle_tick", "resolved resource reconcile pass");
+    }
+}
+
+/// Name a deferred entry and why it is still owed: at INFO the first time, and
+/// whenever the reason changes; an unchanged repeat only at DEBUG.
+fn log_deferral(kind: &str, subject: &str, attempts: i64, previous: &Option<String>, reason: &str) {
+    let retry_in_ms = crate::execution::resolution_cleanups::retry_delay_ms(attempts);
+    let attempts = attempts + 1;
+    if previous.as_deref() == Some(reason) {
+        tracing::debug!(target: "execution::teardown", kind, subject, attempts, retry_in_ms,
+            pending = reason, "resolution cleanup deferred");
+    } else {
+        tracing::info!(target: "execution::teardown", kind, subject, attempts, retry_in_ms,
+            pending = reason, "resolution cleanup deferred");
     }
 }
 
 /// Answer a resolution-cancelled turn's open calls, and retire its entry once
-/// none is open.
+/// none is open. Why the entry is still owed, when it is.
 async fn settle_resolution_calls(
     orch: &Orchestrator,
     db: &LocalDb,
     turn_id: &str,
     run_id: &str,
     resolution: crate::transitions::Resolution,
-) {
+) -> Option<String> {
     use crate::orchestrator::lifecycle::{open_call_names, settle_unanswered_calls};
-    let answered = || async {
-        open_call_names(db, run_id, turn_id)
-            .await
-            .map(|names| names.is_empty())
-    };
-    match answered().await {
-        Ok(true) => {}
-        Ok(false) => {
+    match open_call_names(db, run_id, turn_id).await {
+        Ok(names) if names.is_empty() => {}
+        Ok(_) => {
             if let Err(error) = settle_unanswered_calls(
                 orch,
                 run_id,
@@ -611,24 +696,28 @@ async fn settle_resolution_calls(
                 },
             ) {
                 log::warn!("Resolution call cleanup pending for turn {turn_id}: {error}");
-                return;
+                return Some(format!("unanswered call settlement failed: {error}"));
             }
-            if !matches!(answered().await, Ok(true)) {
-                return;
+            match open_call_names(db, run_id, turn_id).await {
+                Ok(names) if names.is_empty() => {}
+                Ok(names) => return Some(format!("calls still unanswered: {}", names.join(", "))),
+                Err(error) => return Some(format!("open calls unreadable: {error}")),
             }
         }
         Err(error) => {
             log::warn!("Could not read open calls of turn {turn_id}: {error}");
-            return;
+            return Some(format!("open calls unreadable: {error}"));
         }
     }
     if let Err(error) = crate::execution::resolution_cleanups::clear_calls(db, turn_id).await {
         log::warn!("Could not retire answered resolution calls of turn {turn_id}: {error}");
     }
+    None
 }
 
 /// Retry one resolved issue's settlement, if it still reads resolved at the
-/// generation its entry names; otherwise the entry is stale and goes.
+/// generation its entry names; otherwise the entry is stale and goes. Why the
+/// entry is still owed, when this pass left it owed.
 async fn retry_issue_cleanup(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -636,7 +725,7 @@ async fn retry_issue_cleanup(
     resolution: crate::transitions::Resolution,
     generation: i64,
     token: &str,
-) {
+) -> Option<String> {
     let current = db
         .query_opt(
             "SELECT status, resolution_generation FROM issues WHERE id=?1",
@@ -648,7 +737,7 @@ async fn retry_issue_cleanup(
         Ok(current) => current,
         Err(error) => {
             log::warn!("Could not read resolved issue {issue_id}: {error}");
-            return;
+            return Some(format!("the issue is unreadable: {error}"));
         }
     };
     let still_owed = current
@@ -663,24 +752,55 @@ async fn retry_issue_cleanup(
         {
             log::warn!("Could not retire stale resolution cleanup for {issue_id}: {error}");
         }
-        return;
+        return None;
     }
-    match issue_resource_jobs(db, issue_id).await {
-        Ok(job_ids) => match live_processes(orch, db, &job_ids).await {
-            Ok(live) => {
-                for job in live {
-                    if let Err(error) = crate::orchestrator::lifecycle::stop_job_for_resolution(
-                        orch, &job, resolution,
-                    ) {
-                        log::warn!("Resolution process cleanup pending for {job}: {error}");
-                    }
+    let job_ids = match issue_resource_jobs(db, issue_id).await {
+        Ok(job_ids) => job_ids,
+        Err(error) => {
+            log::warn!("Could not list resolved issue {issue_id}'s jobs: {error}");
+            return Some(format!("the issue's jobs are unreadable: {error}"));
+        }
+    };
+    let mut reasons = Vec::new();
+    match live_processes(orch, db, &job_ids).await {
+        Ok(live) => {
+            for job in &live {
+                if let Err(error) =
+                    crate::orchestrator::lifecycle::stop_job_for_resolution(orch, job, resolution)
+                {
+                    log::warn!("Resolution process cleanup pending for {job}: {error}");
                 }
             }
-            Err(error) => log::warn!("Resolution process census pending for {issue_id}: {error}"),
-        },
-        Err(error) => log::warn!("Could not list resolved issue {issue_id}'s jobs: {error}"),
+            if !live.is_empty() {
+                reasons.push(format!(
+                    "agent process exit not confirmed: {}",
+                    live.join(", ")
+                ));
+            }
+        }
+        Err(error) => {
+            log::warn!("Resolution process census pending for {issue_id}: {error}");
+            reasons.push(format!("process census pending: {error}"));
+        }
     }
-    let _ = settle_issue_resources(orch, db, issue_id, resolution).await;
+    // The token is the one this pass read before it listed the jobs, so an
+    // enrolment written since survives the clear.
+    let resources =
+        settle_job_resources(orch, db, issue_id, &job_ids, resolution, Some(token)).await;
+    reasons.extend(
+        resources
+            .into_iter()
+            .filter(|resource| {
+                resource.outcome == crate::issues::status::SettlementOutcome::CleanupPending
+            })
+            .map(|resource| match resource.diagnostic {
+                Some(diagnostic) => format!("{}: {diagnostic}", resource.uri),
+                None => resource.uri,
+            }),
+    );
+    // A process stopped above may have exited, and the entry retired, during
+    // the settlement; deferring a retired entry changes nothing.
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 /// A delegated child may have no issue, and branch-dependent work may belong

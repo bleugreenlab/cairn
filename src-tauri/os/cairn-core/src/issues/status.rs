@@ -1697,7 +1697,11 @@ mod tests {
              INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
                VALUES('t-new','s-new','job-queued',1,'pending','initial',2,2);"
         ).await.unwrap();
-        crate::execution::teardown::reconcile_resolved_resources(&orch).await;
+        // The failed pass deferred the turn's calls; the retry is due once
+        // the longest backoff has passed.
+        let retry_due = chrono::Utc::now().timestamp_millis()
+            + crate::execution::resolution_cleanups::RETRY_CAP_MS;
+        crate::execution::teardown::reconcile_resolved_resources_at(&orch, retry_due).await;
         assert!(
             crate::orchestrator::lifecycle::open_call_names(db, "r-post", "t-post")
                 .await

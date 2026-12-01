@@ -20,6 +20,14 @@
 //! - a turn cancelled by resolution records a `calls` entry through the
 //!   `resolution_cleanups_cancelled_turn` trigger (the migration's), and the
 //!   retry deletes it once the turn has no open call ([`clear_calls`]).
+//!
+//! A pass that leaves an entry owed defers it ([`defer_issue`],
+//! [`defer_calls`]) by [`retry_delay_ms`], and [`pending`] returns only the
+//! entries that are due. Every write of an `issue` entry makes it due at once,
+//! so an acquisition or re-resolution is never held behind a deferral. Most
+//! blockers clear without writing here (a process or terminal exits, a batch
+//! ends, a check request settles), so the delay is capped at a minute: that is
+//! the most a deferral adds before resolved resources are released.
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::transitions::Resolution;
@@ -38,13 +46,34 @@ pub(crate) enum Cleanup {
         /// This enrolment's token: [`clear_issue`] with it deletes this
         /// enrolment and no later one.
         token: String,
+        /// Passes that left this enrolment owed.
+        attempts: i64,
+        /// Why the last of them did.
+        pending_reason: Option<String>,
     },
     /// A resolution-cancelled turn that may still have unanswered calls.
     Calls {
         turn_id: String,
         run_id: String,
         resolution: Resolution,
+        attempts: i64,
+        pending_reason: Option<String>,
     },
+}
+
+/// The first retry of an entry a pass left owed.
+pub(crate) const RETRY_BASE_MS: i64 = 5_000;
+/// The longest an owed entry waits between passes.
+pub(crate) const RETRY_CAP_MS: i64 = 60_000;
+
+/// How long an entry that `attempts` earlier passes already left owed waits
+/// before the next: doubling from [`RETRY_BASE_MS`], capped at
+/// [`RETRY_CAP_MS`].
+pub(crate) fn retry_delay_ms(attempts: i64) -> i64 {
+    let doublings = attempts.clamp(0, 16) as u32;
+    RETRY_BASE_MS
+        .saturating_mul(1_i64 << doublings)
+        .min(RETRY_CAP_MS)
 }
 
 fn resolution_text(resolution: Resolution) -> &'static str {
@@ -65,7 +94,8 @@ pub(crate) fn parse_resolution(status: &str) -> Option<Resolution> {
 /// Record that `issue_id`, resolved as `resolution`, may still hold resources.
 /// The generation is the issue's own, read in the same statement, and the row
 /// is written only while the issue reads resolved. Every write mints a new
-/// token, so a settlement already under way cannot delete this enrolment.
+/// token, so a settlement already under way cannot delete or defer this
+/// enrolment, and makes the entry due now.
 pub(crate) async fn record_issue(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -79,7 +109,10 @@ pub(crate) async fn record_issue(
              resolution=excluded.resolution,
              resolution_generation=excluded.resolution_generation,
              token=excluded.token,
-             recorded_at=excluded.recorded_at",
+             recorded_at=excluded.recorded_at,
+             attempts=0,
+             retry_at_ms=NULL,
+             pending_reason=NULL",
         params![issue_id, resolution_text(resolution)],
     )
     .await?;
@@ -132,44 +165,99 @@ pub(crate) async fn clear_calls(db: &LocalDb, turn_id: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// Every owed cleanup in `db`, in one statement.
-pub(crate) async fn pending(db: &LocalDb) -> DbResult<Vec<Cleanup>> {
+/// A pass left the issue's enrolment `token` owed, after `attempts` earlier
+/// passes had: it is next due at `now_ms` plus [`retry_delay_ms`]. A newer
+/// enrolment is never deferred. Whether a row was deferred.
+pub(crate) async fn defer_issue(
+    db: &LocalDb,
+    issue_id: &str,
+    token: &str,
+    attempts: i64,
+    now_ms: i64,
+    reason: &str,
+) -> DbResult<bool> {
+    let deferred = db
+        .execute(
+            "UPDATE resolution_cleanups
+             SET attempts=attempts+1, retry_at_ms=?3, pending_reason=?4
+             WHERE kind='issue' AND subject_id=?1 AND token=?2",
+            params![
+                issue_id,
+                token,
+                now_ms.saturating_add(retry_delay_ms(attempts)),
+                reason
+            ],
+        )
+        .await?;
+    Ok(deferred > 0)
+}
+
+/// [`defer_issue`] for a turn's `calls` entry.
+pub(crate) async fn defer_calls(
+    db: &LocalDb,
+    turn_id: &str,
+    attempts: i64,
+    now_ms: i64,
+    reason: &str,
+) -> DbResult<bool> {
+    let deferred = db
+        .execute(
+            "UPDATE resolution_cleanups
+             SET attempts=attempts+1, retry_at_ms=?2, pending_reason=?3
+             WHERE kind='calls' AND subject_id=?1",
+            params![
+                turn_id,
+                now_ms.saturating_add(retry_delay_ms(attempts)),
+                reason
+            ],
+        )
+        .await?;
+    Ok(deferred > 0)
+}
+
+/// Every owed cleanup in `db` that is due at `now_ms`, in one statement.
+pub(crate) async fn pending(db: &LocalDb, now_ms: i64) -> DbResult<Vec<Cleanup>> {
     let rows = db
         .query_all(
-            "SELECT kind, subject_id, run_id, resolution, resolution_generation, token
-             FROM resolution_cleanups",
-            (),
+            "SELECT kind, subject_id, run_id, resolution, resolution_generation, token,
+                    attempts, pending_reason
+             FROM resolution_cleanups
+             WHERE retry_at_ms IS NULL OR retry_at_ms <= ?1",
+            params![now_ms],
             |row| {
                 Ok((
-                    row.text(0)?,
-                    row.text(1)?,
-                    row.opt_text(2)?,
-                    row.text(3)?,
-                    row.opt_i64(4)?,
-                    row.opt_text(5)?,
+                    (row.text(0)?, row.text(1)?, row.opt_text(2)?, row.text(3)?),
+                    (row.opt_i64(4)?, row.opt_text(5)?),
+                    (row.i64(6)?, row.opt_text(7)?),
                 ))
             },
         )
         .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(kind, subject, run, resolution, generation, token)| {
-            let resolution = parse_resolution(&resolution)?;
-            match kind.as_str() {
-                "issue" => Some(Cleanup::Issue {
-                    issue_id: subject,
-                    resolution,
-                    generation: generation.unwrap_or_default(),
-                    token: token.unwrap_or_default(),
-                }),
-                "calls" => Some(Cleanup::Calls {
-                    turn_id: subject,
-                    run_id: run?,
-                    resolution,
-                }),
-                _ => None,
-            }
-        })
+        .filter_map(
+            |((kind, subject, run, resolution), (generation, token), (attempts, reason))| {
+                let resolution = parse_resolution(&resolution)?;
+                match kind.as_str() {
+                    "issue" => Some(Cleanup::Issue {
+                        issue_id: subject,
+                        resolution,
+                        generation: generation.unwrap_or_default(),
+                        token: token.unwrap_or_default(),
+                        attempts,
+                        pending_reason: reason,
+                    }),
+                    "calls" => Some(Cleanup::Calls {
+                        turn_id: subject,
+                        run_id: run?,
+                        resolution,
+                        attempts,
+                        pending_reason: reason,
+                    }),
+                    _ => None,
+                }
+            },
+        )
         .collect())
 }
 

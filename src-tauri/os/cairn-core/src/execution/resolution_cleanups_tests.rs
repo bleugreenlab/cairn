@@ -1,6 +1,8 @@
 use super::*;
 use crate::db::DbState;
-use crate::execution::teardown::{reconcile_resolved_resources, settle_issue_resources};
+use crate::execution::teardown::{
+    reconcile_resolved_resources, reconcile_resolved_resources_at, settle_issue_resources,
+};
 use crate::orchestrator::Orchestrator;
 use crate::services::testing::TestServicesBuilder;
 use crate::storage::SearchIndex;
@@ -329,6 +331,146 @@ async fn an_idle_sweep_is_one_read_per_database() {
         .own_reads(reconcile_resolved_resources(&orch))
         .await;
     assert_eq!(reads.statements, 1);
+}
+
+/// An entry's retry schedule: (attempts, retry_at_ms, pending_reason).
+async fn schedule(db: &LocalDb, kind: &str, subject: &str) -> (i64, Option<i64>, Option<String>) {
+    db.query_opt(
+        "SELECT attempts, retry_at_ms, pending_reason FROM resolution_cleanups
+         WHERE kind=?1 AND subject_id=?2",
+        (kind.to_string(), subject.to_string()),
+        |row| Ok((row.i64(0)?, row.opt_i64(1)?, row.opt_text(2)?)),
+    )
+    .await
+    .unwrap()
+    .expect("the entry is still owed")
+}
+
+/// A resolved issue holding a running terminal that no executor answers for,
+/// so its stop is never confirmed: an owed cleanup no pass can finish.
+async fn stuck_orchestrator(name: &str, root: &Path) -> Orchestrator {
+    let db = fixture(name).await;
+    db.execute(
+        "INSERT INTO job_terminals(id,job_id,project_id,session_id,command,status,created_at,slug)
+         VALUES('terminal','done-job','p','session','sleep 100','running',1,'watch')",
+        (),
+    )
+    .await
+    .unwrap();
+    record(&db, "done").await;
+    orchestrator(db, root)
+}
+
+const NOW: i64 = 1_800_000_000_000;
+
+#[tokio::test]
+async fn an_owed_cleanup_that_cannot_finish_is_not_retried_every_tick() {
+    let root = tempfile::tempdir().unwrap();
+    let orch = stuck_orchestrator("cleanups-backoff.db", root.path()).await;
+    let db = &orch.db.local;
+    let ((), first) = db
+        .own_reads(reconcile_resolved_resources_at(&orch, NOW))
+        .await;
+    assert!(first.statements > 1, "the due entry is settled");
+    let (attempts, retry_at, reason) = schedule(db, "issue", "done").await;
+    assert_eq!((attempts, retry_at), (1, Some(NOW + RETRY_BASE_MS)));
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("cairn://p/p/2")),
+        "the pending step is named: {reason:?}"
+    );
+
+    let ((), second) = db
+        .own_reads(reconcile_resolved_resources_at(&orch, NOW + 1_000))
+        .await;
+    assert_eq!(second.statements, 1, "a deferred entry is not re-settled");
+    assert_eq!(schedule(db, "issue", "done").await.0, 1);
+
+    let due = NOW + RETRY_BASE_MS;
+    reconcile_resolved_resources_at(&orch, due).await;
+    let (attempts, retry_at, _) = schedule(db, "issue", "done").await;
+    assert_eq!(
+        (attempts, retry_at),
+        (2, Some(due + 2 * RETRY_BASE_MS)),
+        "once due it is settled again, and waits twice as long"
+    );
+    assert_eq!(retry_delay_ms(30), RETRY_CAP_MS);
+}
+
+#[tokio::test]
+async fn an_acquisition_makes_a_deferred_cleanup_due_again() {
+    let root = tempfile::tempdir().unwrap();
+    let orch = stuck_orchestrator("cleanups-rearm.db", root.path()).await;
+    let db = &orch.db.local;
+    reconcile_resolved_resources_at(&orch, NOW).await;
+    assert_eq!(schedule(db, "issue", "done").await.0, 1);
+    assert_eq!(note_acquisition(db, "child").await.unwrap(), 1);
+    assert_eq!(schedule(db, "issue", "done").await, (0, None, None));
+    let ((), pass) = db
+        .own_reads(reconcile_resolved_resources_at(&orch, NOW + 1_000))
+        .await;
+    assert!(pass.statements > 1, "the re-armed entry is settled at once");
+    assert_eq!(
+        schedule(db, "issue", "done").await.1,
+        Some(NOW + 1_000 + RETRY_BASE_MS),
+        "its backoff starts over"
+    );
+}
+
+#[tokio::test]
+async fn a_deferral_never_touches_a_newer_enrolment() {
+    let db = fixture("cleanups-defer-token.db").await;
+    record(&db, "done").await;
+    let earlier = issue_enrolment(&db, "done").await.unwrap().unwrap();
+    record(&db, "done").await;
+    assert!(!defer_issue(&db, "done", &earlier, 0, NOW, "stale")
+        .await
+        .unwrap());
+    assert_eq!(schedule(&db, "issue", "done").await, (0, None, None));
+}
+
+#[tokio::test]
+async fn issue_resource_jobs_seek_their_indexes() {
+    let db = fixture("cleanups-resource-jobs.db").await;
+    let plan = db
+        .query_all(
+            format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::execution::teardown::ISSUE_RESOURCE_JOBS_SQL
+            ),
+            ("done".to_string(),),
+            |row| row.text(3),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN jobs")
+            || step.starts_with("SCAN j ")
+            || step == "SCAN j"
+            || step.starts_with("SCAN source")),
+        "{plan:#?}"
+    );
+    for index in ["idx_jobs_issue_id", "idx_jobs_project_base_branch"] {
+        assert!(
+            plan.iter().any(|step| step.contains(index)),
+            "{index}: {plan:#?}"
+        );
+    }
+    let mut done = crate::execution::teardown::issue_resource_jobs(&db, "done")
+        .await
+        .unwrap();
+    done.sort();
+    assert_eq!(
+        done,
+        ["child", "dependent", "done-job"],
+        "its own job, that job's delegated child, and work cut from its branch"
+    );
+    let mut open = crate::execution::teardown::issue_resource_jobs(&db, "open")
+        .await
+        .unwrap();
+    open.sort();
+    assert_eq!(open, ["dependent", "open-job"]);
 }
 
 #[tokio::test]
