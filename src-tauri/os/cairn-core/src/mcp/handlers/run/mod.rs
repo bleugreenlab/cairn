@@ -858,10 +858,7 @@ async fn land_prepared_check_delta(
         .as_ref()
         .map_err(|reason| discarded(unprepared(reason)))?;
     let trace = guard.trace();
-    let admission = sealed.as_ref().map_or(
-        crate::orchestrator::BatchAdmission::None,
-        crate::orchestrator::BatchAdmission::Sealed,
-    );
+    let admission = crate::orchestrator::BatchAdmission::of(sealed.as_ref());
     let publication = slot_delta_publication(
         target,
         request,
@@ -1479,10 +1476,7 @@ impl<'a> PreparationKey<'a> {
     }
 
     fn admission(self) -> crate::orchestrator::BatchAdmission<'a> {
-        self.sealed.map_or(
-            crate::orchestrator::BatchAdmission::None,
-            crate::orchestrator::BatchAdmission::Sealed,
-        )
+        crate::orchestrator::BatchAdmission::of(self.sealed)
     }
 
     async fn prepare(self, orch: &Orchestrator) -> Result<PublicationCoordinate, String> {
@@ -1836,10 +1830,7 @@ async fn land_prepared_slot_delta(
         prior_since_ms,
     } = prepared;
     let trace = guard.trace();
-    let admission = sealed.as_ref().map_or(
-        crate::orchestrator::BatchAdmission::None,
-        crate::orchestrator::BatchAdmission::Sealed,
-    );
+    let admission = crate::orchestrator::BatchAdmission::of(sealed.as_ref());
     let publication = slot_delta_publication(
         target,
         request,
@@ -2255,7 +2246,11 @@ async fn logical_commit_barrier(
     delta: Option<&crate::fleet::MutationDelta>,
     request: Option<&CellRequest>,
     author: Option<&PublicationIdentity>,
-) -> (Option<RoutedPublication>, Vec<held::Drained>) {
+) -> (
+    Option<RoutedPublication>,
+    Vec<held::Drained>,
+    Option<SealedPublication>,
+) {
     const OPERATION: &str = "run commit barrier publication";
     let store = s.store_lock.as_deref();
     let owner_job_id = s
@@ -2277,7 +2272,7 @@ async fn logical_commit_barrier(
             sealed: sealed.as_ref(),
         };
         let barrier = prepared_barrier(orch, store, OPERATION, true, key, None).await;
-        return (None, barrier.drained);
+        return (None, barrier.drained, sealed);
     };
     let prepared = match (store, request) {
         (Some(_), Some(request)) => match resolve_runner_publication_target(resolution, request) {
@@ -2309,6 +2304,7 @@ async fn logical_commit_barrier(
     };
     match prepared {
         Ok((target, slot, request)) => {
+            let sealed = slot.sealed.clone();
             let (drained, landed) = delta_barrier(
                 orch,
                 store,
@@ -2329,7 +2325,7 @@ async fn logical_commit_barrier(
                 Ok(publication) => Ok((publication, target)),
                 Err(error) => Err(error),
             };
-            (Some(routed), drained)
+            (Some(routed), drained, sealed)
         }
         Err(failed) => {
             // This batch's delta never reached the store, so its sealed result
@@ -2342,7 +2338,7 @@ async fn logical_commit_barrier(
                 sealed: None,
             };
             let barrier = prepared_barrier(orch, store, OPERATION, true, key, None).await;
-            (Some(Err(failed)), barrier.drained)
+            (Some(Err(failed)), barrier.drained, None)
         }
     }
 }
@@ -2834,6 +2830,10 @@ pub(crate) struct LandingRungs<'a> {
     /// origin push then happens unconditionally, because nothing can prove no
     /// open PR depends on the branch.
     pub(crate) routed: Option<RoutedLanding<'a>>,
+    /// The admission the commit landed under, passed to the origin push. A run
+    /// batch's own row holds its branch until its call answers, after these
+    /// rungs, so its sealed result must be named here as at the landing.
+    pub(crate) admission: crate::orchestrator::BatchAdmission<'a>,
 }
 
 pub(crate) struct RoutedLanding<'a> {
@@ -2890,6 +2890,7 @@ pub(crate) async fn climb_landing_rungs(
                         orch,
                         rungs.store_dir,
                         rungs.branch,
+                        rungs.admission,
                     )
                     .await
                 }
@@ -3926,7 +3927,7 @@ pub(crate) mod slot_publication_tests {
                 .count(),
             1
         );
-        held::settle_drained(&orch, drained).await;
+        held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
         let first_head = landed_head(&orch, &fx.request.attempt_id).await;
         let SlotPublicationOutcome::Published { landed, .. } = second
             .expect("second publication drains the first batch")
@@ -4878,7 +4879,7 @@ pub(crate) mod slot_publication_tests {
             "unpublished",
             "a landing owes its push until it is settled"
         );
-        held::settle_drained(&orch, drained).await;
+        held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
         assert_eq!(
             held_status(&orch, "attempt-3231").await.0,
             "landed",
@@ -5089,7 +5090,8 @@ pub(crate) mod slot_publication_tests {
             "nothing moved the branch: {drained:?}"
         );
         assert_eq!(held_status(&orch, "attempt-3231").await.0, "unpublished");
-        let notes = held::settle_drained(&orch, drained).await;
+        let notes =
+            held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
         assert_eq!(
             held_status(&orch, "attempt-3231").await.0,
             "unpublished",
@@ -5307,41 +5309,7 @@ pub(crate) mod slot_publication_tests {
             return;
         };
         let orch = orchestrator(&fx).await;
-        let snapshot = serde_json::json!({
-            "recipe": {
-                "id": "recipe-default", "name": "Publication", "description": null,
-                "trigger": "manual", "nodes": [], "edges": []
-            },
-            "agents": {
-                "publisher": {
-                    "id": "publisher", "name": "Publisher", "description": "Publication",
-                    "prompt": "Publish", "tools": ["read", "write", "run"],
-                    "disallowedTools": null, "skills": null, "fence": "deny"
-                }
-            },
-            "skills": {},
-            "triggerContext": {
-                "issueId": "issue-1", "projectId": "project", "triggerType": "manual"
-            },
-            "delegatedPackets": [],
-            "createdAt": 1
-        });
-        orch.db
-            .local
-            .execute(
-                "UPDATE executions SET snapshot=?1 WHERE id='exec-1'",
-                (snapshot.to_string(),),
-            )
-            .await
-            .unwrap();
-        orch.db
-            .local
-            .execute(
-                "UPDATE jobs SET agent_config_id='publisher' WHERE id=?1",
-                (FEATURE_JOB.to_string(),),
-            )
-            .await
-            .unwrap();
+        seed_publisher_agent(&orch).await;
         let prepared =
             prepare_slot_publication(&orch, &fx.target, &fx.request, &fx.delta, "the batch", None)
                 .await
@@ -5622,6 +5590,229 @@ pub(crate) mod slot_publication_tests {
         assert_eq!(fx.bookmark(), fx.base);
     }
 
+    /// Give `FEATURE_JOB` an agent whose run may capture a committing batch.
+    async fn seed_publisher_agent(orch: &Orchestrator) {
+        let snapshot = serde_json::json!({
+            "recipe": {
+                "id": "recipe-default", "name": "Publication", "description": null,
+                "trigger": "manual", "nodes": [], "edges": []
+            },
+            "agents": {
+                "publisher": {
+                    "id": "publisher", "name": "Publisher", "description": "Publication",
+                    "prompt": "Publish", "tools": ["read", "write", "run"],
+                    "disallowedTools": null, "skills": null, "fence": "deny"
+                }
+            },
+            "skills": {},
+            "triggerContext": {
+                "issueId": "issue-1", "projectId": "project", "triggerType": "manual"
+            },
+            "delegatedPackets": [],
+            "createdAt": 1
+        });
+        orch.db
+            .local
+            .execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='exec-1'",
+                (snapshot.to_string(),),
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET agent_config_id='publisher' WHERE id=?1",
+                (FEATURE_JOB.to_string(),),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A committing batch's own inline-capture row holds its branch until its
+    /// call answers, which is after its commit lands and after the origin push
+    /// an open pull request requires. The landing and that push both name the
+    /// batch's sealed result, so a batch never reports itself as what blocks
+    /// its own publication, while an ordinary writer is still refused by it.
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn a_committing_batch_publishes_past_its_own_inline_capture() {
+        let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+            eprintln!("skipping a_committing_batch_publishes_past_its_own_inline_capture: jj not resolvable");
+            return;
+        };
+        let orch = orchestrator(&fx).await;
+        seed_publisher_agent(&orch).await;
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git(
+            &fx.repository,
+            &["remote", "add", "origin", &origin.path().to_string_lossy()],
+        );
+        git(&fx.repository, &["push", "-q", "origin", "main"]);
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO merge_requests
+                   (id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                    status, github_state, opened_at, updated_at)
+                 VALUES ('mr-feature', ?1, 'project', 'issue-1', 'PR', 'feature', 'main',
+                    'open', 'OPEN', 1, 1)",
+                (FEATURE_JOB.to_string(),),
+            )
+            .await
+            .unwrap();
+        let origin_tip = || {
+            git_stdout(
+                origin.path(),
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/heads/feature",
+                ],
+            )
+        };
+
+        // The batch captures its base inline, under the request its routed
+        // delta is later sealed for: the durable row the specimens named.
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: fx.home().to_string_lossy().into_owned(),
+            run_id: Some("run-feature".into()),
+            tool: "run".into(),
+            tool_use_id: Some("own-call".into()),
+            payload: serde_json::json!({"commands":[{"command":"true"}],"commit_msg":"the batch"}),
+            origin: None,
+        };
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(180),
+            None,
+        );
+        let control = BatchControl::with_request_id(&fx.request.request_id, true);
+        let _live = detached::LiveBatch::claim(&control);
+        let captured = capture_current_for_batch(&orch, &request, &control, true, deadlines)
+            .await
+            .expect("capture and durable admission");
+        let row = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .expect("its authority is durable");
+        assert_eq!(row.reason, detached::INLINE_CAPTURE);
+        assert!(row.holds_branch);
+
+        let context =
+            crate::mcp::handlers::run_context::lookup_run_by_id(&orch.db.local, "run-feature")
+                .await
+                .unwrap();
+        let settlement = RunBatchSettlement {
+            request: request.clone(),
+            run_context: Some(context),
+            commit_msg: Some("the batch".into()),
+            verdict_only: false,
+            revision_label: None,
+            logical_resolution: None,
+            snapshot_attribution: Default::default(),
+            store_lock: Some(fx.store().to_path_buf()),
+            routed_request: Some(fx.request.clone()),
+            cwd: request.cwd.clone(),
+            tool_use_id: "own-call".into(),
+            cd_advisory: String::new(),
+            interpreter_tip: None,
+            vcs: None,
+            status_before: None,
+            marker_escape: None,
+            node_scratch: None,
+            scratch_affinity: None,
+            node_default: None,
+            default_clear_notice: None,
+            machine_notes: Vec::new(),
+            prior_publication_since_ms: None,
+            item_count: 1,
+        };
+        let (routed, drained, sealed) = logical_commit_barrier(
+            &orch,
+            &settlement,
+            &captured,
+            "the batch",
+            Some(&fx.delta),
+            Some(&fx.request),
+            None,
+        )
+        .await;
+        assert!(drained.is_empty(), "{drained:?}");
+        let sealed = sealed.expect("the installed delta is the batch's own sealed result");
+        let (publication, target) = routed
+            .expect("a routed delta")
+            .expect("its own row does not hold its landing");
+        let SlotPublicationOutcome::Published { landed, export, .. } = publication.outcome else {
+            panic!("expected a publication, got {:?}", publication.outcome);
+        };
+        export.as_ref().expect("the landing exported");
+        assert_eq!(fx.bookmark(), landed.head);
+        let state = detached::load(&orch.db.local, &control.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        assert!(
+            matches!(
+                state,
+                detached::DetachedState::Parked | detached::DetachedState::Running
+            ),
+            "its call has not answered, so its row still holds the branch: {state:?}"
+        );
+
+        let ordinary = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                object_repository: &target.repository,
+                store_dir: &target.store_dir,
+                branch: &target.branch,
+                routed: Some(RoutedLanding {
+                    job_id: FEATURE_JOB,
+                    project_id: "project",
+                    db: &orch.db.local,
+                }),
+                admission: crate::orchestrator::BatchAdmission::None,
+            },
+            &landed.head,
+            Ok(()),
+        )
+        .await;
+        let refusal = ordinary
+            .published
+            .expect_err("an ordinary push is still held by the batch");
+        assert!(refusal.contains("its call is waiting inline"), "{refusal}");
+        assert_eq!(origin_tip(), "", "nothing was sent");
+
+        let own = climb_landing_rungs(
+            &orch,
+            &LandingRungs {
+                project_id: "project",
+                object_repository: &target.repository,
+                store_dir: &target.store_dir,
+                branch: &target.branch,
+                routed: Some(RoutedLanding {
+                    job_id: FEATURE_JOB,
+                    project_id: "project",
+                    db: &orch.db.local,
+                }),
+                admission: crate::orchestrator::BatchAdmission::of(Some(&sealed)),
+            },
+            &landed.head,
+            export,
+        )
+        .await;
+        own.published
+            .expect("the batch is not its own publication blocker");
+        assert_eq!(origin_tip(), landed.head, "its push reached origin");
+    }
+
     /// A commit barrier drains held deltas ahead of the batch's own: both held
     /// deltas land oldest first, each on the head the one before it left, and
     /// the own delta, planned on the prepared head, is planned again onto the
@@ -5689,7 +5880,7 @@ pub(crate) mod slot_publication_tests {
             2,
             "{drained:?}"
         );
-        held::settle_drained(&orch, drained).await;
+        held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
         let first = landed_head(&orch, "attempt-3231").await;
         let second = landed_head(&orch, "attempt-next").await;
         assert_eq!(
@@ -12746,6 +12937,9 @@ async fn settle_run_batch(
     // Held deltas this barrier republished. Settled once the store lock is
     // released, because their remaining rungs include an origin push.
     let mut drained = Vec::new();
+    // The barrier's own sealed result. This batch's durable row holds the
+    // branch until its call answers, after the rungs below push what landed.
+    let mut sealed: Option<SealedPublication> = None;
     let barrier = match s.logical_resolution.as_ref() {
         // A managed publication lands through the prepared barrier, which
         // releases the store lock before it returns: everything the arms below
@@ -12754,7 +12948,7 @@ async fn settle_run_batch(
         Some(resolution) => {
             let routed = match s.commit_msg.as_deref() {
                 Some(message) => {
-                    let (routed, barrier_drained) = logical_commit_barrier(
+                    let (routed, barrier_drained, barrier_sealed) = logical_commit_barrier(
                         orch,
                         s,
                         resolution,
@@ -12765,6 +12959,7 @@ async fn settle_run_batch(
                     )
                     .await;
                     drained = barrier_drained;
+                    sealed = barrier_sealed;
                     routed
                 }
                 None => None,
@@ -12835,6 +13030,9 @@ async fn settle_run_batch(
                                         project_id: &run.project_id,
                                         db,
                                     }),
+                                    admission: crate::orchestrator::BatchAdmission::of(
+                                        sealed.as_ref(),
+                                    ),
                                 },
                                 &head,
                                 export,
@@ -12876,6 +13074,9 @@ async fn settle_run_batch(
                                         project_id: &run.project_id,
                                         db,
                                     }),
+                                    admission: crate::orchestrator::BatchAdmission::of(
+                                        sealed.as_ref(),
+                                    ),
                                 },
                                 &landed.head,
                                 export,
@@ -12987,7 +13188,13 @@ async fn settle_run_batch(
     // commit would, so it owes the same checks.
     let committed = barrier.committed || held::any_landed(&drained);
     // Ahead of the batch's own outcome: the held commits landed first.
-    for note in held::settle_drained(orch, drained).await {
+    for note in held::settle_drained(
+        orch,
+        drained,
+        crate::orchestrator::BatchAdmission::of(sealed.as_ref()),
+    )
+    .await
+    {
         if !result.is_empty() {
             result.push_str("\n\n");
         }
@@ -14169,7 +14376,7 @@ mod barrier_lock_scope_tests {
         assert!(!body.contains("finalize_delta_receipt("));
         assert!(!body.contains("climb_landing_rungs("));
         let settle = source
-            .find("let (routed, barrier_drained) = logical_commit_barrier(")
+            .find("let (routed, barrier_drained, barrier_sealed) = logical_commit_barrier(")
             .expect("settlement publishes through the prepared barrier");
         let arms = settle
             + source[settle..]

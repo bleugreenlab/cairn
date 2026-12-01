@@ -90,7 +90,13 @@ impl Fixture {
     }
 
     async fn publish(&self) -> Result<(), String> {
-        publish_managed_branch(&self.orch, &self.store, BRANCH).await
+        publish_managed_branch(
+            &self.orch,
+            &self.store,
+            BRANCH,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
     }
 
     fn tip(&self) -> String {

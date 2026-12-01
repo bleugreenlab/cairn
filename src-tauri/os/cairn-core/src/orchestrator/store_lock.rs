@@ -1670,6 +1670,14 @@ pub(crate) enum BatchAdmission<'a> {
     LandingIssue(&'a str),
 }
 
+impl<'a> BatchAdmission<'a> {
+    /// A publication's own sealed result when it has one, an ordinary writer
+    /// otherwise.
+    pub(crate) fn of(sealed: Option<&'a crate::mcp::handlers::run::SealedPublication>) -> Self {
+        sealed.map_or(Self::None, Self::Sealed)
+    }
+}
+
 /// Why a branch writer was not admitted. In every case nothing was moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BranchAdmissionRefusal {

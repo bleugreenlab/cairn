@@ -773,18 +773,29 @@ fn stranded_held_message(row: &HeldRow, head: &str, paths: &[String]) -> String 
 
 /// Climb the remaining publication rungs for each held delta the drain landed,
 /// and render everything the drain did. Must run without the store lock.
-pub(crate) async fn settle_drained(orch: &Orchestrator, drained: Vec<Drained>) -> Vec<String> {
+///
+/// `admission` is the one the drain landed under: a run batch's own sealed
+/// result, whose still-open row must not refuse the push of what it drained.
+pub(crate) async fn settle_drained(
+    orch: &Orchestrator,
+    drained: Vec<Drained>,
+    admission: crate::orchestrator::BatchAdmission<'_>,
+) -> Vec<String> {
     let mut notes = Vec::with_capacity(drained.len());
     for entry in drained {
         notes.push(match entry {
             Drained::Note(note) => note,
-            Drained::Landed(landed) => settle_landed(orch, *landed).await,
+            Drained::Landed(landed) => settle_landed(orch, *landed, admission).await,
         });
     }
     notes
 }
 
-async fn settle_landed(orch: &Orchestrator, landed: LandedHeld) -> String {
+async fn settle_landed(
+    orch: &Orchestrator,
+    landed: LandedHeld,
+    admission: crate::orchestrator::BatchAdmission<'_>,
+) -> String {
     let LandedHeld {
         row,
         head,
@@ -812,6 +823,7 @@ async fn settle_landed(orch: &Orchestrator, landed: LandedHeld) -> String {
                 }),
                 _ => None,
             },
+            admission,
         },
         &head,
         export,
@@ -992,7 +1004,13 @@ async fn commit_barrier(
         .filter(|row| row.status == "unpublished")
         .collect();
     if !unpublished.is_empty() {
-        match crate::orchestrator::base_advance::publish_managed_branch(orch, &store, branch).await
+        match crate::orchestrator::base_advance::publish_managed_branch(
+            orch,
+            &store,
+            branch,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
         {
             Ok(()) => {
                 for row in &unpublished {
@@ -1035,7 +1053,14 @@ async fn commit_barrier(
             None,
         )
         .await;
-        notes.extend(settle_drained(orch, barrier.drained).await);
+        notes.extend(
+            settle_drained(
+                orch,
+                barrier.drained,
+                crate::orchestrator::BatchAdmission::None,
+            )
+            .await,
+        );
     }
     PrBarrier {
         notes,

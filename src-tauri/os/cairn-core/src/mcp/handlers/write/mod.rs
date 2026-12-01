@@ -445,7 +445,12 @@ async fn serve_one_step(
         // commits' remaining rungs (the origin push among them) can run now.
         attach_held_notes(
             report,
-            super::run::held::settle_drained(orch, drained).await,
+            super::run::held::settle_drained(
+                orch,
+                drained,
+                crate::orchestrator::BatchAdmission::None,
+            )
+            .await,
         )
     }
 }
@@ -2551,6 +2556,7 @@ async fn handle_write_attempt(
                             orch,
                             &resolution.repository_path,
                             &resolution.rev,
+                            crate::orchestrator::BatchAdmission::None,
                         )
                         .await
                     }

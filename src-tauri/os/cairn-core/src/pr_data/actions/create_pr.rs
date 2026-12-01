@@ -86,9 +86,14 @@ async fn publish_merge_request_branch(
 ) -> Result<String, String> {
     let branch = source_branch_for_merge_request(&orch.db.local, mr_id).await?;
     let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(repo_path));
-    crate::orchestrator::base_advance::publish_managed_branch(orch, &store, &branch)
-        .await
-        .map_err(|error| format!("could not publish `{branch}`: {error}"))?;
+    crate::orchestrator::base_advance::publish_managed_branch(
+        orch,
+        &store,
+        &branch,
+        crate::orchestrator::BatchAdmission::None,
+    )
+    .await
+    .map_err(|error| format!("could not publish `{branch}`: {error}"))?;
     Ok(branch)
 }
 

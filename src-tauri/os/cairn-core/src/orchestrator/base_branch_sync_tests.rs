@@ -838,8 +838,13 @@ impl PublishedParent {
     }
 
     async fn publish(&self) -> Result<(), String> {
-        crate::orchestrator::base_advance::publish_managed_branch(&self.orch, &self.store, PARENT)
-            .await
+        crate::orchestrator::base_advance::publish_managed_branch(
+            &self.orch,
+            &self.store,
+            PARENT,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
     }
 }
 

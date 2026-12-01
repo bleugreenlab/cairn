@@ -252,10 +252,16 @@ pub(crate) async fn managed_publication_claims(
 /// verdict is downgraded; the store records nothing, and the next publication
 /// re-sends the same head under the same lease, which origin already holding
 /// it accepts.
+///
+/// `admission` is the run batch this push publishes the sealed result of, if
+/// any. The push runs after that batch landed its commit but before its call
+/// answers, so its own durable row still holds the branch; naming it here lets
+/// the push go ahead while every other batch on the branch still refuses it.
 pub(crate) async fn publish_managed_branch(
     orch: &Orchestrator,
     store: &Path,
     branch: &str,
+    admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<(), String> {
     crate::orchestrator::base_branch_sync::refuse_if_behind_origin(orch, store, branch).await?;
     let reservation = orch
@@ -288,6 +294,7 @@ pub(crate) async fn publish_managed_branch(
         branch,
         owner: &owner,
         reservation: &reservation,
+        admission,
     };
     let published = publisher.publish().await?;
     let observation = orch.base_branch_sync.observe();
@@ -316,13 +323,14 @@ pub(crate) async fn publish_managed_branch(
 /// barrier, exactly as a commit would leave it.
 ///
 /// The caller holds no reservation on the branch: this reserves it, through
-/// [`publish_managed_branch`].
+/// [`publish_managed_branch`], which `admission` is passed to.
 pub(crate) async fn publish_carried_branch(
     orch: &Orchestrator,
     project_id: &str,
     owner_job_id: &str,
     store: &Path,
     branch: &str,
+    admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<bool, String> {
     use crate::merge_requests::queries::{
         publication_requirement_for_managed_branch, PublicationRequirement,
@@ -333,7 +341,7 @@ pub(crate) async fn publish_carried_branch(
     match publication_requirement_for_managed_branch(&db, owner_job_id, project_id, branch).await {
         PublicationRequirement::DeferredUntilPublication => Ok(false),
         PublicationRequirement::RequiredForOpenPr => {
-            publish_managed_branch(orch, store, branch).await?;
+            publish_managed_branch(orch, store, branch, admission).await?;
             Ok(true)
         }
     }
@@ -386,6 +394,8 @@ struct Publisher<'a> {
     branch: &'a str,
     owner: &'a BranchOwner,
     reservation: &'a crate::orchestrator::BranchReservation,
+    /// Passed to every write permit this publication mints.
+    admission: crate::orchestrator::BatchAdmission<'a>,
 }
 
 impl Publisher<'_> {
@@ -461,7 +471,7 @@ impl Publisher<'_> {
                 self.reservation,
                 &self.owner.project_id,
                 self.branch,
-                crate::orchestrator::BatchAdmission::None,
+                self.admission,
             )
             .await
             .map(drop)?;
@@ -658,7 +668,7 @@ impl Publisher<'_> {
                     self.reservation,
                     &self.owner.project_id,
                     branch,
-                    crate::orchestrator::BatchAdmission::None,
+                    self.admission,
                 )
                 .await?;
             let ahead = observed != head && self.is_ancestor(head, &observed).await?;
@@ -6247,7 +6257,14 @@ mod tests {
         // What already needed origin before the advance is already there: the
         // open PR's head, and the base its child PR was opened against.
         for branch in [OPEN, INTEGRATION] {
-            publish_managed_branch(&orch, &store, branch).await.unwrap();
+            publish_managed_branch(
+                &orch,
+                &store,
+                branch,
+                crate::orchestrator::BatchAdmission::None,
+            )
+            .await
+            .unwrap();
         }
         let origin_head = |branch: &str| {
             git_stdout(
@@ -6326,9 +6343,14 @@ mod tests {
 
         // Opening a pull request publishes first (`PrVcs::publish`), through
         // this barrier.
-        publish_managed_branch(&orch, &store, LOCAL)
-            .await
-            .expect("an untouched branch publishes when its pull request opens");
+        publish_managed_branch(
+            &orch,
+            &store,
+            LOCAL,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
+        .expect("an untouched branch publishes when its pull request opens");
         assert_eq!(origin_head(LOCAL), store_tip(LOCAL));
     }
 

@@ -575,14 +575,19 @@ impl PrVcs {
     /// what was published, so a success here is a fact rather than an exit code.
     async fn publish(&self, orch: &Orchestrator) -> Result<(), String> {
         let store = crate::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
-        crate::orchestrator::base_advance::publish_managed_branch(orch, &store, &self.branch)
-            .await
-            .map_err(|error| {
-                format!(
-                    "could not publish `{}` to GitHub, so no pull request was opened: {error}",
-                    self.branch
-                )
-            })
+        crate::orchestrator::base_advance::publish_managed_branch(
+            orch,
+            &store,
+            &self.branch,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "could not publish `{}` to GitHub, so no pull request was opened: {error}",
+                self.branch
+            )
+        })
     }
 
     /// Resolve the runner-owned logical bookmark recorded as the merge request head.
@@ -1346,7 +1351,13 @@ async fn ensure_base_branch_on_origin(
     {
         return Ok(());
     }
-    crate::orchestrator::base_advance::publish_managed_branch(orch, &store, base_branch).await
+    crate::orchestrator::base_advance::publish_managed_branch(
+        orch,
+        &store,
+        base_branch,
+        crate::orchestrator::BatchAdmission::None,
+    )
+    .await
 }
 
 /// Whether `base_branch` must be pushed for a pull request to target it: not

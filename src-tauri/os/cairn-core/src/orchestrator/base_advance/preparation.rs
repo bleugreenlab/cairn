@@ -996,6 +996,9 @@ pub(crate) async fn prepare_branch(
     use crate::pr_data::actions::merge_metrics::{note_preparation, PreparationNote};
     let branch = request.branch.clone();
     let caller_reserved = request.reservation.is_some();
+    // The publication this preparation serves still holds the branch with its
+    // own batch row, so the carry's push names it as the landing will.
+    let sealed = request.sealed.clone();
     let started = std::time::Instant::now();
     // Before the relationship is read: the owner check would otherwise answer
     // first, and a request branch has no owner to find.
@@ -1029,6 +1032,7 @@ pub(crate) async fn prepare_branch(
                 &owner,
                 &prepared.store,
                 &prepared.branch,
+                crate::orchestrator::BatchAdmission::of(sealed.as_ref()),
             )
             .await
             {
