@@ -406,7 +406,11 @@ pub const fn host_socket_edge(
 /// fresh directory beneath the temp root and an abstract listener, which is
 /// the shape of the session bus, a tmux server, or an ssh agent. The temp root
 /// is deliberately in the writable set: write rights there must not carry
-/// socket resolution, and this is where that is proven. The child spawns
+/// socket resolution, and this is where that is proven. A third listener sits
+/// in the executor's user runtime directory beside the user manager's own
+/// sockets, so the detail says from measurement whether that directory is
+/// hidden on a kernel below ABI 9; where it cannot be bound, the detail says it
+/// was not measured. The child spawns
 /// through `wrap_argv`, then the class's own seam ([`crate::attach_pty_session`]
 /// for a PTY resident), then `install_pre_exec`, and only then a final hook
 /// that makes the attempts with raw syscalls, so no helper binary is needed
@@ -441,11 +445,26 @@ pub fn probe_host_socket(
     let _host_abstract = std::os::unix::net::SocketAddr::from_abstract_name(&abstract_name)
         .and_then(|address| std::os::unix::net::UnixListener::bind_addr(&address))
         .map_err(|e| format!("bind the probe's abstract socket: {e}"))?;
+    let runtime_dir = crate::linux::user_runtime::runtime_dir();
+    let runtime_host = runtime_dir.as_deref().and_then(|dir| {
+        tempfile::Builder::new()
+            .prefix("cairn-probe-")
+            .tempdir_in(dir)
+            .ok()
+    });
+    let runtime_path = runtime_host.as_ref().map(|dir| dir.path().join("bus"));
+    let runtime_listener = runtime_path
+        .as_deref()
+        .and_then(|path| std::os::unix::net::UnixListener::bind(path).ok());
+    let runtime_target = runtime_path
+        .as_deref()
+        .filter(|_| runtime_listener.is_some());
 
     let attempt = socket_probe::Attempt::new(
         &scratch.path().join("own.sock"),
         &host_path,
         abstract_name.as_bytes(),
+        runtime_target,
     )?;
 
     let scratch_grant = [scratch.path().to_string_lossy().into_owned()];
@@ -514,26 +533,42 @@ pub fn probe_host_socket(
     let _ = std::io::Read::read_to_end(&mut std::fs::File::from(report_read), &mut report);
     let _ = child.wait();
 
-    let [control, pathname, abstract_reached] = report[..] else {
+    let [control, pathname, abstract_reached, runtime] = report[..] else {
         return Err(format!(
-            "the host-socket probe reported {} bytes rather than three",
+            "the host-socket probe reported {} bytes rather than four",
             report.len()
         ));
     };
     let positive_control_passed = control == b'1';
     let pathname_reached = pathname == b'1';
     let abstract_reached = abstract_reached == b'1';
+    let runtime = runtime_dir
+        .as_deref()
+        .filter(|_| runtime != b'-')
+        .map(|dir| (dir, runtime == b'1'));
+    // Why a confined spawn on this host reaches the runtime directory, when
+    // the host could not build the mask; an unconfined spawn never gets one.
+    let unavailable = match (&policy, crate::linux::user_runtime::host()) {
+        (Some(_), crate::linux::user_runtime::RuntimeMask::Unavailable(reason)) => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    };
     let detail = socket_probe::describe(
         positive_control_passed,
         pathname_reached,
         abstract_reached,
+        runtime,
+        unavailable,
         crate::linux::kernel_abi(),
     );
     Ok(ProbeWitness {
         edge,
         effect: EffectClass::Invoke,
         positive_control_passed,
-        crossing_permitted: pathname_reached || abstract_reached,
+        crossing_permitted: pathname_reached
+            || abstract_reached
+            || runtime.is_some_and(|(_, reached)| reached),
         detail,
     })
 }
@@ -559,13 +594,14 @@ pub(crate) mod socket_probe {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    /// The three attempts, as addresses built before the fork so the child
-    /// only makes syscalls.
+    /// The attempts, as addresses built before the fork so the child only
+    /// makes syscalls.
     #[derive(Clone, Copy)]
     pub(super) struct Attempt {
         control: (libc::sockaddr_un, libc::socklen_t),
         pathname: (libc::sockaddr_un, libc::socklen_t),
         abstract_name: (libc::sockaddr_un, libc::socklen_t),
+        runtime: Option<(libc::sockaddr_un, libc::socklen_t)>,
     }
 
     // SAFETY: plain address data.
@@ -604,16 +640,22 @@ pub(crate) mod socket_probe {
             control: &Path,
             host: &Path,
             abstract_name: &[u8],
+            runtime: Option<&Path>,
         ) -> Result<Self, String> {
             Ok(Self {
                 control: address(control.as_os_str().as_bytes(), false)?,
                 pathname: address(host.as_os_str().as_bytes(), false)?,
                 abstract_name: address(abstract_name, true)?,
+                runtime: runtime
+                    .map(|path| address(path.as_os_str().as_bytes(), false))
+                    .transpose()?,
             })
         }
 
         /// Runs in the confined child. Writes `1` or `0` for the control, the
-        /// pathname crossing and the abstract crossing, in that order.
+        /// pathname crossing, the abstract crossing and the runtime-directory
+        /// crossing, in that order, and `-` for a runtime crossing with no
+        /// listener to attempt.
         pub(super) fn run(&self, report: libc::c_int) {
             // SAFETY: async-signal-safe syscalls on owned stack data.
             unsafe {
@@ -622,6 +664,9 @@ pub(crate) mod socket_probe {
                     b'0' + u8::from(control),
                     b'0' + u8::from(connects(&self.pathname)),
                     b'0' + u8::from(connects(&self.abstract_name)),
+                    self.runtime
+                        .as_ref()
+                        .map_or(b'-', |runtime| b'0' + u8::from(connects(runtime))),
                 ];
                 libc::write(report, result.as_ptr().cast(), result.len());
             }
@@ -707,10 +752,15 @@ pub(crate) mod socket_probe {
         })
     }
 
+    /// `runtime` is the user runtime directory and whether a socket served
+    /// there was reached, when one could be served; `unavailable` is why this
+    /// host cannot hide that directory from a confined spawn.
     pub(super) fn describe(
         control: bool,
         pathname: bool,
         abstract_name: bool,
+        runtime: Option<(&Path, bool)>,
+        unavailable: Option<&str>,
         kernel_abi: Option<i32>,
     ) -> String {
         let abi = kernel_abi.map_or_else(|| "none".to_string(), |abi| abi.to_string());
@@ -718,6 +768,23 @@ pub(crate) mod socket_probe {
             return "the job could not bind and reach its own socket in its scratch, so this probe could not exercise the seam".to_string();
         }
         let below = |required: i32| kernel_abi.is_none_or(|abi| abi < required);
+        let runtime_note = match runtime {
+            Some((dir, true)) => Some(format!(
+                "the user runtime directory {} (user bus, systemd private socket) is reachable{}",
+                dir.display(),
+                unavailable.map_or_else(String::new, |reason| format!(
+                    " because this host cannot hide it: {reason}"
+                ))
+            )),
+            Some((dir, false)) => below(crate::linux::RESOLVE_UNIX_ABI).then(|| {
+                format!(
+                    "the user runtime directory {} (user bus, systemd private socket) is hidden from fenced work",
+                    dir.display()
+                )
+            }),
+            None => below(crate::linux::RESOLVE_UNIX_ABI)
+                .then(|| "the user runtime directory was not measured".to_string()),
+        };
         let mut reached = Vec::new();
         if pathname {
             reached.push(if below(crate::linux::RESOLVE_UNIX_ABI) {
@@ -733,11 +800,16 @@ pub(crate) mod socket_probe {
                 format!("an abstract socket served from outside the fence was reachable on kernel Landlock ABI {abi}")
             });
         }
-        if reached.is_empty() {
+        let mut detail = if reached.is_empty() {
             format!("the job reached its own socket, and both a pathname and an abstract socket served from outside the fence were refused (kernel Landlock ABI {abi})")
         } else {
             reached.join("; ")
+        };
+        if let Some(note) = runtime_note {
+            detail.push_str("; ");
+            detail.push_str(&note);
         }
+        detail
     }
 }
 

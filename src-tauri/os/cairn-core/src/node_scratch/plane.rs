@@ -19,7 +19,7 @@
 //! writes the result, and advances the authority by compare-and-swap.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -180,6 +180,29 @@ impl ScratchPlaneState {
             let _ = std::fs::remove_dir_all(upload.staging);
         }
     }
+
+    /// Remove write-back staging an earlier process left under
+    /// `node-scratch-store/.uploads/`: older than an upload may live and named
+    /// by no session in flight here.
+    pub(crate) fn reclaim_orphaned_uploads(&self, config_dir: &Path) {
+        let live: HashSet<PathBuf> = self
+            .uploads
+            .lock()
+            .unwrap()
+            .values()
+            .map(|upload| upload.staging.clone())
+            .collect();
+        crate::orchestrator::object_plane::reclaim_stale_entries(
+            &uploads_root(config_dir),
+            std::time::Duration::from_millis(UPLOAD_TTL_MS as u64),
+            "node scratch upload staging",
+            |path| live.contains(path),
+        );
+    }
+}
+
+fn uploads_root(config_dir: &Path) -> PathBuf {
+    store::store_root(config_dir).join(".uploads")
 }
 
 /// The scratch routes, to be mounted at `<object channel>/scratch`.
@@ -470,9 +493,7 @@ async fn begin(
                 }
             };
             let upload_id = uuid::Uuid::new_v4().to_string();
-            let staging = store::store_root(&orch.config_dir)
-                .join(".uploads")
-                .join(&upload_id);
+            let staging = uploads_root(&orch.config_dir).join(&upload_id);
             orch.object_plane.scratch.uploads.lock().unwrap().insert(
                 upload_id.clone(),
                 UploadSession {

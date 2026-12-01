@@ -8295,7 +8295,7 @@ fn linux_fence_summary(
             "- Fence: writes and host sockets (reads are not confined on Linux)\n".to_string()
         }
         Some(EdgeDisposition::Ambient { observed, .. }) => format!(
-            "- Fence: writes only; host sockets reachable ({}) (reads are not confined on Linux)\n",
+            "- Fence: writes only; NOT socket-fenced; host sockets reachable ({}) (reads are not confined on Linux)\n",
             observed.detail
         ),
         Some(EdgeDisposition::Constrained { observed, .. }) => format!(
@@ -9656,7 +9656,7 @@ mod tests {
         }));
         assert!(
             ambient.starts_with(
-                "- Fence: writes only; host sockets reachable (kernel Landlock ABI 7 < 9"
+                "- Fence: writes only; NOT socket-fenced; host sockets reachable (kernel Landlock ABI 7 < 9"
             ),
             "{ambient}"
         );

@@ -332,7 +332,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "performance",
         Lifecycle {
             keyed_on: "the node scratch",
-            enforcer: "node_scratch::store::delete when the node closes",
+            enforcer: "node_scratch::store::delete when the node closes; .uploads/ write-back staging by its expiry and ObjectPlaneState::reclaim_orphaned_uploads at startup",
         },
     ),
     // The orchestrator's database and its derivatives. Exact names: a
@@ -398,8 +398,9 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "object-upload-staging",
         "cairn-transport object uploads, ObjectPlane::stage_delta",
         "performance",
-        Undecided {
-            issue: "cairn://p/cairn/7022",
+        Window {
+            max_age_secs: 60 * 60,
+            enforcer: "staged receipts expire in memory; ObjectPlaneState::reclaim_orphaned_uploads at startup and each staging reclaims files past that",
         },
     ),
     dir(

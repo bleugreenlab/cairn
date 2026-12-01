@@ -354,7 +354,16 @@ async fn upload_delta(
         content_hash,
         pack_checksum: validated.pack_checksum,
     };
-    match object_plane.stage_delta(&server.staging, receipt.clone(), &validated.pack) {
+    let received = server
+        .staging
+        .join(format!(".incoming-{}.pack", receipt.receipt_id));
+    if std::fs::create_dir_all(&server.staging)
+        .and_then(|()| std::fs::write(&received, &validated.pack))
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    match object_plane.stage_delta(&server.staging, receipt.clone(), &received) {
         Ok(_) => Json(receipt).into_response(),
         Err(_) => StatusCode::CONFLICT.into_response(),
     }

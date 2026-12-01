@@ -254,6 +254,8 @@ fn another_process_environment_is_refused_but_a_descendant_is_readable() {
     let script = format!(
         "cat /proc/{pid}/environ >/dev/null 2>&1 && echo environ-read; \
          readlink /proc/{pid}/cwd >/dev/null 2>&1 && echo cwd-read; \
+         readlink /proc/{pid}/root >/dev/null 2>&1 && echo root-read; \
+         cat /proc/{pid}/root/etc/hostname >/dev/null 2>&1 && echo root-traversed; \
          sleep 5 & own=$!; cat /proc/$own/environ >/dev/null 2>&1 && echo own-read; kill $own"
     );
     let mut command = Command::new("/bin/sh");
@@ -265,6 +267,8 @@ fn another_process_environment_is_refused_but_a_descendant_is_readable() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("environ-read"), "{stdout}");
     assert!(!stdout.contains("cwd-read"), "{stdout}");
+    assert!(!stdout.contains("root-read"), "{stdout}");
+    assert!(!stdout.contains("root-traversed"), "{stdout}");
     assert!(
         stdout.contains("own-read"),
         "a descendant must stay inspectable: {stdout}"
@@ -421,12 +425,163 @@ fn a_pty_resident_is_fenced() {
     expect_refused_or_reachable(connected, "a PTY resident's connect to an outside socket");
 }
 
+/// `capget(2)`: 1 if any effective or permitted capability is held.
+unsafe fn holds_a_capability() -> u8 {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut header = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    if libc::syscall(
+        libc::SYS_capget,
+        &mut header as *mut Header,
+        data.as_mut_ptr(),
+    ) != 0
+    {
+        return u8::MAX;
+    }
+    u8::from(
+        data.iter()
+            .any(|set| set.effective != 0 || set.permitted != 0),
+    )
+}
+
+/// A socket this test serves in the user runtime directory, when this process
+/// may create one there: a process already inside a write fence may not.
+fn serve_in_runtime_dir(
+    dir: &Path,
+) -> Option<(tempfile::TempDir, std::os::unix::net::UnixListener)> {
+    let served = tempfile::Builder::new()
+        .prefix("cairn-")
+        .tempdir_in(dir)
+        .ok()?;
+    let listener = std::os::unix::net::UnixListener::bind(served.path().join("bus")).ok()?;
+    Some((served, listener))
+}
+
+/// cairn/7873: the user manager's bus and private socket live in the user
+/// runtime directory, and below ABI 9 nothing in Landlock refuses them. Each
+/// is reached by explicit address -- the live bus and private socket where the
+/// host serves them (connect only; nothing is sent), and a socket this test
+/// serves beside them -- through the batch and PTY seams after trying to lift
+/// the mask. Each is refused exactly where this host says: by Landlock from
+/// ABI 9, hidden where the mask was built, and reachable where it could not
+/// be, which is what the inventory then reports.
+#[test]
+fn a_socket_in_the_user_runtime_directory_is_hidden_exactly_where_the_host_says() {
+    use crate::linux::user_runtime::{host, runtime_dir, RuntimeMask};
+    const ABSENT: u8 = 254;
+
+    let mask = host();
+    eprintln!("user runtime mask on this host: {}", mask.summary());
+    let Some(dir) = runtime_dir() else {
+        assert!(
+            !matches!(mask, RuntimeMask::Masked(_)),
+            "a mask with no runtime directory to hide: {mask:?}"
+        );
+        return;
+    };
+    let served = serve_in_runtime_dir(&dir);
+    let is_socket = |path: &Path| {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    };
+    let candidates = [
+        dir.join("bus"),
+        dir.join("systemd/private"),
+        served
+            .as_ref()
+            .map_or_else(PathBuf::new, |(at, _)| at.path().join("bus")),
+    ];
+    let targets: Vec<Option<Address>> = candidates
+        .iter()
+        .map(|path| is_socket(path).then(|| pathname(path)))
+        .collect();
+    let names: Vec<_> = candidates.iter().map(|path| path.display()).collect();
+    assert!(
+        targets.iter().any(Option::is_some),
+        "no user-manager socket and nowhere to serve one in {}",
+        dir.display()
+    );
+    let targets: [Option<Address>; 3] = targets.try_into().unwrap();
+    let connect_all = move || unsafe {
+        targets
+            .map(|target| target.map_or(ABSENT, |target| connect_errno(&target, libc::SOCK_STREAM)))
+    };
+    let job = Job::new();
+
+    for pty in [false, true] {
+        let [unmounted, capable, bus, private, own] =
+            fenced(Some(&job.policy()), pty, move || unsafe {
+                let unmounted = libc::umount2(c"/run/user".as_ptr(), libc::MNT_DETACH) == 0;
+                let [bus, private, own] = connect_all();
+                [u8::from(unmounted), holds_a_capability(), bus, private, own]
+            });
+        assert_eq!(
+            unmounted, 0,
+            "pty={pty}: a fenced child unmounted /run/user"
+        );
+        assert_eq!(capable, 0, "pty={pty}: a fenced child holds a capability");
+        for (name, connected) in names.iter().zip([bus, private, own]) {
+            if connected == ABSENT {
+                continue;
+            }
+            match mask {
+                RuntimeMask::NotNeeded => {
+                    assert_eq!(connected, libc::EACCES as u8, "pty={pty}: {name}")
+                }
+                RuntimeMask::Masked(_) => assert_eq!(
+                    connected,
+                    libc::ENOENT as u8,
+                    "pty={pty}: {name} must be hidden ({})",
+                    mask.summary()
+                ),
+                RuntimeMask::Unavailable(reason) => {
+                    assert!(!sockets_refused());
+                    assert_eq!(
+                        connected, 0,
+                        "pty={pty}: {name} is reachable where the mask is unavailable ({reason}); the probe must say so"
+                    );
+                }
+            }
+        }
+    }
+
+    let [_, _, bus, private, own] = fenced(None, false, move || {
+        let [bus, private, own] = connect_all();
+        [0, 0, bus, private, own]
+    });
+    for (name, connected) in names.iter().zip([bus, private, own]) {
+        assert!(
+            connected == 0 || connected == ABSENT,
+            "{name} is live unfenced"
+        );
+    }
+}
+
 /// The probe the inventory carries reports what this kernel enforces, for each
 /// seam it covers.
 #[test]
 fn the_host_socket_probe_reports_what_this_kernel_enforces() {
+    use crate::linux::user_runtime::{host, runtime_dir, RuntimeMask};
     use cairn_common::executor_protocol::{PolicyMode, ProcessClass};
 
+    let runtime_measured = runtime_dir()
+        .as_deref()
+        .and_then(serve_in_runtime_dir)
+        .is_some();
     for class in [
         ProcessClass::BatchSpawn,
         ProcessClass::PipedResident,
@@ -445,6 +600,20 @@ fn the_host_socket_probe_reports_what_this_kernel_enforces() {
                 "{class:?} {mode:?}: {}",
                 witness.detail()
             );
+            let expected = match host() {
+                RuntimeMask::Masked(_) => Some("is hidden from fenced work"),
+                RuntimeMask::Unavailable(_) => {
+                    Some("is reachable because this host cannot hide it")
+                }
+                RuntimeMask::NotNeeded => None,
+            };
+            if let Some(expected) = expected.filter(|_| runtime_measured) {
+                assert!(
+                    witness.detail().contains(expected),
+                    "{class:?} {mode:?}: {}",
+                    witness.detail()
+                );
+            }
         }
         let unconfined =
             crate::containment::probe_host_socket(class, PolicyMode::Unconfined).unwrap();

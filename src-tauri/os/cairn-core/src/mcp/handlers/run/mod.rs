@@ -4313,8 +4313,11 @@ pub(crate) mod slot_publication_tests {
             .as_millis() as u64;
         orch.object_plane
             .issue_credential(executor_id, "device", "runner", generation, now);
+        std::fs::create_dir_all(staging).unwrap();
+        let received = staging.join(format!(".incoming-{}.pack", receipt.receipt_id));
+        std::fs::write(&received, &pack).unwrap();
         orch.object_plane
-            .stage_delta(staging, receipt.clone(), &pack)
+            .stage_delta(staging, receipt.clone(), &received)
             .unwrap();
         receipt
     }

@@ -24,7 +24,9 @@
 //! effort, so an older kernel still runs fenced work with what it can enforce
 //! and [`enforcement_description`] says exactly what that is. Below ABI 9 the
 //! socket boundary does not exist, and the containment probe measures it as
-//! `Ambient` rather than letting the write fence imply it.
+//! `Ambient` rather than letting the write fence imply it. There, on a host
+//! that can build an unprivileged user namespace, [`user_runtime`] hides the
+//! user manager's runtime directory from every fenced spawn instead.
 //!
 //! A page-call policy ([`SandboxPolicy::for_page_call`]) narrows two more
 //! axes in the same ruleset. Its read scope is an allowlist, so the ruleset
@@ -38,6 +40,8 @@
 //! (landlock would require allowlisting every readable root minus the
 //! denylist), and signal scoping (`LANDLOCK_SCOPE_SIGNAL`), which would stop a
 //! batch signalling its own job's processes from earlier batches and terminals.
+
+pub(crate) mod user_runtime;
 
 use super::{NetworkScope, ReadScope, SandboxPolicy};
 use std::io;
@@ -183,12 +187,13 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         ),
     };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} user-runtime={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
         writable.join(","),
         resolvable.join(","),
+        user_runtime::host().summary(),
     )
 }
 
@@ -213,7 +218,20 @@ pub fn is_available() -> bool {
 /// [`SandboxPolicy::writable_paths`] and from
 /// [`SandboxPolicy::socket_resolvable_paths`], so both boundaries exclude it
 /// without a Linux-specific branch.
+///
+/// Below ABI 9, on a host whose [`user_runtime::host`] measured the mask as
+/// buildable, the hook first hides the user runtime directory; a spawn whose
+/// mask fails is refused like one whose write floor fails.
 pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) {
+    // Keep clients such as libsystemd-linked tmux from discovering the host
+    // user manager. On its own this is not isolation: an explicit address
+    // still reaches a socket the runtime mask or Landlock does not cover.
+    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    cmd.env_remove("XDG_RUNTIME_DIR");
+    let runtime_mask = match user_runtime::host() {
+        user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
+        _ => None,
+    };
     let (writable, resolvable) = rule_paths(policy);
     let readable = match &policy.reach.reads {
         ReadScope::Broad => None,
@@ -224,11 +242,17 @@ pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy)
         NetworkScope::RelayOnly { port } => Some(port),
     };
 
-    // SAFETY: the closure runs in the forked child before exec. It only calls
-    // landlock syscalls and allocates — no shared-state mutation that would be
-    // unsafe across the fork.
+    // SAFETY: the closure runs in the forked child before exec. The mask makes
+    // only syscalls on prepared data; the ruleset calls landlock syscalls and
+    // allocates -- no shared-state mutation that would be unsafe across the
+    // fork.
     unsafe {
-        cmd.pre_exec(move || restrict(&writable, &resolvable, readable.as_deref(), relay));
+        cmd.pre_exec(move || {
+            if let Some(mask) = &runtime_mask {
+                mask.install()?;
+            }
+            restrict(&writable, &resolvable, readable.as_deref(), relay)
+        });
     }
 }
 
@@ -334,6 +358,28 @@ fn to_io<E: std::fmt::Display>(e: E) -> io::Error {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn fenced_commands_remove_inherited_and_explicit_user_bus_discovery() {
+        use std::ffi::OsStr;
+
+        let policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
+        let names = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
+        for explicit in [false, true] {
+            let mut command = std::process::Command::new("/bin/true");
+            if explicit {
+                for name in names {
+                    command.env(name, "host-runtime");
+                }
+            }
+            install_pre_exec(&mut command, &policy);
+            for name in names {
+                assert!(command
+                    .get_envs()
+                    .any(|(key, value)| key == OsStr::new(name) && value.is_none()));
+            }
+        }
+    }
 
     #[test]
     fn the_rule_sets_stay_apart_and_exclude_shared_roots() {

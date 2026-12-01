@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,9 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 
 const CREDENTIAL_TTL_MS: u64 = 15 * 60 * 1000;
 const STAGED_UPLOAD_TTL_MS: u64 = 60 * 60 * 1000;
+/// Where received delta packs are validated and staged under their receipts,
+/// beneath the runner's home.
+pub const UPLOAD_STAGING_DIR: &str = "object-upload-staging";
 /// How many retired token hashes are kept to name a refused credential. A
 /// retired token outlives its usefulness once it would have expired anyway.
 const RETIRED_CREDENTIAL_CAP: usize = 256;
@@ -397,29 +400,42 @@ fn produce_runner_fetch(
 const STALE_FETCH_SCRATCH: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn reclaim_stale_fetch_scratch(scratch: &Path) {
-    let Ok(entries) = std::fs::read_dir(scratch) else {
+    reclaim_stale_entries(scratch, STALE_FETCH_SCRATCH, "object fetch scratch", |_| {
+        false
+    });
+}
+
+/// Remove every entry of `dir` last modified more than `max_age` ago, other
+/// than those `keep` claims. What a process tracks only in memory is orphaned
+/// on disk when the process dies; an age past the tracking's own expiry is
+/// what proves an entry orphaned, so this is safe beside live work.
+pub(crate) fn reclaim_stale_entries(
+    dir: &Path,
+    max_age: Duration,
+    what: &str,
+    keep: impl Fn(&Path) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let path = entry.path();
         let stale = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > STALE_FETCH_SCRATCH);
-        if stale {
-            let path = entry.path();
-            let removed = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(error) = removed {
-                log::warn!(
-                    "could not remove stale object fetch scratch {}: {error}",
-                    path.display()
-                );
-            }
+            .is_some_and(|age| age > max_age);
+        if !stale || keep(&path) {
+            continue;
+        }
+        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            log::warn!("could not remove stale {what} {}: {error}", path.display());
         }
     }
 }
@@ -1107,32 +1123,44 @@ impl ObjectPlaneState {
         Some(line)
     }
 
+    /// Stage the validated pack file at `pack` under `receipt` by renaming it
+    /// to `<staging_dir>/<receipt id>.pack`, so `pack` must already be on the
+    /// staging volume and staging never copies bytes. When `receipt` is
+    /// already staged, `pack` is left where it is for the caller to discard.
+    ///
+    /// The `staged` lock is never held across filesystem work. Two uploads
+    /// racing on one receipt id rename identical bytes onto one path: the id
+    /// commits to the upload's content hash, and the rest of the receipt is
+    /// derived from that content.
     pub fn stage_delta(
         &self,
         staging_dir: &Path,
         receipt: DeltaUploadReceipt,
-        pack: &[u8],
+        pack: &Path,
     ) -> Result<StagedDeltaUpload, String> {
         self.cleanup_expired_staged(unix_time_ms());
-        let mut staged = self.staged.lock().unwrap();
-        if let Some(existing) = staged.get(&receipt.receipt_id) {
-            if existing.receipt == receipt {
-                return Ok(existing.clone());
-            }
-            return Err("receipt id is already bound to different content".into());
+        self.reclaim_orphaned_staging(staging_dir);
+        let already = |staged: &HashMap<String, StagedDeltaUpload>| {
+            staged.get(&receipt.receipt_id).map(|existing| {
+                if existing.receipt == receipt {
+                    Ok(existing.clone())
+                } else {
+                    Err("receipt id is already bound to different content".to_string())
+                }
+            })
+        };
+        if let Some(existing) = already(&self.staged.lock().unwrap()) {
+            return existing;
         }
         std::fs::create_dir_all(staging_dir)
             .map_err(|error| format!("creating object upload staging directory: {error}"))?;
         let final_path = staging_dir.join(format!("{}.pack", receipt.receipt_id));
-        let temp_path = staging_dir.join(format!(
-            ".{}.{}.tmp",
-            receipt.receipt_id,
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(&temp_path, pack)
-            .map_err(|error| format!("writing staged delta pack: {error}"))?;
-        std::fs::rename(&temp_path, &final_path)
+        std::fs::rename(pack, &final_path)
             .map_err(|error| format!("publishing staged delta pack: {error}"))?;
+        let mut staged = self.staged.lock().unwrap();
+        if let Some(existing) = already(&staged) {
+            return existing;
+        }
         let upload = StagedDeltaUpload {
             receipt,
             path: final_path,
@@ -1140,6 +1168,32 @@ impl ObjectPlaneState {
         };
         staged.insert(upload.receipt.receipt_id.clone(), upload.clone());
         Ok(upload)
+    }
+
+    /// Reclaim what uploads left on disk past their expiry: received and
+    /// staged delta packs under [`UPLOAD_STAGING_DIR`] and node scratch
+    /// write-backs. Uploads in flight are tracked only in memory, so a runner
+    /// that died mid-upload leaves files no later process knows of; the
+    /// runner calls this once at startup, off the async workers.
+    pub fn reclaim_orphaned_uploads(&self, config_dir: &Path) {
+        self.reclaim_orphaned_staging(&upload_staging_dir(config_dir));
+        self.scratch.reclaim_orphaned_uploads(config_dir);
+    }
+
+    fn reclaim_orphaned_staging(&self, staging_dir: &Path) {
+        let live: HashSet<PathBuf> = self
+            .staged
+            .lock()
+            .unwrap()
+            .values()
+            .map(|upload| upload.path.clone())
+            .collect();
+        reclaim_stale_entries(
+            staging_dir,
+            Duration::from_millis(STAGED_UPLOAD_TTL_MS),
+            "object upload staging",
+            |path| live.contains(path),
+        );
     }
 
     /// Resolve a staged upload only while its executor generation is still the
@@ -1209,8 +1263,27 @@ impl ObjectPlaneState {
     }
 }
 
+pub fn upload_staging_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(UPLOAD_STAGING_DIR)
+}
+
 pub fn content_sha256(bytes: &[u8]) -> String {
     hex_hash(hash_bytes(bytes))
+}
+
+/// [`content_sha256`] over bytes that arrive in pieces, so a body streamed to
+/// disk is hashed without ever being held whole.
+#[derive(Default)]
+pub struct ContentHasher(Sha256);
+
+impl ContentHasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> String {
+        hex_hash(self.0.finalize().into())
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -1690,6 +1763,14 @@ mod tests {
         assert!(rotated_expires > old_expires);
     }
 
+    /// A received pack file beside the staging directory, as validation
+    /// leaves one for staging to rename.
+    fn received(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"pack").unwrap();
+        path
+    }
+
     #[test]
     fn staging_is_idempotent_only_for_the_same_receipt() {
         let state = ObjectPlaneState::default();
@@ -1702,13 +1783,21 @@ mod tests {
             content_hash: content_sha256(b"pack"),
             pack_checksum: "c".repeat(40),
         };
+        let first_pack = received(dir.path(), "first");
         let first = state
-            .stage_delta(dir.path(), receipt.clone(), b"pack")
+            .stage_delta(dir.path(), receipt.clone(), &first_pack)
             .unwrap();
+        assert!(!first_pack.exists(), "staging moves the received file");
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"pack");
+        let second_pack = received(dir.path(), "second");
         let second = state
-            .stage_delta(dir.path(), receipt.clone(), b"pack")
+            .stage_delta(dir.path(), receipt.clone(), &second_pack)
             .unwrap();
         assert_eq!(first.path, second.path);
+        assert!(
+            second_pack.exists(),
+            "a repeat leaves its file to the caller"
+        );
         assert!(state.staged_delta(&receipt).is_none());
         state
             .issue_credential("executor", "device", "runner", 1, unix_time_ms())
@@ -1721,7 +1810,7 @@ mod tests {
         let mut conflicting = receipt;
         conflicting.content_hash = "different".into();
         assert!(state
-            .stage_delta(dir.path(), conflicting, b"other")
+            .stage_delta(dir.path(), conflicting, &second_pack)
             .is_err());
     }
 
@@ -1738,7 +1827,7 @@ mod tests {
             pack_checksum: "c".repeat(40),
         };
         let upload = state
-            .stage_delta(dir.path(), receipt.clone(), b"pack")
+            .stage_delta(dir.path(), receipt.clone(), &received(dir.path(), "one"))
             .unwrap();
         assert!(upload.path.is_file());
         state.consume_staged_delta(&receipt).unwrap();
@@ -1748,7 +1837,7 @@ mod tests {
         let mut expired_receipt = receipt;
         expired_receipt.receipt_id = "expired".into();
         let expired = state
-            .stage_delta(dir.path(), expired_receipt, b"pack")
+            .stage_delta(dir.path(), expired_receipt, &received(dir.path(), "two"))
             .unwrap();
         state.cleanup_expired_staged(
             expired
@@ -1758,5 +1847,69 @@ mod tests {
         );
         assert!(!expired.path.exists());
         assert!(state.staged.lock().unwrap().is_empty());
+    }
+
+    /// What a runner killed mid-upload leaves on disk is known to no later
+    /// process's memory; startup reclaims it once it is past an upload's
+    /// lifetime, and leaves recent entries and live receipts alone.
+    #[test]
+    fn orphaned_upload_staging_is_reclaimed_at_startup() {
+        let config = tempfile::tempdir().unwrap();
+        let staging = upload_staging_dir(config.path());
+        let uploads = crate::node_scratch::store::store_root(config.path()).join(".uploads");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&uploads).unwrap();
+        let long_ago = std::time::SystemTime::now()
+            - Duration::from_millis(STAGED_UPLOAD_TTL_MS)
+            - Duration::from_secs(60);
+        let backdate = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        };
+        let file = |path: PathBuf| {
+            std::fs::write(&path, b"pack").unwrap();
+            path
+        };
+        let dir = |path: PathBuf| {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("inner.pack"), b"pack").unwrap();
+            path
+        };
+        let orphaned = [
+            file(staging.join(".incoming-killed.pack")),
+            file(staging.join("unclaimed-receipt.pack")),
+            dir(staging.join(".validate-killed")),
+            dir(uploads.join("killed-write-back")),
+        ];
+        let recent = [
+            file(staging.join(".incoming-live.pack")),
+            dir(uploads.join("live-write-back")),
+        ];
+        let state = ObjectPlaneState::default();
+        let receipt = DeltaUploadReceipt {
+            receipt_id: "live".into(),
+            coordinate: coordinate(1),
+            base_commit: "a".repeat(40),
+            delta_commit: "b".repeat(40),
+            content_hash: content_sha256(b"pack"),
+            pack_checksum: "c".repeat(40),
+        };
+        let live = state
+            .stage_delta(&staging, receipt, &received(config.path(), "live"))
+            .unwrap();
+        for path in orphaned.iter().chain([&live.path]) {
+            backdate(path);
+        }
+
+        state.reclaim_orphaned_uploads(config.path());
+
+        for path in &orphaned {
+            assert!(!path.exists(), "{} was not reclaimed", path.display());
+        }
+        for path in recent.iter().chain([&live.path]) {
+            assert!(path.exists(), "{} was reclaimed", path.display());
+        }
     }
 }

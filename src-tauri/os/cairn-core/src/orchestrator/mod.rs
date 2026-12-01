@@ -2882,7 +2882,8 @@ impl Orchestrator {
 
     /// Start the process-lifetime workers that hold this orchestrator: thread-era
     /// summary upgrades, tenet evidence evaluation, the wake-condition
-    /// evaluator, the inference act side, and placement's model pass. Hosts
+    /// evaluator, the inference act side, and placement's model pass, and
+    /// reclaim the upload staging an earlier process left behind. Hosts
     /// call this once;
     /// `build()` never does, so a dropped test orchestrator releases every
     /// channel it owns.
@@ -2920,6 +2921,13 @@ impl Orchestrator {
         // A machine that reconnects holding replicas of closed scratches is
         // told to delete them, whether or not any work has asked for one yet.
         crate::node_scratch::lifecycle::ensure_subscribed(self);
+        let (object_plane, config_dir) = (self.object_plane.clone(), self.config_dir.clone());
+        self.spawn_detached(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                object_plane.reclaim_orphaned_uploads(&config_dir)
+            })
+            .await;
+        });
         self.agent_memory
             .start(self.process_state.clone(), self.services.emitter.clone());
     }

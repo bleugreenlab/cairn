@@ -501,10 +501,15 @@ async fn upload(
         content_hash,
         pack_checksum: validated.manifest.pack_checksum,
     };
+    std::fs::create_dir_all(&state.staging).unwrap();
+    let received = state
+        .staging
+        .join(format!(".incoming-{}.pack", receipt.receipt_id));
+    std::fs::write(&received, &body).unwrap();
     state
         .orch
         .object_plane
-        .stage_delta(&state.staging, receipt.clone(), &body)
+        .stage_delta(&state.staging, receipt.clone(), &received)
         .unwrap();
     Json(receipt).into_response()
 }
