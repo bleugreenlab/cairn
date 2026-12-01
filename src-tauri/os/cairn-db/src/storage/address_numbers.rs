@@ -533,7 +533,9 @@ mod tests {
                         observe(format!("t{key}"), None)
                             .await
                             .map_err(|error| format!("triggered observation {key}: {error}"))?;
-                        let drawn = reserve(db, Numbered::CheckObservation, "p").await?;
+                        let drawn = reserve(db, Numbered::CheckObservation, "p")
+                            .await
+                            .map_err(|error| format!("reserve {key}: {error}"))?;
                         observe(format!("r{key}"), Some(drawn))
                             .await
                             .map_err(|error| format!("drawn observation {key}: {error}"))?;

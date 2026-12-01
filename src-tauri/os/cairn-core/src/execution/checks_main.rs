@@ -1520,7 +1520,10 @@ async fn record_adopted_batch(
                     // its finalization edge ran; retry delivered receipts too.
                     log::error!("could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying", waiter.consumer_ref);
                     #[cfg(test)]
-                    crate::execution::checks::notify_adoption_retry(&observations[index], &error);
+                    crate::execution::checks::notify_adoption_retry(
+                        &observations[index],
+                        &error.to_string(),
+                    );
                     tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
                 }
             }
@@ -2252,7 +2255,10 @@ async fn report_live_lane(
     loop {
         let delivered = async {
             if let Some(guard) = &attempted.consumer_guard {
-                return guard.deliver(&observation).await;
+                return guard
+                    .deliver(&observation)
+                    .await
+                    .map_err(|error| error.to_string());
             }
             for identity in main_cadence_delivery_requests(
                 &orch.db.local,
@@ -2270,7 +2276,8 @@ async fn report_live_lane(
                         &purpose,
                         &observation,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| error.to_string())?;
             }
             Ok::<_, String>(())
         }
