@@ -1737,6 +1737,18 @@ fn render_summary(
             ),
             "action:\"replay\",resolution:\"take-committed-tip\"",
         )
+    } else if session.is_duplicated() {
+        (
+            "**Condition: repeated content.** jj merged the two sides without a recorded \
+             conflict, and the result holds a block the base added more often than either side \
+             does: your branch carries that base content without the base as a parent, so the \
+             merge was judged against your original fork and inserted it again. The merged view \
+             below IS that repeating text: do not commit it as is. When your committed file \
+             already holds the base's additions, request the replay below; otherwise write the \
+             merged file, commit it, then request it."
+                .to_string(),
+            "action:\"replay\",resolution:\"take-committed-tip\"",
+        )
     } else {
         (
             "**Condition: content conflict.** The two sides genuinely disagree. Read both versions of \

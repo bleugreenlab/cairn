@@ -1259,6 +1259,7 @@ async fn compute_merge_candidate(
     deadline.check()?;
     let mut overlapping = Vec::new();
     let mut stale = Vec::new();
+    let mut duplicated = Vec::new();
     let candidate = if already_current {
         ours.clone()
     } else if fast_forward {
@@ -1327,6 +1328,28 @@ async fn compute_merge_candidate(
             tree = taken;
             stale = paths;
         }
+        let guarded =
+            guard_duplication(repo, &fork, &ours, &base, tree, &overlapping, deadline).await?;
+        tree = guarded.tree;
+        duplicated = guarded.duplicated;
+        if !guarded.remerged.is_empty() {
+            let remerged = guarded
+                .remerged
+                .iter()
+                .map(|(path, base)| format!("{path} ({})", &base[..base.len().min(12)]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::warn!(
+                "catch-up merge of `{}`: the fork {} would repeat content the branch already holds; \
+                 re-merged {remerged}",
+                snapshot.coordinate.branch,
+                fork.id().hex()
+            );
+            message = format!(
+                "{}\n\n{INTEGRATED_BASE_TRAILER} {remerged}",
+                message.trim_end()
+            );
+        }
         let commit = tx
             .repo_mut()
             .new_commit(vec![ours.id().clone(), base.id().clone()], tree)
@@ -1343,6 +1366,19 @@ async fn compute_merge_candidate(
         return Err(AdvanceComputeError::Conflict(Box::new(
             diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?,
         )));
+    }
+    if !duplicated.is_empty() {
+        let paths: Vec<_> = duplicated
+            .iter()
+            .map(|finding: &super::ParseFailure| finding.path.clone())
+            .collect();
+        let mut refusal = diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?;
+        refusal.condition = super::ConflictCondition::Duplicated;
+        refusal.validation = Some(super::ValidationRefusal {
+            commit: candidate.id().hex(),
+            failures: duplicated,
+        });
+        return Err(AdvanceComputeError::Conflict(Box::new(refusal)));
     }
     let failures =
         candidate_parse_failures(&ours, &base, &candidate, &overlapping, deadline).await?;
@@ -1383,6 +1419,206 @@ async fn compute_merge_candidate(
     }
     deadline.check()?;
     Ok((candidate, stale))
+}
+
+/// The trailer a catch-up merge carries when it re-merged files against a
+/// later version of the base than the fork; see [`guard_duplication`].
+pub const INTEGRATED_BASE_TRAILER: &str = "Re-merged against base content the branch already held:";
+
+/// The duplication guard's outcome for one catch-up merge.
+struct DuplicationGuard {
+    tree: MergedTree,
+    /// Each re-merged path, with the base-side commit whose version of it was
+    /// the merge base.
+    remerged: Vec<(String, String)>,
+    /// Paths that repeat an incoming block against every base tried.
+    duplicated: Vec<super::ParseFailure>,
+}
+
+/// Keep a catch-up merge from inserting incoming content the branch already
+/// holds.
+///
+/// jj judges the merge against the commit graph's fork point. A branch that
+/// took the base's content without its ancestry (a content merge committed
+/// with one parent, because publication flattens two-parent merges) still has
+/// the old fork as its merge base, so every block the base added since reads
+/// as new on the incoming side, and wherever the branch's copy sits beside
+/// different neighbours the line merge inserts a second one. Nothing in the
+/// graph records which base the branch did integrate, so each file recovers it
+/// from content.
+///
+/// Every path both sides changed is checked with
+/// [`super::duplicated_incoming_block`]. A path that repeats a block is merged
+/// again on its own, against the base side's versions of it after the fork,
+/// oldest first, and takes the first whose merge is clean and repeats nothing.
+/// The oldest such version assumes the least: it treats as already held only
+/// as much of the base's history as it must to stop the repeat, so the base's
+/// later changes still arrive. A path that no version clears is returned as a
+/// finding, and the merge is refused rather than committed.
+async fn guard_duplication(
+    repo: &Arc<ReadonlyRepo>,
+    fork: &Commit,
+    ours: &Commit,
+    base: &Commit,
+    tree: MergedTree,
+    paths: &[String],
+    deadline: &Deadline,
+) -> Result<DuplicationGuard, AdvanceComputeError> {
+    let mut flagged = Vec::new();
+    for path in paths {
+        deadline.check()?;
+        let mut sides = Vec::with_capacity(4);
+        for side in [&fork.tree(), &ours.tree(), &base.tree(), &tree] {
+            sides.push(file_content(side, path, deadline).await);
+        }
+        deadline.check()?;
+        let [Ok(fork_side), Ok(super::FileContent::Text(ours_text)), Ok(super::FileContent::Text(theirs_text)), Ok(super::FileContent::Text(merged_text))] =
+            <[_; 4]>::try_from(sides).expect("four sides")
+        else {
+            continue;
+        };
+        let Some(fork_text) = fork_side.mergeable().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(block) =
+            super::duplicated_incoming_block(&fork_text, &ours_text, &theirs_text, &merged_text)
+        {
+            flagged.push((path, [fork_text, ours_text, theirs_text], block));
+        }
+    }
+    if flagged.is_empty() {
+        return Ok(DuplicationGuard {
+            tree,
+            remerged: Vec::new(),
+            duplicated: Vec::new(),
+        });
+    }
+
+    let history = base_side_history(repo, fork, base, deadline)?;
+    let mut builder = MergedTreeBuilder::new(tree.clone());
+    let mut remerged = Vec::new();
+    let mut duplicated = Vec::new();
+    for (path, [fork_text, ours_text, theirs_text], block) in flagged {
+        let repo_path = RepoPathBuf::from_internal_string(path.clone()).map_err(compute_error)?;
+        let mut tried = vec![fork
+            .tree()
+            .path_value(&repo_path)
+            .await
+            .map_err(compute_error)?];
+        let mut cleared = None;
+        for commit in &history {
+            deadline.check()?;
+            let value = commit
+                .tree()
+                .path_value(&repo_path)
+                .await
+                .map_err(compute_error)?;
+            if tried.contains(&value) {
+                continue;
+            }
+            tried.push(value);
+            let Ok(super::FileContent::Text(version)) =
+                file_content(&commit.tree(), path, deadline).await
+            else {
+                continue;
+            };
+            let inputs = Merge::from_vec(vec![
+                ours_text.as_bytes(),
+                version.as_bytes(),
+                theirs_text.as_bytes(),
+            ]);
+            let Some(merged) = jj_lib::files::try_merge(&inputs, repo.store().merge_options())
+            else {
+                continue;
+            };
+            let Ok(merged) = String::from_utf8(merged.into()) else {
+                continue;
+            };
+            if super::duplicated_incoming_block(&fork_text, &ours_text, &theirs_text, &merged)
+                .is_none()
+            {
+                cleared = Some((commit.id().hex(), merged));
+                break;
+            }
+        }
+        deadline.check()?;
+        let Some((version, merged)) = cleared else {
+            duplicated.push(super::ParseFailure {
+                path: path.clone(),
+                line: block.line,
+                column: 1,
+                message: block.describe(),
+            });
+            continue;
+        };
+        let (executable, copy_id) = match tree
+            .path_value(&repo_path)
+            .await
+            .map_err(compute_error)?
+            .as_resolved()
+        {
+            Some(Some(TreeValue::File {
+                executable,
+                copy_id,
+                ..
+            })) => (*executable, copy_id.clone()),
+            _ => (false, CopyId::placeholder()),
+        };
+        let mut reader = futures::io::Cursor::new(merged.as_bytes());
+        let id = repo
+            .store()
+            .write_file(&repo_path, &mut reader)
+            .await
+            .map_err(compute_error)?;
+        builder.set_or_remove(
+            repo_path,
+            Merge::resolved(Some(TreeValue::File {
+                id,
+                executable,
+                copy_id,
+            })),
+        );
+        remerged.push((path.clone(), version));
+    }
+    let tree = if remerged.is_empty() {
+        tree
+    } else {
+        builder.write_tree().await.map_err(compute_error)?
+    };
+    Ok(DuplicationGuard {
+        tree,
+        remerged,
+        duplicated,
+    })
+}
+
+/// The base side's commits after `fork` along its first-parent line, oldest
+/// first and ending at `base`: the versions the base passed through after the
+/// branch left it.
+fn base_side_history(
+    repo: &Arc<ReadonlyRepo>,
+    fork: &Commit,
+    base: &Commit,
+    deadline: &Deadline,
+) -> Result<Vec<Commit>, AdvanceComputeError> {
+    let mut history = Vec::new();
+    let mut current = base.clone();
+    loop {
+        deadline.check()?;
+        if repo
+            .index()
+            .is_ancestor(current.id(), fork.id())
+            .map_err(compute_error)?
+        {
+            break;
+        }
+        let parent = current.parent_ids().first().cloned();
+        history.push(current);
+        let Some(parent) = parent else { break };
+        current = repo.store().get_commit(&parent).map_err(compute_error)?;
+    }
+    history.reverse();
+    Ok(history)
 }
 
 /// An edit to a detached landing tree. Renames retain the complete tree value,
@@ -2775,20 +3011,19 @@ async fn changed(
 }
 
 async fn file_content(
-    commit: &Commit,
+    tree: &MergedTree,
     path: &str,
     deadline: &Deadline,
 ) -> Result<super::FileContent, String> {
     let path = RepoPathBuf::from_internal_string(path).map_err(|error| error.to_string())?;
-    let value = commit
-        .tree()
+    let value = tree
         .path_value(&path)
         .await
         .map_err(|error| error.to_string())?;
     match value.as_resolved() {
         Some(None) => Ok(super::FileContent::Absent),
         Some(Some(TreeValue::File { id, .. })) => {
-            let bytes = super::three_way::read_file_bytes(commit.store(), &path, id, || {
+            let bytes = super::three_way::read_file_bytes(tree.store(), &path, id, || {
                 deadline
                     .check()
                     .map_err(|_| "candidate read deadline exhausted".to_string())
@@ -2982,7 +3217,7 @@ async fn candidate_parse_failures(
             deadline.check()?;
             contents.insert(
                 (commit.id().hex(), path.clone()),
-                file_content(commit, path, deadline).await,
+                file_content(&commit.tree(), path, deadline).await,
             );
         }
     }

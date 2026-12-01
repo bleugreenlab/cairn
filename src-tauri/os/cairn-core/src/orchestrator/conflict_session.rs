@@ -488,6 +488,11 @@ impl ConflictSession {
         self.condition == ConflictCondition::Unparseable.as_str()
     }
 
+    /// A catch-up merge that would repeat content the branch already holds.
+    pub(crate) fn is_duplicated(&self) -> bool {
+        self.condition == ConflictCondition::Duplicated.as_str()
+    }
+
     /// The content is resolved; the ancestry heal's guard refused the replay.
     pub(crate) fn is_heal_refused(&self) -> bool {
         self.condition == ConflictCondition::HealRefused.as_str()

@@ -3835,6 +3835,9 @@ fn append_conflict_diagnostic(
         (None, crate::jj::ConflictCondition::Unparseable) => {
             unparseable_guidance(diagnostic.validation.as_ref())
         }
+        (None, crate::jj::ConflictCondition::Duplicated) => {
+            duplicated_guidance(diagnostic.validation.as_ref())
+        }
         (None, crate::jj::ConflictCondition::HealRefused) => format!(
             "\n{} Your content resolution stands and your branch is unchanged; editing files \
              cannot change this.\n\n{}",
@@ -3850,6 +3853,8 @@ fn append_conflict_diagnostic(
         "Affected files in the replay withheld for conflict scaffolding"
     } else if diagnostic.condition == crate::jj::ConflictCondition::Unparseable {
         "Changed on both sides, merged by jj into files that do not parse"
+    } else if diagnostic.condition == crate::jj::ConflictCondition::Duplicated {
+        "Changed on both sides, merged by jj into files that repeat a block"
     } else if diagnostic.condition == crate::jj::ConflictCondition::HealRefused {
         "Files your committed resolution placed, already resolved"
     } else {
@@ -3881,6 +3886,26 @@ fn unparseable_guidance(refusal: Option<&crate::jj::ValidationRefusal>) -> Strin
          list closed twice or an entry left outside its brackets), commit it on your branch, \
          {REQUEST_THE_REPLAY}; that replay is checked the same way. Never rebase or force-push by \
          hand."
+    )
+}
+
+/// What an agent is told when its catch-up merge would have inserted a second
+/// copy of content its branch already holds: where each file repeats, and that
+/// its own committed file is usually already the answer.
+fn duplicated_guidance(refusal: Option<&crate::jj::ValidationRefusal>) -> String {
+    let findings = refusal
+        .map(|refusal| format!("\n{}", crate::jj::render_failures(&refusal.failures)))
+        .unwrap_or_default();
+    format!(
+        "\nThis merge was REFUSED BECAUSE IT REPEATS CONTENT YOUR BRANCH ALREADY HOLDS: your \
+         branch carries base content without the base as a parent (a content merge committed \
+         as one commit), so the merge was judged against your original fork, and no later \
+         version of these files on the base merged without the repeat. Your branch is unchanged. \
+         The first repeated block in each file:{findings}\n\
+         If your committed version of each file already holds what the base added, request the \
+         replay with `resolution:\"take-committed-tip\"`; otherwise write the merged file with \
+         ordinary edits, commit it on your branch, {REQUEST_THE_REPLAY}. Never rebase or \
+         force-push by hand."
     )
 }
 

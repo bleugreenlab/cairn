@@ -453,6 +453,14 @@ pub enum ConflictCondition {
     /// [`super::HealRefusal`]). Nothing in the agent's checkout can change
     /// this; editing files is never the remedy.
     HealRefused,
+    /// jj merged the two sides without recording a conflict, and the result
+    /// holds a block the incoming side added more often than either side does.
+    /// The merge was judged against a fork older than content the branch
+    /// already shares with the incoming side (a content merge committed
+    /// without the incoming side as a parent), and no later version of the
+    /// file on the incoming side merged without the repeat. See
+    /// [`super::duplicated_incoming_block`].
+    Duplicated,
 }
 
 impl ConflictCondition {
@@ -463,6 +471,7 @@ impl ConflictCondition {
             Self::BaseDrift => "base_drift",
             Self::Unparseable => "unparseable",
             Self::HealRefused => "heal_refused",
+            Self::Duplicated => "duplicated",
         }
     }
 
@@ -473,6 +482,7 @@ impl ConflictCondition {
             "base_drift" => Self::BaseDrift,
             "unparseable" => Self::Unparseable,
             "heal_refused" => Self::HealRefused,
+            "duplicated" => Self::Duplicated,
             _ => Self::ContentConflict,
         }
     }
@@ -546,10 +556,11 @@ pub struct ConflictDiagnostic {
     /// `conflicted_tip` is that refused commit and the conflicting paths are the
     /// files both sides changed, since jj named none.
     pub scaffolding: Option<ScaffoldingRefusal>,
-    /// Set when jj recorded NO conflict but the rebased tree does not parse at
-    /// a path both sides changed (see [`ConflictCondition::Unparseable`]). Then
-    /// `conflicted_tip` is that refused commit and the conflicting paths are
-    /// exactly the files that failed to parse.
+    /// Set when jj recorded NO conflict but a content check refused the merged
+    /// tree at paths both sides changed: it does not parse there
+    /// ([`ConflictCondition::Unparseable`]) or repeats an incoming block
+    /// ([`ConflictCondition::Duplicated`]). Then `conflicted_tip` is that
+    /// refused commit and the conflicting paths are exactly the refused files.
     pub validation: Option<ValidationRefusal>,
     /// Set when the condition is [`ConflictCondition::HealRefused`]: the guard
     /// that refused and the trees it compared. Then `conflicted_tip` is the

@@ -31,7 +31,8 @@ pub struct ValidationRefusal {
     /// The rebased commit that was refused before export. Never exported, and
     /// may be garbage-collected.
     pub commit: String,
-    /// One entry per path, each at the parser's first error.
+    /// One entry per path, each at its first finding: the parser's first error,
+    /// or the first block a catch-up merge repeated.
     pub failures: Vec<ParseFailure>,
 }
 

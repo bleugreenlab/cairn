@@ -402,6 +402,110 @@ fn count_block(lines: &[&str], block: &[&str]) -> usize {
         .count()
 }
 
+/// How many consecutive significant lines one duplication probe spans: long
+/// enough that unrelated code rarely repeats one, short enough to catch a
+/// duplicated definition whose surroundings the branch edited.
+const DUPLICATION_WINDOW: usize = 4;
+
+/// A run of lines a merge holds more often than either of its sides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicatedBlock {
+    /// 1-based line in the merged text where the first such run begins.
+    pub line: usize,
+    /// That line, trimmed.
+    pub excerpt: String,
+    /// Copies of the run in the merge, the branch, and the incoming side.
+    pub merged: usize,
+    pub ours: usize,
+    pub theirs: usize,
+}
+
+impl DuplicatedBlock {
+    pub fn describe(&self) -> String {
+        format!(
+            "the merge holds the block starting `{}` {} times, where the branch holds it {} and \
+             the incoming side {}: content the incoming side added that the branch already \
+             carries was inserted again",
+            self.excerpt, self.merged, self.ours, self.theirs
+        )
+    }
+}
+
+/// The first run of content the incoming side added since `fork` that
+/// `merged` carries more times than `ours` and `theirs` each do.
+///
+/// That is the signature of a three-way merge judged against a base older
+/// than content both sides already share: a branch that took the incoming
+/// side's content without its ancestry still merges against the old fork, so
+/// the line merge reads the shared block as new on the incoming side and,
+/// wherever the branch's copy sits beside different neighbours, inserts a
+/// second one. No faithful merge holds an incoming addition more often than
+/// both sides, so this needs no knowledge of the right base to be sure.
+///
+/// Lines are compared trimmed, and blank lines and lines of bare brackets and
+/// separators are set aside: they carry no identity and shift freely.
+pub fn duplicated_incoming_block(
+    fork: &str,
+    ours: &str,
+    theirs: &str,
+    merged: &str,
+) -> Option<DuplicatedBlock> {
+    let numbered = significant_lines(merged);
+    let merged_lines: Vec<&str> = numbered.iter().map(|(_, line)| *line).collect();
+    let sides = [fork, ours, theirs].map(|text| {
+        significant_lines(text)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+    });
+    let [fork_counts, ours_counts, theirs_counts] =
+        [&sides[0], &sides[1], &sides[2]].map(|lines| window_counts(lines));
+    let merged_counts = window_counts(&merged_lines);
+    merged_lines
+        .windows(DUPLICATION_WINDOW)
+        .enumerate()
+        .find_map(|(index, window)| {
+            let count = |counts: &std::collections::HashMap<&[&str], usize>| {
+                counts.get(window).copied().unwrap_or(0)
+            };
+            let (merged, ours, theirs) = (
+                count(&merged_counts),
+                count(&ours_counts),
+                count(&theirs_counts),
+            );
+            (theirs > count(&fork_counts) && merged > ours && merged > theirs).then(|| {
+                let (line, excerpt) = numbered[index];
+                DuplicatedBlock {
+                    line,
+                    excerpt: excerpt.to_string(),
+                    merged,
+                    ours,
+                    theirs,
+                }
+            })
+        })
+}
+
+fn significant_lines(text: &str) -> Vec<(usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim()))
+        .filter(|(_, line)| {
+            !line
+                .chars()
+                .all(|c| matches!(c, '{' | '}' | '(' | ')' | '[' | ']' | ';' | ','))
+        })
+        .collect()
+}
+
+fn window_counts<'a>(lines: &'a [&'a str]) -> std::collections::HashMap<&'a [&'a str], usize> {
+    let mut counts = std::collections::HashMap::new();
+    for window in lines.windows(DUPLICATION_WINDOW) {
+        *counts.entry(window).or_insert(0) += 1;
+    }
+    counts
+}
+
 /// Resolve every conflict region in a diff3-style merge, leaving a marker-free
 /// file.
 ///
@@ -1917,6 +2021,32 @@ mod tests {
         }
         let later = MergeDeadline::at(Instant::now() + std::time::Duration::from_secs(60));
         assert_eq!(holds_incoming_side_within(&resolved, later), Ok(true));
+    }
+
+    /// The cairn/7558 shape: the branch already holds a definition the
+    /// incoming side added after the fork, next to its own edits, and a merge
+    /// judged against the fork carries it twice. A faithful merge does not.
+    #[test]
+    fn a_merge_that_repeats_an_incoming_block_the_branch_holds_is_named() {
+        let added = "pub struct Platform {\n    pub name: String,\n    pub os: String,\n    pub arch: String,\n}\n";
+        let fork = "fn kept() {}\n\nfn trimmed() {\n    assert!(one);\n    assert!(two);\n}\n";
+        let theirs = format!("fn kept() {{}}\n\n{added}\nfn trimmed() {{\n    assert!(one);\n    assert!(two);\n}}\n");
+        let ours = format!("fn kept() {{}}\n\nfn trimmed() {{\n    assert!(one);\n}}\n\n{added}");
+        let duplicated =
+            format!("fn kept() {{}}\n\n{added}\nfn trimmed() {{\n    assert!(one);\n}}\n\n{added}");
+        let block = duplicated_incoming_block(fork, &ours, &theirs, &duplicated)
+            .expect("the second copy is named");
+        assert_eq!(
+            (block.line, block.merged, block.ours, block.theirs),
+            (3, 2, 1, 1)
+        );
+        assert_eq!(block.excerpt, "pub struct Platform {");
+        assert_eq!(duplicated_incoming_block(fork, &ours, &theirs, &ours), None);
+        // Unrelated code both sides happen to share is not the incoming side's.
+        assert_eq!(
+            duplicated_incoming_block(&duplicated, &duplicated, &duplicated, &duplicated),
+            None
+        );
     }
 
     /// A path both sides added: there is no base, so the whole file is one

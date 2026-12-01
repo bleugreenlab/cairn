@@ -294,6 +294,91 @@ mod tests {
         assert_eq!(fx.tip(BRANCH), tip, "the bookmark did not move");
     }
 
+    /// cairn/7558: the branch took main's content in a one-parent commit, so
+    /// the graph's merge base stayed at the original fork. Merging the next
+    /// main against that fork inserted main's earlier block a second time; the
+    /// catch-up re-merges the file against the main version the branch holds.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_branch_that_content_merged_main_catches_up_without_repeating_it() {
+        let Some(bin) = jj_bin() else { return };
+        let fx = fixture(&bin);
+        let block = "pub struct Platform {\n    pub name: String,\n    pub os: String,\n    pub arch: String,\n}\n";
+        let pad = "fn pad1() {}\nfn pad2() {}\nfn pad3() {}\n";
+        let trimmed = "fn trimmed() {\n    assert!(one);\n}\n";
+        let full = "fn trimmed() {\n    assert!(one);\n    assert!(two);\n}\n";
+        fx.commit(
+            &["main"],
+            "main",
+            "lib.rs",
+            &format!("fn a() {{}}\n\n{pad}\n{full}"),
+        );
+        fx.commit(
+            &["main"],
+            BRANCH,
+            "lib.rs",
+            &format!("fn a() {{}}\n\n{pad}\n{trimmed}"),
+        );
+        fx.commit(
+            &["main"],
+            "main",
+            "lib.rs",
+            &format!("fn a() {{}}\n\n{pad}\n{block}\n{full}"),
+        );
+        // The content merge of that main, committed with one parent and the
+        // block placed below the branch's own edit.
+        fx.commit(
+            &[BRANCH],
+            BRANCH,
+            "lib.rs",
+            &format!("fn a() {{}}\n\n{pad}\n{trimmed}\n{block}"),
+        );
+        fx.commit(
+            &["main"],
+            "main",
+            "lib.rs",
+            &format!("fn a() {{ later(); }}\n\n{pad}\n{block}\n{full}"),
+        );
+
+        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
+        let candidate = compute_branch_merge_advance(
+            &fx.jj,
+            snapshot,
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_or_else(|error| panic!("the catch-up merges: {error}"));
+        install_branch_advance_local(&fx.jj, candidate).unwrap();
+        let merged = text_at_revision(&fx.jj, &fx.store, BRANCH, "lib.rs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            merged,
+            format!("fn a() {{ later(); }}\n\n{pad}\n{trimmed}\n{block}"),
+            "the block once, main's later change, the branch's trim"
+        );
+        let description = fx
+            .jj
+            .run(
+                &fx.store,
+                &[
+                    "log",
+                    "-r",
+                    BRANCH,
+                    "--no-graph",
+                    "--ignore-working-copy",
+                    "-T",
+                    "description",
+                ],
+                "fixture description",
+            )
+            .unwrap();
+        assert!(
+            description.contains(&format!("{INTEGRATED_BASE_TRAILER} lib.rs (")),
+            "the re-merge is named on the commit: {description}"
+        );
+    }
+
     #[test]
     #[serial_test::serial(jj)]
     fn a_criss_cross_is_refused_untouched_naming_both_bases() {
