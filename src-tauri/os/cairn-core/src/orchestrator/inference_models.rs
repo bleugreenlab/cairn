@@ -212,11 +212,30 @@ pub async fn read_repo(
     let config = hub
         .get(format!("{base}/{repo}/raw/{sha}/config.json"))
         .await?;
-    let read = hf::parse(&api, config.as_deref())?;
+    let mut read = hf::parse(&api, config.as_deref())?;
     if read.gated {
         return Err(format!(
             "{repo} is gated on Hugging Face: downloading it needs its licence accepted with an account, and Cairn holds no Hugging Face credentials"
         ));
+    }
+    if read.mlx
+        && read
+            .config_files
+            .iter()
+            .any(|file| file.path == hf::SAFETENSORS_INDEX)
+    {
+        // `resolve`, not `raw`: a large index is stored in LFS. An index
+        // that does not parse leaves every shard counted resident, which
+        // never understates the need.
+        if let Some(index) = hub
+            .get(format!(
+                "{base}/{repo}/resolve/{sha}/{}",
+                hf::SAFETENSORS_INDEX
+            ))
+            .await?
+        {
+            read.lookup_tables = hf::lookup_table_shards(&index).unwrap_or_default();
+        }
     }
     Ok(read)
 }

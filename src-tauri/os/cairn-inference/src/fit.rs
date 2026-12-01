@@ -9,7 +9,10 @@
 //! `cairn://inference/templates`, is:
 //!
 //! - [`fit`]: whether weights of a size fit a pool, on how many machines, and
-//!   with how much context. A prediction; verification decides. Each of `k`
+//!   with how much context. A prediction; verification decides. The size is
+//!   what the engine keeps resident ([`crate::hf::WeightSource::resident_bytes`]):
+//!   lookup tables it maps from disk (oMLX's Engram tables) need disk, not
+//!   memory, and are reported beside the fit rather than in it. Each of `k`
 //!   machines carries `weights / k × 1.05` plus a reserve for activations, in
 //!   the memory an engine may use there: 0.90 of a discrete card's VRAM, 0.85
 //!   of a unified machine's memory, or on Apple silicon what Metal lets its GPU
@@ -340,6 +343,7 @@ impl PoolHw {
 #[serde(rename_all = "camelCase")]
 pub struct Predicted {
     pub machines: u32,
+    /// The resident weights the fit was asked about.
     pub weight_bytes: u64,
     /// Each machine's share: weights, overhead and reserve.
     pub per_machine_bytes: u64,
@@ -446,7 +450,7 @@ fn gib(bytes: u64) -> f64 {
 }
 
 /// The machine count, per-machine share and context for `weight_bytes` of
-/// `model`'s weights on `pool`, or why they do not fit.
+/// `model`'s weights kept resident on `pool`, or why they do not fit.
 pub fn fit(model: &Model, weight_bytes: u64, pool: &PoolHw) -> Result<Predicted, String> {
     pool.accelerator()?;
     let usable = pool
@@ -470,7 +474,7 @@ pub fn fit(model: &Model, weight_bytes: u64, pool: &PoolHw) -> Result<Predicted,
         .find(|k| share(*k) <= usable)
         .ok_or_else(|| {
             format!(
-                "its weights ({:.1} GiB) need {:.1} GiB a machine even across {max_k}, and each machine has {:.1} GiB to give",
+                "its resident weights ({:.1} GiB) need {:.1} GiB a machine even across {max_k}, and each machine has {:.1} GiB to give",
                 gib(weight_bytes),
                 gib(share(max_k)),
                 gib(usable)
@@ -1423,16 +1427,42 @@ mod tests {
         assert_eq!(Some(tokens), model.facts.context, "its trained context");
     }
 
+    /// Also the Engram split: a shard holding only lookup tables, as the first
+    /// two of every DeepSeek V4.1 oQ build do, is mapped from disk and left
+    /// out of the fit, yet still pinned for oMLX to read.
     #[test]
     fn an_omlx_starting_profile_serves_the_repository_s_own_name() {
         let base = repo!("Qwen--Qwen3.6-35B-A3B");
-        let mlx = repo!("mlx-community--Qwen3.6-35B-A3B-4bit");
+        let mut mlx = repo!("mlx-community--Qwen3.6-35B-A3B-4bit");
+        mlx.lookup_tables = hf::lookup_table_shards(
+            r#"{"weight_map": {
+                "language_model.layers.1.engram.embed.weight": "model-00001-of-00004.safetensors",
+                "language_model.layers.1.engram.embed.scales": "model-00001-of-00004.safetensors",
+                "language_model.layers.14.engram.embed.weight": "model-00002-of-00004.safetensors",
+                "language_model.layers.14.mlp.gate.weight": "model-00002-of-00004.safetensors"
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mlx.lookup_tables.iter().collect::<Vec<_>>(),
+            ["model-00001-of-00004.safetensors"],
+            "a shard mixing a table with layer weights stays resident"
+        );
         let model = model_of(&base);
         let files = files(&model, &[mlx]);
         let source = files
             .source("mlx-community/Qwen3.6-35B-A3B-4bit@4bit")
             .unwrap();
-        let predicted = fit(&model, source.bytes(), &studio()).unwrap();
+        assert_eq!(source.mapped_bytes(), 5_288_196_018);
+        assert_eq!(source.resident_bytes(), source.bytes() - 5_288_196_018);
+        let predicted = fit(&model, source.resident_bytes(), &studio()).unwrap();
+        // DeepSeek V4.1 Flash oQ2e-mtp at 411a8514: 291.8 GiB on disk of which
+        // 114.4 GiB is Engram, refused whole and fitting resident, beside the
+        // ~178 GiB oMLX was measured holding.
+        let (whole, engram) = (313_268_000_000_u64, 122_884_000_000_u64);
+        fit(&model, whole, &studio()).unwrap_err();
+        let deepseek = fit(&model, whole - engram, &studio()).unwrap();
+        assert!(deepseek.per_machine_bytes < 189 * GIB, "{deepseek:?}");
         let profile = starting_profile(
             template("omlx-metal"),
             source,
@@ -1445,6 +1475,7 @@ mod tests {
         assert_eq!(profile.problems(), vec![]);
         assert_eq!(profile.served_name, "Qwen3.6-35B-A3B");
         assert!(!profile.model.config_files.is_empty());
+        assert_eq!(profile.model.weights.len(), 4, "the mapped shard is pinned");
     }
 
     #[test]

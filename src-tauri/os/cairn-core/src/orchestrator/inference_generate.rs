@@ -377,7 +377,11 @@ pub async fn model_files(hub: &dyn Hub, model: &Model) -> Result<(RepoFiles, Vec
 pub struct FitAnswer {
     pub source: String,
     pub quantization: String,
-    pub weight_bytes: u64,
+    /// The weights the engine keeps resident, which the fit counts.
+    pub resident_bytes: u64,
+    /// Lookup tables the engine maps from disk: on disk, not in the fit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mapped_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<Predicted>,
     /// Why it does not fit, when it does not.
@@ -401,16 +405,21 @@ pub fn fit_sources(
     Ok(sources
         .into_iter()
         .map(|source| {
-            let fits = fit::fit(model, source.bytes(), hardware);
+            let fits = fit::fit(model, source.resident_bytes(), hardware);
             FitAnswer {
                 source: source.key.clone(),
                 quantization: source.quantization.clone(),
-                weight_bytes: source.bytes(),
+                resident_bytes: source.resident_bytes(),
+                mapped_bytes: source.mapped_bytes(),
                 why: fits.as_ref().err().cloned(),
                 predicted: fits.ok(),
             }
         })
         .collect())
+}
+
+fn is_zero(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 fn unknown_source(files: &RepoFiles, key: &str) -> String {
@@ -489,7 +498,7 @@ pub fn starting_profile(
             model.name
         ));
     }
-    let predicted = fit::fit(model, source.bytes(), hardware)?;
+    let predicted = fit::fit(model, source.resident_bytes(), hardware)?;
     if template.artifact.is_some() && predicted.machines > 1 {
         return Err(format!(
             "{}'s weights need {} machines, and template {} runs natively on one",

@@ -20,6 +20,12 @@
 //! projector or draft head is never a source on its own: `mtp-*.gguf` is a few
 //! gigabytes of draft head beside a model ten times its size. Draft heads are
 //! listed and deliberately left unused.
+//!
+//! An MLX source also says which of its shards hold only lookup tables
+//! ([`lookup_table_shards`], read from the repository's safetensors index):
+//! DeepSeek V4.1's Engram n-gram embeddings, which oMLX maps from disk and
+//! reads a few rows of per token rather than keeping resident. Its
+//! [`WeightSource::resident_bytes`] is what the fit counts against memory.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,12 +176,34 @@ pub struct WeightSource {
     /// which a safetensors or MLX server reads beside the weights. None for
     /// GGUF.
     pub config_files: Vec<ConfigFile>,
+    /// The paths of [`Self::files`] that hold only lookup tables the engine
+    /// maps from disk rather than keeping resident. Only an MLX source has
+    /// any: oMLX serves Engram tables from SSD (jundot/omlx#3574), while
+    /// llama.cpp converts them to a tensor it gathers on the GPU and vLLM
+    /// loads every tensor, so their sources keep the tables resident. The
+    /// files are still pinned and downloaded; they need disk, not memory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mapped: Vec<String>,
 }
 
 impl WeightSource {
-    /// The weights' size: every file's, summed.
+    /// The weights' size on disk: every file's, summed.
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// What the engine maps from disk: the files holding only lookup tables.
+    pub fn mapped_bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .filter(|f| self.mapped.contains(&f.path))
+            .map(|f| f.size)
+            .sum()
+    }
+
+    /// What the engine keeps resident: every file but the mapped ones.
+    pub fn resident_bytes(&self) -> u64 {
+        self.bytes() - self.mapped_bytes()
     }
 }
 
@@ -249,6 +277,15 @@ pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
             .cloned()
             .collect();
         if !safetensors.is_empty() {
+            let mapped = if repo.mlx {
+                safetensors
+                    .iter()
+                    .filter(|file| repo.lookup_tables.contains(&file.path))
+                    .map(|file| file.path.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let quantization = repo
                 .facts
                 .quantization
@@ -268,6 +305,7 @@ pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
                 quantization,
                 files: safetensors,
                 config_files: repo.config_files.clone(),
+                mapped,
             });
         }
         // GGUF weights, grouped by directory and stem without the shard
@@ -315,6 +353,7 @@ pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
                     .map(|(_, _, file)| file.clone())
                     .collect(),
                 config_files: Vec::new(),
+                mapped: Vec::new(),
             });
         }
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -359,6 +398,10 @@ pub struct HfRepo {
     /// Whether the repository says it holds MLX weights (its library is
     /// `mlx`, or it is tagged so), whose safetensors only MLX reads.
     pub mlx: bool,
+    /// The weight files holding only lookup tables ([`lookup_table_shards`]),
+    /// which the host reads from an MLX repository's safetensors index;
+    /// empty when it read none.
+    pub lookup_tables: BTreeSet<String>,
 }
 
 impl HfRepo {
@@ -383,6 +426,45 @@ pub fn is_config_file(path: &str) -> bool {
     [".json", ".txt", ".model", ".tiktoken", ".jinja"]
         .iter()
         .any(|extension| path.ends_with(extension))
+}
+
+/// The safetensors index: which shard each tensor is stored in.
+pub const SAFETENSORS_INDEX: &str = "model.safetensors.index.json";
+
+/// Whether a tensor is a hashed n-gram lookup table: DeepSeek V4.1's Engram
+/// embeddings (`language_model.layers.<n>.engram.embed.{weight,scales,biases}`),
+/// of which each token touches only the rows its n-grams hash to.
+pub fn is_lookup_table(tensor: &str) -> bool {
+    tensor.contains(".engram.embed.")
+}
+
+/// The shards a safetensors index stores only lookup tables in. A shard
+/// holding a lookup table beside any other tensor is not among them, so its
+/// bytes stay counted resident: the split never understates what an engine
+/// keeps in memory.
+pub fn lookup_table_shards(index: &str) -> Result<BTreeSet<String>, String> {
+    let index: Value = serde_json::from_str(index)
+        .map_err(|error| format!("{SAFETENSORS_INDEX} is not JSON: {error}"))?;
+    let map = index
+        .get("weight_map")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{SAFETENSORS_INDEX} has no weight_map"))?;
+    let mut only_tables: BTreeMap<&str, bool> = BTreeMap::new();
+    for (tensor, file) in map {
+        let file = file
+            .as_str()
+            .ok_or_else(|| format!("{SAFETENSORS_INDEX} names no file for {tensor}"))?;
+        let table = is_lookup_table(tensor);
+        only_tables
+            .entry(file)
+            .and_modify(|all| *all &= table)
+            .or_insert(table);
+    }
+    Ok(only_tables
+        .into_iter()
+        .filter(|(_, all)| *all)
+        .map(|(file, _)| file.to_string())
+        .collect())
 }
 
 const QUANT_SUFFIXES: &[&str] = &[
@@ -553,6 +635,7 @@ pub fn parse(api: &str, config: Option<&str>) -> Result<HfRepo, String> {
         config_files,
         base_candidates,
         mlx,
+        lookup_tables: BTreeSet::new(),
     })
 }
 
@@ -980,6 +1063,7 @@ mod tests {
             config_files: vec![],
             base_candidates: vec![],
             mlx: false,
+            lookup_tables: BTreeSet::new(),
         };
         let files = classify(&[repo], None);
         assert!(files.sources.is_empty());

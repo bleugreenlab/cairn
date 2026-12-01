@@ -1079,6 +1079,15 @@ pub(crate) fn detach_answer_text(handle: &str, reason: &str) -> String {
     )
 }
 
+/// What a call answers with when its batch finished after a sibling call
+/// suspended its turn and its carrier ended the call with it. Nobody reads this
+/// reply; the result itself went to the job as a notice.
+pub(crate) fn turn_suspended_answer_text(handle: &str) -> String {
+    format!(
+        "This batch finished after a sibling call suspended this turn, which ended this call, so the call could not carry its result. Cairn kept its output and delivered it to this job as a notice; `{handle}` holds the output and its whole lifecycle. Do not re-run it."
+    )
+}
+
 /// What a call whose host batch went to the background answers with: an
 /// item asked for it, or an MCP-tool call that declared no `timeout` outlived
 /// the window. Nothing failed, so this is not an error. It names the handle and

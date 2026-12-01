@@ -396,7 +396,7 @@ pub(crate) const INFERENCE_FIT_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceFit,
     uri_template: "cairn://inference/fit",
     name: "Inference fit",
-    description: "Whether a model's weight source fits a pool: the machines it needs (each carrying weights/k x 1.05 plus 2 GiB, in 0.90 of a discrete card's VRAM or 0.85 of unified memory; more than one needs a linked pool and k dividing the attention heads), each machine's share, and the context the memory left over holds in KV cache, or why it does not fit. A prediction: verification decides.",
+    description: "Whether a model's weight source fits a pool: the machines it needs (each carrying resident weights/k x 1.05 plus 2 GiB, in 0.90 of a discrete card's VRAM or 0.85 of unified memory, or on Apple silicon Metal's working set; more than one needs a linked pool and k dividing the attention heads), each machine's share, and the context the memory left over holds in KV cache, or why it does not fit. Lookup tables an engine maps from disk (an MLX source's Engram tables, which oMLX serves from SSD) are not resident: they are shown beside the resident bytes and left out of the fit. A prediction: verification decides.",
     read_projections: &[FIT_MODEL, FIT_POOL, FIT_SOURCE, GENERATION_HARDWARE, FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,

@@ -5572,6 +5572,7 @@ pub(crate) mod slot_publication_tests {
             arming: None,
             detached: None,
             never_parks: false,
+            turn_id: None,
             answered: false,
         };
         cancelled
@@ -11482,6 +11483,11 @@ const NO_RESUMABLE_CALL: &str =
 /// Why a call whose transport closed before it answered is detached.
 const TRANSPORT_CLOSED: &str = "its transport closed before it answered";
 
+/// Why a call whose turn a sibling suspended before its batch answered is
+/// detached: its carrier ended the call with the turn.
+const TURN_SUSPENDED: &str =
+    "a sibling call suspended its turn, and its carrier ended this call with it";
+
 /// How often a cancel note is written onto an admitted record before the
 /// note is left to the next flush, and the backoff unit between tries.
 const CANCEL_NOTE_ATTEMPTS: u32 = 3;
@@ -11669,6 +11675,8 @@ struct CallAnswer {
     detached: Option<DetachedRecord>,
     /// The call has no tool call of its own a park could resume in place.
     never_parks: bool,
+    /// The turn the call came from, as the process reported it on arrival.
+    turn_id: Option<String>,
     answered: bool,
 }
 
@@ -11850,10 +11858,107 @@ impl CallAnswer {
         envelope
     }
 
+    /// Whether this call's reply would reach nobody: it cannot be resumed in
+    /// place, and its turn is no longer running. A Codex call lives inside a
+    /// `functions.exec` cell, and a sibling's park interrupts the turn, which
+    /// ends the cell while the call's own socket stays open. A call that
+    /// resumes in place (Claude's parallel tool calls) still has its reader:
+    /// the CLI waits for every call of the batch it issued.
+    async fn reply_has_no_reader(&self) -> bool {
+        if !cannot_resume_in_place(&self.orch, &self.request).await {
+            return false;
+        }
+        let Some(run_id) = self.request.run_id.as_deref() else {
+            return false;
+        };
+        let Ok((_, db)) = super::run_context::lookup_run_routed(&self.orch.db, &self.request).await
+        else {
+            return false;
+        };
+        let turn_id = match self.turn_id.clone() {
+            Some(turn_id) => turn_id,
+            None => {
+                match crate::mcp::handlers::durable_suspend::suspending_turn_id(
+                    &self.orch, &db, run_id,
+                )
+                .await
+                {
+                    Some(turn_id) => turn_id,
+                    None => return false,
+                }
+            }
+        };
+        match db
+            .query_opt_text("SELECT state FROM turns WHERE id=?1", (turn_id,))
+            .await
+        {
+            Ok(Some(state)) => state != "running",
+            _ => false,
+        }
+    }
+
+    /// Hand an answer whose call has no reader to the job instead: the batch
+    /// becomes a detached one settled with this answer, its output kept on its
+    /// row and announced as a notice. Gives the answer back when the row
+    /// cannot be written, so the call still answers as before.
+    async fn deliver_to_job(&mut self, answer: BatchAnswer) -> Result<String, BatchAnswer> {
+        let _live = detached::LiveResolver::claim(&self.control.request_id);
+        let record = match self.detached.take() {
+            Some(record) => Ok(record),
+            None => record_detached(&self.orch, &self.request, &self.control, TURN_SUSPENDED).await,
+        };
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                log::warn!(
+                    "run batch {} answered after its turn was suspended, but could not be recorded as detached ({error}); its answer goes to a call nobody reads",
+                    self.control.request_id
+                );
+                return Err(answer);
+            }
+        };
+        if let Err(error) =
+            detached::detach_inline(&record.db, &self.control.request_id, TURN_SUSPENDED).await
+        {
+            log::warn!("could not record run batch turn suspension: {error}");
+        }
+        log::info!(
+            "run batch {} answered after its turn was suspended; its result goes to the job as a notice",
+            self.control.request_id
+        );
+        let (verdict, output) = self.control.detached_settlement(&answer.resume_text);
+        self.control.persist_snapshot(&record.db).await;
+        detached::settle_and_deliver(
+            &self.orch,
+            &record.db,
+            &self.control.request_id,
+            &verdict,
+            &output,
+        )
+        .await;
+        let text = detached::turn_suspended_answer_text(&self.control.handle());
+        Ok(self.finish(AnswerOutcome::Detached, run_envelope(text, Vec::new())))
+    }
+
     /// Answer with the batch's own result, settling a held record first so
     /// that nothing wakes for this call later.
     async fn answer(&mut self, answer: BatchAnswer) -> String {
         use crate::mcp::handlers::durable_suspend::{self, HeldDelivery};
+
+        // A held call learns that its turn yielded from its own record
+        // (`HeldDelivery::TurnYielded`); an unheld one asks the turn.
+        let answer = if self.held.is_none()
+            && !answer.item_suspended
+            && self.control.cancelled_detail().is_none()
+            && self.reply_has_no_reader().await
+        {
+            match self.deliver_to_job(answer).await {
+                Ok(reply) => return reply,
+                Err(answer) => answer,
+            }
+        } else {
+            answer
+        };
 
         // A cancelled inline call may never have needed a durable wait.
         // Its answer retains the page using its own original request, so page
@@ -12283,6 +12388,10 @@ async fn answer_call(
         arming: None,
         detached: None,
         never_parks: false,
+        turn_id: request
+            .run_id
+            .as_deref()
+            .and_then(|run_id| orch.process_state.get_current_turn_id(run_id)),
         answered: false,
     };
     let first = if deadlines.holds_past_grace() {
@@ -16190,6 +16299,80 @@ pub(crate) mod host_batch_tests {
         deliver_and_expect_one_notice(&orch, &control.request_id, tx, "tests passed").await;
     }
 
+    /// Sink #857: one turn holds two calls, a Codex nested `run` and a sibling
+    /// `waitFor` that outlives its inline budget and parks the turn. The batch
+    /// answers after the park and inside its window, so its call is still on
+    /// its socket, but the park ended the cell it came from. The answer is not
+    /// written there as delivered: the batch is detached, its output is kept on
+    /// its row, and one notice reaches the job.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_answering_after_a_sibling_parked_its_codex_turn_reaches_the_job() {
+        let orch = env().await;
+        let mut request = call_request(json!({"commands": [{"command": "cargo test"}]}));
+        request.tool_use_id = None;
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            ms(5_000),
+            ms(500),
+            ms(6_000),
+            None,
+        );
+        assert!(!deadlines.holds_past_grace());
+        let control = BatchControl::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = cairn_common::task::spawn({
+            let (orch, request, control) = (orch.clone(), request.clone(), control.clone());
+            async move { answer_call(&orch, &request, deadlines, control, rx).await }
+        });
+        tokio::time::sleep(ms(100)).await;
+        // The sibling's park: its wait row and the turn's yield, in one write.
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+                   VALUES('sibling-wait','job-1','run-1','session-1','pred-turn','sibling','{\"kind\":\"duration\"}','pending',1,'duration');
+                 UPDATE turns SET state='yielded' WHERE id='pred-turn';",
+            )
+            .await
+            .unwrap();
+        let _ = tx.send(batch_answer("tests passed after the park"));
+        let text = envelope_text(&call.await.unwrap());
+
+        assert_eq!(
+            text,
+            detached::turn_suspended_answer_text(&control.handle())
+        );
+        assert_eq!(
+            detached_state(&orch, &control.request_id).await.as_deref(),
+            Some("settled")
+        );
+        let stored = orch
+            .db
+            .local
+            .query_text(
+                "SELECT output FROM run_batch_detached WHERE request_id=?1",
+                (control.request_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.contains("tests passed after the park"), "{stored}");
+        eventually(Duration::from_secs(5), || async {
+            (run_batch_notices(&orch).await == 1).then_some(())
+        })
+        .await
+        .expect("one notice reaches the job");
+        assert_eq!(
+            count(
+                &orch,
+                "SELECT COUNT(*) FROM agent_waits WHERE id <> 'sibling-wait'"
+            )
+            .await,
+            0,
+            "the batch's result does not ride the sibling's resume"
+        );
+    }
+
     async fn detached_row(orch: &Orchestrator, request_id: &str) -> (String, i64, Option<String>) {
         orch.db
             .local
@@ -17838,6 +18021,7 @@ pub(crate) mod host_batch_tests {
                 arming: None,
                 detached: None,
                 never_parks: false,
+                turn_id: None,
                 answered: false,
             };
             let text = call.cancel_in_time("cannot park").await;

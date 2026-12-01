@@ -134,16 +134,29 @@ pub(crate) async fn render_model_files(
     for source in &files.sources {
         let _ = writeln!(
             out,
-            "- `{}`: {:?}, {} in {} file(s) at revision {}",
+            "- `{}`: {:?}, {} in {} file(s) at revision {}{}",
             source.key,
             source.format,
             gib(source.bytes()),
             source.files.len(),
-            source.revision
+            source.revision,
+            match source.mapped_bytes() {
+                0 => String::new(),
+                mapped => format!(
+                    "; {} resident, {} mapped lookup tables",
+                    gib(source.resident_bytes()),
+                    gib(mapped)
+                ),
+            }
         );
         if source.files.len() > 1 {
             for file in &source.files {
-                let _ = writeln!(out, "  - `{}` ({})", file.path, gib(file.size));
+                let mapped = if source.mapped.contains(&file.path) {
+                    ", lookup tables, mapped"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "  - `{}` ({}{mapped})", file.path, gib(file.size));
             }
         }
     }
@@ -298,7 +311,7 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
         return data(&serde_json::json!({ "model": model.name, "pool": pool, "fits": fits }));
     }
     let mut out = format!(
-        "# Fit of {} on pool {pool}\n\nPredicted, not measured: verification decides.\n\n",
+        "# Fit of {} on pool {pool}\n\nPredicted, not measured: verification decides. Weights count as resident, except lookup tables an engine maps from disk (oMLX's Engram tables), which need disk and are shown beside the fit, not in it.\n\n",
         model.name
     );
     for fit in &fits {
@@ -308,13 +321,20 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
 }
 
 fn fit_line(out: &mut String, fit: &FitAnswer) {
+    let weights = match fit.mapped_bytes {
+        0 => format!("{} of weights", gib(fit.resident_bytes)),
+        mapped => format!(
+            "{} resident, {} mapped lookup tables",
+            gib(fit.resident_bytes),
+            gib(mapped)
+        ),
+    };
     match (&fit.predicted, &fit.why) {
         (Some(p), _) => {
             let _ = writeln!(
                 out,
-                "- `{}` ({} of weights): fits on {} machine(s), {} a machine, context {}{}",
+                "- `{}` ({weights}): fits on {} machine(s), {} a machine, context {}{}",
                 fit.source,
-                gib(fit.weight_bytes),
                 p.machines,
                 gib(p.per_machine_bytes),
                 p.context,
@@ -327,9 +347,8 @@ fn fit_line(out: &mut String, fit: &FitAnswer) {
         (None, why) => {
             let _ = writeln!(
                 out,
-                "- `{}` ({} of weights): does not fit: {}",
+                "- `{}` ({weights}): does not fit: {}",
                 fit.source,
-                gib(fit.weight_bytes),
                 why.as_deref().unwrap_or("unknown")
             );
         }
