@@ -43,15 +43,15 @@
       "program": "mlx_lm.server"
     },
     "omlx-metal": {
-      "reason": "Upstream oMLX 0.8.3's CPython 3.12 release wheel, pinned by the sha256 GitHub states for it, its PyPI dependencies resolved as PyPI stood on 2026-11-23. It has the operator's decode and MTP-depth changes (#5395, #5525, #5527) but not the indexer batching (#5549), the 2-bit code decoding (#5555) or the batched drafter.",
+      "reason": "Upstream oMLX 0.8.4's CPython 3.12 release wheel, pinned by the sha256 GitHub states for it, its PyPI dependencies resolved as PyPI stood on 2026-12-01. For DeepSeek V4.1 it carries the operator's decode and MTP-depth changes (#5395, #5525, #5527), the indexer batching (#5549), the 2-bit expert decoding (#5555) and the batched DSpark drafter (#5651); it does not carry the tuned branch's V41_* settings (output-head quantization, draft-head bits, confidence cut), which have no upstream equivalent. Its shutdown waits at most 5 s on requests in flight (#5595).",
       "artifact": {
-        "url": "https://github.com/jundot/omlx/releases/download/v0.8.3/omlx-0.8.3-cp312-cp312-macosx_15_0_universal2.whl",
-        "version": "0.8.3",
-        "sha256": "7604c313d387eb4bff0292c114c56dcbe022cefea44dc089e26ae718650adbaf",
+        "url": "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl",
+        "version": "0.8.4",
+        "sha256": "0f1e350de597ce0d9948003d95cd3cec1f3bc38e85c6ec7b9991ca4b51b96ae6",
         "packaging": {
           "kind": "wheel",
           "python": "3.12",
-          "resolvedBefore": "2026-11-23T00:00:00Z"
+          "resolvedBefore": "2026-12-01T03:45:23Z"
         }
       },
       "program": "omlx"

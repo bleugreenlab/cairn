@@ -169,24 +169,27 @@
     in OMLX_API_KEY: the deployment's own key, minted when it starts.
     Changing models means stopping the server and starting another: oMLX's
     own unload freed under 1 GB of about 178 GB of DeepSeek V4.1 Flash, and
-    then no model would load (507). Its shutdown on TERM waits for the
-    requests in flight with no timeout, and it aborts a generation once
-    the client's connection closes, so before TERM Cairn takes the
-    deployment out of routing and cuts off its own calls to it; a stop then
-    waits only on a client outside Cairn. Cairn waits for the process to
-    exit and never kills it (a killed process holding a large wired model
-    can strand that memory until a reboot, oMLX issue 2184). Thinking is on by default
+    then no model would load (507). Its shutdown on TERM waits at most 5 s
+    for the requests in flight, then cancels them (#5595, a fixed cap with
+    no flag or variable to change it), and then tears down its engine pool,
+    which the cap does not cover. It also aborts a generation once the
+    client's connection closes, so before TERM Cairn takes the deployment
+    out of routing and cuts off its own calls to it; a client outside
+    Cairn then holds a stop open for at most those 5 s. Cairn waits for the
+    process to exit and never kills it (a killed process holding a large
+    wired model can strand that memory until a reboot, oMLX issue 2184).
+    Thinking is on by default
     and chosen per request (chat_template_kwargs {thinking_mode: chat}
     turns it off); reasoning arrives as reasoning_content, and usage adds
     timings such as time_to_first_token. It takes 8 concurrent requests
     unless the profile passes --max-concurrent-requests. For DeepSeek V4.1
-    Flash on 0.8.3, the release first pinned: it has the operator's decode
-    and MTP-depth changes (#5395, #5525, #5527) but not the indexer batching
-    (#5549) or the 2-bit code decoding (#5555), merged after it, nor the
-    batched drafter, which is not upstream yet, so its speed with several
-    streams is below the tuned figures in cairn://p/cairn/models/attachments/25;
-    a release with them is a bump of this template's engine pin. The tuned
-    branch's V41_* variables have no upstream equivalent and upstream reads
+    Flash, 0.8.4 carries the operator's decode and MTP-depth changes
+    (#5395, #5525, #5527), the indexer batching (#5549), the 2-bit expert
+    decoding (#5555) and the batched DSpark drafter (#5651); upstream
+    measured 10-24% more total decode than 0.8.3 with 2 to 8 streams. The
+    tuned figures in cairn://p/cairn/models/attachments/25 came from the
+    tuned branch, not a release, so a profile's own verification is what
+    states its speed. The tuned branch's V41_* variables have no upstream equivalent and upstream reads
     none of them: draft depth defaults to the DSpark block size (5), and
     there is no output-head quantization, so nothing here changes the
     shipped weights' output.
