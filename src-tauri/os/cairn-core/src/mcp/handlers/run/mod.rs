@@ -11901,7 +11901,7 @@ impl CallAnswer {
     /// becomes a detached one settled with this answer, its output kept on its
     /// row and announced as a notice. Gives the answer back when the row
     /// cannot be written, so the call still answers as before.
-    async fn deliver_to_job(&mut self, answer: BatchAnswer) -> Result<String, BatchAnswer> {
+    async fn deliver_to_job(&mut self, answer: BatchAnswer) -> Result<String, Box<BatchAnswer>> {
         let _live = detached::LiveResolver::claim(&self.control.request_id);
         let record = match self.detached.take() {
             Some(record) => Ok(record),
@@ -11914,7 +11914,7 @@ impl CallAnswer {
                     "run batch {} answered after its turn was suspended, but could not be recorded as detached ({error}); its answer goes to a call nobody reads",
                     self.control.request_id
                 );
-                return Err(answer);
+                return Err(Box::new(answer));
             }
         };
         if let Err(error) =
@@ -11954,7 +11954,7 @@ impl CallAnswer {
         {
             match self.deliver_to_job(answer).await {
                 Ok(reply) => return reply,
-                Err(answer) => answer,
+                Err(answer) => *answer,
             }
         } else {
             answer
