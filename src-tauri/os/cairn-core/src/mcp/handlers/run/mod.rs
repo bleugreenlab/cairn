@@ -2482,6 +2482,23 @@ async fn plan_integration(
     } else {
         base_commit.to_string()
     };
+    // A carried parent published together with this delta lands as part of one
+    // single-parent commit. A hand-made merge among those carried commits
+    // loses its other parents there, so the commit records what they brought
+    // in, for the catch-up merge and replay to read.
+    let flattened = if carried && merge_base == base_commit {
+        crate::jj::flattened_merge_parents(repository, base_commit, &parent).unwrap_or_else(
+            |error| {
+                log::warn!(
+                    "delta {delta_commit}: could not list the merges its carried parent holds, so \
+                     none is recorded: {error}"
+                );
+                Vec::new()
+            },
+        )
+    } else {
+        Vec::new()
+    };
     let plan = |landing| IntegrationPlan {
         head: head.clone(),
         reusable: !carried,
@@ -2522,6 +2539,23 @@ async fn plan_integration(
         None
     };
     let (mode, amend_converted) = publication_mode(message, head_description.as_deref());
+    let mode = if flattened.is_empty() {
+        mode
+    } else {
+        // An amend publishes as a child carrying the head's description, so
+        // the record rides on that description the same way.
+        let description = match mode {
+            cairn_vcs::PublicationMode::Child { description } => description,
+            cairn_vcs::PublicationMode::Amend => git_output(
+                repository,
+                &["log", "-1", "--format=%B", &head],
+                "read the logical head description to record a flattened merge",
+            )?,
+        };
+        cairn_vcs::PublicationMode::Child {
+            description: crate::jj::with_integration_trailers(&description, &flattened),
+        }
+    };
     Ok(plan(PlannedLanding::Land {
         proposed,
         integrated,

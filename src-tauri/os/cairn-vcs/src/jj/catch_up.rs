@@ -109,6 +109,57 @@ pub fn base_side_paths(jj: &JjEnv, store: &Path, old_base: &str, new_base: &str)
         .collect()
 }
 
+/// The trailer that records which base commit a branch commit integrated by
+/// content rather than by parent.
+///
+/// Publication is tree-based: a batch lands as one commit on the branch head,
+/// so a hand-made merge of the base reaches the branch with one parent and the
+/// graph's merge base stays at the original fork. Publication writes this
+/// trailer when it flattens such a merge, and an owner that commits a merged
+/// tree itself writes it in its own message. The merge kernel takes the
+/// recorded commit as its merge base, and replay rebases the commit as the
+/// merge it stands for (both in `jj/advance.rs`). A record is honoured only for
+/// a commit in the destination's history, so a wrong or stale one is inert.
+pub const INTEGRATES_TRAILER: &str = "Integrates:";
+
+/// The shortest abbreviated commit id an `Integrates:` trailer may give.
+const MIN_RECORDED_ID: usize = 7;
+
+/// The commit ids, as written (full or abbreviated hex), that `description`'s
+/// `Integrates:` trailers name. A value that is not hex is not a record.
+pub fn recorded_integrations(description: &str) -> Vec<&str> {
+    description
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(INTEGRATES_TRAILER))
+        .filter_map(|value| value.split_whitespace().next())
+        .filter(|value| {
+            (MIN_RECORDED_ID..=64).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .collect()
+}
+
+/// `description` with an `Integrates:` trailer for each of `commits` it does
+/// not already record.
+pub fn with_integration_trailers(description: &str, commits: &[String]) -> String {
+    let recorded = recorded_integrations(description);
+    let missing: Vec<_> = commits
+        .iter()
+        .filter(|commit| {
+            !recorded.iter().any(|written| {
+                commit
+                    .to_ascii_lowercase()
+                    .starts_with(&written.to_ascii_lowercase())
+            })
+        })
+        .map(|commit| format!("{INTEGRATES_TRAILER} {commit}"))
+        .collect();
+    if missing.is_empty() {
+        return description.to_string();
+    }
+    format!("{}\n\n{}", description.trim_end(), missing.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::*;
@@ -139,11 +190,47 @@ mod tests {
 
     const BRANCH: &str = "agent/cairn-4113-builder-0";
 
+    #[test]
+    fn integration_trailers_are_read_and_written_once() {
+        let full = "d72474f7a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let description = "Merge main into the cull\n\nIntegrates: d72474f7\n\
+                           Integrates: not-a-commit\nIntegrates: abc\n"
+            .to_string();
+        assert_eq!(recorded_integrations(&description), vec!["d72474f7"]);
+        assert_eq!(
+            with_integration_trailers(&description, &[full.to_string()]),
+            description,
+            "an abbreviated record already names the commit"
+        );
+        let other = "508d95bbb233da0f438e84d643d41491d2e77ff9".to_string();
+        assert_eq!(
+            with_integration_trailers("Merge main\n", &[other.clone()]),
+            format!("Merge main\n\n{INTEGRATES_TRAILER} {other}")
+        );
+    }
+
     impl Fixture {
         /// One commit on `parents` writing `file`, with `bookmark` moved onto
         /// it. Built through the store's own working copy, as other store
         /// fixtures are.
         fn commit(&self, parents: &[&str], bookmark: &str, file: &str, content: &str) -> String {
+            self.commit_described(
+                parents,
+                bookmark,
+                file,
+                content,
+                &format!("{bookmark}: {file}"),
+            )
+        }
+
+        fn commit_described(
+            &self,
+            parents: &[&str],
+            bookmark: &str,
+            file: &str,
+            content: &str,
+            description: &str,
+        ) -> String {
             let mut args = vec!["new"];
             args.extend_from_slice(parents);
             self.jj.run(&self.store, &args, "fixture new").unwrap();
@@ -153,7 +240,7 @@ mod tests {
             self.jj
                 .run(
                     &self.store,
-                    &["describe", "-m", &format!("{bookmark}: {file}")],
+                    &["describe", "-m", description],
                     "fixture describe",
                 )
                 .unwrap();
@@ -302,8 +389,48 @@ mod tests {
     #[serial_test::serial(jj)]
     fn a_branch_that_content_merged_main_catches_up_without_repeating_it() {
         let Some(bin) = jj_bin() else { return };
-        let fx = fixture(&bin);
-        let block = "pub struct Platform {\n    pub name: String,\n    pub os: String,\n    pub arch: String,\n}\n";
+        // The content merge of main is committed with one parent, the block
+        // placed below the branch's own edit, and nothing records it.
+        let case = content_merge(&bin, false);
+        let snapshot = capture_branch_advance(&case.fx.store, BRANCH, "main").unwrap();
+        let candidate = compute_branch_merge_advance(
+            &case.fx.jj,
+            snapshot,
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_or_else(|error| panic!("the catch-up merges: {error}"));
+        install_branch_advance_local(&case.fx.jj, candidate).unwrap();
+        assert_eq!(
+            case.branch_file(),
+            case.expected,
+            "the block once, main's later change, the branch's trim"
+        );
+        let description = case.branch_description();
+        assert!(
+            description.contains(&format!("{INTEGRATED_BASE_TRAILER} lib.rs (")),
+            "the re-merge is named on the commit: {description}"
+        );
+    }
+
+    /// The 7558 shape, built once per test: the branch trims a function, main
+    /// adds a struct (`integrated`), the branch takes it in a one-parent
+    /// content merge with the struct placed below its own edit, and main then
+    /// changes its first line. `record` decides whether the content merge's
+    /// message carries an `Integrates:` trailer naming `integrated`.
+    struct ContentMerge {
+        fx: Fixture,
+        integrated: String,
+        block: &'static str,
+        expected: String,
+    }
+
+    const STRUCT_BLOCK: &str =
+        "pub struct Platform {\n    pub name: String,\n    pub os: String,\n    pub arch: String,\n}\n";
+
+    fn content_merge(bin: &str, record: bool) -> ContentMerge {
+        let fx = fixture(bin);
+        let block = STRUCT_BLOCK;
         let pad = "fn pad1() {}\nfn pad2() {}\nfn pad3() {}\n";
         let trimmed = "fn trimmed() {\n    assert!(one);\n}\n";
         let full = "fn trimmed() {\n    assert!(one);\n    assert!(two);\n}\n";
@@ -319,19 +446,23 @@ mod tests {
             "lib.rs",
             &format!("fn a() {{}}\n\n{pad}\n{trimmed}"),
         );
-        fx.commit(
+        let integrated = fx.commit(
             &["main"],
             "main",
             "lib.rs",
             &format!("fn a() {{}}\n\n{pad}\n{block}\n{full}"),
         );
-        // The content merge of that main, committed with one parent and the
-        // block placed below the branch's own edit.
-        fx.commit(
+        let description = if record {
+            format!("Merge main into the branch\n\n{INTEGRATES_TRAILER} {integrated}")
+        } else {
+            "Merge main into the branch".to_string()
+        };
+        fx.commit_described(
             &[BRANCH],
             BRANCH,
             "lib.rs",
             &format!("fn a() {{}}\n\n{pad}\n{trimmed}\n{block}"),
+            &description,
         );
         fx.commit(
             &["main"],
@@ -339,43 +470,114 @@ mod tests {
             "lib.rs",
             &format!("fn a() {{ later(); }}\n\n{pad}\n{block}\n{full}"),
         );
+        ContentMerge {
+            fx,
+            integrated,
+            block,
+            expected: format!("fn a() {{ later(); }}\n\n{pad}\n{trimmed}\n{block}"),
+        }
+    }
 
-        let snapshot = capture_branch_advance(&fx.store, BRANCH, "main").unwrap();
+    impl ContentMerge {
+        fn branch_file(&self) -> String {
+            text_at_revision(&self.fx.jj, &self.fx.store, BRANCH, "lib.rs")
+                .unwrap()
+                .unwrap()
+        }
+
+        fn branch_description(&self) -> String {
+            self.fx
+                .jj
+                .run(
+                    &self.fx.store,
+                    &[
+                        "log",
+                        "-r",
+                        BRANCH,
+                        "--no-graph",
+                        "--ignore-working-copy",
+                        "-T",
+                        "description",
+                    ],
+                    "fixture description",
+                )
+                .unwrap()
+        }
+    }
+
+    /// With the content merge recorded, the catch-up merge is judged against
+    /// the recorded main commit rather than the original fork, so the content
+    /// guard has nothing to repair: the struct arrives once without a re-merge.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_recorded_content_merge_is_the_catch_up_merge_base() {
+        let Some(bin) = jj_bin() else { return };
+        let case = content_merge(&bin, true);
+        let snapshot = capture_branch_advance(&case.fx.store, BRANCH, "main").unwrap();
         let candidate = compute_branch_merge_advance(
-            &fx.jj,
+            &case.fx.jj,
             snapshot,
             None,
             std::time::Duration::from_secs(30),
         )
         .unwrap_or_else(|error| panic!("the catch-up merges: {error}"));
-        install_branch_advance_local(&fx.jj, candidate).unwrap();
-        let merged = text_at_revision(&fx.jj, &fx.store, BRANCH, "lib.rs")
-            .unwrap()
-            .unwrap();
+        install_branch_advance_local(&case.fx.jj, candidate).unwrap();
+
         assert_eq!(
-            merged,
-            format!("fn a() {{ later(); }}\n\n{pad}\n{trimmed}\n{block}"),
-            "the block once, main's later change, the branch's trim"
+            case.branch_file(),
+            case.expected,
+            "the struct once, main's later change, the branch's trim"
         );
-        let description = fx
-            .jj
-            .run(
-                &fx.store,
-                &[
-                    "log",
-                    "-r",
-                    BRANCH,
-                    "--no-graph",
-                    "--ignore-working-copy",
-                    "-T",
-                    "description",
-                ],
-                "fixture description",
-            )
-            .unwrap();
+        let description = case.branch_description();
         assert!(
-            description.contains(&format!("{INTEGRATED_BASE_TRAILER} lib.rs (")),
-            "the re-merge is named on the commit: {description}"
+            description.contains(&format!(
+                "{RECORDED_MERGE_BASE_TRAILER} {}",
+                case.integrated
+            )),
+            "the merge names the recorded base it used: {description}"
+        );
+        assert!(
+            !description.contains(INTEGRATED_BASE_TRAILER),
+            "the base came from the record, not the content guard: {description}"
+        );
+    }
+
+    /// Replay rebases each commit against its own parent. A one-parent content
+    /// merge's diff against its parent is main's content, so replayed onto a
+    /// main that already holds it, that content lands a second time beside
+    /// main's copy (the unrecorded case, which replay has no content guard
+    /// for). Recorded, the commit is replayed as the merge it stands for.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn replay_does_not_repeat_what_a_recorded_content_merge_took() {
+        let Some(bin) = jj_bin() else { return };
+        let replay = |case: &ContentMerge| {
+            let snapshot = capture_branch_advance(&case.fx.store, BRANCH, "main").unwrap();
+            let candidate = compute_branch_advance(
+                &case.fx.jj,
+                snapshot,
+                None,
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap_or_else(|error| panic!("the replay computes: {error}"));
+            install_branch_advance_local(&case.fx.jj, candidate).unwrap();
+            case.branch_file()
+        };
+
+        let unrecorded = content_merge(&bin, false);
+        let repeated = replay(&unrecorded);
+        assert_eq!(
+            repeated.matches(unrecorded.block).count(),
+            2,
+            "unrecorded, the replay repeats main's struct, so this fixture exercises it: \
+             {repeated}"
+        );
+
+        let recorded = content_merge(&bin, true);
+        assert_eq!(
+            replay(&recorded),
+            recorded.expected,
+            "the struct once where the branch placed it, main's later change, the trim"
         );
     }
 

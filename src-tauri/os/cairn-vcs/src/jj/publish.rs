@@ -385,6 +385,71 @@ pub fn reparent_delta_onto_head(
     )
 }
 
+/// The commits that merges in `from..to` brought in through a second or later
+/// parent and that `from` does not already contain, reduced to the newest of
+/// each line of history.
+///
+/// Publication lands a batch as one commit on the branch head, so a carried
+/// commit that is (or descends from) a hand-made merge reaches the branch with
+/// one parent. These are the commits that flattening would otherwise forget,
+/// and that the published commit records with `Integrates:` trailers.
+pub fn flattened_merge_parents(
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<String>, String> {
+    let listing = git_capture(
+        repository,
+        &[
+            "rev-list",
+            "--min-parents=2",
+            "--parents",
+            &format!("{from}..{to}"),
+        ],
+        "list the merges a carried commit holds",
+    )?;
+    let mut merged: Vec<String> = Vec::new();
+    for line in listing.lines() {
+        // `<merge> <first parent> <other parents...>`
+        for parent in line.split_whitespace().skip(2) {
+            if !merged.iter().any(|seen| seen == parent)
+                && !git_is_ancestor(repository, parent, from)?
+            {
+                merged.push(parent.to_string());
+            }
+        }
+    }
+    let mut newest = Vec::new();
+    for commit in &merged {
+        let mut superseded = false;
+        for other in &merged {
+            if other != commit && git_is_ancestor(repository, commit, other)? {
+                superseded = true;
+                break;
+            }
+        }
+        if !superseded {
+            newest.push(commit.clone());
+        }
+    }
+    Ok(newest)
+}
+
+fn git_is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let status = cairn_platform::env::git()
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(repository)
+        .status()
+        .map_err(|error| format!("compare {ancestor} with {descendant}: {error}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "compare {ancestor} with {descendant}: git merge-base exited with {status}"
+        )),
+    }
+}
+
 fn git_capture(repository: &Path, args: &[&str], context: &str) -> Result<String, String> {
     capture(
         cairn_platform::env::git()
@@ -587,6 +652,58 @@ mod tests {
             crate::PublicationMode::Amend,
         )
         .now_or_never()
+    }
+
+    /// A batch built on a hand-made merge of main names main's commit, and only
+    /// the newest one when the merge brought in a line of history; a merge the
+    /// base already holds names nothing.
+    #[test]
+    fn a_carried_merge_names_the_commit_it_brought_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let git = |args: &[&str]| -> String {
+            let output = cairn_platform::env::git()
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let commit = |message: &str| {
+            git(&["commit", "--allow-empty", "-q", "-m", message]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let fork = commit("fork");
+        git(&["checkout", "-q", "-b", "feature"]);
+        let own = commit("own");
+        git(&["checkout", "-q", "main"]);
+        commit("main one");
+        let main_two = commit("main two");
+        git(&["checkout", "-q", "feature"]);
+        git(&["merge", "-q", "--no-edit", "main"]);
+        let after = commit("after the merge");
+
+        assert_eq!(
+            flattened_merge_parents(repo, &own, &after).unwrap(),
+            vec![main_two.clone()]
+        );
+        assert!(flattened_merge_parents(repo, &fork, &own)
+            .unwrap()
+            .is_empty());
+        assert!(
+            flattened_merge_parents(repo, &main_two, &after)
+                .unwrap()
+                .is_empty(),
+            "a base that already holds the merged commit records nothing"
+        );
     }
 
     #[tokio::test]

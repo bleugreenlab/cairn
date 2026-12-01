@@ -1260,6 +1260,9 @@ async fn compute_merge_candidate(
     let mut overlapping = Vec::new();
     let mut stale = Vec::new();
     let mut duplicated = Vec::new();
+    // The recorded integration the merge was judged against, when one replaced
+    // the graph's fork.
+    let mut merge_base: Option<Commit> = None;
     let candidate = if already_current {
         ours.clone()
     } else if fast_forward {
@@ -1281,7 +1284,29 @@ async fn compute_merge_candidate(
                 &ids,
             )));
         }
-        let fork = repo.store().get_commit(&bases[0]).map_err(compute_error)?;
+        let graph_fork = repo.store().get_commit(&bases[0]).map_err(compute_error)?;
+        let own_commits =
+            branch_commits(repo.as_ref(), ours.id(), graph_fork.id(), deadline, None).await?;
+        let mut recorded = Vec::new();
+        for commit in &own_commits {
+            for id in resolve_recorded_integrations(repo.as_ref(), commit.description())? {
+                deadline.check()?;
+                let index = repo.index();
+                if id != *graph_fork.id()
+                    && index
+                        .is_ancestor(graph_fork.id(), &id)
+                        .map_err(compute_error)?
+                    && index.is_ancestor(&id, base.id()).map_err(compute_error)?
+                {
+                    recorded.push(id);
+                }
+            }
+        }
+        merge_base = newest_recorded(repo.as_ref(), &recorded)?
+            .map(|id| repo.store().get_commit(&id))
+            .transpose()
+            .map_err(compute_error)?;
+        let fork = merge_base.clone().unwrap_or(graph_fork);
         let own = changed(&fork, &ours, deadline).await?;
         overlapping = changed(&fork, &base, deadline)
             .await?
@@ -1290,9 +1315,23 @@ async fn compute_merge_candidate(
             .filter(|path| own.iter().any(|(_, own)| own == path))
             .collect();
         let mut tx = repo.start_transaction();
-        let tree = jj_lib::rewrite::merge_commit_trees(tx.repo(), &[ours.clone(), base.clone()])
-            .await
-            .map_err(compute_error)?;
+        let tree = match &merge_base {
+            Some(integrated) => {
+                MergedTree::merge(Merge::from_vec(vec![
+                    (ours.tree(), "branch".to_string()),
+                    (
+                        integrated.tree(),
+                        format!("recorded integration {}", integrated.id().hex()),
+                    ),
+                    (base.tree(), "base".to_string()),
+                ]))
+                .await
+            }
+            None => {
+                jj_lib::rewrite::merge_commit_trees(tx.repo(), &[ours.clone(), base.clone()]).await
+            }
+        }
+        .map_err(compute_error)?;
         deadline.check()?;
         let mut tree = MergedTreeBuilder::new(tree);
         if let Some(carry) = resolution {
@@ -1312,6 +1351,19 @@ async fn compute_merge_candidate(
         let mut tree = tree.write_tree().await.map_err(compute_error)?;
         deadline.check()?;
         let mut message = message.to_string();
+        if let Some(integrated) = &merge_base {
+            log::info!(
+                "catch-up merge of `{}`: merging against the recorded integration {} instead of \
+                 the graph's fork",
+                snapshot.coordinate.branch,
+                integrated.id().hex()
+            );
+            message = format!(
+                "{}\n\n{RECORDED_MERGE_BASE_TRAILER} {}",
+                message.trim_end(),
+                integrated.id().hex()
+            );
+        }
         if let Some((taken, paths)) =
             take_regenerable_side(snapshot.regenerable.as_ref(), &tree, &ours, deadline).await?
         {
@@ -1361,10 +1413,20 @@ async fn compute_merge_candidate(
         deadline.check()?;
         commit
     };
+    let judged_against = merge_base.as_ref();
     if candidate.has_conflict() {
         let paths = conflict_paths(&candidate)?;
         return Err(AdvanceComputeError::Conflict(Box::new(
-            diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?,
+            diagnostic(
+                snapshot,
+                judged_against,
+                &ours,
+                &base,
+                &candidate,
+                &paths,
+                deadline,
+            )
+            .await?,
         )));
     }
     if !duplicated.is_empty() {
@@ -1372,7 +1434,16 @@ async fn compute_merge_candidate(
             .iter()
             .map(|finding: &super::ParseFailure| finding.path.clone())
             .collect();
-        let mut refusal = diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?;
+        let mut refusal = diagnostic(
+            snapshot,
+            judged_against,
+            &ours,
+            &base,
+            &candidate,
+            &paths,
+            deadline,
+        )
+        .await?;
         refusal.condition = super::ConflictCondition::Duplicated;
         refusal.validation = Some(super::ValidationRefusal {
             commit: candidate.id().hex(),
@@ -1387,7 +1458,16 @@ async fn compute_merge_candidate(
             .iter()
             .map(|failure| failure.path.clone())
             .collect();
-        let mut refusal = diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?;
+        let mut refusal = diagnostic(
+            snapshot,
+            judged_against,
+            &ours,
+            &base,
+            &candidate,
+            &paths,
+            deadline,
+        )
+        .await?;
         refusal.condition = super::ConflictCondition::Unparseable;
         refusal.validation = Some(super::ValidationRefusal {
             commit: candidate.id().hex(),
@@ -1408,8 +1488,16 @@ async fn compute_merge_candidate(
     let entries =
         cairn_common::conflict_scaffolding::conflict_scaffolding_in_root_listing(&names.join("\n"));
     if !entries.is_empty() {
-        let mut refusal =
-            diagnostic(snapshot, &ours, &base, &candidate, &overlapping, deadline).await?;
+        let mut refusal = diagnostic(
+            snapshot,
+            judged_against,
+            &ours,
+            &base,
+            &candidate,
+            &overlapping,
+            deadline,
+        )
+        .await?;
         refusal.condition = super::ConflictCondition::ContentConflict;
         refusal.scaffolding = Some(super::ScaffoldingRefusal {
             commit: candidate.id().hex(),
@@ -1419,6 +1507,69 @@ async fn compute_merge_candidate(
     }
     deadline.check()?;
     Ok((candidate, stale))
+}
+
+/// The trailer a catch-up merge carries when it took its merge base from an
+/// [`super::INTEGRATES_TRAILER`] record instead of the graph's fork, naming
+/// that commit, so a reader running `git merge-base` knows the base it used.
+pub const RECORDED_MERGE_BASE_TRAILER: &str = "Merge base from recorded integration:";
+
+/// The commits `description`'s `Integrates:` trailers name that the store
+/// holds. A record that names nothing, or names an ambiguous abbreviation, is
+/// skipped: it cannot say which base was integrated.
+fn resolve_recorded_integrations(
+    repo: &dyn jj_lib::repo::Repo,
+    description: &str,
+) -> Result<Vec<CommitId>, AdvanceComputeError> {
+    let mut resolved = Vec::new();
+    for written in super::recorded_integrations(description) {
+        let Some(prefix) = jj_lib::object_id::HexPrefix::try_from_hex(written) else {
+            continue;
+        };
+        match repo
+            .index()
+            .resolve_commit_id_prefix(&prefix)
+            .map_err(compute_error)?
+        {
+            jj_lib::object_id::PrefixResolution::SingleMatch(id) => resolved.push(id),
+            _ => log::warn!(
+                "`{} {written}` names no single commit; ignored",
+                super::INTEGRATES_TRAILER
+            ),
+        }
+    }
+    Ok(resolved)
+}
+
+/// The one of `ids` that contains all the others. None when there are none, or
+/// when two are unordered: then no single commit is what the branch holds.
+fn newest_recorded(
+    repo: &dyn jj_lib::repo::Repo,
+    ids: &[CommitId],
+) -> Result<Option<CommitId>, AdvanceComputeError> {
+    for candidate in ids {
+        let mut contains_all = true;
+        for other in ids {
+            if !repo
+                .index()
+                .is_ancestor(other, candidate)
+                .map_err(compute_error)?
+            {
+                contains_all = false;
+                break;
+            }
+        }
+        if contains_all {
+            return Ok(Some(candidate.clone()));
+        }
+    }
+    if !ids.is_empty() {
+        log::warn!(
+            "recorded integrations {} are not on one line of history; using the graph's merge base",
+            ids.iter().map(|id| id.hex()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(None)
 }
 
 /// The trailer a catch-up merge carries when it re-merged files against a
@@ -2504,6 +2655,86 @@ async fn rewrite_hidden(
     Ok(commit)
 }
 
+/// The base commit a one-parent commit being replayed records integrating
+/// (an `Integrates:` trailer), when the replay's destination holds it and the
+/// commit's own parent does not: the second parent it would have had.
+fn recorded_integration_parent(
+    repo: &dyn jj_lib::repo::Repo,
+    old: &Commit,
+    parents: &[CommitId],
+    destination: &Commit,
+    deadline: &Deadline,
+) -> Result<Option<Commit>, AdvanceComputeError> {
+    let [old_parent] = old.parent_ids() else {
+        return Ok(None);
+    };
+    if parents == old.parent_ids() {
+        return Ok(None);
+    }
+    let mut recorded = Vec::new();
+    for id in resolve_recorded_integrations(repo, old.description())? {
+        deadline.check()?;
+        if repo
+            .index()
+            .is_ancestor(&id, destination.id())
+            .map_err(compute_error)?
+            && !repo
+                .index()
+                .is_ancestor(&id, old_parent)
+                .map_err(compute_error)?
+        {
+            recorded.push(id);
+        }
+    }
+    newest_recorded(repo, &recorded)?
+        .map(|id| repo.store().get_commit(&id))
+        .transpose()
+        .map_err(compute_error)
+}
+
+/// Replay a one-parent content merge as the merge it stands for: its own
+/// change is taken relative to its parent merged with the base commit it
+/// recorded integrating, not to its parent alone. Against the parent alone,
+/// the base content it carries reads as its own addition and is applied again
+/// onto a destination that already holds it, beside the destination's copy
+/// wherever the two sit among different lines. This is the tree jj gives a
+/// real two-parent merge rebased the same way.
+async fn rewrite_recorded_integration(
+    repo: &mut MutableRepo,
+    old: &Commit,
+    integrated: &Commit,
+    parents: Vec<CommitId>,
+    deadline: &Deadline,
+) -> Result<Commit, AdvanceComputeError> {
+    let old_parent = repo
+        .store()
+        .get_commit(&old.parent_ids()[0])
+        .map_err(compute_error)?;
+    let stood_for = jj_lib::rewrite::merge_commit_trees(&*repo, &[old_parent, integrated.clone()])
+        .await
+        .map_err(compute_error)?;
+    let new_parents = parents
+        .iter()
+        .map(|id| repo.store().get_commit(id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(compute_error)?;
+    let destination = jj_lib::rewrite::merge_commit_trees(&*repo, &new_parents)
+        .await
+        .map_err(compute_error)?;
+    deadline.check()?;
+    let tree = MergedTree::merge(Merge::from_vec(vec![
+        (destination, "replay destination".to_string()),
+        (
+            stood_for,
+            format!("parent with recorded integration {}", integrated.id().hex()),
+        ),
+        (old.tree(), "content merge".to_string()),
+    ]))
+    .await
+    .map_err(compute_error)?;
+    write_with_tree(repo, old, parents, tree, deadline).await
+}
+
 /// A commit's tree as a refusal names it: the tree id, or a marker for a
 /// conflicted tree, which has no single id.
 fn tree_label(commit: &Commit) -> String {
@@ -3041,14 +3272,20 @@ async fn file_content(
 
 async fn diagnostic(
     snapshot: &BranchAdvanceSnapshot,
+    merge_base: Option<&Commit>,
     ours: &Commit,
     base: &Commit,
     candidate: &Commit,
     paths: &[String],
     deadline: &Deadline,
 ) -> Result<super::ConflictDiagnostic, AdvanceComputeError> {
-    let fork = crate::best_common_ancestor(snapshot.repo.as_ref(), ours.id(), base.id())
-        .map_err(compute_error)?;
+    // The base the merge was judged against when it was not the graph's: the
+    // session and its previews must recompute the same merge.
+    let fork = match merge_base {
+        Some(merge_base) => Some(merge_base.id().clone()),
+        None => crate::best_common_ancestor(snapshot.repo.as_ref(), ours.id(), base.id())
+            .map_err(compute_error)?,
+    };
     let mut incoming = BTreeMap::new();
     if let Some(fork) = &fork {
         let fork = snapshot
@@ -3116,24 +3353,25 @@ async fn heal_refusal_diagnostic(
     refused: super::ConflictDiagnostic,
     deadline: &Deadline,
 ) -> AdvanceComputeError {
-    let mut diagnostic = match diagnostic(snapshot, ours, base, candidate, &[], deadline).await {
-        Ok(diagnostic) => diagnostic,
-        Err(error) => {
-            log::warn!(
-                "the heal refusal for `{}` keeps only its own coordinates: {error}",
-                snapshot.coordinate.branch
-            );
-            super::ConflictDiagnostic {
-                base: crate::best_common_ancestor(snapshot.repo.as_ref(), ours.id(), base.id())
-                    .ok()
-                    .flatten()
-                    .map(|fork| fork.hex()),
-                ours: Some(ours.id().hex()),
-                theirs: Some(base.id().hex()),
-                ..super::ConflictDiagnostic::default()
+    let mut diagnostic =
+        match diagnostic(snapshot, None, ours, base, candidate, &[], deadline).await {
+            Ok(diagnostic) => diagnostic,
+            Err(error) => {
+                log::warn!(
+                    "the heal refusal for `{}` keeps only its own coordinates: {error}",
+                    snapshot.coordinate.branch
+                );
+                super::ConflictDiagnostic {
+                    base: crate::best_common_ancestor(snapshot.repo.as_ref(), ours.id(), base.id())
+                        .ok()
+                        .flatten()
+                        .map(|fork| fork.hex()),
+                    ours: Some(ours.id().hex()),
+                    theirs: Some(base.id().hex()),
+                    ..super::ConflictDiagnostic::default()
+                }
             }
-        }
-    };
+        };
     diagnostic.condition = super::ConflictCondition::HealRefused;
     diagnostic.conflicted_tip = refused.conflicted_tip;
     diagnostic.heal_refusal = refused.heal_refusal;
@@ -3445,8 +3683,25 @@ async fn compute_candidate(
                     mapping.insert(old.id().clone(), base.id().clone());
                     continue;
                 }
-                let current =
-                    rewrite_hidden(transaction.repo_mut(), old, parents, deadline).await?;
+                let current = match recorded_integration_parent(
+                    transaction.repo(),
+                    old,
+                    &parents,
+                    &base,
+                    deadline,
+                )? {
+                    Some(integrated) => {
+                        rewrite_recorded_integration(
+                            transaction.repo_mut(),
+                            old,
+                            &integrated,
+                            parents,
+                            deadline,
+                        )
+                        .await?
+                    }
+                    None => rewrite_hidden(transaction.repo_mut(), old, parents, deadline).await?,
+                };
                 deadline.reached_step("advance: hidden commit written");
                 deadline.check()?;
                 candidate = if let Some(parent) =
@@ -3580,7 +3835,7 @@ async fn compute_candidate(
     if candidate.has_conflict() {
         let paths = conflict_paths(&candidate)?;
         return Err(AdvanceComputeError::Conflict(Box::new(
-            diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?,
+            diagnostic(snapshot, None, &ours, &base, &candidate, &paths, deadline).await?,
         )));
     }
     // Reuse the merge parse-blame policy with an unpublished object reader.
@@ -3618,7 +3873,8 @@ async fn compute_candidate(
             .iter()
             .map(|failure| failure.path.clone())
             .collect();
-        let mut refusal = diagnostic(snapshot, &ours, &base, &candidate, &paths, deadline).await?;
+        let mut refusal =
+            diagnostic(snapshot, None, &ours, &base, &candidate, &paths, deadline).await?;
         refusal.condition = super::ConflictCondition::Unparseable;
         refusal.validation = Some(super::ValidationRefusal {
             commit: candidate.id().hex(),
@@ -3636,8 +3892,16 @@ async fn compute_candidate(
     )
     .map_err(compute_error)?;
     if !entries.is_empty() {
-        let mut refusal =
-            diagnostic(snapshot, &ours, &base, &candidate, &overlapping, deadline).await?;
+        let mut refusal = diagnostic(
+            snapshot,
+            None,
+            &ours,
+            &base,
+            &candidate,
+            &overlapping,
+            deadline,
+        )
+        .await?;
         refusal.condition = super::ConflictCondition::ContentConflict;
         refusal.scaffolding = Some(super::ScaffoldingRefusal {
             commit: candidate.id().hex(),

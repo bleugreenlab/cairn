@@ -3905,7 +3905,9 @@ fn duplicated_guidance(refusal: Option<&crate::jj::ValidationRefusal>) -> String
          If your committed version of each file already holds what the base added, request the \
          replay with `resolution:\"take-committed-tip\"`; otherwise write the merged file with \
          ordinary edits, commit it on your branch, {REQUEST_THE_REPLAY}. Never rebase or \
-         force-push by hand."
+         force-push by hand. Whenever you bring the base in by hand, end that commit's message \
+         (or a later commit's) with `Integrates: <the full base commit you merged>`: the next \
+         catch-up then merges against that commit instead of your original fork."
     )
 }
 

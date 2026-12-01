@@ -1745,7 +1745,9 @@ fn render_summary(
              merge was judged against your original fork and inserted it again. The merged view \
              below IS that repeating text: do not commit it as is. When your committed file \
              already holds the base's additions, request the replay below; otherwise write the \
-             merged file, commit it, then request it."
+             merged file, commit it, then request it. Record a hand-made merge of the base with \
+             an `Integrates: <full base commit>` line in that commit's message (or a later \
+             one's), and the next catch-up merges against it instead of your fork."
                 .to_string(),
             "action:\"replay\",resolution:\"take-committed-tip\"",
         )
