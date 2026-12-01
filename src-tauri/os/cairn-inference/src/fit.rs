@@ -1360,7 +1360,10 @@ mod tests {
         )
         .unwrap()
         .start;
-        assert!(start.contains("\"$art\"/'llama-b12283/llama-server' '-m' \"$hf\"'/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/"));
+        assert!(start.contains(&format!(
+            "\"$art\"/'{}' '-m' \"$hf\"'/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/",
+            metal.command[0]
+        )));
         assert!(start.contains(metal.artifact.as_ref().unwrap().sha256.as_str()));
     }
 

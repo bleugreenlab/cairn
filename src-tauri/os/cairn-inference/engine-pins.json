@@ -2,30 +2,30 @@
   "schema": 1,
   "engines": {
     "llamacpp-cuda": {
-      "reason": "llama.cpp's server-cuda image as ghcr.io served it when the template was chosen.",
-      "image": "ghcr.io/ggml-org/llama.cpp@sha256:75037a842f2ec1d1b5317ce64078bbb4a2a134238e91a755c10ce31d8f90550a",
+      "reason": "llama.cpp's server-cuda image at b12855 (9a278b02b), the same digest as its server-cuda-b12855 tag, built on CUDA 12.8.1; the same build as the other llama.cpp pins.",
+      "image": "ghcr.io/ggml-org/llama.cpp@sha256:266c27c0cb21c03bd2171d3d7ff5af7310131748b1b0c5502be3ac2f1cab388f",
       "tag": "server-cuda"
     },
     "llamacpp-metal": {
-      "reason": "Upstream's macOS arm64 release build b12283, which carries its Metal library beside the binary.",
+      "reason": "Upstream's macOS arm64 release build b12855 (9a278b02b), which carries its Metal backend library (libggml-metal.dylib) beside the binary; the same build as the llama.cpp server-* image pins.",
       "artifact": {
-        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12283/llama-b12283-bin-macos-arm64.tar.gz",
-        "version": "b12283",
-        "sha256": "bbc2abe2001293687540fb274bf4114b27b56af1fc166ee76730f64996d68b00",
+        "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12855/llama-b12855-bin-macos-arm64.tar.gz",
+        "version": "b12855",
+        "sha256": "46161f3ca4fa64a0327815380b2d49b514051352971f88befb582873118cffce",
         "packaging": {
           "kind": "archive"
         }
       },
-      "program": "llama-b12283/llama-server"
+      "program": "llama-b12855/llama-server"
     },
     "llamacpp-rocm": {
-      "reason": "server-rocm b12063 (2cbca389f), built on ROCm 7.2.1 by upstream's .devops/rocm.Dockerfile; amd64 only.",
-      "image": "ghcr.io/ggml-org/llama.cpp@sha256:cac35f0d13f73fb3bd533f7287ff59701cc5d3742c3af0a0a829d05b96d4b38e",
+      "reason": "server-rocm b12855 (9a278b02b), the same digest as its server-rocm-b12855 tag, built on ROCm 7.2.1 by upstream's .devops/rocm.Dockerfile; amd64 only. The same build as the other llama.cpp pins.",
+      "image": "ghcr.io/ggml-org/llama.cpp@sha256:2fa1f8230b65fe33b1c1be68bbe9ac1b7c3855f1f4e5d153a2a20d7d1ffc9fa6",
       "tag": "server-rocm"
     },
     "llamacpp-vulkan": {
-      "reason": "server-vulkan b11681, the build halo has run its embedder on.",
-      "image": "ghcr.io/ggml-org/llama.cpp@sha256:afdc5265d1cfc729ad3ebaac59fd60e5d15c3b7aef455d7dc16bc1dccbc4dc64",
+      "reason": "llama.cpp's server-vulkan image at b12855 (9a278b02b), the same digest as its server-vulkan-b12855 tag; the same build as the other llama.cpp pins.",
+      "image": "ghcr.io/ggml-org/llama.cpp@sha256:d95adef96c407f05bb20532dc88ee1f8398c885aad396743d0cf1e612ed1edd8",
       "tag": "server-vulkan"
     },
     "mlxlm-metal": {
@@ -62,14 +62,14 @@
       "tag": "26.05.post1-py3"
     },
     "vllm-openai": {
-      "reason": "vLLM's upstream release image.",
-      "image": "docker.io/vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34",
-      "tag": "v0.32.0"
+      "reason": "Upstream v0.34.0, bumped from v0.32.0 (sha256:befccf0e7e40); merged by review.",
+      "image": "docker.io/vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
+      "tag": "v0.34.0"
     },
     "vllm-rocm": {
-      "reason": "vLLM's own ROCm release image, the same as its v0.33.0-rocm100 tag (ROCm 10.0); amd64 only.",
-      "image": "docker.io/vllm/vllm-openai-rocm@sha256:4fcd39b758b660c4e9c345c021e2ea8f0ccdb31e3c32507d676cc3005ae83fba",
-      "tag": "v0.33.0"
+      "reason": "vLLM's own ROCm release image, the same as its v0.34.0-rocm100 tag (ROCm 10.0); amd64 only.",
+      "image": "docker.io/vllm/vllm-openai-rocm@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1",
+      "tag": "v0.34.0"
     }
   }
 }
