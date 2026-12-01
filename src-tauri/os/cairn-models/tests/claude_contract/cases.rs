@@ -1990,10 +1990,21 @@ pub fn interrupt_context_mixed_siblings() -> CaseResult {
 /// attributes an unmarked stream-json user message to the user.
 const SYNTHETIC_MODEL: &str = "claude-opus-5-5";
 /// What the pinned CLI puts ahead of a message sent with `isSynthetic: true`,
-/// in the same user text block. Measured on 2.1.332 under Cairn's launch
+/// in the same text block. Measured on 2.1.332 under Cairn's launch
 /// environment (nonessential traffic off), mid-turn and between turns alike.
 pub const NON_USER_PREFIX: &str = "[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]\n";
+/// How the pinned CLI opens an unmarked line it folds into a running turn,
+/// in the text block it appends to the tool result. Measured on 2.1.333.
+const FOLDED_USER_LEAD: &str = "The user sent a new message while you were working:\n";
 const SYNTHETIC_CANARY: &str = "SYNTHETIC-canary-7e21";
+/// How long a line sent mid-turn waits before the held tool call returns.
+/// The CLI folds a line it has read by the time the tool result comes back
+/// into the running turn, and runs one it reads later as the next turn; it
+/// says nothing when it reads a line, so only time separates the two. Either
+/// outcome is checked, so this decides which path a run takes, not whether it
+/// passes: long enough that the fold, which a line sent during a real tool
+/// call meets, is the usual one.
+const MID_TURN_SETTLE: Duration = Duration::from_secs(1);
 const RUN_WAIT: &str = r#"{"commands":[{"waitFor":{"duration":"3m"}}]}"#;
 
 /// A session on [`SYNTHETIC_MODEL`] with a turn behind it (`mid_turn`: one
@@ -2018,19 +2029,112 @@ fn synthetic_session(
     Ok((session, Some(gate)))
 }
 
-/// Read results until the session has produced `count` of them.
-fn results_until(c: Check, session: &mut Session, count: usize) -> CaseResult {
-    let seen = |session: &Session| {
-        session
+/// Read results until the session has produced `count` of them. A failure
+/// names the result it waited for and accounts for `lines` in every Messages
+/// request the fake served.
+fn results_until(
+    c: Check,
+    env: &ContractEnv,
+    session: &mut Session,
+    count: usize,
+    lines: &[&str],
+) -> CaseResult {
+    loop {
+        let seen = session
             .frames
             .iter()
             .filter(|frame| frame.kind() == "result")
-            .count()
-    };
-    while seen(session) < count {
-        session.result(c)?;
+            .count();
+        if seen >= count {
+            return Ok(());
+        }
+        if session
+            .until(crate::env::TURN, |frame| frame.kind() == "result")
+            .is_none()
+        {
+            return Err(c.fail(format!(
+                "waited {:?} for result {} of {count} (turn index {seen}); none came\n{}\n{}",
+                crate::env::TURN,
+                seen + 1,
+                served_lines(env, lines),
+                session.report()
+            )));
+        }
     }
-    Ok(())
+}
+
+/// Each Messages request the fake served: whether it continues a tool-call
+/// turn (what it adds since the last assistant message holds a `tool_result`)
+/// or opens a new one, which of `lines` it adds and which it only carries in
+/// history, and its added messages verbatim.
+fn served_lines(env: &ContractEnv, lines: &[&str]) -> String {
+    let mut out = String::from("Messages requests served:");
+    for (index, served) in env.fake.inference().iter().enumerate() {
+        let (history, added) = request_split(&served.body);
+        let turn = if continues_tool_call(added) {
+            "continues the tool-call turn"
+        } else {
+            "opens a new turn"
+        };
+        let added = Value::Array(added.to_vec()).to_string();
+        let history = Value::Array(history.to_vec()).to_string();
+        let carried = |text: &str| -> Vec<&str> {
+            lines
+                .iter()
+                .copied()
+                .filter(|line| text.contains(line))
+                .collect()
+        };
+        out.push_str(&format!(
+            "\n[{index}] {turn}; adds {:?}; history holds {:?}\n    added: {added}",
+            carried(&added),
+            carried(&history),
+        ));
+    }
+    out
+}
+
+/// A request's messages split after its last assistant message: the history
+/// the model has answered, and what the request adds to it.
+fn request_split(body: &Value) -> (&[Value], &[Value]) {
+    let messages = body["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let split = messages
+        .iter()
+        .rposition(|message| message["role"] == "assistant")
+        .map_or(0, |at| at + 1);
+    messages.split_at(split)
+}
+
+/// Whether `added` answers a tool call, continuing the turn that made it.
+fn continues_tool_call(added: &[Value]) -> bool {
+    added
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|block| block["type"] == "tool_result")
+}
+
+/// Every top-level text block in `messages`, with its message's role.
+fn texts(messages: &[Value]) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    for message in messages {
+        let role = message["role"].as_str().unwrap_or_default();
+        match &message["content"] {
+            Value::String(text) => out.push((role, text.as_str())),
+            Value::Array(blocks) => out.extend(
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .map(|text| (role, text)),
+            ),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The last user text the model was sent in `body`.
@@ -2061,15 +2165,25 @@ enum Delivery {
     ColdOpening,
 }
 
-/// The Messages request that delivered the canary, sent as `author`.
+/// How the canary reached the model.
+#[derive(Debug)]
+enum Delivered {
+    /// As a turn of its own: the request body, per-run noise removed.
+    Turn(Value),
+    /// Folded into the turn a held tool call kept open: the messages the
+    /// request continuing that turn added after the tool call.
+    Folded(Vec<Value>),
+}
+
+/// How the canary, sent as `author`, reached the model.
 fn synthetic_delivery(
     c: Check,
     delivery: Delivery,
     author: cairn_models::interface::session::InputAuthor,
-) -> Result<Value, CaseFailure> {
+) -> Result<Delivered, CaseFailure> {
     let env = c.setup(ContractEnv::new(), "creating an isolated case")?;
     if let Delivery::ColdOpening = delivery {
-        let (mut first, _) = synthetic_session(c, &env, false)?;
+        let (first, _) = synthetic_session(c, &env, false)?;
         let id = first.session_id.clone();
         first.close();
         let mut resumed = launch(c, &env, Launch::new().model(SYNTHETIC_MODEL).resume(&id))?;
@@ -2079,16 +2193,32 @@ fn synthetic_delivery(
         )?;
         resumed.result(c)?;
     } else {
-        let (mut session, gate) =
-            synthetic_session(c, &env, matches!(delivery, Delivery::MidTurn))?;
+        let mid_turn = matches!(delivery, Delivery::MidTurn);
+        let (mut session, gate) = synthetic_session(c, &env, mid_turn)?;
         c.ok(
             session.send_as(SYNTHETIC_CANARY, author),
             "sending the canary through ClaudeControl",
         )?;
-        drop(gate);
-        // A message sent while a tool call is open is not folded into that
-        // turn: the CLI runs it as the next one.
-        results_until(c, &mut session, 2)?;
+        if mid_turn {
+            std::thread::sleep(MID_TURN_SETTLE);
+            drop(gate);
+            // The request continuing the tool call is served before the
+            // turn's result, so by then a folded canary is in it, and no
+            // turn of its own will follow.
+            results_until(c, &env, &mut session, 1, &[SYNTHETIC_CANARY])?;
+            let folded = env.fake.inference().into_iter().find_map(|served| {
+                let (_, added) = request_split(&served.body);
+                (continues_tool_call(added)
+                    && Value::Array(added.to_vec())
+                        .to_string()
+                        .contains(SYNTHETIC_CANARY))
+                .then(|| added.to_vec())
+            });
+            if let Some(added) = folded {
+                return Ok(Delivered::Folded(added));
+            }
+        }
+        results_until(c, &env, &mut session, 2, &[SYNTHETIC_CANARY])?;
     }
     let request = env
         .fake
@@ -2105,7 +2235,7 @@ fn synthetic_delivery(
             message["content"] = Value::Null;
         }
     }
-    Ok(body)
+    Ok(Delivered::Turn(body))
 }
 
 /// Every path at which `a` and `b` differ.
@@ -2131,13 +2261,20 @@ fn json_diff(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// `isSynthetic: true` changes exactly one thing the model is sent: the
-/// message's text gains [`NON_USER_PREFIX`]. Unmarked, it reaches the model
-/// verbatim, as the user's words. That holds for the opening line of a cold
-/// resume as for a later message.
+/// A message sent as its own turn: `isSynthetic: true` changes exactly one
+/// thing the model is sent, the message's text gains [`NON_USER_PREFIX`].
+/// Unmarked, it reaches the model verbatim, as the user's words. That holds
+/// for the opening line of a cold resume as for a later message.
+///
+/// A message the CLI folds into a turn a tool call holds open (it does when
+/// it reads the line before the tool result returns) keeps its attribution
+/// there too: unmarked, the text appended to the tool result presents it as
+/// the user's ([`FOLDED_USER_LEAD`]); marked, it arrives as its own text
+/// under [`NON_USER_PREFIX`], never as the user's.
 pub fn synthetic_input_attribution() -> CaseResult {
     use cairn_models::interface::session::InputAuthor;
     let c = Check("synthetic_input_attribution");
+    let canary = |prefix: &str| format!("{prefix}{SYNTHETIC_CANARY}");
     for delivery in [
         Delivery::BetweenTurns,
         Delivery::MidTurn,
@@ -2145,19 +2282,44 @@ pub fn synthetic_input_attribution() -> CaseResult {
     ] {
         let plain = synthetic_delivery(c, delivery, InputAuthor::Operator)?;
         let marked = synthetic_delivery(c, delivery, InputAuthor::Cairn)?;
-        c.that(
-            last_user_text(&plain).as_deref() == Some(SYNTHETIC_CANARY),
-            || format!("{delivery:?}: the operator's message reached the model as {plain}"),
-        )?;
-        c.that(
-            last_user_text(&marked) == Some(format!("{NON_USER_PREFIX}{SYNTHETIC_CANARY}")),
-            || format!("{delivery:?}: the synthetic message reached the model as {marked}"),
-        )?;
-        let mut diff = Vec::new();
-        json_diff("", &plain, &marked, &mut diff);
-        c.that(diff.len() == 1, || {
-            format!("{delivery:?}: marking changed more than the text: {diff:?}")
-        })?;
+        match &plain {
+            Delivered::Turn(body) => c.that(
+                last_user_text(body).as_deref() == Some(SYNTHETIC_CANARY),
+                || format!("{delivery:?}: the operator's message reached the model as {body}"),
+            )?,
+            Delivered::Folded(added) => {
+                let texts = texts(added);
+                c.that(
+                    texts.iter().any(|(role, text)| {
+                        *role == "user" && text.starts_with(&canary(FOLDED_USER_LEAD))
+                    }) && !texts.iter().any(|(_, text)| text.contains(NON_USER_PREFIX)),
+                    || format!("{delivery:?}: the operator's folded message reached the model as {added:?}"),
+                )?
+            }
+        }
+        match &marked {
+            Delivered::Turn(body) => c.that(
+                last_user_text(body) == Some(canary(NON_USER_PREFIX)),
+                || format!("{delivery:?}: the synthetic message reached the model as {body}"),
+            )?,
+            Delivered::Folded(added) => {
+                let texts = texts(added);
+                c.that(
+                    texts.iter().any(|(_, text)| *text == canary(NON_USER_PREFIX))
+                        && !texts.iter().any(|(_, text)| text.contains(FOLDED_USER_LEAD)),
+                    || format!("{delivery:?}: the synthetic folded message reached the model as {added:?}"),
+                )?
+            }
+        }
+        // Marking changes only the text where both ran as turns of their own;
+        // a fold presents the two differently, as asserted above.
+        if let (Delivered::Turn(plain), Delivered::Turn(marked)) = (&plain, &marked) {
+            let mut diff = Vec::new();
+            json_diff("", plain, marked, &mut diff);
+            c.that(diff.len() == 1, || {
+                format!("{delivery:?}: marking changed more than the text: {diff:?}")
+            })?;
+        }
     }
     Ok(())
 }
@@ -2180,7 +2342,8 @@ pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
             c.ok(session.send_as(text, author), "sending one line")?;
         }
         drop(gate);
-        results_until(c, &mut session, 1 + parts.len())?;
+        let lines: Vec<&str> = parts.iter().map(|(text, _)| *text).collect();
+        results_until(c, &env, &mut session, 1 + parts.len(), &lines)?;
         let delivered: Vec<Option<String>> = env
             .fake
             .inference()
