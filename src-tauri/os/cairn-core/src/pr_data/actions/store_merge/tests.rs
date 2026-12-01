@@ -570,7 +570,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         let db = fx.orch.db.local.clone();
         async move {
             db.query_opt_text(
-                &format!("SELECT {column} FROM merge_requests WHERE id = 'mr'"),
+                format!("SELECT {column} FROM merge_requests WHERE id = 'mr'"),
                 (),
             )
             .await
