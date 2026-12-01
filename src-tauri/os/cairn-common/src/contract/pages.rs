@@ -23,7 +23,12 @@ const PAGE_ENTRY: KeySpec = KeySpec::new(
 const PAGE_MANIFEST: KeySpec = KeySpec::new(
     "manifest",
     KeyType::Object,
-    "{network:{hosts:[\"api.example.com\", \"*.example.com\"]}, services:[\"judge\", \"cairn://p/P/THREAD/services/NAME\"]}: the https hosts the page may read and the services it may call, a project service by id or its own thread's service by canonical URI; none by default",
+    "{writes:[\"cairn:~/db/attempts\"], services:[\"judge\", \"cairn://p/P/THREAD/services/NAME\"]}: the owning thread's tables the page may write rows to, and the services it may call (a project service by id or its own thread's service by canonical URI); none by default. A patch replaces the whole manifest",
+);
+const PAGE_BADGE: KeySpec = KeySpec::new(
+    "badge",
+    KeyType::Object,
+    "{table:\"cairn:~/db/asks\", where?:{status:\"open\"}, tone?:\"neutral\"|\"attention\"}: a live count of the owning thread's matching rows, shown beside the title ('Open asks [2]') even while the page is closed; hidden at zero or on error; where is the SDK's RowFilter (value, null, or {not: value}, ANDed); a draft declares none; null removes it",
 );
 const PAGE_PROMOTED: KeySpec = KeySpec::new(
     "promoted",
@@ -73,14 +78,14 @@ pub(crate) const NODE_PAGE_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Create,
             required: &[PAGE_TITLE, PAGE_FILES],
-            optional: &[PAGE_DESCRIPTION, PAGE_ENTRY, PAGE_MANIFEST, PAGE_PROMOTED],
+            optional: &[PAGE_DESCRIPTION, PAGE_ENTRY, PAGE_MANIFEST, PAGE_BADGE, PAGE_PROMOTED],
             label: "write a page (replaces every field; appends a version)",
             example: "write({changes:[{target:\"cairn:~/pages/release-board\",mode:\"create\",payload:{title:\"Release board\",files:{\"index.js\":\"import {Page, html} from '@cairn/page-kit';\\nexport default () => html`<${Page} title=\\\"Releases\\\" />`;\"}}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,
             required: &[],
-            optional: &[PAGE_FILES, PAGE_TITLE, PAGE_DESCRIPTION, PAGE_ENTRY, PAGE_MANIFEST, PAGE_PROMOTED],
+            optional: &[PAGE_FILES, PAGE_TITLE, PAGE_DESCRIPTION, PAGE_ENTRY, PAGE_MANIFEST, PAGE_BADGE, PAGE_PROMOTED],
             label: "revise a page (files merge per path, null deletes one; other keys replace)",
             example: "write({changes:[{target:\"cairn:~/pages/release-board\",mode:\"patch\",payload:{files:{\"chart.js\":\"...\",\"old.js\":null},promoted:true}}]})",
         },

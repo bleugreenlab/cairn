@@ -728,6 +728,67 @@ pub(crate) fn where_sql(filters: &[Filter]) -> (String, Vec<Value>) {
     )
 }
 
+/// `SELECT COUNT(*) FROM t WHERE …` and its bindings: every row `filters`
+/// match, however many, never a window of them.
+fn count_sql(shape: &TableShape, filters: &[Filter]) -> (String, Vec<Value>) {
+    let (where_sql, values) = where_sql(filters);
+    (
+        format!(
+            "SELECT COUNT(*) FROM {}{where_sql}",
+            quote_identifier(&shape.table)
+        ),
+        values,
+    )
+}
+
+/// The one value a `COUNT(*)` statement returns.
+async fn run_count(
+    conn: &cairn_db::storage::TrackedConnection,
+    sql: &str,
+    values: Vec<Value>,
+) -> DbResult<usize> {
+    let mut count = conn.query(sql, values).await?;
+    Ok(match count.next().await? {
+        Some(row) => row.get::<i64>(0)?.max(0) as usize,
+        None => 0,
+    })
+}
+
+/// How many rows of `table` match `terms`, each one `where=` value of the row
+/// grammar (`COL=VALUE`, `COL!=VALUE`, `COL=null`, `COL!=null`), ANDed. The
+/// count runs in the query-only read path, fetches no row, and covers every
+/// matching row. `Ok(None)` when the store holds no such table; an unknown
+/// column or a malformed term is an error naming it.
+pub(crate) async fn count_matching_rows(
+    db: &LocalDb,
+    table: &str,
+    terms: &[String],
+) -> Result<Option<usize>, String> {
+    if table == RESERVED_TABLE_SEGMENT {
+        return Err(reserved_table_segment_refusal("the thread database"));
+    }
+    let Some(shape) = load_shape(db, table)
+        .await
+        .map_err(|error| format!("Failed to inspect table `{table}`: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let filters = terms
+        .iter()
+        .map(|term| Filter::parse(term, &shape))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (sql, values) = count_sql(&shape, &filters);
+    db.read(move |conn| {
+        Box::pin(async move {
+            enter_query_only(conn).await;
+            run_count(conn, &sql, values).await
+        })
+    })
+    .await
+    .map(Some)
+    .map_err(|error| format!("Counting `{table}` failed: {error}"))
+}
+
 /// ` where problem = two-sum and release is null`, or empty.
 pub(crate) fn describe_filters(filters: &[Filter]) -> String {
     if filters.is_empty() {
@@ -875,14 +936,7 @@ impl RowQuery {
 
     /// `SELECT COUNT(*)` under the same filters.
     pub(crate) fn count_sql(&self, shape: &TableShape) -> (String, Vec<Value>) {
-        let (where_sql, values) = self.where_clause();
-        (
-            format!(
-                "SELECT COUNT(*) FROM {}{where_sql}",
-                quote_identifier(&shape.table)
-            ),
-            values,
-        )
+        count_sql(shape, &self.filters)
     }
 
     /// ` where problem = two-sum and lang = rust`, for the page header.
@@ -1493,11 +1547,7 @@ async fn read_collection(
             Box::pin(async move {
                 enter_query_only(conn).await;
                 let fetched = fetch(conn, &page_sql, page_values).await?;
-                let mut count = conn.query(&count_sql, count_values).await?;
-                let total = match count.next().await? {
-                    Some(row) => row.get::<i64>(0)?.max(0) as usize,
-                    None => 0,
-                };
+                let total = run_count(conn, &count_sql, count_values).await?;
                 Ok((fetched, total))
             })
         })

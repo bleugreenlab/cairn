@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::data::{compose, validate, MAX_PAGE_BYTES};
+use super::data::{compose, page_badge, validate, MAX_PAGE_BYTES};
 use super::log::{list, record_retaining, truncate_detail, PageCall, DETAIL_MAX_BYTES};
 use super::read::{envelope_or_error, gate_targets};
 use super::*;
@@ -2409,4 +2409,409 @@ async fn a_thread_writes_a_service_its_own_page_calls_and_a_patch_redeploys() {
     .unwrap();
     let answered = page_service(&orch, &call(page_uri), &viewer).await.unwrap();
     assert_eq!(answered["value"]["generation"], 2, "{answered}");
+}
+
+// ---- Badges ----
+
+fn badged(badge: Value) -> Value {
+    json!({"title": "Asks", "entry": "index.js", "files": {"index.js": ""}, "badge": badge})
+}
+
+#[test]
+fn a_badge_counts_one_own_thread_table_under_the_sdk_row_filter() {
+    for good in [
+        json!({"table": "cairn:~/db/asks"}),
+        json!({"table": "cairn:~/db/asks", "where": {}, "tone": "attention"}),
+        json!({"table": "cairn:~/db/asks", "where": {"status": "open", "owner": null, "n": 2, "done": false, "closed_at": {"not": null}}, "tone": "neutral"}),
+    ] {
+        validate(&badged(good.clone())).unwrap_or_else(|why| panic!("{good}: {why}"));
+    }
+    for (bad, names) in [
+        (
+            json!({"table": "cairn://p/prj/roadmap/db/asks"}),
+            "cairn:~/db/<table>",
+        ),
+        (json!({"table": "cairn://db/issues"}), "cairn:~/db/<table>"),
+        (json!({"table": "cairn:~/db/asks/1"}), "not one row"),
+        (json!({"table": "cairn:~/db/asks?where=a=1"}), "query"),
+        (json!({"table": "cairn:~/db"}), "cairn:~/db/<table>"),
+        (json!({"table": "cairn:~/db/schema"}), "schema listing"),
+        (json!({"table": "cairn:~/db/*"}), "wildcard"),
+        (json!({"table": "cairn:~/db/a%2Fb"}), "URI segment"),
+        (json!({"table": "cairn:~/db/asks#x"}), "query"),
+        (json!({"where": {"status": "open"}}), "names no table"),
+        (
+            json!({"table": "cairn:~/db/asks", "sql": "SELECT 1"}),
+            "`sql` is not a badge key",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "tone": "red"}),
+            "neither neutral nor attention",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": "status=open"}),
+            "not an object",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": {"status": "null"}}),
+            "reads as SQL NULL",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": {"status": ["a"]}}),
+            "{not: value}",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": {"status": {"not": "a", "x": 1}}}),
+            "{not: value}",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": {"status": {"not": {"not": 1}}}}),
+            "{not: value}",
+        ),
+        (
+            json!({"table": "cairn:~/db/asks", "where": {"a=b": 1}}),
+            "cannot be named",
+        ),
+        (json!("cairn:~/db/asks"), "not an object"),
+    ] {
+        let why = validate(&badged(bad.clone())).unwrap_err();
+        assert!(why.contains(names), "{bad}: {why}");
+        assert!(
+            why.contains("cairn:~/db/<table>"),
+            "every refusal names the accepted shape: {why}"
+        );
+    }
+}
+
+/// The terms a badge counts under are exactly the decoded `where=` values the
+/// SDK's `whereTerms` sends for the same `RowFilter` (packages/sdk/src/db.ts).
+#[test]
+fn badge_terms_match_the_sdks_where_terms() {
+    for (filter, terms) in [
+        (json!({"status": "open"}), vec!["status=open"]),
+        (json!({"done": true}), vec!["done=1"]),
+        (json!({"done": false}), vec!["done=0"]),
+        (json!({"n": 2}), vec!["n=2"]),
+        (json!({"n": 2.0}), vec!["n=2"]),
+        (json!({"n": -2.5}), vec!["n=-2.5"]),
+        (json!({"owner": null}), vec!["owner=null"]),
+        (json!({"owner": {"not": null}}), vec!["owner!=null"]),
+        (json!({"status": {"not": "closed"}}), vec!["status!=closed"]),
+        (json!({"note": "a b&c=d?%/#"}), vec!["note=a b&c=d?%/#"]),
+        (json!({"note": "Null"}), vec!["note=Null"]),
+        (json!({"a": 1, "b": "x"}), vec!["a=1", "b=x"]),
+    ] {
+        let badge = page_badge(&badged(
+            json!({"table": "cairn:~/db/asks", "where": filter}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(badge.table, "asks");
+        let mut got = badge.terms.clone();
+        got.sort();
+        assert_eq!(got, terms, "{filter}");
+    }
+}
+
+#[test]
+fn a_patch_keeps_an_omitted_badge_and_null_clears_it() {
+    let badge = json!({"table": "cairn:~/db/asks"});
+    let created = compose(None, &badged(badge.clone()), false, "index.js").unwrap();
+    let retitled = compose(Some(&created), &json!({"title": "New"}), true, "index.js").unwrap();
+    assert_eq!(retitled["badge"], badge);
+    let cleared = compose(Some(&retitled), &json!({"badge": null}), true, "index.js").unwrap();
+    assert!(cleared.get("badge").is_none());
+    validate(&cleared).unwrap();
+    let created_without = compose(None, &badged(Value::Null), false, "index.js").unwrap();
+    assert!(created_without.get("badge").is_none());
+    validate(&created_without).unwrap();
+}
+
+const ASKS_PAGE: &str = "cairn://p/prj/roadmap/pages/asks";
+
+async fn seed_asks(orch: &Orchestrator, open: usize, closed: usize) {
+    let mut values: Vec<String> = Vec::new();
+    values.extend(
+        (0..open).map(|i| format!("('open', {})", if i % 2 == 0 { "NULL" } else { "'ann'" })),
+    );
+    values.extend((0..closed).map(|_| "('closed', 'bo')".to_string()));
+    let mut sql =
+        "CREATE TABLE IF NOT EXISTS asks(id INTEGER PRIMARY KEY, status TEXT, owner TEXT);"
+            .to_string();
+    if !values.is_empty() {
+        sql.push_str(&format!(
+            "INSERT INTO asks(status, owner) VALUES {};",
+            values.join(", ")
+        ));
+    }
+    write(
+        orch,
+        "cairn://p/prj/roadmap/db",
+        ChangeMode::Patch,
+        json!({ "sql": sql }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn badge_of(orch: &Orchestrator, version: i32) -> Option<PageBadgeState> {
+    page_badge_state(
+        orch,
+        &PageBadgeRequest {
+            project_id: "p".into(),
+            page: ASKS_PAGE.into(),
+            version,
+        },
+        &json!({"kind": "anonymous"}),
+    )
+    .await
+    .unwrap()
+}
+
+async fn diag_rows(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT detail FROM page_calls WHERE page_uri = ?1 AND verb = 'diag' ORDER BY created_at, rowid",
+            cairn_db::turso::params![ASKS_PAGE],
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+/// The count covers every matching row, past the 200-row window a page's own
+/// read delivers, under exactly the row grammar's filter semantics.
+#[tokio::test]
+async fn a_badge_counts_every_matching_row_of_its_own_threads_table() {
+    let (orch, _) = seeded().await;
+    seed_asks(&orch, 250, 3).await;
+    let mut version = 0;
+    for (filter, expected) in [
+        (json!({"status": "open"}), 250),
+        (json!({}), 253),
+        (json!({"status": "open", "owner": null}), 125),
+        (json!({"owner": {"not": null}}), 128),
+        // `!=` keeps rows whose column is null, unlike SQL's bare `!=`.
+        (json!({"owner": {"not": "ann"}}), 128),
+        (json!({"status": "none"}), 0),
+    ] {
+        let mode = if version == 0 {
+            ChangeMode::Create
+        } else {
+            ChangeMode::Patch
+        };
+        write(
+            &orch,
+            ASKS_PAGE,
+            mode,
+            json!({"title": "Open asks", "files": index_js(), "badge": {"table": "cairn:~/db/asks", "where": filter, "tone": "attention"}}),
+        )
+        .await
+        .unwrap();
+        version += 1;
+        let state = badge_of(&orch, version).await.expect("a declared badge");
+        assert_eq!(state.count, Some(expected), "{filter}");
+        assert_eq!(state.error, None);
+        assert_eq!(state.tone, "attention");
+        assert_eq!(
+            state.scope,
+            json!({"store": "thread", "thread": "roadmap", "tables": ["asks"]})
+        );
+        assert_eq!(state.shown(), (expected > 0).then_some(expected));
+    }
+    assert!(
+        diag_rows(&orch).await.is_empty(),
+        "a successful count logs nothing"
+    );
+
+    write(&orch, ASKS_PAGE, ChangeMode::Patch, json!({"badge": null}))
+        .await
+        .unwrap();
+    assert_eq!(badge_of(&orch, version + 1).await, None);
+}
+
+/// A count that cannot be taken hides the badge, is never a zero, keeps its
+/// scope so the next write recovers it, and is logged once per version and
+/// reason rather than once per recount.
+#[tokio::test]
+async fn a_badge_that_cannot_be_counted_hides_logs_once_and_recovers() {
+    let (orch, _) = seeded().await;
+    write(
+        &orch,
+        ASKS_PAGE,
+        ChangeMode::Create,
+        json!({"title": "Open asks", "files": index_js(), "badge": {"table": "cairn:~/db/asks", "where": {"status": "open"}}}),
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let state = badge_of(&orch, 1).await.unwrap();
+        assert_eq!(state.count, None);
+        assert_eq!(state.shown(), None);
+        assert!(state.error.is_some());
+        assert_eq!(state.tone, "neutral");
+        assert_eq!(state.scope["tables"], json!(["asks"]));
+    }
+    let logged = diag_rows(&orch).await;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].starts_with("badge: "), "{logged:?}");
+    assert!(logged[0].contains("No table `asks`"), "{logged:?}");
+
+    seed_asks(&orch, 2, 1).await;
+    let recovered = badge_of(&orch, 1).await.unwrap();
+    assert_eq!((recovered.count, recovered.error), (Some(2), None));
+
+    // A column the table lacks is a failure too, never a zero.
+    write(
+        &orch,
+        ASKS_PAGE,
+        ChangeMode::Patch,
+        json!({"badge": {"table": "cairn:~/db/asks", "where": {"state": "open"}}}),
+    )
+    .await
+    .unwrap();
+    let unknown = badge_of(&orch, 2).await.unwrap();
+    assert_eq!(unknown.count, None);
+    assert!(
+        unknown.error.as_deref().unwrap().contains("state"),
+        "{unknown:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_draft_declares_no_badge() {
+    let (orch, _) = seeded().await;
+    let refused = write(
+        &orch,
+        "cairn://p/prj/7/1/builder/pages/sketch",
+        ChangeMode::Create,
+        json!({"title": "Sketch", "files": index_js(), "badge": {"table": "cairn:~/db/asks"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("its thread adopts it first"), "{refused}");
+}
+
+/// Both listings show the count beside the title, and name a failure rather
+/// than showing it as zero. A reader whose grants cannot be represented sees
+/// no count at all.
+#[tokio::test]
+async fn the_page_listings_show_the_same_badge_counts() {
+    let (orch, _) = seeded().await;
+    seed_asks(&orch, 2, 1).await;
+    for (page, filter, promoted) in [
+        (ASKS_PAGE, json!({"status": "open"}), true),
+        (
+            "cairn://p/prj/roadmap/pages/done",
+            json!({"status": "none"}),
+            true,
+        ),
+    ] {
+        write(
+            &orch,
+            page,
+            ChangeMode::Create,
+            json!({"title": "Open asks", "files": index_js(), "promoted": promoted,
+                   "badge": {"table": "cairn:~/db/asks", "where": filter}}),
+        )
+        .await
+        .unwrap();
+    }
+    write(
+        &orch,
+        "cairn://p/prj/roadmap/pages/broken",
+        ChangeMode::Create,
+        json!({"title": "Broken", "files": index_js(), "promoted": true,
+               "badge": {"table": "cairn:~/db/gone"}}),
+    )
+    .await
+    .unwrap();
+
+    let thread = read_as_agent(&orch, "cairn://p/prj/roadmap/pages").await;
+    assert!(
+        thread.contains("[asks](cairn://p/prj/roadmap/pages/asks) · Open asks [2] ·"),
+        "{thread}"
+    );
+    assert!(
+        thread.contains("[done](cairn://p/prj/roadmap/pages/done) · Open asks ·"),
+        "{thread}"
+    );
+    assert!(thread.contains("badge hidden: No table `gone`"), "{thread}");
+
+    let project = read_as_agent(&orch, "cairn://p/prj/pages").await;
+    assert!(
+        project.contains("[Open asks](cairn://p/prj/roadmap/pages/asks) [2] ·"),
+        "{project}"
+    );
+    assert!(
+        project.contains("[Open asks](cairn://p/prj/roadmap/pages/done) · done"),
+        "{project}"
+    );
+    assert!(
+        project.contains("badge hidden: No table `gone`"),
+        "{project}"
+    );
+
+    let json_index = read_as_agent(&orch, "cairn://p/prj/pages?format=json").await;
+    let listed: Value = serde_json::Deserializer::from_str(&json_index)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    let asks = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|page| page["name"] == "asks")
+        .unwrap();
+    assert_eq!(
+        asks["badge"],
+        json!({"table": "cairn:~/db/asks", "where": {"status": "open"}, "tone": "neutral"})
+    );
+    assert_eq!(asks["badgeState"]["count"], 2);
+
+    // The page's own source stays exactly what was stored.
+    let source = read(&orch, &format!("{ASKS_PAGE}?format=json")).await;
+    assert!(!source.contains("count"), "{source}");
+
+    let stranger = crate::resources::read_cairn_resource(
+        &orch,
+        &McpCallbackRequest {
+            run_id: Some("no-such-run".into()),
+            ..request()
+        },
+        "cairn://p/prj/roadmap/pages",
+    )
+    .await;
+    assert!(!stranger.contains("[2]"), "{stranger}");
+    assert!(
+        stranger.contains("does not resolve to an agent"),
+        "{stranger}"
+    );
+}
+
+/// The page's own read names its badge in the host-owned footer, whether or
+/// not the page's render succeeds.
+#[tokio::test]
+async fn a_page_read_names_its_badge_beside_its_title() {
+    if !renders_here("a_page_read_names_its_badge_beside_its_title") {
+        return;
+    }
+    let (orch, _) = seeded().await;
+    seed_asks(&orch, 2, 1).await;
+    write(
+        &orch,
+        ASKS_PAGE,
+        ChangeMode::Create,
+        json!({"title": "Open asks", "files": index_js(),
+               "badge": {"table": "cairn:~/db/asks", "where": {"status": "open"}, "tone": "attention"}}),
+    )
+    .await
+    .unwrap();
+    let body = read_as_agent(&orch, ASKS_PAGE).await;
+    assert!(
+        body.contains("Badge: Open asks [2] · 2 matching row(s) of `asks` · attention"),
+        "{body}"
+    );
 }

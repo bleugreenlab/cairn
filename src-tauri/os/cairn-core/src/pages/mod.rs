@@ -23,6 +23,9 @@
 //! - [`write`]: `page_write`, a bridged row write made as the verified
 //!   operator, through the page, to the tables its manifest declares.
 //! - [`render`]: the page resources as agents read them.
+//! - [`badge`]: a page's declared badge, evaluated: a count-only read of its
+//!   own thread's table that the app shows beside the page's title, with no
+//!   page code running.
 //! - [`service`]: `page_service`, a call to a service the page's manifest
 //!   declares (a project's, or its own thread's), executing as the service
 //!   intersected with the page.
@@ -32,6 +35,7 @@
 //! DAG. The generic path refuses to create a `page` artifact for the same
 //! reason.
 
+mod badge;
 mod data;
 mod headless;
 pub(crate) use headless::RenderSlots;
@@ -53,6 +57,7 @@ pub use data::{validate_page_name, MAX_PAGE_BYTES, PAGE_ARTIFACT_TYPE};
 /// that both the frame's shell document and the headless renderer run, so the
 /// two loaders cannot disagree about what a page's import means.
 pub const PAGE_IMPORTS_JS: &str = include_str!("page_imports.js");
+pub use badge::{page_badge_state, PageBadgeRequest, PageBadgeState};
 #[cfg(test)]
 pub(crate) use headless::{render, PageCallAnswerer, RenderLimits, RenderOutcome, RenderRequest};
 pub use index::{list_project_pages, PageIndexFilter, PageSummary};

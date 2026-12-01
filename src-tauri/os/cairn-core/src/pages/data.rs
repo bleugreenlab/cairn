@@ -42,7 +42,8 @@ pub fn validate_page_name(name: &str) -> Result<(), String> {
 ///
 /// `create` replaces the whole, defaulting `entry` to `default_entry`. `patch`
 /// merges `files` per path, where `null` deletes that file, and replaces every
-/// other key it carries (`null` removes an optional key). The generic artifact
+/// other key it carries. On either, `null` for any other key leaves it unset,
+/// so `badge: null` clears a badge. The generic artifact
 /// merge would replace `files` wholesale, which would make editing one file
 /// mean resending all of them.
 pub(crate) fn compose(
@@ -79,7 +80,7 @@ pub(crate) fn compose(
                     files.insert(path.clone(), content.clone());
                 }
             }
-        } else if is_patch && value.is_null() {
+        } else if value.is_null() {
             page.remove(key);
         } else {
             page.insert(key.clone(), value.clone());
@@ -99,6 +100,9 @@ pub(crate) fn validate(page: &Value) -> Result<(), String> {
         return Err(NETWORK_RETIRED.to_string());
     }
     validate_writes(page)?;
+    if let Some(badge) = page_badge(page) {
+        badge?;
+    }
     let schema = crate::output_schemas::load_embedded_preset_schema(PAGE_ARTIFACT_TYPE)?;
     crate::mcp::handlers::comments_artifacts::validate_against_schema(&schema, page)
         .map_err(|error| error.replacen("Artifact does not match", "Page does not match", 1))?;
@@ -282,14 +286,36 @@ pub(crate) fn write_scopes(page: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The table a write scope names, when it is exactly `cairn:~/db/<table>`.
-pub(crate) fn write_scope_table(scope: &str) -> Option<&str> {
+/// The table `scope` names, when it is exactly one table of the page's own
+/// thread database, `cairn:~/db/<table>`.
+pub(crate) fn own_thread_table(scope: &str) -> Option<&str> {
     let table = scope.strip_prefix("cairn:~/db/")?;
     let valid = !table.is_empty()
         && table != cairn_uri::RESERVED_TABLE_SEGMENT
         && !table.contains(['/', '?', '#', '*', '%'])
         && !table.chars().any(char::is_whitespace);
     valid.then_some(table)
+}
+
+/// Why `scope` is not exactly one table of the page's own thread database, or
+/// `None` when it is. The one rule for `manifest.writes` and `badge.table`.
+fn own_thread_table_refusal(scope: &str) -> Option<&'static str> {
+    let Some(rest) = scope.strip_prefix("cairn:~/db/") else {
+        return Some("it is not a table of the page's own thread database");
+    };
+    Some(if rest.contains('/') {
+        "name the table, not one row of it"
+    } else if rest.contains(['?', '#']) {
+        "a table carries no query here"
+    } else if rest.contains('*') {
+        "name one table, never a wildcard"
+    } else if rest == cairn_uri::RESERVED_TABLE_SEGMENT {
+        "`schema` is the database's schema listing, not a table"
+    } else if own_thread_table(scope).is_none() {
+        "the table name is not a valid URI segment"
+    } else {
+        return None;
+    })
 }
 
 /// `manifest.writes`: at most [`MAX_WRITE_SCOPES`] distinct row collections of
@@ -317,27 +343,159 @@ fn validate_writes(page: &Value) -> Result<(), String> {
                 "manifest.writes entry `{scope}` is refused: {why}. A page may declare writes only to its own thread's tables, as `cairn:~/db/<table>`"
             ))
         };
-        let Some(rest) = scope.strip_prefix("cairn:~/db/") else {
-            return refuse("it is not a table of the page's own thread database");
-        };
-        if rest.contains('/') {
-            return refuse("declare the table, not one row of it");
-        }
-        if rest.contains(['?', '#']) {
-            return refuse("a write scope carries no query");
-        }
-        if rest.contains('*') {
-            return refuse("a write scope names one table, never a wildcard");
-        }
-        if rest == cairn_uri::RESERVED_TABLE_SEGMENT {
-            return refuse("`schema` is the database's schema listing, not a table");
-        }
-        if write_scope_table(scope).is_none() {
-            return refuse("the table name is not a valid URI segment");
+        if let Some(why) = own_thread_table_refusal(scope) {
+            return refuse(why);
         }
         if !seen.insert(scope) {
             return refuse("it is declared twice");
         }
     }
     Ok(())
+}
+
+/// How a page's tab badge is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BadgeTone {
+    Neutral,
+    Attention,
+}
+
+impl BadgeTone {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Attention => "attention",
+        }
+    }
+}
+
+/// A page's badge: the number of rows of one of its own thread's tables that
+/// match a row filter, which the app shows beside the page's title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageBadge {
+    /// The table, bare: the `<table>` of `cairn:~/db/<table>`.
+    pub table: String,
+    /// The filter as the row grammar's `where=` values (`COL=VALUE`,
+    /// `COL!=VALUE`, `COL=null`, `COL!=null`), ANDed: exactly what the SDK's
+    /// `whereTerms` sends for the same `RowFilter`, once decoded.
+    pub terms: Vec<String>,
+    pub tone: BadgeTone,
+}
+
+impl PageBadge {
+    /// The declaration as the app's chrome reads it: `{table, where, tone}`
+    /// with the table in its declared `cairn:~/db/<table>` form and the tone
+    /// filled in.
+    pub(crate) fn declaration(page: &Value) -> Option<Value> {
+        let badge = page.get("badge")?;
+        let parsed = parse_badge(badge).ok()?;
+        Some(json!({
+            "table": format!("cairn:~/db/{}", parsed.table),
+            "where": badge.get("where").cloned().unwrap_or_else(|| json!({})),
+            "tone": parsed.tone.as_str(),
+        }))
+    }
+}
+
+/// What a badge may say, named in every refusal of one.
+const BADGE_SHAPE: &str = "a badge is {table: \"cairn:~/db/<table>\", where?: {column: value | null | {not: value | null}}, tone?: \"neutral\" | \"attention\"}, counting rows of one of the page's own thread's tables";
+
+/// The page's badge, when it declares one, or why its declaration is refused.
+pub(crate) fn page_badge(page: &Value) -> Option<Result<PageBadge, String>> {
+    page.get("badge").map(parse_badge)
+}
+
+fn parse_badge(badge: &Value) -> Result<PageBadge, String> {
+    let refusal = |why: String| format!("badge is refused: {why}. {BADGE_SHAPE}");
+    let refuse = |why: String| Err(refusal(why));
+    let Some(badge) = badge.as_object() else {
+        return refuse("it is not an object (badge: null removes a badge)".to_string());
+    };
+    if let Some(extra) = badge
+        .keys()
+        .find(|key| !matches!(key.as_str(), "table" | "where" | "tone"))
+    {
+        return refuse(format!("`{extra}` is not a badge key"));
+    }
+    let Some(scope) = badge.get("table").and_then(Value::as_str) else {
+        return refuse("it names no table".to_string());
+    };
+    if let Some(why) = own_thread_table_refusal(scope) {
+        return refuse(format!("table `{scope}`: {why}"));
+    }
+    let table = own_thread_table(scope).unwrap_or_default().to_string();
+    let tone = match badge.get("tone") {
+        None => BadgeTone::Neutral,
+        Some(Value::String(tone)) if tone == "neutral" => BadgeTone::Neutral,
+        Some(Value::String(tone)) if tone == "attention" => BadgeTone::Attention,
+        Some(other) => return refuse(format!("tone {other} is neither neutral nor attention")),
+    };
+    let terms = match badge.get("where") {
+        None => Vec::new(),
+        Some(Value::Object(filter)) => {
+            let mut terms = Vec::with_capacity(filter.len());
+            for (column, value) in filter {
+                terms.push(where_term(column, value).map_err(refusal)?);
+            }
+            terms
+        }
+        Some(_) => return refuse("where is not an object of column -> value".to_string()),
+    };
+    Ok(PageBadge { table, terms, tone })
+}
+
+/// One `RowFilter` entry as the row grammar's `where=` value, exactly as the
+/// SDK's `whereTerms` serializes it: `null` matches null, `{not: v}` negates,
+/// booleans are 1 and 0, and the text `"null"`, which the grammar reads as
+/// SQL NULL, is refused rather than silently changing meaning.
+fn where_term(column: &str, value: &Value) -> Result<String, String> {
+    if column.is_empty() || column.contains('=') || column.ends_with('!') {
+        return Err(format!(
+            "where column `{column}` cannot be named in the row grammar (it is empty, contains '=', or ends in '!')"
+        ));
+    }
+    let (negated, scalar) = match value {
+        Value::Object(negation) => match negation.get("not") {
+            Some(inner) if negation.len() == 1 => (true, inner),
+            _ => {
+                return Err(format!(
+                    "where.{column} is a string, number, boolean, null, or {{not: value}}"
+                ))
+            }
+        },
+        other => (false, other),
+    };
+    let text = match scalar {
+        Value::Null => "null".to_string(),
+        Value::String(text) if text == "null" => {
+            return Err(format!(
+                "where.{column}: the text \"null\" reads as SQL NULL in the row grammar; use null to match a null"
+            ))
+        }
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => if *flag { "1" } else { "0" }.to_string(),
+        Value::Number(number) => js_number_text(number),
+        Value::Array(_) | Value::Object(_) => {
+            return Err(format!(
+                "where.{column} is a string, number, boolean, null, or {{not: value}}"
+            ))
+        }
+    };
+    let operator = if negated { "!=" } else { "=" };
+    Ok(format!("{column}{operator}{text}"))
+}
+
+/// A number as JavaScript's `String(n)` spells it for the values a filter
+/// holds: integers without a fraction (`2.0` is `2`), others shortest-form.
+fn js_number_text(number: &serde_json::Number) -> String {
+    if number.is_i64() || number.is_u64() {
+        return number.to_string();
+    }
+    match number.as_f64() {
+        Some(value) if value.fract() == 0.0 && value.abs() < 1e15 => {
+            format!("{}", value as i64)
+        }
+        Some(value) => format!("{value}"),
+        None => number.to_string(),
+    }
 }

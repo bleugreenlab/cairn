@@ -3955,7 +3955,7 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectPages { project } => {
-            crate::pages::read_project_pages(db, &project, &params).await
+            crate::pages::read_project_pages(orch, request, db, &project, &params).await
         }
         CairnResource::NodePages {
             project,
@@ -3966,7 +3966,8 @@ async fn render_resource_body(
             if let Some(error) = reject_query_params("pages", &params) {
                 error
             } else {
-                crate::pages::read_pages(db, &project, number, exec_seq, &node_id).await
+                crate::pages::read_pages(orch, request, db, &project, number, exec_seq, &node_id)
+                    .await
             }
         }
         page @ CairnResource::NodePage { .. } => {

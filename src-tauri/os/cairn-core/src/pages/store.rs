@@ -267,12 +267,12 @@ pub async fn named_artifact_for_job(
     crate::artifacts::queries::get_named(db, job_id, output_name).await
 }
 
-/// The newest version of every page the owner at `address`'s coordinate holds,
-/// by name. `address.name` is ignored.
+/// The owner at `address`'s coordinate, and the newest version of every page
+/// it holds, by name. `address.name` is ignored.
 pub(crate) async fn list_owner_pages(
     db: &LocalDb,
     address: &PageAddress,
-) -> Result<Vec<(String, PageRow)>, String> {
+) -> Result<(PageOwner, Vec<(String, PageRow)>), String> {
     let address = address.clone();
     db.read(move |conn| {
         let address = address.clone();
@@ -303,7 +303,7 @@ pub(crate) async fn list_owner_pages(
                 }
                 pages.push((name, page_row(&row)?));
             }
-            Ok(Ok(pages))
+            Ok(Ok((owner, pages)))
         })
     })
     .await
@@ -359,11 +359,21 @@ fn not_the_owner(address: &PageAddress) -> String {
 }
 
 /// A draft has no thread database of its own, and no owning thread has
-/// adopted it, so it declares no writes.
-fn refuse_draft_writes(address: &PageAddress, page: &Value) -> Result<(), String> {
-    if address.thread_name().is_none() && !super::data::write_scopes(page).is_empty() {
+/// adopted it, so it declares no writes and no badge (which counts rows of
+/// that database).
+fn refuse_draft_thread_db(address: &PageAddress, page: &Value) -> Result<(), String> {
+    if address.thread_name().is_some() {
+        return Ok(());
+    }
+    if !super::data::write_scopes(page).is_empty() {
         return Err(
             "a draft page cannot write; its thread adopts it first. Remove manifest.writes from the draft"
+                .to_string(),
+        );
+    }
+    if page.get("badge").is_some() {
+        return Err(
+            "a draft page has no thread database for a badge to count; its thread adopts it first. Remove badge from the draft"
                 .to_string(),
         );
     }
@@ -402,7 +412,7 @@ async fn store_conn(
         DEFAULT_ENTRY,
     )
     .and_then(|page| validate(&page).map(|()| page))
-    .and_then(|page| refuse_draft_writes(address, &page).map(|()| page))
+    .and_then(|page| refuse_draft_thread_db(address, &page).map(|()| page))
     {
         Ok(page) => page,
         Err(message) => return Ok(Err(message)),
@@ -491,7 +501,7 @@ pub(crate) async fn write_page(
             .map(|(_, row)| row.data);
         let page = compose(base.as_ref(), payload, is_patch, DEFAULT_ENTRY)?;
         validate(&page)?;
-        refuse_draft_writes(address, &page)?;
+        refuse_draft_thread_db(address, &page)?;
         let verb = if is_patch { "patch" } else { "write" };
         return Ok(format!("Would {verb} page {uri}"));
     }

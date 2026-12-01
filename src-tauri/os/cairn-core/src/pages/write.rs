@@ -36,7 +36,7 @@ use cairn_common::protocol::{RowWriteInstrument, RowWriteOrigin};
 use cairn_uri::canonical_project;
 use serde_json::{json, Value};
 
-use super::data::{write_scope_table, write_scopes};
+use super::data::{own_thread_table, write_scopes};
 use super::log::{PageCallOutcome, PageCallVerb};
 use super::read::{log_call, resolve, PageCallError, ResolvedPage};
 use super::store::{load_page, PageAddress, PageOwner};
@@ -83,7 +83,7 @@ fn gate_write_targets(
     let thread = address.thread_name().unwrap_or_default();
     let declared: Vec<&str> = scopes
         .iter()
-        .filter_map(|scope| write_scope_table(scope))
+        .filter_map(|scope| own_thread_table(scope))
         .collect();
     let manifest_refusal = |target: &str| {
         format!(

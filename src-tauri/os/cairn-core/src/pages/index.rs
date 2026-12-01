@@ -22,6 +22,13 @@ pub struct PageSummary {
     pub updated_at: String,
     /// `cairn://p/{project}/{thread}/pages/{name}`.
     pub uri: String,
+    /// The badge this version declares, `{table, where, tone}` with the tone
+    /// filled in; its count is evaluated separately (`page_badge`), never
+    /// stored here.
+    pub badge: Option<Value>,
+    /// The version's artifact row, which a badge failure is logged against.
+    #[serde(skip)]
+    pub(crate) artifact_id: String,
 }
 
 /// Narrowings of the index.
@@ -46,10 +53,10 @@ pub async fn list_project_pages(
     filter: &PageIndexFilter,
 ) -> Result<Vec<PageSummary>, String> {
     let project_id = project_id.to_string();
-    let rows: Vec<(String, i32, String, i64, String, String)> = db
+    let rows: Vec<(String, i32, String, i64, String, String, String)> = db
         .query_all(
             format!(
-                "SELECT a.output_name, a.version, a.data, a.updated_at, t.id, t.name
+                "SELECT a.output_name, a.version, a.data, a.updated_at, t.id, t.name, a.id
                  FROM artifacts a
                  JOIN jobs j ON j.id = a.job_id
                  JOIN threads t ON t.id = j.thread_id
@@ -67,6 +74,7 @@ pub async fn list_project_pages(
                     row.i64(3)?,
                     row.text(4)?,
                     row.text(5)?,
+                    row.text(6)?,
                 ))
             },
         )
@@ -93,7 +101,7 @@ pub async fn list_project_pages(
         .filter(|s| !s.is_empty());
     let mut pages = Vec::new();
     let mut previous: Option<(String, String)> = None;
-    for (output, version, data, updated_at, thread_id, thread_name) in rows {
+    for (output, version, data, updated_at, thread_id, thread_name, artifact_id) in rows {
         let key = (thread_id.clone(), output.clone());
         // Rows arrive newest-first per (thread, name): only the first counts.
         if previous.as_ref() == Some(&key) {
@@ -134,6 +142,8 @@ pub async fn list_project_pages(
             updated_at,
             PageSummary {
                 uri: cairn_uri::build_node_page_uri(&project_key, 0, 0, &thread_name, &name),
+                badge: super::data::PageBadge::declaration(&data),
+                artifact_id,
                 name,
                 title,
                 description,

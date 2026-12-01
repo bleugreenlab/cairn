@@ -3,6 +3,7 @@
 use cairn_common::query::QueryParam;
 use serde_json::Value;
 
+use super::badge::{evaluate as evaluate_badge, BadgeSubject, PageBadgeState};
 use super::headless::{PageReadAnswerer, RenderLimits, RenderOutcome, RenderRequest, RenderedPage};
 use super::index::{list_project_pages, PageIndexFilter};
 use super::log::{list as list_calls, PageCallOutcome, PageCallVerb};
@@ -72,6 +73,40 @@ fn str_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
     data.get(key).and_then(Value::as_str)
 }
 
+/// The actor a badge failure found by `reader`'s read is recorded against.
+fn reader_actor(reader: &PageReader) -> Value {
+    reader
+        .actor()
+        .unwrap_or_else(|| serde_json::json!({ "kind": "anonymous" }))
+}
+
+/// A badge failure cut to one listing line.
+fn badge_failure_excerpt(error: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = error.lines().next().unwrap_or_default();
+    if line.chars().count() <= MAX_CHARS {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(MAX_CHARS).collect::<String>())
+    }
+}
+
+/// What a listing line says of a badge beyond the `[N]` beside the title: a
+/// failed count is named, so a hidden badge is never read as zero.
+fn badge_note(badge: Option<&PageBadgeState>) -> String {
+    match badge.and_then(|badge| badge.error.as_deref()) {
+        Some(error) => format!(" · badge hidden: {}", badge_failure_excerpt(error)),
+        None => String::new(),
+    }
+}
+
+/// ` [N]` for a shown badge, else nothing.
+fn badge_suffix(badge: Option<&PageBadgeState>) -> String {
+    badge
+        .and_then(PageBadgeState::shown)
+        .map_or_else(String::new, |count| format!(" [{count}]"))
+}
+
 /// `.../pages/{name}`: the page rendered as text (what the operator sees), or
 /// `?format=json` for exactly what is stored; `?version=N` for an earlier
 /// version.
@@ -136,6 +171,14 @@ pub(crate) async fn read_page(
             Err(error) => return error,
         };
     let reader = PageReader::for_request(orch, request).await;
+    // Host-owned, so it is counted whether or not the page itself renders.
+    let badge = evaluate_badge(
+        orch,
+        &BadgeSubject::of_page(&project_id, address, &owner, &row),
+        &reader,
+        &reader_actor(&reader),
+    )
+    .await;
     let rendered = super::headless::render(
         orch,
         RenderRequest {
@@ -154,8 +197,31 @@ pub(crate) async fn read_page(
         &row,
         latest,
         &rendered,
+        badge.as_ref(),
         RenderLimits::default(),
     )
+}
+
+/// The footer line naming a declared badge: what the tab shows, or why it
+/// shows no number.
+fn badge_line(badge: &PageBadgeState, title: &str) -> String {
+    let table = badge
+        .scope
+        .pointer("/tables/0")
+        .and_then(Value::as_str)
+        .unwrap_or("the declared table");
+    match (badge.count, &badge.error) {
+        (Some(count), _) if count > 0 => format!(
+            "Badge: {} · {count} matching row(s) of `{table}` · {}",
+            badge.label(title),
+            badge.tone
+        ),
+        (Some(_), _) => format!("Badge: hidden · no matching rows of `{table}`"),
+        (None, error) => format!(
+            "Badge: hidden · the count failed: {}",
+            badge_failure_excerpt(error.as_deref().unwrap_or("unknown"))
+        ),
+    }
 }
 
 /// The rendered page, then what it could not show, then where it came from.
@@ -165,9 +231,11 @@ fn rendered_body(
     row: &PageRow,
     latest: i32,
     rendered: &RenderedPage,
+    badge: Option<&PageBadgeState>,
     limits: RenderLimits,
 ) -> String {
     let uri = address.uri();
+    let title = str_field(&row.data, "title").unwrap_or(&address.name);
     let mut sections: Vec<String> = Vec::new();
     match &rendered.outcome {
         RenderOutcome::Settled | RenderOutcome::Deadline { .. } => {
@@ -238,8 +306,11 @@ fn rendered_body(
         }
         RenderOutcome::Refused { .. } => "not rendered".to_string(),
     };
+    let badge = badge.map_or_else(String::new, |badge| {
+        format!("\n{}", badge_line(badge, title))
+    });
     sections.push(format!(
-        "---\nv{} of {latest} · written {} · {owner} · {} · {render}\nSource: {uri}?format=json · Call log: {uri}/log",
+        "---\nv{} of {latest} · written {} · {owner} · {} · {render}{badge}\nSource: {uri}?format=json · Call log: {uri}/log",
         row.version,
         crate::clock::age(row.updated_at),
         if promoted { "promoted" } else { "not promoted" },
@@ -251,6 +322,8 @@ fn rendered_body(
 
 /// `.../pages`: the pages a thread (or, as drafts, an issue node) owns.
 pub(crate) async fn read_pages(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
     db: &LocalDb,
     project: &str,
     number: i32,
@@ -265,10 +338,20 @@ pub(crate) async fn read_pages(
         name: String::new(),
     };
     let home = address.home_uri();
-    let pages = match list_owner_pages(db, &address).await {
-        Ok(pages) => pages,
+    let (owner, pages) = match list_owner_pages(db, &address).await {
+        Ok(listed) => listed,
         Err(error) => return error,
     };
+    let project_id = if pages.iter().any(|(_, row)| row.data.get("badge").is_some()) {
+        match crate::mcp::handlers::run_context::project_id_by_key(db, project).await {
+            Ok(id) => id,
+            Err(error) => return error,
+        }
+    } else {
+        String::new()
+    };
+    let reader = PageReader::for_request(orch, request).await;
+    let actor = reader_actor(&reader);
     let mut out = format!("# Pages — {home}\n\n");
     if address.thread_name().is_none() {
         out.push_str(
@@ -282,18 +365,27 @@ pub(crate) async fn read_pages(
         return out;
     }
     for (name, row) in pages {
-        let uri = PageAddress {
+        let page = PageAddress {
             name: name.clone(),
             ..address.clone()
-        }
-        .uri();
+        };
+        let uri = page.uri();
+        let badge = evaluate_badge(
+            orch,
+            &BadgeSubject::of_page(&project_id, &page, &owner, &row),
+            &reader,
+            &actor,
+        )
+        .await;
         let title = str_field(&row.data, "title").unwrap_or(&name);
         let promoted = row.data.get("promoted").and_then(Value::as_bool) == Some(true);
         out.push_str(&format!(
-            "- [{name}]({uri}) · {title} · v{} · {} · written {}\n",
+            "- [{name}]({uri}) · {title}{} · v{} · {} · written {}{}\n",
+            badge_suffix(badge.as_ref()),
             row.version,
             if promoted { "promoted" } else { "not promoted" },
-            crate::clock::age(row.updated_at)
+            crate::clock::age(row.updated_at),
+            badge_note(badge.as_ref()),
         ));
     }
     out
@@ -381,6 +473,8 @@ pub(crate) async fn read_page_log(
 
 /// `cairn://p/{project}/pages`: the project's Pages index.
 pub(crate) async fn read_project_pages(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
     db: &LocalDb,
     project: &str,
     params: &[QueryParam],
@@ -406,8 +500,39 @@ pub(crate) async fn read_project_pages(
         Ok(pages) => pages,
         Err(error) => return error,
     };
+    let reader = PageReader::for_request(orch, request).await;
+    let actor = reader_actor(&reader);
+    let mut badges = Vec::with_capacity(pages.len());
+    for page in &pages {
+        let subject = BadgeSubject {
+            project_id: &project_id,
+            project_key: project,
+            page_uri: page.uri.clone(),
+            thread: Some((&page.thread_name, &page.thread_id)),
+            artifact_id: &page.artifact_id,
+            version: page.version,
+            badge: page.badge.as_ref(),
+        };
+        badges.push(evaluate_badge(orch, &subject, &reader, &actor).await);
+    }
     if json {
-        return serde_json::to_string_pretty(&pages)
+        // The declaration stays the summary's own field; the evaluated count
+        // rides beside it as `badgeState`, never folded into the declaration.
+        let listed: Vec<Value> = pages
+            .iter()
+            .zip(&badges)
+            .map(|(page, badge)| {
+                let mut entry = serde_json::to_value(page).unwrap_or(Value::Null);
+                if let (Some(entry), Some(badge)) = (entry.as_object_mut(), badge) {
+                    entry.insert(
+                        "badgeState".to_string(),
+                        serde_json::to_value(badge).unwrap_or(Value::Null),
+                    );
+                }
+                entry
+            })
+            .collect();
+        return serde_json::to_string_pretty(&listed)
             .unwrap_or_else(|error| format!("Failed to render pages: {error}"));
     }
     let mut out = format!("# Pages — {}\n\n", canonical(project));
@@ -415,10 +540,17 @@ pub(crate) async fn read_project_pages(
         out.push_str("No promoted pages. A thread lists one by writing `promoted: true` on it.\n");
         return out;
     }
-    for page in pages {
+    for (page, badge) in pages.into_iter().zip(badges) {
         out.push_str(&format!(
-            "- [{}]({}) · {} · thread `{}` · v{} · updated {}\n",
-            page.title, page.uri, page.name, page.thread_name, page.version, page.updated_at
+            "- [{}]({}){} · {} · thread `{}` · v{} · updated {}{}\n",
+            page.title,
+            page.uri,
+            badge_suffix(badge.as_ref()),
+            page.name,
+            page.thread_name,
+            page.version,
+            page.updated_at,
+            badge_note(badge.as_ref()),
         ));
         if let Some(description) = page.description {
             out.push_str(&format!("  {description}\n"));

@@ -39,6 +39,39 @@
       "additionalProperties": false,
       "description": "What the page may do beyond reading database rows: write rows of its own thread's tables, and call services"
     },
+    "badge": {
+      "type": "object",
+      "properties": {
+        "table": {
+          "type": "string",
+          "pattern": "^cairn:~/db/[^/?#]+$",
+          "description": "The owning thread's table whose rows are counted, 'cairn:~/db/<table>'"
+        },
+        "where": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              { "type": ["string", "number", "boolean", "null"] },
+              {
+                "type": "object",
+                "properties": { "not": { "type": ["string", "number", "boolean", "null"] } },
+                "required": ["not"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "description": "The SDK's RowFilter: column -> value, null, or {not: value}, ANDed; omitted counts every row"
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["neutral", "attention"],
+          "description": "How the count is drawn; neutral by default"
+        }
+      },
+      "required": ["table"],
+      "additionalProperties": false,
+      "description": "A live row count the app shows beside the page's title ('Open asks [2]') wherever the page is listed, current while the page is closed; hidden at zero and when the count fails. A draft declares none; null removes it"
+    },
     "promoted": {
       "type": "boolean",
       "description": "True lists a thread's page in the project's Pages index; a draft on an issue node is never listed"
