@@ -1248,39 +1248,69 @@ pub async fn send_direct_message(
     // direct rides along when its own work resolves. The message row and push
     // are durable either way, so the send succeeds and the reply says which of
     // these happened.
+    //
+    // The message is already stored, so no wake may hold the reply: resuming an
+    // idle recipient runs its whole launch funnel, which has taken minutes and
+    // pushed the sender's call past its callback ceiling. Every wake runs on its
+    // own blocking thread, all at once, and the reply waits for them only until
+    // `WAKE_REPLY_BOUND`; one still running then carries on detached.
     let from = sender_uri.unwrap_or_else(|| sender_name.clone());
-    let outcomes: Vec<(String, Option<Result<delivery::NudgeOutcome, String>>)> = planned
+    let wakes: Vec<Option<tokio::task::JoinHandle<_>>> = planned
         .iter()
         .map(|plan| {
-            let wake = plan.wake.wakes_idle().then(|| {
+            plan.wake.wakes_idle().then(|| {
+                let orch = orch.clone();
+                let job_id = plan.recipient.job_id.clone();
+                let addressed_uri = plan.recipient.addressed_uri.clone();
                 let message = delivery::DirectMessageRef {
                     from: from.clone(),
                     message_id: message_id.clone(),
                 };
-                let outcome = delivery::nudge_for_direct_message(
-                    orch,
-                    &plan.recipient.job_id,
-                    urgency,
-                    &message,
-                );
-                if let Err(e) = &outcome {
-                    log::warn!(
-                        "direct message wake for {} failed: {}",
-                        plan.recipient.addressed_uri,
-                        e
-                    );
-                }
-                outcome
-            });
-            // A wake below the one asked for is a mute; a sender who asked
-            // for a non-waking urgency was not muted by anyone.
-            let wake = match wake {
-                None if plan.wake >= requested_wake => Some(Ok(delivery::NudgeOutcome::NotWaking)),
-                other => other,
-            };
-            (plan.recipient.addressed_uri.clone(), wake)
+                tokio::task::spawn_blocking(move || {
+                    let outcome =
+                        delivery::nudge_for_direct_message(&orch, &job_id, urgency, &message);
+                    match &outcome {
+                        Ok(outcome) => log::debug!(
+                            "direct message {} wake for {addressed_uri}: {outcome:?}",
+                            message.message_id
+                        ),
+                        Err(error) => log::warn!(
+                            "direct message {} wake for {addressed_uri} failed: {error}",
+                            message.message_id
+                        ),
+                    }
+                    outcome
+                })
+            })
         })
         .collect();
+    let reply_due = tokio::time::Instant::now() + WAKE_REPLY_BOUND;
+    let mut outcomes: Vec<(String, RecipientWake)> = Vec::with_capacity(planned.len());
+    for (plan, wake) in planned.iter().zip(wakes) {
+        let wake = match wake {
+            // A wake below the one asked for is a mute; a sender who asked
+            // for a non-waking urgency was not muted by anyone.
+            None if plan.wake >= requested_wake => {
+                RecipientWake::Settled(Ok(delivery::NudgeOutcome::NotWaking))
+            }
+            None => RecipientWake::Muted,
+            Some(mut wake) => match tokio::time::timeout_at(reply_due, &mut wake).await {
+                Ok(Ok(outcome)) => RecipientWake::Settled(outcome),
+                Ok(Err(error)) => {
+                    RecipientWake::Settled(Err(format!("the wake did not finish: {error}")))
+                }
+                Err(_) => {
+                    log::info!(
+                        "direct message {message_id} wake for {} outlived the reply bound ({}s); it continues detached",
+                        plan.recipient.addressed_uri,
+                        WAKE_REPLY_BOUND.as_secs()
+                    );
+                    RecipientWake::InProgress
+                }
+            },
+        };
+        outcomes.push((plan.recipient.addressed_uri.clone(), wake));
+    }
 
     let logged = record_on_issue_logs(orch, request, send.content, &issue_logs).await;
     let with_logs = |mut reply: String| {
@@ -1312,13 +1342,24 @@ pub async fn send_direct_message(
     Ok(with_logs(reply))
 }
 
+/// How long a direct message's reply waits on its recipients' wakes. Every
+/// rung of the wake ladder but a resume reads a few rows and settles well
+/// inside it, so the reply still says what each recipient does now; a resume
+/// that outlives it is reported as in progress.
+const WAKE_REPLY_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What became of one recipient's wake by the time the reply was due.
+enum RecipientWake {
+    /// The recipient muted the sender, so nothing was woken.
+    Muted,
+    Settled(Result<delivery::NudgeOutcome, String>),
+    /// The wake was still running when the reply was due, and carries on.
+    InProgress,
+}
+
 /// What the sender of a direct message is told: that it was sent, and what the
-/// recipient does with it now. `wake` is `None` when the recipient muted the
-/// sender, so nothing was woken.
-fn direct_message_reply(
-    recipient_label: &str,
-    wake: Option<Result<delivery::NudgeOutcome, String>>,
-) -> String {
+/// recipient does with it now.
+fn direct_message_reply(recipient_label: &str, wake: RecipientWake) -> String {
     format!(
         "Sent direct message to {recipient_label}. {}",
         recipient_outcome(wake)
@@ -1326,50 +1367,60 @@ fn direct_message_reply(
 }
 
 /// One recipient's half of the reply: what it does with the message now.
-fn recipient_outcome(wake: Option<Result<delivery::NudgeOutcome, String>>) -> String {
+fn recipient_outcome(wake: RecipientWake) -> String {
     use delivery::NudgeOutcome;
+    let wake = match wake {
+        RecipientWake::Muted => {
+            return "The recipient muted you; it will read this on its next turn.".to_string()
+        }
+        RecipientWake::InProgress => {
+            return "It is being woken to read your message; the message is stored and stays \
+                    queued until it does, so there is no need to send it again."
+                .to_string()
+        }
+        RecipientWake::Settled(outcome) => outcome,
+    };
     match wake {
-        None => "The recipient muted you; it will read this on its next turn.".to_string(),
-        Some(Err(error)) => format!("The wake failed: {error}; the message stays queued."),
-        Some(Ok(NudgeOutcome::NotWaking)) => {
+        Err(error) => format!("The wake failed: {error}; the message stays queued."),
+        Ok(NudgeOutcome::NotWaking) => {
             "It was sent passively and wakes nothing; the recipient will read it on its next turn."
                 .to_string()
         }
-        Some(Ok(NudgeOutcome::Refused(refusal))) => format!(
+        Ok(NudgeOutcome::Refused(refusal)) => format!(
             "It cannot take a turn: {}; the message stays queued.",
             refusal.describe()
         ),
-        Some(Ok(NudgeOutcome::QueuedForActiveTurn)) => {
+        Ok(NudgeOutcome::QueuedForActiveTurn) => {
             "Your message is queued. The recipient currently has an active turn; delivery is not \
              yet confirmed."
                 .to_string()
         }
-        Some(Ok(NudgeOutcome::Interrupted)) => {
+        Ok(NudgeOutcome::Interrupted) => {
             "Its turn was interrupted and it is resuming with your message.".to_string()
         }
-        Some(Ok(NudgeOutcome::Steered { calls })) if calls.is_empty() => {
+        Ok(NudgeOutcome::Steered { calls }) if calls.is_empty() => {
             "It is in the middle of its own work; it reads your message at its next tool \
              boundary, and nothing it has running was cancelled. If it never gets there, \
              stop the node with action:\"stop\"."
                 .to_string()
         }
-        Some(Ok(NudgeOutcome::Steered { calls })) => format!(
+        Ok(NudgeOutcome::Steered { calls }) => format!(
             "It is in the middle of a tool call ({}); it reads your message when that call \
              returns, and nothing it has running was cancelled. If the call never returns, \
              stop the node with action:\"stop\".",
             calls.join(", ")
         ),
-        Some(Ok(NudgeOutcome::Resumed)) => {
+        Ok(NudgeOutcome::Resumed) => {
             "A turn was dispatched for it, carrying your message.".to_string()
         }
-        Some(Ok(NudgeOutcome::SupersededWait { labels })) => format!(
+        Ok(NudgeOutcome::SupersededWait { labels }) => format!(
             "Its wait ({}) was ended early and it is resuming with your message.",
             labels.join(", ")
         ),
-        Some(Ok(NudgeOutcome::Held(hold))) => {
+        Ok(NudgeOutcome::Held(hold)) => {
             format!("It has not started a turn: {}.", hold.render())
         }
-        Some(Ok(NudgeOutcome::Declined(reason))) => {
+        Ok(NudgeOutcome::Declined(reason)) => {
             format!("It was not woken: {reason}; the message stays queued.")
         }
     }

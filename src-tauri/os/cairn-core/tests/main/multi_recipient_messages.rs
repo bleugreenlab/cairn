@@ -323,6 +323,61 @@ async fn each_recipient_s_own_mute_decides_its_wake() {
     );
 }
 
+/// The message is stored before anyone is woken, so a slow wake cannot hold
+/// the sender's reply. Here the cc'd `gamma` is idle and its resume blocks on
+/// its launch lock, as a resume stuck for minutes in its launch funnel did. The
+/// escalated send replies at once, saying `gamma` is being woken, and the wake
+/// carries on detached: once the lock frees, `gamma` takes a turn.
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_wake_does_not_hold_the_reply_and_still_delivers() {
+    let (_temp, orch) = setup().await;
+    let db = orch.db.local.clone();
+    db.execute_script("UPDATE turns SET state = 'complete' WHERE id = 'turn-gamma';")
+        .await
+        .unwrap();
+    let gamma_turns = "SELECT COUNT(*) FROM turns WHERE job_id = 'job-gamma'";
+    let turns_before = count(&db, gamma_turns).await;
+    let launch_lock = orch.job_launch_lock("job-gamma");
+    let launching = launch_lock.lock().unwrap();
+
+    let started = std::time::Instant::now();
+    let reply = send(
+        &orch,
+        Some("run-sender"),
+        &format!("{ALPHA}/messages"),
+        serde_json::json!({"content": "slot 3 is free", "cc": [GAMMA], "escalate": true}),
+    )
+    .await;
+    let took = started.elapsed();
+
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "the reply waited {took:?} on a blocked wake: {reply}"
+    );
+    assert_eq!(counts(&db).await.0, 1, "the message is stored: {reply}");
+    assert!(
+        direct_pushes(&db)
+            .await
+            .contains(&("job-gamma".into(), "interrupt".into())),
+        "gamma's push is queued"
+    );
+    let gamma = reply
+        .lines()
+        .find(|line| line.starts_with(&format!("- {GAMMA}: ")))
+        .unwrap_or_else(|| panic!("gamma is named: {reply}"));
+    assert!(gamma.contains("It is being woken"), "{gamma}");
+
+    drop(launching);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count(&db, gamma_turns).await == turns_before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the detached wake never resumed gamma"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A sender who asks for `passive` wakes no one and is told so, not that every
 /// recipient muted it.
 #[tokio::test(flavor = "current_thread")]
