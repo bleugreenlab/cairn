@@ -2681,8 +2681,9 @@ impl ReservationPlan {
             == ResourceReservationSource::Declared)
             .then_some(request.resource_reservation.concurrency_units);
         // The one place a batch item's identity is decided: the submitter's,
-        // else one minted for an ad-hoc Rust compile, so an agent's `cargo
-        // test -p small` is learned as itself rather than as its class.
+        // else one minted for an ad-hoc classified command, so an agent's
+        // `cargo test -p small` or `bun run typecheck` is learned as itself
+        // rather than as its class.
         let batch_suites: Vec<_> = batch
             .map(|batch| {
                 batch

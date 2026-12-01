@@ -1750,10 +1750,12 @@ impl Fleet {
 
     /// Reattachments and the ten non-acquiring operations consume no capacity.
     /// A resident started with a declared command is fit-tested on that
-    /// command as a batch of it would be, keyed by the command's class: a
-    /// terminal running `bun run test:rust` compiles the same rustc. `None`
-    /// when it fits, has no command, or nothing is known. An interactive
-    /// shell declares nothing and is not tested; each batch run in it is.
+    /// command as a batch of it would be: by the identity a batch item of the
+    /// same text is minted, so what a batch measured of the command speaks
+    /// for it, and by its class's suite only while that identity has measured
+    /// nothing. `None` when it fits, has no command, or nothing is known. An
+    /// interactive shell declares nothing and is not tested; each batch run in
+    /// it is.
     ///
     /// Kills this machine posted against earlier residents are learned first,
     /// so a terminal killed for memory protects the next one.
@@ -1769,20 +1771,26 @@ impl Fleet {
             .await;
         let command = launch_command?;
         let class = cairn_common::executor_protocol::CellCommandClass::classify(command);
-        let suite = resource_profiles::suite_key(project_id, None, class)?;
-        let evidence =
-            resource_profiles::resolve_process_demand(db, None, Some(&suite), class, &context)
-                .await;
+        let identity = resource_profiles::ad_hoc_identity(project_id, command, class);
+        let suite = resource_profiles::suite_key(project_id, identity.as_ref(), class)?;
+        let evidence = resource_profiles::resolve_process_demand(
+            db,
+            identity.as_ref(),
+            Some(&suite),
+            class,
+            &context,
+        )
+        .await;
         let connections = self.lock_connections();
         let entry = connections.get(&selected.executor_id)?;
-        // A resident has no command identity, and the kills it posts carry its
-        // class but not its command, so its class suite is the only record its
-        // command has: what that suite measured, here or on another platform,
-        // refuses as a measurement of it would. A batch's class suite only
-        // defers (its own identity measures it on the first run), but a
-        // terminal is pinned to its environment's machine, where deferring
-        // would start it anyway. The project's largest rustc, another suite's
-        // number, still only defers.
+        // A resident teaches no completion, so its identity is measured only
+        // by batches of the same command. Until one has, its class suite
+        // stands in, and what that suite measured, here or on another
+        // platform, refuses as a measurement of it would. A batch's class
+        // suite only defers (its own identity measures it on the first run),
+        // but a terminal is pinned to its environment's machine, where
+        // deferring would start it anyway. The project's largest rustc,
+        // another suite's number, still only defers.
         let own_suite = suite.split_once('/').map(|(_, name)| name);
         let reason = match process_fit(&evidence, entry)? {
             ProcessFit::Refused(reason) => reason,
@@ -1792,7 +1800,7 @@ impl Fleet {
             _ => return None,
         };
         Some(format!(
-            "{} cannot run this terminal's command: {}. Nothing was started; run the command as a batch, which placement sends to a machine that can hold it, or start the terminal on such a machine.",
+            "{} cannot run this terminal's command: {}. Nothing was started; run the command as a batch, which placement sends to a machine that can hold it and whose measurement then judges this command in a terminal, or start the terminal on such a machine.",
             executor_public_name(entry),
             reason.describe()
         ))

@@ -748,12 +748,13 @@ pub(super) fn suite_key(
     }
 }
 
-/// The identity an agent's ad-hoc Rust compile is learned under, so the
-/// command speaks for itself after one run instead of borrowing its command
-/// class's largest peak forever. `None` for any command that does not compile
-/// the project's Rust: the per-process fit judges only those, and minting
-/// identities for every shell command would grow the profile table for
-/// nothing.
+/// The identity an agent's ad-hoc command is learned under, so the command
+/// speaks for itself after one run instead of borrowing its command class's
+/// largest peak forever. A batch item and a terminal's declared command mint
+/// the same identity from the same text, so a terminal is judged on what a
+/// batch of its command measured. `None` for a command no class names: no
+/// class suite stands in for one, so nothing would be gained over the profile
+/// table's growth.
 ///
 /// In a plain `cargo` invocation everything from the first bare `--` on is
 /// the test binary's arguments (filters, `--exact`, `--nocapture`), which do
@@ -770,7 +771,7 @@ pub(super) fn ad_hoc_identity(
     class: CellCommandClass,
 ) -> Option<CommandResourceIdentity> {
     use sha2::{Digest, Sha256};
-    if !class.compiles_rust() {
+    if class == CellCommandClass::Other {
         return None;
     }
     const SHELL_SYNTAX: &[char] = &[';', '|', '&', '<', '>', '`', '$', '(', ')', '\n', '\r'];
@@ -4360,7 +4361,8 @@ mod process_peak_tests {
 
     /// An ad-hoc Rust compile is keyed by what it compiles: its test binary's
     /// arguments and its spacing do not move it, its packages and its project
-    /// do, and a command that compiles no Rust is not minted one.
+    /// do. Any classified command is minted one, since its class suite would
+    /// otherwise stand in for it; an unclassified command is not.
     #[test]
     fn an_ad_hoc_compile_is_its_command_without_its_test_arguments() {
         let key = |project: &str, command: &str| {
@@ -4388,8 +4390,10 @@ mod process_peak_tests {
         );
         ad_hoc_identity("cairn", "cargo check -p x", CellCommandClass::CargoCheck)
             .expect("a compile is minted one");
+        ad_hoc_identity("cairn", "bunx vitest run", CellCommandClass::Vitest)
+            .expect("a classified command is minted one");
         assert_eq!(
-            ad_hoc_identity("cairn", "bunx vitest run", CellCommandClass::Vitest),
+            ad_hoc_identity("cairn", "ls -la", CellCommandClass::Other),
             None
         );
     }

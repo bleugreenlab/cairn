@@ -6991,6 +6991,113 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
     );
 }
 
+/// cairn/7870: a terminal's command is judged on what a batch of the same
+/// command measured. Another typecheck of the project once held a 93.3 GiB
+/// `bun` on this 125 GiB machine, so its class suite refuses a typecheck gate
+/// no one has measured, as it refused rs/1969's. Once the gate ran as a batch
+/// and peaked at 2.7 GiB, the identity the batch's reservation plan minted
+/// for it is the one the terminal resolves, and the terminal starts; a
+/// typecheck no batch has measured is still refused on the class.
+#[tokio::test]
+async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let db = Arc::new(crate::storage::migrated_test_db("resident-measured-by-batch.db").await);
+    let pool = Fleet::default();
+    let (id, mut entry) = answering_fleet_entry("fedora", "linux", 0, &[]);
+    {
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            unix_time_ms(),
+            MachineMemory {
+                total_bytes: 125 * GIB,
+                available_bytes: 100 * GIB,
+            },
+        );
+        health.memory_record.standing_bytes = Some(16 * GIB);
+    }
+    let selected = selected_executor(&entry);
+    let context = ReservationPlan::profile_context(&selected);
+    pool.lock_connections().insert(id, entry);
+    let request = provenance_request();
+    let project = request.project_id.clone();
+    let gate = "bun run typecheck && bun run typecheck:webclient";
+    let class = CellCommandClass::classify(gate);
+    assert_eq!(class, CellCommandClass::Typecheck);
+    let peak = |bytes: u64| CellExecutionMeta {
+        stop: None,
+        peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+            bytes,
+            name: Some("bun".into()),
+        }),
+        ..resource_profiles::oom_killed_for_test(bytes, None, 0, 1)
+    };
+    resource_profiles::observe_suite(
+        db.clone(),
+        resource_profiles::suite_key(&project, None, class).as_deref(),
+        class,
+        &context,
+        &peak(93 * GIB + 3 * GIB / 10),
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::MachineAdmission::default(),
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    let refused = pool
+        .resident_command_misfit(db.clone(), &selected, &project, Some(gate))
+        .await
+        .expect("an unmeasured gate stands on its class's 93.3 GiB");
+    assert!(
+        refused.contains("cannot run this terminal's command"),
+        "{refused}"
+    );
+
+    // The same gate as an agent's batch item: the plan mints its identity,
+    // and the run's 2.7 GiB is learned under it.
+    let batch = ProcessBatch {
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: false,
+        sandbox_mode: ProcessSandboxMode::Unconfined,
+        timeout_bases: Vec::new(),
+        items: vec![ProcessBatchItem {
+            args: vec![gate.into()],
+            ..cache_batch_item(Vec::new())
+        }],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+    let plan = ReservationPlan::new(db.clone(), &request, Some(&batch));
+    let identity = plan
+        .known_batch_identities()
+        .next()
+        .cloned()
+        .expect("a classified batch command is minted an identity");
+    resource_profiles::observe_completed(
+        db.clone(),
+        Some(&identity),
+        &context,
+        &peak(2_760 * 1024 * 1024),
+        resource_profiles::CompletionKind::Succeeded,
+        resource_profiles::CompletedSource::default(),
+    )
+    .await;
+    assert_eq!(
+        pool.resident_command_misfit(db.clone(), &selected, &project, Some(gate))
+            .await,
+        None,
+        "the gate's own 2.7 GiB speaks for it, not its class's 93.3 GiB"
+    );
+    assert!(
+        pool.resident_command_misfit(db, &selected, &project, Some("bunx tsc -p other"))
+            .await
+            .is_some(),
+        "a typecheck no batch has measured still stands on its class"
+    );
+}
+
 /// Work whose process fits only machines that are attached but away for now
 /// (here: drained) waits for one of them, rather than being refused as
 /// though no machine could ever hold it.

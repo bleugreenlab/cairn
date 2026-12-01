@@ -7290,6 +7290,14 @@ pub struct LearnedResourceEstimate {
 /// time. Both are local log output; no frame or field changes, and an older
 /// executor only logs the completion.
 ///
+/// cairn/7870 does not move the number. The runner mints an ad-hoc command
+/// identity for every classified batch item, not only Rust compiles, and
+/// judges a terminal's declared command by the same identity before its
+/// class suite. Identities stay runner-side: batch items still carry
+/// `command_resource_identity: None` on the wire, a terminal's
+/// `launch_command` is read as before, and a refusal travels in the existing
+/// failure diagnostic, so an older executor sees nothing different.
+///
 /// cairn/7812 does not move the number. The executor's node scratch snapshot
 /// retries `git add` up to sixteen times, not three, while every failure is a
 /// file a resident deleted mid-add. That is local to the executor's staging;
