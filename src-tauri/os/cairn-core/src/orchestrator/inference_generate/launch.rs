@@ -1,7 +1,7 @@
 //! Starting a generation: an ordinary issue whose one agent the operator can
 //! watch and message (tenet 1364).
 //!
-//! [`launch`] files `Generate profile: <model> on <pool>` in the project
+//! [`launch`] files `Run <model> on <pool>` in the project
 //! Settings has open, records the generation `starting` in the private ledger
 //! under the id its execution will take, and only then starts the
 //! `inference-generate` recipe on the issue through the ordinary start, so the
@@ -178,27 +178,36 @@ fn predicted_refusal(
     native_tools_refusal(&model, &backend)
 }
 
-/// The ordinary issue a generation is filed as: its title and description.
-/// A regeneration keeps the ordinary title; its description carries the
-/// profile exactly as it was saved at the start, so the operator can read it
-/// there whatever later happens to the inventory, and the agent starts from it.
-fn filing(
+/// The operator's landing page, without internal ids or agent instructions.
+fn filing(model: &str, pool: &str) -> (String, String) {
+    (
+        format!("Run {model} on {pool}"),
+        format!("Cairn is working out how to run {model} on {pool}."),
+    )
+}
+
+/// Private launch context; regeneration also preserves this on the issue.
+fn launch_prompt(
     id: &str,
     model: &str,
     pool: &str,
     target: Option<&super::replacement::Target>,
-) -> (String, String) {
-    let title = format!("Generate profile: {model} on {pool}");
+) -> String {
     let mut description = format!(
-        "Generate an inference profile for `{model}` on pool `{pool}`.\n\n\
-         Generation: `{id}` (`cairn://inference/generations/{id}`).\n\n\
-         The Inference Profiler researches how the model runs best on the pool's machines, \
-         asks its questions here, drafts a profile and has verification measure it. The \
-         operator approves what a draft runs before it is verified, and only a verified \
-         draft is kept. Message the agent on this issue at any time."
+        "Work out how to run {model} on {pool}. Generation: {id} \
+         (cairn://inference/generations/{id}). Choose the engine yourself: oMLX on Apple \
+         silicon, vLLM on CUDA, llama.cpp where those do not serve the model, including its \
+         required modalities. Choose the best-quality quantisation that fits comfortably, \
+         preferring engine-native builds (mlx-community / oQ for oMLX). Never ask the \
+         operator to choose engines or quantisations. Ask only real trade-offs, in plain \
+         words with each option's cost and a suggested default, only when the default is \
+         not obviously right. Research, draft, request approval, then start verification \
+         and end your turn. Cairn wakes you when verification settles; never tell the \
+         operator to come back when it finishes. Read its result on waking and repair \
+         failures before resubmitting; keep only a verified draft."
     );
     let Some(target) = target else {
-        return (title, description);
+        return description;
     };
     let profile = target.profile_id.as_str();
     let fence = "`".repeat(longest_backtick_run(&target.body).max(2) + 1);
@@ -230,7 +239,7 @@ fn filing(
         surface = target.surface_digest,
         body = target.body,
     ));
-    (title, description)
+    description
 }
 
 /// The longest run of backticks in `text`, so a fence around it is longer.
@@ -247,25 +256,29 @@ async fn snapshot_on_issue(
     target: &super::replacement::Target,
 ) -> Result<(), String> {
     let issue = issue_id.to_string();
-    let description = owning
+    let body = target.body.clone();
+    let found = owning
         .read(move |conn| {
             let issue = issue.clone();
+            let body = body.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT description FROM issues WHERE id = ?1",
+                        "SELECT content FROM comments WHERE issue_id = ?1",
                         params![issue.as_str()],
                     )
                     .await?;
-                Ok(match rows.next().await? {
-                    Some(row) => row.opt_text(0)?,
-                    None => None,
-                })
+                while let Some(row) = rows.next().await? {
+                    if row.text(0)?.contains(&body) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             })
         })
         .await
         .map_err(|error| error.to_string())?;
-    if description.is_some_and(|text| text.contains(&target.body)) {
+    if found {
         Ok(())
     } else {
         Err(format!(
@@ -365,7 +378,25 @@ pub async fn launch(
         orch.services.clock.now(),
     )
     .map_err(|error| error.to_string())?;
-    let (title, description) = filing(&id, model, &pool_key, target.as_ref());
+    let (title, description) = filing(model, &pool_key);
+    let prompt = launch_prompt(&id, model, &pool_key, target.as_ref());
+    let mut agents = snapshot.agents.clone();
+    let agent_id = agent
+        .agent_config
+        .as_ref()
+        .and_then(|config| config.agent_config_id.as_ref())
+        .ok_or("generation agent has no config id")?;
+    let agent_snapshot = agents
+        .get_mut(agent_id)
+        .ok_or("generation agent has no snapshot")?;
+    agent_snapshot.prompt.push_str(&format!("\n\n{prompt}"));
+    // Tracking refreshes must not discard this generation-specific launch context.
+    agent_snapshot.edited_at = Some(orch.services.clock.now());
+    let customization =
+        crate::models::LaunchCustomization::Snapshot(crate::models::SnapshotOverrides {
+            recipe: Some(snapshot.recipe.clone()),
+            agents: Some(agents),
+        });
     // Filed without work: the execution starts only once the ledger names it.
     let issue = crate::mcp::handlers::issues::create_issue_in_project(
         orch,
@@ -412,6 +443,23 @@ pub async fn launch(
     let clock = &*orch.services.clock;
     let regenerating = target.as_ref().map(|target| target.profile_id.as_str());
     if let Some(target) = &target {
+        let preserved = crate::issues::comments::create(
+            &owning,
+            clock,
+            crate::models::CreateComment {
+                issue_id: issue.issue_id.clone(),
+                content: prompt,
+                source: crate::models::CommentSource::Agent,
+            },
+        )
+        .await;
+        if let Err(error) = preserved {
+            let error = error.to_string();
+            tell_unrecorded(orch, &owning, &issue.issue_id, &id, regenerating, &error).await;
+            return Err(format!(
+                "{issue_uri} was filed, but its saved profile could not be preserved: {error}"
+            ));
+        }
         if let Err(error) = snapshot_on_issue(&owning, &issue.issue_id, target).await {
             tell_unrecorded(orch, &owning, &issue.issue_id, &id, regenerating, &error).await;
             return Err(format!(
@@ -441,6 +489,7 @@ pub async fn launch(
         execution_id.clone(),
         &issue.issue_id,
         Some(RECIPE),
+        Some(customization),
         project_id,
         None,
         crate::models::TriggerType::Manual,
@@ -1184,19 +1233,24 @@ mod tests {
         }
     }
 
-    /// A regeneration is filed under the ordinary title. Its description adds
+    /// A regeneration keeps a concise issue description. Its launch prompt adds
     /// the disclosure and ends with the profile exactly as saved, secret
     /// references unexpanded, in a fence its own backticks cannot close.
     #[test]
     fn a_regeneration_keeps_the_ordinary_title_and_carries_its_saved_profile_literally() {
-        let (title, ordinary) = filing("g1", "org/M", "bbs", None);
-        assert_eq!(title, "Generate profile: org/M on bbs");
+        let id = "8f899588-262a-43e7-95eb-36c4698298ae";
+        let (title, ordinary) = filing("org/M", "bbs");
+        assert_eq!(ordinary, "Cairn is working out how to run org/M on bbs.");
+        assert!(!ordinary.contains(id));
+        assert!(!ordinary
+            .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+            .any(|word| uuid::Uuid::parse_str(word).is_ok()));
+        assert!(launch_prompt(id, "org/M", "bbs", None).contains(id));
+        assert_eq!(title, "Run org/M on bbs");
         assert!(!ordinary.contains("Regenerating"));
 
         let body = r#"{"id":"edited","engine":{"env":{"HF_TOKEN":"${secret:hf}"}},"note":"````"}"#;
-        let (regeneration, description) = filing("g1", "org/M", "bbs", Some(&target(body)));
-        assert_eq!(regeneration, title);
-        assert!(description.starts_with(&ordinary));
+        let description = launch_prompt("g1", "org/M", "bbs", Some(&target(body)));
         assert!(
             description.ends_with(&format!("`````json\n{body}\n`````\n")),
             "{description}"
@@ -1251,9 +1305,9 @@ mod tests {
             .await
             .is_err());
 
-        let (_, description) = filing("g1", "m", "bbs", Some(&saved));
+        let description = launch_prompt("g1", "m", "bbs", Some(&saved));
         db.execute(
-            "UPDATE issues SET description = ?1 WHERE id = 'issue-1'",
+            "INSERT INTO comments (id, issue_id, content, source, created_at) VALUES ('snapshot', 'issue-1', ?1, 'agent', 1)",
             params![description.as_str()],
         )
         .await
