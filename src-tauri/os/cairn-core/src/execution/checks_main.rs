@@ -4870,10 +4870,7 @@ async fn comparison_for(
 /// is what lets one intermittent race that flips a dozen tests read as one
 /// group, and what lets a branch red read as the same red its base recorded.
 pub(crate) fn failure_signature(excerpt: &str) -> String {
-    match incidents::assertion_signature(excerpt).lines().next() {
-        Some(line) => truncate(line, 200),
-        None => "(no failure excerpt)".to_string(),
-    }
+    incidents::failure_summary(excerpt)
 }
 
 /// A failure that describes the machine a test ran on rather than the tree it

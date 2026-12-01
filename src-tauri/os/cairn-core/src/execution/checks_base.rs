@@ -1677,7 +1677,15 @@ pub(crate) mod tests {
         let rows = |got: u32| {
             format!("thread 'core e' (17) panicked at src/e.rs:3:5:\nexpected 3 rows, got {got}")
         };
-        for (test, excerpt) in [("core d", overflow(3480612)), ("core e", rows(2))] {
+        let equality = |tid: u32, right: u32| {
+            format!("thread 'eq' ({tid}) panicked at src/e.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: {right}")
+        };
+        for (test, excerpt) in [
+            ("core d", overflow(3480612)),
+            ("core e", rows(2)),
+            ("core f", equality(17, 2)),
+            ("core g", equality(17, 2)),
+        ] {
             row.tests.insert(
                 test.to_string(),
                 TestOutcome::Failed(Failure {
@@ -1695,6 +1703,8 @@ pub(crate) mod tests {
         let lane = vec![
             from_excerpt("core d", overflow(851609)),
             from_excerpt("core e", rows(4)),
+            from_excerpt("core f", equality(39, 3)),
+            from_excerpt("core g", equality(39, 2)),
             BranchFailure {
                 name: "core a".to_string(),
                 signature: Some("left: 2 right: 1".to_string()),
@@ -1718,6 +1728,11 @@ pub(crate) mod tests {
                     at_base: "expected 3 rows, got 2".to_string(),
                 },
                 FailingDifferently {
+                    name: "core f".to_string(),
+                    here: "assertion `left == right` failed | left: 1 | right: 3".to_string(),
+                    at_base: "assertion `left == right` failed | left: 1 | right: 2".to_string(),
+                },
+                FailingDifferently {
                     name: "core a".to_string(),
                     here: "left: 2 right: 1".to_string(),
                     at_base: "boom".to_string(),
@@ -1726,7 +1741,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             attribution.red_at_base,
-            names(&["core d", "core b", "core c"])
+            names(&["core d", "core g", "core b", "core c"])
         );
     }
 

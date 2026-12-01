@@ -37,6 +37,9 @@ fn digest(parts: &[&str]) -> String {
 /// mechanisms. Lines are trimmed and blank lines dropped, since which harness
 /// lines surrounded them decides where blanks fall.
 ///
+/// Standard equality/inequality assertions put their header and both value lines
+/// on one line, each bounded to 200 characters after normalization. Other
+/// failures retain their normalized diagnostic; per-test readers take one line.
 /// Main's per-test [`super::failure_signature`] is this text's first line, so
 /// incident fingerprints, row diffs and branch attribution against the base
 /// all see one normalization.
@@ -101,7 +104,56 @@ pub(super) fn assertion_signature(excerpt: &str) -> String {
     for (pattern, placeholder) in NONCES.iter() {
         signature = pattern.replace_all(&signature, *placeholder).into_owned();
     }
+    let mut lines = signature.lines();
+    let Some(header) = lines.next() else {
+        return signature;
+    };
+    if comparison_assertion(header) {
+        // Keep values on the first line so every per-test consumer sees them.
+        // Normalize before bounding: a long temporary path must not hide a value.
+        let mut parts = vec![truncate(header, 200)];
+        for label in ["left:", "right:"] {
+            // A multiline Debug value can itself have a field named right.
+            // Assertion labels are less indented than those nested fields.
+            if let Some(value) = excerpt
+                .lines()
+                .filter(|line| line.trim_start().starts_with(label))
+                .min_by_key(|line| line.len() - line.trim_start().len())
+            {
+                let mut value = value.trim().to_string();
+                for (pattern, placeholder) in NONCES.iter() {
+                    value = pattern.replace_all(&value, *placeholder).into_owned();
+                }
+                parts.push(truncate(&value, 200));
+            }
+        }
+        return parts.join(" | ");
+    }
     signature
+}
+
+/// The summary is bounded component-by-component in the normalizer for standard
+/// comparisons, and to one diagnostic line for every other failure.
+pub(super) fn failure_summary(excerpt: &str) -> String {
+    let signature = assertion_signature(excerpt);
+    match signature.lines().next() {
+        Some(line) if comparison_assertion(line) => line.to_string(),
+        Some(line) => truncate(line, 200),
+        None => "(no failure excerpt)".to_string(),
+    }
+}
+
+fn comparison_assertion(header: &str) -> bool {
+    [
+        "assertion `left == right` failed",
+        "assertion `left != right` failed",
+    ]
+    .iter()
+    .any(|prefix| {
+        header
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with(" | "))
+    })
 }
 
 fn disk_full(excerpt: &str) -> bool {
@@ -2540,7 +2592,7 @@ mod tests {
             (
                 "cairn-core::cairn_core$backends::claude::account_reach_tests::a_stale_boundary_rearms_instead_of_burning_launch_attempts",
                 STALE_BOUNDARY,
-                "assertion `left == right` failed\nleft: Some(<unix-time>)\nright: None",
+                "assertion `left == right` failed | left: Some(<unix-time>) | right: None",
             ),
         ] {
             for (issue, excerpt) in excerpts {
@@ -2609,6 +2661,47 @@ mod tests {
             8,
         );
         assert_eq!(assertion_signature(&a), assertion_signature(&b));
+        for operator in ["==", "!="] {
+            for message in ["", ": got 3 rows"] {
+                let excerpt = |tid: u32, right: &str| {
+                    format!(
+                    "thread 'eq' ({tid}) panicked at src/a.rs:{tid}:9:\nassertion `left {operator} right` failed{message}\n left: 1\n right: {right}"
+                )
+                };
+                let first = assertion_signature(&excerpt(7, "2"));
+                assert_eq!(
+                    first,
+                    format!(
+                        "assertion `left {operator} right` failed{message} | left: 1 | right: 2"
+                    )
+                );
+                assert_eq!(first, assertion_signature(&excerpt(8, "2")));
+                assert_ne!(first, assertion_signature(&excerpt(8, "3")));
+                assert_eq!(
+                    assertion_signature(&excerpt(7, "/tmp/.tmpAb12Cd")),
+                    assertion_signature(&excerpt(8, "/tmp/.tmpZz99Yy"))
+                );
+                let huge = assertion_signature(&excerpt(7, &"界".repeat(500)));
+                assert!(huge.chars().count() <= 607, "{huge}");
+                assert!(huge.ends_with('…'));
+                assert_eq!(
+                    super::super::failure_signature(&excerpt(7, &"界".repeat(500))),
+                    huge
+                );
+            }
+        }
+        assert_eq!(
+            super::super::failure_signature(
+                "thread 't' (7) panicked at src/a.rs:1:2:\nexpected 3 rows, got 2\nleft: ignored"
+            ),
+            "expected 3 rows, got 2"
+        );
+        assert_eq!(
+            assertion_signature(
+                "assertion `left == right` failed\n  left: Rect {\n    right: 10,\n  }\n right: 12"
+            ),
+            "assertion `left == right` failed | left: Rect { | right: 12"
+        );
         // A thread that dies without panicking keeps its header line, its OS
         // thread id masked; an address is a run nonce, a short hex value is not.
         let overflow = |tid: u32, addr: &str| {
