@@ -8385,7 +8385,7 @@ mod tests {
             "typecheck",
             "typecheck-ui",
             "frontend-build",
-            "workspace-compile",
+            "rust-lint",
             "lint",
         ] {
             assert_eq!(verdict(check), Some(LaneVerdict::Exit), "{check}");
@@ -9423,7 +9423,7 @@ mod tests {
             "a death that left a row is not re-read as the restart's"
         );
 
-        // An exit lane compiling the same tree (workspace-compile) is not red.
+        // An exit lane compiling the same tree (macos-compile) is not red.
         let mut check = compile_row("check", KILLED_RMCP_TAIL);
         check.selection = Some("unknown".to_string());
         assert!(matches!(

@@ -2594,8 +2594,6 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "uri-wasm"
             | "macos-tests"
             | "windows-tests"
-            | "workspace-compile"
-            | "source-scans"
             | "third-party-notices" => &["bun", "rust"],
             "executor-windows-check" | "macos-compile" => &["rust"],
             _ if check

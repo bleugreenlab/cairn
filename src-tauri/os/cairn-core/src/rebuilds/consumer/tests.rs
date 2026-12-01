@@ -1000,14 +1000,20 @@ fn facts_carry_their_age_and_report_checks_without_gating() {
                 CheckResult {
                     check: "rust-tests".into(),
                     platform: Some("macos".into()),
-                    verdict: "fail".into(),
+                    verdict: "failed".into(),
+                    complete: true,
+                    failure_kind: None,
+                    tests_ran: true,
                     commit: commit('b'),
                     ran_at_ms: (observed - 3_600) * 1000,
                 },
                 CheckResult {
                     check: COMPILE_CHECK.into(),
-                    platform: None,
-                    verdict: "pass".into(),
+                    platform: Some("linux".into()),
+                    verdict: "failed".into(),
+                    complete: true,
+                    failure_kind: None,
+                    tests_ran: true,
                     commit: commit('a'),
                     ran_at_ms: (observed - 60) * 1000,
                 },
@@ -1021,7 +1027,8 @@ fn facts_carry_their_age_and_report_checks_without_gating() {
     assert_eq!(doc["observedAt"], observed);
     assert_eq!(doc["checks"][0]["ageSeconds"], 3_600);
     assert_eq!(doc["checks"][1]["ranAt"], observed - 60);
-    assert_eq!(doc["compile"][0]["verdict"], "pass");
+    assert_eq!(doc["checks"][1]["verdict"], "failed");
+    assert_eq!(doc["compile"][0]["verdict"], "passed");
     assert_eq!(doc["expectedDuration"]["medianBuildSeconds"], 900);
     assert_eq!(doc["commitsSinceRunning"]["count"], 1);
     assert_eq!(doc["running"]["sourceCommit"], commit('a'));

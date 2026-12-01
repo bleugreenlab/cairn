@@ -49,9 +49,10 @@ use crate::storage::RowExt;
 pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
 const KIND: &str = "rebuild";
 const ACTOR: &str = "devops.rebuild";
-/// The check whose verdict is the card's compile status: `cargo check
-/// --all-targets`, so test targets are covered. Reported, never gated.
-const COMPILE_CHECK: &str = "workspace-compile";
+/// Main's Linux full Rust suite compiles workspace libraries and test targets
+/// under `test-utils`; rust-lint separately covers benches and examples.
+/// Test execution proves compilation even when tests fail. Reported, never gated.
+const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -436,6 +437,9 @@ pub(crate) struct CheckResult {
     pub check: String,
     pub platform: Option<String>,
     pub verdict: String,
+    pub complete: bool,
+    pub failure_kind: Option<String>,
+    pub tests_ran: bool,
     pub commit: String,
     /// Milliseconds since the Unix epoch.
     pub ran_at_ms: i64,
@@ -467,10 +471,27 @@ pub(crate) fn assemble_facts(inputs: FactsInputs, now: i64) -> ActorFacts {
             })
         })
         .collect();
-    let compile = checks
+    let compile = inputs
+        .checks
         .iter()
-        .filter(|check| check["check"] == COMPILE_CHECK)
-        .cloned()
+        .zip(&checks)
+        .filter(|(check, _)| {
+            check.check == COMPILE_CHECK && check.platform.as_deref() == Some("linux")
+        })
+        .map(|(check, document)| {
+            let mut document = document.clone();
+            // Incomplete or infrastructure evidence cannot establish a compile failure.
+            document["verdict"] = json!(if !check.complete || check.failure_kind.is_some() {
+                "unknown"
+            } else if check.tests_ran {
+                "passed"
+            } else if check.verdict == "failed" {
+                "failed"
+            } else {
+                "unknown"
+            });
+            document
+        })
         .collect::<Vec<_>>();
     let commits_since = match (&inputs.running_source_commit, &inputs.commits_since) {
         (None, _) => {
@@ -1557,7 +1578,7 @@ async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckR
     let since_ms = (now() - 14 * 86_400) * 1000;
     let rows = db
         .query_all(
-            "SELECT check_name,verdict_platform,verdict,commit_sha,ran_at FROM check_result_observations WHERE project_id=?1 AND cadence='main' AND ran_at>?2 ORDER BY ran_at DESC LIMIT 2000".to_string(),
+            "SELECT check_name,verdict_platform,verdict,commit_sha,ran_at,complete,failure_kind,EXISTS(SELECT 1 FROM check_test_results t WHERE t.observation_id=check_result_observations.id AND t.status IN ('passed','failed')) FROM check_result_observations WHERE project_id=?1 AND cadence='main' AND ran_at>?2 ORDER BY ran_at DESC LIMIT 2000".to_string(),
             (project_id.to_string(), since_ms),
             |row| {
                 Ok(CheckResult {
@@ -1566,6 +1587,9 @@ async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckR
                     verdict: row.text(2)?,
                     commit: row.text(3)?,
                     ran_at_ms: row.i64(4)?,
+                    complete: row.i64(5)? != 0,
+                    failure_kind: row.opt_text(6)?,
+                    tests_ran: row.i64(7)? != 0,
                 })
             },
         )
