@@ -204,7 +204,7 @@ mod tests {
         );
         let other = "508d95bbb233da0f438e84d643d41491d2e77ff9".to_string();
         assert_eq!(
-            with_integration_trailers("Merge main\n", &[other.clone()]),
+            with_integration_trailers("Merge main\n", std::slice::from_ref(&other)),
             format!("Merge main\n\n{INTEGRATES_TRAILER} {other}")
         );
     }
