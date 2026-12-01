@@ -160,25 +160,27 @@ impl RecipeResolution {
 /// of another shape. A creator who wanted no PR learns here that one is coming,
 /// before it is published.
 ///
-/// An end is a node nothing leaves: a `pr` node, or an artifact some step
-/// writes through its `context-out` (a living doc or a literal input is not a
-/// handoff).
+/// Two rules decide what counts:
+/// - any `pr` node publishes a PR when its step runs, whatever follows it
+///   (planbuild reviews after its PR opens);
+/// - an artifact is a handoff only when nothing leaves it and some step writes
+///   it through its `context-out` (an intermediate artifact that feeds a later
+///   step, a living doc, or a literal input is not a handoff).
 pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_key: &str) -> String {
     use crate::models::{RecipeNodeType, CONTEXT_OUT_HANDLE};
     let mut ends: Vec<String> = Vec::new();
     for node in &recipe.nodes {
-        if recipe
-            .edges
-            .iter()
-            .any(|edge| edge.source_node_id == node.id)
-        {
-            continue;
-        }
         let end = match node.node_type {
             RecipeNodeType::Pr => Some("publishes a PR".to_string()),
             RecipeNodeType::Artifact => node
                 .artifact_config
                 .as_ref()
+                .filter(|_| {
+                    !recipe
+                        .edges
+                        .iter()
+                        .any(|edge| edge.source_node_id == node.id)
+                })
                 .filter(|_| {
                     recipe.edges.iter().any(|edge| {
                         edge.target_node_id == node.id && edge.source_handle == CONTEXT_OUT_HANDLE
