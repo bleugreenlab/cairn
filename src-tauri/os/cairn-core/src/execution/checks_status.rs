@@ -5197,6 +5197,9 @@ mod moved_wave_projection_tests {
             ("tests-b".to_string(), check("bun run tests-b", "src/**")),
             ("docs-c".to_string(), check("bun run docs-c", "docs/**")),
         ]);
+        let mut write_check = check("bun run write-d", "src/**");
+        write_check.when = CheckWhen::Write;
+        f.checks.insert("write-d".into(), write_check);
         let repo = f.root.path().join("repo");
         for dir in [".cairn", "src", "docs"] {
             std::fs::create_dir_all(repo.join(dir)).unwrap();
@@ -5212,6 +5215,9 @@ mod moved_wave_projection_tests {
                 "  {name}:\n    command: {command}\n    when: review\n    policy: advisory\n    impact: [{impact}]\n"
             ));
         }
+        config.push_str(
+            "  write-d:\n    command: bun run write-d\n    when: write\n    policy: advisory\n    impact: ['src/**']\n",
+        );
         std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
         std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
         std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
@@ -5332,6 +5338,9 @@ mod moved_wave_projection_tests {
             landed,
             "the landing moved the node's branch"
         );
+        f.name = "write-d".into();
+        let landed_keys = captured_keys(&f, &jj, &store, &landed, &base);
+        f.observe(&landed_keys, false, "write-d-fail");
         f.orch.invalidate_node_check_status("job-a", "test-landing");
 
         crate::pr_data::actions::resolve_pr_node_landed(
@@ -5341,6 +5350,7 @@ mod moved_wave_projection_tests {
             crate::pr_data::actions::Landed {
                 commit: Some(&landed),
                 source: Some(&landed),
+                consumed_source: Some(&landed),
                 resolved_at: None,
             },
         )
@@ -5355,7 +5365,7 @@ mod moved_wave_projection_tests {
             .await
             .expect("the resolution journals its lanes");
         let snapshot = serde_json::to_value(&attribution.lane_snapshot).unwrap();
-        assert_eq!(snapshot["head"], head.as_str());
+        assert_eq!(snapshot["head"], landed.as_str());
         let lane = |name: &str| {
             snapshot["systematicChecks"]
                 .as_array()
@@ -5366,9 +5376,14 @@ mod moved_wave_projection_tests {
                 .clone()
         };
         let passed = lane("lint-a");
+        assert_eq!(passed["verifiedOn"]["head"], head.as_str(), "{snapshot}");
         assert_eq!(passed["state"], "passed", "{snapshot}");
         assert_eq!(passed["observation"]["kind"], "cited", "{snapshot}");
         assert_eq!(passed["observation"]["id"], "lint-a-pass", "{snapshot}");
+        let write = lane("write-d");
+        assert_eq!(write["state"], "failed", "{snapshot}");
+        assert_eq!(write["observation"]["id"], "write-d-fail", "{snapshot}");
+        assert!(write.get("verifiedOn").is_none(), "{snapshot}");
         let running = lane("tests-b");
         assert!(
             matches!(running["state"].as_str(), Some("pending" | "running")),
@@ -5376,7 +5391,11 @@ mod moved_wave_projection_tests {
         );
         assert_eq!(running["cancelledBy"], "wave-1", "{snapshot}");
         let out_of_scope = lane("docs-c");
-        assert_eq!(out_of_scope["state"], "notApplicable", "{snapshot}");
+        assert!(
+            matches!(out_of_scope["state"].as_str(), Some("pending" | "running")),
+            "exclusion at the older wave head cannot prove exclusion after the fast-forward consumed the source range: {snapshot}"
+        );
+        assert!(out_of_scope.get("verifiedOn").is_none(), "{snapshot}");
         assert!(out_of_scope.get("cancelledBy").is_none(), "{snapshot}");
         drop(slot);
     }

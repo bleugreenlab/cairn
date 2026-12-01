@@ -332,7 +332,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::context::{db_error, resolve_merge_mr_context_for_job, MergeMrContext};
-use super::default_landing::PublishedLanding;
+use super::default_landing::{DefaultLanding, PublishedLanding};
 use super::landing_record::journal_accepted_publication;
 use super::refresh::refresh_pr_for_job;
 use super::resolution::{capture_landing_resolution, resolve_pinned_landing, Landed};
@@ -752,6 +752,27 @@ fn tell_operator(notice: &str) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(notice.to_string())
     });
+}
+
+/// What an accepted landing records on its pull request. Every landing moves
+/// the source and the target to the same landing commit (a default landing's
+/// squash, a child's prepared head), so that commit is what branch cleanup
+/// expects the source to hold. The lanes judged the head the landing consumed,
+/// its publication's `source_before`: for a squash that is the replayed head,
+/// not the landing commit.
+pub(super) fn landing_resolution(landing: &DefaultLanding) -> Landed<'_> {
+    let publication = landing
+        .published
+        .as_ref()
+        .map(|published| &published.publication);
+    Landed {
+        commit: landing.landed_commit.as_deref(),
+        source: publication
+            .map(|publication| publication.source_after.as_str())
+            .or(landing.landed_commit.as_deref()),
+        consumed_source: publication.map(|publication| publication.source_before.as_str()),
+        resolved_at: None,
+    }
 }
 
 /// [`merge_pr_for_job`] for a person in the app: the same merge and reply,
@@ -1303,21 +1324,16 @@ async fn merge_pr_for_job_past_barrier(
         orch, &db, &merge_context.project_id, &repo_path, &merge_context.source_branch,
     ).await;
     let resolve_started = std::time::Instant::now();
-    // Every landing moves the source and the target to the same landing
-    // commit (a default landing's squash, a child's prepared head), so that
-    // commit is the source's exact merged identity.
-    let merged_source = landing.as_ref().map(|_| merged_commit.as_str());
     let settlement_uri = crate::issues::status::settlement_uri_for_job(&db, job_id).await;
     let settlement = resolve_pinned_landing(
         orch,
         job_id,
         resolution_context,
         attribution,
-        Landed {
-            commit: Some(merged_commit.as_str()),
-            source: merged_source,
-            resolved_at: None,
-        },
+        landing
+            .as_ref()
+            .map(landing_resolution)
+            .unwrap_or_default(),
     )
     .await
     .unwrap_or_else(|error| crate::issues::status::SettlementReport::pending(

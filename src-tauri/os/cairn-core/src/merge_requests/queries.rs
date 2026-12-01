@@ -2,6 +2,26 @@ use crate::models::{Check, MergeableState, PrCache, PrDataSummary, PrState};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
+/// Project an accepted local bookmark into its open pull requests. Callers hold
+/// the store writer lock and pass the exact accepted head, even when export is
+/// pending. A job may publish a shared branch, so ownership is the project and
+/// source branch, not the invoking job or a PR targeting that branch.
+pub(crate) async fn synchronize_accepted_branch_head(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE merge_requests SET head_sha = ?1, updated_at = ?4
+         WHERE project_id = ?2 AND source_branch = ?3 AND status = 'open'
+           AND head_sha IS NOT ?1",
+        params![head, project_id, branch, chrono::Utc::now().timestamp()],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Whether a locally sealed managed-workspace commit may wait for the next
 /// explicit publication barrier or must advance an already external PR head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +152,42 @@ mod publication_requirement_tests {
         assert_eq!(
             publication_requirement_for_managed_branch(&db, "job-b", "p-b", "agent/shared").await,
             PublicationRequirement::RequiredForOpenPr
+        );
+        db.execute(
+            "INSERT INTO merge_requests
+             (id, job_id, project_id, title, source_branch, target_branch, status, is_local, opened_at, updated_at)
+             VALUES
+             ('mr-a', 'job-a', 'p-a', 'Local', 'agent/shared', 'main', 'open', 1, 1, 1),
+             ('mr-closed', 'job-closed', 'p-a', 'Closed', 'agent/shared', 'main', 'closed', 1, 1, 1),
+             ('mr-child', 'job-child', 'p-a', 'Child', 'child', 'agent/shared', 'open', 1, 1, 1)",
+            (),
+        ).await.unwrap();
+        let export = crate::mcp::handlers::run::record_accepted_branch_head(
+            &db,
+            "p-a",
+            "agent/shared",
+            "accepted",
+            Err("export pending".to_string()),
+        )
+        .await;
+        assert_eq!(export, Err("export pending".to_string()));
+        assert_eq!(
+            db.query_opt_text("SELECT head_sha FROM merge_requests WHERE id = 'mr-a'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("accepted")
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM merge_requests
+                 WHERE id IN ('mr-b', 'mr-closed', 'mr-child') AND head_sha IS NOT NULL",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "another project, closed PRs and branch dependents retain their own heads"
         );
     }
 

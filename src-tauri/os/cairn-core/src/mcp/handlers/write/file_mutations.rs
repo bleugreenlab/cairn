@@ -1974,6 +1974,14 @@ pub(super) async fn finalize_file_commit(
             }),
         }));
     }
+    // The resolved coordinate owns the publication, even without a routed run
+    // (or when the write explicitly targets another project's branch).
+    let publication_db =
+        crate::execution::routing::owning_db_for_project(&orch.db, &logical_resolution.project_id)
+            .await
+            .map_err(|error| {
+                build_failure(first_change.index, first_change.item, error.to_string())
+            })?;
     let publication = crate::jj::publish_logical_head_exported(
         &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &logical_resolution.repository_path,
@@ -1985,7 +1993,15 @@ pub(super) async fn finalize_file_commit(
     )
     .await;
     match publication {
-        Ok(result) => {
+        Ok(mut result) => {
+            result.export = super::super::run::record_accepted_branch_head(
+                &publication_db,
+                &logical_resolution.project_id,
+                &logical_resolution.rev,
+                &result.landed.head,
+                result.export,
+            )
+            .await;
             if let Some((run, _)) = routed_run.as_ref() {
                 orch.invalidate_node_check_status(
                     &run.job_id,

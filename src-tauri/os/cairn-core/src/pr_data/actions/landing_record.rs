@@ -1069,6 +1069,7 @@ async fn settle_publication(
                 Landed {
                     commit: Some(&commit),
                     source: Some(source),
+                    consumed_source: Some(&publication.source_before),
                     resolved_at: None,
                 },
             )
@@ -1240,8 +1241,12 @@ async fn recover_recorded_bookmarks(
         .await
         .map_err(|()| "store busy while recording accepted landing".to_string())?;
     super::default_landing::admit_landing_writers(orch, &guard, &reservation, &subject).await?;
-    guard.blocking_phase("recover accepted landing bookmarks", || {
+    // Every head left under this guard is projected, moved or not, so a pass
+    // after a failed projection (here or in the landing) repairs it. Only open
+    // requests move: the recorded landing's own stays resolved.
+    let heads = guard.blocking_phase("recover accepted landing bookmarks", || {
         let mut moves = Vec::new();
+        let mut heads: Vec<(&str, String)> = Vec::new();
         for (branch, before, after) in [
             (
                 publication.target_branch.as_str(),
@@ -1255,9 +1260,22 @@ async fn recover_recorded_bookmarks(
             ),
         ] {
             let current = crate::jj::read_local_branch_state(&store.path, branch)?.bookmark;
-            if current.as_deref() == Some(before) && before != after {
+            let moving = current.as_deref() == Some(before) && before != after;
+            let installed = if moving {
                 moves.push((branch, before, after));
-            } else if branch == publication.target_branch && current.as_deref() != Some(after) {
+                Some(after)
+            } else {
+                current.as_deref()
+            };
+            // The source's pull request consumed `source_before`, whichever of
+            // it and the landing the source bookmark holds; newer work names
+            // itself.
+            let named = match installed {
+                Some(head) if branch == publication.source_branch && head == after => Some(before),
+                head => head,
+            };
+            heads.extend(named.map(|head| (branch, head.to_string())));
+            if !moving && branch == publication.target_branch && current.as_deref() != Some(after) {
                 let contains = crate::jj::revset_commit_checked(
                     &store.jj,
                     &store.path,
@@ -1273,8 +1291,15 @@ async fn recover_recorded_bookmarks(
         if !moves.is_empty() {
             super::default_landing::advance_landing_bookmarks(&store, &moves)?;
         }
-        Ok(())
-    })
+        Ok::<_, String>(heads)
+    })?;
+    let heads: Vec<(&str, &str)> = heads
+        .iter()
+        .map(|(branch, head)| (*branch, head.as_str()))
+        .collect();
+    super::default_landing::project_landing_heads(db, &pending.project_id, &heads).await?;
+    drop(guard);
+    Ok(())
 }
 
 /// Point the work cut from a recovered landing's source (child jobs' declared
@@ -1534,8 +1559,7 @@ async fn reconcile(
             attribution,
             Landed {
                 commit: Some(&commit),
-                source: None,
-                resolved_at: None,
+                ..Landed::default()
             },
         )
         .await
@@ -2041,6 +2065,7 @@ mod tests {
             Landed {
                 commit: Some(&publication.landing_commit),
                 source: Some(&publication.source_after),
+                consumed_source: Some(&publication.source_before),
                 resolved_at: None,
             },
         )
@@ -2301,6 +2326,7 @@ mod tests {
             Landed {
                 commit: Some(&landing),
                 source: Some(&landing),
+                consumed_source: None,
                 resolved_at: None,
             },
         )

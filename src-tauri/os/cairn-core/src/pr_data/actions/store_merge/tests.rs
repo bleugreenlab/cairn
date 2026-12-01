@@ -449,6 +449,18 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let origin_before = git_stdout(&fx.origin_path, &["rev-parse", "main"]);
+    let original_head =
+        crate::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch).unwrap();
+    crate::jj::tests::push_bookmark_to_origin(&fx.jj, &fx.store, &fx.ctx.source_branch);
+    fx.orch
+        .db
+        .local
+        .execute(
+            "UPDATE merge_requests SET head_sha = ?1 WHERE id = 'mr'",
+            (original_head.clone(),),
+        )
+        .await
+        .unwrap();
     let target = advance_main(&fx, "incoming.rs", "incoming\n");
     retarget(&fx, "main").await;
     let mut ctx = fx.ctx.clone();
@@ -505,10 +517,76 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         try_source().await.is_ok(),
         "released once the caller lets go"
     );
-    let commit = landed.landed_commit.expect("the fold names its commit");
-    let intent = landed.published.expect("a local installation is journaled");
+    let commit = landed
+        .landed_commit
+        .clone()
+        .expect("the fold names its commit");
+    let intent = landed
+        .published
+        .as_ref()
+        .expect("a local installation is journaled");
     assert_eq!(intent.publication.landing_commit, commit);
     assert_eq!(intent.publication.target_before, target);
+    let replayed_head = &intent.publication.source_before;
+    assert_ne!(
+        replayed_head, &original_head,
+        "the published source was replayed"
+    );
+    assert_eq!(
+        fx.orch
+            .db
+            .local
+            .query_opt_text("SELECT head_sha FROM merge_requests WHERE id = 'mr'", (),)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(replayed_head.as_str()),
+        "the landing leaves its own pull request on the consumed head, not the squash"
+    );
+    assert_eq!(
+        crate::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        Some(commit.as_str()),
+        "the squash re-points the source bookmark onto the landing commit"
+    );
+    // The merge tail's own record of the landing, as `merge_pr_for_job` builds it.
+    crate::pr_data::actions::resolve_pr_node_landed(
+        &fx.orch,
+        "job-src",
+        Some(crate::pr_data::actions::PrResolutionAttribution::operator_ui()),
+        crate::pr_data::actions::merge::landing_resolution(&landed),
+    )
+    .await
+    .unwrap();
+    let attribution =
+        crate::pr_data::actions::latest_resolution_attribution(&fx.orch.db.local, "mr")
+            .await
+            .expect("resolution provenance");
+    assert_eq!(
+        attribution.lane_snapshot.head.as_deref(),
+        Some(replayed_head.as_str()),
+        "provenance names the replayed head the lanes judged"
+    );
+    let recorded = |column: &'static str| {
+        let db = fx.orch.db.local.clone();
+        async move {
+            db.query_opt_text(
+                &format!("SELECT {column} FROM merge_requests WHERE id = 'mr'"),
+                (),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        recorded("head_sha").await.as_deref(),
+        Some(replayed_head.as_str()),
+        "the merged PR keeps the consumed head"
+    );
+    assert_eq!(
+        recorded("merged_source_commit").await.as_deref(),
+        Some(commit.as_str()),
+        "branch cleanup expects the source to hold the landing commit"
+    );
     assert_eq!(
         git_stdout(&fx.origin_path, &["rev-parse", "main"]),
         origin_before,

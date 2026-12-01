@@ -296,17 +296,14 @@ macro_rules! harness_or_skip {
 pub(crate) use harness_or_skip;
 
 #[tokio::test]
-async fn the_claims_read_seeks_newest_first_without_a_sorter() {
+async fn the_claims_read_seeks_the_branchs_accepted_rows() {
     let db = crate::storage::migrated_test_db("prep-claims-plan.db").await;
     let plan = db
         .read(|conn| {
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "EXPLAIN QUERY PLAN SELECT head_after FROM branch_advance_acceptances
-                          WHERE project_id = ?1 AND store_path = ?2 AND branch = ?3
-                            AND status = 'accepted'
-                          ORDER BY created_at DESC, id DESC LIMIT ?4",
+                        &format!("EXPLAIN QUERY PLAN {ACCEPTED_ANCHORS_SQL}"),
                         ("p", "/s", "b", 64_i64),
                     )
                     .await?;

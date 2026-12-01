@@ -260,7 +260,9 @@ impl Fixture {
 /// Rebuild reads the branch's one hold source: a branch whose immediate parent
 /// has an open conflict session is refused, preview included, and nothing it
 /// owns moves; once the parent's session is no longer open the same read
-/// releases it with nothing recorded to clean up.
+/// releases it with nothing recorded to clean up. Accepting the parent's own
+/// rebuild then projects its new head onto every open PR on that branch,
+/// whichever job owns the PR, and leaves settled or other-branch PRs alone.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn rebuild_refuses_a_branch_held_behind_its_parents_open_conflict_session() {
@@ -291,4 +293,46 @@ async fn rebuild_refuses_a_branch_held_behind_its_parents_open_conflict_session(
             .unwrap(),
         None
     );
+
+    f.db.execute_script(format!(
+        "INSERT INTO merge_requests (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at,head_sha)
+         VALUES ('mr-owner','c','p','i','Child','{CHILD}','main','open',1,1,'{flagged}'),
+                ('mr-other-job','observer','p','i','Child copy','{CHILD}','main','open',1,1,'{flagged}'),
+                ('mr-merged','task','p','i','Child old','{CHILD}','main','merged',1,1,'{flagged}'),
+                ('mr-grandchild','g','p','i','Grandchild','{GRANDCHILD}','{CHILD}','open',1,1,'{grandchild}');",
+        flagged = f.flagged,
+        grandchild = f.grandchild,
+    ))
+    .await
+    .unwrap();
+    let cut =
+        f.db.query_opt_text("SELECT base_commit FROM jobs WHERE id='c'", ())
+            .await
+            .unwrap()
+            .unwrap();
+    let rebuild = serde_json::json!({
+        "action":"rebuild", "source_commit":f.source, "source_base":cut,
+        "source_base_reason":"fixture child mint", "expected_tip":f.flagged,
+    });
+    // Export failure is reported after acceptance and still carries the head.
+    if let Err(error) = f.rebuild_node("child", rebuild, false).await {
+        assert!(error.contains("Metadata accepted"), "{error}");
+    }
+    let rebuilt = crate::jj::bookmark_commit(&f.jj, &f.store, CHILD).unwrap();
+    assert_ne!(rebuilt, f.flagged);
+    for (id, expected) in [
+        ("mr-owner", rebuilt.as_str()),
+        ("mr-other-job", rebuilt.as_str()),
+        ("mr-merged", f.flagged.as_str()),
+        ("mr-grandchild", f.grandchild.as_str()),
+    ] {
+        assert_eq!(
+            f.db.query_opt_text("SELECT head_sha FROM merge_requests WHERE id=?1", (id,))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected),
+            "{id}"
+        );
+    }
 }

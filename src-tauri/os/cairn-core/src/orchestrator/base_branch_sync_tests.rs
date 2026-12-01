@@ -957,21 +957,32 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
         return;
     };
     use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
-    let carry = || async {
+    let f = &f;
+    let carry = |expected_base: String| async move {
+        let sync = f.orch.base_branch_sync.snapshot("proj-parent", "main");
+        assert_eq!(
+            crate::jj::bookmark_commit(&f.jj, &f.store, "main").as_deref(),
+            Some(expected_base.as_str()),
+            "the default sync must install the outside advance before the carry: {sync:?}"
+        );
         let prepared = prepare_branch(
             &f.orch,
             PreparationRequest::for_check("proj-parent", PARENT, Some("parent".to_string())),
         )
         .await
         .unwrap_or_else(|refusal| panic!("the parent's preparation was refused: {refusal}"));
-        assert!(prepared.advanced, "the parent was carried onto main");
+        assert_eq!(prepared.base_commit, expected_base);
+        assert!(
+            prepared.advanced,
+            "the parent was carried onto main: {prepared:?}"
+        );
         assert_eq!(f.store_tip(), prepared.head_after);
         prepared
     };
 
     let first_main = f.push_outside("main", "main-one.rs");
     sync(&f.orch, "proj-parent", "main").await;
-    let first = carry().await;
+    let first = carry(first_main.clone()).await;
     assert!(crate::jj::revset_descends_from(
         &f.jj,
         &f.store,
@@ -997,7 +1008,7 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
         .unwrap();
     let second_main = f.push_outside("main", "main-two.rs");
     sync(&f.orch, "proj-parent", "main").await;
-    let second = carry().await;
+    let second = carry(second_main.clone()).await;
     assert!(
         !second
             .warnings
@@ -1137,6 +1148,19 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
         "the divergence names the merge remedy: {refused:?}"
     );
     assert_eq!(f.store_tip(), store_side, "the fast-forward moved nothing");
+    // The integration branch is the head of its own open pull request.
+    f.orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO merge_requests
+             (id, job_id, project_id, title, source_branch, target_branch, status, is_local,
+              head_sha, opened_at, updated_at)
+             VALUES ('mr-parent', 'parent', 'proj-parent', 'Parent', ?1, 'main', 'open', 0, ?2, 1, 1)",
+            params![PARENT, store_side.as_str()],
+        )
+        .await
+        .unwrap();
 
     let answer =
         crate::orchestrator::base_advance::merge_origin_into_branch(&f.orch, "proj-parent", PARENT)
@@ -1151,6 +1175,20 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
         f.origin_tip(PARENT),
         merge,
         "origin fast-forwarded to the merge"
+    );
+    assert_eq!(
+        f.orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT head_sha FROM merge_requests WHERE id = 'mr-parent'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(merge.as_str()),
+        "the branch's open pull request names the head the store took"
     );
     let parents = git_stdout(
         Path::new(&f.repo_path),

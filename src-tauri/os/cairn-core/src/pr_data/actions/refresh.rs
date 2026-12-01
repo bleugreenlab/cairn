@@ -549,7 +549,10 @@ async fn settle_observed_resolution(orch: &Orchestrator, snapshot: &PrSnapshot) 
         observed.resolution,
         super::Landed {
             commit: observed.merged_commit.as_deref(),
+            // GitHub merges the head it shows without moving the branch, so
+            // that head is both what the lanes judged and what cleanup expects.
             source: observed.merged_source.as_deref(),
+            consumed_source: observed.merged_source.as_deref(),
             resolved_at: observed.resolved_at,
         },
         observed.github_prose.clone(),

@@ -1,7 +1,7 @@
 use super::review_push::{
     bounded_rearm_candidates, rearm_candidate_jobs_sql, rearm_one_bounded_failed_review,
     resolve_producing_job_sql, review_artifact_ref_sql, spawn_turn_end_checks,
-    BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS,
+    BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS, REPLAY_PREDECESSOR_SQL,
 };
 use super::{
     create_review_push_for_pr_open, evaluate_review_readiness, record_bounded_rearm_lookup_failure,
@@ -592,6 +592,23 @@ async fn review_readiness_statements_seek_by_job() {
              back:\n{plan}"
         );
     }
+
+    // The review identity walks a branch's replays one accepted install at a
+    // time; the journal is never pruned, so each step must seek, not scan.
+    let step = query_plan(
+        &db,
+        REPLAY_PREDECESSOR_SQL,
+        vec![
+            Value::Text("p-rev".to_string()),
+            Value::Text("b".to_string()),
+            Value::Text("head".to_string()),
+        ],
+    )
+    .await;
+    assert!(
+        step.contains("idx_branch_advance_acceptances_replayed_head") && !step.contains("SCAN a"),
+        "a replay-chain step seeks the accepted install by the head it produced:\n{step}"
+    );
 
     let rearm = query_plan(&db, &rearm_candidate_jobs_sql(), Vec::new()).await;
     assert!(
@@ -1337,6 +1354,95 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
         "a changed head SHA must re-create the review even with an unchanged diffstat"
     );
     assert_ne!(second[0].id, first[0].id);
+    stamp_delivered(&orch.db.local, &[second[0].id.clone()], "ev-2")
+        .await
+        .unwrap();
+
+    // Base-advance replays move head_sha too. One that kept the branch's own
+    // patch is the same reviewed state: not yet compared, compared unchanged or
+    // unreadable, or a merge-mode catch-up that records no comparison.
+    let acceptance = |project: &str, branch: &str, before: &str, after: &str| {
+        format!(
+            "INSERT INTO branch_advance_acceptances
+               (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                base_commit, captured_operation, dropped_commits_json, inherited_drops_json,
+                status, created_at)
+             VALUES('acc-{project}-{branch}-{after}','{project}','/store','{branch}','{before}',
+                    '{after}','main','base','op','[]','[]','accepted',1);"
+        )
+    };
+    let comparison = |branch: &str, before: &str, after: &str, outcome: &str| {
+        let reason = if outcome == "unreadable" {
+            "'budget'"
+        } else {
+            "NULL"
+        };
+        format!(
+            "INSERT INTO replay_comparisons
+               (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason,
+                observed_ms)
+             VALUES('p-rev','/store','{branch}','{before}','{after}','{outcome}',{reason},1);"
+        )
+    };
+    let replay = |before: &str, after: &str, outcome: Option<&str>| {
+        let mut script = acceptance("p-rev", "b", before, after);
+        script.push_str(&format!(
+            "UPDATE merge_requests SET head_sha='{after}' WHERE id='mr-rev';"
+        ));
+        if let Some(outcome) = outcome {
+            script.push_str(&comparison("b", before, after, outcome));
+        }
+        script
+    };
+    for (before, after, outcome) in [
+        ("sha-bbb", "sha-r1", None),
+        ("sha-r1", "sha-r2", Some("unchanged")),
+        ("sha-r2", "sha-r3", Some("unreadable")),
+    ] {
+        let mut script = replay(before, after, outcome);
+        // Another branch's comparison of the same commits is not this replay's.
+        script.push_str(&comparison("other", before, after, "changed"));
+        orch.db.local.execute_script(script).await.unwrap();
+        run_pr_open(&orch).await;
+        assert!(
+            pending(&orch, "j-watch").await.is_empty(),
+            "a patch-preserving replay to {after} must not re-wake the reviewers"
+        );
+    }
+
+    // A replay that changed the branch's own patch is a new reviewed state.
+    orch.db
+        .local
+        .execute_script(replay("sha-r3", "sha-r4", Some("changed")))
+        .await
+        .unwrap();
+    run_pr_open(&orch).await;
+    let changed = pending(&orch, "j-watch").await;
+    assert_eq!(changed.len(), 1, "a changed replay must re-fire the review");
+    stamp_delivered(&orch.db.local, &[changed[0].id.clone()], "ev-3")
+        .await
+        .unwrap();
+
+    // An owner commit has no acceptance row on this project's branch: an
+    // accepted install of the same commits on another branch or project does
+    // not make it a replay, so it fires.
+    let mut owner_commit = String::from(
+        "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES('p-other','w','Other','oth','/tmp/other',1,1);",
+    );
+    owner_commit.push_str(&acceptance("p-rev", "other", "sha-r4", "sha-ccc"));
+    owner_commit.push_str(&acceptance("p-other", "b", "sha-r4", "sha-ccc"));
+    owner_commit.push_str("UPDATE merge_requests SET head_sha='sha-ccc' WHERE id='mr-rev';");
+    orch.db.local.execute_script(owner_commit).await.unwrap();
+    run_pr_open(&orch).await;
+    let owner = pending(&orch, "j-watch").await;
+    assert_eq!(owner.len(), 1, "an owner commit after replays must re-fire");
+    assert_eq!(
+        latest_push_fingerprint(&orch.db.local, "j-watch", REVIEW_KEY)
+            .await
+            .unwrap(),
+        Some(Some("sha:sha-ccc".to_string()))
+    );
 }
 
 #[tokio::test]

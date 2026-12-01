@@ -1619,8 +1619,9 @@ async fn job_branch(db: &crate::storage::LocalDb, job_id: &str) -> Result<Option
 /// the builder's node coordinates don't resolve, the content_ref falls back to
 /// the issue URI, which still resolves for the drain/render path.
 ///
-/// The fingerprint prefers the reviewed head commit SHA (`sha:{sha}`), which a
-/// real new commit always changes and a mergeability-only settle never does; it
+/// The fingerprint prefers the reviewed head commit (`sha:{sha}`, see
+/// [`replay_invariant_head`]), which a real new commit always changes and a
+/// mergeability-only settle or a patch-preserving base replay never does; it
 /// falls back to the diffstat (`pr:{mr}:{additions}:{deletions}`) when no head
 /// SHA has been recorded yet. `None` when no open PR exists on that branch.
 async fn open_pr_review_arm(
@@ -1643,6 +1644,7 @@ async fn open_pr_review_arm(
         Option<i64>,
         Option<String>,
         Option<String>,
+        String,
     )> = db
         .read(|conn| {
             let issue_id = issue_id.clone();
@@ -1652,7 +1654,7 @@ async fn open_pr_review_arm(
                 let mut rows = conn
                     .query(
                         "SELECT mr.id, mr.additions, mr.deletions, mr.head_sha,
-                                e.seq, j.uri_segment, parent.uri_segment
+                                e.seq, j.uri_segment, parent.uri_segment, mr.project_id
                          FROM merge_requests mr
                          LEFT JOIN jobs j ON j.id = ?3
                          LEFT JOIN executions e ON j.execution_id = e.id
@@ -1677,6 +1679,7 @@ async fn open_pr_review_arm(
                         row.opt_i64(4)?,
                         row.opt_text(5)?,
                         row.opt_text(6)?,
+                        row.text(7)?,
                     ))),
                     None => Ok(None),
                 }
@@ -1684,43 +1687,121 @@ async fn open_pr_review_arm(
         })
         .await
         .map_err(|e| e.to_string())?;
-    Ok(resolved.map(
-        |(mr_id, additions, deletions, head_sha, seq, uri_segment, parent_segment)| {
-            let content_ref = match (seq, uri_segment) {
-                (Some(seq), Some(node)) => match parent_segment {
-                    Some(parent) => cairn_uri::build_task_artifact_uri_named(
-                        project_key,
-                        number,
-                        seq as i32,
-                        &parent,
-                        &node,
-                        None,
-                    ),
-                    None => cairn_uri::build_node_artifact_uri_named(
-                        project_key,
-                        number,
-                        seq as i32,
-                        &node,
-                        None,
-                    ),
-                },
-                _ => format!("cairn://p/{project_key}/{number}"),
-            };
-            // CAIRN-2483: unify on the reviewed head commit (`sha:{sha}`) so the
-            // open-PR arm and the create-pr-artifact arm can never re-fire twice
-            // for the same reviewed state across edges. Falls back to the diffstat
-            // form only when no head SHA has been recorded yet.
-            let fingerprint = match head_sha {
-                Some(sha) => format!("sha:{sha}"),
-                None => {
-                    let fmt =
-                        |n: Option<i64>| n.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
-                    format!("pr:{mr_id}:{}:{}", fmt(additions), fmt(deletions))
-                }
-            };
-            (content_ref, fingerprint)
+    let Some((mr_id, additions, deletions, head_sha, seq, uri_segment, parent_segment, project_id)) =
+        resolved
+    else {
+        return Ok(None);
+    };
+    let reviewed_head = match head_sha {
+        Some(head) => Some(replay_invariant_head(db, &project_id, &source_branch, &head).await?),
+        None => None,
+    };
+    let content_ref = match (seq, uri_segment) {
+        (Some(seq), Some(node)) => match parent_segment {
+            Some(parent) => cairn_uri::build_task_artifact_uri_named(
+                project_key,
+                number,
+                seq as i32,
+                &parent,
+                &node,
+                None,
+            ),
+            None => cairn_uri::build_node_artifact_uri_named(
+                project_key,
+                number,
+                seq as i32,
+                &node,
+                None,
+            ),
         },
-    ))
+        _ => format!("cairn://p/{project_key}/{number}"),
+    };
+    // CAIRN-2483: unify on the reviewed head commit (`sha:{sha}`) so the open-PR
+    // arm and the create-pr-artifact arm can never re-fire twice for the same
+    // reviewed state across edges. Falls back to the diffstat form only when no
+    // head SHA has been recorded yet.
+    let fingerprint = match reviewed_head {
+        Some(sha) => format!("sha:{sha}"),
+        None => {
+            let fmt = |n: Option<i64>| n.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            format!("pr:{mr_id}:{}:{}", fmt(additions), fmt(deletions))
+        }
+    };
+    Ok(Some((content_ref, fingerprint)))
+}
+
+/// How far [`replay_invariant_head`] walks back. Each step is one replay since
+/// the branch's last authored head; past the bound the walk stops where it is,
+/// which can only re-fire a review, never suppress one.
+const REPLAY_CHAIN_LIMIT: usize = 256;
+
+/// [`replay_invariant_head`]'s step: the head an accepted base-advance install
+/// into `?3` started from, unless that replay's comparison found the branch's
+/// own patch changed. The `status = 'accepted'` term must stay spelled as the
+/// partial index `idx_branch_advance_acceptances_replayed_head` spells it, or
+/// Turso stops substituting it and the step scans the project's journal.
+pub(super) const REPLAY_PREDECESSOR_SQL: &str = "SELECT a.head_before
+       FROM branch_advance_acceptances a
+      WHERE a.project_id = ?1 AND a.branch = ?2 AND a.head_after = ?3
+        AND a.status = 'accepted'
+        AND a.head_before != a.head_after
+        AND NOT EXISTS (
+          SELECT 1 FROM replay_comparisons c
+           WHERE c.project_id = ?1 AND c.bookmark = ?2
+             AND c.before_commit = a.head_before AND c.after_commit = a.head_after
+             AND c.outcome = 'changed')
+      ORDER BY a.created_at, a.id
+      LIMIT 1";
+
+/// The head an open PR was last reviewable at: `head`, walked back through
+/// every accepted base-advance replay of `branch` that kept the branch's own
+/// patch, to the head its owner last produced.
+///
+/// `merge_requests.head_sha` follows every accepted head, replays included, so
+/// keying the review on it re-woke every watcher of every open PR on each base
+/// advance. A replay leaves the change under review where it was by the same
+/// rule that keeps an in-flight review wave running
+/// (`BranchAdvance::supersedes_review`): only a comparison that found the own
+/// patch `changed` supersedes it. An `unchanged` or `unreadable` comparison, a
+/// merge-mode catch-up (which records none), and a replay whose comparison has
+/// not been recorded yet all keep the earlier head. A later `changed` record
+/// moves the identity forward then, which is the re-fire that change deserves.
+/// A commit the owner seals, an origin take and a rebuild install no
+/// acceptance row, so the walk stops at them and they re-fire.
+async fn replay_invariant_head(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<String, String> {
+    let (project_id, branch, head) = (project_id.to_string(), branch.to_string(), head.to_string());
+    db.read(|conn| {
+        let (project_id, branch, head) = (project_id.clone(), branch.clone(), head.clone());
+        Box::pin(async move {
+            let mut seen = std::collections::HashSet::from([head.clone()]);
+            let mut current = head;
+            for _ in 0..REPLAY_CHAIN_LIMIT {
+                let mut rows = conn
+                    .query(
+                        REPLAY_PREDECESSOR_SQL,
+                        (project_id.as_str(), branch.as_str(), current.as_str()),
+                    )
+                    .await?;
+                let before = match rows.next().await? {
+                    Some(row) => row.text(0)?,
+                    None => break,
+                };
+                drop(rows);
+                if !seen.insert(before.clone()) {
+                    break;
+                }
+                current = before;
+            }
+            Ok::<_, DbError>(current)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The producing job's create-pr or unconfirmed plan artifact, resolved to its

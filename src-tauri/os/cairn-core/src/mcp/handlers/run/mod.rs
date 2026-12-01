@@ -2617,9 +2617,46 @@ async fn recover_prior_publication(
                 branch,
             )
             .await;
+            // The keyed commit proves this request landed, but later commits
+            // may now own the bookmark. Repair the projection from the current
+            // literal branch, never from the historical request's head.
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let (store, bookmark) = (store_dir.to_path_buf(), branch.to_string());
+            let current = tokio::task::spawn_blocking(move || {
+                crate::jj::bookmark_commit_checked(&jj, &store, &bookmark)
+            })
+            .await
+            .map_err(|error| format!("branch head lookup worker failed: {error}"))
+            .and_then(|result| result)
+            .and_then(|head| head.ok_or_else(|| "the local bookmark is absent".to_string()));
+            let projection = match current {
+                Ok(current) => {
+                    match crate::execution::routing::owning_db_for_project(
+                        &orch.db,
+                        publication.project_id,
+                    )
+                    .await
+                    {
+                        Ok(db) => record_accepted_branch_head(
+                            &db,
+                            publication.project_id,
+                            branch,
+                            &current,
+                            export,
+                        )
+                        .await,
+                        Err(error) => Err(format!(
+                            "earlier publication accepted; pull-request head bookkeeping could not open its database: {error}; export: {export:?}"
+                        )),
+                    }
+                }
+                Err(error) => Err(format!(
+                    "earlier publication accepted; pull-request head bookkeeping could not read the current bookmark: {error}; export: {export:?}"
+                )),
+            };
             Ok(Some(SlotPublicationOutcome::PublishedEarlier {
                 head,
-                export,
+                export: projection,
             }))
         }
         None => Ok(None),
@@ -2764,6 +2801,8 @@ async fn publish_available_delta(
     if let Some(trace) = trace {
         trace.record_publication(&timings);
     }
+    let export =
+        record_accepted_branch_head(db, publication.project_id, branch, &landed.head, export).await;
     // Nothing below may fail the publication: the bookmark has moved, and
     // reporting a landed commit as unpublished is the one wrong answer.
     if let Some(job_id) = job_id {
@@ -2850,6 +2889,36 @@ impl SlotPublicationOutcome {
         ) {
             Ok(captured) => *patch = captured,
             Err(error) => *patch_unavailable = Some(error),
+        }
+    }
+}
+
+/// Finalize the local acceptance projection while the caller still holds the
+/// store lock. The store and LocalDb cannot share a transaction: a database
+/// failure must retain the accepted commit and report pending bookkeeping, not
+/// pretend that the bookmark did not move.
+pub(crate) async fn record_accepted_branch_head(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+    export: Result<(), String>,
+) -> Result<(), String> {
+    match crate::merge_requests::queries::synchronize_accepted_branch_head(
+        db, project_id, branch, head,
+    )
+    .await
+    {
+        Ok(()) => export,
+        Err(error) => {
+            let pending = format!(
+                "local bookmark accepted at {head}, but pull-request head bookkeeping failed: {error}"
+            );
+            log::warn!("{pending}");
+            Err(match export {
+                Ok(()) => pending,
+                Err(export) => format!("{export}; {pending}"),
+            })
         }
     }
 }
@@ -4334,6 +4403,12 @@ pub(crate) mod slot_publication_tests {
             .await
             .expect("jj is required for durable check publication");
         let orch = orchestrator(&fx).await;
+        orch.db.local.execute(
+            "INSERT INTO merge_requests
+             (id, job_id, project_id, title, source_branch, target_branch, status, is_local, opened_at, updated_at)
+             VALUES ('mr-recovery', ?1, 'project', 'Recovery', 'feature', 'main', 'open', 1, 1, 1)",
+            (FEATURE_JOB.to_string(),),
+        ).await.unwrap();
         let since = chrono::Utc::now().timestamp_millis();
         let first = publish_and_seal_slot_delta_replayable(
             &orch,
@@ -4390,6 +4465,19 @@ pub(crate) mod slot_publication_tests {
         assert_eq!(replay.paths, first.paths);
         assert!(replay.landed_on_tested_base);
         assert_eq!(fx.bookmark(), moved);
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT head_sha FROM merge_requests WHERE id = 'mr-recovery'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(moved.as_str()),
+            "recovery projects the current bookmark, not the older keyed commit"
+        );
         assert_eq!(fx.blob(&moved, "mine.rs"), "");
         assert_eq!(
             git_stdout(
@@ -5787,6 +5875,19 @@ pub(crate) mod slot_publication_tests {
         };
         export.as_ref().expect("the landing exported");
         assert_eq!(fx.bookmark(), landed.head);
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT head_sha FROM merge_requests WHERE id = 'mr-feature'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(landed.head.as_str()),
+            "local acceptance projects the head before the origin publication ladder"
+        );
         let state = detached::load(&orch.db.local, &control.request_id)
             .await
             .unwrap()

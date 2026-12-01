@@ -777,10 +777,22 @@ async fn commit_triage_ledger_if_needed(
         )
         .await
         .map_err(|error| format!("Failed to publish memory triage ledger: {error}"))?;
-        // A ledger that never reached its branch ref cannot open a triage PR.
-        published
-            .export
-            .map_err(|error| format!("Failed to publish memory triage ledger: {error}"))?;
+        // The local bookmark already moved, even if export is still pending.
+        // Project that accepted head before releasing the store writer guard.
+        crate::mcp::handlers::run::record_accepted_branch_head(
+            &db,
+            &action_run.project_id,
+            &branch,
+            &published.landed.head,
+            published.export,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "Memory triage ledger accepted at {}; publication pending: {error}",
+                published.landed.head
+            )
+        })?;
         orch.invalidate_node_check_status(parent_job_id, "logical-head-tree-or-contract-change");
         return Ok(());
     }
@@ -944,6 +956,16 @@ async fn fire_pr_open_review(
     issue_id: Option<&str>,
     branch_name: &str,
 ) {
+    // Serialize the initial projection with later owner commits and replay.
+    // Otherwise a read before an advance could overwrite its newer PR head.
+    let store = crate::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
+    let guard = orch
+        .acquire_jj_store_lock(
+            &store,
+            crate::orchestrator::StoreLockClass::Foreground,
+            "record opened PR head",
+        )
+        .await;
     if let Ok(head_sha) = vcs.head_sha().await {
         if let Err(e) = set_mr_head_sha(db, job_id, &head_sha).await {
             log::warn!(
@@ -953,6 +975,7 @@ async fn fire_pr_open_review(
             );
         }
     }
+    drop(guard);
     if let Some(issue_id) = issue_id {
         crate::orchestrator::lifecycle::create_review_push_for_pr_open(orch, issue_id, branch_name)
             .await;

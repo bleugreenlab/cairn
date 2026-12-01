@@ -457,6 +457,19 @@ pub enum OriginFastForward {
     NoBookmark,
 }
 
+impl OriginFastForward {
+    /// The one commit the store's bookmark holds after a take that left it
+    /// containing origin's copy: the branch's current head. `None` when the
+    /// take left nothing it can name (superseded, diverged or absent).
+    pub fn settled_head(&self) -> Option<&str> {
+        match self {
+            Self::Current { local } => Some(local),
+            Self::Advanced { to, .. } | Self::Settled { to, .. } => Some(to),
+            Self::Superseded { .. } | Self::Diverged { .. } | Self::NoBookmark => None,
+        }
+    }
+}
+
 /// A preflight content refusal: no tracking ref, bookmark or exported head moved.
 /// Kept distinct from an export refusal after a default-branch import.
 pub const ORIGIN_SCAFFOLDING_REFUSAL: &str = "origin fast-forward refused";

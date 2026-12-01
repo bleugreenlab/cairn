@@ -89,6 +89,7 @@ struct Owner {
 pub(super) struct Snapshot {
     items: Vec<Item>,
     owners: Vec<Owner>,
+    project: String,
 }
 
 impl Snapshot {
@@ -100,6 +101,14 @@ impl Snapshot {
     ) -> Result<Self, String> {
         let path = store.to_string_lossy().into_owned();
         let branch_owned = branch.to_string();
+        let project = db
+            .query_opt_text(
+                "SELECT project_id FROM jobs WHERE id=?1",
+                (owning_job.to_string(),),
+            )
+            .await
+            .map_err(|error| format!("snapshot rebuild project: {error}"))?
+            .ok_or_else(|| "rebuild owning node is missing".to_string())?;
         let captured = db
             .read(|conn| {
                 let (path, branch_owned) = (path.clone(), branch_owned.clone());
@@ -156,6 +165,7 @@ impl Snapshot {
         Ok(Self {
             items: captured,
             owners,
+            project,
         })
     }
 
@@ -226,9 +236,11 @@ impl Snapshot {
         let path = store.to_string_lossy().into_owned();
         let branch = branch.to_string();
         let base_commit = base_commit.to_string();
+        let rebuilt_tip = rebuilt_tip.to_string();
         db.write(|conn| {
             let (covered, owners, path, branch, base_commit) =
                 (covered.clone(), self.owners.clone(), path.clone(), branch.clone(), base_commit.clone());
+            let (project, rebuilt_tip) = (self.project.clone(), rebuilt_tip.clone());
             Box::pin(async move {
                 let current = items(conn, &path, &branch).await?;
                 for retirement in &covered {
@@ -272,6 +284,15 @@ impl Snapshot {
                         return Err(DbError::Row("rebuild owner generation changed; retry the same request".into()));
                     }
                 }
+                // The accepted native head is the branch's published head even
+                // if the Git export below fails, so every open PR on the branch
+                // is projected with it in the acceptance transaction, scoped as
+                // `merge_requests::queries::synchronize_accepted_branch_head`.
+                conn.execute(
+                    "UPDATE merge_requests SET head_sha=?1
+                     WHERE project_id=?2 AND source_branch=?3 AND status='open'",
+                    params![rebuilt_tip.as_str(), project.as_str(), branch.as_str()],
+                ).await?;
                 Ok(retained)
             })
         }).await.map_err(|error| format!("accept rebuild metadata: {error}"))

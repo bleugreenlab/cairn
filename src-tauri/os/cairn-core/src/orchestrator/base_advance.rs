@@ -500,10 +500,20 @@ impl Publisher<'_> {
             tokio::task::spawn_blocking(move || crate::jj::read_local_branch_state(&store, &name))
                 .await
                 .map_err(|error| format!("the branch read worker failed: {error}"))??;
-        drop(guard);
         let head = state.bookmark.ok_or_else(|| {
             format!("`{branch}` was not published: the store has no bookmark of that name")
         })?;
+        crate::merge_requests::queries::synchronize_accepted_branch_head(
+            &self.owner.db,
+            &self.owner.project_id,
+            branch,
+            &head,
+        )
+        .await
+        .map_err(|error| {
+            format!("record `{branch}`'s current PR head before publication: {error}")
+        })?;
+        drop(guard);
         Ok(PublicationPoint {
             head,
             origin: state.origin,
@@ -674,10 +684,29 @@ impl Publisher<'_> {
             let ahead = observed != head && self.is_ancestor(head, &observed).await?;
             let (jj, store, seen) = (self.jj, self.store, observed.as_str());
             if ahead {
-                Judged::FastForward(crate::jj::in_place_blocking(|| {
+                let taken = crate::jj::in_place_blocking(|| {
                     let _admitted = &permit;
                     crate::jj::fast_forward_branch_from_origin(jj, store, branch, seen)
-                }))
+                });
+                if let Ok(
+                    crate::jj::OriginFastForward::Advanced { to, .. }
+                    | crate::jj::OriginFastForward::Settled { to, .. },
+                ) = &taken
+                {
+                    crate::merge_requests::queries::synchronize_accepted_branch_head(
+                        &self.owner.db,
+                        &self.owner.project_id,
+                        branch,
+                        to,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "origin was taken, but recording `{branch}`'s PR head failed: {error}"
+                        )
+                    })?;
+                }
+                Judged::FastForward(taken)
             } else if !(observed == head || self.is_ancestor(&observed, head).await?)
                 && !self.owner.managed
             {
@@ -3027,6 +3056,9 @@ fn short(commit: &str) -> &str {
 /// it is a fast-forward of every version the store holds
 /// ([`crate::jj::fast_forward_branch_from_origin`]), under the store lock with
 /// this branch's writer admitted. The caller holds `reservation` on the branch.
+/// Before the lock is released, the branch's open pull requests are pointed at
+/// the head the take settled on; projecting the current head too lets a retry
+/// repair a projection an earlier take could not record.
 async fn take_origin_copy(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -3073,7 +3105,7 @@ async fn take_origin_copy(
         branch.to_string(),
         observed.to_string(),
     );
-    let (_guard, outcome) = orch
+    let (guard, outcome) = orch
         .bracket_store_mutation(
             guard,
             Some(reservation),
@@ -3091,6 +3123,16 @@ async fn take_origin_copy(
             },
         )
         .await?;
+    if let Some(head) = outcome.settled_head() {
+        crate::merge_requests::queries::synchronize_accepted_branch_head(
+            db, project_id, branch, head,
+        )
+        .await
+        .map_err(|error| {
+            format!("origin's `{branch}` was taken, but recording its PR head failed: {error}")
+        })?;
+    }
+    drop(guard);
     Ok(outcome)
 }
 

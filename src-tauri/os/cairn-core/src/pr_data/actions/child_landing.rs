@@ -51,9 +51,10 @@ use crate::storage::LocalDb;
 use super::context::{LandingSubject, MergeMrContext};
 use super::default_landing::{
     admit_landing_writers, advance_landing_bookmarks, coordinate_moved, judge_origin_target,
-    origin_target_refusal, pin_landing, publish_pinned, recorded_origin_target,
-    repoint_landed_children, reservation_covers, store_of, Attempt, DefaultLanding, Landed,
-    OriginRead, PublishRefs, Store, LANDING_RESERVATION_WAIT, MAX_LANDING_ATTEMPTS,
+    origin_target_refusal, pin_landing, project_landing_heads, publish_pinned,
+    recorded_origin_target, repoint_landed_children, reservation_covers, store_of, Attempt,
+    DefaultLanding, Landed, OriginRead, PublishRefs, Store, LANDING_RESERVATION_WAIT,
+    MAX_LANDING_ATTEMPTS,
 };
 use super::landing_record::{Publication, PublicationShape};
 use super::merge::MergeAttemptJournal;
@@ -472,9 +473,15 @@ async fn land_if_unchanged(
             true,
         )
         .await?;
+        let moves = [(target, base, head)];
         guard.blocking_phase("land child on integration branch", || {
-            advance_landing_bookmarks(store, &[(target, base, head)])
+            advance_landing_bookmarks(store, &moves)
         })?;
+        if let Err(error) =
+            project_landing_heads(&db, &merge_context.project_id, &[(target, head)]).await
+        {
+            log::warn!("landing: {error}");
+        }
         if let Err(error) = repoint_landed_children(orch, merge_context, &guard).await {
             log::warn!("landing: {error}");
         }

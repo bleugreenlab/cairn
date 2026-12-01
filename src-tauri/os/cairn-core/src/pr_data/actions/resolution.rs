@@ -87,8 +87,8 @@ pub struct LaneAtResolution {
     pub skipped: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_at: Option<i64>,
-    /// The earlier head of the branch the verdict was recorded against, when
-    /// it is not the head the pull request stood at.
+    /// The earlier head a verdict or retained pending review lane was judged
+    /// against, when it is not the source head the pull request landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_on: Option<LaneHead>,
     /// Where the lane's evidence lives. `None` only on rows journaled before
@@ -765,8 +765,10 @@ async fn lane_snapshot_for_job(
     db: &LocalDb,
     job_id: &str,
     mr_id: &str,
+    landed_source: Option<&str>,
+    wave: Option<&ReviewWaveAtResolution>,
 ) -> LaneSnapshot {
-    let head = db
+    let recorded_head = db
         .query_opt(
             "SELECT head_sha FROM merge_requests WHERE id = ?1",
             (mr_id.to_string(),),
@@ -776,10 +778,12 @@ async fn lane_snapshot_for_job(
         .ok()
         .flatten()
         .flatten();
-    // The lanes are read at the head the pull request was judged on, not at
-    // the branch's current position: a landing may already have moved the
-    // branch onto the commit it landed, whose change against the target is
-    // empty and whose tree no lane judged.
+    // The head a landing consumed outranks a cached PR head. Never the
+    // recorded `merged_source_commit`: that is the cleanup coordinate, a
+    // squash the landing moved the source onto, which no lane judged.
+    let head = landed_source.map(str::to_string).or(recorded_head);
+    // The landed head owns its verdicts, including write checks performed
+    // after an older review wave began.
     let statuses = match head.as_deref() {
         Some(head) => {
             crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, head).await
@@ -787,13 +791,50 @@ async fn lane_snapshot_for_job(
         None => crate::execution::checks_status::node_check_statuses(orch, job_id).await,
     }
     .unwrap_or_default();
+    // Only review lanes still lacking a verdict may fall back to the retained
+    // wave. Its coordinate remains explicit; it never hides a newer verdict.
+    let wave_head = wave
+        .and_then(|wave| wave.head.clone())
+        .filter(|wave_head| Some(wave_head) != head.as_ref());
+    let wave_statuses = match wave_head.as_deref() {
+        Some(wave_head) => {
+            crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, wave_head)
+                .await
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
     let mut systematic_checks = Vec::with_capacity(statuses.len());
     for status in &statuses {
         let Some(mut lane) = LaneAtResolution::from_status(status) else {
             continue;
         };
+        let mut observed = status;
+        if lane.when.as_deref() == Some("review")
+            && !lane.has_verdict()
+            && wave.is_some_and(|wave| {
+                wave.lanes
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&lane.name))
+            })
+        {
+            if let Some(earlier) = wave_statuses
+                .iter()
+                .find(|earlier| earlier.name == status.name)
+            {
+                if let Some(earlier_lane) = LaneAtResolution::from_status(earlier) {
+                    lane = earlier_lane;
+                    if lane.verified_on.is_none() {
+                        lane.verified_on = wave_head
+                            .as_ref()
+                            .map(|head| LaneHead { head: head.clone() });
+                    }
+                    observed = earlier;
+                }
+            }
+        }
         lane.observation =
-            Some(lane_observation(db, status.observation_id.as_deref(), &lane.state).await);
+            Some(lane_observation(db, observed.observation_id.as_deref(), &lane.state).await);
         systematic_checks.push(lane);
     }
     LaneSnapshot {
@@ -803,34 +844,54 @@ async fn lane_snapshot_for_job(
     }
 }
 
-/// The review wave in flight for `job_id` at `head`, which resolving the issue
+/// The review wave in flight for `job_id`, which resolving the issue
 /// will cancel: its attempt id. A wave still planning has published no head,
 /// and its attempt row names it.
+struct ReviewWaveAtResolution {
+    attempt: String,
+    head: Option<String>,
+    lanes: Option<std::collections::HashSet<String>>,
+}
+
 async fn review_wave_in_flight(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
-    head: Option<&str>,
-) -> Option<String> {
+) -> Option<ReviewWaveAtResolution> {
     if !orch.turn_end_checks_in_flight(job_id) {
         return None;
     }
     match orch.turn_end_check_runtime_status(job_id) {
-        Some(wave) => (Some(wave.plan.head.as_str()) == head).then_some(wave.attempt_id),
+        Some(wave) => Some(ReviewWaveAtResolution {
+            attempt: wave.attempt_id,
+            head: Some(wave.plan.head.clone()),
+            lanes: Some(wave.plan.applicable_names.clone()),
+        }),
         None => crate::execution::checks_turn_end::current_turn_end_attempt(db, job_id)
             .await
             .ok()
             .flatten()
-            .map(|attempt| attempt.id),
+            .map(|attempt| ReviewWaveAtResolution {
+                attempt: attempt.id,
+                head: None,
+                lanes: None,
+            }),
     }
 }
 
 /// Name `attempt` on every review lane still waiting on it: the resolution's
 /// cascade cancels the wave, so the lane will never have a verdict at this
 /// head, and saying only that it had none yet would hide why.
-fn record_cancelled_wave(snapshot: &mut LaneSnapshot, attempt: &str) {
+fn record_cancelled_wave(
+    snapshot: &mut LaneSnapshot,
+    attempt: &str,
+    planned_lanes: Option<&std::collections::HashSet<String>>,
+) {
     for lane in &mut snapshot.systematic_checks {
-        if lane.when.as_deref() == Some("review") && !lane.has_verdict() {
+        if lane.when.as_deref() == Some("review")
+            && !lane.has_verdict()
+            && planned_lanes.is_none_or(|names| names.contains(&lane.name))
+        {
             lane.cancelled_by = Some(attempt.to_string());
             lane.observation = Some(LaneObservation::Absent {
                 reason: CANCELLED_BY_RESOLUTION.to_string(),
@@ -890,12 +951,14 @@ async fn claim_merge_request_resolution_in_generation(
     let issue_id = issue_id.map(str::to_string);
     let commit = landed.commit.map(str::to_string);
     let source = landed.source.map(str::to_string);
+    let consumed = landed.consumed_source.map(str::to_string);
     let moved = db
         .write(|conn| {
             let mr_id = mr_id.clone();
             let issue_id = issue_id.clone();
             let commit = commit.clone();
             let source = source.clone();
+            let consumed = consumed.clone();
             Box::pin(async move {
                 let moved = match resolution {
                     PrNodeResolution::Merge => {
@@ -904,6 +967,7 @@ async fn claim_merge_request_resolution_in_generation(
                              SET status = 'merged', merged_at = ?1, updated_at = ?5,
                                  merged_commit = COALESCE(?2, merged_commit),
                                  merged_source_commit = COALESCE(?3, merged_source_commit),
+                                 head_sha = COALESCE(?8, head_sha),
                                  issue_resolution_generation = (
                                      SELECT resolution_generation FROM issues WHERE id = ?6
                                  )
@@ -916,7 +980,8 @@ async fn claim_merge_request_resolution_in_generation(
                                 mr_id.as_str(),
                                 now,
                                 issue_id.as_deref(),
-                                expected_generation
+                                expected_generation,
+                                consumed.as_deref()
                             ],
                         )
                         .await?
@@ -1064,8 +1129,9 @@ pub(super) struct GitHubProse {
     pub(super) body: Option<String>,
 }
 
-/// What a merge put where: the commit it wrote to the target, and the commit
-/// the source branch is expected to hold once the landing is recorded.
+/// What a merge put where: the commit it wrote to the target, the commit the
+/// source branch is expected to hold once the landing is recorded, and the
+/// source head the landing consumed.
 ///
 /// `source` is an exact identity the landing route accepted, never derived by
 /// comparison: the folded or published commit when the landing moved the
@@ -1073,6 +1139,15 @@ pub(super) struct GitHubProse {
 /// cleanup deletes a merged branch only while it still holds this commit, so a
 /// commit its owner made after the landing is never deleted. `None` when the
 /// route cannot name it; cleanup then falls back to a real ancestry proof.
+/// It is recorded as `merged_source_commit`.
+///
+/// `consumed_source` is the source head the landing validated and merged (a
+/// publication's `source_before`, GitHub's merged head): the coordinate the
+/// pull request's lanes judged, so it is what the resolution's provenance
+/// names and what `head_sha` keeps. It differs from `source` whenever the
+/// landing re-points the source bookmark onto a squash, whose change against
+/// the target is empty and whose tree no lane judged. `None` when the route
+/// cannot name it; provenance then reads the pull request's recorded head.
 ///
 /// `resolved_at` is when the merge or close actually happened, when that is
 /// known and is not now: GitHub's `merged_at`/`closed_at` for a resolution
@@ -1081,6 +1156,7 @@ pub(super) struct GitHubProse {
 pub struct Landed<'a> {
     pub commit: Option<&'a str>,
     pub source: Option<&'a str>,
+    pub consumed_source: Option<&'a str>,
     pub resolved_at: Option<i64>,
 }
 
@@ -1102,8 +1178,7 @@ pub async fn resolve_pr_node(
         resolution,
         Landed {
             commit: merged_commit,
-            source: None,
-            resolved_at: None,
+            ..Landed::default()
         },
         Resolver::Performed(attribution),
     )
@@ -1357,9 +1432,18 @@ async fn resolve_pr_node_in_context(
     // Both read before the claim and the cascade it licenses, which cancels
     // the node's review wave: the record is of the lanes as the resolution
     // found them.
-    let mut lane_snapshot = lane_snapshot_for_job(orch, &db, owner_id, &mr_id).await;
-    let wave_in_flight =
-        review_wave_in_flight(orch, &db, owner_id, lane_snapshot.head.as_deref()).await;
+    let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
+    let mut lane_snapshot = lane_snapshot_for_job(
+        orch,
+        &db,
+        owner_id,
+        &mr_id,
+        matches!(resolution, PrNodeResolution::Merge)
+            .then_some(landed.consumed_source)
+            .flatten(),
+        wave_in_flight.as_ref(),
+    )
+    .await;
     let performed = matches!(resolver, Resolver::Performed(_));
     let claimed = if matches!(resolver, Resolver::Recorded) {
         false
@@ -1424,8 +1508,8 @@ async fn resolve_pr_node_in_context(
             .then_some(issue_id),
         _ => None,
     };
-    if let (Some(_), Some(attempt)) = (issue_to_resolve, wave_in_flight.as_deref()) {
-        record_cancelled_wave(&mut lane_snapshot, attempt);
+    if let (Some(_), Some(wave)) = (issue_to_resolve, wave_in_flight.as_ref()) {
+        record_cancelled_wave(&mut lane_snapshot, &wave.attempt, wave.lanes.as_ref());
     }
     let lane_snapshot = serde_json::to_string(&lane_snapshot)
         .map_err(|e| format!("Failed to record the lane snapshot: {e}"))?;
@@ -1475,12 +1559,24 @@ async fn resolve_pr_node_in_context(
     }
 
     if !claimed && matches!(resolution, PrNodeResolution::Merge) {
+        // A resolution that claimed without naming the landing (an observed
+        // merge, a proven-but-unrecorded one) leaves both coordinates to the
+        // landing's own record. The consumed head fills `head_sha` only
+        // alongside the first landing record, so a later retry never rewrites
+        // a head an earlier exact record already named.
         db.execute(
             "UPDATE merge_requests
              SET merged_commit = COALESCE(merged_commit, ?1),
+                 head_sha = CASE WHEN merged_source_commit IS NULL
+                                 THEN COALESCE(?4, head_sha) ELSE head_sha END,
                  merged_source_commit = COALESCE(merged_source_commit, ?2)
              WHERE id = ?3 AND status = 'merged'",
-            params![merged_commit, landed.source, mr_id.as_str()],
+            params![
+                merged_commit,
+                landed.source,
+                mr_id.as_str(),
+                landed.consumed_source
+            ],
         )
         .await
         .map_err(|e| db_error("Failed to record the merged commit", e))?;
@@ -3269,8 +3365,7 @@ mod tests {
             PrNodeResolution::Merge,
             Landed {
                 commit: Some("b77e7657"),
-                source: None,
-                resolved_at: None,
+                ..Landed::default()
             },
             None,
         )
@@ -3320,8 +3415,7 @@ mod tests {
             PrNodeResolution::Merge,
             Landed {
                 commit: Some("b77e7657"),
-                source: None,
-                resolved_at: None,
+                ..Landed::default()
             },
             None,
         )
@@ -3649,12 +3743,16 @@ mod tests {
         let orch = test_orchestrator(db, MockGitClient::new());
         let db = &orch.db.local;
 
-        resolve_pr_node(
+        resolve_pr_node_landed(
             &orch,
             "builder-job",
-            PrNodeResolution::Merge,
             Some(PrResolutionAttribution::operator_ui()),
-            None,
+            Landed {
+                commit: Some("squash-commit"),
+                source: Some("squash-commit"),
+                consumed_source: Some("actual-landed-source"),
+                resolved_at: None,
+            },
         )
         .await
         .unwrap();
@@ -3684,7 +3782,29 @@ mod tests {
             "{:?}",
             execution.jobs
         );
-        assert_eq!(snapshot.head.as_deref(), Some("feedfacecafe0123"));
+        assert_eq!(snapshot.head.as_deref(), Some("actual-landed-source"));
+        assert_eq!(
+            scalar(
+                db,
+                "SELECT head_sha FROM merge_requests WHERE id = ?1",
+                "mr-pr-node"
+            )
+            .await
+            .as_deref(),
+            Some("actual-landed-source"),
+            "the resolution claim records the consumed source, not the stale cache or squash"
+        );
+        assert_eq!(
+            scalar(
+                db,
+                "SELECT merged_source_commit FROM merge_requests WHERE id = ?1",
+                "mr-pr-node"
+            )
+            .await
+            .as_deref(),
+            Some("squash-commit"),
+            "cleanup keeps the commit the landing left the source bookmark on"
+        );
     }
 
     fn lanes_at_resolution() -> Vec<crate::execution::checks_status::NodeCheckStatus> {
@@ -3740,12 +3860,14 @@ mod tests {
                     NodeCheckState::NotApplicable,
                 ),
                 test_status("api", "gate", "write", NodeCheckState::Pending),
+                test_status("new-review", "advisory", "review", NodeCheckState::Pending),
             ]
             .iter()
             .filter_map(LaneAtResolution::from_status)
             .collect(),
         };
-        record_cancelled_wave(&mut snapshot, "wave-1");
+        let planned = std::collections::HashSet::from(["rust-tests".to_string()]);
+        record_cancelled_wave(&mut snapshot, "wave-1", Some(&planned));
 
         let stored = serde_json::to_string(&snapshot).unwrap();
         assert_eq!(LaneSnapshot::parse(&stored), snapshot);

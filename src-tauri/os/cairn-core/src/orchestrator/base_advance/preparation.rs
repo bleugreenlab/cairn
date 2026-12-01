@@ -1569,6 +1569,15 @@ pub(crate) async fn accepted_drop_claims(
     Ok(vec![(head_after, acceptance_claims(db, &id).await?)])
 }
 
+/// [`accepted_anchors`]'s read. It must seek
+/// `idx_branch_advance_acceptances_branch`, whose four equality columns bound
+/// it to one branch's accepted rows.
+const ACCEPTED_ANCHORS_SQL: &str = "SELECT id, head_after FROM branch_advance_acceptances
+      WHERE project_id = ?1 AND store_path = ?2 AND branch = ?3
+        AND status = 'accepted'
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?4";
+
 /// The newest accepted rows' `(id, head_after)`, newest first, at most
 /// [`ACCEPTED_ROWS_READ`]: identities only, never claim text.
 async fn accepted_anchors(
@@ -1587,11 +1596,7 @@ async fn accepted_anchors(
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT id, head_after FROM branch_advance_acceptances
-                      WHERE project_id = ?1 AND store_path = ?2 AND branch = ?3
-                        AND status = 'accepted'
-                      ORDER BY created_at DESC, id DESC
-                      LIMIT ?4",
+                    ACCEPTED_ANCHORS_SQL,
                     params![
                         project.as_str(),
                         store.as_str(),
@@ -1928,15 +1933,45 @@ async fn set_acceptance_status(
     status: &str,
     operation: Option<&str>,
 ) -> Result<(), String> {
-    db.execute(
-        "UPDATE branch_advance_acceptances
-            SET status = ?2, accepted_operation = COALESCE(?3, accepted_operation),
-                settled_at = CASE WHEN ?2 IN ('accepted', 'abandoned') THEN ?4 END
-          WHERE id = ?1 AND status = 'pending' AND (?2 = 'unknown' OR bracket_id IS NULL)",
-        params![id, status, operation, chrono::Utc::now().timestamp()],
-    )
+    let (id, status, operation) = (
+        id.to_string(),
+        status.to_string(),
+        operation.map(str::to_string),
+    );
+    let now = chrono::Utc::now().timestamp();
+    db.write(|conn| {
+        let (id, status, operation) = (id.clone(), status.clone(), operation.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "UPDATE branch_advance_acceptances
+                        SET status = ?2, accepted_operation = COALESCE(?3, accepted_operation),
+                            settled_at = CASE WHEN ?2 IN ('accepted', 'abandoned') THEN ?4 END
+                      WHERE id = ?1 AND status = 'pending' AND (?2 = 'unknown' OR bracket_id IS NULL)
+                      RETURNING project_id, branch, head_after",
+                    params![id.as_str(), status.as_str(), operation.as_deref(), now],
+                )
+                .await?;
+            let changed = match rows.next().await? {
+                Some(row) => Some((row.text(0)?, row.text(1)?, row.text(2)?)),
+                None => None,
+            };
+            let accepted = (status == "accepted").then_some(changed).flatten();
+            drop(rows);
+            // Acceptance and its PR coordinate are one database fact, including
+            // settlement after a crash between the jj install and this write.
+            if let Some((project, branch, head)) = accepted {
+                conn.execute(
+                    "UPDATE merge_requests SET head_sha = ?3, updated_at = ?4
+                      WHERE project_id = ?1 AND source_branch = ?2 AND status = 'open'",
+                    params![project, branch, head, now],
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
     .await
-    .map(|_| ())
     .map_err(|error| format!("settle acceptance {id}: {error}"))
 }
 

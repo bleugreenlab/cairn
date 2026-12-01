@@ -501,26 +501,56 @@ async fn publish_released(
                 Err(error) => Err(error),
             };
             drop(admission);
+            let moves = [
+                (
+                    publication.target_branch.as_str(),
+                    publication.target_before.as_str(),
+                    publication.landing_commit.as_str(),
+                ),
+                (
+                    source,
+                    publication.source_before.as_str(),
+                    publication.landing_commit.as_str(),
+                ),
+            ];
             let advanced = admitted.and_then(|()| {
                 let _install = super::merge_metrics::time(super::merge_metrics::Phase::Install);
                 guard.blocking_phase("install accepted landing", || {
-                    advance_landing_bookmarks(
-                        store,
-                        &[
-                            (
-                                publication.target_branch.as_str(),
-                                publication.target_before.as_str(),
-                                publication.landing_commit.as_str(),
-                            ),
-                            (
-                                source,
-                                publication.source_before.as_str(),
-                                publication.landing_commit.as_str(),
-                            ),
-                        ],
-                    )
+                    advance_landing_bookmarks(store, &moves)
                 })
             });
+            // A failure leaves the intent executing (`recording_pending`), so
+            // landing recovery projects the installed heads again.
+            let projected = match &advanced {
+                Ok(()) => {
+                    let _recording =
+                        super::merge_metrics::time(super::merge_metrics::Phase::Bookkeeping);
+                    match crate::execution::routing::owning_db_for_project(
+                        &orch.db,
+                        &merge_context.project_id,
+                    )
+                    .await
+                    {
+                        Ok(db) => project_landing_heads(
+                            &db,
+                            &merge_context.project_id,
+                            &landed_heads(
+                                &publication.target_branch,
+                                &publication.landing_commit,
+                                source,
+                                &publication.source_before,
+                            ),
+                        )
+                        .await
+                        .err(),
+                        Err(error) => Some(format!(
+                            "the landed heads were not recorded on their pull requests: the \
+                             project's database is unavailable ({error})"
+                        )),
+                    }
+                }
+                Err(_) => None,
+            };
             let repointed = match &advanced {
                 Ok(()) => {
                     let _recording =
@@ -562,10 +592,10 @@ async fn publish_released(
                 None
             };
             Publish::Accepted {
-                unconfirmed: match (readback, recorded, repointed, checkpointed) {
-                    (None, Ok(()), None, None) => None,
-                    (readback, recorded, repointed, checkpointed) => Some(
-                        [readback, recorded.err(), repointed, checkpointed]
+                unconfirmed: match (readback, recorded, projected, repointed, checkpointed) {
+                    (None, Ok(()), None, None, None) => None,
+                    (readback, recorded, projected, repointed, checkpointed) => Some(
+                        [readback, recorded.err(), projected, repointed, checkpointed]
                             .into_iter()
                             .flatten()
                             .collect::<Vec<_>>()
@@ -832,6 +862,48 @@ pub(super) fn advance_landing_bookmarks(
         }
     }
     moved
+}
+
+/// The `(bookmark, head)` the open pull requests of an installed landing
+/// name: the target its landing commit. The source bookmark moves to the
+/// landing too, but the source's pull request, still open until its
+/// resolution records it, consumed `source_before`, and keeps naming it.
+fn landed_heads<'a>(
+    target: &'a str,
+    landing: &'a str,
+    source: &'a str,
+    source_before: &'a str,
+) -> [(&'a str, &'a str); 2] {
+    [(target, landing), (source, source_before)]
+}
+
+/// Point the open pull requests whose head is one of a landing's bookmarks at
+/// the head they name, as `(bookmark, head)`, while the caller still holds the
+/// store lock it installed or read the bookmarks under. A target's head is the
+/// commit its bookmark now holds; a landed source's is the head its pull
+/// request consumed ([`landed_heads`]), not the landing its bookmark was moved
+/// to. Target projection matters most for a stacked landing: the integration
+/// branch a child lands on is the head of its own open pull request. Only open
+/// requests move, so a resolved one keeps the merged source its resolution
+/// recorded. The bookmarks and these rows live in different stores and share
+/// no transaction: a failure leaves the landing installed, and the branch's
+/// next projection (recovery, a take, its next publication) records the head
+/// again.
+pub(super) async fn project_landing_heads(
+    db: &LocalDb,
+    project_id: &str,
+    heads: &[(&str, &str)],
+) -> Result<(), String> {
+    for &(branch, head) in heads {
+        crate::merge_requests::queries::synchronize_accepted_branch_head(
+            db, project_id, branch, head,
+        )
+        .await
+        .map_err(|error| {
+            format!("the open pull requests of `{branch}` were not pointed at {head}: {error}")
+        })?;
+    }
+    Ok(())
 }
 
 /// One merge result as it would land on one prepared coordinate, and what it
@@ -1691,6 +1763,12 @@ pub(super) async fn judge_origin_target(
     if let crate::jj::OriginFastForward::Advanced { from, to } = &judged {
         super::merge_metrics::note_bookmark_writes(&[(target, from.as_str(), to.as_str())]);
     }
+    // A stacked target is the head of its own open pull request.
+    if let Some(head) = judged.settled_head() {
+        project_landing_heads(&db, &merge_context.project_id, &[(target, head)])
+            .await
+            .map_err(refuse)?;
+    }
     drop(guard);
     Ok(OriginTarget {
         origin: observed,
@@ -1920,25 +1998,32 @@ async fn land_if_unchanged(
         )
         .await?;
         let install = super::merge_metrics::time(super::merge_metrics::Phase::Install);
+        let moves = [
+            (
+                merge_context.target_branch.as_str(),
+                prospect.prepared.base_commit.as_str(),
+                commit.as_str(),
+            ),
+            (
+                merge_context.source_branch.as_str(),
+                prospect.prepared.head_after.as_str(),
+                commit.as_str(),
+            ),
+        ];
         guard.blocking_phase("install local landing", || {
-            advance_landing_bookmarks(
-                store,
-                &[
-                    (
-                        merge_context.target_branch.as_str(),
-                        prospect.prepared.base_commit.as_str(),
-                        commit.as_str(),
-                    ),
-                    (
-                        merge_context.source_branch.as_str(),
-                        prospect.prepared.head_after.as_str(),
-                        commit.as_str(),
-                    ),
-                ],
-            )
+            advance_landing_bookmarks(store, &moves)
         })?;
         drop(install);
         let _recording = super::merge_metrics::time(super::merge_metrics::Phase::Bookkeeping);
+        let heads = landed_heads(
+            &merge_context.target_branch,
+            &commit,
+            &merge_context.source_branch,
+            &prospect.prepared.head_after,
+        );
+        if let Err(error) = project_landing_heads(&db, &merge_context.project_id, &heads).await {
+            log::warn!("landing: {error}");
+        }
         if let Err(error) = repoint_landed_children(orch, merge_context, &guard).await {
             log::warn!("landing: {error}");
         }
@@ -2553,21 +2638,25 @@ impl LandingWorld for GatedLanding<'_> {
         };
         if !self.remote() {
             // The durable intent precedes the first live coordinate change.
+            let moves = [
+                (target, approved.target_oid.as_str(), commit.as_str()),
+                (
+                    source,
+                    prospect.prepared.head_after.as_str(),
+                    commit.as_str(),
+                ),
+            ];
             let installed = guard.blocking_phase("install local landing", || {
-                advance_landing_bookmarks(
-                    store,
-                    &[
-                        (target, approved.target_oid.as_str(), commit.as_str()),
-                        (
-                            source,
-                            prospect.prepared.head_after.as_str(),
-                            commit.as_str(),
-                        ),
-                    ],
-                )
+                advance_landing_bookmarks(store, &moves)
             });
             if let Err(error) = installed {
                 return Execution::Refused(error);
+            }
+            let heads = landed_heads(target, &commit, source, &prospect.prepared.head_after);
+            if let Err(error) =
+                project_landing_heads(&db, &self.merge_context.project_id, &heads).await
+            {
+                log::warn!("approval landing: {error}");
             }
             if let Err(error) =
                 repoint_landed_children(self.orch, &self.merge_context, &guard).await
