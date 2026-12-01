@@ -10190,6 +10190,12 @@ pub struct LearnedResourceEstimate {
 /// An older runner ignores `wiredLimitBytes` and keeps the share it always
 /// used.
 ///
+/// Version 182 (cairn/7874) resolves resident default writable grants on the
+/// executor, including its home-relative toolchain directories and temp paths.
+/// The wire shape is unchanged. An older executor adds only its exported caches
+/// to a runner-built terminal or REPL policy, so a newer runner would still see
+/// installs refused when the two machines have different homes.
+///
 /// Version 181 (cairn/7868) carries a node scratch file's private bit.
 /// [`ScratchBlob`] gains `private`, set when others could not read the file
 /// where it was written, and a scratch commit's message names its private
@@ -10200,7 +10206,7 @@ pub struct LearnedResourceEstimate {
 /// so the merged head it answers names nothing private, and a newer executor
 /// switching to that head would widen the private files of the very machine
 /// that wrote them. That is why the number moves.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 181;
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 182;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
