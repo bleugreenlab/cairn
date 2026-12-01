@@ -60,6 +60,7 @@ pub async fn put(
                         oid: store::write_blob(&repo, &file.bytes)?,
                         mode: FILE_MODE,
                         size: file.bytes.len() as u64,
+                        private: false,
                     }),
                     path: ScratchPath(path),
                 });

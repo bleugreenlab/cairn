@@ -57,7 +57,9 @@ impl MergePlan {
 fn same(left: Option<&ScratchBlob>, right: Option<&ScratchBlob>) -> bool {
     match (left, right) {
         (None, None) => true,
-        (Some(left), Some(right)) => left.oid == right.oid && left.mode == right.mode,
+        (Some(left), Some(right)) => {
+            left.oid == right.oid && left.mode == right.mode && left.private == right.private
+        }
         _ => false,
     }
 }
@@ -279,6 +281,7 @@ mod tests {
             oid: oid.repeat(40 / oid.len()),
             mode: 0o100644,
             size,
+            private: false,
         }
     }
 
@@ -355,6 +358,22 @@ mod tests {
         );
         assert!(plan.conflicts.is_empty());
         assert!(!plan.changed);
+    }
+
+    #[test]
+    fn a_file_made_private_with_its_bytes_unchanged_is_a_change() {
+        let head = tree(&[("key.pem", blob("a", 1))]);
+        let private = ScratchBlob {
+            private: true,
+            ..blob("a", 1)
+        };
+        let plan = plan(
+            &head,
+            &[change("key.pem", Some(blob("a", 1)), Some(private.clone()))],
+            "w",
+        );
+        assert!(plan.changed);
+        assert_eq!(plan.result, tree(&[("key.pem", private)]));
     }
 
     #[test]

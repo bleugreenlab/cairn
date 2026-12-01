@@ -338,6 +338,64 @@ async fn concurrent_writers_to_one_path_both_survive_and_the_conflict_is_named()
     }
 }
 
+/// Git keeps no permission bits beyond the executable one, so a file other
+/// users could not read where it was written must not become readable on the
+/// next machine under whatever umask that machine runs with.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_file_stays_private_on_another_machine() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let world = world(None).await;
+    let on_a = world.a.prepare(&world.grant().await).await;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(on_a.tree.join("lab.key"))
+        .unwrap()
+        .write_all(b"secret\n")
+        .unwrap();
+    std::fs::write(on_a.tree.join("unlock.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        on_a.tree.join("unlock.sh"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let report = world.a.finish(on_a).await;
+    assert!(
+        matches!(applied(&report), ScratchWriteBackOutcome::Applied { .. }),
+        "{report:?}"
+    );
+
+    let on_b = world.b.prepare(&world.grant().await).await;
+    assert_eq!(read(&on_b.tree, "lab.key").as_deref(), Some("secret\n"));
+    assert_eq!(mode(on_b.tree.join("lab.key")), 0o600);
+    assert_eq!(mode(on_b.tree.join("unlock.sh")), 0o700);
+    let report = world.b.finish(on_b).await;
+    assert!(
+        report.write_back.is_none(),
+        "restoring the bits is not a change on b: {report:?}"
+    );
+
+    // A chmod alone, the bytes unchanged, travels as well.
+    let on_a = world.a.prepare(&world.grant().await).await;
+    std::fs::set_permissions(
+        on_a.tree.join("lab.key"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let report = world.a.finish(on_a).await;
+    assert!(
+        matches!(applied(&report), ScratchWriteBackOutcome::Applied { .. }),
+        "{report:?}"
+    );
+    let on_b = world.b.prepare(&world.grant().await).await;
+    assert_eq!(mode(on_b.tree.join("lab.key")), 0o644);
+    world.b.finish(on_b).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_back_past_the_ceiling_is_refused_by_name_and_moves_nothing() {
     let world = world(Some("scratch:\n  ceilingMiB: 1\n")).await;

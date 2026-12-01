@@ -50,6 +50,7 @@ pub fn tree(repo: &ScratchRepo, commit: Option<&str>) -> Result<Tree, String> {
                     oid: file.oid,
                     mode: file.mode,
                     size: file.size,
+                    private: file.private,
                 },
             )
         })
@@ -75,10 +76,11 @@ pub fn commit(repo: &ScratchRepo, tree: &Tree) -> Result<String, String> {
             mode: blob.mode,
             oid: blob.oid.clone(),
             size: blob.size,
+            private: blob.private,
         })
         .collect();
     let tree = repo.write_tree(&files)?;
-    repo.commit(&tree)
+    repo.commit(&tree, &files)
 }
 
 /// Derive the ref from the authority, then collect garbage once it exceeds
@@ -142,6 +144,7 @@ mod tests {
                         oid,
                         mode: 0o100644,
                         size: 8,
+                        private: false,
                     }),
                 }],
                 "w",

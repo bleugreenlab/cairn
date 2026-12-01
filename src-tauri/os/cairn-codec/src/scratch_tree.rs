@@ -47,6 +47,24 @@ pub const SCRATCH_COMMIT_ENV: [(&str, &str); 6] = [
 
 const SCRATCH_COMMIT_MESSAGE: &str = "node scratch";
 
+/// The line of a scratch commit's message that names one private path, by
+/// the hex of its bytes (a commit message cannot carry every byte a path can).
+const PRIVATE_LINE: &str = "private ";
+
+/// A symlink's Git mode. A link has no permissions of its own to keep.
+pub const SYMLINK_MODE: u32 = 0o120000;
+
+/// Whether a regular file with these permission bits is private: other users
+/// cannot read it. Its group may, but a group on one machine names nobody in
+/// particular on the next, so a replica restores a private file owner-only,
+/// with its group and other bits cleared. Git records only whether a file is
+/// executable, so this bit travels beside the mode, in the commit message; it
+/// is what keeps a `0600` key from arriving `0644` under the next machine's
+/// umask.
+pub fn is_private(permissions: u32) -> bool {
+    permissions & 0o004 == 0
+}
+
 /// One file of a scratch tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeFile {
@@ -55,6 +73,9 @@ pub struct TreeFile {
     pub mode: u32,
     pub oid: String,
     pub size: u64,
+    /// Whether the file was private ([`is_private`]) where it was recorded.
+    /// Never set on a symlink. A tree alone never carries it; a commit does.
+    pub private: bool,
 }
 
 /// One path that differs between two trees.
@@ -258,8 +279,9 @@ impl ScratchRepo {
                 .is_ok()
     }
 
-    /// Every file of a commit's tree, with its size. `None` is the empty tree.
-    /// Every blob must be present: Git cannot size one it lacks.
+    /// Every file of a commit's tree, with its size and private bit. `None`
+    /// is the empty tree. Every blob must be present: Git cannot size one it
+    /// lacks.
     pub fn files(&self, commit: Option<&str>) -> Result<Vec<TreeFile>, String> {
         self.list(commit, true)
     }
@@ -271,14 +293,42 @@ impl ScratchRepo {
         self.list(commit, false)
     }
 
+    /// Every file of a bare tree, with its size. No file is private: only a
+    /// commit records that.
+    pub fn tree_files(&self, tree: &str) -> Result<Vec<TreeFile>, String> {
+        self.list_tree(tree, true)
+    }
+
     fn list(&self, commit: Option<&str>, sized: bool) -> Result<Vec<TreeFile>, String> {
         let Some(commit) = commit else {
             return Ok(Vec::new());
         };
+        let mut files = self.list_tree(commit, sized)?;
+        let private = self.private_paths(commit)?;
+        if !private.is_empty() {
+            for file in &mut files {
+                file.private = file.mode != SYMLINK_MODE && private.contains(&file.path);
+            }
+        }
+        Ok(files)
+    }
+
+    /// The paths a scratch commit records as private.
+    pub fn private_paths(
+        &self,
+        commit: &str,
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>, String> {
+        if !valid_oid(commit) {
+            return Err(format!("not a commit id: {commit:?}"));
+        }
+        private_paths_of(&self.run(["cat-file", "commit", commit], None)?)
+    }
+
+    fn list_tree(&self, treeish: &str, sized: bool) -> Result<Vec<TreeFile>, String> {
         let listed = if sized {
-            self.run(["ls-tree", "-r", "-l", "-z", "--full-tree", commit], None)?
+            self.run(["ls-tree", "-r", "-l", "-z", "--full-tree", treeish], None)?
         } else {
-            self.run(["ls-tree", "-r", "-z", "--full-tree", commit], None)?
+            self.run(["ls-tree", "-r", "-z", "--full-tree", treeish], None)?
         };
         let fields_per_record = if sized { 4 } else { 3 };
         let mut files = Vec::new();
@@ -306,6 +356,7 @@ impl ScratchRepo {
                 } else {
                     0
                 },
+                private: false,
             });
         }
         Ok(files)
@@ -434,16 +485,17 @@ impl ScratchRepo {
         parse_oid(&self.run(["rev-parse", &format!("{commit}^{{tree}}")], None)?)
     }
 
-    /// The scratch commit of `tree`: parentless, with the fixed identity.
-    pub fn commit(&self, tree: &str) -> Result<String, String> {
+    /// The scratch commit of `tree`, whose files are `files`: parentless,
+    /// with the fixed identity, and a message naming the private ones.
+    pub fn commit(&self, tree: &str, files: &[TreeFile]) -> Result<String, String> {
         let mut command = self.command();
         for (name, value) in SCRATCH_COMMIT_ENV {
             command.env(name, value);
         }
         let commit = self.run_with(
             command,
-            ["commit-tree", tree, "-m", SCRATCH_COMMIT_MESSAGE],
-            None,
+            ["commit-tree", tree, "-F", "-"],
+            Some(&commit_message(files)),
         )?;
         parse_oid(&commit)
     }
@@ -519,6 +571,66 @@ impl ScratchRepo {
     }
 }
 
+/// A scratch commit's message: the fixed subject, then one line per private
+/// path in byte order, so two machines recording the same files and bits write
+/// the same commit. With nothing private it is the subject alone, the message
+/// every scratch commit carried before private bits travelled.
+fn commit_message(files: &[TreeFile]) -> Vec<u8> {
+    let mut private: Vec<&[u8]> = files
+        .iter()
+        .filter(|file| file.private && file.mode != SYMLINK_MODE)
+        .map(|file| file.path.as_slice())
+        .collect();
+    private.sort_unstable();
+    private.dedup();
+    let mut message = format!("{SCRATCH_COMMIT_MESSAGE}\n").into_bytes();
+    if !private.is_empty() {
+        message.push(b'\n');
+    }
+    for path in private {
+        message.extend_from_slice(PRIVATE_LINE.as_bytes());
+        for byte in path {
+            message.extend_from_slice(format!("{byte:02x}").as_bytes());
+        }
+        message.push(b'\n');
+    }
+    message
+}
+
+/// The private paths a raw commit object (`cat-file commit`) names.
+fn private_paths_of(raw: &[u8]) -> Result<std::collections::BTreeSet<Vec<u8>>, String> {
+    let body = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(&[][..], |at| &raw[at + 2..]);
+    let mut private = std::collections::BTreeSet::new();
+    for line in body.split(|byte| *byte == b'\n') {
+        let Some(hex) = line.strip_prefix(PRIVATE_LINE.as_bytes()) else {
+            continue;
+        };
+        let unreadable = || {
+            format!(
+                "unreadable private path {:?} in a scratch commit",
+                String::from_utf8_lossy(hex)
+            )
+        };
+        if hex.len() % 2 != 0 {
+            return Err(unreadable());
+        }
+        let path = hex
+            .chunks(2)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            })
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(unreadable)?;
+        private.insert(path);
+    }
+    Ok(private)
+}
+
 fn finish(args: &[std::ffi::OsString], output: std::process::Output) -> Result<Vec<u8>, String> {
     if output.status.success() {
         return Ok(output.stdout);
@@ -587,30 +699,37 @@ mod tests {
                     mode: 0o100644,
                     oid: data,
                     size: 5,
+                    private: false,
                 },
                 TreeFile {
                     path: b"bin/run".to_vec(),
                     mode: 0o100755,
                     oid: script,
                     size: 10,
+                    private: false,
                 },
                 TreeFile {
                     path: b"latest".to_vec(),
                     mode: 0o120000,
                     oid: link,
                     size: 8,
+                    private: false,
                 },
                 TreeFile {
                     path: b"caf\xe9.bin".to_vec(),
                     mode: 0o100644,
                     oid: hash(repo, b"latin-1 name"),
                     size: 12,
+                    private: false,
                 },
             ];
         }
         let commits: Vec<String> = [&one, &two]
             .iter()
-            .map(|repo| repo.commit(&repo.write_tree(&files).unwrap()).unwrap())
+            .map(|repo| {
+                repo.commit(&repo.write_tree(&files).unwrap(), &files)
+                    .unwrap()
+            })
             .collect();
         assert_eq!(
             commits[0], commits[1],
@@ -670,6 +789,7 @@ mod tests {
                 mode: 0o100644,
                 oid: "e".repeat(40),
                 size: 1,
+                private: false,
             }])
             .unwrap_err();
         assert!(
@@ -693,12 +813,14 @@ mod tests {
                     mode: 0o100644,
                     oid: kept.clone(),
                     size: 4,
+                    private: false,
                 },
                 TreeFile {
                     path: b"dir/edit".to_vec(),
                     mode: 0o100644,
                     oid: old.clone(),
                     size: 3,
+                    private: false,
                 },
             ])
             .unwrap();
@@ -709,18 +831,21 @@ mod tests {
                     mode: 0o100644,
                     oid: kept,
                     size: 4,
+                    private: false,
                 },
                 TreeFile {
                     path: b"dir/edit".to_vec(),
                     mode: 0o100644,
                     oid: new.clone(),
                     size: 3,
+                    private: false,
                 },
                 TreeFile {
                     path: b"added".to_vec(),
                     mode: 0o100755,
                     oid: old.clone(),
                     size: 3,
+                    private: false,
                 },
             ])
             .unwrap();
@@ -743,8 +868,8 @@ mod tests {
         );
         let empty = repo.ensure_empty_tree().unwrap();
         assert_eq!(empty, EMPTY_TREE);
-        let c1 = repo.commit(&first).unwrap();
-        let c2 = repo.commit(&second).unwrap();
+        let c1 = repo.commit(&first, &[]).unwrap();
+        let c2 = repo.commit(&second, &[]).unwrap();
         let skeleton = repo.skeleton_objects(&c2, Some(&c1)).unwrap();
         assert!(skeleton.contains(&c2));
         assert!(skeleton.contains(&second));
@@ -757,5 +882,73 @@ mod tests {
             3,
             "commit, root tree, changed subtree: {skeleton:?}"
         );
+    }
+
+    #[test]
+    fn private_bits_ride_in_the_commit_and_a_tree_without_any_keeps_its_old_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = ScratchRepo::bare(temp.path().join("store.git"));
+        repo.ensure().unwrap();
+        let file = |path: &[u8], mode: u32, private: bool| TreeFile {
+            path: path.to_vec(),
+            mode,
+            oid: hash(&repo, path),
+            size: path.len() as u64,
+            private,
+        };
+        let public = vec![file(b"notes.md", 0o100644, false)];
+        let tree = repo.write_tree(&public).unwrap();
+        // The commit every scratch made before private bits travelled.
+        let mut legacy = repo.command();
+        for (name, value) in SCRATCH_COMMIT_ENV {
+            legacy.env(name, value);
+        }
+        let legacy = parse_oid(
+            &repo
+                .run_with(
+                    legacy,
+                    ["commit-tree", &tree, "-m", SCRATCH_COMMIT_MESSAGE],
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(repo.commit(&tree, &public).unwrap(), legacy);
+
+        let files = vec![
+            file(b"notes.md", 0o100644, false),
+            file(b"keys/lab\n\xff.pem", 0o100644, true),
+            file(b"bin/unlock", 0o100755, true),
+            // A link has no permissions; a stray bit on one is not recorded.
+            file(b"latest", SYMLINK_MODE, true),
+        ];
+        let tree = repo.write_tree(&files).unwrap();
+        let commit = repo.commit(&tree, &files).unwrap();
+        assert_ne!(commit, repo.commit(&tree, &public).unwrap());
+        let mut listed = repo.files(Some(&commit)).unwrap();
+        listed.sort_by(|a, b| a.path.cmp(&b.path));
+        let private: Vec<(&[u8], bool)> = listed
+            .iter()
+            .map(|file| (file.path.as_slice(), file.private))
+            .collect();
+        assert_eq!(
+            private,
+            vec![
+                (b"bin/unlock".as_slice(), true),
+                (b"keys/lab\n\xff.pem".as_slice(), true),
+                (b"latest".as_slice(), false),
+                (b"notes.md".as_slice(), false),
+            ]
+        );
+        assert!(repo
+            .file_ids(Some(&commit))
+            .unwrap()
+            .iter()
+            .any(|file| file.private));
+        assert!(repo
+            .tree_files(&tree)
+            .unwrap()
+            .iter()
+            .all(|file| !file.private));
     }
 }

@@ -10178,7 +10178,18 @@ pub struct LearnedResourceEstimate {
 /// dropped and every fit on that Mac is refused until its executor is updated.
 /// An older runner ignores `wiredLimitBytes` and keeps the share it always
 /// used.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 180;
+///
+/// Version 181 (cairn/7868) carries a node scratch file's private bit.
+/// [`ScratchBlob`] gains `private`, set when others could not read the file
+/// where it was written, and a scratch commit's message names its private
+/// paths, so every machine restores them owner-only instead of `0644` under its
+/// own umask. What a runner gets wrong talking to an older executor: nothing
+/// new; that executor sends no bit, and its private files travel widened as
+/// they always did. An older runner drops the bit when it folds a write-back,
+/// so the merged head it answers names nothing private, and a newer executor
+/// switching to that head would widen the private files of the very machine
+/// that wrote them. That is why the number moves.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 181;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -26939,6 +26950,12 @@ pub struct ScratchBlob {
     /// The Git file mode: `0o100644`, `0o100755`, or `0o120000` (a symlink).
     pub mode: u32,
     pub size: u64,
+    /// Whether the file was private where it was written: a regular file
+    /// others could not read. Git keeps no permission bits beyond the
+    /// executable one, so this rides beside the mode, and every machine
+    /// restores such a file owner-only (`cairn_codec::scratch_tree`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
 }
 
 /// One path a batch changed, relative to the head its machine last synced.
