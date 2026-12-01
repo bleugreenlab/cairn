@@ -2074,11 +2074,9 @@ deployments:
         assert_eq!(deepseek.blocked, None);
         assert_eq!(deepseek.profile.as_deref(), Some("dsv4f-tp2"));
         // Stating no memory, it is predicted at vLLM's default share of each
-        // Spark (its description names vLLM).
-        assert_eq!(
-            deepseek.size_bytes,
-            Some(2 * ((122 * GIB) as f64 * 0.9) as u64)
-        );
+        // Spark (its description names vLLM but no release, so 0.34's whole
+        // device, the safe side).
+        assert_eq!(deepseek.size_bytes, Some(2 * 122 * GIB));
         let model = overview.models.iter().find(|m| m.name == QWEN).unwrap();
         assert!(!model.profiles[0].fit[0].fits);
         assert_eq!(model.profiles[0].fit[0].pool, SPARKS);

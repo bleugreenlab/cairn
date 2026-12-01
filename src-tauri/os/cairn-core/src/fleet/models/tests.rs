@@ -1745,8 +1745,8 @@ mod host {
     }
 
     /// The fixture's profiles state no memory and only their description
-    /// names vLLM, as the bginf-era ones do: the need is vLLM's default share,
-    /// 0.90 of each Spark's 122 GiB, and a request drains only the checks
+    /// names vLLM's pre-0.34 image, as the bginf-era ones do: the need is that
+    /// release's default share, 0.90 of each Spark's 122 GiB, and a request drains only the checks
     /// covering it, never waiting for the Sparks to run nothing.
     #[tokio::test]
     async fn a_predicted_need_drains_only_the_checks_covering_it() {

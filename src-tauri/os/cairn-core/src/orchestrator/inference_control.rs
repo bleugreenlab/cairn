@@ -330,7 +330,9 @@ impl Need {
 /// A deployment's need on each of its machines: its newest measured load when
 /// that covers every machine, else what its profile states, else what
 /// [`predict_need`] (`cairn_inference::fit`) predicts from what the profile
-/// runs (a share of a machine's memory is taken of `total_of` it). Refused,
+/// runs (a share of a machine's memory is taken of `total_of` it, and the
+/// followed engine pins name the vLLM release of an image shown only by its
+/// digest). Refused,
 /// naming what is missing, when the profile gives nothing to predict from:
 /// the one placement may not weigh, so its start is refused, never sent blind.
 pub fn need_of(
@@ -368,7 +370,7 @@ pub fn need_of(
             .values()
             .find(|model| model.name.eq_ignore_ascii_case(&profile.model.name))
     });
-    let predicted = predict_need(profile, model)?;
+    let predicted = predict_need(profile, model, &super::inference_pins::current())?;
     Ok(Need {
         per_machine: machines
             .filter_map(|m| Some((m.to_string(), predicted.bytes_on(total_of(m))?)))
@@ -1564,9 +1566,10 @@ pub(crate) mod tests {
                 start: format!("./start-{id}.sh"),
                 stop: Some(format!("./stop-{id}.sh")),
                 // As adopted from bginf: only the description names the
-                // engine, so the need is vLLM's default share, 0.90 of each
-                // Spark's 122 GiB (109.8 GiB).
-                description: Some("vllm".into()),
+                // engine and its pre-0.34 image, so the need is that vLLM
+                // release's default share, 0.90 of each Spark's 122 GiB
+                // (109.8 GiB).
+                description: Some("vllm (vllm/vllm-openai:v0.32.0)".into()),
             },
             requirements: Requirements {
                 machines,

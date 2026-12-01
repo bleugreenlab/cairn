@@ -40,6 +40,7 @@ use std::sync::OnceLock;
 use cairn_models_types::catalog::Modality;
 use serde::{Deserialize, Serialize};
 
+use crate::engine_pins::EnginePins;
 use crate::hf::{AuxiliaryFile, WeightFormat, WeightSource};
 use crate::machine::MachineName;
 use crate::model::Model;
@@ -733,9 +734,105 @@ fn container_engine(template: &Template, command: Vec<String>, k: u32, mount_to:
     })
 }
 
-/// The share of a device's memory vLLM pre-allocates when the profile sets no
-/// `--gpu-memory-utilization`.
-pub const VLLM_DEFAULT_SHARE: f64 = 0.90;
+/// The share of a device's memory vLLM before 0.34 pre-allocates when the
+/// profile sets no `--gpu-memory-utilization`.
+pub const VLLM_SHARE_BEFORE_EXTENSIBLE_KV: f64 = 0.90;
+/// vLLM 0.34 and later's default share with its extensible KV cache, which
+/// it turns on by default on CUDA and ROCm and sizes from measured memory:
+/// the whole device.
+pub const VLLM_SHARE_EXTENSIBLE_KV: f64 = 1.0;
+/// vLLM 0.34 and later's default share with the extensible KV cache turned
+/// off (`--no-enable-extensible-kv-cache`).
+pub const VLLM_SHARE_FIXED_KV: f64 = 0.92;
+/// The first vLLM release (major, minor) whose default share is decided by
+/// its extensible KV cache.
+const VLLM_EXTENSIBLE_KV_SINCE: (u32, u32) = (0, 34);
+
+/// A vLLM release's major and minor from its version (`0.34.0`,
+/// `0.33.0-rocm100`, `0.34.0rc1`).
+fn vllm_release(version: &str) -> Option<(u32, u32)> {
+    let (major, rest) = version.split_once('.')?;
+    let minor = &rest[..rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len())];
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The vLLM release an image tag names: vLLM's own `v<version>` tags. NGC's
+/// (`26.05.post1-py3`) number NVIDIA's releases, not vLLM's, so name none.
+fn tagged_vllm_release(tag: &str) -> Option<(u32, u32)> {
+    vllm_release(tag.strip_prefix('v')?)
+}
+
+/// An image reference's tag, if it carries one.
+fn image_tag(image: &str) -> Option<&str> {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    let (_, tag) = name.rsplit_once(':')?;
+    (!tag.contains('/')).then_some(tag)
+}
+
+/// The vLLM release a profile runs, as far as it shows: a container image's
+/// own tag, else the tag of the engine pin whose image it is; a native
+/// engine's artifact version; a vLLM image named by tag in a command's start
+/// line or description.
+fn vllm_release_of(
+    profile: &InferenceProfile,
+    words: &[&str],
+    description: Option<&str>,
+    pins: &EnginePins,
+) -> Option<(u32, u32)> {
+    match &profile.engine {
+        Engine::Container(container) => image_tag(&container.image)
+            .and_then(tagged_vllm_release)
+            .or_else(|| {
+                pins.templates()
+                    .iter()
+                    .filter(|template| template.server == Server::Vllm)
+                    .filter(|template| template.image.as_deref() == Some(&container.image))
+                    .find_map(|template| pins.pin(&template.id)?.tag.as_deref())
+                    .and_then(tagged_vllm_release)
+            }),
+        Engine::Native(native) => {
+            let version = &native.artifact.version;
+            vllm_release(version.strip_prefix('v').unwrap_or(version))
+        }
+        Engine::Command { .. } => words
+            .iter()
+            .copied()
+            .chain(description.into_iter().flat_map(words_of))
+            .filter(|word| word.to_ascii_lowercase().contains("vllm"))
+            .find_map(|word| image_tag(word).and_then(tagged_vllm_release)),
+    }
+}
+
+/// The share vLLM pre-allocates when the profile sets none, and whose default
+/// it is. An unknown release is taken to be 0.34 or later: its whole-device
+/// default over-predicts an older one's, the safe side for placement.
+fn vllm_default_share(release: Option<(u32, u32)>, words: &[&str]) -> (f64, String) {
+    let fixed_kv = words.contains(&"--no-enable-extensible-kv-cache");
+    match release {
+        Some((major, minor)) if (major, minor) < VLLM_EXTENSIBLE_KV_SINCE => (
+            VLLM_SHARE_BEFORE_EXTENSIBLE_KV,
+            format!("vLLM {major}.{minor}'s default"),
+        ),
+        Some((major, minor)) if fixed_kv => (
+            VLLM_SHARE_FIXED_KV,
+            format!("vLLM {major}.{minor}'s default with its extensible KV cache turned off (`--no-enable-extensible-kv-cache`)"),
+        ),
+        Some((major, minor)) => (
+            VLLM_SHARE_EXTENSIBLE_KV,
+            format!("vLLM {major}.{minor}'s default with its extensible KV cache"),
+        ),
+        None if fixed_kv => (
+            VLLM_SHARE_FIXED_KV,
+            "the default of vLLM 0.34 and later (the only releases taking `--no-enable-extensible-kv-cache`) with its extensible KV cache turned off".into(),
+        ),
+        None => (
+            VLLM_SHARE_EXTENSIBLE_KV,
+            "the default of vLLM 0.34 and later, assumed because the profile does not show which vLLM release it runs (before 0.34 the default was 0.90)".into(),
+        ),
+    }
+}
 
 /// A memory need predicted, per machine, for a profile that states none, from
 /// what it runs. Placement reserves a stated need or a measured load in
@@ -749,8 +846,8 @@ pub enum PredictedNeed {
         engine: &'static str,
         flag: &'static str,
         fraction: f64,
-        /// The engine's default, the profile setting no share of its own.
-        defaulted: bool,
+        /// Whose default the share is, when the profile sets none of its own.
+        defaulted: Option<String>,
     },
     /// Each machine's split of the weights times [`WEIGHT_OVERHEAD`], the KV
     /// cache its context takes where the model's geometry is known, and
@@ -784,15 +881,15 @@ impl PredictedNeed {
                 engine,
                 flag,
                 fraction,
-                defaulted: true,
+                defaulted: Some(whose),
             } => format!(
-                "{engine} pre-allocates {fraction:.2} of each machine's memory, its default (the profile sets no `{flag}`)"
+                "{engine} pre-allocates {fraction:.2} of each machine's memory, {whose} (the profile sets no `{flag}`)"
             ),
             Self::Share {
                 engine,
                 flag,
                 fraction,
-                defaulted: false,
+                defaulted: None,
             } => format!(
                 "{engine} pre-allocates {fraction:.2} of each machine's memory (`{flag} {fraction}`)"
             ),
@@ -949,8 +1046,11 @@ fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64
 /// a profile that states no memory. `model` is its model's record, whose facts
 /// size the weights when the profile lists no sizes and give the KV geometry.
 ///
-/// vLLM pre-allocates `--gpu-memory-utilization` (0.90 by default) of each
-/// machine's memory whatever the weights, and SGLang its
+/// vLLM pre-allocates `--gpu-memory-utilization` of each machine's memory
+/// whatever the weights. Its default depends on the release the profile runs
+/// (`pins` name the release of an image the profile shows only by digest):
+/// 0.90 before 0.34; from 0.34, 1.0 with the extensible KV cache and 0.92
+/// with it turned off; an unknown release is taken as 0.34 or later. SGLang its
 /// `--mem-fraction-static` when set. Otherwise, llama.cpp and anything
 /// unrecognised take their weights split across the machines times
 /// [`WEIGHT_OVERHEAD`], plus [`RESERVE_BYTES`]; llama.cpp adds the KV cache for
@@ -965,6 +1065,7 @@ fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64
 pub fn predict_need(
     profile: &InferenceProfile,
     model: Option<&Model>,
+    pins: &EnginePins,
 ) -> Result<PredictedNeed, String> {
     let (words, description) = engine_words(profile);
     let runs = match profile.engine.server() {
@@ -978,12 +1079,19 @@ pub fn predict_need(
     let share = |names: &[&str]| flag::<f64>(&words, names).filter(|f| *f > 0.0 && *f <= 1.0);
     match runs {
         Runs::Vllm => {
-            let stated = share(&["--gpu-memory-utilization"]);
+            let (fraction, defaulted) = match share(&["--gpu-memory-utilization"]) {
+                Some(stated) => (stated, None),
+                None => {
+                    let release = vllm_release_of(profile, &words, description, pins);
+                    let (fraction, whose) = vllm_default_share(release, &words);
+                    (fraction, Some(whose))
+                }
+            };
             return Ok(PredictedNeed::Share {
                 engine: "vLLM",
                 flag: "--gpu-memory-utilization",
-                fraction: stated.unwrap_or(VLLM_DEFAULT_SHARE),
-                defaulted: stated.is_none(),
+                fraction,
+                defaulted,
             });
         }
         Runs::Sglang => {
@@ -992,7 +1100,7 @@ pub fn predict_need(
                     engine: "SGLang",
                     flag: "--mem-fraction-static",
                     fraction,
-                    defaulted: false,
+                    defaulted: None,
                 });
             }
         }
@@ -1220,9 +1328,13 @@ mod tests {
         };
         assert!(system.0 < 16 * GIB, "{} bytes", system.0);
         assert_eq!(
-            predict_need(&unstated(profile.clone()), Some(&model))
-                .unwrap()
-                .bytes_on(Some(256 * GIB)),
+            predict_need(
+                &unstated(profile.clone()),
+                Some(&model),
+                EnginePins::embedded()
+            )
+            .unwrap()
+            .bytes_on(Some(256 * GIB)),
             Some(system.0),
             "the need placement predicts is the one generation states"
         );
@@ -1299,6 +1411,7 @@ mod tests {
                 .unwrap(),
             ),
             Some(&model),
+            EnginePins::embedded(),
         )
         .unwrap()
         else {
@@ -1681,7 +1794,12 @@ mod tests {
             Some(MemoryPerMachine::Unified { system }) => system.0,
             ref other => panic!("{other:?}"),
         };
-        let need = predict_need(&unstated(profile), Some(&model)).unwrap();
+        let need = predict_need(
+            &unstated(profile.clone()),
+            Some(&model),
+            EnginePins::embedded(),
+        )
+        .unwrap();
         let PredictedNeed::Share {
             engine,
             flag,
@@ -1692,8 +1810,8 @@ mod tests {
             panic!("{need:?}");
         };
         assert_eq!(
-            (*engine, *flag, *defaulted),
-            ("vLLM", "--gpu-memory-utilization", false)
+            (*engine, *flag, defaulted),
+            ("vLLM", "--gpu-memory-utilization", &None)
         );
         assert_eq!(
             format!("{fraction:.2}"),
@@ -1705,6 +1823,58 @@ mod tests {
             "the same share generation states"
         );
         assert_eq!(need.bytes_on(None), None, "a share of nothing reported");
+
+        // Without the flag, vLLM's default is its release's: read from the
+        // image's tag, else the tag of the pin whose image it is.
+        let mut file = crate::engine_pins::EnginePinFile::from(EnginePins::embedded().clone());
+        let pinned = format!("docker.io/vllm/vllm-openai@sha256:{}", "a".repeat(64));
+        let openai = file.engines.get_mut("vllm-openai").unwrap();
+        openai.image = Some(pinned.clone());
+        openai.tag = Some("v0.32.0".into());
+        let pins = EnginePins::try_from(file).unwrap();
+        let defaulted = |image: &str, extra: &[&str]| {
+            let mut profile = unstated(profile.clone());
+            let Engine::Container(container) = &mut profile.engine else {
+                panic!("a container");
+            };
+            container.image = image.into();
+            container.entrypoint = Some(Vec::new());
+            container.args = ["vllm", "serve", "{model}"]
+                .iter()
+                .chain(extra)
+                .map(|word| word.to_string())
+                .collect();
+            let need = predict_need(&profile, Some(&model), &pins).unwrap();
+            let PredictedNeed::Share {
+                fraction,
+                defaulted: Some(_),
+                ..
+            } = need
+            else {
+                panic!("{need:?}");
+            };
+            (fraction, need.describe())
+        };
+        let (fraction, why) = defaulted("docker.io/vllm/vllm-openai:v0.34.0", &[]);
+        assert_eq!(fraction, 1.0, "{why}");
+        assert!(why.contains("vLLM 0.34's default"), "{why}");
+        let (fraction, why) = defaulted(
+            &format!(
+                "docker.io/vllm/vllm-openai:v0.34.1@sha256:{}",
+                "b".repeat(64)
+            ),
+            &["--no-enable-extensible-kv-cache"],
+        );
+        assert_eq!(fraction, 0.92, "{why}");
+        assert_eq!(defaulted(&pinned, &[]).0, 0.90, "v0.32.0, by its pin");
+        assert_eq!(
+            defaulted("docker.io/vllm/vllm-openai-rocm:v0.33.0-rocm100", &[]).0,
+            0.90
+        );
+        // NGC's `26.05.post1-py3` is NVIDIA's release, not vLLM's.
+        let (fraction, why) = defaulted(template("vllm-ngc").image.as_deref().unwrap(), &[]);
+        assert_eq!(fraction, 1.0, "{why}");
+        assert!(why.contains("does not show which vLLM release"), "{why}");
     }
 
     #[test]
@@ -1730,7 +1900,7 @@ mod tests {
             weight_bytes,
             kv: Some((tokens, kv_bytes)),
             ..
-        } = predict_need(&unstated(profile), Some(&model)).unwrap()
+        } = predict_need(&unstated(profile), Some(&model), EnginePins::embedded()).unwrap()
         else {
             panic!("a llama.cpp profile is sized");
         };
@@ -1767,7 +1937,7 @@ mod tests {
             weights_from,
             kv: Some((tokens, kv_bytes)),
             ..
-        } = predict_need(&profile, Some(&model)).unwrap()
+        } = predict_need(&profile, Some(&model), EnginePins::embedded()).unwrap()
         else {
             panic!("sized from its parameters");
         };
@@ -1789,6 +1959,7 @@ mod tests {
                 ..wrapped
             },
             Some(&model),
+            EnginePins::embedded(),
         )
         .unwrap() else {
             panic!("sized");
@@ -1797,30 +1968,39 @@ mod tests {
     }
 
     /// `qwen36-fast` and `dsv4f-tp2` as adopted: a script whose engine only
-    /// the description names, so vLLM's default share is the need.
+    /// the description names, so vLLM's default share is the need, and with
+    /// its release unknown (NGC's tag numbers NVIDIA's), 0.34's whole device.
     #[test]
     fn an_opaque_script_described_as_vllm_needs_vllm_s_default_share() {
+        let pins = EnginePins::embedded();
+        let default_of =
+            |profile: &InferenceProfile| match predict_need(profile, None, pins).unwrap() {
+                PredictedNeed::Share {
+                    engine: "vLLM",
+                    flag: "--gpu-memory-utilization",
+                    fraction,
+                    defaulted: Some(_),
+                } => fraction,
+                other => panic!("{other:?}"),
+            };
         let profile = command(
             "cd /home/dev && ./serve-qwen36.sh",
             Some("vllm (nvcr.io/nvidia/vllm:26.05.post1-py3, marlin moe, 128k ctx, util 0.45)"),
         );
-        let predicted = predict_need(&profile, None).unwrap();
-        assert_eq!(
-            predicted,
-            PredictedNeed::Share {
-                engine: "vLLM",
-                flag: "--gpu-memory-utilization",
-                fraction: VLLM_DEFAULT_SHARE,
-                defaulted: true,
-            }
+        assert_eq!(default_of(&profile), VLLM_SHARE_EXTENSIBLE_KV);
+        // A start line naming vLLM's image by its release tag.
+        let tagged = command(
+            "podman run -d docker.io/vllm/vllm-openai:v0.32.0 --model x",
+            None,
         );
+        assert_eq!(default_of(&tagged), VLLM_SHARE_BEFORE_EXTENSIBLE_KV);
 
         let sglang = command(
             "python -m sglang.launch_server --mem-fraction-static=0.7",
             None,
         );
         assert_eq!(
-            predict_need(&sglang, None)
+            predict_need(&sglang, None, pins)
                 .unwrap()
                 .bytes_on(Some(100 * GIB)),
             Some(70 * GIB)
@@ -1829,8 +2009,11 @@ mod tests {
 
     #[test]
     fn a_profile_showing_neither_a_share_nor_a_weight_size_is_refused_naming_why() {
-        predict_need(&command("./start.sh", None), None).unwrap_err();
+        let pins = EnginePins::embedded();
+        predict_need(&command("./start.sh", None), None, pins).unwrap_err();
         // A model with no parameter count sizes nothing either.
-        assert!(predict_need(&command("./start.sh", None), Some(&Model::named("m"))).is_err());
+        assert!(
+            predict_need(&command("./start.sh", None), Some(&Model::named("m")), pins).is_err()
+        );
     }
 }
