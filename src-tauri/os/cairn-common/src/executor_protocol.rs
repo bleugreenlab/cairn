@@ -7279,6 +7279,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/7930 does not move the number. An executor answers a warm managed-
+/// object preparation from the closures it already proved in this process,
+/// keeps its in-flight cache leases in memory only, and records pack last use
+/// at a coarser grain. All of it is the executor's own cache bookkeeping on its
+/// own disk; the fetch, catalog and delta frames and every field in them are
+/// unchanged, so a runner talking to an older executor gets nothing wrong.
+///
 /// cairn/7876 stage 3 does not move the number. Scratch holder affinity is
 /// a runner-only ranking preference inside the skipped ScratchSyncEstimate.
 /// No serialized field changes; older executors receive the same offers and
