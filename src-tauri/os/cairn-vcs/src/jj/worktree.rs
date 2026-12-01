@@ -266,6 +266,19 @@ impl ObjectReader {
             .transpose()
     }
 
+    /// The entry names at the root of a full immutable commit's tree, in tree
+    /// order. Non-recursive. An invalid commit or unreadable tree is an error.
+    pub fn root_entry_names(&self, commit: &str) -> Result<Vec<String>, String> {
+        let tree = self.commit_tree(commit)?;
+        tree.iter()
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.filename().to_string())
+                    .map_err(|error| format!("decode root tree of {commit}: {error}"))
+            })
+            .collect()
+    }
+
     fn commit_tree(&self, commit: &str) -> Result<gix::Tree<'_>, String> {
         let id = gix::ObjectId::from_hex(commit.as_bytes())
             .map_err(|error| format!("invalid full commit ID {commit:?}: {error}"))?;

@@ -4210,6 +4210,222 @@ async fn three_successive_publications_each_reach_the_backing_branch_ref() {
     }
 }
 
+/// A store with one agent branch bookmarked at `main`, ready to publish onto.
+fn publication_fixture(branch: &str) -> Option<(TempDir, TempDir, JjEnv, PathBuf, String)> {
+    let bin = jj_bin()?;
+    let home = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    init_project(proj.path());
+    let jj = JjEnv::resolve(&bin, home.path());
+    let store = home.path().join("jj-stores").join("proj");
+    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    let base = bookmark_commit(&jj, &store, "main").unwrap();
+    create_bookmark_at(&jj, &store, branch, &base).unwrap();
+    Some((home, proj, jj, store, base))
+}
+
+async fn publish_round(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    expected: &str,
+    round: usize,
+) -> PublishedLogicalHead {
+    publish_logical_head_exported(
+        jj,
+        store,
+        branch,
+        expected,
+        ProposedPublication::Mutations(vec![crate::LogicalTreeMutation {
+            path: format!("round-{round}.rs"),
+            content: Some(format!("round {round}\n").into_bytes()),
+        }]),
+        None,
+        crate::PublicationMode::Child {
+            description: format!("round {round}"),
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("round {round} publication: {error}"))
+}
+
+/// A publication runs both legs in process: no `jj log` re-read of the bookmark
+/// it just wrote, no `git ls-tree` for the scaffolding check, and no `git
+/// rev-parse` to verify the ref, whether the checkout keeps its refs loose or
+/// packed. Each of those is a subprocess spawned under the store lock.
+async fn publications_spawn_nothing(pack_refs: bool) {
+    let branch = "agent/no-spawn";
+    let Some((_home, proj, jj, store, base)) = publication_fixture(branch) else {
+        eprintln!("skipping publications_spawn_nothing: jj not resolvable");
+        return;
+    };
+    if pack_refs {
+        git(proj.path(), &["pack-refs", "--all"]);
+    }
+    let mut expected = base;
+    for round in 1..=3 {
+        let before = jj.ledger().spawns;
+        let published = publish_round(&jj, &store, branch, &expected, round).await;
+        published
+            .export
+            .unwrap_or_else(|error| panic!("round {round} export: {error}"));
+        assert_eq!(
+            jj.ledger().spawns - before,
+            0,
+            "round {round}: a publication spawned a subprocess under the store lock"
+        );
+        assert_eq!(
+            git_stdout(proj.path(), &["rev-parse", &format!("refs/heads/{branch}")]),
+            published.landed.head,
+            "round {round}: the branch ref carries the published commit"
+        );
+        expected = published.landed.head;
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_publication_spawns_no_subprocess_on_loose_refs() {
+    publications_spawn_nothing(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_publication_spawns_no_subprocess_on_packed_refs() {
+    publications_spawn_nothing(true).await;
+}
+
+/// The export leg reuses the landing's repository only while the landing is the
+/// store's only operation head. A writer that commits an operation between the
+/// legs (one outside the store lock, like a verification export) sends the
+/// export through a fresh read of the store, which still lands the ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(jj)]
+async fn a_writer_between_the_legs_takes_the_full_export_path() {
+    let branch = "agent/interleaved";
+    let Some((home, proj, jj, store, base)) = publication_fixture(branch) else {
+        eprintln!("skipping interleaved publication test: jj not resolvable");
+        return;
+    };
+    let pause = super::testing::pause_publication_after_landing(&store);
+    let publication = tokio::spawn({
+        let (jj, store, base) = (jj.clone(), store.clone(), base.clone());
+        async move { publish_round(&jj, &store, branch, &base, 1).await }
+    });
+    assert!(
+        in_place_blocking(|| pause.wait_until_paused(std::time::Duration::from_secs(30))),
+        "the publication reached the pause between its legs"
+    );
+    // A separate environment, so the writer's own spawns stay off the
+    // publication's ledger.
+    let writer = JjEnv::resolve(&jj_bin().unwrap(), home.path());
+    create_bookmark_at(&writer, &store, "side", &base).unwrap();
+    let before = jj.ledger().spawns;
+    pause.release();
+    let published = publication.await.unwrap();
+
+    published
+        .export
+        .expect("the export lands after an interleaved writer");
+    assert!(
+        jj.ledger().spawns > before,
+        "the export re-read the store instead of exporting from a superseded operation"
+    );
+    assert_eq!(
+        git_stdout(proj.path(), &["rev-parse", &format!("refs/heads/{branch}")]),
+        published.landed.head
+    );
+    assert_eq!(
+        bookmark_commit(&jj, &store, "side").as_deref(),
+        Some(base.as_str()),
+        "the interleaved writer's operation survived the export"
+    );
+    assert!(
+        matches!(
+            crate::settled_operation(&store),
+            Ok(crate::SettledOperation::Single(_))
+        ),
+        "one operation head"
+    );
+}
+
+/// The in-process scaffolding check lists exactly what `git ls-tree` lists, and
+/// an unknown commit is an error rather than a clean tree.
+#[test]
+fn the_in_process_scaffolding_check_matches_git_ls_tree() {
+    let repo = TempDir::new().unwrap();
+    init_project(repo.path());
+    for sidecar in [".jjconflict-base-0", ".jjconflict-side-0", "docs"] {
+        std::fs::create_dir_all(repo.path().join(sidecar)).unwrap();
+        std::fs::write(repo.path().join(sidecar).join("shared.rs"), "side\n").unwrap();
+    }
+    std::fs::write(repo.path().join("JJ-CONFLICT-README"), "conflict\n").unwrap();
+    std::fs::write(repo.path().join("docs/JJ-CONFLICT-README"), "lookalike\n").unwrap();
+    std::fs::write(repo.path().join("shared.rs"), "clean\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "-m", "scaffolding"]);
+    let commit = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+
+    let in_process = super::export::root_conflict_scaffolding(None, repo.path(), &commit).unwrap();
+    let listed = cairn_common::conflict_scaffolding::conflict_scaffolding_in_root_listing(
+        &git_stdout(repo.path(), &["ls-tree", "--name-only", &commit]),
+    );
+    assert_eq!(in_process, listed);
+    assert_eq!(
+        in_process,
+        [
+            ".jjconflict-base-0",
+            ".jjconflict-side-0",
+            "JJ-CONFLICT-README"
+        ]
+    );
+    assert!(
+        super::export::root_conflict_scaffolding(None, repo.path(), &"0".repeat(40)).is_err(),
+        "an unreadable tree is an error, never an empty list"
+    );
+}
+
+/// The lock-held span of a publication (land + export) and the subprocesses it
+/// spawns, over 20 publications. Not a pass/fail test: run it with
+/// `--ignored publication_hold_profile --nocapture` to compare hold times.
+#[tokio::test]
+#[serial_test::serial(jj)]
+#[ignore = "profile; run explicitly with --ignored --nocapture"]
+async fn publication_hold_profile() {
+    let branch = "agent/hold-profile";
+    let Some((_home, _proj, jj, store, base)) = publication_fixture(branch) else {
+        eprintln!("skipping publication_hold_profile: jj not resolvable");
+        return;
+    };
+    let rounds = 20;
+    let (mut land, mut export, mut total, mut spawns) = (vec![], vec![], vec![], vec![]);
+    let mut expected = base;
+    for round in 1..=rounds {
+        let before = jj.ledger().spawns;
+        let published = publish_round(&jj, &store, branch, &expected, round).await;
+        published.export.expect("export");
+        spawns.push(jj.ledger().spawns - before);
+        land.push(published.timings.land);
+        export.push(published.timings.export);
+        total.push(published.timings.land + published.timings.export);
+        expected = published.landed.head;
+    }
+    let quantiles = |samples: &mut Vec<Duration>| {
+        samples.sort();
+        let at = |q: f64| samples[((samples.len() - 1) as f64 * q).round() as usize];
+        format!("median {:>8.2?}  p90 {:>8.2?}", at(0.5), at(0.9))
+    };
+    println!("publication_hold_profile ({rounds} publications)");
+    println!("  land          {}", quantiles(&mut land));
+    println!("  export        {}", quantiles(&mut export));
+    println!("  land+export   {}", quantiles(&mut total));
+    println!(
+        "  spawns/publication  {:?} (mean {:.2})",
+        spawns,
+        spawns.iter().sum::<u64>() as f64 / rounds as f64
+    );
+}
+
 /// Aborting a publication's caller between the two legs stops neither: the
 /// abort cannot take effect inside the poll that runs them, so the caller is
 /// still running, and the export still lands, after the abort. The store ends

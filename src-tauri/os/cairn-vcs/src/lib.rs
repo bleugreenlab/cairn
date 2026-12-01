@@ -162,18 +162,15 @@ pub fn publish_logical_mutations(
     identity: Option<PublicationIdentity>,
     mode: PublicationMode,
 ) -> Result<LogicalHeadPublication, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("start logical-tree publication runtime: {error}"))?
-        .block_on(publish_logical_head_inner(
-            repository_path,
-            bookmark,
-            expected_head,
-            ProposedTree::Mutations(mutations),
-            identity,
-            mode,
-        ))
+    land_logical_head(
+        repository_path,
+        bookmark,
+        expected_head,
+        ProposedTree::Mutations(mutations),
+        identity,
+        mode,
+    )
+    .map(|landed| landed.publication)
 }
 
 /// Revert one reachable, single-parent commit onto the current logical head.
@@ -191,21 +188,18 @@ pub fn publish_logical_revert(
     identity: Option<PublicationIdentity>,
     description: String,
 ) -> Result<LogicalHeadPublication, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("start logical-revert publication runtime: {error}"))?
-        .block_on(publish_logical_head_inner(
-            repository_path,
-            bookmark,
-            expected_head,
-            ProposedTree::Revert(commit.to_string()),
-            identity,
-            PublicationMode::Child { description },
-        ))
+    land_logical_head(
+        repository_path,
+        bookmark,
+        expected_head,
+        ProposedTree::Revert(commit.to_string()),
+        identity,
+        PublicationMode::Child { description },
+    )
+    .map(|landed| landed.publication)
 }
 
-enum ProposedTree {
+pub(crate) enum ProposedTree {
     DeltaCommit { commit: String, key: Option<String> },
     Mutations(Vec<LogicalTreeMutation>),
     Revert(String),
@@ -253,6 +247,39 @@ pub fn publish_logical_head_recorded(
     mode: PublicationMode,
     key: Option<&str>,
 ) -> Result<LogicalHeadPublication, String> {
+    land_logical_head(
+        repository_path,
+        bookmark,
+        expected_head,
+        ProposedTree::DeltaCommit {
+            commit: delta_commit.to_string(),
+            key: key.map(str::to_string),
+        },
+        identity,
+        mode,
+    )
+    .map(|landed| landed.publication)
+}
+
+/// A landed publication and the repository at the operation that landed it.
+///
+/// The repository is what lets the export leg skip reloading the store: while
+/// that operation is still the store's only head, a reload would produce this
+/// same view.
+pub(crate) struct LandedPublication {
+    pub(crate) publication: LogicalHeadPublication,
+    pub(crate) repo: Arc<ReadonlyRepo>,
+}
+
+/// The one entry every logical-head publication lands through.
+pub(crate) fn land_logical_head(
+    repository_path: &Path,
+    bookmark: &str,
+    expected_head: &str,
+    proposed_tree: ProposedTree,
+    identity: Option<PublicationIdentity>,
+    mode: PublicationMode,
+) -> Result<LandedPublication, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -261,10 +288,7 @@ pub fn publish_logical_head_recorded(
             repository_path,
             bookmark,
             expected_head,
-            ProposedTree::DeltaCommit {
-                commit: delta_commit.to_string(),
-                key: key.map(str::to_string),
-            },
+            proposed_tree,
             identity,
             mode,
         ))
@@ -373,7 +397,7 @@ async fn publish_logical_head_inner(
     proposed_tree: ProposedTree,
     identity: Option<PublicationIdentity>,
     mode: PublicationMode,
-) -> Result<LogicalHeadPublication, String> {
+) -> Result<LandedPublication, String> {
     let key = match &proposed_tree {
         ProposedTree::DeltaCommit { key, .. } => key.clone(),
         _ => None,
@@ -636,14 +660,18 @@ async fn publish_logical_head_inner(
     if let Some(key) = key {
         tx.set_attribute(PUBLICATION_KEY_ATTRIBUTE.to_string(), key);
     }
-    tx.commit(format!("publish logical head `{bookmark}`"))
+    let repo = tx
+        .commit(format!("publish logical head `{bookmark}`"))
         .await
         .map_err(|error| format!("commit logical-head publication transaction: {error}"))?;
-    Ok(LogicalHeadPublication {
-        head: published.id().hex(),
-        change_id: published.change_id().to_string(),
-        amend_note,
-        affected_paths,
+    Ok(LandedPublication {
+        publication: LogicalHeadPublication {
+            head: published.id().hex(),
+            change_id: published.change_id().to_string(),
+            amend_note,
+            affected_paths,
+        },
+        repo,
     })
 }
 

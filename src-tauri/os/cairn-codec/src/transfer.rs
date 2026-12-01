@@ -238,18 +238,13 @@ pub fn build_reachable_pack(
             args.push(have);
         }
     }
+    // Each line stays "<oid> [path]": pack-objects pairs delta candidates by
+    // path, and without the names its delta search finds little.
     let listed = git(repository, &args, None, &[])?;
-    let mut object_ids = String::new();
-    for line in listed.lines() {
-        if let Some(oid) = line.split_whitespace().next() {
-            object_ids.push_str(oid);
-            object_ids.push('\n');
-        }
-    }
-    if object_ids.is_empty() {
+    if listed.trim().is_empty() {
         return Ok(None);
     }
-    build_pack_from_oids(repository, &object_ids).map(Some)
+    build_pack_from_oids(repository, &listed).map(Some)
 }
 
 /// Build a complete, non-thin pack of exactly `object_ids`, which must all be
@@ -808,7 +803,8 @@ fn pack_batch(
 /// `git pack-objects` of exactly `batch`, in a scratch directory the returned
 /// guard removes. Without `--thin` Git never writes a delta whose base is
 /// outside the pack; a reused delta whose base belongs to another batch is
-/// written whole. Validation against an empty object database proves it.
+/// searched again within the batch or written whole. Validation against an
+/// empty object database proves it.
 fn build_candidate_pack(
     repository: &Path,
     batch: &[ListedObject],
@@ -829,7 +825,13 @@ fn build_candidate_pack(
     let base_arg = base.to_string_lossy().into_owned();
     let checksum = git(
         repository,
-        &["pack-objects", "--quiet", "--window=0", &base_arg],
+        &[
+            "pack-objects",
+            "--quiet",
+            TRANSPORT_DELTA_WINDOW,
+            TRANSPORT_DELTA_DEPTH,
+            &base_arg,
+        ],
         Some(input.as_bytes()),
         &[],
     )
@@ -1132,15 +1134,28 @@ fn canonical_object_sizes(
     Ok(result)
 }
 
+/// Delta search for transport packs. Git reuses a stored delta whose base is
+/// in the pack and searches this window for the rest; a store filled from
+/// undeltified packs has few deltas to reuse, and without a search every
+/// object in it would travel whole. Passed explicitly so a repository's
+/// `pack.window`/`pack.depth` cannot change what crosses the wire.
+const TRANSPORT_DELTA_WINDOW: &str = "--window=10";
+const TRANSPORT_DELTA_DEPTH: &str = "--depth=50";
+
+/// `git pack-objects` of the `<oid> [path]` lines in `object_ids`. Without
+/// `--thin` Git never writes a delta whose base is outside the pack, so the
+/// pack is self-contained whatever the delta search finds.
 fn build_pack_from_oids(repository: &Path, object_ids: &str) -> Result<ExecutionPack, String> {
     let scratch = pack_scratch_dir(repository)?;
     let base = scratch.path().join("range");
     let mut child = Command::new("git")
         .current_dir(repository)
-        // Disabling the delta search guarantees every base is carried in the
-        // transfer. This is intentionally a non-thin transport pack; archival's
-        // historical builder retains its existing compression behavior.
-        .args(["pack-objects", "--quiet", "--window=0"])
+        .args([
+            "pack-objects",
+            "--quiet",
+            TRANSPORT_DELTA_WINDOW,
+            TRANSPORT_DELTA_DEPTH,
+        ])
         .arg(&base)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1890,6 +1905,76 @@ mod tests {
         assert_eq!(object.path.as_deref(), Some("assets/zeros.bin"));
         assert_eq!(violation.dimension, LimitDimension::InflatedBytes);
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+
+    /// Transport packs delta-compress objects stored loose and whole, rather
+    /// than sending each version of a modified file whole, and stay
+    /// self-contained: each indexes against an empty object database.
+    #[test]
+    fn transport_packs_deltify_modified_files_and_stay_self_contained() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        init_repo(source.path());
+        let mut text = String::new();
+        for line in 0..2000 {
+            text.push_str(&format!("line {line} of a file edited every commit\n"));
+        }
+        let mut tips = Vec::new();
+        for version in 0..8 {
+            text.push_str(&format!("version {version}\n"));
+            write_file(source.path(), "notes.txt", text.as_bytes());
+            tips.push(commit_all(source.path(), &format!("version {version}")));
+        }
+        let (first, tip) = (&tips[0], tips.last().unwrap());
+        let undeltified = |range: &[&str]| {
+            let mut args = vec!["rev-list", "--objects"];
+            args.extend_from_slice(range);
+            let listed = git(source.path(), &args);
+            let packed = std::process::Command::new("git")
+                .current_dir(source.path())
+                .args(["pack-objects", "--stdout", "--quiet", "--window=0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    child.stdin.take().unwrap().write_all(listed.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .unwrap();
+            assert!(packed.status.success());
+            packed.stdout.len() as u64
+        };
+        let cold_whole = undeltified(&[tip]);
+        let range_whole = undeltified(&[tip, "--not", first]);
+
+        let (cold, _) = build_reachable_pack(source.path(), std::slice::from_ref(tip), &[])
+            .unwrap()
+            .unwrap();
+        let (range, _) = build_delta_pack(source.path(), tip, first)
+            .unwrap()
+            .unwrap();
+        let (bounded, manifests, _) = collect_bounded(
+            source.path(),
+            tip,
+            &[],
+            PackLimits::default(),
+            scratch.path(),
+        );
+        bounded.unwrap();
+        assert_eq!(manifests.len(), 1);
+        for (label, pack_bytes, whole) in [
+            ("cold", cold.len() as u64, cold_whole),
+            ("range", range.len() as u64, range_whole),
+            ("bounded", manifests[0].pack_bytes, cold_whole),
+        ] {
+            assert!(
+                pack_bytes * 3 < whole,
+                "{label} pack is {pack_bytes} bytes against {whole} undeltified"
+            );
+        }
+        for pack in [&cold, &range] {
+            validate_pack(pack, PackLimits::default(), scratch.path()).unwrap();
+        }
     }
 
     #[test]

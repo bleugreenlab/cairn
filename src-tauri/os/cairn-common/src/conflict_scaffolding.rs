@@ -17,8 +17,10 @@
 //! residue cleanup delete the only surviving copy of a branch's real work and
 //! land half a design on the default branch.
 //!
-//! The scaffolding always sits at the tree ROOT, so detection is one
-//! `git ls-tree --name-only <commit>` (no recursive walk) fed to
+//! The scaffolding always sits at the tree ROOT, so detection is one listing
+//! of the root entries (no recursive walk), each tested with
+//! [`is_conflict_scaffolding_entry`]. Readers that have a
+//! `git ls-tree --name-only <commit>` listing in hand feed it to
 //! [`conflict_scaffolding_in_root_listing`].
 //!
 //! # The other half: literal conflict markers

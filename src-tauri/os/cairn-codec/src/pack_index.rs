@@ -527,20 +527,20 @@ mod tests {
     }
 
     #[test]
-    fn transfer_ref_delta_and_offset_delta_packs_index_exactly_as_git_does() {
+    fn whole_ref_delta_and_offset_delta_packs_index_exactly_as_git_does() {
         let (repo, _) = history();
         let is_ref = |header: &Header| matches!(header, Header::RefDelta { .. });
         let is_ofs = |header: &Header| matches!(header, Header::OfsDelta { .. });
 
-        let transfer = pack_all(repo.path(), &["--window=0"]);
+        let whole = pack_all(repo.path(), &["--window=0"]);
         assert_eq!(
-            count_entries(&transfer, is_ref) + count_entries(&transfer, is_ofs),
+            count_entries(&whole, is_ref) + count_entries(&whole, is_ofs),
             0
         );
-        assert_indexes_like_git(&transfer, Some(repo.path()));
+        assert_indexes_like_git(&whole, Some(repo.path()));
 
-        // Plain `pack-objects`, as the archival builder runs it, names delta
-        // bases by object id.
+        // Plain `pack-objects`, as the transport and archival builders run
+        // it, names delta bases by object id.
         let by_id = pack_all(repo.path(), &[]);
         assert!(count_entries(&by_id, is_ref) > 0);
         assert_indexes_like_git(&by_id, Some(repo.path()));

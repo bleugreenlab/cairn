@@ -28,7 +28,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use super::export::export_bookmark_advance;
+use super::export::{export_bookmark_advance, export_landed_head};
 use super::packed_refs::{with_packed_refs_patience, PackedRefs};
 use super::JjEnv;
 
@@ -101,8 +101,12 @@ pub struct PublicationTimings {
 /// The single sanctioned entry point for `crate::publish_logical_*`. See the
 /// module docs for why the two legs are one operation.
 ///
-/// The embedded transaction and CLI export share this repository boundary.
-/// [`super::export::export_bookmark_advance`] resolves the bookmark, exports,
+/// The two legs are two jj operations on purpose: the landing's operation
+/// (bookmark plus publication key) is durable before the export moves the git
+/// ref, which is the order crash recovery relies on. What they share is the
+/// landing's repository: [`super::export::export_landed_head`] exports from it
+/// directly while the landing is still the store's only operation head, instead
+/// of reloading the store and re-reading the bookmark it just wrote. It then
 /// verifies that the git ref moved, repairs a frozen export, and reattaches a
 /// checkout HEAD the export detached using the host's checkout repair policy.
 ///
@@ -151,11 +155,11 @@ pub async fn publish_logical_head_exported(
         #[cfg(any(test, feature = "test-utils"))]
         super::testing::publication_landed(store);
         let export_started = std::time::Instant::now();
-        let export = export_bookmark_advance(
+        let export = export_landed_head(
             jj,
             store,
-            true,
             branch,
+            &landed,
             &format!("publish `{branch}` at the logical head"),
         );
         let timings = PublicationTimings {
@@ -167,7 +171,7 @@ pub async fn publish_logical_head_exported(
             export_packed_refs: super::packed_refs::take_packed_refs_waited(),
         };
         Ok(PublishedLogicalHead {
-            landed,
+            landed: landed.publication,
             export,
             timings,
         })
@@ -205,39 +209,21 @@ fn land_logical_head(
     proposed: ProposedPublication,
     identity: Option<crate::PublicationIdentity>,
     mode: crate::PublicationMode,
-) -> Result<crate::LogicalHeadPublication, String> {
-    match proposed {
-        ProposedPublication::DeltaCommit(delta) => crate::publish_logical_head_recorded(
-            store,
-            branch,
-            expected_head,
-            &delta.commit,
-            identity,
-            mode,
-            delta.key.as_deref(),
-        ),
-        ProposedPublication::Mutations(mutations) => crate::publish_logical_mutations(
-            store,
-            branch,
-            expected_head,
-            mutations,
-            identity,
-            mode,
-        ),
+) -> Result<crate::LandedPublication, String> {
+    let proposed = match proposed {
+        ProposedPublication::DeltaCommit(delta) => crate::ProposedTree::DeltaCommit {
+            commit: delta.commit,
+            key: delta.key,
+        },
+        ProposedPublication::Mutations(mutations) => crate::ProposedTree::Mutations(mutations),
         ProposedPublication::Revert(commit) => {
-            let crate::PublicationMode::Child { description } = mode else {
+            if !matches!(mode, crate::PublicationMode::Child { .. }) {
                 return Err("logical revert must publish a child commit".to_string());
-            };
-            crate::publish_logical_revert(
-                store,
-                branch,
-                expected_head,
-                &commit,
-                identity,
-                description,
-            )
+            }
+            crate::ProposedTree::Revert(commit)
         }
-    }
+    };
+    crate::land_logical_head(store, branch, expected_head, proposed, identity, mode)
 }
 
 /// What reconciling a sealed delta with the branch head it must land on found.

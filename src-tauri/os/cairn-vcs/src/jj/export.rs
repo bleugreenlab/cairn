@@ -124,14 +124,15 @@ pub fn export_git_preserving_checkout(
     ignore_working_copy: bool,
     ctx: &str,
 ) -> Result<(), String> {
-    export_git_scoped(jj, export_cwd, ignore_working_copy, ctx, &[]).map_err(String::from)
+    export_git_scoped(jj, export_cwd, ignore_working_copy, ctx, &[], None).map_err(String::from)
 }
 
 /// [`export_git_preserving_checkout`] plus a proof that the export landed.
 ///
 /// `expect` names the `(branch, commit)` pairs this export is supposed to have
-/// written into the backing checkout's `refs/heads/*`. Each is re-read with
-/// `git rev-parse` afterwards and compared. A disagreement is the export freeze:
+/// written into the backing checkout's `refs/heads/*`. Each is re-read from
+/// git's own ref files (or `git rev-parse` when those cannot answer) afterwards
+/// and compared. A disagreement is the export freeze:
 /// it is logged at error with both commits and jj's own export stderr (the one
 /// place jj reports the refusal, on an exit-0 run), then repaired, then
 /// re-verified. An unrepairable freeze returns a typed error rather than `Ok`.
@@ -236,15 +237,18 @@ pub(crate) fn export_git_guarded(
             "{EXPORT_FREEZE_MSG} ({ctx}): named export requires nonempty exact expectations"
         )));
     }
-    export_git_scoped(jj, export_cwd, ignore_working_copy, ctx, expect)
+    export_git_scoped(jj, export_cwd, ignore_working_copy, ctx, expect, None)
 }
 
+/// `preloaded`, when given, is the store's repository at its current single
+/// operation head, used by the first export attempt in place of a reload.
 fn export_git_scoped(
     jj: &JjEnv,
     export_cwd: &Path,
     ignore_working_copy: bool,
     ctx: &str,
     expect: &[(&str, &str)],
+    preloaded: Option<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>,
 ) -> Result<(), ExportError> {
     let checkout = resolve_backing_checkout(export_cwd);
     let git = ScopedGit(jj);
@@ -264,7 +268,7 @@ fn export_git_scoped(
         refuse_scaffolded_ref_moves(&git, repo, ctx, expect)?;
     }
     let exported = with_checkout_head_preserved(jj, export_cwd, || {
-        run_export(jj, export_cwd, ignore_working_copy, ctx, expect)
+        run_export(jj, export_cwd, ignore_working_copy, ctx, expect, preloaded)
     });
     let export_stderr = exported?;
 
@@ -315,32 +319,27 @@ pub const CONFLICT_SCAFFOLDING_EXPORT_REFUSAL: &str =
 /// in listing order. Empty means none.
 ///
 /// The scaffolding always sits at the tree ROOT, so this is one non-recursive
-/// `git ls-tree`. An unreadable tree is an `Err`, never an empty list.
+/// read of the commit's git tree, in process: the same object `git ls-tree
+/// --name-only` lists, with replacement refs ignored. `commit` must be a full
+/// commit ID. An unreadable tree is an `Err`, never an empty list. The read
+/// spawns nothing, but still answers to `jj`'s operation budget.
 pub(crate) fn root_conflict_scaffolding(
     jj: Option<&JjEnv>,
     repository: &Path,
     commit: &str,
 ) -> Result<Vec<String>, String> {
-    let mut command = cairn_platform::env::git();
-    command
-        .args(["ls-tree", "--name-only", commit])
-        .current_dir(repository);
-    let ctx = format!("inspect tree root of {commit} for conflict scaffolding");
-    let output = match jj {
-        Some(jj) => jj.command_output(&mut command, JJ_DEFAULT_TIMEOUT, &ctx),
-        None => bounded_command_output(&mut command, JJ_DEFAULT_TIMEOUT, &ctx),
-    }?;
-    if !output.status.success() {
-        return Err(format!(
-            "inspect tree root of {commit} for conflict scaffolding: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    if let Some(jj) = jj {
+        jj.check_operation_budget("inspect tree root for conflict scaffolding")?;
     }
-    Ok(
-        cairn_common::conflict_scaffolding::conflict_scaffolding_in_root_listing(
-            &String::from_utf8_lossy(&output.stdout),
-        ),
-    )
+    let names = super::worktree::ObjectReader::open(repository)
+        .and_then(|reader| reader.root_entry_names(commit))
+        .map_err(|error| {
+            format!("inspect tree root of {commit} for conflict scaffolding: {error}")
+        })?;
+    Ok(names
+        .into_iter()
+        .filter(|name| cairn_common::conflict_scaffolding::is_conflict_scaffolding_entry(name))
+        .collect())
 }
 
 /// Refuse an export that would move any named ref onto a commit whose tree root
@@ -353,22 +352,24 @@ fn refuse_scaffolded_ref_moves(
     expect: &[(&str, &str)],
 ) -> Result<(), ExportError> {
     for (branch, commit) in expect {
-        let current = match read_branch_commit(repo, branch) {
-            Some(commit) => Some(commit),
-            None => git_ref_commit(git, repo, branch)?,
+        // The tree is read first because it is the in-process half: a clean tree
+        // needs no ref read at all. Only a scaffolded or unreadable one asks
+        // whether the ref already names it.
+        let entries = match root_conflict_scaffolding(Some(git.0), repo, commit) {
+            Ok(entries) if entries.is_empty() => continue,
+            Err(error) if is_jj_timeout_error(&error) => return Err(ExportError::Failed(error)),
+            result => result,
         };
+        let current = branch_ref_commit(git, repo, branch)?;
         if current.as_deref() == Some(*commit) {
             continue;
         }
-        let entries = root_conflict_scaffolding(Some(git.0), repo, commit).map_err(|error| {
+        let entries = entries.map_err(|error| {
             ExportError::Failed(format!(
                 "{ctx}: refusing to export `{branch}` to {commit}: its tree could not be checked \
                  for jj conflict scaffolding, and an unchecked tree is not a clean one: {error}"
             ))
         })?;
-        if entries.is_empty() {
-            continue;
-        }
         log::error!(
             "{ctx}: refusing to export `{branch}` to {commit}: its tree root carries jj conflict \
              scaffolding ({}). refs/heads/{branch} stays at {}.",
@@ -393,18 +394,26 @@ fn run_export(
     ignore_working_copy: bool,
     ctx: &str,
     expect: &[(&str, &str)],
+    preloaded: Option<std::sync::Arc<jj_lib::repo::ReadonlyRepo>>,
 ) -> Result<String, String> {
     if !expect.is_empty() {
+        // Only the first attempt may use the preloaded repository: a retry
+        // follows a lost lock race, after which the store must be read again.
+        let mut preloaded = preloaded;
         return super::packed_refs::with_packed_refs_patience_for(
             jj,
             super::PackedRefs::JjStore(export_cwd),
             ctx,
             || {
+                let preloaded = preloaded.take();
                 futures::executor::block_on(async {
                     jj.check_operation_budget(ctx)?;
-                    let repo = crate::load_repo_at_head(export_cwd)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    let repo = match preloaded {
+                        Some(repo) => repo,
+                        None => crate::load_repo_at_head(export_cwd)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                    };
                     for (branch, expected) in expect {
                         let target = repo
                             .view()
@@ -513,7 +522,21 @@ fn named_git_bookmark(
 }
 
 /// The commit `refs/heads/<branch>` currently holds in `repo`, or `None` when the
-/// ref does not exist.
+/// ref does not exist: read from git's files backend on disk, with `git
+/// rev-parse` answering whatever the disk reader cannot (an absent ref, a
+/// symref, a reftable repository). Either way the read is independent of jj.
+fn branch_ref_commit(
+    git: &ScopedGit<'_>,
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    match read_branch_commit(repo, branch) {
+        Some(commit) => Ok(Some(commit)),
+        None => git_ref_commit(git, repo, branch),
+    }
+}
+
+/// [`branch_ref_commit`] asked of git alone.
 fn git_ref_commit(
     git: &ScopedGit<'_>,
     repo: &Path,
@@ -544,7 +567,7 @@ fn verify_exported_refs(
     let mismatched: Vec<(&str, &str, Option<String>)> = expect
         .iter()
         .map(|(branch, commit)| {
-            let actual = git_ref_commit(git, repo, branch)?;
+            let actual = branch_ref_commit(git, repo, branch)?;
             Ok((actual.as_deref() != Some(*commit)).then_some((*branch, *commit, actual)))
         })
         .collect::<Result<Vec<_>, String>>()?
@@ -598,7 +621,7 @@ fn verify_exported_refs(
     let still_frozen: Vec<String> = frozen
         .iter()
         .map(|(branch, expected, _)| {
-            let actual = git_ref_commit(git, repo, branch)?;
+            let actual = branch_ref_commit(git, repo, branch)?;
             Ok((actual.as_deref() != Some(*expected)).then(|| {
                 format!(
                     "`{branch}` bookmark {expected} vs git ref {}",
@@ -770,7 +793,7 @@ fn repair_frozen_export(
         }
     }
     if let Err(error) = with_checkout_head_preserved(jj, export_cwd, || {
-        run_export(jj, export_cwd, ignore_working_copy, ctx, &expect)
+        run_export(jj, export_cwd, ignore_working_copy, ctx, &expect, None)
     }) {
         if is_jj_timeout_error(&error) {
             return Err(error);
@@ -843,6 +866,48 @@ pub(crate) fn export_bookmark_advance_guarded(
         ctx,
         &[(branch, commit.as_str())],
     )
+}
+
+/// Export a bookmark the caller just landed, from the repository the landing
+/// committed.
+///
+/// While the landing's operation is still the store's only head, that
+/// repository is exactly what [`export_bookmark_advance`] would reload, and the
+/// landed commit is exactly what its bookmark re-read would return, so both are
+/// skipped. Any other state (a writer outside the store lock committed an
+/// operation between the legs, or the heads could not be read) takes
+/// [`export_bookmark_advance`] unchanged.
+pub(crate) fn export_landed_head(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+    landed: &crate::LandedPublication,
+    ctx: &str,
+) -> Result<(), String> {
+    let repo = &landed.repo;
+    let heads = futures::executor::block_on(repo.op_heads_store().get_op_heads());
+    match heads {
+        Ok(heads) if heads.as_slice() == std::slice::from_ref(repo.op_id()) => export_git_scoped(
+            jj,
+            store,
+            true,
+            ctx,
+            &[(branch, landed.publication.head.as_str())],
+            Some(repo.clone()),
+        )
+        .map_err(String::from),
+        heads => {
+            log::debug!(
+                "{ctx}: the landing is no longer the store's only operation head ({}); \
+                 exporting from a fresh read of the store",
+                match heads {
+                    Ok(heads) => format!("{} head(s)", heads.len()),
+                    Err(error) => error.to_string(),
+                }
+            );
+            export_bookmark_advance(jj, store, true, branch, ctx)
+        }
+    }
 }
 
 /// The canonical jj repository directory behind the store or workspace at
@@ -946,10 +1011,14 @@ fn is_object_id(text: &str) -> bool {
 }
 
 /// The commit `refs/heads/<branch>` holds, read from the loose ref or, failing
-/// that, `packed-refs`. `None` when neither names it, which the caller treats
-/// as "ask git" rather than "absent".
+/// that, `packed-refs`. `None` when neither names it, or the repository keeps
+/// its refs in a reftable, which the caller treats as "ask git" rather than
+/// "absent".
 fn read_branch_commit(repo: &Path, branch: &str) -> Option<String> {
     let dot_git = repo.join(".git");
+    if dot_git.join("reftable").exists() {
+        return None;
+    }
     let name = format!("refs/heads/{branch}");
     if let Ok(text) = std::fs::read_to_string(dot_git.join(&name)) {
         let text = text.trim();
@@ -1184,6 +1253,12 @@ mod head_reader_tests {
             "a loose ref is newer than its packed copy"
         );
         assert_eq!(read_branch_commit(temp.path(), "absent"), None);
+        std::fs::create_dir(git.join("reftable")).unwrap();
+        assert_eq!(
+            read_branch_commit(temp.path(), "main"),
+            None,
+            "a reftable repository's loose files are stale; ask git"
+        );
     }
 
     /// The disk reader and git agree on a real repository.
