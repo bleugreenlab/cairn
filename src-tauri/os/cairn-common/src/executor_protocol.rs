@@ -8988,6 +8988,13 @@ pub struct LearnedResourceEstimate {
 /// variant or field changes, and a runner talking to an older executor gets
 /// nothing wrong.
 ///
+/// cairn/7889 does not move the number. The shared local reclaim ladder and
+/// defaulted optional `CellTargetTrim` evidence change neither admission,
+/// reservations, placement contracts nor runner requests. Older runners ignore
+/// the added facts; newer runners treat their absence as unmeasured and gate
+/// nothing on them. This is the same evidence boundary as cairn/6200 and
+/// cairn/5996, not a new capacity contract.
+///
 /// cairn/6200 does not move the number. The defaulted
 /// `CellTargetBudgetReport::capacity` adds sizing evidence, not admission or
 /// placement policy. An older executor reports no capacity and its page says
@@ -20572,8 +20579,7 @@ pub enum VolumeDiscardRefusalKind {
     Failed,
 }
 
-/// The budget each idle cell's build target is held to, and what holding them
-/// to it last took.
+/// The shared target pool's sizing evidence and latest per-cell reclamation.
 ///
 /// The smaller of half the build volume and its accounted target share,
 /// divided by the materialized build cells (at least one sizing cell).
@@ -20585,6 +20591,7 @@ pub struct CellTargetBudgetReport {
     /// Sizing evidence from the last accounting walk; absent on older peers.
     #[serde(default)]
     pub capacity: Option<CellTargetCapacity>,
+    /// Informational equal pool share, not an enforced per-cell limit.
     pub budget_bytes: u64,
     pub floor_bytes: u64,
     /// The cells in the pool when the budget was last sized.
@@ -20629,20 +20636,44 @@ pub struct CellTargetUsage {
     pub at_unix_ms: u64,
 }
 
-/// What enforcing the budget last took from one cell.
+/// What the shared reclaim ladder last took from one cell.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellTargetTrim {
     pub project_id: String,
     pub cell_id: String,
+    /// Actual physical bytes reclaimed, not merely staged logical bytes.
     pub removed_bytes: u64,
     /// Incremental sessions rustc would not have read again, among what went.
     #[serde(default)]
     pub stale_sessions_collected: usize,
-    /// Old incremental universes removed by the least-recently-used cap.
+    /// Incremental universes removed by byte-driven fallback.
     #[serde(default)]
     pub incremental_universes_collected: usize,
     pub at_unix_ms: u64,
+    /// `staleSessions`, `linkOutputs`, `incremental`, or `wholeTarget`.
+    /// Absent from peers predating reclaim evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<String>,
+    /// Measured logical incremental bytes removed; absence is unmeasured, not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_bytes_removed: Option<u64>,
+    /// Logical bytes staged aside, not physical capacity reclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_bytes: Option<u64>,
+    /// Most recent measured cache loss, retained through later benign trims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_incremental_loss: Option<CellTargetIncrementalLoss>,
+}
+
+/// A measured incremental loss, independent of the latest trim's timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CellTargetIncrementalLoss {
+    pub at_unix_ms: u64,
+    pub rung: String,
+    /// Logical incremental bytes lost, not physical capacity credit.
+    pub bytes: u64,
 }
 
 /// The disk floor of the most demanding lane class this machine refused or
@@ -21492,21 +21523,11 @@ pub fn free_inode_line(total_inodes: u64) -> u64 {
 /// executor's initial value and the runtime policy's cannot drift apart.
 pub const FREE_DISK_WATERMARK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Bytes of build output one build cell may hold before a slot-target reclaim
-/// stops trimming it and empties it.
-///
-/// A runaway guard, not an operating point. This was 40 GiB and was enforced on
-/// every hold release, which put it under the roughly 56 GiB a full Cairn test
-/// build leaves behind: every completed build was over budget by construction,
-/// so releasing a slot deleted the build that had just finished and the next
-/// lane recompiled it. One night measured 484 GB reclaimed in five hours while
-/// the volume still had 414 GiB free (CAIRN-4349). Reclamation is a disk
-/// pressure tier and an idle budget pass now. This number is the budget's
-/// floor, so it has to sit above a full test build of the largest
-/// project the machine serves. Below that it is not a budget at all — it is a
-/// delete-everything policy with a number attached. It is the floor of the
-/// per-cell target budget, which a roomy machine sizes above it from its volume
-/// and pool (cairn/5996).
+/// Informational size of one cold build, used to report whether the machine's
+/// target share can hold its configured concurrent compile lanes. This is not
+/// an enforced per-cell limit or a minimum pool budget. Real pressure and
+/// admission demand can still reclaim targets when budget escalation is
+/// suspended for insufficient concurrent-lane capacity.
 pub const SLOT_TARGET_MAX_BYTES: u64 = 96 * 1024 * 1024 * 1024;
 
 /// How long a quarantined build cell is held before the storage sweep reclaims
@@ -34249,6 +34270,14 @@ mod tests {
                 stale_sessions_collected: 3,
                 incremental_universes_collected: 2,
                 at_unix_ms: 9,
+                rung: Some("incremental".into()),
+                incremental_bytes_removed: Some(100),
+                staged_bytes: Some(130),
+                last_incremental_loss: Some(CellTargetIncrementalLoss {
+                    at_unix_ms: 9,
+                    rung: "incremental".into(),
+                    bytes: 100,
+                }),
             }],
         });
         let round_trip: DiskHealth =
@@ -34269,6 +34298,53 @@ mod tests {
             serde_json::from_value::<CellTargetCapacity>(value).unwrap(),
             capacity
         );
+    }
+
+    #[test]
+    fn cell_target_trim_evidence_is_additive_and_camel_case() {
+        let legacy = serde_json::json!({
+            "projectId": "p", "cellId": "slot-1", "removedBytes": 3, "atUnixMs": 10
+        });
+        let mut trim: CellTargetTrim = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(trim.rung, None);
+        assert_eq!(trim.incremental_bytes_removed, None);
+        assert_eq!(trim.staged_bytes, None);
+        assert_eq!(trim.last_incremental_loss, None);
+        let old_value = serde_json::to_value(&trim).unwrap();
+        assert!(old_value.get("incrementalBytesRemoved").is_none());
+        trim.rung = Some("wholeTarget".into());
+        trim.incremental_bytes_removed = Some(7);
+        trim.staged_bytes = Some(12);
+        trim.last_incremental_loss = Some(CellTargetIncrementalLoss {
+            at_unix_ms: 9,
+            rung: "incremental".into(),
+            bytes: 7,
+        });
+        let value = serde_json::to_value(&trim).unwrap();
+        assert_eq!(value["incrementalBytesRemoved"], 7);
+        assert_eq!(value["stagedBytes"], 12);
+        assert_eq!(value["lastIncrementalLoss"]["atUnixMs"], 9);
+        assert_eq!(value["lastIncrementalLoss"]["rung"], "incremental");
+        assert_eq!(value["lastIncrementalLoss"]["bytes"], 7);
+        assert!(value.get("last_incremental_loss").is_none());
+        assert_eq!(
+            serde_json::from_value::<CellTargetTrim>(value.clone()).unwrap(),
+            trim
+        );
+        // Model the older reader's known fields: serde ignores additive evidence.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderTrim {
+            project_id: String,
+            cell_id: String,
+            removed_bytes: u64,
+            at_unix_ms: u64,
+        }
+        let older: OlderTrim = serde_json::from_value(value).unwrap();
+        assert_eq!(older.project_id, "p");
+        assert_eq!(older.cell_id, "slot-1");
+        assert_eq!(older.removed_bytes, 3);
+        assert_eq!(older.at_unix_ms, 10);
     }
 
     #[test]

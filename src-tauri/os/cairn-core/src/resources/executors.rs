@@ -1822,13 +1822,13 @@ fn render_cell_target_budget(
         "reported budget; capacity bounds unreported"
     };
     let mut out = format!(
-        "- Cell target budget: {} each ({share} across {cells}; cold-build floor {}, informational)\n",
+        "- Cell target sizing: {} informational equal share ({share} across {cells}; not a per-cell limit; cold-build floor {}, informational)\n",
         bytes(budget.budget_bytes),
         bytes(budget.floor_bytes),
     );
     if budget.capacity.is_some() && budget.budget_bytes < budget.floor_bytes {
         out.push_str(&format!(
-            "- Target sizing: volume too small for {divisor} cells at the floor; budget {}\n",
+            "- Target sizing: equal share below the cold-build floor for {divisor} cells; informational share {}\n",
             bytes(budget.budget_bytes),
         ));
     }
@@ -1848,7 +1848,7 @@ fn render_cell_target_budget(
                     bytes(capacity.target_share_bytes),
                 ));
             } else {
-                out.push_str("- Budget maintenance: collects stale incremental sessions, then trims cells still over budget\n");
+                out.push_str("- Budget maintenance: opportunistic pooled shortage from an uncontended accounting walk; stale sessions, then link outputs across eligible cells, then cold-cell incremental and whole-target fallback\n");
             }
         }
     }
@@ -2745,7 +2745,7 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
                 .find(|usage| usage.project_id == cell.project_id && usage.cell_id == cell.cell_id)
             {
                 out.push_str(&format!(
-                    "  - Target: {}, budget {}, measured {}; incremental {} in {} universes\n",
+                    "  - Target: {}, informational equal share {}, measured {}; incremental {} in {} universes\n",
                     bytes(usage.target_bytes),
                     bytes(budget.budget_bytes),
                     age(executor
@@ -2756,7 +2756,7 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
                 ));
             } else {
                 out.push_str(&format!(
-                    "  - Target: not yet measured in an idle pass, budget {}\n",
+                    "  - Target: not yet measured in an idle pass, informational equal share {}\n",
                     bytes(budget.budget_bytes),
                 ));
             }
@@ -2766,12 +2766,23 @@ fn render_pool_slots(executor: &ExecutorInspection) -> String {
                 .find(|trim| trim.project_id == cell.project_id && trim.cell_id == cell.cell_id)
             {
                 out.push_str(&format!(
-                    "  - Last target trim: {} {}, {} stale sessions collected, {} old universes collected\n",
+                    "  - Last target trim: {} reclaimed {}, rung {}, {} stale sessions collected, {} universes collected; incremental logical bytes removed {}; logical bytes staged {}\n",
                     bytes(trim.removed_bytes),
                     age(executor.captured_at_unix_ms.saturating_sub(trim.at_unix_ms)),
+                    trim.rung.as_deref().unwrap_or("unmeasured"),
                     trim.stale_sessions_collected,
                     trim.incremental_universes_collected,
+                    trim.incremental_bytes_removed.map(bytes).unwrap_or_else(|| "unmeasured".into()),
+                    trim.staged_bytes.map(bytes).unwrap_or_else(|| "unmeasured".into()),
                 ));
+                if let Some(loss) = &trim.last_incremental_loss {
+                    out.push_str(&format!(
+                        "  - Last incremental loss: {} logical bytes, rung {}, {}\n",
+                        bytes(loss.bytes),
+                        loss.rung,
+                        age(executor.captured_at_unix_ms.saturating_sub(loss.at_unix_ms)),
+                    ));
+                }
             }
         }
         if let Some(transition) = occupancy.cell_transitions.iter().find(|transition| {
@@ -8486,6 +8497,7 @@ fn render_toolchain_probes(
 #[cfg(test)]
 mod storage_section_tests {
     use super::render_executor;
+
     use super::tests::inspection;
     use cairn_common::executor_protocol::{
         DiskAccounting, DiskCategoryAccounting, DiskHealthStatus, DiskPathUsage,
