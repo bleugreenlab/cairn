@@ -139,10 +139,9 @@ pub(crate) enum EvictionCause {
     /// batch pinned there would fail before running. `detail` is the
     /// placement rejection that says why.
     CannotPrepareProject { project_id: String, detail: String },
-    /// An operator drained the machine holding it, and nothing live held it
-    /// there: no terminal, no REPL, no batch in flight. A job's next batch is
-    /// new work, which a drain refuses, so the idle environment is released
-    /// and acquired on a machine that is not draining.
+    /// An operator drained the machine holding it and no live process binds
+    /// it. A bound batch finishes before executor-side release; the job's
+    /// next acquisition moves to a machine that is not draining.
     Drained,
 }
 
@@ -413,33 +412,15 @@ pub(super) fn cell_live_work(
     held
 }
 
-/// The live work holding an owner's environment on one machine, as that
-/// machine last reported it.
-pub(super) fn environment_live_work(
-    entry: &ExecutorConnectionState,
-    holder: &ResidencyHolder,
-) -> Vec<String> {
-    entry
-        .snapshot
-        .cells
-        .iter()
-        .filter(|cell| {
-            cell.residency
-                .as_ref()
-                .is_some_and(|residency| residency.holder == *holder)
-        })
-        .flat_map(|cell| cell_live_work(&cell.occupancy))
-        .collect()
-}
-
 /// What a drain leaves on a machine: the execution environments resident
 /// there, and which of them live work holds in place.
 ///
 /// A drain refuses new work, and a job's next batch is new work even when the
 /// job's environment is already on the machine. Only what is live inside an
 /// environment (a terminal, a REPL, a batch in flight) is the resident work a
-/// drain leaves alone. So an idle environment is released at its job's next
-/// batch and acquired elsewhere, and a held one stays until its work stops.
+/// drain leaves alone. At the next acquisition a movable environment is
+/// released unless a live process binds it. A batch in flight delays release
+/// on the executor, not placement of the next environment.
 /// These counts say how far from empty a drained machine is, and why.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3122,11 +3103,9 @@ impl Fleet {
             )?;
             return Ok(None);
         }
-        // The route is consulted before placement, and a batch pinned to its
-        // home passes a drain by design so resident work can finish. Without
-        // this the drain never saw a resident job's batches at all, and every
-        // one of them landed on the machine the operator had drained.
-        if self.drained_home_is_idle(&selected.executor_id, request) {
+        // Release waits behind a bound batch's operation lock. A live process
+        // cannot survive release, so only processes bind a drained home.
+        if self.drained_home_can_withdraw(&selected.executor_id, request) {
             self.evict_home(&request.holder, &selected, EvictionCause::Drained)?;
             return Ok(None);
         }
@@ -3380,15 +3359,6 @@ impl Fleet {
         selected: &SelectedExecutor,
         cause: EvictionCause,
     ) -> Result<(), ResidencyResult> {
-        if let Err(error) = self.update_residency_routes(|routes| {
-            routes.retain(|_, route| route.holder != *holder);
-        }) {
-            return Err(residency_core_failure(
-                ResidencyFailureKind::Persistence,
-                format!("release the evicted execution environment route: {error}"),
-                None,
-            ));
-        }
         let lost_processes = self
             .lock_connections()
             .get(&selected.executor_id)
@@ -3411,6 +3381,25 @@ impl Fleet {
                         })
                 })
             });
+        if let Err(error) = self.update_residency_routes(|routes| {
+            if let Some(fence) = &fence {
+                self.releasing_residencies.lock().unwrap().insert(
+                    (selected.executor_id.clone(), holder.storage_key()),
+                    (selected.generation, fence.clone()),
+                );
+            }
+            routes.retain(|_, route| route.holder != *holder);
+        }) {
+            self.releasing_residencies
+                .lock()
+                .unwrap()
+                .remove(&(selected.executor_id.clone(), holder.storage_key()));
+            return Err(residency_core_failure(
+                ResidencyFailureKind::Persistence,
+                format!("release the evicted execution environment route: {error}"),
+                None,
+            ));
+        }
         if let Some(fence) = fence {
             self.release_residency_on(&selected.executor_id, selected.generation, fence);
         }
@@ -3432,29 +3421,33 @@ impl Fleet {
         Ok(())
     }
 
-    /// Whether an environment sits on a drained machine with nothing live
-    /// holding it there, and another machine could take it.
-    ///
-    /// The same decision a terminal that names another machine makes
-    /// ([`residency::decide_resident_placement`]), with the operator as the one
-    /// who refused this machine: idle moves, live stays. An environment no
-    /// other machine could take stays too, because releasing it would only
-    /// rebuild it on this same machine and lose its state for nothing.
-    pub(super) fn drained_home_is_idle(
+    /// Withdraw a drained home when no live process binds it and another
+    /// machine could take it. A bound batch delays executor-side release,
+    /// but does not bind the owner's next acquisition.
+    pub(super) fn drained_home_can_withdraw(
         &self,
         executor_id: &str,
         acquisition: &ResidencyAcquireRequest,
     ) -> bool {
-        let idle_on_drain = self
+        if acquisition
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.name.as_deref())
+            .is_some_and(|name| {
+                executor_names_match(name, &self.executor_name_for_text(executor_id))
+            })
+        {
+            return false;
+        }
+        let movable_on_drain = self
             .lock_connections()
             .get(executor_id)
             .is_some_and(|entry| {
-                // Only a hold that refuses resident work moves an idle one off;
-                // the self-update hold leaves it for its job's next batch.
+                // The self-update hold still admits this job's next batch.
                 drain_projection::entry_refuses(entry, true)
-                    && environment_live_work(entry, &acquisition.holder).is_empty()
+                    && live_resident_process_labels(entry, &acquisition.holder).is_empty()
             });
-        idle_on_drain && self.environment_could_move(acquisition, executor_id)
+        movable_on_drain && self.environment_could_move(acquisition, executor_id)
     }
 
     /// Whether some machine other than `home` would take this acquisition now,
@@ -3511,7 +3504,7 @@ impl Fleet {
             .filter(|entry| entry.drained)?;
         Some(DrainedHome {
             machine: executor_public_name(entry),
-            held_by: environment_live_work(entry, holder),
+            held_by: live_resident_process_labels(entry, holder),
         })
     }
 

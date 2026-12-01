@@ -4468,6 +4468,11 @@ fn a_manual_run_without_a_verdict_never_reports_a_red() {
         kind(Some(CheckFailureKind::Capacity)).as_deref(),
         Some("infrastructure")
     );
+    assert_eq!(
+        kind(Some(CheckFailureKind::NotPlaceable)).as_deref(),
+        Some("not_placeable"),
+        "main cadence must distinguish an unattempted lane from infrastructure death"
+    );
     assert_eq!(kind(None), None, "an ordinary red is a verdict");
 }
 

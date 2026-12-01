@@ -22,8 +22,6 @@ pub(super) enum SelectorSource {
     Call,
     /// The node's declared placement default.
     NodeDefault,
-    /// The machine of a live process holding the node scratch.
-    ScratchAffinity,
 }
 
 /// The selector a batch is placed by, with its provenance.
@@ -57,19 +55,11 @@ impl EffectiveSelector {
         })
     }
 
-    pub(super) fn from_affinity(selector: ExecutorSelector) -> Self {
-        Self {
-            selector,
-            source: SelectorSource::ScratchAffinity,
-            default: None,
-        }
-    }
-
     /// The default that placed this batch, when one did.
     pub(super) fn node_default(&self) -> Option<&PlacementDefault> {
         match self.source {
             SelectorSource::NodeDefault => self.default.as_ref(),
-            SelectorSource::Call | SelectorSource::ScratchAffinity => None,
+            SelectorSource::Call => None,
         }
     }
 }
@@ -77,7 +67,7 @@ impl EffectiveSelector {
 /// The two selectors a batch carries, from the one that places it.
 ///
 /// `placement` is what residence and the cell request read, so it is every
-/// effective selector. `shell_pin` is what the batch's shells receive as
+/// declared selector. `shell_pin` is what the batch's shells receive as
 /// `CAIRN_BATCH_EXECUTOR`, which a nested `cairn check run` inherits as a
 /// narrowing, so it is only a call-level selector (tenet 1233). `declared` is what the
 /// job's home is acquired under: the caller's own statement of intent, so it is
@@ -100,14 +90,9 @@ impl BatchSelectors {
             placement: Some(effective.selector.clone()),
             shell_pin: match effective.source {
                 SelectorSource::Call => Some(effective.selector.clone()),
-                SelectorSource::NodeDefault | SelectorSource::ScratchAffinity => None,
+                SelectorSource::NodeDefault => None,
             },
-            declared: match effective.source {
-                SelectorSource::Call | SelectorSource::NodeDefault => {
-                    Some(effective.selector.clone())
-                }
-                SelectorSource::ScratchAffinity => None,
-            },
+            declared: Some(effective.selector.clone()),
         }
     }
 }
@@ -180,10 +165,6 @@ mod tests {
 
         // Nothing declared is the only case affinity may fill.
         assert_eq!(EffectiveSelector::declared(None, None), None);
-        assert_eq!(
-            EffectiveSelector::from_affinity(named("fedora")).node_default(),
-            None
-        );
     }
 
     /// The default places the batch and never reaches the shells' pin, which is
@@ -208,22 +189,12 @@ mod tests {
                 declared: Some(named("mac")),
             }
         );
-        let affinity = EffectiveSelector::from_affinity(named("fedora"));
-        assert_eq!(
-            BatchSelectors::of(Some(&affinity)),
-            BatchSelectors {
-                placement: Some(named("fedora")),
-                shell_pin: None,
-                declared: None,
-            },
-            "an affinity guess places the batch and never its home"
-        );
     }
 
     #[test]
-    fn scratch_affinity_places_the_batch_without_pinning_nested_checks() {
-        let affinity = EffectiveSelector::from_affinity(named("warm-machine"));
-        let selectors = BatchSelectors::of(Some(&affinity));
+    fn an_unselected_batch_does_not_pin_nested_checks() {
+        let selectors = BatchSelectors::of(None);
+        assert_eq!(selectors, BatchSelectors::default());
 
         let env = super::super::placed_process_env(
             Some("run-7"),

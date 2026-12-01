@@ -163,7 +163,7 @@ fn preferred<'a>(
 /// note its result carries saying so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Affinity {
-    /// The holder machine the batch is placed on, when one can take it.
+    /// The holder machine preferred among fitting rooms, never required.
     pub executor_id: Option<String>,
     /// Why it went there, or why it did not. Rides on every outcome, refusals
     /// included, so a batch that cannot run beside a holder says why it was
@@ -187,7 +187,7 @@ pub(crate) fn affinity_among(
         return Some(Affinity {
             executor_id: Some(executor_id.clone()),
             note: format!(
-                "This batch named no machine and was placed on {machine} beside {holding}, which holds this node's scratch there. That is affinity, not a pin: pass `executor` to run elsewhere, against the scratch as last written back."
+                "This batch named no machine. Placement preferred {machine} beside {holding}, which holds this node's scratch there. That is affinity, not a pin: if another machine was chosen, it ran against the scratch as last written back."
             ),
         });
     }

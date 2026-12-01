@@ -7279,6 +7279,11 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/7876 stage 3 does not move the number. Scratch holder affinity is
+/// a runner-only ranking preference inside the skipped ScratchSyncEstimate.
+/// No serialized field changes; older executors receive the same offers and
+/// make the same admission decisions.
+///
 /// cairn/7863 does not move the number. The runner classifies why recording a
 /// retained check result failed, records it unattached when its request handle
 /// is gone, and settles the claim `lost` when the write is refused outright.
@@ -13102,6 +13107,8 @@ pub const PUBLISH_ISOLATION_STALE_AFTER_MS: u64 = 3 * PUBLISH_ISOLATION_REFRESH_
 /// affinity, never a filter: a cold machine is priced, not excluded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScratchSyncEstimate {
+    /// Live scratch holder preferred among fitting rooms, never a selector.
+    pub holder_executor_id: Option<String>,
     pub per_executor_ms: std::collections::BTreeMap<String, u64>,
     /// The price of a machine the estimate did not cover: the whole head over
     /// an unmeasured remote link.

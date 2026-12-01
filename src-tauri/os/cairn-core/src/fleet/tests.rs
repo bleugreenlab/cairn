@@ -16387,6 +16387,46 @@ fn windows_check_fleet() -> Fleet {
     fleet
 }
 
+#[test]
+fn main_check_capacity_defers_only_when_every_candidate_is_operator_drained() {
+    let fleet = windows_check_fleet();
+    let selector = rust_selector();
+    let platforms = vec!["windows".to_string()];
+    let deferred = || fleet.check_candidates_operator_drained(Some(&selector), &platforms);
+    assert!(!deferred(), "no candidates is not an operator drain");
+    let (id, windows) = fleet_entry("bgsrv-win", "windows", 0, &[]);
+    fleet.lock_connections().insert(id, windows);
+    assert!(
+        !deferred(),
+        "an undrained machine must retain ordinary loss handling"
+    );
+    let mut config = FleetConfig::default();
+    let principal = cairn_common::identity::PrincipalRef::Human {
+        issuer: "test".into(),
+        subject: "operator".into(),
+        organization: None,
+    };
+    config
+        .drains
+        .impose_operator("bgsrv-win", &principal, "maintenance", &[], 1)
+        .unwrap();
+    fleet.publish_drain_projection(&config);
+    assert!(deferred(), "the only capable machine is operator-drained");
+    fleet.declare_enrolled_remote("other-win", "other-win", "windows", "x86_64");
+    assert!(
+        !deferred(),
+        "a dark but undrained candidate is not a deliberate drain"
+    );
+    config
+        .drains
+        .impose_operator("other-win", &principal, "taken home", &[], 2)
+        .unwrap();
+    fleet.publish_drain_projection(&config);
+    assert!(deferred(), "detached drained candidates are deferred too");
+    fleet.publish_drain_projection(&FleetConfig::default());
+    assert!(!deferred(), "undrain makes the next wave eligible");
+}
+
 fn rust_selector() -> ExecutorSelector {
     ExecutorSelector {
         required_toolchains: vec!["rust".into()],
@@ -16988,6 +17028,89 @@ async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_aska
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_selector() {
+    residency_queue_scenario(async {
+        for (full, declared) in [(false, false), (true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let orch = test_orchestrator(temp.path()).await;
+            let (other_generation, mut other) = residency_queue_attach(&orch.fleet, "a-other");
+            let (holder_generation, mut holder) = residency_queue_attach(&orch.fleet, "z-holder");
+            if full {
+                let held = orch.fleet.lock_connections()["z-holder"]
+                    .room
+                    .clone()
+                    .unwrap();
+                let mut room = held.room.clone();
+                let disk = room.disk.as_mut().unwrap();
+                disk.free_bytes = disk.watermark_bytes;
+                orch.fleet
+                    .record_room("z-holder", holder_generation, held.seq + 1, room);
+            }
+            let mut request = residency_queue_untargeted("job");
+            // Interactive acquisitions bypass memory capacity, but not disk admission.
+            request.footprint.disk_growth_bytes = 1 << 30;
+            if declared {
+                request.executor = Some(ExecutorSelector {
+                    name: Some(orch.fleet.executor_public_name("a-other").unwrap()),
+                    ..Default::default()
+                });
+            }
+            let prices = HomePrices {
+                home_affinity: None,
+                scratch_sync: Some(ScratchSyncEstimate {
+                    holder_executor_id: Some("z-holder".into()),
+                    ..Default::default()
+                }),
+            };
+            let expected = if full || declared {
+                "a-other"
+            } else {
+                "z-holder"
+            };
+            let (placed, ()) = tokio::join!(
+                orch.fleet
+                    .acquire_priced_home(&orch, request.clone(), prices),
+                async {
+                    if expected == "z-holder" {
+                        residency_queue_accepts(
+                            &orch.fleet,
+                            expected,
+                            holder_generation,
+                            &mut holder,
+                        )
+                        .await;
+                    } else {
+                        residency_queue_accepts(
+                            &orch.fleet,
+                            expected,
+                            other_generation,
+                            &mut other,
+                        )
+                        .await;
+                    }
+                }
+            );
+            assert!(
+                matches!(placed, ResidencyResult::State { .. }),
+                "{placed:?}"
+            );
+            assert_eq!(
+                orch.fleet
+                    .residency_route_executor(&request.holder)
+                    .as_deref(),
+                Some(expected)
+            );
+            if expected == "z-holder" {
+                assert_never_offered(&mut other, "holder has room");
+            } else {
+                assert_never_offered(&mut holder, "full or not selected holder");
+            }
+        }
+    })
+    .await;
+}
+
 /// A scratch affinity guess reaches the acquisition as a price and never as
 /// a selector, so the machine it favours can refuse and be passed over.
 #[tokio::test(flavor = "multi_thread")]
@@ -17001,6 +17124,7 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
         let prices = HomePrices {
             home_affinity: None,
             scratch_sync: Some(ScratchSyncEstimate {
+                holder_executor_id: Some("z-guessed".into()),
                 per_executor_ms: std::collections::BTreeMap::from([("z-guessed".to_string(), 0)]),
                 uncovered_ms: 60_000,
             }),
@@ -18312,39 +18436,135 @@ fn an_idle_environment_on_a_drained_machine_is_released_and_acquired_elsewhere()
     assert!(pool.drained_home_holding(&request.holder).is_none());
 }
 
-/// A terminal in the environment is resident work, which a drain leaves
-/// alone: the batch goes home, past the drain, and says why.
+/// Withdrawing a home must not let its still-running batch restore route
+/// authority from a later snapshot, before or after the replacement arrives.
 #[test]
-fn a_live_terminal_keeps_its_environment_on_a_drained_machine_and_says_so() {
-    let (pool, mut request, mut inbox) = pool_with_a_drained_home(
-        Some(cairn_common::executor_protocol::ResidentProcessKind::Terminal { slug: "dev".into() }),
-        true,
-    );
+fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
+    for draining in [false, true] {
+        let (pool, mut request, mut inbox) = pool_with_a_drained_home(None, true);
+        let (generation, mut snapshot, health) = {
+            let mut connections = pool.lock_connections();
+            let entry = connections.get_mut("fedora").unwrap();
+            let occupancy = &mut Arc::make_mut(&mut entry.snapshot).cells[0].occupancy;
+            if draining {
+                occupancy.draining = Some(Default::default());
+            } else {
+                occupancy.command = Some(cairn_common::executor_protocol::ActiveCellRequest {
+                    executor_id: "fedora".into(),
+                    request_id: "running".into(),
+                    attempt_id: "attempt".into(),
+                    command: "build".into(),
+                    command_class: Default::default(),
+                    owner: None,
+                    priority: CellPriority::AgentInteractive,
+                    requesting_job_id: None,
+                    affinity_key: None,
+                    queued_at_unix_ms: 1,
+                    started_at_unix_ms: Some(2),
+                    stage: None,
+                    resource_reservation: Default::default(),
+                    learned_estimate: None,
+                    subscriber_count: 1,
+                });
+            }
+            (
+                entry.generation,
+                (*entry.snapshot).clone(),
+                (*entry.health).clone(),
+            )
+        };
+        assert!(pool
+            .resolve_residency_acquire_route(&mut request)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(ExecutorMessage::ResidencyRequest {
+                operation: ResidencyOperation::Release { .. },
+                ..
+            })
+        ));
+        assert!(
+            inbox.try_recv().is_err(),
+            "no command or process is cancelled"
+        );
+        pool.set_executor_snapshot("fedora", generation, snapshot.clone(), health.clone());
+        assert!(pool.residency_routes.lock().unwrap().is_empty());
+        home_route(&pool, "bbs", &request);
+        pool.set_executor_snapshot("fedora", generation, snapshot.clone(), health.clone());
+        assert_eq!(
+            pool.resolve_residency_acquire_route(&mut request)
+                .unwrap()
+                .unwrap()
+                .executor_id,
+            "bbs"
+        );
+        assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
+        assert!(
+            inbox.try_recv().is_err(),
+            "no repeated release while the batch finishes"
+        );
+        snapshot.cells.clear();
+        pool.set_executor_snapshot("fedora", generation, snapshot, health);
+        assert!(pool.releasing_residencies.lock().unwrap().is_empty());
+    }
+}
 
+#[test]
+fn a_named_drained_home_is_not_withdrawn() {
+    let (pool, mut request, mut inbox) = pool_with_a_drained_home(None, true);
+    request.executor = Some(ExecutorSelector {
+        name: Some("fedora".into()),
+        ..Default::default()
+    });
     assert_eq!(
         pool.resolve_residency_acquire_route(&mut request)
             .unwrap()
-            .map(|selected| selected.executor_id),
-        Some("fedora".to_string())
+            .unwrap()
+            .executor_id,
+        "fedora"
     );
-    assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
-    assert!(inbox.try_recv().is_err(), "nothing is released");
-    assert!(pool.take_environment_eviction(&request.holder).is_none());
+    assert!(inbox.try_recv().is_err());
+}
 
-    pool.drained_home_holding(&request.holder)
-        .expect("the batch is told it is on a drained machine");
-    // Keeping the resident environment does not admit new work, even when
-    // that work is pinned to the machine holding the terminal.
-    let mut pinned = residency_placement_request(&request);
-    pinned.pinned_executor_id = Some("fedora".into());
-    assert_eq!(
-        candidate_rejection(
-            &pool.lock_connections()["fedora"],
-            PlacementScope::of(&pinned),
-            unix_time_ms()
-        ),
-        Some(PlacementRejectionReason::Drained)
-    );
+/// A terminal binds its environment. Plain drain leaves it alone, and
+/// admission still refuses the next batch on that drained home.
+#[test]
+fn a_live_process_keeps_its_environment_on_a_drained_machine_and_says_so() {
+    use cairn_common::executor_protocol::ResidentProcessKind;
+    for kind in [
+        ResidentProcessKind::Terminal { slug: "dev".into() },
+        ResidentProcessKind::Repl {
+            slug: "python".into(),
+        },
+    ] {
+        let (pool, mut request, mut inbox) = pool_with_a_drained_home(Some(kind), true);
+
+        assert_eq!(
+            pool.resolve_residency_acquire_route(&mut request)
+                .unwrap()
+                .map(|selected| selected.executor_id),
+            Some("fedora".to_string())
+        );
+        assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
+        assert!(inbox.try_recv().is_err(), "nothing is released");
+        assert!(pool.take_environment_eviction(&request.holder).is_none());
+
+        pool.drained_home_holding(&request.holder)
+            .expect("the batch is told it is on a drained machine");
+        // Keeping the resident environment does not admit new work, even when
+        // that work is pinned to the machine holding the terminal.
+        let mut pinned = residency_placement_request(&request);
+        pinned.pinned_executor_id = Some("fedora".into());
+        assert_eq!(
+            candidate_rejection(
+                &pool.lock_connections()["fedora"],
+                PlacementScope::of(&pinned),
+                unix_time_ms()
+            ),
+            Some(PlacementRejectionReason::Drained)
+        );
+    }
 }
 
 /// Releasing an environment no other machine could take would only

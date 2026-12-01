@@ -1147,6 +1147,7 @@ pub(super) fn manual_check_no_verdict(outcome: &CheckOutcome) -> Option<ManualCh
         LaneExistence::Complete => return None,
         LaneExistence::Breaker { .. } => NO_VERDICT_SUPPRESSED.to_string(),
         LaneExistence::Died { kind } => match CheckFailureKind::from_stored(&kind) {
+            Some(CheckFailureKind::NotPlaceable) => kind,
             Some(failure) if failure.is_infrastructure() => "infrastructure".to_string(),
             _ => kind,
         },
@@ -1963,4 +1964,64 @@ pub(crate) async fn recover_manual_check_result(
     );
     result.capture = context.capture;
     Ok(result)
+}
+
+#[cfg(test)]
+impl CheckContractSnapshot {
+    pub(crate) fn for_cadence_test(orch: &Orchestrator, platform: &str) -> Self {
+        let configured_check: CheckCommand =
+            serde_yaml::from_str("command: echo checked\n").unwrap();
+        let placement = crate::execution::check_placement::EffectiveCheckPlacement {
+            selector: Some(cairn_common::executor_protocol::ExecutorSelector {
+                os: Some(platform.into()),
+                ..Default::default()
+            }),
+            verdict_platforms: vec![platform.into()],
+            executor_name: None,
+            note: None,
+        };
+        Self {
+            context: ManualCheckCacheContext {
+                project_id: "p".into(),
+                project_key: "cairn".into(),
+                job_id: "main:p".into(),
+                commit_sha: "tip".into(),
+                tree_hash: "tree".into(),
+                input_hash: "inputs".into(),
+                cacheable: true,
+                entry: None,
+            },
+            sealed_coordinate: crate::execution::cache::SealedCheckCoordinate::new(
+                "tip", "tip", "tree", "inputs",
+            ),
+            repository_path: orch.config_dir.to_string_lossy().into_owned(),
+            change: BaseRelativeChange {
+                jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+                repository: orch.config_dir.clone(),
+                base: "tip".into(),
+                head: "tip".into(),
+                target: "main".into(),
+                changed: vec![],
+                base_entries: None,
+                base_findings: None,
+            },
+            defined_by_commit: "tip".into(),
+            configured_check,
+            placement,
+            plan: CheckPlan {
+                name: "rust-tests".into(),
+                applies: true,
+                command: "echo checked".into(),
+                scope: CheckScope::Full,
+                resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+                verdict_environment_names: vec![],
+                verdict_platforms: vec![platform.into()],
+                verdict_runtime: vec![],
+                verdict_executor_ids: None,
+                config_error: None,
+            },
+            timeout_ms: 1000,
+            capture: None,
+        }
+    }
 }

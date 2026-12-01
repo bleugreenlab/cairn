@@ -1217,6 +1217,11 @@ impl Fleet {
                     warm,
                     preference: super::dispatcher::Preference {
                         restart_demoted: false,
+                        scratch_holder: request
+                            .scratch_sync
+                            .as_ref()
+                            .and_then(|estimate| estimate.holder_executor_id.as_deref())
+                            == Some(executor_id.as_str()),
                         role_affinity: preference_inputs::role_affinity(
                             request.publication.is_some(),
                             request.placement_work_class,

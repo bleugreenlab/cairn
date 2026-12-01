@@ -370,6 +370,57 @@ impl Fleet {
         machines
     }
 
+    /// Whether every known candidate for a check lane is deliberately held by
+    /// its operator. Detached candidates retain the same conservative platform
+    /// matching as `unplaceable_reason`; an undrained dark machine is not a drain.
+    pub(crate) fn check_candidates_operator_drained(
+        &self,
+        selector: Option<&ExecutorSelector>,
+        verdict_platforms: &[String],
+    ) -> bool {
+        let admits = |name: &str, os: &str| {
+            selector
+                .and_then(|s| s.name.as_deref())
+                .is_none_or(|wanted| executor_names_match(wanted, name))
+                && selector
+                    .and_then(|s| s.os.as_deref())
+                    .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
+                && (verdict_platforms.is_empty()
+                    || verdict_platforms.iter().any(|p| p.eq_ignore_ascii_case(os)))
+        };
+        let mut candidates: Vec<String> = self
+            .unattached_enrolled_remotes()
+            .into_iter()
+            .filter(|m| admits(&m.name, &m.os))
+            .map(|m| m.executor_id)
+            .collect();
+        {
+            let connections = self.lock_connections();
+            candidates.extend(
+                connections
+                    .iter()
+                    .filter(|(_, entry)| {
+                        admits(
+                            &executor_public_name(entry),
+                            &entry.advertisement.capabilities.os,
+                        ) && selector.is_none_or(|s| matches_selector(entry, s))
+                    })
+                    .map(|(id, _)| id.clone()),
+            );
+            if !connections.values().any(|entry| entry.colocated)
+                && admits(LOCAL_EXECUTOR_NAME, std::env::consts::OS)
+            {
+                candidates.push(COLOCATED_EXECUTOR_ID.to_string());
+            }
+        }
+        !candidates.is_empty()
+            && candidates.iter().all(|id| {
+                self.owned_drain_records(id)
+                    .iter()
+                    .any(|record| matches!(record.owner, cairn_config::drain::DrainOwner::Operator))
+            })
+    }
+
     /// Why no machine this fleet knows of could ever take work that asks for
     /// `selector` and counts its verdict from `verdict_platforms`, or `None`
     /// while one could.

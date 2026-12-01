@@ -162,75 +162,14 @@ fn meaningful_diagnostic(signature: &str) -> bool {
         .any(|word| signature.to_lowercase().contains(word))
 }
 
-/// A placement refusal ([`crate::fleet::Fleet::unplaceable_reason`]) ends by
-/// listing every machine the fleet knows of. That inventory moves whenever a
-/// machine attaches, detaches, re-advertises or re-enrolls under another name,
-/// while the cause (the requirement no machine satisfies) stays the same, so
-/// it is evidence and never identity. The list runs to the first full stop at
-/// parenthesis depth zero that ends a sentence: a machine's shortfall is a
-/// parenthesised sentence of its own, and a public name may be dotted.
-fn without_fleet_inventory(diagnostic: &str) -> String {
-    const MARKER: &str = "Known machines: ";
-    let mut out = String::with_capacity(diagnostic.len());
-    let mut rest = diagnostic;
-    while let Some(start) = rest.find(MARKER) {
-        let list = &rest[start + MARKER.len()..];
-        let mut depth = 0usize;
-        let mut end = None;
-        for (index, c) in list.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                '\n' if depth == 0 => end = Some(index),
-                '.' if depth == 0
-                    && list[index + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(char::is_whitespace) =>
-                {
-                    end = Some(index)
-                }
-                _ => {}
-            }
-            if end.is_some() {
-                break;
-            }
-        }
-        let Some(end) = end else { break };
-        out.push_str(&rest[..start + MARKER.len()]);
-        out.push_str("<fleet inventory>");
-        rest = &list[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn infrastructure_signature(diagnostic: &str) -> String {
-    let diagnostic = without_fleet_inventory(diagnostic);
-    let diagnostic = diagnostic.as_str();
-    // Delivery ids and attested commits vary between attempts. Keep numeric
-    // error codes: unlike elapsed time they can distinguish failure mechanisms.
-    static IDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{7,64})\b"
-    ).expect("valid infrastructure identity regex")
-    });
-    IDS.replace_all(
-        &ELAPSED.replace_all(diagnostic, "<elapsed>"),
-        |captures: &regex::Captures<'_>| {
-            let token = &captures[0];
-            if token.contains('-')
-                || token
-                    .chars()
-                    .any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit())
-            {
-                "<id>".to_string()
-            } else {
-                token.to_string()
-            }
-        },
+/// Incident identity uses the stored failure shape, never its changing blocker
+/// prose. Row-less failures have no measured shape and say so explicitly.
+fn infrastructure_signature(shape: Option<&str>, kind: Option<&str>) -> String {
+    format!(
+        "infra-shape-v1:substrate:{};kind:{}",
+        shape.unwrap_or("unrecorded"),
+        kind.unwrap_or("unknown")
     )
-    .into_owned()
 }
 
 fn lane_signature(diagnostic: &str) -> String {
@@ -771,13 +710,17 @@ pub(super) async fn record(
             row.map(|r| r.output_tail.as_str()).unwrap_or("")
         );
         let signature = if class == "infrastructure" {
-            match row {
+            let shape = match row {
                 Some(row) => db.query_opt_text(
-                    "SELECT failure_signature FROM check_result_observations WHERE project_id=?1 AND id=?2",
+                    "SELECT substrate_shape FROM check_result_observations WHERE project_id=?1 AND id=?2",
                     (project.to_string(), row.id.clone()),
-                ).await?.unwrap_or_else(|| infrastructure_signature(&diagnostic)),
-                None => infrastructure_signature(&diagnostic),
-            }
+                ).await?,
+                None => None,
+            };
+            infrastructure_signature(
+                shape.as_deref(),
+                row.and_then(|r| r.failure_kind.map(CheckFailureKind::as_str)),
+            )
         } else {
             lane_signature(&diagnostic)
         };
@@ -1944,22 +1887,6 @@ mod tests {
     #[test]
     fn signature_keeps_assertion_values_and_identity_lookup_is_exact() {
         assert_eq!(
-            infrastructure_signature(
-                "request aabbccdd-1111-2222-3333-444444444444 at abcdef012345 waited 5s: HTTP 503"
-            ),
-            infrastructure_signature(
-                "request 11223344-5555-6666-7777-888888888888 at 123456abcdef waited 8s: HTTP 503"
-            ),
-        );
-        assert_ne!(
-            infrastructure_signature("HTTP 503"),
-            infrastructure_signature("HTTP 401")
-        );
-        assert_ne!(
-            infrastructure_signature("error 2147500037"),
-            infrastructure_signature("error 2147942405")
-        );
-        assert_eq!(
             assertion_signature("thread 'test' (123) panicked at a.rs:2:\nassertion failed"),
             assertion_signature("thread 'test' (456) panicked at a.rs:3:\nassertion failed")
         );
@@ -1999,22 +1926,18 @@ mod tests {
     }
 
     #[test]
-    fn placement_signature_excludes_fleet_inventory_but_keeps_requirement_and_cause() {
-        let [a, b, c] = live_inventories().map(|known| unplaceable(SEATBELT, &known));
-        assert_eq!(infrastructure_signature(&a), infrastructure_signature(&b));
-        assert_eq!(infrastructure_signature(&a), infrastructure_signature(&c));
-        assert_eq!(
-            infrastructure_signature(&a),
-            infrastructure_signature(&unplaceable(SEATBELT, "none"))
+    fn infrastructure_signature_keeps_structured_shape_not_diagnostic_prose() {
+        assert_ne!(
+            infrastructure_signature(Some("draining"), Some("infrastructure")),
+            infrastructure_signature(Some("machine_unreachable"), Some("infrastructure")),
         );
-        // A machine's shortfall is a parenthesised sentence of its own, and a
-        // public name may be dotted; neither ends the inventory early.
+        assert_ne!(
+            infrastructure_signature(None, Some("infrastructure")),
+            infrastructure_signature(None, Some("storage")),
+        );
         assert_eq!(
-            infrastructure_signature(&a),
-            infrastructure_signature(&unplaceable(
-                SEATBELT,
-                "mac.lan (macos; bun, rust; nested sandbox writes denied (EPERM). Re-measure.), win (windows; not attached)"
-            ))
+            infrastructure_signature(None, None),
+            "infra-shape-v1:substrate:unrecorded;kind:unknown"
         );
     }
 
@@ -2100,25 +2023,145 @@ mod tests {
             assert!(bodies.contains(raw), "missing {raw}: {bodies}");
         }
 
-        // Same lane identity, another requirement or mechanism: distinct
-        // incidents, whichever issue ends up owning them.
+        // With no stored shape, do not infer a new mechanism from prose.
         record_placement_death(
             &db,
-            unplaceable("os macos with toolchains bun, rust on macos", &attached),
+            "the operator deliberately took this host offline; differently worded blocker".into(),
             "attempt-4",
             40_000,
         )
         .await
         .unwrap();
-        record_placement_death(
+        assert_eq!(count(&db, "main_incidents").await, 1);
+
+        async fn legacy_owner(db: &LocalDb, id: &str, number: i64, identity: &str) {
+            db.execute(
+                "INSERT INTO issues(id,project_id,number,title,description,status,parent_thread_id,created_at,updated_at)
+                 VALUES(?1,'p',?2,'Main infrastructure: legacy lane','old evidence','active','execution-thread',1,1)",
+                params![id, number],
+            ).await.unwrap();
+            db.execute(
+                "INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+                 VALUES('p',?1,1,?2,'legacy blocker prose','infrastructure',?3,1)",
+                params![format!("old-{id}"), identity, id],
+            ).await.unwrap();
+            db.execute(
+                "UPDATE projects SET next_issue_number=MAX(next_issue_number,?1) WHERE id='p'",
+                params![number + 1],
+            )
+            .await
+            .unwrap();
+        }
+        legacy_owner(&db, "legacy-linux", 2, "rust-tests:linux").await;
+        for (id, shape, prose) in [
+            ("drain-a", "draining", "operator is taking this host home"),
+            (
+                "drain-b",
+                "draining",
+                "new blocker text: machine deliberately offline",
+            ),
+            (
+                "lost",
+                "machine_unreachable",
+                "the undrained machine went dark",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO check_result_observations
+                 (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                  exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                  duration_ms,cadence,output_tail,executor_id,verdict_platform,selection,
+                  substrate_shape,failure_kind,failure_signature)
+                 VALUES(?1,'p',?1,?1,'rust-tests','input','env',1,'failed',1,0,1,1,1000,
+                        17,'main',?2,'host','linux','full',?3,'infrastructure',?2)",
+                params![id, prose, shape],
+            )
+            .await
+            .unwrap();
+            let row = load_row(&db, "proj", id, &names).await.unwrap();
+            record_verdict(
+                &db,
+                &CadenceVerdict::Death {
+                    row: Some(row),
+                    cause: prose.into(),
+                },
+                &Comparison::Baseline,
+                &Bracket::default(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            count(&db, "main_incidents").await,
+            4,
+            "one legacy and one structured draining fingerprint share an issue; real loss stays distinct"
+        );
+        assert_eq!(
+            count(&db, "issues").await,
+            3,
+            "upgrade creates no new alarm"
+        );
+        let draining_owner = db.query_one(
+            "SELECT issue_id FROM main_incidents WHERE signature=?1 AND identity='rust-tests:linux'",
+            params![infrastructure_signature(Some("draining"), Some("infrastructure"))],
+            |r| r.text(0),
+        ).await.unwrap();
+        assert_eq!(draining_owner, "legacy-linux");
+        let lost_owner = db.query_one(
+            "SELECT issue_id FROM main_incidents WHERE signature=?1 AND identity='rust-tests:linux'",
+            params![infrastructure_signature(Some("machine_unreachable"), Some("infrastructure"))],
+            |r| r.text(0),
+        ).await.unwrap();
+        assert_ne!(
+            lost_owner, draining_owner,
+            "legacy evidence cannot absorb different known shapes"
+        );
+
+        legacy_owner(&db, "legacy-a", 101, "ambiguous:linux").await;
+        legacy_owner(&db, "legacy-b", 100, "ambiguous:linux").await;
+        let verdict = CadenceVerdict::Death {
+            row: None,
+            cause: "blocker".into(),
+        };
+        let comparison = Comparison::Baseline;
+        let bracket = Bracket::default();
+        let report = CadenceReport {
+            check: "ambiguous",
+            platform: "linux",
+            kind: LaneVerdict::PerTest,
+            commit: Some("tip"),
+            verdict: &verdict,
+            comparison: &comparison,
+            bracket: &bracket,
+            now_ms: 50_000,
+            rearmed: None,
+        };
+        record(
             &db,
-            "infrastructure: ExecutorUnavailable: nothing answered within 120s".into(),
-            "attempt-5",
-            50_000,
+            "p",
+            "proj",
+            "testing",
+            &report,
+            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            Some(("ambiguous-upgrade", 50_000)),
+            &names,
         )
         .await
         .unwrap();
-        assert_eq!(count(&db, "main_incidents").await, 3);
+        assert_eq!(count(&db, "issues").await, 5);
+        let owner = db.query_one(
+            "SELECT issue_id FROM main_incidents WHERE identity='ambiguous:linux' AND signature=?1",
+            params![infrastructure_signature(None, None)],
+            |r| r.text(0),
+        ).await.unwrap();
+        assert_eq!(
+            owner, "legacy-b",
+            "the lowest open issue number owns the upgrade"
+        );
+        assert_eq!(db.query_one(
+            "SELECT COUNT(*) FROM main_incident_evidence WHERE event_key='ambiguous-upgrade' AND filed_at IS NOT NULL",
+            (), |r| r.i64(0),
+        ).await.unwrap(), 1, "duplicate legacy owners cannot leave filing pending");
     }
 
     async fn labelled_issue(db: &LocalDb, number: i64, status: &str, label: &str) {
@@ -2242,12 +2285,34 @@ mod tests {
             .unwrap();
         assert_eq!((number, class.as_str()), (1, "infrastructure"));
         labelled_issue(&db, 2, "active", "incident:infrastructure:rust-tests:macos").await;
+        // Different prose is still the same unknown shape; its durable owner wins.
         rowless_macos_death(&db, "a different cause", "attempt-2")
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
         assert_eq!(count(&db, "issues").await, 2);
         assert_eq!(count(&db, "main_incidents").await, 1);
+
+        // Without a durable fingerprint owner, two explicit labels are ambiguous.
+        let (_other_temp, other_db) = fixture().await;
+        labelled_issue(
+            &other_db,
+            1,
+            "failed",
+            "incident:infrastructure:rust-tests:macos",
+        )
+        .await;
+        labelled_issue(
+            &other_db,
+            2,
+            "active",
+            "incident:infrastructure:rust-tests:macos",
+        )
+        .await;
+        rowless_macos_death(&other_db, "No machine satisfies os macos", "attempt-3")
+            .await
+            .unwrap_err();
+        assert_eq!(count(&other_db, "issues").await, 2);
+        assert_eq!(count(&other_db, "main_incidents").await, 0);
     }
 
     #[tokio::test]

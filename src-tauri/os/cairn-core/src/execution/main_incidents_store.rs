@@ -404,6 +404,40 @@ pub(super) async fn linked_issue_uri(
     .await
 }
 
+/// Legacy prose ownership is upgraded once, within the filing transaction.
+/// An issue that already owns a structured shape cannot claim another through
+/// its old row. Duplicate legacy owners choose the lowest open issue number,
+/// matching test-identity ownership, rather than leaving evidence unfiled.
+/// Explicit ownership selected by the caller remains authoritative.
+async fn legacy_infrastructure_owner_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    draft: &IncidentDraft,
+) -> DbResult<Option<String>> {
+    if draft.class != "infrastructure" || !draft.signature.starts_with("infra-shape-v1:") {
+        return Ok(None);
+    }
+    let mut rows = conn
+        .query(
+            "SELECT DISTINCT i.id,i.number FROM main_incidents m
+         JOIN issues i ON i.id=m.issue_id AND i.project_id=m.project_id
+         WHERE m.project_id=?1 AND m.class='infrastructure' AND m.identity=?2
+           AND m.signature NOT LIKE 'infra-shape-v1:%'
+           AND i.status NOT IN ('closed','merged')
+           AND i.closed_at IS NULL AND i.merged_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM main_incidents s
+               WHERE s.project_id=m.project_id AND s.issue_id=m.issue_id
+                 AND s.class=m.class AND s.identity=m.identity
+                 AND s.signature LIKE 'infra-shape-v1:%'
+           )
+         ORDER BY i.number,i.id LIMIT 1",
+            params![project_id, draft.identity.as_str()],
+        )
+        .await?;
+    rows.next().await?.map(|r| r.text(0)).transpose()
+}
+
 async fn file_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -458,6 +492,11 @@ async fn file_conn(
                 }
             }
         }
+    }
+    if target.is_none() {
+        target = legacy_infrastructure_owner_conn(conn, project_id, &draft)
+            .await?
+            .map(|issue_id| (issue_id, generation));
     }
     let mut created = false;
     let (issue_id, target_generation) = match target {

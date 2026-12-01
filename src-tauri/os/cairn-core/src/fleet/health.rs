@@ -498,11 +498,25 @@ impl Fleet {
                         && now.saturating_sub(evidence.recorded_unix_ms)
                             < GRANT_CONFIRMATION_GRACE_MS)
             });
+            let mut releasing = self.releasing_residencies.lock().unwrap();
+            releasing.retain(|(machine, _), (session, fence)| {
+                machine != executor_id
+                    || (*session == generation
+                        && routes.iter().any(|(_, reported)| reported == fence))
+            });
             known.retain(|key, route| {
                 key.0.as_str() != executor_id || route.pending || granted.contains_key(key)
             });
             drop(granted);
             for (route, fence) in routes {
+                // Release waits behind a bound batch's operation lock. Its
+                // snapshots must not restore the home while it finishes.
+                if releasing
+                    .get(&(executor_id.to_string(), route.holder.storage_key()))
+                    .is_some_and(|(session, released)| *session == generation && *released == fence)
+                {
+                    continue;
+                }
                 // One owner, one environment. A machine coming back with a cell
                 // for an owner that another live machine now hosts is reporting a
                 // leftover from before it went away: recording it would leave the

@@ -93,11 +93,16 @@ pub(crate) struct Candidate {
 pub(crate) struct Preference {
     pub(crate) restart_demoted: bool,
     pub(crate) role_affinity: bool,
+    pub(crate) scratch_holder: bool,
 }
 
 impl Preference {
-    fn order(self) -> (bool, bool) {
-        (self.restart_demoted, !self.role_affinity)
+    fn order(self) -> (bool, bool, bool) {
+        (
+            self.restart_demoted,
+            !self.role_affinity,
+            !self.scratch_holder,
+        )
     }
 }
 
@@ -588,8 +593,10 @@ impl Dispatcher {
             "memory capacity"
         } else if here.preference.restart_demoted != preferred.preference.restart_demoted {
             "surviving runner restarts"
-        } else {
+        } else if here.preference.role_affinity != preferred.preference.role_affinity {
             "its dedicated service or publication role"
+        } else {
+            "its live scratch holder"
         };
         Some((
             entry.prefer_until_unix_ms.saturating_sub(now_unix_ms),
@@ -1798,7 +1805,7 @@ impl Dispatcher {
         }
         type Fitting = (
             (bool, Reverse<Option<Option<u64>>>, bool),
-            (bool, bool, bool),
+            (bool, bool, bool, bool),
             u64,
             MachineId,
             u64,
@@ -1832,6 +1839,7 @@ impl Dispatcher {
                     (
                         candidate.preference.restart_demoted,
                         !candidate.preference.role_affinity,
+                        !candidate.preference.scratch_holder,
                         !candidate.warm,
                     ),
                     left_after(&announced.left, &candidate.need),
@@ -2451,6 +2459,7 @@ mod tests {
             Preference {
                 restart_demoted: true,
                 role_affinity: false,
+                scratch_holder: false,
             },
         );
         check_preference(
@@ -2458,7 +2467,19 @@ mod tests {
             Preference {
                 restart_demoted: true,
                 role_affinity: true,
+                scratch_holder: false,
             },
+        );
+    }
+
+    #[test]
+    fn scratch_holder_is_preferred_but_a_full_holder_does_not_pin() {
+        check_preference(
+            Preference {
+                scratch_holder: true,
+                ..Preference::default()
+            },
+            Preference::default(),
         );
     }
 
@@ -2468,6 +2489,7 @@ mod tests {
             Preference {
                 restart_demoted: false,
                 role_affinity: true,
+                scratch_holder: false,
             },
             Preference::default(),
         );
@@ -3454,6 +3476,7 @@ mod tests {
             preference: Preference {
                 restart_demoted: rng.gen_bool(0.3),
                 role_affinity: rng.gen_bool(0.3),
+                scratch_holder: false,
             },
             key: HardKey {
                 deferred: rng.gen_bool(0.2),

@@ -270,6 +270,7 @@ struct PendingLifetimeResult {
     granted_entry_id: Option<String>,
 }
 type PendingResidencyResults = HashMap<String, PendingLifetimeResult>;
+type ReleasingResidencies = HashMap<(String, String), (u64, ResidencyFence)>;
 
 struct PendingMaterializationRead {
     executor_id: String,
@@ -1331,6 +1332,9 @@ pub struct Fleet {
     /// could be acquired anywhere else before it gives one up.
     colocated_population_projects: Arc<Mutex<HashSet<String>>>,
     residency_routes: Arc<Mutex<HashMap<(String, String), ResidencyRoute>>>,
+    /// Fences released while their bound batches finish, excluded from routes
+    /// until the executor reports them gone or changes incarnation.
+    releasing_residencies: Arc<Mutex<ReleasingResidencies>>,
     residency_route_path: Arc<Option<PathBuf>>,
     residency_route_store_error: Arc<Mutex<Option<String>>>,
     /// The cell each residency result returned, by executor and holder, held

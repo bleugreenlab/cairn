@@ -7420,12 +7420,12 @@ async fn prepare_and_run_batch(
         }
         _ => (None, None),
     };
-    let mut effective =
-        selector::EffectiveSelector::declared(payload.executor.as_ref(), node_default);
+    let effective = selector::EffectiveSelector::declared(payload.executor.as_ref(), node_default);
     // What the holders' affinity did with this batch. Carried to every
     // outcome, so a refusal on a holder's machine names the holder rather than
     // reading as a selector the agent passed.
     let mut scratch_affinity: Option<String> = None;
+    let mut scratch_holder = None;
     if let (None, Some((_, resolved)), Some(db), Some(ctx)) = (
         effective.as_ref(),
         node_scratch.as_ref(),
@@ -7435,18 +7435,7 @@ async fn prepare_and_run_batch(
         if let Some(affinity) =
             crate::node_scratch::holders::affinity(orch, db, resolved, &ctx.job_id).await
         {
-            if let Some(name) = affinity
-                .executor_id
-                .as_deref()
-                .and_then(|executor_id| orch.fleet.executor_display_name(executor_id))
-            {
-                effective = Some(selector::EffectiveSelector::from_affinity(
-                    ExecutorSelector {
-                        name: Some(name),
-                        ..ExecutorSelector::default()
-                    },
-                ));
-            }
+            scratch_holder = affinity.executor_id;
             scratch_affinity = Some(affinity.note);
         }
     }
@@ -7711,6 +7700,9 @@ async fn prepare_and_run_batch(
             if let Some((_, resolved)) = node_scratch.as_ref() {
                 template.scratch_sync =
                     Some(crate::node_scratch::placement::estimate(orch, resolved).await);
+                if let Some(estimate) = template.scratch_sync.as_mut() {
+                    estimate.holder_executor_id = scratch_holder;
+                }
             }
             let placement = BatchPlacement {
                 // An agent job executes everything in one home: this batch, the
@@ -9191,9 +9183,7 @@ struct BatchPlacement {
     /// result's first line says so.
     node_default: bool,
     /// What the batch's caller declared, which the job's home is acquired
-    /// under. Not the template's selector, which also holds the scratch
-    /// affinity guess: a guess may send the batch somewhere, but it must never
-    /// settle where the job's home lives.
+    /// under. Affinity reaches acquisition only as a preference, never a selector.
     home_selector: Option<ExecutorSelector>,
     /// The machine a commitless batch sent off a busy home is pinned to when
     /// it named none: the home's own, on a cell of its own there.

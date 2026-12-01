@@ -4034,3 +4034,19 @@ pub(super) fn review_tree_gate_result(outcomes: Vec<CheckOutcome>) -> ReviewTree
         None => ReviewTreeGateResult::Green,
     }
 }
+
+impl CheckContractSnapshot {
+    pub(crate) fn cadence_placement(
+        &self,
+    ) -> crate::execution::check_placement::EffectiveCheckPlacement {
+        self.placement.clone()
+    }
+
+    /// Deliberately unavailable capacity is not a failed main detector.
+    pub(crate) fn cadence_deferred(&self, fleet: &crate::fleet::Fleet) -> bool {
+        fleet.check_candidates_operator_drained(
+            self.placement.selector.as_ref(),
+            &self.placement.verdict_platforms,
+        )
+    }
+}

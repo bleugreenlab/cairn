@@ -1583,6 +1583,7 @@ mod resident_callback_tests {
             job_id: job_id.into(),
         };
         let warmth = ScratchSyncEstimate {
+            holder_executor_id: None,
             per_executor_ms: Default::default(),
             uncovered_ms: 5,
         };

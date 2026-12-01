@@ -1519,6 +1519,9 @@ async fn record_adopted_batch(
                     // claim write failed. Only successful API completion proves
                     // its finalization edge ran; retry delivered receipts too.
                     log::error!("could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying", waiter.consumer_ref);
+                    if let crate::execution::cache::ObservationWriteError::Refused(_) = &error {
+                        return Err(error.to_string());
+                    }
                     #[cfg(test)]
                     crate::execution::checks::notify_adoption_retry(
                         &observations[index],
@@ -2066,6 +2069,8 @@ async fn project_key(db: &LocalDb, project_id: &str) -> Result<String, String> {
 }
 
 enum LaneAttempt {
+    /// No run was offered; retry when capacity attaches or is undrained.
+    Deferred,
     /// A complete cadence row already answers this lane for these inputs.
     Covered(CadenceRow),
     Verdict(CadenceVerdict, Attempted),
@@ -2086,11 +2091,27 @@ async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, trigger: T
         }
     };
     let context = &tip.context(trigger);
-    // Before the run, so a streak a boot raised is announced whatever the run
-    // then does and however long it takes.
-    restart_streaks::announce_rise(orch, &db, &tip.project_id, lane).await;
-    match attempt_lane(orch, db.clone(), context, lane).await {
+    let contract = resolve_lane_contract(orch, db.clone(), context, lane).await;
+    run_resolved_lane(orch, db, context, lane, contract).await;
+}
+
+/// The report boundary after immutable contract resolution. Coverage is read
+/// before capacity: an already-recorded run may still owe its incident filing.
+async fn run_resolved_lane(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+    contract: Result<CheckContractSnapshot, String>,
+) {
+    let attempt = attempt_lane(orch, db.clone(), context, lane, contract).await;
+    if matches!(attempt, LaneAttempt::Deferred) {
+        return;
+    }
+    match attempt {
+        LaneAttempt::Deferred => unreachable!("deferred lanes do not report"),
         LaneAttempt::Covered(row) => {
+            restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
             // The observation may have committed immediately before a crash or
             // a failed issue write. Coverage must not skip that filing retry.
             replay_covered_incidents(orch, &db, context, lane, &row).await;
@@ -2125,6 +2146,7 @@ async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, trigger: T
             }
         }
         LaneAttempt::Verdict(verdict, attempted) => {
+            restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
             let verdict = cancelled_by_restart(verdict, orch.fleet.runner_stopping_since());
             if matches!(verdict, CadenceVerdict::Death { .. }) {
                 rearm_on_debt_settlement(orch, context, lane);
@@ -2176,7 +2198,7 @@ async fn main_cadence_delivery_requests(
     project: &str,
     lane: &CadenceLane,
     observation: &str,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, crate::execution::cache::ObservationWriteError> {
     let purpose =
         crate::fleet::purpose::PurposeKey::main_cadence(project, &lane.check, &lane.platform)
             .to_string();
@@ -2196,7 +2218,7 @@ async fn main_cadence_delivery_requests(
         |row| Ok((row.text(0)?, row.text(1)?)),
     )
     .await
-    .map_err(|error| error.to_string())
+    .map_err(crate::execution::cache::ObservationWriteError::from)
 }
 
 async fn report_live_lane(
@@ -2255,10 +2277,7 @@ async fn report_live_lane(
     loop {
         let delivered = async {
             if let Some(guard) = &attempted.consumer_guard {
-                return guard
-                    .deliver(&observation)
-                    .await
-                    .map_err(|error| error.to_string());
+                return guard.deliver(&observation).await;
             }
             for identity in main_cadence_delivery_requests(
                 &orch.db.local,
@@ -2276,14 +2295,19 @@ async fn report_live_lane(
                         &purpose,
                         &observation,
                     )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await?;
             }
-            Ok::<_, String>(())
+            Ok::<_, crate::execution::cache::ObservationWriteError>(())
         }
         .await;
         match delivered {
             Ok(()) => break,
+            Err(crate::execution::cache::ObservationWriteError::Refused(error)) => {
+                log::error!(
+                    "live cadence delivery was refused: {error}; not retrying an immutable refusal"
+                );
+                break;
+            }
             Err(error) => {
                 log::error!("could not confirm live cadence delivery: {error}; retaining its consumer and retrying");
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
@@ -2397,6 +2421,7 @@ async fn attempt_lane(
     db: Arc<LocalDb>,
     context: &PassContext<'_>,
     lane: &CadenceLane,
+    contract: Result<CheckContractSnapshot, String>,
 ) -> LaneAttempt {
     let death = |cause: String| {
         LaneAttempt::Verdict(
@@ -2404,7 +2429,7 @@ async fn attempt_lane(
             Attempted::default(),
         )
     };
-    let contract = match resolve_lane_contract(orch, db.clone(), context, lane).await {
+    let contract = match contract {
         Ok(contract) => contract,
         Err(error) => return death(error),
     };
@@ -2451,7 +2476,13 @@ async fn attempt_lane(
             ),
         }
     }
+    if contract.cadence_deferred(&orch.fleet) {
+        return LaneAttempt::Deferred;
+    }
+    // A deliberate deferral is silent; an actual run announces before it waits.
+    restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
     let short = short_commit(context.commit);
+    let placement = contract.cadence_placement();
     let result = match execute_check_contract(
         orch,
         db.clone(),
@@ -2496,6 +2527,17 @@ async fn attempt_lane(
             )
         }
     };
+    if result
+        .no_verdict
+        .as_ref()
+        .is_some_and(|no_verdict| no_verdict.kind == CheckFailureKind::NotPlaceable.as_str())
+        && orch.fleet.check_candidates_operator_drained(
+            placement.selector.as_ref(),
+            &placement.verdict_platforms,
+        )
+    {
+        return LaneAttempt::Deferred;
+    }
     let attempted = Attempted {
         consumer_guard: result.consumer_guard.clone(),
         ..attempted
@@ -10377,6 +10419,148 @@ mod tests {
         )
         .build();
         (orch, db)
+    }
+
+    #[tokio::test]
+    async fn a_deferred_lane_is_silent_releases_its_slot_and_keeps_covered_filing() {
+        let root = tempfile::tempdir().unwrap();
+        let (orch, db) = notifying_orchestrator(&root).await;
+        orch.fleet
+            .declare_enrolled_remote("win", "win", "windows", "x86_64");
+        let mut config = cairn_config::fleet::FleetConfig::default();
+        let principal = cairn_common::identity::PrincipalRef::Human {
+            issuer: "test".into(),
+            subject: "operator".into(),
+            organization: None,
+        };
+        config
+            .drains
+            .impose_operator("win", &principal, "maintenance", &[], 1)
+            .unwrap();
+        orch.fleet.publish_drain_projection(&config);
+        let lane = CadenceLane {
+            platform: "windows".into(),
+            ..linux_lane()
+        };
+        let mut tip = tip("p", "tip");
+        tip.repository = root.path().join("absent-repo");
+        let context = tip.context(Trigger::Startup);
+        assert!(orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .offer(&lane, &tip, Trigger::Startup, 1));
+        run_resolved_lane(
+            &orch,
+            db.clone(),
+            &context,
+            &lane,
+            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
+        )
+        .await;
+        assert!(
+            last_outcomes(&orch, "p").is_empty(),
+            "deferral produced no report"
+        );
+        for table in [
+            "check_result_observations",
+            "check_result_cache",
+            "main_incident_sources",
+            "main_incidents",
+            "messages",
+            "attention_pushes",
+        ] {
+            assert_eq!(
+                db.query_one(format!("SELECT COUNT(*) FROM {table}"), (), |r| r.i64(0))
+                    .await
+                    .unwrap(),
+                0,
+                "deferral wrote {table}"
+            );
+        }
+        // This is start_lane's unconditional completion edge, not a verdict edge.
+        assert!(orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .lane_finished("p", &lane, 2)
+            .is_none());
+        assert!(orch.main_cadence.lock().unwrap().in_flight("p").is_none());
+        orch.fleet
+            .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
+        assert!(orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .offer(&lane, &tip, Trigger::Heartbeat, 3));
+        orch.main_cadence
+            .lock()
+            .unwrap()
+            .lane_finished("p", &lane, 4);
+
+        // A recorded red still owes filing even if its machine is now drained.
+        orch.fleet.publish_drain_projection(&config);
+        db.execute_script(
+            "INSERT INTO check_result_observations
+             (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+              exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+              duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,selection)
+             VALUES('covered','p','tip','t','rust-tests','inputs','env',
+                    100,'failed',1,0,1,1,1000,5,'main:p','main','','win','windows','h-covered','full');
+             INSERT INTO check_test_results(observation_id,test_id,status,failure_excerpt)
+             VALUES('covered','test','failed','boom');",
+        )
+        .await
+        .unwrap();
+        run_resolved_lane(
+            &orch,
+            db.clone(),
+            &context,
+            &lane,
+            Ok(CheckContractSnapshot::for_cadence_test(&orch, "windows")),
+        )
+        .await;
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM issues", (), |r| r.i64(0))
+                .await
+                .unwrap(),
+            1,
+            "coverage must retry incident filing before checking current capacity"
+        );
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM check_result_observations", (), |r| r
+                .i64(0))
+                .await
+                .unwrap(),
+            1,
+            "coverage never submits another run"
+        );
+
+        // Missing capacity is not an operator decision and must remain visible.
+        let missing_root = tempfile::tempdir().unwrap();
+        let (missing_orch, missing_db) = notifying_orchestrator(&missing_root).await;
+        run_resolved_lane(
+            &missing_orch,
+            missing_db.clone(),
+            &context,
+            &lane,
+            Ok(CheckContractSnapshot::for_cadence_test(
+                &missing_orch,
+                "windows",
+            )),
+        )
+        .await;
+        let outcomes = last_outcomes(&missing_orch, "p");
+        assert_eq!(outcomes.len(), 1, "missing capacity must report");
+        assert_eq!(outcomes[0].summary, "did not complete (death)");
+        assert_eq!(
+            missing_db
+                .query_one("SELECT COUNT(*) FROM main_incidents", (), |r| r.i64(0))
+                .await
+                .unwrap(),
+            1,
+            "missing capacity must file its lane incident"
+        );
     }
 
     #[tokio::test]
