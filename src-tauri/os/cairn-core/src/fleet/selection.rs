@@ -76,22 +76,51 @@ pub(super) fn missing_wait_reason_is_new(
     })
 }
 
-pub(super) fn deadline_evidence(
+/// What a connected executor's work is waiting on, with its link judged by the
+/// one staleness rule ([`judge_link`]). A peer silent past the freshness bound
+/// while the runner was listening reads `ConnectedStalled`; anything else
+/// keeps what the executor reported. A runner that was not listening cannot
+/// charge the peer, and once the link's reader has stamped its clock the wall
+/// clock, which runs on while the runner's own host sleeps, is not consulted.
+pub(super) fn link_deadline_evidence(
+    entry: &ExecutorConnectionState,
     now_unix_ms: u64,
-    authoritative_last_progress_unix_ms: u64,
     evidence: ExecutorSubstrateEvidence,
 ) -> ExecutorSubstrateEvidence {
-    if now_unix_ms.saturating_sub(authoritative_last_progress_unix_ms)
-        <= EXECUTOR_PROGRESS_FRESHNESS_MS
-    {
+    match judge_link(entry, now_unix_ms, EXECUTOR_PROGRESS_FRESHNESS_MS) {
+        link_clock::LinkJudgement::PeerSilent { .. } => {
+            stalled_evidence(entry.last_progress_unix_ms, evidence)
+        }
+        link_clock::LinkJudgement::Fresh | link_clock::LinkJudgement::JudgeAbsent { .. } => {
+            evidence
+        }
+    }
+}
+
+/// What the colocated substrate's work is waiting on when no connection holds
+/// it, judged by when the substrate last reported progress. This measures the
+/// substrate's progress, not a link, so it is not a link verdict.
+pub(super) fn substrate_deadline_evidence(
+    now_unix_ms: u64,
+    last_progress_unix_ms: u64,
+    evidence: ExecutorSubstrateEvidence,
+) -> ExecutorSubstrateEvidence {
+    if now_unix_ms.saturating_sub(last_progress_unix_ms) <= EXECUTOR_PROGRESS_FRESHNESS_MS {
         evidence
     } else {
-        ExecutorSubstrateEvidence {
-            state: ExecutorSubstrateState::ConnectedStalled,
-            since_unix_ms: authoritative_last_progress_unix_ms,
-            last_progress_unix_ms: authoritative_last_progress_unix_ms,
-            ..evidence
-        }
+        stalled_evidence(last_progress_unix_ms, evidence)
+    }
+}
+
+fn stalled_evidence(
+    last_progress_unix_ms: u64,
+    evidence: ExecutorSubstrateEvidence,
+) -> ExecutorSubstrateEvidence {
+    ExecutorSubstrateEvidence {
+        state: ExecutorSubstrateState::ConnectedStalled,
+        since_unix_ms: last_progress_unix_ms,
+        last_progress_unix_ms,
+        ..evidence
     }
 }
 

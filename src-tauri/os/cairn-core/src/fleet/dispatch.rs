@@ -6,8 +6,9 @@ use super::relay_authority::{RunnerCallbackContext, RunnerContextEntry};
 use super::requirements::runs_project_setup;
 use super::residency_routes::{link_silence_ms, residency_core_failure, residency_queue_entry_id};
 use super::selection::{
-    deadline_evidence, describe_room_taken_first, project_config_refusal, record_command_outcome,
-    AboveMemoryCeiling, Placement, ReservationPlan, SelectedExecutor,
+    describe_room_taken_first, link_deadline_evidence, project_config_refusal,
+    record_command_outcome, substrate_deadline_evidence, AboveMemoryCeiling, Placement,
+    ReservationPlan, SelectedExecutor,
 };
 #[cfg(test)]
 use super::ResultAckProbe;
@@ -1133,17 +1134,11 @@ impl Fleet {
         executor_id: &str,
         generation: u64,
     ) -> ExecutorSubstrateEvidence {
-        let entry = self
-            .lock_connections()
+        let connections = self.lock_connections();
+        let Some(entry) = connections
             .get(executor_id)
             .filter(|entry| entry.generation == generation)
-            .map(|entry| {
-                (
-                    entry.snapshot.substrate_state.clone(),
-                    entry.last_progress_unix_ms,
-                )
-            });
-        let Some((reported, last_progress_unix_ms)) = entry else {
+        else {
             let now = unix_time_ms();
             return ExecutorSubstrateEvidence::without_queue(
                 ExecutorSubstrateState::ConnectedStalled,
@@ -1151,14 +1146,14 @@ impl Fleet {
                 now,
             );
         };
-        let evidence = reported.unwrap_or_else(|| {
+        let evidence = entry.snapshot.substrate_state.clone().unwrap_or_else(|| {
             ExecutorSubstrateEvidence::without_queue(
                 ExecutorSubstrateState::ConnectedStalled,
-                last_progress_unix_ms,
-                last_progress_unix_ms,
+                entry.last_progress_unix_ms,
+                entry.last_progress_unix_ms,
             )
         });
-        deadline_evidence(unix_time_ms(), last_progress_unix_ms, evidence)
+        link_deadline_evidence(entry, unix_time_ms(), evidence)
     }
 
     pub(super) fn coalesced_leader(&self, identity: &RequestIdentity) -> Option<RequestIdentity> {
@@ -1387,7 +1382,11 @@ impl Fleet {
                     )
                 },
                 |evidence| {
-                    deadline_evidence(unix_time_ms(), evidence.last_progress_unix_ms, evidence)
+                    substrate_deadline_evidence(
+                        unix_time_ms(),
+                        evidence.last_progress_unix_ms,
+                        evidence,
+                    )
                 },
             );
         };
@@ -1432,7 +1431,7 @@ impl Fleet {
                     oldest_running_started_at_unix_ms,
                 }
             });
-        deadline_evidence(unix_time_ms(), entry.last_progress_unix_ms, evidence)
+        link_deadline_evidence(entry, unix_time_ms(), evidence)
     }
 
     pub(crate) fn record_cached_completion(

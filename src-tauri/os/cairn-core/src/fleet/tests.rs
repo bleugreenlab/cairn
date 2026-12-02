@@ -4236,7 +4236,7 @@ fn connected_stalled_is_observable_well_before_remediation_fires() {
     let stalled_at = unix_time_ms() + EXECUTOR_PROGRESS_FRESHNESS_MS + 1;
 
     assert_eq!(
-        deadline_evidence(
+        substrate_deadline_evidence(
             stalled_at,
             pool.lock_connections()
                 .get(COLOCATED_EXECUTOR_ID)
@@ -8999,13 +8999,51 @@ fn removing_a_remote_generation_leaves_the_colocated_generation_stable() {
     fleet.lock_connections().insert(remote_id, remote);
     fleet.lock_connections().insert(local_id, local);
 
-    assert_eq!(
-        fleet.managed_link_silence_ms("bglab-ub", 1, NOW + 10),
-        Some(10)
-    );
+    assert!(fleet.link_clock("bglab-ub", 1).is_some());
     assert!(fleet.disconnect_advertised_executor("bglab-ub", 1));
-    assert_eq!(fleet.managed_link_silence_ms("bglab-ub", 1, NOW + 10), None);
+    assert!(fleet.link_clock("bglab-ub", 1).is_none());
     assert_eq!(fleet.executor_generation(), Some(1));
+}
+
+/// The deadline evidence a waiting request reads is the link's own verdict.
+/// A peer silent while the runner listened is stalled. A runner that was not
+/// listening keeps the report, because it cannot charge the peer. A link heard
+/// from moments ago keeps it however old the wall-clock stamp is, which is
+/// the runner's host having slept rather than the peer having stopped.
+#[test]
+fn deadline_evidence_is_the_links_verdict_not_the_wall_clocks() {
+    let reported = ExecutorSubstrateEvidence::without_queue(
+        ExecutorSubstrateState::ExecutionRunning,
+        NOW,
+        NOW,
+    );
+    let evidence_when = |received_ago_ms: u64, reader_ago_ms: u64| {
+        let fleet = Fleet::default();
+        let (executor_id, mut entry) = fleet_entry("bglab-ub", "linux", 0, &[]);
+        Arc::make_mut(&mut entry.snapshot).substrate_state = Some(reported.clone());
+        entry.link_clock.stage(received_ago_ms, reader_ago_ms);
+        let generation = entry.generation;
+        fleet.lock_connections().insert(executor_id.clone(), entry);
+        fleet.executor_deadline_evidence(&executor_id, generation)
+    };
+    let silent = EXECUTOR_PROGRESS_FRESHNESS_MS + 5_000;
+
+    let stalled = evidence_when(silent, 0);
+    assert_eq!(stalled.state, ExecutorSubstrateState::ConnectedStalled);
+    assert_eq!(stalled.last_progress_unix_ms, NOW);
+
+    assert_eq!(
+        evidence_when(silent, link_clock::READER_ABSENT_AFTER_MS + 1_000),
+        reported,
+        "a runner that was not listening cannot charge the peer"
+    );
+
+    assert!(unix_time_ms().saturating_sub(NOW) > EXECUTOR_PROGRESS_FRESHNESS_MS);
+    assert_eq!(
+        evidence_when(0, 0),
+        reported,
+        "an old wall stamp on a link heard from just now is not a stall"
+    );
 }
 
 #[test]

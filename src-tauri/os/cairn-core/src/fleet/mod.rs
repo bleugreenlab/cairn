@@ -221,7 +221,7 @@ use purpose::{PurposeAdmissionGuard, PurposeGate};
 #[cfg(test)]
 use residency_routes::residency_core_failure;
 #[cfg(test)]
-use selection::deadline_evidence;
+use selection::substrate_deadline_evidence;
 
 /// `5h57m`, `3m12s`, `41s`: a duration read at a glance in a diagnostic.
 pub(crate) fn compact_duration(ms: u64) -> String {

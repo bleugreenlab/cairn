@@ -10225,6 +10225,24 @@ pub struct LearnedResourceEstimate {
 /// so the merged head it answers names nothing private, and a newer executor
 /// switching to that head would widen the private files of the very machine
 /// that wrote them. That is why the number moves.
+///
+/// cairn/7927 does not move the number. Both ends of a link now give up on a
+/// silent peer at the application level, within
+/// [`EXECUTOR_LINK_PEER_GIVE_UP_MS`]. The runner writes to an executor from a
+/// writer task of its own and ends the link when one write blocks that long,
+/// so its reader keeps reading and its link clock keeps ticking through a
+/// stalled write. The executor sends a WebSocket Ping every
+/// [`EXECUTOR_LINK_PING_INTERVAL_MS`] and ends the session, then redials, when
+/// it has heard nothing at all from the runner for that long. Pings and pongs
+/// are WebSocket control frames below the message protocol: no
+/// [`ExecutorMessage`] variant, field, or default changes. What a runner gets
+/// wrong talking to an older executor: nothing; that executor sends no pings
+/// and notices a dead runner only when its kernel does, as before. What a newer
+/// executor gets from an older runner: its pongs, because every runner since
+/// 2026-07-12 answers a Ping with a Pong from its reader (the operator's
+/// current runner, built from 1c521424, included), and tungstenite answers one
+/// underneath besides. So an idle, healthy, older runner is never read as
+/// silent.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 182;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -10680,10 +10698,14 @@ const _: () = assert!(EXECUTOR_LINK_STALL_REMEDIATION_MS >= 5 * EXECUTOR_HEARTBE
 /// once its peer has stopped answering.
 ///
 /// The application's evidenced-silence verdict always decides first, because it
-/// is the verdict that records a reason: the runner's stall bound above for a
-/// link that beats nothing. The kernel is the backstop for a peer that is gone
-/// and so cannot be heard from at all, and a path stall shorter than the stall
-/// bound is a pause, not a bounce. Before this was stated the give-up was each
+/// is the verdict that records a reason. Both ends now reach one: the runner
+/// bounds a link that beats nothing by the stall bound above and a write that
+/// will not complete by [`EXECUTOR_LINK_PEER_GIVE_UP_MS`], and the executor
+/// bounds total inbound silence, pings included, by the same figure. That is
+/// what bounds a macOS end holding unacknowledged data, which the kernel below
+/// does not. The kernel is the backstop for a peer that is gone and so cannot
+/// be heard from at all, and a path stall shorter than the stall bound is a
+/// pause, not a bounce. Before this was stated the give-up was each
 /// operating system's unstated default: Linux retransmits unacknowledged data
 /// for roughly fifteen minutes, and without keepalive an idle half-open
 /// connection was never noticed by either end.
@@ -10704,6 +10726,31 @@ const _: () = assert!(EXECUTOR_LINK_STALL_REMEDIATION_MS >= 5 * EXECUTOR_HEARTBE
 /// against the next session's first snapshot.
 pub const EXECUTOR_LINK_TRANSPORT_GIVE_UP_MS: u64 =
     EXECUTOR_LINK_STALL_REMEDIATION_MS + EXECUTOR_HEARTBEAT_INTERVAL_MS;
+
+/// How long either end of an executor link waits on its peer before it ends
+/// the link itself: the runner on one write that will not complete, the
+/// executor on total silence from the runner, pongs included.
+///
+/// The stall bound, because the rule is the same at both ends: a path stall
+/// shorter than this is a pause, not a bounce, so a runner busy for a minute
+/// does not cycle every executor attached to it. A dead peer costs only this
+/// much delay. Below the kernel's [`EXECUTOR_LINK_TRANSPORT_GIVE_UP_MS`], so
+/// the application's verdict, which names a reason, comes first.
+///
+/// The executor measures the silence on a clock that does not advance while
+/// its own host is suspended, and after a gap in its own watch it pings and
+/// waits a full [`EXECUTOR_LINK_PING_INTERVAL_MS`] before it may give up: an
+/// executor that slept must not read its own sleep as the runner's silence.
+pub const EXECUTOR_LINK_PEER_GIVE_UP_MS: u64 = EXECUTOR_LINK_STALL_REMEDIATION_MS;
+
+/// How often the executor sends the runner a WebSocket Ping. The runner's Pong
+/// is the evidence of life the executor's give-up waits on when the runner has
+/// nothing else to say.
+pub const EXECUTOR_LINK_PING_INTERVAL_MS: u64 = EXECUTOR_HEARTBEAT_INTERVAL_MS;
+
+const _: () = assert!(EXECUTOR_LINK_PEER_GIVE_UP_MS < EXECUTOR_LINK_TRANSPORT_GIVE_UP_MS);
+// Several unanswered pings, not one lost frame, end a link.
+const _: () = assert!(EXECUTOR_LINK_PEER_GIVE_UP_MS >= 4 * EXECUTOR_LINK_PING_INTERVAL_MS);
 
 /// How long an executor link sits idle before its kernel sends the first
 /// keepalive probe. Two beats: a link that is beating is never idle this long,

@@ -444,24 +444,11 @@ impl Fleet {
             .and_then(|entry| link_silence_ms(entry, now_unix_ms))
     }
 
-    /// Runner-observed silence for one exact managed connection generation.
-    pub fn managed_link_silence_ms(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        now_unix_ms: u64,
-    ) -> Option<u64> {
-        self.lock_connections()
-            .get(executor_id)
-            .filter(|entry| entry.generation == generation)
-            .map(|entry| now_unix_ms.saturating_sub(entry.last_progress_unix_ms))
-    }
-
     /// Whether the colocated link has stopped being worth waiting on.
     ///
     /// `now_unix_ms` is a parameter rather than read from the clock so the
     /// decision is testable without wall-clock sleeps, following
-    /// [`deadline_evidence`]. Returns [`LinkRemediation::Healthy`] when no
+    /// `substrate_deadline_evidence`. Returns [`LinkRemediation::Healthy`] when no
     /// colocated connection is attached: the supervisor's spawn and readiness
     /// paths already own that case, and a link that was never established is not
     /// a link to bounce.
