@@ -681,7 +681,7 @@ async fn issue_uri_append_still_creates_a_comment() {
 
 /// A resource write carries no operator credential, so a pack that ships a
 /// native machine service cannot be put in place through `cairn://packs`; the
-/// refusal names the Library page, where the operator does it.
+/// refusal names Library › Browse, where the operator does it.
 #[tokio::test]
 async fn the_packs_resource_refuses_to_install_a_machine_service() {
     let orch = seeded_orch().await;

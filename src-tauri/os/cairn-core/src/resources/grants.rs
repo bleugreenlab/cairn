@@ -7,11 +7,15 @@
 
 use std::collections::HashMap;
 
-use cairn_common::authorization::{AuthorityGrant, AuthorityLifetime};
+use cairn_common::authorization::{
+    AuthorityAction, AuthorityGrant, AuthorityLifetime, AuthorityPlace, AuthorityScope, ToolKind,
+};
+use cairn_common::identity::PrincipalRef;
 use cairn_db::storage::authority::AuthorizationEventRecord;
+use cairn_uri::{parse_uri, LabelContext};
 
 use crate::authorization;
-use crate::authorization::revoke::{GrantHolder, OPERATOR_REVOKE_SURFACE};
+use crate::authorization::revoke::{describe_principal, GrantHolder, OPERATOR_REVOKE_SURFACE};
 use crate::storage::LocalDb;
 
 fn render_uuid_id(id: &str) -> String {
@@ -90,9 +94,15 @@ fn bound_thread(grant: &AuthorityGrant, names: &HashMap<String, String>) -> Opti
 }
 
 fn constraint_labels(grant: &AuthorityGrant, names: &HashMap<String, String>) -> String {
-    if grant.constraints.constraints.is_empty() {
+    let lines = constraint_lines(grant, names);
+    if lines.is_empty() {
         return "none (covers the whole scope)".to_string();
     }
+    lines.join("; ")
+}
+
+/// Each constraint narrowing `grant`, as one human line.
+fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> Vec<String> {
     grant
         .constraints
         .constraints
@@ -125,8 +135,122 @@ fn constraint_labels(grant: &AuthorityGrant, names: &HashMap<String, String>) ->
                 format!("exactly the approved act {}", digest.short())
             }
         })
-        .collect::<Vec<_>>()
-        .join("; ")
+        .collect()
+}
+
+/// What a scope allows, in words, for display only: decisions compare the
+/// structured scope, and the shorthand stays the exact name beside this.
+/// The workspace id is left out because a grant can only be read inside the
+/// workspace it names.
+fn scope_label(scope: &AuthorityScope) -> String {
+    let verb = match scope.action {
+        AuthorityAction::Read => "Read",
+        AuthorityAction::Write => "Change",
+        AuthorityAction::Run => "Run",
+        AuthorityAction::Enroll => "Enroll",
+        AuthorityAction::Revoke => "Revoke",
+    };
+    match (&scope.place, scope.action) {
+        (AuthorityPlace::Workspace { .. }, _) => format!("{verb} the workspace"),
+        (AuthorityPlace::WorkspaceSettings { section, .. }, _) => {
+            format!("{verb} the {section} settings")
+        }
+        (AuthorityPlace::Project { project_id }, _) => format!("{verb} project {project_id}"),
+        (AuthorityPlace::Executor { executor_id, .. }, _) => {
+            format!("{verb} machine {executor_id}")
+        }
+        (
+            AuthorityPlace::Tool {
+                kind: ToolKind::McpServer,
+                canonical_name,
+                ..
+            },
+            AuthorityAction::Write,
+        ) => format!("Install or change the {canonical_name} MCP server"),
+        (
+            AuthorityPlace::Tool {
+                kind: ToolKind::McpServer,
+                canonical_name,
+                ..
+            },
+            AuthorityAction::Run,
+        ) => format!("Use the {canonical_name} MCP server"),
+        (
+            AuthorityPlace::Tool {
+                kind: ToolKind::McpServer,
+                canonical_name,
+                ..
+            },
+            _,
+        ) => format!("{verb} the {canonical_name} MCP server"),
+        (
+            AuthorityPlace::ExternalAccount {
+                provider,
+                account_id,
+            },
+            AuthorityAction::Run,
+        ) => format!("Act as {provider} account {account_id}"),
+        (
+            AuthorityPlace::ExternalAccount {
+                provider,
+                account_id,
+            },
+            _,
+        ) => format!("{verb} {provider} account {account_id}"),
+        (AuthorityPlace::HostPath { canonical_path }, _) => format!("{verb} {canonical_path}"),
+        (AuthorityPlace::Resource { canonical_uri }, _) => format!("{verb} {canonical_uri}"),
+        (AuthorityPlace::ExecutionQueue { .. }, AuthorityAction::Write) => {
+            "Reorder the execution queue".to_string()
+        }
+        (AuthorityPlace::ExecutionQueue { .. }, AuthorityAction::Run) => {
+            "Start held work past the queue's caps".to_string()
+        }
+        (AuthorityPlace::ExecutionQueue { .. }, _) => format!("{verb} the execution queue"),
+        (
+            AuthorityPlace::BranchCatchUp {
+                project_id,
+                bookmark,
+            },
+            AuthorityAction::Write,
+        ) => format!("Set how {bookmark} catches up in project {project_id}"),
+        (
+            AuthorityPlace::BranchCatchUp {
+                project_id,
+                bookmark,
+            },
+            _,
+        ) => format!("{verb} how {bookmark} catches up in project {project_id}"),
+    }
+}
+
+/// A job's address as a reader recognizes it (`cairn/42 / builder`), or the
+/// address itself when it does not parse as one.
+fn node_label(uri: &str) -> String {
+    parse_uri(uri)
+        .map(|resource| resource.label(&LabelContext::default()))
+        .unwrap_or_else(|| uri.to_string())
+}
+
+/// Who holds a grant, in words: the thread by its name, a run by the job it
+/// belongs to, an agent principal by its job. `GrantHolder::describe` stays
+/// the exact form a refusal names.
+fn holder_label(holder: &GrantHolder, names: &HashMap<String, String>) -> String {
+    match holder {
+        GrantHolder::Thread { thread_id, .. } => {
+            format!("thread {}", names.get(thread_id).unwrap_or(thread_id))
+        }
+        GrantHolder::Run {
+            node_uri: Some(node),
+            ..
+        } => node_label(node),
+        GrantHolder::Run {
+            run_id,
+            node_uri: None,
+        } => format!("run {run_id}"),
+        GrantHolder::Actor(PrincipalRef::Agent { node, .. }) => node_label(node),
+        GrantHolder::Actor(actor) => describe_principal(actor),
+        GrantHolder::Operator => "the operator".to_string(),
+    }
 }
 
 fn render_grant_row(grant: &AuthorityGrant, at: i64, names: &HashMap<String, String>) -> String {
@@ -171,10 +295,19 @@ pub struct GrantSummary {
     /// The id as `cairn://grants` renders it.
     pub display_id: String,
     pub uri: String,
+    /// The exact scope shorthand.
     pub scope: String,
+    /// What the scope allows, in words.
+    pub scope_label: String,
     pub status: &'static str,
     pub lifetime: String,
+    /// The holder as a refusal names it, exactly.
     pub holder: String,
+    /// The holder as a reader recognizes it: a thread by name, a run by job.
+    pub holder_label: String,
+    /// Each constraint narrowing the scope, as one line; empty when the grant
+    /// covers the whole scope.
+    pub constraints: Vec<String>,
     pub issued_by: String,
     pub approved_by: Option<String>,
     pub created_at: i64,
@@ -182,15 +315,19 @@ pub struct GrantSummary {
     pub revoked_at: Option<i64>,
 }
 
-pub fn grant_summary(grant: &AuthorityGrant, at: i64) -> GrantSummary {
+fn grant_summary(grant: &AuthorityGrant, at: i64, names: &HashMap<String, String>) -> GrantSummary {
+    let holder = GrantHolder::of(grant);
     GrantSummary {
         id: grant.id.clone(),
         display_id: render_uuid_id(&grant.id),
         uri: format!("cairn://grants/{}", grant_uri_id(&grant.id)),
         scope: grant.scope.shorthand(),
+        scope_label: scope_label(&grant.scope),
         status: grant.status(at),
         lifetime: lifetime_label(&grant.lifetime),
-        holder: GrantHolder::of(grant).describe(),
+        holder: holder.describe(),
+        holder_label: holder_label(&holder, names),
+        constraints: constraint_lines(grant, names),
         issued_by: grant.provenance.issuer.clone(),
         approved_by: grant.provenance.approver.clone(),
         created_at: grant.created_at,
@@ -199,13 +336,20 @@ pub fn grant_summary(grant: &AuthorityGrant, at: i64) -> GrantSummary {
     }
 }
 
+/// One grant as the Settings page lists it, with its thread named.
+pub async fn summarize_grant(db: &LocalDb, grant: &AuthorityGrant) -> GrantSummary {
+    let names = thread_names(db, &[grant]).await;
+    grant_summary(grant, now(), &names)
+}
+
 /// Every grant in the workspace, newest first, as the Settings page lists it.
 pub async fn list_grant_summaries(db: &LocalDb) -> Result<Vec<GrantSummary>, String> {
     let at = now();
-    Ok(authorization::list_grants(db, 200)
-        .await?
+    let grants = authorization::list_grants(db, 200).await?;
+    let names = thread_names(db, &grants.iter().collect::<Vec<_>>()).await;
+    Ok(grants
         .iter()
-        .map(|grant| grant_summary(grant, at))
+        .map(|grant| grant_summary(grant, at, &names))
         .collect())
 }
 
@@ -543,9 +687,156 @@ pub async fn read_grant(db: &LocalDb, id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{grant_uri_id, render_uuid_id, stored_grant_id};
+    use std::collections::HashMap;
+
+    use cairn_common::authorization::{
+        AuthorityAction, AuthorityAudience, AuthorityConstraint, AuthorityConstraintSet,
+        AuthorityGrant, AuthorityLifetime, AuthorityPlace, AuthorityPrincipal, AuthorityProvenance,
+        AuthorityScope, ToolKind,
+    };
+    use cairn_common::identity::PrincipalRef;
+
+    use super::{grant_summary, grant_uri_id, render_uuid_id, stored_grant_id};
 
     const UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    fn grant(
+        place: AuthorityPlace,
+        action: AuthorityAction,
+        lifetime: AuthorityLifetime,
+        principal: AuthorityPrincipal,
+    ) -> AuthorityGrant {
+        AuthorityGrant {
+            id: UUID.into(),
+            scope: AuthorityScope::new(place, action),
+            principal,
+            audience: AuthorityAudience::workspace("default"),
+            lifetime,
+            constraints: AuthorityConstraintSet::default(),
+            provenance: AuthorityProvenance {
+                issuer: "operator_prompt".into(),
+                ..Default::default()
+            },
+            created_at: 1,
+            expires_at: None,
+            consumed_at: None,
+            revoked_at: None,
+        }
+    }
+
+    fn mcp(name: &str) -> AuthorityPlace {
+        AuthorityPlace::Tool {
+            workspace_id: "default".into(),
+            kind: ToolKind::McpServer,
+            canonical_name: name.into(),
+        }
+    }
+
+    fn run_principal() -> AuthorityPrincipal {
+        AuthorityPrincipal {
+            node_uri: Some("cairn://p/demo/42/1/builder".into()),
+            run_id: Some("run-a".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_thread_bound_grant_is_held_by_the_thread_it_names() {
+        let mut queue = grant(
+            AuthorityPlace::ExecutionQueue {
+                workspace_id: "default".into(),
+            },
+            AuthorityAction::Run,
+            AuthorityLifetime::Standing,
+            run_principal(),
+        );
+        queue.constraints = AuthorityConstraintSet::new(vec![AuthorityConstraint::ActingThread {
+            thread_id: "thr-1".into(),
+        }]);
+        let names = HashMap::from([("thr-1".to_string(), "judgment".to_string())]);
+
+        let summary = grant_summary(&queue, 2, &names);
+        assert_eq!(summary.holder, "thread thr-1");
+        assert_eq!(summary.holder_label, "thread judgment");
+        assert_eq!(summary.constraints, vec!["for thread judgment".to_string()]);
+        assert_eq!(summary.scope_label, "Start held work past the queue's caps");
+
+        // A thread this database does not hold is named by its id.
+        let unnamed = grant_summary(&queue, 2, &HashMap::new());
+        assert_eq!(unnamed.holder_label, "thread thr-1");
+        assert_eq!(unnamed.constraints, vec!["for thread thr-1".to_string()]);
+    }
+
+    #[test]
+    fn a_run_grant_is_held_by_its_job_and_a_standing_one_by_the_operator() {
+        let once = grant(
+            mcp("linear"),
+            AuthorityAction::Write,
+            AuthorityLifetime::Once {
+                request_id: "req-1".into(),
+            },
+            run_principal(),
+        );
+        let summary = grant_summary(&once, 2, &HashMap::new());
+        assert_eq!(summary.holder, "cairn://p/demo/42/1/builder (run run-a)");
+        assert_eq!(summary.holder_label, "demo/42 / builder");
+        assert_eq!(summary.scope, "workspace/default/tool/mcp/linear:write");
+        assert_eq!(
+            summary.scope_label,
+            "Install or change the linear MCP server"
+        );
+        assert!(summary.constraints.is_empty());
+
+        let standing = grant(
+            AuthorityPlace::WorkspaceSettings {
+                workspace_id: "default".into(),
+                section: "backends".into(),
+            },
+            AuthorityAction::Write,
+            AuthorityLifetime::Standing,
+            AuthorityPrincipal::default(),
+        );
+        let summary = grant_summary(&standing, 2, &HashMap::new());
+        assert_eq!(summary.holder_label, "the operator");
+        assert_eq!(summary.scope_label, "Change the backends settings");
+    }
+
+    #[test]
+    fn an_actor_grant_names_its_principal() {
+        let agent = grant(
+            mcp("linear"),
+            AuthorityAction::Run,
+            AuthorityLifetime::Standing,
+            AuthorityPrincipal {
+                actor: Some(PrincipalRef::Agent {
+                    node: "cairn://p/demo/7/1/planner".into(),
+                    run_id: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let summary = grant_summary(&agent, 2, &HashMap::new());
+        assert_eq!(summary.holder_label, "demo/7 / planner");
+        assert_eq!(summary.scope_label, "Use the linear MCP server");
+
+        let machine = grant(
+            AuthorityPlace::ExternalAccount {
+                provider: "openrouter".into(),
+                account_id: "acc_or".into(),
+            },
+            AuthorityAction::Run,
+            AuthorityLifetime::Standing,
+            AuthorityPrincipal {
+                actor: Some(PrincipalRef::Machine {
+                    device_id: "dev-1".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let summary = grant_summary(&machine, 2, &HashMap::new());
+        assert_eq!(summary.holder_label, "machine dev-1");
+        assert_eq!(summary.scope_label, "Act as openrouter account acc_or");
+    }
 
     #[test]
     fn grant_member_segment_is_uri_safe_and_resolves_to_storage_id() {

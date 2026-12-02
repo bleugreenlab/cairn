@@ -451,7 +451,7 @@ pub(crate) const PACK_ACTION: KeySpec = KeySpec::new(
     KeyType::Str,
     "install | update | restore | export (requires path). install takes a bundled pack or an \
      entry the Cairn library offers; an update that changes what runs on this machine is \
-     refused here and applied by the operator from the Library page",
+     refused here and applied by the operator from Library › Browse",
 );
 pub(crate) const PACK_PATH: KeySpec =
     KeySpec::new("path", KeyType::Str, "local Agent Plugin directory");

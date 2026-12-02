@@ -1909,7 +1909,7 @@ fn render_pack(entry: &PackCatalogEntry) -> String {
         out.push_str("## Update needs review\n\n");
         out.push_str(
             "This update changes what runs on this machine, so it is not applied on its own. The \
-             operator applies it from the Library page in Settings; an agent's update of this \
+             operator applies it from Library › Browse; an agent's update of this \
              pack is refused.\n\n",
         );
         for change in &entry.runtime_changes {

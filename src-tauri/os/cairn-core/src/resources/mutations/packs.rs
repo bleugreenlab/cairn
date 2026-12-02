@@ -488,7 +488,7 @@ fn library_offer(
 ///
 /// An update that changes what runs on this machine (an endpoint or a stdio
 /// server, a workflow) is the operator's to apply; for anyone else it is
-/// refused, naming the Library page. With nothing new in the index, the pack
+/// refused, naming Library › Browse. With nothing new in the index, the pack
 /// re-syncs from its snapshot without fetching.
 fn update_library_pack(
     orch: &Orchestrator,
@@ -536,7 +536,7 @@ fn update_library_pack(
                 .join(", ");
             return Err(format!(
                 "Pack `{}`'s update {} ({what}), so only the operator may apply it, from the \
-                 Library page in Settings. Updates that change only content apply on their own.",
+                 Library › Browse. Updates that change only content apply on their own.",
                 lock.id, OPERATOR_ONLY_PACK_ACT
             ));
         }
@@ -601,7 +601,7 @@ fn machine_service_refusal(act: &str, pack_id: &str) -> String {
     format!(
         "{act} {OPERATOR_ONLY_PACK_ACT}: a machine service runs on a selected machine as a \
          resident, outside any fence, so only the operator may put it in place, from the \
-         Library page in Settings. Nothing in pack `{pack_id}` was changed."
+         Library › Browse. Nothing in pack `{pack_id}` was changed."
     )
 }
 
@@ -964,7 +964,7 @@ pub fn apply_pack_item_removal(
 /// The `cairn://packs/{id}` patch arm: read the action off the payload and run
 /// the same function the settings command runs. A resource write carries no
 /// operator credential, so it always acts as an agent; an act that needs the
-/// operator is refused naming the Library page, where the operator makes it.
+/// operator is refused naming Library › Browse, where the operator makes it.
 pub(super) fn dispatch_pack_action(
     orch: &Orchestrator,
     payload: &serde_json::Value,

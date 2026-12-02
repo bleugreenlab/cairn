@@ -836,7 +836,7 @@ fn describe_machine_service(
     if instances.is_empty() {
         out.push_str(&format!(
             "\nIt is not installed on any machine. The operator selects it per machine from \
-             Settings → Library (`cairn://packs/{}`).\n",
+             Library › Browse (`cairn://packs/{}`).\n",
             key.pack
         ));
     } else if serving.is_empty() {
@@ -899,7 +899,7 @@ fn describe_machine_service(
     }
     out.push_str(&format!(
         "\n## Where it is configured\n\n\
-         - Which machines run it: the operator's selection, in Settings → Library \
+         - Which machines run it: the operator's selection, in Library › Browse \
          (`cairn://packs/{pack}`), shown per machine on `cairn://executors/<name>`.\n\
          - Call a tool: run({{executor:{{name:\"<machine>\"}}, commands:[{{target:\"cairn://mcp/{server}/<tool>\", payload:{{args_json:{{...}}}}}}]}}).\n",
         pack = key.pack

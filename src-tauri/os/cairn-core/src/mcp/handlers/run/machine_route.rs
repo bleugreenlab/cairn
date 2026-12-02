@@ -158,7 +158,7 @@ pub(crate) fn route<'a>(
     if instances.is_empty() {
         return Err(format!(
             "`{server}` is not installed on any machine. The operator selects it per machine \
-             from Settings → Library (`cairn://packs/{pack}`).",
+             from Library › Browse (`cairn://packs/{pack}`).",
             pack = key.pack
         ));
     }

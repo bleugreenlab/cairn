@@ -458,7 +458,7 @@ pub(crate) fn unknown_server_refusal<'a>(
     if let Some((id, pack)) = offering_pack(config_dir, server) {
         return format!(
             "MCP server '{server}' is provided by the {pack} pack, which is not installed. \
-             Install it from Settings → Library (`cairn://packs/{id}`)."
+             Install it from Library › Browse (`cairn://packs/{id}`)."
         );
     }
     let mut names: Vec<&str> = configured.into_iter().collect();

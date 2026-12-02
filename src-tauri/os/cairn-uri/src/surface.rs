@@ -137,7 +137,7 @@ pub enum Surface {
     Builds {
         rebuild: Option<String>,
     },
-    /// Settings > Library, focused on `pack` when one is named.
+    /// Library › Browse, focused on `pack` when one is named.
     Packs {
         pack: Option<String>,
     },
