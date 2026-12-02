@@ -25,7 +25,6 @@ ctor::declarative::ctor! {
         if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
             std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
         }
-        common::sync_server::hand_tursodb_across_the_seal();
         cairn_common::test_seal::seal_process();
         cairn_checkenv::install_test_identity();
     }
@@ -80,7 +79,6 @@ mod mcp_node_question_answer;
 mod mcp_openrouter_suspend;
 mod mcp_pr_action_dispatch;
 mod mcp_registry_fence;
-mod mcp_run_cas_acceptance;
 mod mcp_run_execution;
 mod mcp_skill_resources;
 mod memories;
@@ -103,7 +101,6 @@ mod source_structure;
 mod stack_headroom;
 mod stale_run_reaper;
 mod synthetic_continuation_event;
-mod team_sync_loop;
 mod tenet_ruling_import;
 mod terminal_exit_wakes;
 #[cfg(unix)]
@@ -115,6 +112,5 @@ mod thread_record_lifecycle;
 mod thread_task_resources;
 mod todos;
 mod transitions;
-mod turso_sync_roundtrip;
 mod watch_attention;
 mod write_home_relative_batch;

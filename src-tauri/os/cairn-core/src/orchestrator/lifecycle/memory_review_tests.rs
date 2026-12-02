@@ -693,7 +693,6 @@ async fn finished_review_defers_process_stop_and_finalization_to_lifetime_sweep(
                 launch_key: "ordinary:run-review".into(),
                 owner: "review-owner".into(),
                 generation: 1,
-                team_workspace_id: None,
             },
         );
         register_warm_process(&orch);

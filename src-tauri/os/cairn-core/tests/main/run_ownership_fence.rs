@@ -282,38 +282,6 @@ async fn a_registered_run_whose_row_was_erased_is_refused_on_reads_and_writes() 
     );
 }
 
-/// A record the host cannot read right now is not a record that is gone. A
-/// team-routed run whose replica is not open fails routing: that call is refused
-/// as retryable, nothing is latched, and once the replica opens the next call is
-/// served normally.
-#[tokio::test]
-async fn an_unreadable_run_record_refuses_only_the_call_it_hit() {
-    const TEAM: &str = "teamFence1";
-    let run_id = format!("{TEAM}~{}", uuid::Uuid::new_v4());
-    let (temp, db) = common::migrated_db().await;
-    let orch = common::orchestrator_booted_at(&temp, Arc::new(db), BOOT_AT);
-    let (_team_temp, team_db) = common::migrated_db().await;
-    let team_db = Arc::new(team_db);
-    seed_run_as(&team_db, &run_id, Some(BOOT_AT + 1), BOOT_AT + 1, "live").await;
-    register_process(&orch, &run_id);
-    let file = temp.path().join("transient-read.txt");
-    std::fs::write(&file, "served once the record is readable").unwrap();
-
-    let refused = dispatch(&orch, &file_read(&run_id, &file)).await;
-    assert!(
-        !refused.contains("served once the record is readable"),
-        "{refused}"
-    );
-
-    orch.db.insert_team_db_for_test(TEAM, team_db).await;
-
-    let served = dispatch(&orch, &file_read(&run_id, &file)).await;
-    assert!(
-        served.contains("served once the record is readable"),
-        "the next call, with the record readable, must be served: {served}"
-    );
-}
-
 /// A request with no run identity at all (a user-invoked `cairn read`, the
 /// desktop's own calls) is untouched by the fence.
 #[tokio::test]

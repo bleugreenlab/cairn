@@ -49,7 +49,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use cairn_common::read::ReadSegment;
 use cairn_common::token_meter::{Cut, TokenMeter};
@@ -105,14 +104,7 @@ pub const RECONSTRUCT_BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Identity (a single scan, no allocation) when every row is `full`. See the
 /// module docs for per-mode behavior.
 pub async fn reconstruct_events(db: &LocalDb, events: Vec<Event>) -> Vec<Event> {
-    reconstruct_with(
-        db,
-        events,
-        content_store(db),
-        has_local_blobs(db),
-        db.private_route_db().map(Arc::as_ref),
-    )
-    .await
+    reconstruct_with(db, events, content_store(db), true, None).await
 }
 
 /// [`reconstruct_events`] with the content store and private route database
@@ -142,16 +134,9 @@ async fn reconstruct_with(
     withheld(finish(coords, events))
 }
 
-/// The store this database's archived packs and segment blobs are fetched
-/// from: the team store on a replica, the file store on the private database.
+/// The store this database's archived packs and segment blobs are fetched from.
 fn content_store(db: &LocalDb) -> Option<&dyn ContentStore> {
     db.content_store().map(|store| store.as_ref())
-}
-
-/// Whether this database has an `archival_blobs` table: the private database
-/// does, a team replica does not.
-fn has_local_blobs(db: &LocalDb) -> bool {
-    db.team_content_store().is_none()
 }
 
 /// What reconstruction made of one event: whether the `data` it now carries is
@@ -226,14 +211,7 @@ pub async fn gather(db: &LocalDb, events: &[Event]) -> Gathered {
         return Gathered(None);
     }
     Gathered(Some(
-        load_coords(
-            db,
-            events,
-            content_store(db),
-            has_local_blobs(db),
-            db.private_route_db().map(Arc::as_ref),
-        )
-        .await,
+        load_coords(db, events, content_store(db), true, None).await,
     ))
 }
 
@@ -461,9 +439,6 @@ struct CoordRows {
 struct RunRow {
     run_id: String,
     execution_id: String,
-    project_id: String,
-    project_key: String,
-    /// The project row's repo path, which for a team project is the creator's.
     repo_path: String,
 }
 
@@ -525,25 +500,13 @@ impl CoordRows {
         } = self;
 
         let mut run_meta: HashMap<String, RunMeta> = HashMap::new();
+        let _ = private_route_db;
         for run in runs {
-            let repo_path = match cairn_common::ids::parse_route_scope(&run.project_id) {
-                // A team project's checkout is machine-local: its path is in
-                // this machine's private routes, not the synced project row.
-                Ok(cairn_common::ids::RouteScope::Team(_)) => {
-                    let Some(private_db) = private_route_db else {
-                        continue;
-                    };
-                    load_private_local_repo_path(private_db, &run.project_key)
-                        .await
-                        .unwrap_or_default()
-                }
-                _ => run.repo_path,
-            };
             run_meta.insert(
                 run.run_id,
                 RunMeta {
                     execution_id: run.execution_id,
-                    repo_path: PathBuf::from(repo_path),
+                    repo_path: PathBuf::from(run.repo_path),
                 },
             );
         }
@@ -611,7 +574,7 @@ impl ReconstructCtx {
 async fn load_run_row(conn: &crate::storage::TrackedConnection, run_id: &str) -> Option<RunRow> {
     let mut rows = conn
         .query(
-            "SELECT j.execution_id, p.id, p.key, p.repo_path
+            "SELECT j.execution_id, p.repo_path
              FROM runs r
              JOIN jobs j ON r.job_id = j.id
              JOIN projects p ON j.project_id = p.id
@@ -625,23 +588,9 @@ async fn load_run_row(conn: &crate::storage::TrackedConnection, run_id: &str) ->
     let execution_id: Option<String> = row.opt_text(0).ok()?;
     Some(RunRow {
         run_id: run_id.to_owned(),
-        project_id: row.text(1).ok()?,
-        project_key: row.text(2).ok()?,
-        repo_path: row.text(3).ok()?,
+        repo_path: row.text(1).ok()?,
         execution_id: execution_id?,
     })
-}
-
-async fn load_private_local_repo_path(private_db: &LocalDb, project_key: &str) -> Option<String> {
-    let key = cairn_uri::canonical_project(project_key);
-    private_db
-        .query_opt_text(
-            "SELECT local_repo_path FROM project_routes WHERE project_key = ?1",
-            (key,),
-        )
-        .await
-        .ok()
-        .flatten()
 }
 
 /// An execution's range pack columns, `None` for an empty range (NULL pack

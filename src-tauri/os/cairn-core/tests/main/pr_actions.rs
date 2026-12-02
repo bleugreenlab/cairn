@@ -1757,59 +1757,6 @@ async fn close_pr_for_job_advances_producing_execution() {
 }
 
 #[tokio::test]
-async fn team_pr_resolution_queues_private_replay_without_a_live_worker() {
-    use cairn_core::internal::storage::{MigrationRunner, TEAM_MIGRATIONS};
-    let (_private_dir, private) = common::migrated_db().await;
-    let team_dir = tempfile::tempdir().unwrap();
-    let team = Arc::new(
-        LocalDb::open(team_dir.path().join("team.db"))
-            .await
-            .unwrap(),
-    );
-    MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-        .run(&team)
-        .await
-        .unwrap();
-    let project = "teampr~00000000-0000-4000-8000-000000000001";
-    let issue = "teampr~00000000-0000-4000-8000-000000000002";
-    let execution = "teampr~00000000-0000-4000-8000-000000000003";
-    let job = "teampr~00000000-0000-4000-8000-000000000004";
-    let mr = "teampr~00000000-0000-4000-8000-000000000005";
-    team.execute_script(
-        "INSERT INTO teams(id,name,created_at,updated_at) VALUES('teampr','Team',1,1);",
-    )
-    .await
-    .unwrap();
-    team.execute("INSERT INTO projects(id,team_id,name,key,repo_path,created_at,updated_at) VALUES(?1,'teampr','Project','tp','/tmp/tp',1,1)",params![project]).await.unwrap();
-    team.execute("INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES(?1,?2,1,'Issue','active','active','none',1,1)",params![issue,project]).await.unwrap();
-    insert_execution(&team, execution, project, issue).await;
-    team.execute("INSERT INTO jobs(id,project_id,issue_id,execution_id,status,branch,created_at,updated_at) VALUES(?1,?2,?3,?4,'complete','feature',1,1)",params![job,project,issue,execution]).await.unwrap();
-    team.execute("INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at) VALUES(?1,?2,?3,?4,'PR','feature','main','merged','squash',1,1)",params![mr,job,project,issue]).await.unwrap();
-    let (_cfg, orch, rx) = orchestrator_with_effect_channel(private, MockHttpClient::new()).await;
-    orch.db
-        .insert_team_db_for_test("teampr", team.clone())
-        .await;
-    drop(rx);
-
-    actions::advance_producing_execution_after_pr_resolution(&orch, mr)
-        .await
-        .unwrap();
-    let entries = outbox_entries_for(&orch.db.local, "advance_dag", execution).await;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].1, "pending");
-    assert_eq!(
-        team.query_one(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'effect_outbox'",
-            (),
-            |row| row.i64(0)
-        )
-        .await
-        .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn merge_pr_for_job_advances_producing_execution() {
     let Some(_bin) = common::jj_bin() else {
         eprintln!("skipping merge_pr_for_job_advances_producing_execution: jj not resolvable");

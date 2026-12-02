@@ -2926,7 +2926,6 @@ pub(crate) async fn record_accepted_branch_head(
 /// Where a landed commit's remaining publication rungs reach.
 pub(crate) struct LandingRungs<'a> {
     pub(crate) project_id: &'a str,
-    pub(crate) object_repository: &'a Path,
     pub(crate) store_dir: &'a Path,
     pub(crate) branch: &'a str,
     /// The job the commit is attributed to. `None` when it cannot be: the
@@ -3014,20 +3013,6 @@ pub(crate) async fn climb_landing_rungs(
             " — ⚠️ live dev instance sync blocked ({} instance(s)); the owner received a blocking notice",
             sync_failures.len()
         ));
-    }
-    if let Some(routed) = rungs.routed.as_ref() {
-        if let Err(error) = crate::mcp::vcs::publish_sealed_commit_pack(
-            routed.db,
-            rungs.project_id,
-            rungs.object_repository,
-            head,
-        )
-        .await
-        {
-            warnings.push_str(&format!(
-                " — ⚠️ sealed commit cloud publication failed: {error}"
-            ));
-        }
     }
     LandingReport {
         published,
@@ -5909,7 +5894,6 @@ pub(crate) mod slot_publication_tests {
             &orch,
             &LandingRungs {
                 project_id: "project",
-                object_repository: &target.repository,
                 store_dir: &target.store_dir,
                 branch: &target.branch,
                 routed: Some(RoutedLanding {
@@ -5933,7 +5917,6 @@ pub(crate) mod slot_publication_tests {
             &orch,
             &LandingRungs {
                 project_id: "project",
-                object_repository: &target.repository,
                 store_dir: &target.store_dir,
                 branch: &target.branch,
                 routed: Some(RoutedLanding {
@@ -13259,7 +13242,6 @@ async fn settle_run_batch(
                                 orch,
                                 &LandingRungs {
                                     project_id: &resolution.project_id,
-                                    object_repository: &resolution.object_repository_path,
                                     store_dir: &target.store_dir,
                                     branch: &target.branch,
                                     routed: routed.as_ref().map(|(run, db)| RoutedLanding {
@@ -13303,7 +13285,6 @@ async fn settle_run_batch(
                                 orch,
                                 &LandingRungs {
                                     project_id: &resolution.project_id,
-                                    object_repository: &resolution.object_repository_path,
                                     store_dir: &target.store_dir,
                                     branch: &target.branch,
                                     routed: routed.as_ref().map(|(run, db)| RoutedLanding {

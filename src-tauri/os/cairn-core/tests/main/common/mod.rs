@@ -2,8 +2,6 @@
 
 #![allow(dead_code)]
 
-pub mod sync_server;
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;

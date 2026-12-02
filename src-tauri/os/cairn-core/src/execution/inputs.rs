@@ -1981,13 +1981,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
     #[test]
     fn a_node_s_extra_inputs_compose_to_every_check_that_reaches_it() {
         let fixture = real_workspace();
-        let extra_inputs = extra(&[(
-            "rust:cairn-db",
-            &[
-                "src-tauri/turso_migrations/**",
-                "src-tauri/turso_migrations_team/**",
-            ],
-        )]);
+        let extra_inputs = extra(&[("rust:cairn-db", &["src-tauri/turso_migrations/**"])]);
         let migration = "src-tauri/turso_migrations/0084_x.sql";
 
         let core = resolve(

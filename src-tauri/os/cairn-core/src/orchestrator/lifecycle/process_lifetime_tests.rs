@@ -388,7 +388,6 @@ async fn process_lifetime_teardown_releases_admission_and_keeps_terminal() {
             launch_key: "ordinary:run".into(),
             owner: "owner".into(),
             generation: 7,
-            team_workspace_id: None,
         },
     );
     orch.process_state
@@ -442,59 +441,6 @@ async fn process_lifetime_failed_fact_query_preserves_process() {
     sweep_process_lifetimes(&orch);
     assert!(orch.process_state.is_warm("run"));
     assert_eq!(run_state(&orch).await.0, "live");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn process_lifetime_routes_team_runs_and_fails_closed_without_replica() {
-    use std::sync::Arc;
-    const TEAM_RUN: &str = "teamA~00000000-0000-4000-8000-000000000001";
-    const TEAM_JOB: &str = "teamA~00000000-0000-4000-8000-000000000002";
-    let orch = fixture("lifetime-private-route", "other", "open", "running").await;
-    register(&orch, 0);
-    let mut handle = RunHandle::test_handle(Some("team-session"), Some(TEAM_JOB));
-    handle.transition_to_warm();
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register(TEAM_RUN.into(), handle);
-    sweep_process_lifetimes(&orch);
-    assert!(
-        orch.process_state.is_warm(TEAM_RUN),
-        "closed replica must not route to private"
-    );
-
-    let team = Arc::new(migrated_test_db("lifetime-team-route").await);
-    team.execute_script(format!(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs(id,project_id,status,current_session_id,created_at,updated_at)
-          VALUES('{TEAM_JOB}','project','running','team-session',1,1);
-         INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
-          VALUES('team-session','{TEAM_JOB}','other','closed',1,1,1);
-         INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
-          VALUES('{TEAM_RUN}','{TEAM_JOB}','team-session','live',1,1);"
-    ))
-    .await
-    .unwrap();
-    orch.db
-        .register_team_db_for_test("teamA".into(), team.clone())
-        .await;
-    sweep_process_lifetimes(&orch);
-    assert!(!orch.process_state.is_warm(TEAM_RUN));
-    assert!(
-        orch.process_state.is_warm("run"),
-        "private candidate remains open"
-    );
-    let status = team
-        .query_opt(
-            "SELECT status,exit_reason FROM runs WHERE id=?1",
-            (TEAM_RUN,),
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status, ("exited".into(), Some("session_closed".into())));
 }
 
 #[tokio::test(flavor = "multi_thread")]

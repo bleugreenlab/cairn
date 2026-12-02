@@ -1518,48 +1518,6 @@ mod tests {
             .expect("backlog is settable");
     }
 
-    #[cfg(feature = "test-utils")]
-    #[tokio::test]
-    async fn resolution_census_and_cancellation_use_the_owning_team_replica() {
-        let orch = orch_with_queued_job().await;
-        let team = Arc::new(crate::storage::migrated_test_db("resolution-team.db").await);
-        orch.db.insert_team_db_for_test("team1", team.clone()).await;
-        let issue_id = "team1~00000000-0000-4000-8000-000000000001";
-        let job_id = "team1~00000000-0000-4000-8000-000000000002";
-        team.execute_script(
-            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
-             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-              VALUES('p', 'w', 'Team', 'team', '', 1, 1);",
-        )
-        .await
-        .unwrap();
-        team.execute(
-            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-             VALUES(?1, 'p', 1, 'Issue', 'active', 'idle', 'none', 1, 1)",
-            params![issue_id],
-        ).await.unwrap();
-        team.execute(
-            "INSERT INTO jobs(id, project_id, issue_id, node_name, status, created_at, updated_at)
-             VALUES(?1, 'p', ?2, 'reviewer', 'pending', 1, 1)",
-            params![job_id, issue_id],
-        )
-        .await
-        .unwrap();
-
-        let live = live_work_for_issue(&orch, issue_id).await.unwrap();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].id, job_id);
-        stop_live_work(&orch, issue_id, &live, Resolution::Merged)
-            .await
-            .unwrap();
-        assert!(job_is_cancelled(&team, job_id).await);
-        assert!(!job_is_cancelled(&orch.db.local, "job-queued").await);
-        assert!(live_work_for_issue(&orch, issue_id)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
     async fn postcondition_fixture() -> Orchestrator {
         let orch = orch_with_queued_job().await;
         orch.db.local.execute_script(

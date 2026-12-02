@@ -1917,22 +1917,7 @@ mod tests {
         let rebooted =
             Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root)
                 .build();
-        let replica = Arc::new(migrated_test_db("request-team-decoy").await);
-        seed_request_evidence(&replica).await;
-        replica
-            .execute("UPDATE requests SET state='declined'", ())
-            .await
-            .unwrap();
-        rebooted
-            .db
-            .register_team_db_for_test("team".into(), replica.clone())
-            .await;
-        rebooted.db.set_route("cairn", Some("team".into())).await;
         let ctx = GateContext::new(&rebooted, 2);
-        assert!(Arc::ptr_eq(
-            &ctx.db_for_issue("cairn://p/cairn/123").await,
-            &replica
-        ));
         assert_eq!(
             RequestFact.resolve(&ctx, &done).await.unwrap(),
             GateOutcome::Satisfied

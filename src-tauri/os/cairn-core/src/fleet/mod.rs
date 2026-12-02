@@ -1234,9 +1234,6 @@ pub struct Fleet {
     listener_rotation_control: Arc<Mutex<Option<Arc<dyn ListenerRotationControl>>>>,
     connections: Arc<Mutex<HashMap<String, ExecutorConnectionState>>>,
     connection_generations: Arc<Mutex<HashMap<String, u64>>>,
-    /// One lock per executor serializing its synced registry writes; see
-    /// [`Fleet::registry_write_permit`].
-    registry_write_fences: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Each machine's recent load, by executor identity. Beside
     /// `connections` rather than in them, so a link that drops and reattaches
     /// keeps the machine's history: the ring is the runner's account of the

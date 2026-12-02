@@ -2231,7 +2231,6 @@ async fn handle_write_attempt(
     let had_file_change = first_file_change.is_some();
     let mut publication_requirement =
         crate::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
-    let mut post_seal_publication = None;
     // The publication ladder's second rung, carried out of the transaction:
     // `Err` means the commit reached the jj bookmark but not the branch ref.
     let mut export = Ok(());
@@ -2437,7 +2436,6 @@ async fn handle_write_attempt(
                 commit = completed.report.take();
                 export = completed.export;
                 publication_requirement = completed.publication_requirement;
-                post_seal_publication = completed.publication;
             }
             Err(failure) => {
                 let IndexedFailure {
@@ -2671,27 +2669,6 @@ async fn handle_write_attempt(
                         ),
                     });
                 }
-            }
-        }
-        if let Some(ref publication) = post_seal_publication {
-            let _phase = store_trace
-                .as_ref()
-                .map(|trace| trace.phase("sealed pack publication"));
-            if let Err(error) = crate::mcp::vcs::publish_sealed_commit_pack(
-                publication.db.as_ref(),
-                &publication.project_id,
-                &publication.repository,
-                commit
-                    .as_ref()
-                    .and_then(|report| report.sha.as_deref())
-                    .expect("post-seal publication requires a sealed sha"),
-            )
-            .await
-            {
-                append_commit_warning(
-                    &mut commit,
-                    format!("sealed commit cloud publication failed: {error}"),
-                );
             }
         }
 

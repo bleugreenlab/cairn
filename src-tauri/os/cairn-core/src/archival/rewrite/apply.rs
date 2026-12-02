@@ -1,7 +1,5 @@
 use super::*;
 
-use crate::storage::pack_catalog::{PackCatalogPublication, PackKind};
-
 /// Event UPDATEs per transaction. Bounds a single transaction's size no matter
 /// how long the transcript is, and how long one chunk holds the write lock and
 /// the runtime worker stepping it: the embedded engine rarely suspends inside a
@@ -55,39 +53,6 @@ pub(super) async fn apply(
                     .put(&validated.content_hash, &validated.framed)
                     .await
                     .map_err(|e| format!("offloading execution pack: {e}"))?;
-                // The catalog entry serves object resolution, not
-                // reconstruction, which reads the pack by `pack_hash`. Identical
-                // pack bytes already catalogued under another execution's base
-                // and tip are refused as conflicting metadata; that must not
-                // cost this execution its archival.
-                if let Err(error) = crate::orchestrator::object_plane::publish_validated_reference(
-                    db,
-                    &validated,
-                    PackCatalogPublication {
-                        // Hash, size, checksum, and count are filled from the
-                        // validated pack by the publisher.
-                        content_hash: String::new(),
-                        project_id: history.project_id.clone(),
-                        repository_id: history.repository_id.clone(),
-                        object_format: "sha1".into(),
-                        byte_count: 0,
-                        pack_checksum: String::new(),
-                        object_count: 0,
-                        kind: PackKind::ExecutionRange,
-                        base_commit: Some(history.base_sha.clone()),
-                        tip_commit: history.tip_sha.clone(),
-                        owner_kind: "execution_history".into(),
-                        owner_id: history.execution_id.clone(),
-                    },
-                )
-                .await
-                {
-                    log::warn!(
-                        "archival: execution {}'s pack {} is stored but not catalogued: {error}",
-                        history.execution_id,
-                        validated.content_hash
-                    );
-                }
                 Some(validated.content_hash.clone())
             }
             None => None,

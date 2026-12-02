@@ -91,8 +91,7 @@ use serde_json::{json, Map, Value as Json};
 use futures_util::future::BoxFuture;
 
 use super::migrate::{
-    delete_only, direct, owned, owner, OwnerIds, OwnerSet, TableCopySpec, TableLineage,
-    CHANNEL_KEY_ADDRESSED, COPY_ORDER,
+    delete_only, direct, owned, owner, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
 use crate::models::Event;
 use crate::storage::content_store::content_hash;
@@ -142,7 +141,6 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     export_only("placement_defaults", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR thread_id IN (SELECT id FROM threads WHERE project_id = ?1)"),
     export_only("job_file_activity", "job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
     export_only("job_presence", "project_id = ?1 OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1)"),
-    export_only("pack_catalog_backfill_attempts", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),
     export_only("pr_resolution_attributions", "merge_request_id IN (SELECT id FROM merge_requests WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1) OR job_id IN (SELECT id FROM jobs WHERE project_id = ?1))"),
     export_only("tool_analytics_hourly", "project_id = ?1 OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
     export_only("run_activity_minutes", "run_id IN (SELECT id FROM runs WHERE project_id = ?1)"),
@@ -168,7 +166,6 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     owned("response_invocations", &[direct("project_id = ?1"), owner(OwnerSet::Runs, "caller_run_id IN {ids}")]),
     owned("runtime_admission_requests", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})"), owner(OwnerSet::Runs, "request_id IN (SELECT request_id FROM prepared_runtime_calls WHERE run_id IN {ids})")]),
     owned("session_positions", &[owner(OwnerSet::Sessions, "session_id IN {ids}")]),
-    owned("team_ordinary_admission_authority", &[owner(OwnerSet::Jobs, "request_id IN (SELECT request_id FROM prepared_ordinary_launches WHERE job_id IN {ids})")]),
     owned("thread_compaction_entries", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compaction_marks", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
     owned("thread_compactions", &[owner(OwnerSet::Jobs, "job_id IN {ids}")]),
@@ -181,10 +178,8 @@ const EXPORT_ONLY: &[TableCopySpec] = &[
     owned("write_replay_ledger", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
 ];
 
-/// Private tables that name the project by key, beside the channel ledgers the
-/// sweep already addresses that way. Each predicate binds `?1` to the canonical
-/// lowercase key.
-const EXPORT_KEYED: &[(&str, &str)] = &[("project_routes", "project_key = ?1")];
+/// Tables that name the project by key, beside the channel ledgers.
+const EXPORT_KEYED: &[(&str, &str)] = &[];
 
 /// Tables the coverage test finds project-owned (by foreign-key chain or by an
 /// owner-id column) that the export deliberately leaves out.
@@ -291,7 +286,6 @@ enum Selection {
 #[derive(Debug, Clone)]
 struct PlannedTable {
     table: &'static str,
-    lineage: TableLineage,
     selection: Selection,
 }
 
@@ -310,7 +304,6 @@ fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
         };
         plan.push(PlannedTable {
             table: spec.table,
-            lineage: spec.lineage()?,
             selection: Selection::Owned(spec),
         });
     }
@@ -328,7 +321,6 @@ fn export_plan() -> Result<Vec<PlannedTable>, DbError> {
     for (table, predicates) in keyed {
         plan.push(PlannedTable {
             table,
-            lineage: super::migrate::table_lineage(table)?,
             selection: Selection::Keyed(predicates),
         });
     }
@@ -445,19 +437,14 @@ impl EventTally {
 /// Describe what an export of `project_key` would write, without reading any
 /// rows or touching `destination`.
 pub async fn plan_summary(
-    owning_db: &LocalDb,
+    _owning_db: &LocalDb,
     project_key: &str,
     destination: &Path,
 ) -> Result<String, String> {
     validate_destination(destination)?;
     let plan = export_plan().map_err(|error| error.to_string())?;
-    let lineage = if owning_db.team_id().is_some() {
-        "team replica + private"
-    } else {
-        "private"
-    };
     Ok(format!(
-        "Would export project {project_key} ({lineage}) to {}: {} tables, {} excluded",
+        "Would export project {project_key} (private) to {}: {} tables, {} excluded",
         destination.display(),
         plan.len(),
         EXPORT_EXCLUDED.len()
@@ -703,30 +690,6 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The materialized owner id sets a private entry binds when the shared lineage
-/// is another database, read from that database at the start of the export.
-/// The private tables' membership is selected against these ids, so a shared
-/// row created after this point contributes no private rows.
-async fn materialize_owner_ids(db: &LocalDb, project_id: &str) -> Result<OwnerIds, String> {
-    let mut sets = HashMap::new();
-    for set in OwnerSet::ALL {
-        let (sql, owner) = (set.select_ids_sql(), project_id.to_owned());
-        let (ids, _) = short_read(db, move |conn| {
-            Box::pin(async move {
-                let mut rows = conn.query(&sql, (owner.as_str(),)).await.map_err(err)?;
-                let mut ids = Vec::new();
-                while let Some(row) = rows.next().await.map_err(err)? {
-                    ids.push(row.text(0).map_err(err)?);
-                }
-                Ok(ids)
-            })
-        })
-        .await?;
-        sets.insert(set, ids);
-    }
-    Ok(OwnerIds::Materialized(sets))
-}
-
 /// The project's identity, read from the database that owns its row.
 struct ProjectRow {
     id: String,
@@ -803,33 +766,16 @@ async fn export_project_paged(
     std::fs::create_dir_all(&tables_dir)
         .map_err(|error| format!("cannot create {}: {error}", tables_dir.display()))?;
 
-    let team = owning_db.team_id().map(|team| team.to_string());
-    let (shared_db, shared_label): (&LocalDb, &'static str) = match team {
-        Some(_) => (owning_db.as_ref(), "team"),
-        None => (private_db.as_ref(), "private"),
-    };
-    let project = load_project(shared_db, &project_key).await?;
-    let owner_ids = match team {
-        Some(_) => materialize_owner_ids(shared_db, &project.id)
-            .await
-            .map_err(|error| format!("materializing owner ids: {error}"))?,
-        None => OwnerIds::SameDatabase,
-    };
+    let (db, label): (&LocalDb, &'static str) = (private_db.as_ref(), "private");
+    let project = load_project(db, &project_key).await?;
     let canonical_key = cairn_uri::canonical_project(&project.key);
 
-    let mut databases = vec![describe(&private_db, "private").await?];
-    if team.is_some() {
-        databases.push(describe(shared_db, "team").await?);
-    }
+    let databases = vec![describe(&private_db, "private").await?];
 
     // Phase 1: every table's membership, before any row is fetched.
     let mut resolved = Vec::with_capacity(plan.len());
     for planned in &plan {
-        let (db, label): (&LocalDb, &'static str) = match planned.lineage {
-            TableLineage::Shared => (shared_db, shared_label),
-            TableLineage::Private => (private_db.as_ref(), "private"),
-        };
-        let predicates = table_predicates(planned, &project.id, &owner_ids, &canonical_key)?;
+        let predicates = table_predicates(planned, &project.id, &canonical_key)?;
         let columns = read_columns(db, planned.table).await?;
         if columns.is_empty() {
             return Err(format!(
@@ -872,10 +818,6 @@ async fn export_project_paged(
         after_page,
     };
     for table in &resolved {
-        let db: &LocalDb = match table.planned.lineage {
-            TableLineage::Shared => shared_db,
-            TableLineage::Private => private_db.as_ref(),
-        };
         let name = table.planned.table;
         let written = export_table(db, &owning_db, table, &tables_dir, &mut events, &mut paging)
             .await
@@ -925,8 +867,7 @@ async fn export_project_paged(
             "key": project.key,
             "id": project.id,
             "name": project.name,
-            "lineage": if team.is_some() { "team" } else { "private" },
-            "team_id": team,
+            "lineage": "private",
         },
         "instance": {
             "hostname": hostname::get().ok().map(|name| name.to_string_lossy().into_owned()),
@@ -941,14 +882,9 @@ async fn export_project_paged(
              selected (tables[].selected_at_ms), and every table is selected before any row is \
              fetched. Rows are then read in rowid order, at most {} per short read transaction, \
              with the selection re-checked, so a row is exported as of its page and tables are \
-             not mutually atomic{}. A selected row absent from its page (deleted, or no longer \
+             not mutually atomic. A selected row absent from its page (deleted, or no longer \
              the project's) is counted in tables[].vanished.",
             paging.rows,
-            if team.is_some() {
-                "; the private database and the team replica are read separately"
-            } else {
-                ""
-            },
         ),
         "encoding": {
             "rows": "one JSON object per line, column names as keys, in rowid order; an archived execution's rows follow, in its history pack's order (tables[].from_history_packs counts them)",
@@ -993,19 +929,13 @@ async fn export_project_paged(
 fn table_predicates(
     planned: &PlannedTable,
     project_id: &str,
-    owner_ids: &OwnerIds,
     canonical_key: &str,
 ) -> Result<Vec<(String, Vec<Value>)>, String> {
     Ok(match &planned.selection {
-        Selection::Owned(spec) => match planned.lineage {
-            TableLineage::Shared => vec![(
-                spec.local_where_sql(),
-                vec![Value::Text(project_id.to_string())],
-            )],
-            TableLineage::Private => spec
-                .private_predicates(project_id, owner_ids)
-                .map_err(err)?,
-        },
+        Selection::Owned(spec) => vec![(
+            spec.local_where_sql(),
+            vec![Value::Text(project_id.to_string())],
+        )],
         Selection::Keyed(predicates) => vec![(
             predicates
                 .iter()
@@ -1114,7 +1044,7 @@ fn archived_selection(
     ]
     .into_iter()
     .find(|section| section.table() == planned.table)?;
-    if planned.lineage != TableLineage::Shared || archived_run_sql(db, "run_id") == "0" {
+    if archived_run_sql(db, "run_id") == "0" {
         return None;
     }
     let spec = COPY_ORDER.iter().find(|spec| spec.table == "events")?;

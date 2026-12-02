@@ -341,7 +341,7 @@ pub(crate) const PROJECTS_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Create,
             required: &[PROJECT_KEY, PROJECT_CREATE_NAME, PROJECT_REPO_PATH],
-            optional: &[PROJECT_DEFAULT_BRANCH, PROJECT_TEAM_ID],
+            optional: &[PROJECT_DEFAULT_BRANCH],
             label: "create project",
             example: "write({changes:[{target:\"cairn://projects\",mode:\"create\",payload:{key:\"DEMO\",name:\"Demo\",repoPath:\"/abs/path/to/repo\"}}]})",
         }],

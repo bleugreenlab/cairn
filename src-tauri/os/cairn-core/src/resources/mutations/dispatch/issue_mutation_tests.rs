@@ -419,7 +419,6 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
             name: "Cairn".to_string(),
             key: "cairn".to_string(),
             repo_path,
-            team_id: None,
         },
     )
     .await
@@ -1798,7 +1797,6 @@ async fn a_thread_filing_into_another_project_infers_no_parent() {
                 .keep()
                 .to_string_lossy()
                 .to_string(),
-            team_id: None,
         },
     )
     .await
@@ -1969,7 +1967,6 @@ async fn patch_parent_cross_project_thread_rejected() {
             name: "Agg".to_string(),
             key: "AGG".to_string(),
             repo_path,
-            team_id: None,
         },
     )
     .await
@@ -2035,7 +2032,6 @@ async fn patch_parent_cross_project_rejected() {
             name: "Agg".to_string(),
             key: "AGG".to_string(),
             repo_path,
-            team_id: None,
         },
     )
     .await
@@ -2264,94 +2260,6 @@ async fn patch_execution_reevaluate_routes_a_blocked_condition() {
     )
     .await
     .unwrap_err();
-}
-
-/// A team execution's rows live only in the team replica; the resource must
-/// resolve the execution there, not in the private database.
-#[tokio::test]
-async fn patch_execution_reevaluate_routes_a_team_executions_condition() {
-    let orch = seeded_orch().await;
-    let team_id = "teamcond";
-    let project_id = format!("{team_id}~00000000-0000-4000-8000-200000000001");
-    let issue_id = format!("{team_id}~00000000-0000-4000-8000-200000000002");
-    let execution_id = format!("{team_id}~00000000-0000-4000-8000-200000000003");
-    let team_db = Arc::new(
-        LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("team.db"))
-            .await
-            .unwrap(),
-    );
-    let snapshot_json = serde_json::json!({
-        "recipe": {"id":"r","name":"R","description":null,"trigger":"manual","nodes":[
-            {"id":"check-risk","nodeType":"condition","name":"Check risk","position":{"x":0.0,"y":0.0},
-             "conditionConfig":{"conditionType":"programmatic","expression":"true","ports":["yes","no"],"onError":"block"}}
-        ],"edges":[]},
-        "agents": {},
-        "skills": {},
-        "triggerContext": {"issueId": issue_id, "projectId": project_id, "triggerType":"manual"},
-        "createdAt": 1
-    })
-    .to_string();
-    for (sql, args) in [
-        (
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES (?1, 'default', 'Team', 'tc', '/tmp/tc', 1, 1)",
-            vec![project_id.clone()],
-        ),
-        (
-            "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at) VALUES (?1, ?2, 7, 'Team issue', 'waiting', 'active', 'needs_approval', 1, 1)",
-            vec![issue_id.clone(), project_id.clone()],
-        ),
-        (
-            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES (?1, 'r', ?2, ?3, 'running', 1, 1, ?4)",
-            vec![execution_id.clone(), issue_id.clone(), project_id.clone(), snapshot_json.clone()],
-        ),
-        (
-            "INSERT INTO condition_evaluations (id, execution_id, recipe_node_id, outcome, result_port, error_message, evaluated_at) VALUES ('ce-team', ?1, 'check-risk', 'blocked', '', 'response timed out', 1)",
-            vec![execution_id.clone()],
-        ),
-    ] {
-        team_db
-            .execute(sql, cairn_db::turso::params_from_iter(args))
-            .await
-            .unwrap();
-    }
-    orch.db
-        .insert_team_db_for_test(team_id, team_db.clone())
-        .await;
-    orch.db.set_route("tc", Some(team_id.to_string())).await;
-
-    apply(
-        &orch,
-        &change_item(
-            "cairn://p/tc/7/executions/1",
-            ChangeMode::Patch,
-            Some(serde_json::json!({"reevaluate": "check-risk"})),
-        ),
-    )
-    .await
-    .unwrap();
-
-    let evaluations = crate::action_runs::queries::list_condition_evaluations_for_execution(
-        &team_db,
-        &execution_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        evaluations.len(),
-        2,
-        "the new row lands in the team replica"
-    );
-    assert_eq!(
-        crate::action_runs::queries::list_condition_evaluations_for_execution(
-            &orch.db.local,
-            &execution_id,
-        )
-        .await
-        .unwrap()
-        .len(),
-        0,
-        "nothing is written to the private database"
-    );
 }
 
 #[tokio::test]
@@ -3167,7 +3075,6 @@ async fn seed_other_project(orch: &Orchestrator) -> String {
                 .keep()
                 .to_string_lossy()
                 .to_string(),
-            team_id: None,
         },
     )
     .await

@@ -2,10 +2,8 @@ use super::{run_db, start_ordinary_session, PreparedJob};
 use crate::models::{AgentConfig, Model, OutputSchemaInfo, TurnStartReason};
 use crate::orchestrator::attention_push::TurnDelivery;
 use crate::orchestrator::Orchestrator;
-use crate::runtime_admission::RuntimeAdmissionClient;
 use crate::storage::RowExt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::private_lane::WORKSPACE;
 const OWNER: &str = "ordinary-session-promoter";
@@ -17,7 +15,6 @@ fn private_lease_owner(orch: &Orchestrator) -> String {
     format!("{OWNER}@{}", orch.boot_at)
 }
 const PRIVATE_LEASE_SECONDS: i64 = 300;
-const TEAM_STARTUP_RECOVERY_BUDGET: Duration = Duration::from_secs(5);
 
 fn apply_prepared_identity_metadata(
     identity: &mut crate::identity::UserIdentity,
@@ -30,10 +27,6 @@ fn apply_prepared_identity_metadata(
 
 enum OrdinaryLease {
     Private(crate::storage::AdmissionRequest),
-    Team {
-        request: crate::runtime_admission::AdmissionRequest,
-        workspace_id: String,
-    },
 }
 
 struct OrdinaryLaunchState {
@@ -167,32 +160,20 @@ impl OrdinaryLease {
     fn request_id(&self) -> &str {
         match self {
             Self::Private(v) => &v.request_id,
-            Self::Team { request, .. } => &request.id,
         }
     }
     fn launch_key(&self) -> &str {
         match self {
             Self::Private(v) => &v.launch_key,
-            Self::Team { request, .. } => &request.launch_key,
         }
     }
     fn generation(&self) -> i64 {
         match self {
             Self::Private(v) => v.lease_generation,
-            Self::Team { request, .. } => request.lease_generation,
         }
     }
     fn workspace_key(&self) -> String {
-        match self {
-            Self::Private(_) => WORKSPACE.into(),
-            Self::Team { workspace_id, .. } => format!("team:{workspace_id}"),
-        }
-    }
-    fn team_workspace_id(&self) -> Option<String> {
-        match self {
-            Self::Private(_) => None,
-            Self::Team { workspace_id, .. } => Some(workspace_id.clone()),
-        }
+        WORKSPACE.into()
     }
     fn owner(&self) -> Result<String, String> {
         match self {
@@ -200,127 +181,8 @@ impl OrdinaryLease {
                 .lease_owner
                 .clone()
                 .ok_or_else(|| "private ordinary lease has no owner".into()),
-            Self::Team { request, .. } => request
-                .lease_owner
-                .clone()
-                .ok_or_else(|| "team ordinary lease has no authoritative owner".into()),
         }
     }
-}
-
-fn enqueue_request_from_snapshot(
-    workspace_id: String,
-    launch: &crate::storage::PreparedOrdinaryLaunch,
-) -> crate::runtime_admission::EnqueueAdmissionRequest {
-    let runtime_class = match launch.runtime_capability.class {
-        crate::storage::PreparedRuntimeClass::DedicatedProcess => "dedicated_process",
-        crate::storage::PreparedRuntimeClass::MultiplexedServer => "multiplexed_server",
-        crate::storage::PreparedRuntimeClass::StatelessHttp => "stateless_http",
-    };
-    crate::runtime_admission::EnqueueAdmissionRequest {
-        id: launch.request_id.clone(),
-        launch_key: crate::storage::ordinary_launch_key(&launch.run_id),
-        workspace_id,
-        execution_id: (!launch.execution_id.is_empty()).then(|| launch.execution_id.clone()),
-        job_id: Some(launch.job_id.clone()),
-        run_id: Some(launch.run_id.clone()),
-        session_id: Some(launch.session_id.clone()),
-        backend_lane: launch.runtime_capability.lane.clone(),
-        runtime_class: runtime_class.into(),
-        resource_claim: serde_json::to_value(&launch.runtime_capability.claim)
-            .expect("persisted runtime claim is serializable"),
-        priority: team_priority(launch.origin),
-    }
-}
-
-fn team_priority(
-    origin: crate::storage::LaunchOrigin,
-) -> crate::runtime_admission::AdmissionPriority {
-    if origin.is_urgent() {
-        crate::runtime_admission::AdmissionPriority::Urgent
-    } else {
-        crate::runtime_admission::AdmissionPriority::Ordinary
-    }
-}
-
-async fn recover_team_launch(
-    orch: &Orchestrator,
-    recoverable: crate::storage::RecoverableTeamOrdinaryLaunch,
-) {
-    let request =
-        enqueue_request_from_snapshot(recoverable.workspace_id.clone(), &recoverable.launch);
-    let current_host = std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into());
-    let status = match super::team_admission_lifecycle::team_client(orch) {
-        Ok(client) => client
-            .status(&request.id)
-            .await
-            .ok()
-            .map(|status| status.request),
-        Err(_) => None,
-    };
-
-    let durable_lease = recoverable.authority.as_ref().filter(|authority| {
-        super::team_admission_lifecycle::durable_lease_belongs_to_host(
-            authority,
-            status.as_ref(),
-            &current_host,
-        )
-    });
-    if let Some(authority) = durable_lease {
-        let remote = status.unwrap_or_else(|| crate::runtime_admission::AdmissionRequest {
-            id: request.id.clone(),
-            launch_key: request.launch_key.clone(),
-            workspace_id: request.workspace_id.clone(),
-            backend_lane: request.backend_lane.clone(),
-            runtime_class: request.runtime_class.clone(),
-            resource_claim: request.resource_claim.clone(),
-            priority: request.priority,
-            state: "leased".into(),
-            lease_generation: authority.lease_generation,
-            lease_owner: Some(authority.lease_owner.clone()),
-            lease_runner_id: Some(authority.lease_owner.clone()),
-            lease_host_id: Some(authority.lease_host_id.clone()),
-            lease_expires_at: None,
-            admission_policy_revision: None,
-            admission_capacity: None,
-        });
-        let lease = OrdinaryLease::Team {
-            request: remote,
-            workspace_id: recoverable.workspace_id,
-        };
-        let continue_leased = {
-            let orch = orch.clone();
-            let request_id = request.id.clone();
-            move || {
-                if let Err(error) = start_leased(&orch, lease, recoverable.launch) {
-                    log::warn!(
-                        "team ordinary admission recovery could not continue leased request {request_id}: {error}"
-                    );
-                }
-            }
-        };
-        // This runs inside startup recovery, which must not wait on its own
-        // readiness: the held lease continues in the background once it opens.
-        // Nothing heartbeats the lease while it waits. Team promotion leases
-        // for five minutes, far longer than recovery runs; a lease the API
-        // reclaimed meanwhile fails its transition in `start_leased`, which
-        // terminalizes the start rather than leaving the job `running`.
-        if orch.startup_readiness.is_ready() {
-            continue_leased();
-        } else {
-            let readiness = orch.startup_readiness.clone();
-            orch.spawn_blocking_detached(move || {
-                readiness.wait_ready_blocking();
-                continue_leased();
-            });
-        }
-        return;
-    }
-
-    // No usable generation belongs to this host. Reconciliation stays remote:
-    // idempotent enqueue/status/lease may leave the request queued, but it never
-    // consults or consumes this runner's private capacity ledger.
-    dispatch_team_promotion(orch, request);
 }
 
 fn backend_for(prepared: &PreparedJob) -> std::sync::Arc<dyn crate::backends::AgentBackend> {
@@ -374,36 +236,6 @@ pub(crate) async fn recover_on_startup(orch: &Orchestrator) {
     .await
     {
         log::warn!("ordinary admission recovery worker failed: {error}");
-    }
-    if tokio::time::timeout(TEAM_STARTUP_RECOVERY_BUDGET, recover_team_on_startup(orch))
-        .await
-        .is_err()
-    {
-        log::warn!(
-            "team ordinary admission recovery exceeded its startup budget; durable requests remain available for later reconciliation"
-        );
-    }
-}
-
-async fn recover_team_on_startup(orch: &Orchestrator) {
-    super::team_admission_lifecycle::retry_pending_terminals_on_startup(orch).await;
-    let team_launches =
-        match crate::storage::list_recoverable_team_ordinary_launches(&orch.db.local).await {
-            Ok(launches) => launches,
-            Err(error) => {
-                log::warn!("ordinary admission recovery could not list team snapshots: {error}");
-                return;
-            }
-        };
-    for recoverable in team_launches {
-        if recoverable
-            .authority
-            .as_ref()
-            .is_some_and(|authority| authority.pending_terminal_action.is_some())
-        {
-            continue;
-        }
-        recover_team_launch(orch, recoverable).await;
     }
 }
 
@@ -480,13 +312,6 @@ pub(super) fn enqueue_or_start(
         }
         return start_stateless_now(orch, prepared, identity_override, &mut None);
     }
-
-    let team_id = match cairn_common::ids::parse_route_scope(&prepared.project_id)
-        .map_err(|error| format!("invalid ordinary launch project scope: {error}"))?
-    {
-        cairn_common::ids::RouteScope::Local => None,
-        cairn_common::ids::RouteScope::Team(team_id) => Some(team_id),
-    };
 
     let request_id = format!("ordinary-admission:{}", prepared.run_id);
     let now = chrono::Utc::now().timestamp();
@@ -627,16 +452,12 @@ pub(super) fn enqueue_or_start(
         let claim = capability.claim.clone();
         let run_id = prepared.run_id.clone();
         let origin = prepared.origin;
-        let queue_workspace = team_id
-            .as_ref()
-            .map(|id| format!("team:{id}"))
-            .unwrap_or_else(|| WORKSPACE.into());
         async move {
             crate::storage::enqueue_prepared_ordinary_launch(
                 &db,
                 crate::storage::NewAdmissionRequest {
                     request_id: durable_request_id,
-                    workspace_key: queue_workspace,
+                    workspace_key: WORKSPACE.into(),
                     resource_lane: lane,
                     launch_key: crate::storage::ordinary_launch_key(&run_id),
                     resource_claim: crate::storage::RuntimeResourceClaim {
@@ -664,32 +485,7 @@ pub(super) fn enqueue_or_start(
     // held in memory while queued, so a queued request never blocks a
     // competing resume indefinitely.
     drop(prepared.launch_claim.take());
-    if let Some(team_id) = team_id {
-        let runtime_class = match capability.class {
-            crate::backends::RuntimeClass::DedicatedProcess => "dedicated_process",
-            crate::backends::RuntimeClass::MultiplexedServer => "multiplexed_server",
-            crate::backends::RuntimeClass::StatelessHttp => unreachable!(),
-        };
-        dispatch_team_promotion(
-            orch,
-            crate::runtime_admission::EnqueueAdmissionRequest {
-                id: request_id,
-                launch_key: crate::storage::ordinary_launch_key(&prepared.run_id),
-                workspace_id: team_id,
-                execution_id: prepared.execution_id.clone(),
-                job_id: Some(prepared.job_id.clone()),
-                run_id: Some(prepared.run_id.clone()),
-                session_id: Some(prepared.session_id.clone()),
-                backend_lane: capability.lane.0.clone(),
-                runtime_class: runtime_class.into(),
-                resource_claim: serde_json::to_value(&capability.claim)
-                    .map_err(|e| e.to_string())?,
-                priority: team_priority(prepared.origin),
-            },
-        );
-    } else {
-        promote_private_lane(orch, &capability.lane.0);
-    }
+    promote_private_lane(orch, &capability.lane.0);
     Ok(false)
 }
 
@@ -848,178 +644,6 @@ fn defer_stateless_start(
         // Dropping `deferred` releases its launch claim, now that the process
         // registered or the start failed.
     });
-}
-
-fn dispatch_team_promotion(
-    orch: &Orchestrator,
-    request: crate::runtime_admission::EnqueueAdmissionRequest,
-) {
-    let scheduler = orch;
-    let orch = orch.clone();
-    let request_id = request.id.clone();
-    scheduler.spawn_blocking_detached(move || {
-        // The local mirror row is durable already; leasing waits for readiness
-        // so the remote grant is never spent on a turn the gateway refuses.
-        orch.startup_readiness.wait_ready_blocking();
-        let mut delay = std::time::Duration::from_secs(1);
-        loop {
-            // The run lives in the team replica and this queue row in the local
-            // database, so settling the run cannot withdraw the row in the same
-            // write. Each retry asks instead. A settled run stops promotion and
-            // turns the loop into withdrawal, which retries until Postgres lets
-            // go of the request; the local mirror is retired only then.
-            if let Some(run_id) = request.run_id.as_deref() {
-                if super::private_lane::run_settled(&orch, run_id) == Some(true) {
-                    match super::team_admission_lifecycle::withdraw_settled_team_request(
-                        &orch,
-                        &request_id,
-                    ) {
-                        Ok(_) => return,
-                        Err(error) => log::warn!(
-                            "team ordinary admission {request_id}: its run settled, and withdrawal remains pending: {error}"
-                        ),
-                    }
-                    std::thread::sleep(delay);
-                    delay = delay
-                        .saturating_mul(2)
-                        .min(std::time::Duration::from_secs(60));
-                    continue;
-                }
-            }
-            // Held before asking the team's authority for a lease, so no grant
-            // is spent on a launch this host cannot start. Retried on the
-            // sampling cadence rather than the backoff: the floor clears on a
-            // reading, not on a retry.
-            if team_request_adds_process(&request) {
-                if let Some(floor) = orch.process_floor_refusal() {
-                    log::debug!("team ordinary admission {request_id} held: {}", floor.describe());
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        cairn_common::pipe_health::SAMPLE_INTERVAL_MS,
-                    ));
-                    continue;
-                }
-            }
-            match enqueue_and_promote_team(&orch, request.clone()) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => {
-                    log::warn!("team ordinary admission {request_id} remains pending: {error}");
-                }
-            }
-            std::thread::sleep(delay);
-            delay = delay
-                .saturating_mul(2)
-                .min(std::time::Duration::from_secs(60));
-        }
-    });
-}
-
-/// Whether a team launch would add a resident process on this host. An
-/// unreadable claim is read as adding one: the floor fails closed for a
-/// process it cannot rule out.
-fn team_request_adds_process(request: &crate::runtime_admission::EnqueueAdmissionRequest) -> bool {
-    request
-        .resource_claim
-        .get("residentProcessUnits")
-        .or_else(|| request.resource_claim.get("resident_process_units"))
-        .and_then(serde_json::Value::as_u64)
-        .is_none_or(|units| units > 0)
-}
-
-fn enqueue_and_promote_team(
-    orch: &Orchestrator,
-    request: crate::runtime_admission::EnqueueAdmissionRequest,
-) -> Result<bool, String> {
-    let request_id = request.id.clone();
-    let team_id = request.workspace_id.clone();
-    let token = match crate::api::runner_credential() {
-        Ok(credential) => credential.token().to_string(),
-        Err(error) => {
-            log::warn!("team ordinary admission {request_id} remains pending: {error}");
-            return Ok(false);
-        }
-    };
-    let client = crate::runtime_admission::TeamAdmissionClient::with_api(
-        orch.runtime_admission_api_config(),
-        token,
-    )
-    .map_err(|error| error.to_string())?;
-    let lease = run_db(async move {
-        if let Err(error) = client.enqueue(&request).await {
-            log::warn!(
-                "team ordinary admission {} remains pending: {error}",
-                request.id
-            );
-            return Err(error.to_string());
-        }
-        client
-            .lease(&crate::runtime_admission::LeaseAdmissionRequest {
-                request_id: request.id,
-                workspace_id: request.workspace_id,
-                backend_lane: request.backend_lane,
-                host_id: std::env::var("CAIRN_RUNNER_ID").unwrap_or_else(|_| "local-runner".into()),
-                lease_ms: 300_000,
-            })
-            .await
-            .map_err(|error| error.to_string())
-    })?;
-    // The authoritative claim operation only grants this runner's exact
-    // reconstructable request when it is also the fair, capacity-fitting winner.
-    if let Some(lease) = lease.filter(|lease| lease.id == request_id) {
-        let lease_owner = lease
-            .lease_owner
-            .clone()
-            .ok_or_else(|| "team ordinary lease has no authoritative owner".to_string())?;
-        let lease_host_id = lease
-            .lease_host_id
-            .clone()
-            .ok_or_else(|| "team ordinary lease has no authoritative host".to_string())?;
-        run_db({
-            let db = orch.db.local.clone();
-            let request_id = lease.id.clone();
-            let generation = lease.lease_generation;
-            async move {
-                crate::storage::persist_team_ordinary_lease(
-                    &db,
-                    crate::storage::TeamOrdinaryAuthority {
-                        request_id,
-                        lease_owner,
-                        lease_generation: generation,
-                        lease_host_id,
-                        pending_terminal_action: None,
-                        pending_terminal_detail: None,
-                        updated_at: chrono::Utc::now().timestamp(),
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())
-            }
-        })?;
-        let snapshot = run_db({
-            let db = orch.db.local.clone();
-            let id = lease.id.clone();
-            async move {
-                crate::storage::get_prepared_ordinary_launch(&db, &id)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-        })?
-        .ok_or_else(|| "team ordinary lease has no local prepared snapshot".to_string())?;
-        // A failed start has already finished its generation and failed its
-        // job, so the request is terminal: retrying would only poll forever.
-        if let Err(error) = start_leased(
-            orch,
-            OrdinaryLease::Team {
-                request: lease,
-                workspace_id: team_id,
-            },
-            snapshot,
-        ) {
-            log::warn!("team ordinary admission {request_id} failed to start: {error}");
-        }
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Schedule a promotion pass for `lane` in the background. Callers include
@@ -1422,26 +1046,25 @@ fn start_leased_inner(
     // can arrive here after the fresh-pipe floor engaged. The row goes back to
     // `queued` under its own generation, the prepared launch stays as it was,
     // and the next pass records the shortfall and holds it.
-    if let OrdinaryLease::Private(private) = lease {
-        if private.resource_claim.spawns_dedicated_process() {
-            if let Some(floor) = orch.process_floor_refusal() {
-                transition(orch, lease, "leased", "queued")?;
-                orch.private_lanes.record(
-                    WORKSPACE,
-                    &private.resource_lane,
-                    super::private_lane::private_lane_budget(orch),
-                    Some(crate::storage::LaneShortfall::PipeHealth {
-                        assessment: floor.clone(),
-                    }),
-                );
-                log::info!(
-                    "ordinary admission {} returned to the queue before its spawn: {}",
-                    private.request_id,
-                    floor.describe()
-                );
-                drop(launch_guard);
-                return Ok(false);
-            }
+    let OrdinaryLease::Private(private) = lease;
+    if private.resource_claim.spawns_dedicated_process() {
+        if let Some(floor) = orch.process_floor_refusal() {
+            transition(orch, lease, "leased", "queued")?;
+            orch.private_lanes.record(
+                WORKSPACE,
+                &private.resource_lane,
+                super::private_lane::private_lane_budget(orch),
+                Some(crate::storage::LaneShortfall::PipeHealth {
+                    assessment: floor.clone(),
+                }),
+            );
+            log::info!(
+                "ordinary admission {} returned to the queue before its spawn: {}",
+                private.request_id,
+                floor.describe()
+            );
+            drop(launch_guard);
+            return Ok(false);
         }
     }
     transition(orch, lease, "leased", "starting")?;
@@ -1561,35 +1184,25 @@ fn start_leased_inner(
         launch_key: lease.launch_key().to_string(),
         owner: lease.owner()?,
         generation: lease.generation(),
-        team_workspace_id: lease.team_workspace_id(),
     };
     orch.process_state
         .prepare_admission_claim(snapshot.run_id.clone(), admission_claim.clone());
-    // Both lanes renew their lease from here, before the backend call: a
-    // launch can wait there for minutes (a managed CLI's first install), and
-    // its lease must outlive that wait. Renewal stops once the admission claim
-    // prepared above is no longer current.
-    match &lease {
-        OrdinaryLease::Private(request) => {
-            orch.admission_renewal
-                .register(super::admission_renewal::RenewedLease {
-                    request_id: request.request_id.clone(),
-                    owner: request
-                        .lease_owner
-                        .clone()
-                        .ok_or_else(|| "private ordinary lease has no owner".to_string())?,
-                    generation: request.lease_generation,
-                    lease_seconds: PRIVATE_LEASE_SECONDS,
-                    still_current: Some(snapshot.run_id.clone()),
-                })
-        }
-        OrdinaryLease::Team { request, .. } => super::team_admission_lifecycle::start_heartbeat(
-            orch,
-            snapshot.run_id.clone(),
-            request.id.clone(),
-            request.lease_generation,
-        ),
-    }
+    // Renew the lease from here, before the backend call: a launch can wait
+    // there for minutes (a managed CLI's first install), and its lease must
+    // outlive that wait. Renewal stops once the admission claim prepared above
+    // is no longer current.
+    let OrdinaryLease::Private(request) = lease;
+    orch.admission_renewal
+        .register(super::admission_renewal::RenewedLease {
+            request_id: request.request_id.clone(),
+            owner: request
+                .lease_owner
+                .clone()
+                .ok_or_else(|| "private ordinary lease has no owner".to_string())?,
+            generation: request.lease_generation,
+            lease_seconds: PRIVATE_LEASE_SECONDS,
+            still_current: Some(snapshot.run_id.clone()),
+        });
     let claim = orch.claim_job_launch(&snapshot.job_id, &snapshot.run_id);
     let result = start_ordinary_session(
         orch,
@@ -1829,36 +1442,6 @@ fn transition(
     from: &str,
     to: &str,
 ) -> Result<(), String> {
-    if matches!(lease, OrdinaryLease::Team { .. }) {
-        // Postgres owns the team lease; the mirror records this runner's launch
-        // phase, which the reaper and boot reconcile read as launch cover. So a
-        // phase that did not land fails the start like any other start error:
-        // a launch reported successful with a mirror still `leased`/`starting`
-        // would shield its run from the reaper after its process died.
-        let db = orch.db.local.clone();
-        let id = lease.request_id().to_string();
-        let phase = to.to_string();
-        let recorded = run_db(async move {
-            crate::storage::advance_team_mirror_phase(
-                &db,
-                &id,
-                &phase,
-                chrono::Utc::now().timestamp(),
-            )
-            .await
-            .map_err(|e| e.to_string())
-        })
-        .map_err(|error| {
-            format!("team ordinary admission could not record launch phase {from}->{to}: {error}")
-        })?;
-        return if recorded {
-            Ok(())
-        } else {
-            Err(format!(
-                "team ordinary admission mirror is gone or already terminal; cannot record {from}->{to}"
-            ))
-        };
-    }
     let db = orch.db.local.clone();
     let id = lease.request_id().to_string();
     let owner = lease.owner()?;
@@ -1891,25 +1474,6 @@ fn finish(
     state: &str,
     detail: Option<&str>,
 ) -> Result<(), String> {
-    if let OrdinaryLease::Team { request, .. } = lease {
-        return super::team_admission_lifecycle::journal_and_retry_terminal(
-            orch,
-            &crate::agent_process::process::ProcessAdmissionClaim {
-                request_id: request.id.clone(),
-                workspace_key: lease.workspace_key(),
-                launch_key: request.launch_key.clone(),
-                owner: lease.owner()?,
-                generation: request.lease_generation,
-                team_workspace_id: lease.team_workspace_id(),
-            },
-            match state {
-                "cancelled" => crate::runtime_admission::AdmissionTerminalAction::Cancelled,
-                "released" => crate::runtime_admission::AdmissionTerminalAction::Released,
-                _ => crate::runtime_admission::AdmissionTerminalAction::Failed,
-            },
-            detail,
-        );
-    }
     let db = orch.db.local.clone();
     let key = lease.launch_key().to_string();
     let owner = lease.owner()?;
@@ -2427,83 +1991,6 @@ mod tests {
         }
     }
 
-    /// The team mirror's `active` phase is what ends reaper cover. If recording
-    /// it fails after registration, the launch must not report success: the
-    /// start fails, the process stops, and the generation's terminal obligation
-    /// is journaled, so nothing is left with permanent pre-registration cover.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_team_active_phase_write_terminalizes_instead_of_succeeding() {
-        let (orch, _, snapshot) = lifecycle_fixture("ordinary-team-active-phase-failure.db").await;
-        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
-            starts.clone(),
-        )));
-        // The lease journal belongs to a prepared launch, as in the promoter.
-        crate::storage::persist_prepared_ordinary_launch(&orch.db.local, snapshot.clone())
-            .await
-            .unwrap();
-        orch.db
-            .local
-            .execute_script(
-                "UPDATE runtime_admission_requests SET workspace_key='team:t' WHERE request_id='req';
-                 INSERT INTO team_ordinary_admission_authority(request_id,lease_owner,lease_generation,lease_host_id,updated_at)
-                   VALUES('req','ordinary-session-promoter',1,'host',1);",
-            )
-            .await
-            .unwrap();
-        exclusive_ddl(
-            &orch,
-            "CREATE TRIGGER fail_active_phase BEFORE UPDATE OF state ON runtime_admission_requests
-             WHEN NEW.state = 'active' BEGIN SELECT RAISE(ABORT, 'injected active phase failure'); END;",
-        )
-        .await;
-        let request = crate::runtime_admission::AdmissionRequest {
-            id: "req".into(),
-            launch_key: "ordinary:cold".into(),
-            workspace_id: "t".into(),
-            backend_lane: "lane".into(),
-            runtime_class: "dedicated_process".into(),
-            resource_claim: serde_json::json!({"resident_process_units": 1}),
-            priority: crate::runtime_admission::AdmissionPriority::Ordinary,
-            state: "leased".into(),
-            lease_generation: 1,
-            lease_owner: Some("ordinary-session-promoter".into()),
-            lease_runner_id: Some("ordinary-session-promoter".into()),
-            lease_host_id: Some("host".into()),
-            lease_expires_at: None,
-            admission_policy_revision: None,
-            admission_capacity: None,
-        };
-
-        let error = super::start_leased(
-            &orch,
-            super::OrdinaryLease::Team {
-                request,
-                workspace_id: "t".into(),
-            },
-            snapshot,
-        )
-        .unwrap_err();
-        assert!(error.contains("injected active phase failure"), "{error}");
-
-        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_ne!(
-            orch.process_state.has_process("cold"),
-            Some(true),
-            "the process does not outlive a launch that could not record its phase"
-        );
-        assert_ne!(
-            text(&orch, "SELECT status FROM runs WHERE id='cold'").await,
-            "starting",
-            "the run is terminal, so no pre-registration cover is left protecting it"
-        );
-        assert_eq!(
-            text(&orch, "SELECT CAST(pending_terminal_action IS NOT NULL AS TEXT) FROM team_ordinary_admission_authority WHERE request_id='req'").await,
-            "1",
-            "the generation's terminal obligation is journaled for retry"
-        );
-    }
-
     struct OnPreparedTurnPublication {
         callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         launch_lock: Arc<Mutex<()>>,
@@ -2668,7 +2155,6 @@ mod tests {
                                 launch_key: "ordinary:cold".into(),
                                 owner: "replacement".into(),
                                 generation: 2,
-                                team_workspace_id: None,
                             },
                         );
                         callback_orch.process_state.register_process(
@@ -2884,7 +2370,6 @@ mod tests {
                 launch_key: "ordinary:cold".into(),
                 owner: "ordinary-session-promoter".into(),
                 generation: 1,
-                team_workspace_id: None,
             },
         );
         orch.process_state
@@ -3819,7 +3304,6 @@ mod tests {
                 launch_key: "ordinary:cold".into(),
                 owner: "ordinary-session-promoter".into(),
                 generation: 1,
-                team_workspace_id: None,
             },
         );
         orch.process_state
@@ -3864,7 +3348,6 @@ mod tests {
                 launch_key: "ordinary:cold".into(),
                 owner: "ordinary-session-promoter".into(),
                 generation: 1,
-                team_workspace_id: None,
             },
         );
         orch.process_state

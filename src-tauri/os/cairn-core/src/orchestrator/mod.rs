@@ -30,9 +30,7 @@ pub(crate) mod complete;
 pub(crate) mod embed;
 pub(crate) mod unlanded_default;
 pub use decide::DecisionDiagnostic;
-pub mod device_presence;
 pub mod docs;
-pub mod executor_registry; // Synced visibility; live placement remains in fleet.
 pub(crate) mod generation_cache;
 pub mod identity;
 pub(crate) mod image;
@@ -90,14 +88,13 @@ pub use store_lock::{
     EdgeHold, JjStoreGuard, JjStoreLockMetrics, JjStoreOperationTrace, JjStorePhaseTimer,
     StoreLockClass,
 };
-mod team_attention_push;
 mod usage_readings;
 pub mod usage_refresh;
 pub mod wakes;
 pub mod workflow_configs;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::broadcast;
@@ -174,7 +171,6 @@ pub struct OrchestratorBuilder {
     drain_book: Arc<cairn_models::usage::drain::DrainBook>,
     reconciled_subscriptions: subscription_periods::ReconciledSubscriptions,
     context_token_snapshots: Arc<RwLock<HashMap<String, ContextTokenState>>>,
-    team_attention_sender: Arc<dyn team_attention_push::TeamAttentionSender>,
     recent_turn_end_check_requests: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     artifact_revision_quiet: std::time::Duration,
     landing_preparation_budget: std::time::Duration,
@@ -401,7 +397,6 @@ impl OrchestratorBuilder {
             drain_book: Arc::new(cairn_models::usage::drain::DrainBook::new()),
             reconciled_subscriptions: Arc::default(),
             context_token_snapshots: Arc::new(RwLock::new(HashMap::new())),
-            team_attention_sender: Arc::new(team_attention_push::HttpTeamAttentionSender::default()),
             recent_turn_end_check_requests,
             artifact_revision_quiet: crate::execution::artifact_revisions::DEFAULT_QUIET_PERIOD,
             landing_preparation_budget:
@@ -619,15 +614,6 @@ impl OrchestratorBuilder {
         self
     }
 
-    #[cfg(test)]
-    fn team_attention_sender(
-        mut self,
-        sender: Arc<dyn team_attention_push::TeamAttentionSender>,
-    ) -> Self {
-        self.team_attention_sender = sender;
-        self
-    }
-
     pub fn effect_tx(
         mut self,
         effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
@@ -657,7 +643,7 @@ impl OrchestratorBuilder {
         // installed by then — doing it lazily per-open races that thread spawn
         // (CAIRN-2196). Idempotent and `Once`-guarded; see
         // `storage::install_crypto_provider`.
-        crate::storage::install_crypto_provider();
+        cairn_tls::install_crypto_provider();
 
         // Load the platform root store on its own thread, so no task ever has
         // to: building a TLS client otherwise asks the OS trust store from
@@ -686,7 +672,6 @@ impl OrchestratorBuilder {
             &self.process_state,
             self.config_dir.clone(),
             self.boot_at,
-            self.api_config.clone(),
             self.services.emitter.clone(),
         );
         let anon_device_manager = Arc::new(AnonDeviceManager::new(
@@ -846,8 +831,6 @@ impl OrchestratorBuilder {
             sweep_pulse: Arc::new(crate::execution::gates::pulse::SweepPulse::new()),
             write_stops: Arc::default(),
             context_token_snapshots: self.context_token_snapshots,
-            team_attention_sender: self.team_attention_sender,
-            team_attention_push_dedupe: Arc::new(TokioMutex::new(HashMap::new())),
             execution_locks: Arc::new(Mutex::new(HashMap::new())),
             job_launch_locks: Arc::new(Mutex::new(HashMap::new())),
             call_settlement_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -922,22 +905,6 @@ impl OrchestratorBuilder {
             orchestrator
                 .pending_deliveries_cache
                 .bind_runtime(handle.clone());
-            let mut pulls = crate::storage::subscribe_team_pull_applied();
-            let snapshot = Arc::downgrade(&orchestrator.sidebar_active_issues);
-            let generation = Arc::downgrade(&orchestrator.sidebar_active_issues_generation);
-            cairn_common::task::spawn_on(&handle, async move {
-                while pulls.recv().await.is_ok() {
-                    let (Some(snapshot), Some(generation)) =
-                        (snapshot.upgrade(), generation.upgrade())
-                    else {
-                        break;
-                    };
-                    generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if let Ok(mut snapshot) = snapshot.write() {
-                        *snapshot = None;
-                    };
-                }
-            });
         }
         crate::fleet::initialization::register(&orchestrator);
         orchestrator
@@ -1457,30 +1424,6 @@ struct AttachedUi {
     current: Option<(u64, u32)>,
 }
 
-#[derive(Clone, Debug)]
-pub enum CloudObjectGrantMintError {
-    InvalidRequest,
-    StaleExecution,
-    MissingProjectAssociation { project_id: String },
-    Unavailable(String),
-}
-
-impl std::fmt::Display for CloudObjectGrantMintError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidRequest => formatter.write_str("cloud object grant request is malformed"),
-            Self::StaleExecution => {
-                formatter.write_str("cloud object grant execution authorization is stale")
-            }
-            Self::MissingProjectAssociation { project_id } => write!(
-                formatter,
-                "project '{project_id}' is not connected to a team; cloud object grants require a team association and retrying cannot repair this project state"
-            ),
-            Self::Unavailable(error) => formatter.write_str(error),
-        }
-    }
-}
-
 /// Central runtime state for agent orchestration.
 ///
 /// Created once at startup by each host (Tauri app, cairn-server).
@@ -1801,8 +1744,6 @@ pub struct Orchestrator {
     // === Cloud API ===
     /// Cloud API endpoint configuration (account, sync, bug reports)
     api_config: ApiConfig,
-    team_attention_sender: Arc<dyn team_attention_push::TeamAttentionSender>,
-    team_attention_push_dedupe: Arc<TokioMutex<HashMap<String, String>>>,
 
     /// Typed effect queue for async draining.
     ///
@@ -2771,7 +2712,6 @@ impl Orchestrator {
                 crate::orchestrator::attention_delivery::create_resolved_push(self, &event);
             }
         }
-        team_attention_push::maybe_notify(self, &event);
         let _ = self.attention_changed.send(event);
     }
 
@@ -2818,60 +2758,6 @@ impl Orchestrator {
             updated_at: idle.updated_at,
             route_provenance: None,
         });
-    }
-
-    /// Start the async embed worker. Call once at startup, on a tokio runtime.
-    /// Handles both event vibe coloring and corpus resource embedding through a
-    /// single channel. Vibe coloring is skipped when axes are unavailable;
-    /// resource embedding always runs (the gateway returns `Ok(None)` with no
-    /// account, so starting unconditionally is safe). Jobs enqueued before this
-    /// is called are dropped.
-    /// Fence an executor's exact-object request, resolve its team from the
-    /// synced project owner, and mint through the runner's device identity.
-    pub async fn mint_authorized_cloud_object_grant(
-        &self,
-        request: &cairn_common::executor_protocol::CloudObjectGrantRequest,
-        base_commit: &str,
-    ) -> Result<cairn_common::executor_protocol::CloudObjectGrant, CloudObjectGrantMintError> {
-        if !crate::orchestrator::object_plane::ObjectPlaneState::valid_cloud_grant_shape(request) {
-            return Err(CloudObjectGrantMintError::InvalidRequest);
-        }
-        if !self
-            .object_plane
-            .authorizes_cloud_grant(request, base_commit)
-        {
-            return Err(CloudObjectGrantMintError::StaleExecution);
-        }
-        let team_id = self
-            .db
-            .team_id_for_project(&request.coordinate.repository.project_id)
-            .await
-            .map_err(CloudObjectGrantMintError::Unavailable)?
-            .ok_or_else(|| CloudObjectGrantMintError::MissingProjectAssociation {
-                project_id: request.coordinate.repository.project_id.clone(),
-            })?;
-        let device_jwt = crate::account::read_device_jwt(&self.db.local)
-            .await
-            .map_err(CloudObjectGrantMintError::Unavailable)?
-            .ok_or_else(|| {
-                CloudObjectGrantMintError::Unavailable(
-                    "Cloud object grants require a connected runner account".into(),
-                )
-            })?;
-        let client = crate::account::team_sync::team_api_client()
-            .await
-            .map_err(CloudObjectGrantMintError::Unavailable)?;
-        crate::account::mint_cloud_object_grant(
-            client,
-            &device_jwt,
-            &team_id,
-            &request.content_hash,
-            request.operation,
-            request.byte_count,
-            &self.api_config,
-        )
-        .await
-        .map_err(CloudObjectGrantMintError::Unavailable)
     }
 
     /// Search's semantic lane. Always available; it answers only when span
@@ -4106,250 +3992,6 @@ impl Orchestrator {
                     .await;
             }
         });
-    }
-
-    /// Enable the per-team background sync loop: build a [`SyncRuntime`] from the
-    /// services emitter and default cadence and hand it to `DbState`. Mirrors the
-    /// other detached background-spawn methods (`spawn_memory_*`,
-    /// `spawn_default_advance_reconcile`) — same fire-and-forget pattern, owned by
-    /// runtime teardown. The actual per-team push/pull tasks then spawn lazily as
-    /// teams open. When no device JWT exists, the runtime is retained but its
-    /// network tasks remain paused until the account connect transition re-arms
-    /// them. Inert with no team configured. Must run within a tokio runtime.
-    pub fn start_team_sync(&self) {
-        let db = self.db.clone();
-        let runtime = crate::db::SyncRuntime {
-            emitter: self.services.emitter.clone(),
-            cadence: crate::storage::SyncCadence::default(),
-        };
-        cairn_common::task::spawn(async move {
-            let authorized = match crate::account::team_sync::read_device_jwt(&db.local).await {
-                Ok(jwt) => jwt.is_some(),
-                Err(error) => {
-                    log::warn!(
-                        "failed to determine team sync authentication state; starting paused: {error}"
-                    );
-                    false
-                }
-            };
-            db.set_team_sync_authorized(authorized).await;
-            db.enable_team_sync(runtime).await;
-        });
-    }
-
-    /// Resolve the replica path for a team's synced database: `<dir>/teams/<id>.db`
-    /// beside the private database, so a dev instance (`CAIRN_DB_PATH`) keeps its
-    /// team replicas under its own home rather than a shared location.
-    fn team_replica_path(&self, team_id: &str) -> PathBuf {
-        self.db
-            .local
-            .path()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("teams")
-            .join(format!("{team_id}.db"))
-    }
-
-    /// Runtime entry point for using a team's synced data: fetch the team's sync
-    /// config (member-authed, reusing the stored device JWT), and on an active
-    /// team register it in the private `teams` catalog and open its replica
-    /// (which reconciles the team's project routes). 404/503 are treated as
-    /// not-yet-available: nothing is opened or written and the caller can poll.
-    ///
-    /// The durable local `teams` registry is the source of truth for which teams
-    /// to reopen at startup; this method is what populates it in production. The
-    /// api remains the membership authority (the broker rechecks every request).
-    pub async fn connect_team(
-        &self,
-        team_id: &str,
-    ) -> Result<crate::account::team_sync::TeamConnectStatus, String> {
-        use crate::account::team_sync::{
-            fetch_team_sync_config, read_device_jwt, SyncConfigStatus, TeamConnectStatus,
-        };
-
-        // Read the device JWT directly (async, no AccountManager refresh loop).
-        let device_jwt = match read_device_jwt(&self.db.local).await? {
-            Some(jwt) => jwt,
-            None => return Ok(TeamConnectStatus::NotAuthenticated),
-        };
-
-        let client = crate::account::team_sync::team_api_client().await?;
-
-        match fetch_team_sync_config(client, &device_jwt, team_id, &self.api_config).await? {
-            SyncConfigStatus::NotConfigured => Ok(TeamConnectStatus::NotConfigured),
-            SyncConfigStatus::Provisioning => Ok(TeamConnectStatus::Provisioning),
-            SyncConfigStatus::Active(cfg) => {
-                let replica_path = self.team_replica_path(team_id);
-                if let Some(parent) = replica_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("create team replica dir: {e}"))?;
-                }
-                // Resolve the team's human-readable name from the account's org
-                // memberships — a team id IS its org id. This is the name seeded
-                // into the synced `teams` root row and stored in the private
-                // registry, so members converge on the same id+name. Falls back to
-                // the api's db_name only if the membership is unexpectedly absent.
-                let team_name = crate::account::queries::get(&self.db.local)
-                    .await?
-                    .and_then(|conn| {
-                        conn.org_memberships
-                            .into_iter()
-                            .find(|m| m.org_id == team_id)
-                            .map(|m| m.org_name)
-                    })
-                    .unwrap_or_else(|| cfg.db_name.clone());
-                // Register the team durably BEFORE opening, so a project_routes
-                // row written during reconcile satisfies its FK to `teams(id)`.
-                self.db
-                    .upsert_team_registry(
-                        team_id,
-                        &team_name,
-                        &cfg.sync_url,
-                        &replica_path.to_string_lossy(),
-                    )
-                    .await
-                    .map_err(|e| format!("register team in catalog: {e}"))?;
-                self.db
-                    .open_team(crate::db::TeamConfig {
-                        team_id: team_id.to_string(),
-                        team_name,
-                        sync_url: cfg.sync_url,
-                        auth_token: None,
-                        replica_path,
-                    })
-                    .await
-                    .map_err(|e| format!("open team replica: {e}"))?;
-                Ok(TeamConnectStatus::Connected)
-            }
-        }
-    }
-
-    /// Read-only companion to [`Self::connect_team`]: probe the sync readiness of
-    /// every team the account belongs to WITHOUT opening any replica. This backs
-    /// the desktop create-into-team selector, which must show which teams can
-    /// receive a project before the user picks one (the actual replica open still
-    /// happens via `connect_team` at submit). Teams are enumerated from the
-    /// account's org memberships; with no account connected the list is empty, and
-    /// with no device JWT every team is reported `NotAuthenticated` without a probe.
-    pub async fn list_team_sync_status(
-        &self,
-    ) -> Result<Vec<crate::account::team_sync::TeamSyncStatus>, String> {
-        use crate::account::team_sync::{
-            probe_team_sync_status, read_device_jwt, TeamSyncReadiness, TeamSyncStatus,
-        };
-
-        let team_ids: Vec<String> = match crate::account::queries::get(&self.db.local).await? {
-            Some(conn) => conn.org_memberships.into_iter().map(|m| m.org_id).collect(),
-            None => return Ok(Vec::new()),
-        };
-        if team_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let device_jwt = match read_device_jwt(&self.db.local).await? {
-            Some(jwt) => jwt,
-            None => {
-                return Ok(team_ids
-                    .into_iter()
-                    .map(|team_id| TeamSyncStatus {
-                        team_id,
-                        status: TeamSyncReadiness::NotAuthenticated,
-                    })
-                    .collect());
-            }
-        };
-
-        let client = crate::account::team_sync::team_api_client().await?;
-
-        Ok(probe_team_sync_status(client, &device_jwt, &team_ids, &self.api_config).await)
-    }
-
-    /// Auto-connect every team the account belongs to: a fail-soft fan-out over
-    /// [`Self::connect_team`] for each org membership. This is the single
-    /// reconcile primitive behind the startup, sign-in, and membership-refresh
-    /// triggers that make a joined team's projects and issues visible without a
-    /// create-into-team flow.
-    ///
-    /// A per-team failure is logged and swallowed so one unreachable or
-    /// unprovisioned team never blocks the rest — mirroring
-    /// [`crate::account::probe_team_sync_status`]'s fail-soft contract.
-    /// `Provisioning`/`NotConfigured`/`NotAuthenticated` open nothing and are
-    /// simply retried on the next reconcile. Because `connect_team` is
-    /// idempotent (its `open_team` is single-flight and `upsert_team_registry`
-    /// is an upsert), this is safe to call repeatedly. Strict no-op for
-    /// local-only installs: no account means no memberships means nothing to do.
-    pub async fn connect_account_teams(&self) -> crate::account::ConnectAccountTeamsSummary {
-        use crate::account::{ConnectAccountTeamsSummary, TeamConnectStatus};
-
-        let team_ids: Vec<String> = match crate::account::queries::get(&self.db.local).await {
-            Ok(Some(conn)) => conn.org_memberships.into_iter().map(|m| m.org_id).collect(),
-            // No account row: strict no-op. We only forget a team when we
-            // positively know the current membership set excludes it; a missing
-            // account (transient read gap, or a logout handled elsewhere) must
-            // not tear down team data.
-            Ok(None) => return ConnectAccountTeamsSummary::default(),
-            Err(error) => {
-                log::warn!("connect_account_teams: failed to read account memberships: {error}");
-                return ConnectAccountTeamsSummary::default();
-            }
-        };
-
-        let mut summary = ConnectAccountTeamsSummary::default();
-
-        // Subtractive reconcile FIRST: forget every registered team the account
-        // no longer belongs to, so a member removed from a team loses local
-        // visibility (its replica closes and it won't reopen at startup). The
-        // membership set is authoritative here — an empty set (account in zero
-        // teams) correctly forgets all previously-registered teams. The api
-        // remains the ultimate authority; this enforces it on the client too.
-        let membership_set: std::collections::HashSet<&str> =
-            team_ids.iter().map(String::as_str).collect();
-        match self.db.registered_team_ids().await {
-            Ok(registered) => {
-                for team_id in registered {
-                    if membership_set.contains(team_id.as_str()) {
-                        continue;
-                    }
-                    match self.db.forget_team(&team_id).await {
-                        Ok(_) => summary.forgotten += 1,
-                        Err(error) => log::warn!(
-                            "connect_account_teams: failed to forget team `{team_id}`: {error}"
-                        ),
-                    }
-                }
-            }
-            Err(error) => {
-                log::warn!("connect_account_teams: failed to list registered teams: {error}");
-            }
-        }
-
-        for team_id in team_ids {
-            match self.connect_team(&team_id).await {
-                Ok(TeamConnectStatus::Connected) => summary.connected += 1,
-                Ok(TeamConnectStatus::Provisioning) => summary.provisioning += 1,
-                Ok(TeamConnectStatus::NotConfigured) => summary.not_configured += 1,
-                Ok(TeamConnectStatus::NotAuthenticated) => summary.not_authenticated += 1,
-                Err(error) => {
-                    log::warn!(
-                        "connect_account_teams: team `{team_id}` failed to connect: {error}"
-                    );
-                    summary.failed += 1;
-                }
-            }
-        }
-        if summary.connected > 0 || summary.failed > 0 || summary.forgotten > 0 {
-            log::info!(
-                "connect_account_teams: {} connected, {} provisioning, {} not-configured, {} not-authenticated, {} failed, {} forgotten",
-                summary.connected,
-                summary.provisioning,
-                summary.not_configured,
-                summary.not_authenticated,
-                summary.failed,
-                summary.forgotten,
-            );
-        }
-        summary
     }
 
     /// Send a job to the embed worker. Non-blocking; a no-op if the worker
@@ -6250,208 +5892,5 @@ mod tests {
         insert_expired_account_jwt(&db, "stale-account-jwt").await;
         let (account, anon) = managers(db);
         assert_eq!(resolve_embed_token(&account, &anon), None);
-    }
-
-    // ── connect_account_teams: fail-soft fan-out ────────────────────────────
-
-    /// Insert an account with the given org memberships (`org_id`, `org_name`)
-    /// and, when `jwt` is `Some`, a valid device JWT. Populates the
-    /// `org_memberships` JSON so `connect_account_teams` has teams to enumerate.
-    async fn insert_account_teams(db: &DbState, jwt: Option<&str>, teams: &[(&str, &str)]) {
-        let enc = jwt.map(|j| encrypt_jwt_for_storage(j).unwrap());
-        let memberships: Vec<serde_json::Value> = teams
-            .iter()
-            .map(|(id, name)| serde_json::json!({"orgId": id, "orgName": name, "role": "member"}))
-            .collect();
-        let memberships_json = serde_json::to_string(&memberships).unwrap();
-        db.local
-            .write(|conn| {
-                let enc = enc.clone();
-                let memberships_json = memberships_json.clone();
-                Box::pin(async move {
-                    conn.execute(
-                        "INSERT INTO account (user_id, email, name, device_id, plan,
-                             jwt_encrypted, jwt_expires_at, org_memberships, connected_at, updated_at)
-                         VALUES ('u1','a@b.com','A','dev','free', ?1, ?2, ?3, 0, 0)",
-                        (
-                            enc.as_deref(),
-                            chrono::Utc::now().timestamp() + 3600,
-                            memberships_json.as_str(),
-                        ),
-                    )
-                    .await?;
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap();
-    }
-
-    /// Build an orchestrator whose cloud API points at `base_url` (a mock).
-    fn orch_with_api(db: Arc<DbState>, base_url: String) -> Orchestrator {
-        let services = Arc::new(TestServicesBuilder::new().build());
-        OrchestratorBuilder::new(db, services, tempfile::tempdir().unwrap().keep())
-            .api_config(ApiConfig { base_url })
-            .build()
-    }
-
-    /// Multi-connection mock: reply to each `/teams/<id>/sync-config` request
-    /// with a status mapped by team id. Loops until the listener drops. Loopback
-    /// only (fence-safe); std sockets on a background thread keep it independent
-    /// of tokio's IO feature set.
-    fn routing_sync_config_mock(
-        routes: std::collections::HashMap<String, (&'static str, &'static str)>,
-    ) -> String {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut sock) = stream else { break };
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let (status_line, body) = routes
-                    .iter()
-                    .find(|(team_id, _)| req.contains(&format!("/teams/{team_id}/")))
-                    .map(|(_, resp)| *resp)
-                    .unwrap_or(("HTTP/1.1 404 Not Found", r#"{"error":"x"}"#));
-                let response = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(response.as_bytes());
-                let _ = sock.flush();
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_no_account_is_noop() {
-        // Local-only install: no account row => no memberships => strict no-op.
-        let db = test_db().await;
-        let orch = orch_with_api(db.clone(), "http://127.0.0.1:1".to_string());
-        let summary = orch.connect_account_teams().await;
-        assert_eq!(
-            summary,
-            crate::account::ConnectAccountTeamsSummary::default()
-        );
-        assert_eq!(db.open_team_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_without_jwt_reports_not_authenticated() {
-        // Memberships present but no device JWT: every team maps to
-        // NotAuthenticated with no network call, and nothing opens.
-        let db = test_db().await;
-        insert_account_teams(&db, None, &[("t1", "T1"), ("t2", "T2")]).await;
-        let orch = orch_with_api(db.clone(), "http://127.0.0.1:1".to_string());
-        let summary = orch.connect_account_teams().await;
-        assert_eq!(summary.not_authenticated, 2);
-        assert_eq!(summary.connected, 0);
-        assert_eq!(summary.failed, 0);
-        assert_eq!(db.open_team_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_is_fail_soft_over_mixed_teams() {
-        // A mix of provisioning (503) and not-configured (404) teams: the batch
-        // never errors, maps each team to its status, and opens nothing.
-        let db = test_db().await;
-        insert_account_teams(&db, Some("jwt"), &[("t1", "T1"), ("t2", "T2")]).await;
-        let mut routes = std::collections::HashMap::new();
-        routes.insert(
-            "t1".to_string(),
-            ("HTTP/1.1 503 Service Unavailable", r#"{"error":"x"}"#),
-        );
-        routes.insert(
-            "t2".to_string(),
-            ("HTTP/1.1 404 Not Found", r#"{"error":"x"}"#),
-        );
-        let base = routing_sync_config_mock(routes);
-        let orch = orch_with_api(db.clone(), base);
-        let summary = orch.connect_account_teams().await;
-        assert_eq!(summary.provisioning, 1);
-        assert_eq!(summary.not_configured, 1);
-        assert_eq!(summary.connected, 0);
-        assert_eq!(summary.failed, 0);
-        assert_eq!(db.open_team_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_forgets_teams_the_account_left() {
-        // A previously-connected team (registered + open replica + a route) that
-        // is no longer in the account's memberships must be forgotten: its
-        // replica closed and its registry row deleted so it neither serves reads
-        // nor reopens at startup. This ties memberships_match's leave detection
-        // to actually hiding the removed team.
-        let db = test_db().await;
-        // The account belongs to t1 only (t2 was left).
-        insert_account_teams(&db, Some("jwt"), &[("t1", "T1")]).await;
-        // t2 is registered and open from a prior membership.
-        db.upsert_team_registry("t2", "T2", "http://broker/t2", "/tmp/t2.db")
-            .await
-            .unwrap();
-        db.insert_team_db_for_test("t2", db.local.clone()).await;
-        db.local
-            .execute(
-                "INSERT INTO project_routes(project_key, team_id, created_at) VALUES ('PROJ2', 't2', 0)",
-                (),
-            )
-            .await
-            .unwrap();
-        db.set_route("PROJ2", Some("t2".to_string())).await;
-
-        // t1's connect will fail (no reachable broker), which is irrelevant to
-        // the subtractive leave path being validated here.
-        let orch = orch_with_api(db.clone(), "http://127.0.0.1:1".to_string());
-        let summary = orch.connect_account_teams().await;
-
-        assert_eq!(summary.forgotten, 1, "the left team t2 must be forgotten");
-        assert_eq!(db.open_team_count().await, 0, "t2's replica must be closed");
-        assert!(
-            db.registered_team_ids().await.unwrap().is_empty(),
-            "t2 must be deregistered so it won't reopen at startup"
-        );
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_keeps_current_teams_registered() {
-        // A registered team that IS still in the membership set is not forgotten
-        // by the subtractive pass (guard against over-eager teardown).
-        let db = test_db().await;
-        insert_account_teams(&db, Some("jwt"), &[("t1", "T1")]).await;
-        db.upsert_team_registry("t1", "T1", "http://broker/t1", "/tmp/t1.db")
-            .await
-            .unwrap();
-
-        let orch = orch_with_api(db.clone(), "http://127.0.0.1:1".to_string());
-        let summary = orch.connect_account_teams().await;
-
-        assert_eq!(summary.forgotten, 0, "a current team must not be forgotten");
-        assert_eq!(
-            db.registered_team_ids().await.unwrap(),
-            vec!["t1".to_string()],
-            "t1 stays registered"
-        );
-    }
-
-    #[tokio::test]
-    async fn connect_account_teams_swallows_unreachable_team() {
-        // An unreachable api (connection refused) makes connect_team error; the
-        // batch counts it failed and still returns without erroring the whole run.
-        let db = test_db().await;
-        insert_account_teams(&db, Some("jwt"), &[("t1", "T1")]).await;
-        // Reserve a port, then drop the listener so the connection is refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let orch = orch_with_api(db.clone(), format!("http://{addr}"));
-        let summary = orch.connect_account_teams().await;
-        assert_eq!(summary.failed, 1);
-        assert_eq!(summary.connected, 0);
-        assert_eq!(db.open_team_count().await, 0);
     }
 }

@@ -1256,26 +1256,10 @@ where
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use cairn_db::storage::{MigrationRunner, TEAM_MIGRATIONS};
     use tempfile::{tempdir, TempDir};
     pub async fn test_db() -> (TempDir, Arc<LocalDb>) {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(temp.path().join("stream-store-test.db"))
-            .await
-            .unwrap();
-        (temp, Arc::new(db))
-    }
-
-    /// A team-replica test DB built from the TEAM lineage, which — like the real
-    /// synced replica in prod — does NOT carry the private-only `effect_outbox`
-    /// table (CAIRN-2186). Used to reproduce the CAIRN-2217 finalize crash.
-    pub async fn team_test_db() -> (TempDir, Arc<LocalDb>) {
-        let temp = tempdir().unwrap();
-        let db = LocalDb::open(temp.path().join("stream-store-team.db"))
-            .await
-            .unwrap();
-        MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-            .run(&db)
             .await
             .unwrap();
         (temp, Arc::new(db))
@@ -1321,29 +1305,16 @@ pub mod testing {
             let id = id.to_string();
             let session_id = session_id.to_string();
             Box::pin(async move {
-                let project_scope_column = if table_has_column(conn, "projects", "workspace_id").await? {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO workspaces(id, name, created_at, updated_at)
-                         VALUES ('default', 'Default', ?1, ?2)",
-                        params![now, now],
-                    )
-                    .await?;
-                    "workspace_id"
-                } else {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO teams(id, name, created_at, updated_at)
-                         VALUES ('default', 'Default', ?1, ?2)",
-                        params![now, now],
-                    )
-                    .await?;
-                    "team_id"
-                };
                 conn.execute(
-                    format!(
-                        "INSERT INTO projects(id, {project_scope_column}, name, key, repo_path, created_at, updated_at)
-                         VALUES ('project-1', 'default', 'Project', 'proj', '/tmp/project', ?1, ?2)
-                         ON CONFLICT(id) DO NOTHING"
-                    ),
+                    "INSERT OR IGNORE INTO workspaces(id, name, created_at, updated_at)
+                     VALUES ('default', 'Default', ?1, ?2)",
+                    params![now, now],
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                     VALUES ('project-1', 'default', 'Project', 'proj', '/tmp/project', ?1, ?2)
+                     ON CONFLICT(id) DO NOTHING",
                     params![now, now],
                 )
                 .await?;
@@ -1784,80 +1755,5 @@ mod tests {
         assert!(acc.pending_is_empty());
         // Drained → not due even though wall time has passed.
         assert!(!acc.should_flush(Instant::now()));
-    }
-
-    /// CAIRN-2217: a team run's finalize must split its writes by scope. The run +
-    /// transcript live in the team replica, which (like prod) lacks the
-    /// private-only `effect_outbox` table; the finalized event + `message_streams`
-    /// must land in the replica while the embed outbox lands in the PRIVATE
-    /// DB — never tripping `no such table: effect_outbox`.
-    #[tokio::test]
-    async fn finalize_routes_outbox_to_private_when_owning_db_lacks_it() {
-        let (_team_temp, team_db) = team_test_db().await;
-        let (_priv_temp, private_db) = test_db().await;
-        insert_run(&team_db, "run-team").await;
-
-        let opened = open_stream(
-            team_db.clone(),
-            "run-team",
-            Some("session-1"),
-            None,
-            "claude",
-        )
-        .unwrap();
-        let appended = append_chunks(
-            team_db.clone(),
-            opened.stream_id(),
-            opened.version(),
-            &[StreamChunkInput::content("hello")],
-        )
-        .unwrap();
-
-        let finalized = finalize_stream(
-            team_db.clone(),
-            private_db.clone(),
-            opened.stream_id(),
-            appended.version,
-            None,
-            TokenCounts::default(),
-        )
-        .expect("finalize must succeed even though the team replica lacks effect_outbox");
-
-        // The embed entry was enqueued.
-        assert_eq!(finalized.outbox_entries.len(), 1);
-
-        // The finalized event landed in the team replica.
-        assert_eq!(
-            count_one(
-                &team_db,
-                "SELECT COUNT(*) FROM events WHERE id = ?1",
-                &finalized.event_id,
-            )
-            .await,
-            1,
-            "the finalized event must land in the team replica",
-        );
-        // The stream was finalized in the team replica.
-        assert_eq!(
-            count_one(
-                &team_db,
-                "SELECT COUNT(*) FROM message_streams WHERE id = ?1 AND status = 'finalized'",
-                opened.stream_id(),
-            )
-            .await,
-            1,
-            "message_streams must be finalized in the team replica",
-        );
-        // The embed outbox pending row landed in the PRIVATE DB.
-        assert_eq!(
-            count_one(
-                &private_db,
-                "SELECT COUNT(*) FROM effect_outbox WHERE dedupe_key = ?1 AND state = 'pending'",
-                &finalized.event_id,
-            )
-            .await,
-            1,
-            "the embed outbox entry must land in the private DB",
-        );
     }
 }

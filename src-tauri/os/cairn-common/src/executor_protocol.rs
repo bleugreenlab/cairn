@@ -4923,24 +4923,6 @@ pub struct ResidentSandboxPolicy {
     pub worktree_writable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogPackDescriptor {
-    pub catalog_id: String,
-    pub content_hash: String,
-    pub byte_count: u64,
-    pub pack_checksum: String,
-    pub base_commit: Option<String>,
-    pub tip_commit: String,
-    pub grant: CloudObjectGrant,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFetchResponse {
-    pub packs: Vec<CatalogPackDescriptor>,
-}
-
 /// Why a managed object source could not serve a materialization, as the
 /// source itself knew it.
 ///
@@ -14973,39 +14955,6 @@ pub struct ResidentExecutorStatus {
     /// The last lines the service's process wrote to its error stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_log: Option<String>,
-}
-
-pub const CLOUD_OBJECT_GRANT_VERSION: u16 = 1;
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum CloudObjectOperation {
-    Get,
-    Put,
-}
-
-/// A transient exact-object bearer grant. Callers must never persist or log `url`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudObjectGrant {
-    pub version: u16,
-    pub content_hash: String,
-    pub operation: CloudObjectOperation,
-    pub url: String,
-    pub method: String,
-    pub expires_at: String,
-    #[serde(default)]
-    pub headers: std::collections::BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudObjectGrantRequest {
-    pub coordinate: ObjectTransferCoordinate,
-    pub content_hash: String,
-    pub operation: CloudObjectOperation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub byte_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

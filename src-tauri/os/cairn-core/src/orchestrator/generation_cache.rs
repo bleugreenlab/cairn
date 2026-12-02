@@ -285,14 +285,6 @@ impl GateInputGenerations {
         }
     }
 
-    /// A team pull applies remote rows of any table at once.
-    pub(crate) fn note_all(&self) {
-        for kind in GateKind::ALL {
-            self.advance("team_sync", kind);
-        }
-        self.advanced.send_replace(());
-    }
-
     fn advance(&self, table: &str, kind: GateKind) {
         self.generations[kind.index()].fetch_add(1, Ordering::AcqRel);
         let Ok(mut tally) = self.tally.lock() else {
@@ -370,11 +362,6 @@ impl ProjectionInvalidatingEmitter {
         let Some(table) = payload.get("table").and_then(Value::as_str) else {
             return;
         };
-        if table == "team_sync" {
-            self.gate_inputs.note_all();
-            self.note_team_sync(payload);
-            return;
-        }
         self.gate_inputs.note_table(table);
         self.note_pending_delivery_input(table, payload);
         let project_id = payload
@@ -411,32 +398,6 @@ impl ProjectionInvalidatingEmitter {
         } else if PENDING_DELIVERY_INPUT_TABLES.contains(&table) {
             self.pending_deliveries
                 .invalidate_matching("pending-delivery-input", |_| true);
-        }
-    }
-
-    /// A team pull applies a batch of remote rows at once and announces it with
-    /// one frame naming the projects it reconciled, not one frame per table, so
-    /// any of the projections may have moved in any of those projects.
-    /// Pending-delivery lists are keyed by job, not project, so a pull dirties
-    /// every one of them.
-    ///
-    /// The pulled rows carry the stored status the remote writers' setters
-    /// wrote, but no setter ran here to announce it, so the pull announces
-    /// both rollups of each project it names. A pull that names none is
-    /// announced to no project: the frontend drops a projection frame without
-    /// one, and the next named pull or local write announces it.
-    fn note_team_sync(&self, payload: &Value) {
-        use cairn_db::stored_status::projection;
-        self.pending_deliveries
-            .invalidate_matching("team-sync", |_| true);
-        let projects = payload
-            .get("projectIds")
-            .and_then(Value::as_array)
-            .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-            .unwrap_or_default();
-        for project_id in projects {
-            self.announce(projection::THREAD_STATUS, project_id);
-            self.announce(projection::ISSUE_STATUS, project_id);
         }
     }
 
@@ -2728,11 +2689,6 @@ mod tests {
                 "{table} unscoped: (question, permission, review)"
             );
         }
-        assert_eq!(
-            advances(serde_json::json!({"table": "team_sync", "projectIds": ["proj"]})),
-            (true, true, true),
-            "a team pull can have moved any table"
-        );
     }
 
     /// The routers wake on an advance, and only on one: a frame for a table no
@@ -2740,31 +2696,10 @@ mod tests {
     #[test]
     fn a_gate_input_advance_wakes_its_subscribers() {
         let inputs = GateInputGenerations::default();
-        let mut woken = inputs.subscribe();
+        let woken = inputs.subscribe();
         inputs.note_table("events");
         assert!(!woken.has_changed().unwrap());
         inputs.note_table("prompts");
         assert!(woken.has_changed().unwrap());
-        woken.mark_unchanged();
-        inputs.note_all();
-        assert!(woken.has_changed().unwrap());
-    }
-
-    /// A team pull lands as one frame naming the projects it reconciled. Its
-    /// rows carry the remote writers' stored status, which no local setter
-    /// announced, so both rollups of each named project are announced; a pull
-    /// that names none announces nothing.
-    #[test]
-    fn a_team_pull_announces_both_rollups_of_the_projects_it_names() {
-        let s = sidebar(STATUS_ROLLUP_FLOOR);
-        s.emit(serde_json::json!({
-            "table": "team_sync", "action": "update", "teamId": "t", "projectIds": ["a"],
-        }));
-        assert_eq!(
-            s.announcements(),
-            vec!["thread_status:a".to_string(), "issue_status:a".to_string()]
-        );
-        s.emit(serde_json::json!({"table": "team_sync", "action": "update"}));
-        assert_eq!(s.announcements().len(), 2);
     }
 }

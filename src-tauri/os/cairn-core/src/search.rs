@@ -201,44 +201,31 @@ pub async fn search_content_across(
         .and_then(|f| f.limit)
         .unwrap_or(50)
         .min(MAX_INDEX_LIMIT);
-    dbs.refresh_navigation_search()
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for (team_id, db) in dbs.navigation_dbs().await {
-        let result: Result<Vec<SearchResult>, String> = async {
-            let mut projects = crate::navigation::project_authority(&db, team_id.as_deref())
-                .await
-                .map_err(|e| e.to_string())?;
-            if team_id.is_none() {
-                projects.push(String::new());
-            }
-            let lane = semantic.as_ref().map(|lane| SemanticLane {
-                search: lane.search,
-                embedder: lane.embedder,
-                vectors: lane.vectors,
-            });
-            search_content_scoped(
-                &db,
-                &dbs.search_index,
-                query,
-                filters.clone(),
-                lane,
-                Some(&projects),
-            )
+    let db = &dbs.local;
+    let result: Result<Vec<SearchResult>, String> = async {
+        let mut projects = crate::navigation::project_authority(db)
             .await
-        }
-        .await;
-        dbs.record_navigation_failure(
-            "content",
-            team_id.as_deref(),
-            result.as_ref().err().cloned(),
+            .map_err(|e| e.to_string())?;
+        projects.push(String::new());
+        let lane = semantic.as_ref().map(|lane| SemanticLane {
+            search: lane.search,
+            embedder: lane.embedder,
+            vectors: lane.vectors,
+        });
+        search_content_scoped(
+            db,
+            &dbs.search_index,
+            query,
+            filters.clone(),
+            lane,
+            Some(&projects),
         )
-        .await;
-        if let Ok(rows) = result {
-            out.extend(rows);
-        }
+        .await
     }
+    .await;
+    dbs.record_navigation_failure("content", result.as_ref().err().cloned())
+        .await;
+    let mut out = result.unwrap_or_default();
     out.sort_by(|a, b| {
         b.rank
             .total_cmp(&a.rank)

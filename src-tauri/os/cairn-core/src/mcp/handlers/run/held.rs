@@ -812,7 +812,6 @@ async fn settle_landed(
         orch,
         &LandingRungs {
             project_id: &row.project_id,
-            object_repository: &row.repository_path,
             store_dir: &row.store_path,
             branch: &row.branch,
             routed: match (row.job_id.as_deref(), db.as_deref()) {

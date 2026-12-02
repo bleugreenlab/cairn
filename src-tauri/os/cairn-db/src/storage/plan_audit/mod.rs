@@ -67,7 +67,7 @@ pub use registry::{
     wide_row_table, AuditedTrigger, WideRowTable, AUDITED_TRIGGERS, WIDE_ROW_TABLES,
 };
 
-use crate::storage::{Caller, DbResult, TEAM_MIGRATIONS, TURSO_MIGRATIONS};
+use crate::storage::{Caller, DbResult, TURSO_MIGRATIONS};
 use crate::turso::{params, Connection};
 
 /// The file a test run's sightings are appended to, one JSON object per line.
@@ -301,17 +301,16 @@ impl PlanAudit {
     }
 }
 
-/// Whether the ledger holds the head migration of either lineage, by version
-/// and name.
+/// Whether the ledger holds the head migration, by version and name.
 async fn at_a_lineage_head(conn: &Connection) -> DbResult<bool> {
-    let (Some(private), Some(team)) = (TURSO_MIGRATIONS.last(), TEAM_MIGRATIONS.last()) else {
+    let Some(private) = TURSO_MIGRATIONS.last() else {
         return Ok(false);
     };
     let mut rows = conn
         .query(
             "SELECT 1 FROM cairn_schema_migrations \
-             WHERE (version = ?1 AND name = ?2) OR (version = ?3 AND name = ?4) LIMIT 1",
-            params![private.version, private.name, team.version, team.name],
+             WHERE version = ?1 AND name = ?2 LIMIT 1",
+            params![private.version, private.name],
         )
         .await?;
     Ok(rows.next().await?.is_some())

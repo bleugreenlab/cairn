@@ -765,67 +765,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_team_parent_with_active_children_is_not_evicted() {
-        let (_temp, private) = test_db().await;
-        let team_temp = tempfile::tempdir().unwrap();
-        let team_db = Arc::new(
-            LocalDb::open(team_temp.path().join("team-gc-test.db"))
-                .await
-                .unwrap(),
-        );
-        team_db
-            .execute_batch(
-                "
-                CREATE TABLE jobs (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    status TEXT NOT NULL,
-                    parent_job_id TEXT,
-                    memory_review_state TEXT
-                );
-
-                CREATE TABLE runs (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    session_id TEXT
-                );
-                ",
-            )
-            .await
-            .unwrap();
-        let team = "teamgc";
-        let parent = "teamgc~00000000-0000-4000-8000-000000000001";
-        let child = "teamgc~00000000-0000-4000-8000-000000000002";
-        let other_job = "job-other";
-        let parent_run = "teamgc~00000000-0000-4000-8000-000000000003";
-        insert_job(&team_db, parent, "running").await;
-        insert_child_job(&team_db, child, "running", parent).await;
-        insert_run(&team_db, parent_run, Some("session-parent")).await;
-        insert_job(&private, other_job, "running").await;
-        insert_run(&private, "run-other", Some("session-other")).await;
-
-        let dbs = test_db_state(&_temp, private.clone());
-        dbs.insert_team_db_for_test(team, team_db.clone()).await;
-        let gc = fallback_gc(1);
-        let state = AgentProcessState::default();
-        {
-            let mut processes = state.processes.lock().unwrap();
-            processes.register(
-                parent_run.to_string(),
-                warm_handle(Some("session-parent"), Some(parent), 600),
-            );
-            processes.register(
-                "run-other".to_string(),
-                warm_handle(Some("session-other"), Some(other_job), 60),
-            );
-        }
-
-        assert_eq!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await,
-            vec!["run-other".to_string()],
-            "the team parent is protected by active child metadata loaded from the team replica"
-        );
-    }
-
-    #[tokio::test]
     async fn test_completed_children_do_not_protect_parent() {
         let (_temp, db) = test_db().await;
         // All children terminal: the parent is a normal eviction candidate.

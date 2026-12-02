@@ -3315,28 +3315,6 @@ fn continue_job_launch_locked_inner(
         }
     }
 
-    // CAIRN-2629: same device-ownership guard as the start/claim path — refuse to
-    // resume an execution owned by another machine (its runner owns the lifecycle).
-    // Fail-open on a read hiccup (deferred_owner returns None), and treat a NULL /
-    // this-machine owner as "may proceed".
-    if let Some(exec_id) = job.execution_id.clone() {
-        let this_device = orch.anon_device_manager.device_id();
-        let deferred = run_db({
-            let owning_db = owning_db.clone();
-            async move {
-                Ok::<_, String>(
-                    crate::execution::ownership::deferred_owner(&owning_db, &exec_id, &this_device)
-                        .await,
-                )
-            }
-        })?;
-        if let Some(owner) = deferred {
-            return Err(format!(
-                "This execution is owned by device {owner}, not this machine; resume it there."
-            ));
-        }
-    }
-
     // CAIRN-4665, enforcement point 1: a superseded execution takes no turns.
     //
     // Placed here because EVERY resume funnels through this function — the idle
@@ -9685,7 +9663,6 @@ mod tests {
                 launch_key: "ordinary:r1".into(),
                 owner: "owner".into(),
                 generation: 1,
-                team_workspace_id: None,
             },
         );
         orch.process_state
@@ -12287,39 +12264,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A local historical row must not hide the live fence in a team DB.
-        let team_orch = test_orchestrator(migrated_test_db("prepare-fenced-team.db").await);
-        seed_successor(
-            &team_orch,
-            &fx.project.path().to_string_lossy(),
-            Continuity::Clean,
-            false,
-        )
-        .await;
-        let coordinates = branch_recovery::fences(&orch.db.local, &fx.store)
-            .await
-            .unwrap()[0]
-            .coordinates
-            .clone();
-        branch_recovery::record_recoveries(
-            &team_orch.db.local,
-            "proj-1",
-            &fx.store,
-            Some(DEAD_BRANCH),
-            branch_recovery::BUDGET_AUTOMATIC,
-            "fixture team fence",
-            vec![coordinates],
-        )
-        .await
-        .unwrap();
-        orch.db
-            .local
-            .execute("UPDATE jj_branch_recoveries SET status = 'repaired'", ())
-            .await
-            .unwrap();
-        orch.db
-            .register_team_db_for_test("team".into(), team_orch.db.local.clone())
-            .await;
         job.branch = Some("agent/unrelated".into());
         job.base_commit = Some(fx.base.clone());
         crate::jj::create_bookmark_at(&fx.jj, &fx.store, "agent/unrelated", &fx.base).unwrap();
@@ -12416,8 +12360,7 @@ mod tests {
             .expect("fenced preparation must refuse")
             .contains("fenced"));
         job.branch = Some("agent/unrelated".into());
-        team_orch
-            .db
+        orch.db
             .local
             .execute("UPDATE jj_branch_recoveries SET scope = 'store'", ())
             .await
@@ -12426,8 +12369,7 @@ mod tests {
             .err()
             .expect("fenced preparation must refuse")
             .contains("store scope"));
-        team_orch
-            .db
+        orch.db
             .local
             .execute(
                 "ALTER TABLE jj_branch_recoveries RENAME TO unreadable_recoveries",
@@ -12437,7 +12379,7 @@ mod tests {
             .unwrap();
         assert!(prepare(&job)
             .err()
-            .expect("unreadable team fences must refuse")
+            .expect("unreadable fences must refuse")
             .contains("could not be read"));
     }
 

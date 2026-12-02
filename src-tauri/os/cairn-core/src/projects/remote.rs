@@ -238,7 +238,6 @@ mod tests {
                 name: id.to_string(),
                 key: cairn_uri::canonical_project(id.chars().take(8).collect::<String>()),
                 repo_path: repo_path.to_string(),
-                team_id: None,
             },
         )
         .await

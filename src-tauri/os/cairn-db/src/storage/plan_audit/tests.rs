@@ -6,23 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use tempfile::{tempdir, TempDir};
 
 use super::*;
-use crate::storage::{LocalDb, MigrationRunner, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 async fn private_db() -> (TempDir, LocalDb) {
     let temp = tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(temp.path().join("plan-audit.db"))
-        .await
-        .unwrap();
-    (temp, db)
-}
-
-async fn team_db() -> (TempDir, LocalDb) {
-    let temp = tempdir().unwrap();
-    let db = LocalDb::open(temp.path().join("plan-audit-team.db"))
-        .await
-        .unwrap();
-    MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-        .run(&db)
         .await
         .unwrap();
     (temp, db)
@@ -66,8 +54,9 @@ async fn inline_pack_remaining_probe_does_not_walk_wide_history() {
 }
 
 #[tokio::test]
-async fn dependency_wait_packet_count_seeks_unfinished_parent_in_both_lineages() {
-    for (_temp, db) in [private_db().await, team_db().await] {
+async fn dependency_wait_packet_count_seeks_unfinished_parent() {
+    let (_temp, db) = private_db().await;
+    {
         let sql = "SELECT COUNT(*) FROM delegated_packets WHERE parent_job_id = ?1
                    AND status NOT IN ('completed', 'failed', 'cancelled')";
         let (listing, classified) = audit(&db, sql, WIDE_ROW_TABLES).await;
@@ -242,7 +231,7 @@ const HELD_EXECUTIONS: &str = concat!(
 /// The one statement after: the run id is in the row's own `launch_key`, the
 /// covering `idx_runtime_admission_state` is sought per state, and each
 /// prepared record is only probed for existence by its primary key.
-const PENDING_LAUNCHES_AFTER: &str = "SELECT r.launch_key FROM runtime_admission_requests r WHERE r.state IN ('queued','leased','starting') AND (r.state IN ('leased','starting') OR (r.state='queued' AND NOT EXISTS (SELECT 1 FROM team_ordinary_admission_authority a WHERE a.request_id=r.request_id))) AND (EXISTS (SELECT 1 FROM prepared_ordinary_launches p WHERE p.request_id=r.request_id) OR EXISTS (SELECT 1 FROM prepared_runtime_calls c WHERE c.request_id=r.request_id))";
+const PENDING_LAUNCHES_AFTER: &str = "SELECT r.launch_key FROM runtime_admission_requests r WHERE r.state IN ('queued','leased','starting') AND (EXISTS (SELECT 1 FROM prepared_ordinary_launches p WHERE p.request_id=r.request_id) OR EXISTS (SELECT 1 FROM prepared_runtime_calls c WHERE c.request_id=r.request_id))";
 
 /// The job chat-turn count before #4664 (cairn/5876): every event the job's
 /// runs wrote, each opened for its `turn_id`.
@@ -599,13 +588,11 @@ async fn trigger_scans(db: &LocalDb, on: Option<&str>) -> Vec<Scan> {
 #[tokio::test]
 async fn every_trigger_body_seeks() {
     let (_private_temp, private) = private_db().await;
-    let (_team_temp, team) = team_db().await;
-    let mut walks = Vec::new();
-    for (lineage, db) in [("private", &private), ("team", &team)] {
-        for scan in trigger_scans(db, None).await {
-            walks.push(format!("[{lineage}] {}", scan.render()));
-        }
-    }
+    let walks: Vec<String> = trigger_scans(&private, None)
+        .await
+        .into_iter()
+        .map(|scan| scan.render())
+        .collect();
     assert!(
         walks.is_empty(),
         "a trigger body or foreign-key action walks a table; key it to the row that fired \
@@ -658,12 +645,11 @@ fn a_trigger_event_is_read_past_a_name_that_spells_one() {
 
 // --- 4. The registries against both lineages. ---
 
-/// Every table either lineage creates, with its columns.
+/// Every table the schema creates, with its columns.
 async fn both_lineages() -> BTreeMap<String, BTreeSet<String>> {
     let (_private_temp, private) = private_db().await;
-    let (_team_temp, team) = team_db().await;
     let mut tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for db in [&private, &team] {
+    for db in [&private] {
         let names = db
             .query_all(
                 "SELECT name FROM sqlite_master WHERE type = 'table' \
@@ -780,8 +766,7 @@ async fn trigger_set(dbs: &[&LocalDb]) -> BTreeSet<(String, String)> {
 #[tokio::test]
 async fn every_trigger_is_declared_and_every_declaration_exists() {
     let (_private_temp, private) = private_db().await;
-    let (_team_temp, team) = team_db().await;
-    let triggers = trigger_set(&[&private, &team]).await;
+    let triggers = trigger_set(&[&private]).await;
     assert_eq!(
         trigger_audit(AUDITED_TRIGGERS, &triggers),
         TriggerAudit::default(),
@@ -1293,8 +1278,4 @@ async fn fleet_observation_queries_seek_their_windows() {
             "{plan:#?}"
         );
     }
-
-    // Observations are shared, although runner_events belongs only to private stores.
-    let (_temp, team) = team_db().await;
-    assert_eq!(fleet_query_plan(&team, &last_lane).await, last_plan);
 }

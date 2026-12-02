@@ -383,8 +383,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
         .db
         .local
         .query_opt(
-            "SELECT (SELECT COUNT(*) FROM projects WHERE key = 'other')
-                  + (SELECT COUNT(*) FROM project_routes WHERE project_key = 'other')",
+            "SELECT COUNT(*) FROM projects WHERE key = 'other'",
             (),
             |row| row.i64(0),
         )

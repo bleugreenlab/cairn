@@ -51,20 +51,15 @@ fn verdict_key(tenet_id: &str) -> String {
 }
 
 /// The id of tenet `tenet_id`'s decision comment on `issue_id`: a UUID derived
-/// from the pair, carrying the issue's routing scope like any minted comment
-/// id, so the comment row itself records that the decision was delivered.
+/// from the pair so the comment row itself records that the decision was delivered.
 fn decision_comment_id(tenet_id: &str, issue_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("tenet-decision:{tenet_id}:{issue_id}").as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
-    let uuid = uuid::Builder::from_random_bytes(bytes)
+    uuid::Builder::from_random_bytes(bytes)
         .into_uuid()
-        .to_string();
-    match cairn_common::ids::parse_route_scope(issue_id) {
-        Ok(cairn_common::ids::RouteScope::Team(team)) => format!("{team}~{uuid}"),
-        _ => uuid,
-    }
+        .to_string()
 }
 
 /// Write approved tenet `tenet`'s decision comment on `issue_id` unless it is

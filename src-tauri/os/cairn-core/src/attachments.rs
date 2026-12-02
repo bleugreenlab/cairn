@@ -1457,16 +1457,10 @@ pub async fn remove_attachment(
                 })?;
     }
 
-    let mut unreached = Vec::new();
-    if db.team_content_store().is_some() {
-        unreached.push(
-            "the team's shared content store, which has no delete route yet (cairn/6330): every \
-             address on this machine refuses the bytes, but the team's copy and other members' \
-             cached copies remain"
-                .to_string(),
-        );
-    }
-    unreached.extend(REMOVAL_LIMITS.iter().map(|limit| limit.to_string()));
+    let unreached: Vec<String> = REMOVAL_LIMITS
+        .iter()
+        .map(|limit| limit.to_string())
+        .collect();
 
     let mut tombstoned = vec![uri.clone()];
     tombstoned.extend(others);
@@ -1485,7 +1479,6 @@ mod tests {
     use super::*;
     use crate::storage::LocalDb;
     use cairn_uri::{parse_uri, CairnResource};
-    use std::sync::Arc;
 
     async fn seeded_db() -> (tempfile::TempDir, LocalDb) {
         let dir = tempfile::tempdir().unwrap();
@@ -2000,78 +1993,6 @@ mod tests {
         }
     }
 
-    /// The reason reclamation is out of scope, made concrete: two databases can
-    /// reference ONE object through a shared store, so deleting a project — which
-    /// cascades away every reference it held — must leave the object alone. A
-    /// sweep driven by one database's reference count would have deleted bytes
-    /// the other database still resolves, and unrecoverably.
-    #[tokio::test]
-    async fn an_object_survives_a_project_whose_every_reference_is_gone() {
-        use cairn_db::storage::{InMemoryContentStore, TeamReplicaContext};
-
-        let shared = Arc::new(InMemoryContentStore::new());
-        let mut dbs = Vec::new();
-        let mut dirs = Vec::new();
-        for _ in 0..2 {
-            let dir = tempfile::tempdir().unwrap();
-            let mut db = LocalDb::open_migrated_for_test(dir.path().join("attachments.db"))
-                .await
-                .unwrap();
-            db.set_team_context(
-                TeamReplicaContext {
-                    team_id: cairn_db::storage::TeamId::from("team"),
-                    private_db: None,
-                },
-                shared.clone(),
-            );
-            for sql in [
-                "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
-                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-                 VALUES ('p','w','P','cairn','/tmp/p',1,1)",
-            ] {
-                db.execute(sql, ()).await.unwrap();
-            }
-            dbs.push(db);
-            dirs.push(dir);
-        }
-
-        // The same bytes attached in each database: one object, two references,
-        // and neither database can see the other's.
-        for db in &dbs {
-            store(db, AttachmentAnchor::Issue(1), png(), "a.png").await;
-        }
-        let hash = content_hash(&png());
-        assert!(shared.contains(&hash).await);
-
-        // Delete one project outright. Its references cascade away.
-        dbs[0]
-            .execute("DELETE FROM projects WHERE id = 'p'", ())
-            .await
-            .unwrap();
-        assert!(
-            list_attachments(&dbs[0], "p", &AttachmentScopeRef::Issue(1))
-                .await
-                .unwrap()
-                .is_empty(),
-            "the deleted project's references are gone"
-        );
-
-        // The object is untouched, and the surviving database still resolves it.
-        assert!(shared.contains(&hash).await);
-        assert_eq!(fetch_bytes(&dbs[1], &hash).await.unwrap(), png());
-        let reference = AttachmentRef::Scoped {
-            scope: AttachmentScopeRef::Issue(1),
-            ordinal: 1,
-        };
-        assert_eq!(
-            fetch_attachment(&dbs[1], "p", "cairn", &reference)
-                .await
-                .unwrap()
-                .bytes,
-            png()
-        );
-    }
-
     fn removal(reason: &str, include_shared: bool) -> RemovalRequest {
         RemovalRequest {
             removed_by: "the desktop operator".into(),
@@ -2245,95 +2166,6 @@ mod tests {
             db.get_content(&content_hash(&png())).await.unwrap(),
             Some(png())
         );
-    }
-
-    /// A team replica's bytes live in the broker, and this machine's copy sits
-    /// in the private `cas_cache` beside the authoritative bytes of private
-    /// projects. Removing a team image must count the private database's live
-    /// references before evicting, or an identical private image loses its only
-    /// copy. The broker's own copy is out of reach and the outcome says so.
-    #[tokio::test]
-    async fn a_team_removal_never_takes_a_private_projects_only_copy() {
-        use cairn_db::storage::{InMemoryContentStore, TeamReplicaContext};
-
-        let (_private_dir, private) = seeded_db().await;
-        store(&private, AttachmentAnchor::Issue(1), png(), "mine.png").await;
-
-        let broker = Arc::new(InMemoryContentStore::new());
-        let team_dir = tempfile::tempdir().unwrap();
-        let mut team = LocalDb::open_migrated_for_test(team_dir.path().join("team.db"))
-            .await
-            .unwrap();
-        team.set_team_context(
-            TeamReplicaContext {
-                team_id: cairn_db::storage::TeamId::from("team"),
-                private_db: None,
-            },
-            broker.clone(),
-        );
-        for sql in [
-            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('tp','w','T','team','/tmp/t',1,1)",
-        ] {
-            team.execute(sql, ()).await.unwrap();
-        }
-        let team_scope = AttachmentScope {
-            project_id: "tp".into(),
-            project_key: "team".into(),
-            anchor: AttachmentAnchor::Issue(9),
-        };
-        store_attachment_bytes(
-            &team,
-            &team_scope,
-            png(),
-            "theirs.png",
-            None,
-            &AttachmentProvenance::default(),
-        )
-        .await
-        .unwrap();
-        let hash = content_hash(&png());
-
-        let refused = remove_attachment(
-            &team,
-            &private,
-            "tp",
-            "team",
-            &AttachmentScopeRef::Issue(9),
-            1,
-            &removal("private", false),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            refused,
-            AttachmentError::SharedContent {
-                uri: "cairn://p/team/9/images/1".into(),
-                others: vec!["cairn://p/cairn/1/images/1".into()],
-            }
-        );
-        assert_eq!(private.get_content(&hash).await.unwrap(), Some(png()));
-
-        let outcome = remove_attachment(
-            &team,
-            &private,
-            "tp",
-            "team",
-            &AttachmentScopeRef::Issue(9),
-            1,
-            &removal("private", true),
-        )
-        .await
-        .unwrap();
-        assert!(outcome.bytes_deleted);
-        assert_eq!(private.get_content(&hash).await.unwrap(), None);
-        assert!(broker.contains(&hash).await, "no broker delete exists yet");
-        // The broker still holds the bytes, and the replica still refuses them.
-        assert!(matches!(
-            fetch_attachment(&team, "tp", "team", &AttachmentRef::Hash(hash.clone())).await,
-            Err(AttachmentError::Removed { .. })
-        ));
     }
 
     /// Retirement spends the reference. It does not, and must not, touch the

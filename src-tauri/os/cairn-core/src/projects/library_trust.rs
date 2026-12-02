@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::identity::PrincipalRef;
-use cairn_common::ids;
 use serde::Serialize;
 
 use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
@@ -109,14 +108,8 @@ async fn delete_rows(db: &LocalDb, project_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every project this install knows a checkout for, read from the private
-/// database alone so startup needs no team replica: a local project's
-/// `projects.repo_path`, and a team project's `project_routes.local_repo_path`.
-/// Answers `(project id when local, key, path)`; a team project is known here
-/// by its key.
-async fn checkouts(
-    db: &LocalDb,
-) -> Result<(BTreeMap<String, (String, String)>, BTreeMap<String, String>), String> {
+/// Every project this install knows a checkout for, read from `projects.repo_path`.
+async fn checkouts(db: &LocalDb) -> Result<BTreeMap<String, (String, String)>, String> {
     let local = db
         .query_all("SELECT id, key, repo_path FROM projects", (), |row| {
             Ok((row.text(0)?, row.text(1)?, row.text(2)?))
@@ -127,48 +120,22 @@ async fn checkouts(
         .filter(|(_, _, path)| !path.is_empty())
         .map(|(id, key, path)| (id, (key, path)))
         .collect();
-    let team = db
-        .query_all(
-            "SELECT project_key, local_repo_path FROM project_routes
-              WHERE team_id IS NOT NULL AND local_repo_path IS NOT NULL",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await
-        .map_err(|error| format!("list team project checkouts: {error}"))?
-        .into_iter()
-        .collect();
-    Ok((local, team))
+    Ok(local)
 }
 
-/// The checkout `project_id` has now, from the same private reads [`refresh`]
-/// uses.
-fn current_path(
-    project_id: &str,
-    project_key: &str,
-    local: &BTreeMap<String, (String, String)>,
-    team: &BTreeMap<String, String>,
-) -> Option<String> {
-    match ids::parse_route_scope(project_id) {
-        Ok(ids::RouteScope::Local) => local.get(project_id).map(|(_, path)| path.clone()),
-        Ok(ids::RouteScope::Team(_)) => team
-            .get(&cairn_uri::canonical_project(project_key))
-            .cloned(),
-        Err(_) => None,
-    }
+/// The checkout `project_id` has now, from the same reads [`refresh`] uses.
+fn current_path(project_id: &str, local: &BTreeMap<String, (String, String)>) -> Option<String> {
+    local.get(project_id).map(|(_, path)| path.clone())
 }
 
 /// Rebuild the resolver's trust registry from the database, first clearing the
 /// trust of every project whose checkout moved or that no longer exists.
-///
-/// `cause` is the principal whose act this refresh follows (a clone that
-/// repointed a team project, say), recorded on any clear it journals.
 pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), String> {
     let db = &dbs.local;
-    let (local, team) = checkouts(db).await?;
+    let local = checkouts(db).await?;
     let mut trusted = Vec::new();
     for record in load_all(db).await? {
-        match current_path(&record.project_id, &record.project_key, &local, &team) {
+        match current_path(&record.project_id, &local) {
             Some(path) if same_path(&path, &record.project_path) => trusted.push(record),
             moved => {
                 delete_rows(db, &record.project_id).await?;
@@ -201,11 +168,6 @@ pub async fn refresh(dbs: &DbState, cause: Option<&PrincipalRef>) -> Result<(), 
     let mut entries: BTreeMap<PathBuf, (String, ProjectTrust)> = BTreeMap::new();
     for (key, path) in local.values() {
         entries.insert(PathBuf::from(path), (key.clone(), ProjectTrust::Untrusted));
-    }
-    for (key, path) in &team {
-        entries
-            .entry(PathBuf::from(path))
-            .or_insert_with(|| (key.clone(), ProjectTrust::Untrusted));
     }
     for record in trusted {
         entries.insert(

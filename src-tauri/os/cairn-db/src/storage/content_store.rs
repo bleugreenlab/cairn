@@ -19,6 +19,7 @@
 //! archival call sites. Tests inject [`InMemoryContentStore`].
 
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,7 +27,6 @@ use sha2::{Digest, Sha256};
 
 use crate::storage::LocalDb;
 use crate::storage::RowExt;
-use crate::storage::TeamId;
 use crate::turso::Value;
 
 /// Frame an execution's `(pack, pack_idx)` pair into ONE content-store object:
@@ -101,9 +101,6 @@ impl LocalDb {
     /// and a busy timeout only trades that for being starved by the stream of
     /// concurrent commits that every other writer in the process produces.
     pub async fn put_content(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
-        if let Some(store) = self.team_content_store() {
-            return store.put(hash, bytes).await.map_err(|e| e.to_string());
-        }
         self.execute(
             "INSERT OR IGNORE INTO cas_cache(hash, content, fetched_at) VALUES (?1, ?2, unixepoch())",
             (hash.to_string(), Value::Blob(bytes.to_vec())),
@@ -142,9 +139,6 @@ impl LocalDb {
 
     /// Fetch the bytes stored under `hash`. `Ok(None)` means not found.
     pub async fn get_content(&self, hash: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(store) = self.team_content_store() {
-            return store.get(hash).await.map_err(|e| e.to_string());
-        }
         self.query_opt(
             "SELECT content FROM cas_cache WHERE hash = ?1 LIMIT 1",
             (hash.to_string(),),
@@ -154,34 +148,6 @@ impl LocalDb {
         .map(Option::flatten)
         .map_err(|error| error.to_string())
     }
-}
-
-/// A team replica's intrinsic team identity plus its content store. Attached to a
-/// [`LocalDb`] only when the handle is a team replica (the private DB carries
-/// `None`), so archival and reconstruction can branch on `db.team_content_store()`
-/// without any out-of-band team lookup — the handle knows its own scope.
-pub struct TeamReplicaContext {
-    pub team_id: TeamId,
-    /// Private database for machine-local project route metadata. Team replicas
-    /// use this to resolve `project_routes.local_repo_path` during reconstruction.
-    pub private_db: Option<Arc<LocalDb>>,
-}
-
-impl std::fmt::Debug for TeamReplicaContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TeamReplicaContext")
-            .field("team_id", &self.team_id)
-            .field("private_db", &self.private_db.as_ref().map(|_| "<LocalDb>"))
-            .finish()
-    }
-}
-
-/// Builds the per-team [`ContentStore`] a freshly opened team replica attaches.
-/// The cairn-core orchestrator (`DbState`) installs one factory via its
-/// content-store-factory setter; tests attach a store directly and never go
-/// through it.
-pub trait ContentStoreFactory: Send + Sync {
-    fn store_for(&self, team_id: &TeamId) -> Arc<dyn ContentStore>;
 }
 
 /// An in-memory [`ContentStore`] for tests: a hash -> bytes map shared (via

@@ -437,35 +437,32 @@ async fn scan_archival_segments(
         })
     };
 
-    // A team replica has no `archival_blobs` table.
     let mut in_table: HashSet<String> = HashSet::new();
-    if db.team_content_store().is_none() {
-        let mut after = String::new();
-        loop {
-            let page: Vec<(String, Option<Vec<u8>>)> = db
-                .query_all(
-                    "SELECT hash, content FROM archival_blobs WHERE hash > ?1
-                     ORDER BY hash LIMIT ?2",
-                    (after.clone(), SEGMENT_PAGE_ROWS),
-                    |row| Ok((row.text(0)?, row.opt_blob(1)?)),
-                )
-                .await?;
-            let Some(last) = page.last().map(|(hash, _)| hash.clone()) else {
-                break;
+    let mut after = String::new();
+    loop {
+        let page: Vec<(String, Option<Vec<u8>>)> = db
+            .query_all(
+                "SELECT hash, content FROM archival_blobs WHERE hash > ?1
+                 ORDER BY hash LIMIT ?2",
+                (after.clone(), SEGMENT_PAGE_ROWS),
+                |row| Ok((row.text(0)?, row.opt_blob(1)?)),
+            )
+            .await?;
+        let Some(last) = page.last().map(|(hash, _)| hash.clone()) else {
+            break;
+        };
+        for (hash, blob) in page {
+            in_table.insert(hash.clone());
+            let Some(blob) = blob else {
+                continue;
             };
-            for (hash, blob) in page {
-                in_table.insert(hash.clone());
-                let Some(blob) = blob else {
-                    continue;
-                };
-                if let Ok(bytes) =
-                    cairn_db::storage::decompress(cairn_db::storage::CODEC_ZSTD_V1, &blob)
-                {
-                    out.extend(segment(hash, &bytes));
-                }
+            if let Ok(bytes) =
+                cairn_db::storage::decompress(cairn_db::storage::CODEC_ZSTD_V1, &blob)
+            {
+                out.extend(segment(hash, &bytes));
             }
-            after = last;
         }
+        after = last;
     }
 
     let Some(store) = db.content_store() else {
@@ -509,10 +506,6 @@ async fn scan_history_packs(
     snapshot: &Arc<RegistrySnapshot>,
     secret: &SecretId,
 ) -> DbResult<(Vec<AffectedRecord>, HashMap<String, String>)> {
-    // A team replica has no catalog of its own.
-    if db.team_content_store().is_some() {
-        return Ok(Default::default());
-    }
     let Some(store) = db.content_store().cloned() else {
         return Ok(Default::default());
     };

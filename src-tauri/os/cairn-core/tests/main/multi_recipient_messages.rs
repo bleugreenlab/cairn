@@ -6,7 +6,7 @@
 
 use crate::common;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::handlers::issue_resources::handle_read_issue_resource;
@@ -556,42 +556,6 @@ async fn a_cc_on_a_resolved_issue_is_recorded_on_its_log_and_the_rest_are_delive
         1,
         "recorded once on the resolved issue's log"
     );
-}
-
-/// One message row lives in one database, so a cc in another (a team
-/// project's replica) is refused, saying why and to send it separately.
-#[tokio::test(flavor = "current_thread")]
-async fn a_cc_in_another_database_is_refused_and_sent_separately() {
-    let (_temp, orch) = setup().await;
-    let (_team_temp, team) = common::migrated_db().await;
-    let team = Arc::new(team);
-    team.execute_script(
-        "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
-           VALUES ('tp', 'default', 'Team', 'tp', '/tmp/team', 1, 1);
-         INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
-           VALUES ('t-issue', 'tp', 1, 'team', 'active', 1, 1);
-         INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-           VALUES ('t-exec', 'recipe-default', 't-issue', 'tp', 'running', 1, 1);
-         INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment, status, created_at, updated_at)
-           VALUES ('t-job', 't-exec', 'builder', 't-issue', 'tp', 'builder', 'builder', 'running', 1, 1);
-         INSERT INTO runs (id, project_id, job_id, issue_id, status, created_at, updated_at, start_mode)
-           VALUES ('t-run', 'tp', 't-job', 't-issue', 'live', 1, 1, 'resume');",
-    )
-    .await
-    .unwrap();
-    orch.db.insert_team_db_for_test("team", team.clone()).await;
-    orch.db.set_route("tp", Some("team".to_string())).await;
-    let before = (counts(&orch.db.local).await, counts(&team).await);
-
-    send(
-        &orch,
-        Some("run-sender"),
-        &format!("{ALPHA}/messages"),
-        serde_json::json!({"content": "hello", "cc": ["cairn://p/tp/1/1/builder"]}),
-    )
-    .await;
-
-    assert_eq!((counts(&orch.db.local).await, counts(&team).await), before);
 }
 
 /// Each recipient's `/messages` shows the message once with all three

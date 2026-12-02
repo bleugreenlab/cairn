@@ -635,12 +635,6 @@ pub(super) struct FileBatchSuccess {
     pub(super) logical_mutations: Vec<cairn_vcs::LogicalTreeMutation>,
 }
 
-pub(super) struct PostSealPublication {
-    pub(super) db: std::sync::Arc<crate::storage::LocalDb>,
-    pub(super) project_id: String,
-    pub(super) repository: std::path::PathBuf,
-}
-
 pub(super) struct CompletedCommit {
     pub(super) report: Option<CommitReport>,
     /// The jj→git export leg of this commit's publication. `Err` means the
@@ -648,7 +642,6 @@ pub(super) struct CompletedCommit {
     /// sealed locally and unpublished.
     pub(super) export: Result<(), String>,
     pub(super) publication_requirement: crate::merge_requests::queries::PublicationRequirement,
-    pub(super) publication: Option<PostSealPublication>,
     pub(super) affected_paths: Vec<String>,
 }
 
@@ -1725,7 +1718,6 @@ pub(super) async fn finalize_file_commit(
             export: Ok(()),
             publication_requirement:
                 crate::merge_requests::queries::PublicationRequirement::DeferredUntilPublication,
-            publication: None,
             affected_paths: Vec::new(),
         }));
     }
@@ -2008,11 +2000,6 @@ pub(super) async fn finalize_file_commit(
                     "logical-head-tree-or-contract-change",
                 );
             }
-            let publication = routed_run.as_ref().map(|(run, db)| PostSealPublication {
-                db: db.clone(),
-                project_id: run.project_id.clone(),
-                repository: logical_resolution.object_repository_path.clone(),
-            });
             let publication_requirement = match routed_run.as_ref() {
                 Some((run, db)) => {
                     crate::merge_requests::queries::publication_requirement_for_managed_branch(
@@ -2042,7 +2029,6 @@ pub(super) async fn finalize_file_commit(
                 export: result.export,
                 publication_requirement,
                 affected_paths: result.landed.affected_paths,
-                publication,
             }))
         }
         Err(e) => {

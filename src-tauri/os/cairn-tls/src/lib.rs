@@ -65,6 +65,16 @@ static LOADER: Once = Once::new();
 static LOADED: Notify = Notify::const_new();
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+/// Install a process-wide default rustls `CryptoProvider` once.
+///
+/// Guarded by `Once` and idempotent: safe to call from startup and tests.
+pub fn install_crypto_provider() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// The loaded trust state, loading or waiting for it if it is not there yet.
 ///
 /// A synchronous accessor that arrives before the load completes holds its
@@ -139,6 +149,7 @@ fn config(roots: &Arc<RootCertStore>, alpn: Vec<Vec<u8>>) -> ClientConfig {
 /// Start loading the root store on the [`LOADER_THREAD`], once per process.
 /// Returns at once; later calls do nothing.
 pub fn preload() {
+    install_crypto_provider();
     LOADER.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name(LOADER_THREAD.to_owned())

@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use tempfile::{tempdir, TempDir};
 
 use super::*;
-use crate::storage::{MigrationRunner, TEAM_MIGRATIONS};
 
 const NOW: i64 = 1_800_000_000;
 const HOUR: i64 = 3_600;
@@ -40,33 +39,20 @@ async fn private_db() -> (TempDir, LocalDb) {
     (temp, db)
 }
 
-async fn team_db() -> (TempDir, LocalDb) {
-    let temp = tempdir().unwrap();
-    let db = LocalDb::open(temp.path().join("team.db")).await.unwrap();
-    MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-        .run(&db)
-        .await
-        .unwrap();
-    (temp, db)
-}
-
-async fn both_lineages() -> BTreeSet<String> {
+async fn all_tables() -> BTreeSet<String> {
     let (_private_temp, private) = private_db().await;
-    let (_team_temp, team) = team_db().await;
-    let mut tables: BTreeSet<String> = table_names(&private).await.unwrap().into_iter().collect();
-    tables.extend(table_names(&team).await.unwrap());
-    tables
+    table_names(&private).await.unwrap().into_iter().collect()
 }
 
 /// The registry is the retention census's denominator: a migration that adds a
-/// table without a rule fails here, beside `team_schema_matches_private`.
+/// table without a rule fails here.
 #[tokio::test]
 async fn every_table_has_a_retention_rule() {
-    let tables = both_lineages().await;
+    let tables = all_tables().await;
     assert_eq!(
         audit(&tables),
         RetentionAudit::default(),
-        "every table either lineage creates needs exactly one rule in TABLE_RETENTION \
+        "every table needs exactly one rule in TABLE_RETENTION \
          (storage/retention.rs), and every rule must name a real table"
     );
 }

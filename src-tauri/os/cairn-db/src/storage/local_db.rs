@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard, Once, OnceLock,
+    Arc, Mutex, MutexGuard, OnceLock,
 };
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -78,49 +78,8 @@ fn emit_transaction_contention(
 }
 
 use super::blocking::panic_message;
-use super::content_store::{ContentStore, TeamReplicaContext};
+use super::content_store::ContentStore;
 use super::{DbError, DbResult, RowExt};
-use crate::storage::TeamId;
-
-/// Install a process-wide rustls [`CryptoProvider`](rustls::crypto::CryptoProvider)
-/// exactly once, before any Turso Sync TLS client is built.
-///
-/// The dependency tree compiles rustls 0.23 with BOTH crypto providers:
-/// `aws-lc-rs` (rustls' own default) and `ring` (pulled in by `jsonwebtoken` and
-/// by rustls' `ring` feature). With two providers present, rustls cannot pick
-/// one from crate features — the first TLS handshake panics in
-/// `CryptoProvider::get_default_or_install_from_crate_features()`. In practice
-/// that handshake is turso's sync IO building a hyper-rustls client via
-/// `with_native_roots()`, which it does the INSTANT the `turso-sync-io` thread
-/// spawns — at the top of the IO run loop, before it processes any queued IO,
-/// not lazily on the first push/pull. Spawning that thread is a side effect of
-/// `turso::sync::Builder::build()`, so the provider must already be installed by
-/// the time any synced replica opens, or the sync thread races the install and
-/// crashes the whole process (CAIRN-2176 / CAIRN-2196).
-///
-/// Installing a process default selects the provider deterministically
-/// regardless of how many are compiled in, so it stays correct even if a future
-/// dependency re-adds a second provider — the robust remedy rustls itself
-/// recommends, rather than the fragile "keep exactly one provider in the tree".
-/// We pick `aws-lc-rs` because it is rustls' modern default and turso's sync
-/// client pins no provider (it resolves the process default via
-/// `with_native_roots()`), so nothing requires `ring`.
-///
-/// Guarded by [`Once`] and idempotent: `install_default()` returns `Err` once a
-/// default is already set, which we deliberately ignore. The PRIMARY install
-/// site is the orchestrator constructor (`Orchestrator::build`): every host
-/// binary (desktop app, dev instance, headless `cairn-server`) builds the
-/// orchestrator synchronously at startup, before it starts team sync or opens
-/// any replica, so the provider is in place before a `turso-sync-io` thread can
-/// ever spawn. The synced-open paths below also call this as a
-/// belt-and-suspenders guard for any caller that opens a [`LocalDb`] replica
-/// directly without an orchestrator (e.g. tests).
-pub fn install_crypto_provider() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
-}
 
 /// How many idle connections one [`LocalDb`] retains for reuse.
 ///
@@ -752,37 +711,10 @@ impl Default for RetryConfig {
     }
 }
 
-/// Backing database engine for a [`LocalDb`]. A local file database and a Turso
-/// Sync replica expose an identical `turso::Connection` surface, so every query
-/// helper on `LocalDb` routes through one `connect()` regardless of which engine
-/// backs it. Only `push()`/`pull()` and the journaling pragma differ between
-/// the two arms.
-pub(super) enum DbHandle {
-    /// A plain on-disk (or `:memory:`) database opened via `Builder::new_local`.
-    Local(turso::Database),
-    /// A Turso Sync replica opened via `turso::sync::Builder::new_remote`. Reads
-    /// and writes are local; `push()`/`pull()` reconcile with the sync server.
-    Synced(turso::sync::Database),
-}
-
-impl std::fmt::Debug for DbHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DbHandle::Local(_) => f.write_str("DbHandle::Local"),
-            DbHandle::Synced(_) => f.write_str("DbHandle::Synced"),
-        }
-    }
-}
-
 pub struct LocalDb {
     path: PathBuf,
-    database: Arc<DbHandle>,
+    database: Arc<turso::Database>,
     retry: RetryConfig,
-    /// Fired after every successful transaction on a SYNCED replica (never on a
-    /// local database). The per-team push task waits on it to push promptly once
-    /// writes settle; permit-backed, so a burst of commits collapses to a single
-    /// pending wakeup and none is lost.
-    commit_signal: Arc<Notify>,
     /// Monotonic admission-input signal. The orchestrator owns the receiver and
     /// cache; the database never retains a callback into its consumer.
     provider_admission_changes: watch::Sender<u64>,
@@ -801,15 +733,6 @@ pub struct LocalDb {
     /// the database itself. Relaxed ordering is sufficient: the committed database
     /// transaction is the synchronization boundary; this counter only detects change.
     mutation_generation: AtomicU64,
-    /// Set ONLY for a team replica: its intrinsic team id plus the per-team
-    /// content store archival offloads to and reconstruction fetches from. The
-    /// private DB carries `None`, so archival/reconstruct branch on
-    /// `team_content_store()` and the local-run inline path is byte-for-byte
-    /// unchanged.
-    team: Option<Arc<TeamReplicaContext>>,
-    /// Set with `team`. The private database's attachment bytes live in its
-    /// own `cas_cache` table, reached through the pool like any other row.
-    team_content_store: Option<Arc<dyn ContentStore>>,
     /// The private database's archival store (a file store beside the
     /// database), installed once at open through
     /// [`Self::set_private_content_store`] after the handle is shared.
@@ -873,16 +796,7 @@ impl std::fmt::Debug for LocalDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalDb")
             .field("path", &self.path)
-            .field("database", &self.database)
             .field("retry", &self.retry)
-            .field("team", &self.team)
-            .field(
-                "team_content_store",
-                &self
-                    .team_content_store
-                    .as_ref()
-                    .map(|_| "<dyn ContentStore>"),
-            )
             .finish()
     }
 }
@@ -924,20 +838,15 @@ impl LocalDb {
         let path = path.as_ref().to_path_buf();
         require_db_path(&path)?;
         let path_string = path.to_string_lossy().to_string();
-        let database = Arc::new(DbHandle::Local(
-            Builder::new_local(&path_string).build().await?,
-        ));
+        let database = Arc::new(Builder::new_local(&path_string).build().await?);
         let gate = Arc::new(ConnectionGate::new());
         let db = Self {
             path,
             database,
             retry,
-            commit_signal: Arc::new(Notify::new()),
             provider_admission_changes: watch::channel(0).0,
             instance: next_instance(),
             mutation_generation: AtomicU64::new(0),
-            team: None,
-            team_content_store: None,
             private_content_store: OnceLock::new(),
             idle: Mutex::new(Vec::new()),
             gate,
@@ -976,10 +885,7 @@ impl LocalDb {
     /// Only reads, on a bare engine connection that carries none of the pool's
     /// pragmas. A store with no ledger yet is new and passes.
     pub async fn refuse_newer_store(&self, lineage: &[Migration]) -> DbResult<()> {
-        let conn = match self.database.as_ref() {
-            DbHandle::Local(db) => db.connect()?,
-            DbHandle::Synced(db) => db.connect().await?,
-        };
+        let conn = self.database.connect()?;
         let mut tables = conn
             .query(
                 "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cairn_schema_migrations'",
@@ -1022,172 +928,16 @@ impl LocalDb {
         })
     }
 
-    /// Open a Turso Sync replica at `path`, reconciling against the sync server
-    /// at `remote_url`. `auth_token` is `None` for an unauthenticated local sync
-    /// server (`tursodb --sync-server`) and `Some(token)` for a hosted endpoint.
-    ///
-    /// An empty replica bootstraps its schema and data from the server on open
-    /// (`bootstrap_if_empty` defaults to `true`); a replica that already holds a
-    /// schema opens as-is and converges on the next `pull()`.
-    pub async fn open_synced(
-        path: impl AsRef<Path>,
-        remote_url: impl Into<String>,
-        auth_token: Option<String>,
-    ) -> DbResult<Self> {
-        Self::open_synced_with_retry(path, remote_url, auth_token, RetryConfig::default()).await
-    }
-
-    pub async fn open_synced_with_retry(
-        path: impl AsRef<Path>,
-        remote_url: impl Into<String>,
-        auth_token: Option<String>,
-        retry: RetryConfig,
-    ) -> DbResult<Self> {
-        // Belt-and-suspenders: the orchestrator installs the rustls crypto
-        // provider at startup, but guard direct-`LocalDb` callers (tests) here
-        // too, before `build()` spawns the `turso-sync-io` thread and it builds
-        // its TLS stack (see `install_crypto_provider`).
-        install_crypto_provider();
-        let path = path.as_ref().to_path_buf();
-        let path_string = path.to_string_lossy().to_string();
-        let mut builder =
-            turso::sync::Builder::new_remote(&path_string).with_remote_url(remote_url.into());
-        if let Some(token) = auth_token {
-            builder = builder.with_auth_token(token);
-        }
-        let database = Arc::new(DbHandle::Synced(builder.build().await?));
-        let gate = Arc::new(ConnectionGate::new());
-        let db = Self {
-            path,
-            database,
-            retry,
-            commit_signal: Arc::new(Notify::new()),
-            provider_admission_changes: watch::channel(0).0,
-            instance: next_instance(),
-            mutation_generation: AtomicU64::new(0),
-            team: None,
-            team_content_store: None,
-            private_content_store: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
-            gate,
-            checkpoint_lock: AsyncMutex::new(()),
-            checkpoint_observer: OnceLock::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            read_transaction_count: AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-utils"))]
-            write_transaction_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            connections_created: AtomicUsize::new(0),
-            read_bound: READ_STATEMENT_BOUND,
-            #[cfg(any(test, feature = "test-utils"))]
-            history_source_override: Mutex::new(None),
-            history_catalog_present: AtomicBool::new(false),
-            history_evicted: AtomicBool::new(false),
-            announcements: Arc::default(),
-        };
-        db.configure().await?;
-        db.initialize_history_capability().await?;
-        Ok(db)
-    }
-
-    /// Open a Turso Sync replica whose auth token is produced on demand by
-    /// `token_fn`, which the sync client invokes before every HTTP request. This
-    /// is the ROTATING-token path: the closure can return a freshly minted token
-    /// each call (e.g. via a rotating team-sync token minter),
-    /// so a short-lived token is refreshed transparently without reopening the
-    /// replica. A closure error fails the in-flight sync op (the caller's backoff
-    /// retries it). The static-token / unauthenticated path is [`Self::open_synced`].
-    pub async fn open_synced_with_token_fn<F, Fut>(
-        path: impl AsRef<Path>,
-        remote_url: impl Into<String>,
-        token_fn: F,
-    ) -> DbResult<Self>
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = turso::Result<String>> + Send + 'static,
-    {
-        // Belt-and-suspenders: the orchestrator installs the rustls crypto
-        // provider at startup, but guard direct-`LocalDb` callers (tests) here
-        // too, before `build()` spawns the `turso-sync-io` thread and it builds
-        // its TLS stack (see `install_crypto_provider`).
-        install_crypto_provider();
-        let path = path.as_ref().to_path_buf();
-        let path_string = path.to_string_lossy().to_string();
-        let database = Arc::new(DbHandle::Synced(
-            turso::sync::Builder::new_remote(&path_string)
-                .with_remote_url(remote_url.into())
-                .with_auth_token_fn(token_fn)
-                .build()
-                .await?,
-        ));
-        let gate = Arc::new(ConnectionGate::new());
-        let db = Self {
-            path,
-            database,
-            retry: RetryConfig::default(),
-            commit_signal: Arc::new(Notify::new()),
-            provider_admission_changes: watch::channel(0).0,
-            instance: next_instance(),
-            mutation_generation: AtomicU64::new(0),
-            team: None,
-            team_content_store: None,
-            private_content_store: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
-            gate,
-            checkpoint_lock: AsyncMutex::new(()),
-            checkpoint_observer: OnceLock::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            read_transaction_count: AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-utils"))]
-            write_transaction_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            connections_created: AtomicUsize::new(0),
-            read_bound: READ_STATEMENT_BOUND,
-            #[cfg(any(test, feature = "test-utils"))]
-            history_source_override: Mutex::new(None),
-            history_catalog_present: AtomicBool::new(false),
-            history_evicted: AtomicBool::new(false),
-            announcements: Arc::default(),
-        };
-        db.configure().await?;
-        db.initialize_history_capability().await?;
-        Ok(db)
-    }
-
     /// Where this database's committed stored-status announcements go. The
     /// host that owns the database routes it to its own emitter.
     pub fn announcements(&self) -> &crate::stored_status::AnnouncementRoute {
         &self.announcements
     }
 
-    /// Whether this handle is backed by a Turso Sync replica (vs a local file).
-    pub fn is_synced(&self) -> bool {
-        matches!(self.database.as_ref(), DbHandle::Synced(_))
-    }
-
-    /// The team id this handle belongs to, or `None` for the private DB. A team
-    /// replica carries its own scope (set at open), so callers detect a team run
-    /// from the resolved handle itself — independent of HOW it was resolved.
-    pub fn team_id(&self) -> Option<&TeamId> {
-        self.team.as_ref().map(|ctx| &ctx.team_id)
-    }
-
-    /// A team replica's brokered content store; `None` on the private database.
-    /// Attachment bytes go through [`Self::put_content`] and
-    /// [`Self::get_content`], which choose between this and `cas_cache`; the
-    /// team-only paths (sealed-commit cloud coverage) hand it onward. Archival
-    /// and reconstruction use [`Self::content_store`].
-    pub fn team_content_store(&self) -> Option<&Arc<dyn ContentStore>> {
-        self.team_content_store.as_ref()
-    }
-
-    /// The store this database's archived packs and segment blobs live in: the
-    /// team store on a replica, the installed file store on the private
-    /// database. `None` only on a private handle nothing installed a store on.
+    /// The store this database's archived packs and segment blobs live in.
+    /// `None` only when nothing installed a store on this handle.
     pub fn content_store(&self) -> Option<&Arc<dyn ContentStore>> {
-        self.team_content_store
-            .as_ref()
-            .or_else(|| self.private_content_store.get())
+        self.private_content_store.get()
     }
 
     /// Install the private database's archival store. Set once: a second
@@ -1287,23 +1037,6 @@ impl LocalDb {
             .find_map(|live| live.holder.maintenance_read())
     }
 
-    /// The private database that owns machine-local route metadata for this team
-    /// replica, when available.
-    pub fn private_route_db(&self) -> Option<&Arc<LocalDb>> {
-        self.team.as_ref().and_then(|ctx| ctx.private_db.as_ref())
-    }
-
-    /// Attach a team replica's identity + content store. Called by `open_team`
-    /// after construction (and by tests that inject a fake store) before the
-    /// handle is shared behind an `Arc`.
-    pub fn set_team_context(&mut self, ctx: TeamReplicaContext, store: Arc<dyn ContentStore>) {
-        self.team = Some(Arc::new(ctx));
-        self.team_content_store = Some(store);
-    }
-
-    /// The commit signal fired after each successful synced-replica transaction.
-    /// The per-team push task in `storage::team_sync` waits on this to coalesce a
-    /// write burst into one prompt push.
     /// Subscribe to admission-changing commits. Lease heartbeats deliberately
     /// do not advance this signal.
     pub fn subscribe_provider_admission_changes(&self) -> watch::Receiver<u64> {
@@ -1313,10 +1046,6 @@ impl LocalDb {
     pub fn provider_admission_changed(&self) {
         self.provider_admission_changes
             .send_modify(|generation| *generation = generation.wrapping_add(1));
-    }
-
-    pub fn commit_signal(&self) -> Arc<Notify> {
-        self.commit_signal.clone()
     }
 
     /// How many connections the gate currently counts as live. Tests use this to
@@ -1485,55 +1214,9 @@ impl LocalDb {
         self.mutation_generation.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The BEGIN statement for concurrent read/write transactions. A local
-    /// (MVCC) database uses `BEGIN CONCURRENT` for optimistic concurrency; the
-    /// synced engine captures changes via CDC, which is incompatible with MVCC,
-    /// so it uses a plain `BEGIN` (writers serialize and retry on Busy instead).
+    /// The BEGIN statement for concurrent read/write transactions.
     pub fn concurrent_begin(&self) -> &'static str {
-        match self.database.as_ref() {
-            DbHandle::Local(_) => "BEGIN CONCURRENT",
-            DbHandle::Synced(_) => "BEGIN",
-        }
-    }
-
-    /// Push local changes to the sync server. Errors on a local (non-synced)
-    /// database rather than silently no-opping, so a routing bug surfaces loudly.
-    ///
-    /// # Errors
-    ///
-    /// Returns `DbError::Internal` when called on a local database, or a Turso
-    /// error when the push fails.
-    pub async fn push(&self) -> DbResult<()> {
-        match self.database.as_ref() {
-            DbHandle::Synced(db) => Ok(db.push().await?),
-            DbHandle::Local(_) => Err(DbError::internal(
-                "push() called on a local (non-synced) database",
-            )),
-        }
-    }
-
-    /// Pull remote changes from the sync server, returning `true` when any were
-    /// applied. Errors on a local (non-synced) database rather than no-opping.
-    ///
-    /// # Errors
-    ///
-    /// Returns `DbError::Internal` when called on a local database, or a Turso
-    /// error when the pull fails.
-    pub async fn pull(&self) -> DbResult<bool> {
-        match self.database.as_ref() {
-            DbHandle::Synced(db) => {
-                let changed = db.pull().await?;
-                if changed {
-                    self.record_mutation();
-                    // Pulled pages can carry another replica's migrations.
-                    self.gate.plan_audit.schema_changed();
-                }
-                Ok(changed)
-            }
-            DbHandle::Local(_) => Err(DbError::internal(
-                "pull() called on a local (non-synced) database",
-            )),
-        }
+        "BEGIN CONCURRENT"
     }
 
     /// This database's plan audit, for the migration runner to say the schema
@@ -1590,7 +1273,6 @@ impl LocalDb {
             Ok(TrackedConnection::new(
                 conn,
                 slot,
-                self.is_synced(),
                 self.announcements.clone(),
             ))
         })
@@ -1605,10 +1287,7 @@ impl LocalDb {
     async fn open_connection(&self) -> DbResult<Connection> {
         #[cfg(test)]
         self.connections_created.fetch_add(1, Ordering::Relaxed);
-        let conn = match self.database.as_ref() {
-            DbHandle::Local(db) => db.connect()?,
-            DbHandle::Synced(db) => db.connect().await?,
-        };
+        let conn = self.database.connect()?;
         conn.busy_timeout(self.retry.busy_timeout)?;
         // Set once, at creation: a pooled connection keeps its pragmas across
         // checkouts, so re-issuing these per checkout would be pure round-trip.
@@ -1682,7 +1361,6 @@ impl LocalDb {
         Ok(TrackedConnection::new(
             conn,
             slot,
-            self.is_synced(),
             self.announcements.clone(),
         ))
     }
@@ -2233,17 +1911,7 @@ impl LocalDb {
                         started_at.elapsed(),
                         begin_sql,
                     );
-                    // Signal the push task that a synced replica committed. Gated
-                    // on `is_synced()` so a local database stays zero-cost (the
-                    // Notify is allocated but never fired). This is the ONLY fire
-                    // site for `commit_signal`: `pull()` applies remote pages via
-                    // physical WAL replay OUTSIDE `transaction_with_begin`, so an
-                    // applied pull fires no commit signal — there is no
-                    // push<->pull feedback loop.
                     self.record_mutation();
-                    if self.is_synced() {
-                        self.commit_signal.notify_one();
-                    }
                     return Ok(value);
                 }
                 Err(error) if error.is_retryable() && attempt < self.retry.max_attempts => {
@@ -2720,23 +2388,15 @@ impl LocalDb {
     }
 
     async fn configure(&self) -> DbResult<()> {
-        // `journal_mode = mvcc` enables BEGIN CONCURRENT (optimistic concurrency)
-        // on a local database. The synced engine cannot use MVCC: it captures
-        // changes via CDC for push, and "CDC is not supported in MVCC mode". A
-        // synced handle therefore keeps the sync engine's own journaling and
-        // uses a plain BEGIN for transactions (see `concurrent_begin`). Foreign
-        // keys are enforced on every connection regardless of backend.
-        if matches!(self.database.as_ref(), DbHandle::Local(_)) {
-            self.consume_query("PRAGMA journal_mode = 'mvcc'").await?;
-            // Hand checkpointing to Cairn's own maintenance cadence. Unlike
-            // `cache_size`, which is per-connection and therefore set in
-            // `connect`, this threshold writes through to the store shared by
-            // every connection, so setting it once here covers the whole handle.
-            self.consume_query(&format!(
-                "PRAGMA mvcc_checkpoint_threshold = {CHECKPOINT_THRESHOLD_DISABLED}"
-            ))
-            .await?;
-        }
+        self.consume_query("PRAGMA journal_mode = 'mvcc'").await?;
+        // Hand checkpointing to Cairn's own maintenance cadence. Unlike
+        // `cache_size`, which is per-connection and therefore set in
+        // `connect`, this threshold writes through to the store shared by
+        // every connection, so setting it once here covers the whole handle.
+        self.consume_query(&format!(
+            "PRAGMA mvcc_checkpoint_threshold = {CHECKPOINT_THRESHOLD_DISABLED}"
+        ))
+        .await?;
         self.consume_query("PRAGMA foreign_keys = ON").await?;
         Ok(())
     }
@@ -3223,7 +2883,6 @@ pub struct TrackedConnection {
     slot: ConnectionSlot,
     commit_callbacks: std::sync::Mutex<Vec<fn()>>,
     commit_announcements: std::sync::Mutex<Vec<(&'static str, String)>>,
-    synced: bool,
     route: Arc<crate::stored_status::AnnouncementRoute>,
 }
 
@@ -3249,7 +2908,6 @@ impl TrackedConnection {
     pub(super) fn new(
         conn: Connection,
         slot: ConnectionSlot,
-        synced: bool,
         route: Arc<crate::stored_status::AnnouncementRoute>,
     ) -> Self {
         Self {
@@ -3257,16 +2915,8 @@ impl TrackedConnection {
             slot,
             commit_callbacks: std::sync::Mutex::new(Vec::new()),
             commit_announcements: std::sync::Mutex::new(Vec::new()),
-            synced,
             route,
         }
-    }
-
-    /// Whether this connection is to a Turso Sync replica (a team project's
-    /// database) rather than this install's private one. Private-only tables,
-    /// such as the operator's thread read positions, exist only on the latter.
-    pub fn is_synced_replica(&self) -> bool {
-        self.synced
     }
 
     /// Schedule an in-memory hint after this `LocalDb::write`/`exclusive`
@@ -4867,113 +4517,6 @@ mod tests {
                 .unwrap(),
             16
         );
-    }
-
-    async fn synced_memory_db() -> DbResult<LocalDb> {
-        // A synced replica with bootstrapping disabled and no remote is purely
-        // local-engine-backed, so it proves the `DbHandle::Synced` arm is
-        // transparent to every query helper without needing a sync server. The
-        // synced engine runs CDC (incompatible with MVCC), so it uses a plain
-        // BEGIN rather than BEGIN CONCURRENT -- the test below pins that fact.
-        let database = Arc::new(DbHandle::Synced(
-            turso::sync::Builder::new_remote(":memory:")
-                .bootstrap_if_empty(false)
-                .build()
-                .await?,
-        ));
-        let gate = Arc::new(ConnectionGate::new());
-        let db = LocalDb {
-            path: PathBuf::from(":memory:"),
-            database,
-            retry: RetryConfig::default(),
-            commit_signal: Arc::new(Notify::new()),
-            provider_admission_changes: watch::channel(0).0,
-            instance: next_instance(),
-            mutation_generation: AtomicU64::new(0),
-            team: None,
-            team_content_store: None,
-            private_content_store: OnceLock::new(),
-            idle: Mutex::new(Vec::new()),
-            gate,
-            checkpoint_lock: AsyncMutex::new(()),
-            checkpoint_observer: OnceLock::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            read_transaction_count: AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-utils"))]
-            write_transaction_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            connections_created: AtomicUsize::new(0),
-            read_bound: READ_STATEMENT_BOUND,
-            #[cfg(any(test, feature = "test-utils"))]
-            history_source_override: Mutex::new(None),
-            history_catalog_present: AtomicBool::new(false),
-            history_evicted: AtomicBool::new(false),
-            announcements: Arc::default(),
-        };
-        db.configure().await?;
-        MigrationRunner::new(TEST_SCHEMA.to_vec()).run(&db).await?;
-        Ok(db)
-    }
-
-    #[tokio::test]
-    async fn synced_handle_is_transparent_to_query_helpers() {
-        let db = synced_memory_db().await.unwrap();
-        assert!(db.is_synced());
-
-        // The synced engine cannot run MVCC (CDC is incompatible), so its
-        // journal mode is NOT mvcc; writes use a plain BEGIN instead.
-        let journal = db
-            .query_one("PRAGMA journal_mode", (), |row| row.text(0))
-            .await
-            .unwrap();
-        assert_ne!(journal, "mvcc");
-
-        // Writes route through the same write() helper as a local handle, but
-        // under a plain BEGIN here (not BEGIN CONCURRENT, which needs MVCC).
-        db.execute(
-            "INSERT INTO counters(id, value) VALUES (?1, ?2), (?3, ?4)",
-            ("a", 1_i64, "b", 2_i64),
-        )
-        .await
-        .unwrap();
-
-        let total = db
-            .query_one("SELECT SUM(value) FROM counters", (), |row| row.i64(0))
-            .await
-            .unwrap();
-        assert_eq!(total, 3);
-    }
-
-    #[test]
-    fn crypto_provider_installs_and_client_config_builds() {
-        // Regression guard for the `turso-sync-io` panic: with both `aws-lc-rs`
-        // and `ring` compiled into the rustls tree, rustls' feature-based
-        // provider auto-detection is ambiguous and panics when a TLS client is
-        // built without a process default installed. `ensure_crypto_provider`
-        // installs one; after it, building a `ClientConfig` — the same provider
-        // resolution path turso's sync client takes via hyper-rustls
-        // `with_native_roots()` — must succeed without panicking.
-        install_crypto_provider();
-
-        // A default provider is now installed process-wide.
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
-
-        // Building a ClientConfig exercises provider resolution; it would panic
-        // in the ambiguous dual-provider tree if no default were installed.
-        let _config = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
-
-        // Idempotent: a second call is a no-op guarded by `Once` and never panics.
-        install_crypto_provider();
-    }
-
-    #[tokio::test]
-    async fn push_pull_error_on_local_database() {
-        let db = test_db().await.unwrap();
-        assert!(!db.is_synced());
-        assert!(matches!(db.push().await.unwrap_err(), DbError::Internal(_)));
-        assert!(matches!(db.pull().await.unwrap_err(), DbError::Internal(_)));
     }
 
     #[tokio::test]

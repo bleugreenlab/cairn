@@ -63,8 +63,6 @@ pub async fn resource_vector(
     )
 }
 
-/// The database holding resource vectors for rows read from `db`: a team
-/// replica's private database, or `db` itself when it is the private one.
 pub fn vector_db(db: &LocalDb) -> &LocalDb {
-    db.private_route_db().map(|db| db.as_ref()).unwrap_or(db)
+    db
 }

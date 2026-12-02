@@ -1042,7 +1042,6 @@ pub enum AuthorityInstrument {
 pub struct AuthorityAudience {
     pub workspace_id: String,
     pub project_id: Option<String>,
-    pub team_id: Option<String>,
     /// Resolved executor/device, for the future executor adapter.
     pub executor_id: Option<String>,
     pub device_id: Option<String>,
@@ -1053,7 +1052,6 @@ impl AuthorityAudience {
         Self {
             workspace_id: workspace_id.into(),
             project_id: None,
-            team_id: None,
             executor_id: None,
             device_id: None,
         }

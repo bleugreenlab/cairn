@@ -219,10 +219,6 @@ pub mod terminal_host {
     pub use crate::terminal_host::*;
 }
 
-pub mod team_remote_intents {
-    pub use crate::team_remote_intents::*;
-}
-
 pub mod voice {
     pub use crate::voice::*;
 }

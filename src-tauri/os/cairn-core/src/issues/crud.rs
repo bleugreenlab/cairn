@@ -194,29 +194,6 @@ pub async fn owning_db_for_issue(
     crate::execution::routing::routing_db_for_id(dbs, issue_id).await
 }
 
-/// Resolve the database that owns `input.project_id` and create the issue there.
-///
-/// The desktop `create_issue` Tauri command historically wrote straight to the
-/// private database, so creating an issue in a team project — whose `projects`
-/// row lives only in the team replica — failed `project not found` (CAIRN-2184).
-/// This mirrors the agent path's `for_project` routing (CAIRN-2181) and
-/// [`crate::projects::crud::create_routed`]: scan for the project's owning
-/// database (the private DB for a local project, the team replica for a team
-/// one) and insert there. Returns the created issue alongside the database it
-/// landed in so the caller embeds and reads it back from the same place. For a
-/// local project this is a strict no-op — `owning_db` short-circuits on the
-/// private database.
-pub async fn create_routed(
-    dbs: &crate::db::DbState,
-    clock: &dyn Clock,
-    input: CreateIssue,
-    authorship: IssueAuthorship,
-) -> Result<(Issue, Arc<LocalDb>), CairnError> {
-    let owning_db = crate::projects::crud::owning_db(dbs, &input.project_id).await?;
-    let issue = create(&owning_db, clock, input, authorship).await?;
-    Ok((issue, owning_db))
-}
-
 pub async fn list_children(db: &LocalDb, parent_issue_id: &str) -> Result<Vec<Issue>, CairnError> {
     let parent_issue_id = parent_issue_id.to_string();
     db.read(|conn| {

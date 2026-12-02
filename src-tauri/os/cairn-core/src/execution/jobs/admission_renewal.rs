@@ -238,7 +238,6 @@ mod tests {
                 launch_key: format!("ordinary:run-{i}"),
                 owner: owner.into(),
                 generation,
-                team_workspace_id: None,
             },
         );
     }

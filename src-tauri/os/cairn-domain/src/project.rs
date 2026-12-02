@@ -127,13 +127,6 @@ pub struct Project {
     pub updated_at: i64,
     /// Whether this project is hidden from the sidebar.
     pub hidden: bool,
-    /// Whether this project lives in a team replica.
-    pub is_team: bool,
-    /// Human-readable name of the owning team, resolved from the private team
-    /// registry. `None` for local projects or an unregistered team.
-    pub team_name: Option<String>,
-    /// Whether this machine has a usable local git repository for the project.
-    pub repo_cloned: bool,
     /// Whether this project represents the Cairn workspace config root.
     pub is_workspace: bool,
     /// Checks `.cairn/config.yaml` declares that this build cannot run, keyed by
@@ -228,21 +221,11 @@ pub struct TerminalCommand {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProject {
-    /// Optional ID to use instead of generating a new UUID. Set when a project's
-    /// row must adopt a specific UUID (e.g. a team-synced project created from an
-    /// existing record).
+    /// Optional ID to use instead of generating a new UUID.
     pub id: Option<String>,
     pub name: String,
     pub key: String,
     pub repo_path: String,
-    /// Routes the project to a team's synced database (CAIRN-2132). `None` (the
-    /// default for every existing caller) creates a local project whose data
-    /// lives in the private database; `Some(team_id)` writes the `projects` row
-    /// to that team's already-open replica and records a `project_routes` stub.
-    /// Seeded by tests/settings this slice; the api/ control plane populates it
-    /// later.
-    #[serde(default)]
-    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -303,13 +286,6 @@ mod human_base_merge_policy_tests {
             ));
         }
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MoveProject {
-    pub project_id: String,
-    pub team_id: String,
 }
 
 pub use cairn_cell::PopulateConfig;

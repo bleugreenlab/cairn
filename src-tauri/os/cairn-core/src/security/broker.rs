@@ -144,8 +144,6 @@ pub enum CredentialSource {
     },
     /// This desktop's own account credential for the Cairn API.
     AccountDevice,
-    /// A team's sync token, minted against the device credential.
-    TeamSync { team_id: String },
     /// A bearer the orchestrator minted for one run's agent to present to its
     /// streamable-HTTP MCP endpoint (`mcp::run_bearer`). `serial` distinguishes
     /// the bearers of one run, so each registers its own scrubbing identity.
@@ -212,10 +210,6 @@ impl CredentialSource {
                 provider: CAIRN_CLOUD_PROVIDER.to_string(),
                 account_id: "device".to_string(),
             },
-            Self::TeamSync { team_id } => AuthorityPlace::ExternalAccount {
-                provider: CAIRN_CLOUD_PROVIDER.to_string(),
-                account_id: format!("team/{team_id}"),
-            },
             // A run bearer acts as its run's node and nothing wider.
             Self::RunMcpBearer { node_uri, .. } => AuthorityPlace::Resource {
                 canonical_uri: node_uri.clone(),
@@ -255,7 +249,6 @@ impl CredentialSource {
                 account_id,
             } => format!("model-backend:{provider}:{account_id}"),
             Self::AccountDevice => "account-device".to_string(),
-            Self::TeamSync { team_id } => format!("team-sync:{team_id}"),
             Self::RunMcpBearer { run_id, serial, .. } => {
                 format!("run-mcp-bearer:{run_id}:{serial}")
             }
@@ -271,9 +264,7 @@ impl CredentialSource {
             Self::McpOAuth { .. } | Self::PackOAuth { .. } => SecretCategory::OAuthToken,
             Self::WebProvider { .. } | Self::PackCredential { .. } => SecretCategory::ProviderKey,
             Self::GitHubApp { .. } => SecretCategory::ProviderSigningKey,
-            Self::GitHubInstallation { .. } | Self::TeamSync { .. } => {
-                SecretCategory::ProviderToken
-            }
+            Self::GitHubInstallation { .. } => SecretCategory::ProviderToken,
             Self::ModelBackend { .. } => SecretCategory::ModelBackendKey,
             Self::AccountDevice => SecretCategory::AccountToken,
             Self::RunMcpBearer { .. } | Self::CodexPoolMcpBearer { .. } => {
@@ -1303,12 +1294,7 @@ pub mod github {
 
 /// This desktop's own account credentials.
 pub mod account {
-    use crate::security::lease::{leases, CredentialLease, LeaseAudience, LeaseTerms};
-
     use super::{register, CredentialSource, Declared};
-
-    /// The consumer role a team sync token is leased to.
-    pub const SYNC_ROLE: &str = "team-sync";
 
     /// Register this device's account credential.
     ///
@@ -1325,50 +1311,6 @@ pub mod account {
             "cairn account device credential",
             value.to_string(),
         );
-    }
-
-    /// A live team sync token lease, if one is still good at `not_before`.
-    pub fn live_sync_token(team_id: &str, not_before: i64) -> Option<CredentialLease> {
-        leases().live(&sync_source(team_id), &sync_audience(), not_before)
-    }
-
-    /// Lease a freshly minted team sync token.
-    pub fn lease_sync_token(team_id: &str, expires_at: i64, token: String) -> CredentialLease {
-        leases().issue(
-            LeaseTerms {
-                source: &sync_source(team_id),
-                audience: sync_audience(),
-                expires_at,
-                purpose: "team database sync",
-            },
-            token,
-        )
-    }
-
-    /// The audience a sync token may be presented to.
-    pub fn sync_audience() -> LeaseAudience {
-        LeaseAudience::process(SYNC_ROLE)
-    }
-
-    /// Revoke every live team sync token. Returns how many.
-    ///
-    /// Called whenever the account row changes — signed out, replaced by a
-    /// different user, or its team memberships rewritten. A sync token is
-    /// derived from the device credential, so it must not outlive the account
-    /// that produced it, and it must not survive a team the operator has left.
-    ///
-    /// Deliberately all teams rather than a computed difference: the next mint
-    /// re-derives a token for every team still joined, at one round-trip each,
-    /// and a diff that got the removed set wrong would fail in the direction
-    /// that leaves a credential live.
-    pub fn revoke_all_sync_tokens() -> usize {
-        leases().revoke_audience(&sync_audience())
-    }
-
-    fn sync_source(team_id: &str) -> CredentialSource {
-        CredentialSource::TeamSync {
-            team_id: team_id.to_string(),
-        }
     }
 }
 
@@ -1916,9 +1858,6 @@ mod tests {
                 account_id: "someone@example.com".into(),
             },
             CredentialSource::AccountDevice,
-            CredentialSource::TeamSync {
-                team_id: "42".into(),
-            },
         ];
         let ids: std::collections::HashSet<_> = sources
             .iter()

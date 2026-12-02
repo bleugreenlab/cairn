@@ -642,23 +642,6 @@ async fn stale_bounded_input_is_not_a_rearm_candidate_after_a_newer_result() {
     );
 }
 
-#[tokio::test]
-async fn bounded_rearm_enumerates_open_team_databases() {
-    let local = test_db().await;
-    let team = test_db().await;
-    seed(&team, "initial").await;
-    insert_artifact(&team, "create-pr", 1).await;
-    insert_failed_check(&team, "capacity", 1).await;
-    let orch = test_orchestrator(local);
-    orch.db
-        .register_team_db_for_test("team-a".to_string(), Arc::new(team))
-        .await;
-
-    let candidates = bounded_rearm_candidates(&orch.db).await.unwrap();
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].job_id, "j-prod");
-}
-
 /// A capacity-refused dormant lane waits for room, never for a timer.
 #[test]
 fn a_capacity_refused_lane_is_due_only_once_room_appears() {

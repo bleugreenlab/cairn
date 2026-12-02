@@ -27,7 +27,6 @@ use std::net::TcpListener;
 use std::process::Command;
 
 use crate::common;
-use crate::common::sync_server;
 
 /// One capability the suite may ask of its environment.
 struct Capability {
@@ -99,37 +98,6 @@ fn spawn_child() -> Capability {
             (Err(error), _) => format!("{error}"),
         },
         remedy: None,
-    }
-}
-
-/// The sync server the 22 team-sync tests need. Required, because
-/// `scripts/ensure-tursodb.ts` provisions it for every lane (`test:rust` runs it)
-/// and the fence permits spawning it; a machine that genuinely cannot build it
-/// declares so for the run with `CAIRN_SYNC_TESTS_OPTIONAL=1`.
-///
-/// The detail reports WHERE it resolved from, because "which tursodb" is the
-/// question behind a silent ABI mismatch (CAIRN-2147) — a cached binary keyed to
-/// the pinned rev and a stray PATH one look identical until sync misbehaves.
-fn tursodb() -> Capability {
-    let bin = sync_server::tursodb_bin();
-    let version = bin
-        .and_then(|bin| Command::new(bin).arg("--version").output().ok())
-        .filter(|out| out.status.success())
-        .map(|out| first_line(&out.stdout));
-    let external = std::env::var("CAIRN_TEST_SYNC_URL").unwrap_or_default();
-    Capability {
-        name: "sync-server",
-        required: std::env::var_os("CAIRN_SYNC_TESTS_OPTIONAL").is_none(),
-        present: bin.is_some() || !external.is_empty(),
-        detail: match (bin, &version, external.is_empty()) {
-            (Some(bin), Some(version), _) => format!("{version} at {}", bin.display()),
-            (Some(bin), None, _) => {
-                format!("resolved {} but could not read its version", bin.display())
-            }
-            (None, _, false) => format!("external CAIRN_TEST_SYNC_URL={external}"),
-            (None, _, true) => "no tursodb resolvable and no CAIRN_TEST_SYNC_URL".to_string(),
-        },
-        remedy: Some("bun run ensure-tursodb"),
     }
 }
 
@@ -247,7 +215,6 @@ fn the_lane_grants_every_capability_this_suite_requires() {
         temp_write(),
         loopback_bind(),
         spawn_child(),
-        tursodb(),
         jj(),
         nested_sandbox_exec(),
     ];

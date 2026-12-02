@@ -255,9 +255,8 @@ pub async fn resolve_project_repository(
             entity: "project",
             id: project_id.to_string(),
         })?;
-    let local_path = resolve_local_repo_path(dbs, &project.id, &project.key, &project.repo_path)
-        .await?
-        .filter(|path| !path.trim().is_empty())
+    let local_path = (!project.repo_path.trim().is_empty())
+        .then_some(project.repo_path)
         .ok_or_else(|| {
             CairnError::Internal(format!(
                 "project {} has no checkout registered on this machine",
@@ -497,20 +496,13 @@ async fn create_db_with_default_branch(
     default_branch: &str,
 ) -> Result<DbProject, CairnError> {
     let now = clock.now() as i32;
-    let id = input.id.clone().unwrap_or_else(|| {
-        let scope = match &input.team_id {
-            Some(t) => ids::RouteScope::Team(t.clone()),
-            None => ids::RouteScope::Local,
-        };
-        ids::mint(scope).into_string()
-    });
+    let id = input.id.clone().unwrap_or_else(ids::mint_local);
     let name = input.name.clone();
     let key = input.key.clone();
     let repo_path = input.repo_path.clone();
     // Repository identity is its own durable column even though Cairn's current
     // one-repository-per-project creation flow initially assigns the project UUID.
     let repository_id = id.clone();
-    let team_id = input.team_id.clone();
     let default_branch = default_branch.to_string();
 
     db.write(|conn| {
@@ -518,58 +510,28 @@ async fn create_db_with_default_branch(
         let name = name.clone();
         let key = key.clone();
         let repo_path = repo_path.clone();
-        let team_id = team_id.clone();
         let repository_id = repository_id.clone();
         let default_branch = default_branch.clone();
         Box::pin(async move {
-            match team_id {
-                // Team replica: `projects` re-roots at `team_id` (NOT NULL FK to
-                // `teams`) with no `workspace_id` column (CAIRN-2129 re-rooting).
-                Some(team_id) => {
-                    conn.execute(
-                        "INSERT INTO projects(
-                            id, team_id, name, key, repo_path, repository_id, context, docs_enabled,
-                            default_branch, next_issue_number, created_at, updated_at,
-                            is_workspace
-                         )
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 1, ?7, 1, ?8, ?9, 0)",
-                        (
-                            id.as_str(),
-                            team_id.as_str(),
-                            name.as_str(),
-                            key.as_str(),
-                            repo_path.as_str(),
-                            repository_id.as_str(),
-                            default_branch.as_str(),
-                            now,
-                            now,
-                        ),
-                    )
-                    .await?;
-                }
-                // Private database: the original local-project insert, unchanged.
-                None => {
-                    conn.execute(
-                        "INSERT INTO projects(
-                            id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
-                            default_branch, next_issue_number, created_at, updated_at,
-                            is_workspace
-                         )
-                         VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0)",
-                        (
-                            id.as_str(),
-                            name.as_str(),
-                            key.as_str(),
-                            repo_path.as_str(),
-                            repository_id.as_str(),
-                            default_branch.as_str(),
-                            now,
-                            now,
-                        ),
-                    )
-                    .await?;
-                }
-            }
+            conn.execute(
+                "INSERT INTO projects(
+                    id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
+                    default_branch, next_issue_number, created_at, updated_at,
+                    is_workspace
+                 )
+                 VALUES (?1, 'default', ?2, ?3, ?4, ?5, '', 1, ?6, 1, ?7, ?8, 0)",
+                (
+                    id.as_str(),
+                    name.as_str(),
+                    key.as_str(),
+                    repo_path.as_str(),
+                    repository_id.as_str(),
+                    default_branch.as_str(),
+                    now,
+                    now,
+                ),
+            )
+            .await?;
             Ok(())
         })
     })
@@ -581,104 +543,9 @@ async fn create_db_with_default_branch(
     })
 }
 
-/// Create a project, routing its row to the database its team selects.
-///
-/// This is the one place a project's home database is decided (CAIRN-2132). It
-/// resolves the target database from `input.team_id` — the private database for
-/// a local project (`None`), or the already-open team replica for a shared one —
-/// writes the full `projects` row there, then records a `project_routes` stub in
-/// the PRIVATE database and refreshes the in-memory route cache so subsequent
-/// `for_project` lookups resolve correctly. The write commits to the local
-/// replica only; sync propagation is a separate background concern.
-///
-/// For a local project this is a pure addition over [`create`]: the row still
-/// lands in the private DB and the route stub carries a NULL team, which
-/// `for_project` already treats as "private". Returns the created row alongside
-/// the database it landed in, so callers read it back from the right place.
-pub async fn create_routed(
-    dbs: &crate::db::DbState,
-    clock: &dyn Clock,
-    input: CreateProject,
-    projects_dir: Option<&Path>,
-    store_init: Option<StoreInit<'_>>,
-) -> Result<(DbProject, Arc<LocalDb>), CairnError> {
-    let key = cairn_uri::canonical_project(&input.key);
-    let team_id = input.team_id.clone();
-    if dbs
-        .local
-        .query_opt_text(
-            "SELECT project_key FROM project_routes WHERE project_key = ?1 LIMIT 1",
-            (key.clone(),),
-        )
-        .await?
-        .is_some()
-    {
-        return Err(CairnError::Internal(format!(
-            "a project with key '{key}' already exists"
-        )));
-    }
-    let target_db = match &team_id {
-        None => dbs.local.clone(),
-        Some(team) => dbs
-            .team_db(team)
-            .await
-            .ok_or_else(|| CairnError::NotFound {
-                entity: "team",
-                id: team.clone(),
-            })?,
-    };
-    let project = create(&target_db, clock, input, projects_dir, store_init).await?;
-    if let Err(error) = insert_project_route(&dbs.local, clock, &key, team_id.as_deref()).await {
-        if let Err(rollback_error) = delete_db(&target_db, &project.id).await {
-            return Err(CairnError::Internal(format!(
-                "a project with key '{key}' already exists; additionally failed to roll back project row: {rollback_error}"
-            )));
-        }
-        log::warn!("route reservation for project key {key} failed: {error}");
-        return Err(CairnError::Internal(format!(
-            "a project with key '{key}' already exists"
-        )));
-    }
-    if team_id.is_some() && !project.repo_path.is_empty() {
-        set_local_repo_path(&dbs.local, &key, Path::new(&project.repo_path)).await?;
-    }
-    dbs.set_route(&key, team_id).await;
-    Ok((project, target_db))
-}
-
-/// Resolve the database that owns the project with this `id`. An O(1) prefix
-/// parse, fail-closed.
-///
-/// Collapses onto [`crate::execution::routing::routing_db_for_id`] — the same
-/// router [`crate::execution::routing::owning_db_for_project`] uses — so the
-/// id-keyed lifecycle seams (the Tauri `get_project`/`update_project`/… commands
-/// and their headless equivalents) all share one routing answer. A bare (local)
-/// id routes to the private database exactly as the prior `&db.local` path did;
-/// a `{team}~…` id routes to that team's open replica. Fail-closed — a
-/// team-prefixed id whose replica is not open returns an error rather than
-/// silently falling back to the private database (the CAIRN-2170 split-brain
-/// class).
-pub async fn owning_db(dbs: &crate::db::DbState, id: &str) -> Result<Arc<LocalDb>, CairnError> {
-    crate::execution::routing::routing_db_for_id(dbs, id).await
-}
-
-/// Effective local repository path for a project on this machine.
-///
-/// Local projects keep using `projects.repo_path`. Team projects resolve through
-/// the private `project_routes.local_repo_path`, because the synced
-/// `projects.repo_path` belongs to the creator's machine and must not be
-/// overwritten by teammates.
-pub async fn resolve_local_repo_path(
-    dbs: &crate::db::DbState,
-    project_id: &str,
-    project_key: &str,
-    synced_repo_path: &str,
-) -> Result<Option<String>, CairnError> {
-    match ids::parse_route_scope(project_id) {
-        Ok(ids::RouteScope::Local) => Ok(Some(synced_repo_path.to_string())),
-        Ok(ids::RouteScope::Team(_)) => local_repo_path(&dbs.local, project_key).await,
-        Err(error) => Err(CairnError::Internal(format!("invalid project id: {error}"))),
-    }
+/// Resolve the database that owns the project with this `id`.
+pub async fn owning_db(dbs: &crate::db::DbState, _id: &str) -> Result<Arc<LocalDb>, CairnError> {
+    Ok(dbs.local.clone())
 }
 
 /// Resolve a project's effective local repository path and key by id.
@@ -686,52 +553,19 @@ pub async fn resolve_local_repo_path_and_key(
     dbs: &crate::db::DbState,
     project_id: &str,
 ) -> Result<(Option<String>, String), CairnError> {
-    let db = owning_db(dbs, project_id).await?;
-    // These coordinates are shared by both schemas. Decoding an entire
-    // DbProject would couple path resolution to unrelated schema-root columns.
-    let (id, key, repo_path) = db
+    let (key, repo_path) = dbs
+        .local
         .query_opt(
-            "SELECT id, key, repo_path FROM projects WHERE id = ?1",
+            "SELECT key, repo_path FROM projects WHERE id = ?1",
             (project_id.to_string(),),
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            |row| Ok((row.text(0)?, row.text(1)?)),
         )
         .await?
         .ok_or_else(|| CairnError::NotFound {
             entity: "project",
             id: project_id.to_string(),
         })?;
-    let local_path = resolve_local_repo_path(dbs, &id, &key, &repo_path).await?;
-    Ok((local_path, key))
-}
-
-async fn local_repo_path(
-    private_db: &LocalDb,
-    project_key: &str,
-) -> Result<Option<String>, CairnError> {
-    let key = cairn_uri::canonical_project(project_key);
-    private_db
-        .query_opt_text(
-            "SELECT local_repo_path FROM project_routes WHERE project_key = ?1",
-            (key,),
-        )
-        .await
-        .map_err(CairnError::from)
-}
-
-pub async fn set_local_repo_path(
-    private_db: &LocalDb,
-    project_key: &str,
-    path: &Path,
-) -> Result<(), CairnError> {
-    let key = cairn_uri::canonical_project(project_key);
-    let path = path.to_string_lossy().to_string();
-    private_db
-        .execute(
-            "UPDATE project_routes SET local_repo_path = ?1 WHERE project_key = ?2",
-            (path, key),
-        )
-        .await?;
-    Ok(())
+    Ok((Some(repo_path), key))
 }
 
 pub async fn remote_url(db: &LocalDb, id: &str) -> Result<Option<String>, CairnError> {
@@ -752,51 +586,14 @@ pub async fn set_remote_url_db(db: &LocalDb, id: &str, remote_url: &str) -> Resu
     Ok(())
 }
 
-/// Record a project's routing target in the PRIVATE database's `project_routes`
-/// catalog (CAIRN-2132). `team_id` is `None` for a local project — the row
-/// stores NULL and `DbState::for_project` resolves it to the private database.
-/// The key is normalized lowercase to match every other route lookup. Existing
-/// routes are never replaced: the catalog is the global project-key uniqueness
-/// boundary across private and team databases.
-pub(crate) async fn insert_project_route(
-    db: &LocalDb,
-    clock: &dyn Clock,
-    project_key: &str,
-    team_id: Option<&str>,
-) -> Result<(), CairnError> {
-    let key = cairn_uri::canonical_project(project_key);
-    let team_id = team_id.map(str::to_string);
-    let now = clock.now();
-    db.write(|conn| {
-        let key = key.clone();
-        let team_id = team_id.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO project_routes(project_key, team_id, created_at)
-                 VALUES (?1, ?2, ?3)",
-                (key.as_str(), team_id.as_deref(), now),
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(CairnError::from)
-}
-
 /// Build the canonical `DbProject` SELECT for whichever schema this DB carries.
 /// The private database roots projects at `workspace_id`; a team replica
 /// re-roots them at `team_id` (CAIRN-2129). Aliasing `team_id AS workspace_id`
 /// lets the single `db_project_from_row` decoder serve both, so a team project
 /// surfaces with its team id in the `workspace_id` slot.
-fn projects_select(db: &LocalDb, tail: &str) -> String {
-    let root = if db.is_synced() {
-        "team_id AS workspace_id"
-    } else {
-        "workspace_id"
-    };
+fn projects_select(_db: &LocalDb, tail: &str) -> String {
     format!(
-        "SELECT id, {root}, name, key, repo_path, context, docs_enabled,
+        "SELECT id, workspace_id, name, key, repo_path, context, docs_enabled,
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
                 hidden, is_workspace, human_base_merge_policy
@@ -863,65 +660,6 @@ pub async fn seed_workspace_project_db(
     .await?;
     crate::memories::db::backfill_workspace_project_id(db).await?;
     Ok(())
-}
-
-/// Reserved `projects.key` for every team's workspace project. Unique within a
-/// team replica (the column is UNIQUE), so `INSERT OR IGNORE` on it is the
-/// first-writer-wins guard even when concurrent members mint different ids.
-///
-/// It is **team-scoped**, not a bare constant, because the machine-local router
-/// and clone-path catalog (`project_routes`) are keyed by `project_key` ALONE
-/// across ALL teams on a machine. Two teams sharing a constant `WORKSPACE` key
-/// would collide on that single primary-key row, so the last team to reconcile
-/// would own the one route and `resolve_local_repo_path` could hand team B team
-/// A's clone path. Embedding the team id keeps every team's workspace route and
-/// clone path distinct while staying constant within one team replica (so the
-/// first-writer-wins UNIQUE-key guard still holds there).
-pub(crate) fn team_workspace_key(team_id: &str) -> String {
-    format!("WORKSPACE-{team_id}")
-}
-
-/// Seed the team's workspace `projects` row into its replica, first-writer-wins.
-///
-/// The team-scoped twin of [`seed_workspace_project_db`]: a single
-/// `is_workspace = 1` row per team, carrying a `{team}~{uuid}` id and the
-/// team-scoped [`team_workspace_key`]. `INSERT OR IGNORE` on both the id and the
-/// UNIQUE key makes it idempotent across repeated opens and concurrent members —
-/// the first writer's row wins and every later attempt (a fresh minted id, same
-/// reserved key) is ignored. Returns whether THIS call inserted the row (the
-/// first-writer signal).
-///
-/// The row is seeded path-less: the machine-local clone path is per-machine and
-/// recorded separately in the private `project_routes` catalog during
-/// services-aware provisioning (like any team project, CAIRN-2223), so a member
-/// who has not yet materialized the repo simply contributes no config layer.
-pub(crate) async fn seed_team_workspace_project_db(
-    team_db: &LocalDb,
-    now: i64,
-    team_id: &str,
-    id: &str,
-    key: &str,
-    repo_path: &str,
-) -> Result<bool, CairnError> {
-    let affected = team_db
-        .execute(
-            "INSERT OR IGNORE INTO projects(
-                id, team_id, name, key, repo_path, repository_id, context, docs_enabled,
-                default_branch, next_issue_number, created_at, updated_at,
-                hidden, is_workspace
-             )
-             VALUES (?1, ?2, 'Team Workspace', ?3, ?4, ?1, '', 1,
-                     'main', 1, ?5, ?5, 0, 1)",
-            (
-                id.to_string(),
-                team_id.to_string(),
-                key.to_string(),
-                repo_path.to_string(),
-                now,
-            ),
-        )
-        .await?;
-    Ok(affected > 0)
 }
 
 /// The team's workspace `projects` row (its single `is_workspace = 1` row), if
@@ -1161,13 +899,7 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
     Ok(())
 }
 
-pub async fn delete_routed(dbs: &crate::db::DbState, id: &str) -> Result<(), CairnError> {
-    let db = owning_db(dbs, id).await?;
-    // Only the key is needed, and `key` is the one column both lineages spell
-    // the same way. Decoding a whole `DbProject` here would go through
-    // `projects_select`, which picks its root column from the handle's TRANSPORT
-    // rather than its schema and so cannot read a team replica that is not a
-    // live sync handle.
+pub async fn delete_db(db: &LocalDb, id: &str) -> Result<(), CairnError> {
     let project_key = db
         .query_opt_text("SELECT key FROM projects WHERE id = ?1", (id.to_string(),))
         .await?
@@ -1175,48 +907,7 @@ pub async fn delete_routed(dbs: &crate::db::DbState, id: &str) -> Result<(), Cai
             entity: "project",
             id: id.to_string(),
         })?;
-    match ids::parse_route_scope(id)
-        .map_err(|error| CairnError::Internal(format!("invalid project id: {error}")))?
-    {
-        ids::RouteScope::Local => {
-            crate::projects::migrate::sweep_project_with_route(&db, id, Some(&project_key)).await?;
-            dbs.evict_project_route(&project_key).await;
-        }
-        // A team project's rows are split across two databases: the shared
-        // lineage in the replica `db` points at, the private lineage here. The
-        // sweep needs both handles; the route row and its in-memory entry are
-        // removed last, once neither database can still be asked for the
-        // project.
-        ids::RouteScope::Team(_) => {
-            crate::projects::migrate::sweep_team_project(&dbs.local, &db, id, &project_key).await?;
-            dbs.remove_project_route(&project_key).await?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn delete_db(db: &LocalDb, id: &str) -> Result<(), CairnError> {
-    if get_db(db, id).await?.is_none() {
-        return Err(CairnError::NotFound {
-            entity: "project",
-            id: id.to_string(),
-        });
-    }
-
-    // `db` is one database, so this sweeps exactly the lineage that database
-    // holds. A bare id belongs to the private database, which holds both halves;
-    // a team-scoped id belongs to a replica, whose lineage is exactly the shared
-    // tables — issuing the private half there would fail on `no such table`.
-    // Reaching a team project's private rows needs both handles and belongs to
-    // `delete_routed`.
-    match ids::parse_route_scope(id)
-        .map_err(|error| CairnError::Internal(format!("invalid project id: {error}")))?
-    {
-        ids::RouteScope::Local => crate::projects::migrate::sweep_project(db, id).await?,
-        ids::RouteScope::Team(_) => {
-            crate::projects::migrate::sweep_project_shared_only(db, id).await?
-        }
-    }
+    crate::projects::migrate::sweep_project_with_route(db, id, Some(&project_key)).await?;
     Ok(())
 }
 
@@ -1287,37 +978,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routed_delete_releases_the_project_key_for_reuse() {
-        let db = Arc::new(migrated_db().await);
-        let search = Arc::new(SearchIndex::open_or_create(tempdir().unwrap().keep()).unwrap());
-        let dbs = crate::db::DbState::new(db, search);
+    async fn delete_releases_the_project_key_for_reuse() {
+        let db = migrated_db().await;
         let input = |id: &str| CreateProject {
             id: Some(id.to_string()),
             name: id.to_string(),
             key: "Reusable".to_string(),
             repo_path: String::new(),
-            team_id: None,
         };
 
-        create_routed(&dbs, &FixedClock, input("first"), None, None)
+        create(&db, &FixedClock, input("first"), None, None)
             .await
             .unwrap();
-        delete_routed(&dbs, "first").await.unwrap();
-        let (replacement, _) = create_routed(&dbs, &FixedClock, input("second"), None, None)
+        delete_db(&db, "first").await.unwrap();
+        let replacement = create(&db, &FixedClock, input("second"), None, None)
             .await
             .unwrap();
 
         assert_eq!(replacement.id, "second");
-        assert_eq!(
-            dbs.local
-                .query_opt_text(
-                    "SELECT project_key FROM project_routes WHERE project_key = 'reusable'",
-                    (),
-                )
-                .await
-                .unwrap(),
-            Some("reusable".to_string())
-        );
     }
 
     #[tokio::test]
@@ -1340,7 +1018,6 @@ mod tests {
                 name: "Store Ready".to_string(),
                 key: "READY".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             Some(StoreInit {
@@ -1365,7 +1042,6 @@ mod tests {
                 name: "Mixed Case".to_string(),
                 key: "LCLTW".to_string(),
                 repo_path: String::new(),
-                team_id: None,
             },
             None,
             None,
@@ -1400,7 +1076,6 @@ mod tests {
                     name: id.to_string(),
                     key: key.to_string(),
                     repo_path: String::new(),
-                    team_id: None,
                 },
                 None,
                 None,
@@ -1431,7 +1106,6 @@ mod tests {
                 name: "Empty Repo".to_string(),
                 key: "ER".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1483,7 +1157,6 @@ mod tests {
                 name: "Plain Folder".to_string(),
                 key: "PLAIN".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1543,7 +1216,6 @@ mod tests {
                 name: "Healthy".to_string(),
                 key: "HEALTHY".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1592,7 +1264,6 @@ mod tests {
                 name: "Declared".to_string(),
                 key: "DECLARED".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1629,7 +1300,6 @@ mod tests {
                 name: "Nested".to_string(),
                 key: "NESTED".to_string(),
                 repo_path: nested.to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1660,7 +1330,6 @@ mod tests {
                 name: "Missing Repo".to_string(),
                 key: "MISSING".to_string(),
                 repo_path: missing.to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1687,7 +1356,6 @@ mod tests {
                 name: "Broken".to_string(),
                 key: "BROKEN".to_string(),
                 repo_path: not_a_directory.to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1707,7 +1375,6 @@ mod tests {
                 name: "Existing".to_string(),
                 key: format!("{id}-existing"),
                 repo_path: String::new(),
-                team_id: None,
             },
         )
         .await
@@ -1729,7 +1396,6 @@ mod tests {
                 name: "Duplicate".to_string(),
                 key: "DUPLICATE".to_string(),
                 repo_path: folder.path().to_string_lossy().to_string(),
-                team_id: None,
             },
             None,
             None,
@@ -1758,7 +1424,6 @@ mod tests {
                 name: "Legacy".to_string(),
                 key: "LEGACY".to_string(),
                 repo_path: repo.path().to_string_lossy().to_string(),
-                team_id: None,
             },
         )
         .await
@@ -1788,64 +1453,6 @@ mod tests {
         reconcile_project_repositories(&db).await;
 
         assert!(!workspace.path().join(".git").exists());
-    }
-
-    #[tokio::test]
-    async fn resolve_local_repo_path_uses_synced_path_for_local_projects() {
-        let local = Arc::new(migrated_db().await);
-        let index = Arc::new(
-            crate::storage::SearchIndex::open_or_create(tempdir().unwrap().keep()).unwrap(),
-        );
-        let dbs = crate::db::DbState::new(local, index);
-
-        let path = resolve_local_repo_path(&dbs, "local-project", "prj", "/repo/local")
-            .await
-            .unwrap();
-
-        assert_eq!(path.as_deref(), Some("/repo/local"));
-    }
-
-    #[tokio::test]
-    async fn resolve_local_repo_path_uses_private_route_for_team_projects() {
-        let local = Arc::new(migrated_db().await);
-        let index = Arc::new(
-            crate::storage::SearchIndex::open_or_create(tempdir().unwrap().keep()).unwrap(),
-        );
-        let dbs = crate::db::DbState::new(local.clone(), index);
-        local
-            .execute(
-                "INSERT INTO teams(id, name, sync_url, replica_path, created_at) VALUES ('teamABC123', 'Team', 'http://sync', '/tmp/team.db', 1)",
-                (),
-            )
-            .await
-            .unwrap();
-        insert_project_route(&local, &FixedClock, "prj", Some("teamABC123"))
-            .await
-            .unwrap();
-
-        let missing = resolve_local_repo_path(
-            &dbs,
-            "teamABC123~00000000-0000-4000-8000-000000000001",
-            "prj",
-            "/creator/repo",
-        )
-        .await
-        .unwrap();
-        assert_eq!(missing, None);
-
-        set_local_repo_path(&local, "prj", Path::new("/member/repo"))
-            .await
-            .unwrap();
-        let resolved = resolve_local_repo_path(
-            &dbs,
-            "teamABC123~00000000-0000-4000-8000-000000000001",
-            "prj",
-            "/creator/repo",
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resolved.as_deref(), Some("/member/repo"));
     }
 
     /// Production seeds the workspace project from the resolved Cairn home, so
@@ -1995,7 +1602,6 @@ mod tests {
                 name: "p".to_string(),
                 key: "p".to_string(),
                 repo_path: local_path,
-                team_id: None,
             },
         )
         .await
@@ -2034,7 +1640,6 @@ mod tests {
                 name: "p3".to_string(),
                 key: "p3".to_string(),
                 repo_path: local.path().to_string_lossy().to_string(),
-                team_id: None,
             },
         )
         .await
@@ -2081,7 +1686,6 @@ mod tests {
                 name: "P2".to_string(),
                 key: "P2".to_string(),
                 repo_path,
-                team_id: None,
             },
         )
         .await

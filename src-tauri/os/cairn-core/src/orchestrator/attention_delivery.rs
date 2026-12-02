@@ -622,45 +622,6 @@ mod tests {
         assert!(!mismatched.contains("PR #42"), "{mismatched}");
     }
 
-    #[tokio::test]
-    async fn render_failed_resolution_routes_to_team_replica() {
-        let local = migrated_db().await;
-        let team = std::sync::Arc::new(migrated_db().await);
-        team.execute_script(
-            "
-            INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-              VALUES('team-project','default','Team Project','team','/tmp/team',1,1);
-            INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
-              VALUES('team-issue','team-project',9,'Failed child','failed','failed','none',1,2);
-            ",
-        )
-        .await
-        .unwrap();
-        let orch = test_orchestrator(local);
-        orch.db
-            .register_team_db_for_test("team-1".to_string(), team)
-            .await;
-        orch.db.set_route("team", Some("team-1".to_string())).await;
-        let issue_uri = "cairn://p/team/9";
-        let push = crate::orchestrator::attention_push::Push {
-            id: "team-push".into(),
-            recipient: "coordinator".into(),
-            content_ref: issue_uri.into(),
-            wake: Wake::Wake,
-            boundary: Boundary::Event,
-            key: format!("resolved:{issue_uri}"),
-            created_at: 2,
-            delivered_event_id: None,
-        };
-
-        let rendered = render_push_resolved(&orch, &push).await;
-
-        assert!(
-            rendered.contains("team-9 \"Failed child\" failed"),
-            "{rendered}"
-        );
-    }
-
     /// Subscribe `job_id` to the child issue (`CHILD_URI`).
     async fn add_issue_sub(db: &LocalDb, job_id: &str) {
         let job_id = job_id.to_string();

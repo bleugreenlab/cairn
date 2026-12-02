@@ -10382,69 +10382,6 @@ mod tests {
         );
     }
 
-    /// The owed-retry set belongs to the whole router, which sweeps the local
-    /// database and every team database, so one database's refresh must not
-    /// prune another's retries. A team database's failed sends are retried on
-    /// their backoff while only the local database's routing is refreshed.
-    #[tokio::test(start_paused = true)]
-    async fn a_refresh_in_one_database_keeps_another_databases_retries() {
-        use crate::channels::{set_operator_presence_mode, OperatorPresenceMode};
-
-        let (orch, local) = route_test_orchestrator("channel-router-retry-local.db").await;
-        let team = Arc::new(migrated_test_db("channel-router-retry-team.db").await);
-        seed_ask_shapes(&team).await;
-        orch.db
-            .register_team_db_for_test("team-a".to_string(), team.clone())
-            .await;
-        let router = ChannelRouter::new_for_provider(
-            orch,
-            Arc::new(DegradedFailingProvider),
-            "imessage",
-            "+15551234567".into(),
-            MessageClassPolicy {
-                question: true,
-                permission: false,
-                notify: false,
-            },
-            ChannelInboundCapabilities::default(),
-        );
-        let attempts = || async {
-            local
-                .query_opt_i64(
-                    "SELECT SUM(attempts) FROM channel_outbound WHERE kind = 'question'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .unwrap_or(0)
-        };
-        set_operator_presence_mode(OperatorPresenceMode::Idle);
-
-        router.sweep_live_gates().await.unwrap();
-        assert_eq!(
-            attempts().await,
-            2,
-            "the team database's questions were tried"
-        );
-
-        // Their backoff elapses, and the local database's routing is refreshed
-        // while the team database's is a cache hit.
-        local
-            .execute("UPDATE channel_outbound SET next_attempt_at = 0", ())
-            .await
-            .unwrap();
-        router.gate_snapshots.lock().unwrap().remove(local.path());
-        tokio::time::advance(UNPACED_RETRY).await;
-        router.sweep_live_gates().await.unwrap();
-        set_operator_presence_mode(OperatorPresenceMode::Auto);
-
-        assert_eq!(
-            attempts().await,
-            4,
-            "a refresh of one database must not drop another database's retries"
-        );
-    }
-
     #[tokio::test]
     async fn a_degraded_provider_spends_attempts_and_an_outage_spends_none() {
         let (orch, db) = route_test_orchestrator("agent-message-degraded-spend.db").await;

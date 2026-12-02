@@ -70,9 +70,6 @@ pub async fn thread_event_inserted(
     event_id: &str,
     now: i64,
 ) -> DbResult<StatusWritten> {
-    if conn.is_synced_replica() {
-        return Ok(StatusWritten::UNCHANGED);
-    }
     let sql = format!(
         "INSERT INTO thread_read_positions
                 (thread_id, acknowledged_event_rowid, updated_at, unread_count, latest_event_rowid)
@@ -114,9 +111,6 @@ pub async fn thread_event_deleting(
     conn: &TrackedConnection,
     event_id: &str,
 ) -> DbResult<StatusWritten> {
-    if conn.is_synced_replica() {
-        return Ok(StatusWritten::UNCHANGED);
-    }
     let sql = format!(
         "SELECT j.thread_id, j.id, e.rowid, rp.acknowledged_event_rowid, rp.latest_event_rowid
            FROM events e
@@ -238,9 +232,6 @@ pub async fn thread_viewed(
     through_rowid: i64,
     now: i64,
 ) -> DbResult<StatusWritten> {
-    if conn.is_synced_replica() {
-        return Ok(StatusWritten::UNCHANGED);
-    }
     let position: DbResult<(i64, i64, i64)> = async {
         let mut rows = conn
             .query(

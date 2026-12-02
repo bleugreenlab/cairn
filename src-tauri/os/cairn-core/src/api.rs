@@ -32,19 +32,6 @@ impl ApiConfig {
         format!("{}/runners/register", self.base_url.trim_end_matches('/'))
     }
 
-    /// Runner-authenticated runtime-admission collection endpoint.
-    pub fn runner_admission_url(&self, operation: &str) -> String {
-        format!(
-            "{}/runners/admission/{}",
-            self.base_url.trim_end_matches('/'),
-            operation.trim_start_matches('/')
-        )
-    }
-
-    /// Runner-authenticated endpoint for one runtime-admission request.
-    pub fn runner_admission_request_url(&self, request_id: &str) -> String {
-        self.runner_admission_url(request_id)
-    }
     /// A runner-authenticated approvals-service endpoint, `path` below
     /// `/approvals/`.
     pub fn approvals_url(&self, path: &str) -> String {
@@ -99,35 +86,6 @@ impl ApiConfig {
     /// Bug report submission endpoint.
     pub(crate) fn bug_report_url(&self) -> String {
         format!("{}/bugs/reports", self.base_url)
-    }
-
-    /// Team sync-config endpoint (GET, member-authed). Returns the broker
-    /// `syncUrl` plus bootstrap metadata, or 404/503 when not yet provisioned.
-    pub(crate) fn team_sync_config_url(&self, team_id: &str) -> String {
-        format!("{}/teams/{}/sync-config", self.base_url, team_id)
-    }
-
-    /// Team sync-token endpoint (POST, member-authed). Mints a short-lived,
-    /// member- and team-scoped token the desktop presents to the sync broker.
-    pub(crate) fn team_sync_token_url(&self, team_id: &str) -> String {
-        format!("{}/teams/{}/sync-token", self.base_url, team_id)
-    }
-
-    /// Device-JWT-authenticated exact-object S3 grant endpoint.
-    pub(crate) fn team_object_grants_url(&self, team_id: &str) -> String {
-        format!("{}/teams/{}/object-grants", self.base_url, team_id)
-    }
-
-    /// Device-JWT-authenticated team attention push endpoint.
-    pub(crate) fn push_notify_url(&self) -> String {
-        format!("{}/push/notify", self.base_url)
-    }
-
-    /// Per-team content-addressed store endpoint (PUT/GET, sync-token-authed).
-    /// The broker proxies `hash`-keyed archival bytes to/from per-team object
-    /// storage on the same auth boundary as team sync.
-    pub(crate) fn team_cas_url(&self, team_id: &str, hash: &str) -> String {
-        format!("{}/teams/{}/cas/{}", self.base_url, team_id, hash)
     }
 }
 

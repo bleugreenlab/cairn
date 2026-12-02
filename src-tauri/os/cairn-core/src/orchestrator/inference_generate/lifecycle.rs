@@ -1987,9 +1987,6 @@ requirements:
         assert_eq!((notes("i").await.len(), notes("i2").await.len()), (1, 1));
     }
 
-    /// A team-routed issue id whose team replica is not attached.
-    const UNATTACHED: &str = "acme~550e8400-e29b-41d4-a716-446655440000";
-
     /// Retired workflow generations, already ended by the upgrade but whose
     /// issue notes are still owed, one per `(id, issue, started_at)` in
     /// `retired`; beside them generation `g1`, cancelled while verification
@@ -2058,33 +2055,5 @@ requirements:
         reconcile_on_startup(&orch).await.unwrap();
         assert_eq!(row(&db, "legacy").await, settled);
         assert_eq!(comment_count(&db).await, 0);
-    }
-
-    #[tokio::test]
-    async fn an_unreachable_issue_database_leaves_the_note_owed_and_blocks_nothing_else() {
-        // `unreachable` sorts first, so the rest run after its failure.
-        let orch = retired_beside_held(
-            "generation-upgrade-unreachable-issue",
-            &[("unreachable", UNATTACHED, 3), ("gone", "gone", 2)],
-        )
-        .await;
-        let db = orch.db.local.clone();
-
-        for _ in 0..2 {
-            let failure = reconcile_on_startup(&orch).await.unwrap_err();
-            assert!(failure.contains("unreachable"), "{failure}");
-            assert!(!failure.contains("generation gone"), "{failure}");
-
-            let owed = row(&db, "unreachable").await.outcome.unwrap();
-            assert!(
-                owed.get("annotated").is_none(),
-                "an unreachable database proves nothing; the note stays owed: {owed}"
-            );
-            assert_eq!(
-                row(&db, "gone").await.outcome.unwrap()["issueMissing"],
-                true
-            );
-            assert_draft_removed(&db).await;
-        }
     }
 }

@@ -54,6 +54,7 @@ use base64::Engine;
 use cairn_common::query::{split_target_query, QueryParam};
 use cairn_common::read::{Affordance, ImageBlock, NaturalUnit, SegmentKind};
 use cairn_db::turso::Value;
+use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
 use std::path::{Path, PathBuf};
 
@@ -1690,7 +1691,8 @@ pub(crate) async fn produce_cairn_resource(
                     value: GREP_RECORD_RENDER_LIMIT.to_string(),
                 });
             }
-            if let Some(found) = grep_chat_transcript(orch, &resource, &body_params, &payload).await
+            if let Some(found) =
+                off_frame(|| grep_chat_transcript(orch, &resource, &body_params, &payload)).await
             {
                 return match found {
                     Ok(window) => RenderedResource::grep(window, affordance),
@@ -1708,7 +1710,7 @@ pub(crate) async fn produce_cairn_resource(
             } else if let Some(results) = &materialized_body {
                 results.clone()
             } else {
-                render_resource_body(orch, request, &resource, body_params).await
+                off_frame(|| render_resource_body(orch, request, &resource, body_params)).await
             };
             let window = match crate::mcp::handlers::search::grep_materialized_body(
                 &rendered_body,
@@ -1840,7 +1842,8 @@ pub(crate) async fn produce_cairn_resource(
     );
     if is_messages {
         let body_params = strip_params(&split.params, &["offset"]);
-        let content = render_resource_body(orch, request, &resource, body_params).await;
+        let content =
+            off_frame(|| render_resource_body(orch, request, &resource, body_params)).await;
         return RenderedResource {
             content,
             natural_unit: NaturalUnit::Record,
@@ -1864,7 +1867,9 @@ pub(crate) async fn produce_cairn_resource(
         CairnResource::NodeChat { .. } | CairnResource::TaskChat { .. }
     );
     if is_chat_digest {
-        let content = render_resource_body(orch, request, &resource, split.params.clone()).await;
+        let content =
+            off_frame(|| render_resource_body(orch, request, &resource, split.params.clone()))
+                .await;
         let shown_turns = rendered_chat_turn_count(&content);
         let total_turns = rendered_chat_total_turns(&content).unwrap_or(shown_turns);
         let resolved_offset = match view_offset.unwrap_or(0) {
@@ -1914,7 +1919,9 @@ pub(crate) async fn produce_cairn_resource(
     // line count's worth of records further on.
     if renderer_pages {
         let body_params = strip_params(&split.params, &["char_offset"]);
-        if let Some(page) = produce_record_page(orch, request, &resource, &body_params).await {
+        if let Some(page) =
+            off_frame(|| produce_record_page(orch, request, &resource, &body_params)).await
+        {
             return match page {
                 Ok(mut page) => {
                     if let Some(canonical) = migrated_annotation {
@@ -1939,7 +1946,7 @@ pub(crate) async fn produce_cairn_resource(
     };
     let mut content = match materialized_body {
         Some(results) => results,
-        None => render_resource_body(orch, request, &resource, body_params).await,
+        None => off_frame(|| render_resource_body(orch, request, &resource, body_params)).await,
     };
     if let Some(canonical) = migrated_annotation {
         content = with_migrated_annotation(&canonical, &content);

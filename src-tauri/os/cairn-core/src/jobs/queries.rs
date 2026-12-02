@@ -742,7 +742,6 @@ pub struct LiveAgentEntry {
     pub job_id: String,
     pub project_id: String,
     pub project_key: String,
-    pub team_id: Option<String>,
     pub uri: String,
     pub owner_title: String,
     pub issue_id: Option<String>,
@@ -757,33 +756,25 @@ pub struct LiveAgentEntry {
     pub activity: NodeActivity,
 }
 
-/// One compact snapshot per runner, one batched statement per open database.
+/// One compact snapshot per runner, one batched statement against the database.
 /// All executions participate. No owner-list or per-job transcript reads.
 pub async fn live_agent_census(
     dbs: &crate::db::DbState,
 ) -> Result<Vec<LiveAgentEntry>, CairnError> {
-    let mut out = Vec::new();
-    for (team_id, db) in dbs.navigation_dbs().await {
-        match live_agent_census_db(&db, team_id.clone()).await {
-            Ok(rows) => {
-                dbs.record_navigation_failure("census", team_id.as_deref(), None)
-                    .await;
-                out.extend(rows);
-            }
-            Err(error) => {
-                dbs.record_navigation_failure(
-                    "census",
-                    team_id.as_deref(),
-                    Some(error.to_string()),
-                )
-                .await;
-            }
+    let mut out = match live_agent_census_db(&dbs.local).await {
+        Ok(rows) => {
+            dbs.record_navigation_failure("census", None).await;
+            rows
         }
-    }
+        Err(error) => {
+            dbs.record_navigation_failure("census", Some(error.to_string()))
+                .await;
+            Vec::new()
+        }
+    };
     out.sort_by(|a, b| {
-        a.team_id
-            .cmp(&b.team_id)
-            .then(a.project_id.cmp(&b.project_id))
+        a.project_id
+            .cmp(&b.project_id)
             .then(a.uri.cmp(&b.uri))
             .then(a.job_id.cmp(&b.job_id))
     });
@@ -850,11 +841,8 @@ pub(crate) fn live_agent_census_sql() -> String {
     )
 }
 
-async fn live_agent_census_db(
-    db: &LocalDb,
-    team_id: Option<String>,
-) -> Result<Vec<LiveAgentEntry>, CairnError> {
-    let projects = crate::navigation::project_authority(db, team_id.as_deref()).await?;
+async fn live_agent_census_db(db: &LocalDb) -> Result<Vec<LiveAgentEntry>, CairnError> {
+    let projects = crate::navigation::project_authority(db).await?;
     let projects =
         serde_json::to_string(&projects).map_err(|e| CairnError::Internal(e.to_string()))?;
     let sql = live_agent_census_sql();
@@ -889,7 +877,6 @@ async fn live_agent_census_db(
             job_id: row.text(0)?,
             project_id: row.text(1)?,
             project_key,
-            team_id: team_id.clone(),
             uri: format!("{base}{path}"),
             owner_title: row.text(7)?,
             issue_id: row.opt_text(3)?,

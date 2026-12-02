@@ -175,15 +175,6 @@ struct SearchFields {
     created_at: Field,
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct IndexInterleave {
-    snapshot_loaded: tokio::sync::Notify,
-    resume_snapshot: tokio::sync::Notify,
-    incremental_waiting: tokio::sync::Notify,
-    incremental_acquired: AtomicBool,
-}
-
 pub struct SearchIndex {
     index: Index,
     reader: IndexReader,
@@ -191,8 +182,6 @@ pub struct SearchIndex {
     // Serialize source reads through commit and acknowledgement: a stale
     // snapshot must never overwrite a newer, already-acknowledged outbox drain.
     operation_gate: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    interleave: Mutex<Option<std::sync::Arc<IndexInterleave>>>,
     fields: SearchFields,
     needs_rebuild: AtomicBool,
 }
@@ -258,8 +247,6 @@ impl SearchIndex {
             reader,
             writer: Mutex::new(writer),
             operation_gate: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            interleave: Mutex::new(None),
             fields,
             needs_rebuild: AtomicBool::new(needs_rebuild),
         })
@@ -336,45 +323,6 @@ impl SearchIndex {
         Ok(indexed_count)
     }
 
-    /// Replace only these projects from an authoritative replica snapshot.
-    /// Other databases' documents survive. Used after physical sync, where
-    /// receiver-side outbox triggers do not run.
-    pub async fn replace_projects(&self, db: &LocalDb, project_ids: &[String]) -> DbResult<usize> {
-        let _operation = self.operation_gate.lock().await;
-        if project_ids.is_empty() {
-            return Ok(0);
-        }
-        let mut snapshot = load_rebuild_snapshot(db).await?;
-        snapshot.documents.extend(load_event_documents(db).await?);
-        snapshot
-            .documents
-            .retain(|document| project_ids.contains(&document.project_id));
-        let count = snapshot.documents.len();
-        #[cfg(test)]
-        {
-            let hook = self.interleave.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook.snapshot_loaded.notify_one();
-                hook.resume_snapshot.notified().await;
-            }
-        }
-        {
-            let mut writer = self.writer.lock().map_err(|error| {
-                DbError::Search(format!("search writer lock poisoned: {error}"))
-            })?;
-            for project in project_ids {
-                writer.delete_term(Term::from_field_text(self.fields.project_id, project));
-            }
-            for document in snapshot.documents {
-                writer.add_document(self.tantivy_document(document))?;
-            }
-            writer.commit()?;
-        }
-        self.reader.reload()?;
-        mark_applied(db, &snapshot.pending_outbox_ids).await?;
-        Ok(count)
-    }
-
     pub async fn apply_pending(&self, db: &LocalDb) -> DbResult<usize> {
         self.apply_pending_scoped(db, None).await
     }
@@ -413,17 +361,7 @@ impl SearchIndex {
         db: &LocalDb,
         project_ids: Option<&[String]>,
     ) -> DbResult<usize> {
-        #[cfg(test)]
-        let hook = self.interleave.lock().unwrap().clone();
-        #[cfg(test)]
-        if let Some(hook) = &hook {
-            hook.incremental_waiting.notify_one();
-        }
         let _operation = self.operation_gate.lock().await;
-        #[cfg(test)]
-        if let Some(hook) = &hook {
-            hook.incremental_acquired.store(true, Ordering::SeqCst);
-        }
         self.apply_pending_locked(db, project_ids).await
     }
 

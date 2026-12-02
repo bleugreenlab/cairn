@@ -50,39 +50,12 @@ pub struct NavigationMetadataResult {
     pub thread_name: Option<String>,
     pub updated_at: i64,
     pub match_rank: i32,
-    pub team_id: Option<String>,
 }
 
-/// Scope index retrieval BEFORE its result limit. Private workspace posts use
-/// the empty project id; replicas must never claim that global namespace.
-pub(crate) async fn project_authority(
-    db: &LocalDb,
-    team_id: Option<&str>,
-) -> Result<Vec<String>, DbError> {
-    match team_id {
-        Some(team) => {
-            db.query_all(
-                "SELECT id FROM projects WHERE team_id = ?1 ORDER BY id",
-                params![team],
-                |row| row.text(0),
-            )
-            .await
-        }
-        None => {
-            db.query_all(
-                "SELECT p.id FROM projects p
-             WHERE instr(p.id, '~') = 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM project_routes r
-                   WHERE lower(r.project_key) = lower(p.key) AND r.team_id IS NOT NULL
-               )
-             ORDER BY p.id",
-                (),
-                |row| row.text(0),
-            )
-            .await
-        }
-    }
+/// Scope index retrieval BEFORE its result limit.
+pub(crate) async fn project_authority(db: &LocalDb) -> Result<Vec<String>, DbError> {
+    db.query_all("SELECT id FROM projects ORDER BY id", (), |row| row.text(0))
+        .await
 }
 
 /// Bounded metadata discovery, with no status or recency exclusion. The existing
@@ -101,95 +74,80 @@ pub async fn search_navigation_metadata(
     if query.len() > 512 {
         return Err("Navigation query exceeds 512 bytes".into());
     }
-    let mut out = Vec::new();
-    for (team_id, db) in dbs.navigation_dbs().await {
-        let row_team_id = team_id.clone();
-        let result: Result<Vec<NavigationMetadataResult>, String> = async {
-            let projects = project_authority(&db, team_id.as_deref())
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut ingest_projects = projects.clone();
-            if team_id.is_none() {
-                ingest_projects.push(String::new());
-            }
-            dbs.search_index
-                .try_apply_pending_in_projects(&db, &ingest_projects)
-                .await
-                .map_err(|e| e.to_string())?;
-            let indexed = dbs
-                .search_index
-                .search_in_projects(
-                    query,
-                    Some(SearchFilters {
-                        title_only: true,
-                        content_types: Some(vec!["issue".into()]),
-                        limit: Some(100),
-                        ..Default::default()
-                    }),
-                    &projects,
-                )
-                .map_err(|e| e.to_string())?;
-            let ids = serde_json::to_string(&indexed.iter().map(|hit| &hit.id).collect::<Vec<_>>())
-                .map_err(|e| e.to_string())?;
-            let projects_json = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
-            let needle = query.to_lowercase();
-            let address = needle.strip_prefix("cairn://").unwrap_or(&needle);
-            let address_query = needle.contains('/') || needle.chars().all(|c| c.is_ascii_digit());
-            let rows = db
-                .query_all(
-                    NAVIGATION_METADATA_SQL,
-                    params![
-                        projects_json.as_str(),
-                        needle.as_str(),
-                        ids.as_str(),
-                        limit as i64,
-                        address_query,
-                        address
-                    ],
-                    move |row| {
-                        let project_key = row.text(3)?;
-                        let issue_number = row.opt_i64(5)?.map(|n| n as i32);
-                        let thread_name = row.opt_text(6)?;
-                        let uri = match (issue_number, thread_name.as_deref()) {
-                            (Some(number), _) => build_issue_uri(&project_key, number),
-                            (_, Some(name)) => build_thread_uri(&project_key, name),
-                            _ => return Err(DbError::Row("Navigation row has no address".into())),
-                        };
-                        Ok(NavigationMetadataResult {
-                            kind: row.text(0)?,
-                            id: row.text(1)?,
-                            project_id: row.text(2)?,
-                            project_key,
-                            title: row.text(4)?,
-                            uri,
-                            issue_number,
-                            thread_name,
-                            updated_at: row.i64(7)?,
-                            match_rank: row.i64(8)? as i32,
-                            team_id: row_team_id.clone(),
-                        })
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(rows)
-        }
-        .await;
-        dbs.record_navigation_failure(
-            "metadata",
-            team_id.as_deref(),
-            result.as_ref().err().cloned(),
-        )
-        .await;
-        if let Ok(rows) = result {
-            out.extend(rows);
-        }
+    let db = &dbs.local;
+    let result: Result<Vec<NavigationMetadataResult>, String> = async {
+        let projects = project_authority(db).await.map_err(|e| e.to_string())?;
+        let mut ingest_projects = projects.clone();
+        ingest_projects.push(String::new());
+        dbs.search_index
+            .try_apply_pending_in_projects(db, &ingest_projects)
+            .await
+            .map_err(|e| e.to_string())?;
+        let indexed = dbs
+            .search_index
+            .search_in_projects(
+                query,
+                Some(SearchFilters {
+                    title_only: true,
+                    content_types: Some(vec!["issue".into()]),
+                    limit: Some(100),
+                    ..Default::default()
+                }),
+                &projects,
+            )
+            .map_err(|e| e.to_string())?;
+        let ids = serde_json::to_string(&indexed.iter().map(|hit| &hit.id).collect::<Vec<_>>())
+            .map_err(|e| e.to_string())?;
+        let projects_json = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
+        let needle = query.to_lowercase();
+        let address = needle.strip_prefix("cairn://").unwrap_or(&needle);
+        let address_query = needle.contains('/') || needle.chars().all(|c| c.is_ascii_digit());
+        let rows = db
+            .query_all(
+                NAVIGATION_METADATA_SQL,
+                params![
+                    projects_json.as_str(),
+                    needle.as_str(),
+                    ids.as_str(),
+                    limit as i64,
+                    address_query,
+                    address
+                ],
+                |row| {
+                    let project_key = row.text(3)?;
+                    let issue_number = row.opt_i64(5)?.map(|n| n as i32);
+                    let thread_name = row.opt_text(6)?;
+                    let uri = match (issue_number, thread_name.as_deref()) {
+                        (Some(number), _) => build_issue_uri(&project_key, number),
+                        (_, Some(name)) => build_thread_uri(&project_key, name),
+                        _ => return Err(DbError::Row("Navigation row has no address".into())),
+                    };
+                    Ok(NavigationMetadataResult {
+                        kind: row.text(0)?,
+                        id: row.text(1)?,
+                        project_id: row.text(2)?,
+                        project_key,
+                        title: row.text(4)?,
+                        uri,
+                        issue_number,
+                        thread_name,
+                        updated_at: row.i64(7)?,
+                        match_rank: row.i64(8)? as i32,
+                    })
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
     }
+    .await;
+    dbs.record_navigation_failure("metadata", result.as_ref().err().cloned())
+        .await;
+    let mut out = result.unwrap_or_default();
     out.sort_by(|a, b| {
         b.match_rank
             .cmp(&a.match_rank)
             .then(b.updated_at.cmp(&a.updated_at))
-            .then(a.team_id.cmp(&b.team_id))
             .then(a.project_id.cmp(&b.project_id))
             .then(a.kind.cmp(&b.kind))
             .then(a.id.cmp(&b.id))
@@ -281,32 +239,22 @@ pub async fn resolve_navigation_passage(
         ),
         _ => return Err("URI does not address a supported transcript passage".into()),
     };
-    let mut authority = None;
-    for (team_id, db) in dbs.navigation_dbs().await {
-        let projects = project_authority(&db, team_id.as_deref())
-            .await
-            .map_err(|e| e.to_string())?;
-        let projects = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
-        let found = db
-            .query_text(
-                "SELECT id FROM projects WHERE lower(key) = lower(?1)
+    let db = &dbs.local;
+    let projects = project_authority(db).await.map_err(|e| e.to_string())?;
+    let projects = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
+    let found = db
+        .query_text(
+            "SELECT id FROM projects WHERE lower(key) = lower(?1)
              AND id IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR id = ?3) LIMIT 1",
-                params![project.as_str(), projects.as_str(), project_id],
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        if found.is_some() {
-            if authority.is_some() {
-                return Err("Ambiguous project key; supply projectId".into());
-            }
-            authority = Some(db);
-        }
-    }
-    let Some(db) = authority else {
+            params![project.as_str(), projects.as_str(), project_id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if found.is_none() {
         return Ok(None);
-    };
+    }
     let job = crate::jobs::queries::job_id_for_node_coordinate(
-        &db,
+        db,
         &project,
         number,
         exec_seq,
@@ -318,7 +266,7 @@ pub async fn resolve_navigation_passage(
     let Some(job) = job else {
         return Ok(None);
     };
-    crate::resources::navigation_passage_event_id(&db, &job, turn, event, task.is_some())
+    crate::resources::navigation_passage_event_id(db, &job, turn, event, task.is_some())
         .await
         .map(|id| id.map(|event_id| NavigationPassage { event_id }))
 }
@@ -329,54 +277,6 @@ mod tests {
     use crate::storage::SearchIndex;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn retained_private_outboxes_cannot_overwrite_or_delete_team_documents() {
-        let dbs = state().await;
-        seed(&dbs.local, true).await;
-        let team = team_db("authoritative-ingestion").await;
-        team.execute_script("UPDATE issues SET description = 'ownervocabulary' WHERE id = 'old';")
-            .await
-            .unwrap();
-        dbs.register_team_db_for_test("team-a".into(), team).await;
-        assert_eq!(
-            crate::search::search_content_across(&dbs, "ownervocabulary", None, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        dbs.local
-            .execute_script(
-                "UPDATE issues SET description = 'retainedcopyvocabulary' WHERE id = 'old';",
-            )
-            .await
-            .unwrap();
-        assert!(
-            crate::search::search_content_across(&dbs, "retainedcopyvocabulary", None, None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            crate::search::search_content_across(&dbs, "ownervocabulary", None, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        dbs.local
-            .execute_script("DELETE FROM issues WHERE id = 'old';")
-            .await
-            .unwrap();
-        assert_eq!(
-            crate::search::search_content_across(&dbs, "ownervocabulary", None, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
     async fn state() -> DbState {
         let local = Arc::new(crate::storage::migrated_test_db("navigation").await);
         let index =
@@ -384,49 +284,16 @@ mod tests {
         DbState::new(local, index)
     }
 
-    async fn team_db(name: &str) -> Arc<LocalDb> {
-        let db = LocalDb::open(
-            tempfile::tempdir()
-                .unwrap()
-                .keep()
-                .join(format!("{name}.db")),
-        )
-        .await
-        .unwrap();
-        crate::storage::MigrationRunner::new(crate::storage::TEAM_MIGRATIONS.to_vec())
-            .run(&db)
-            .await
-            .unwrap();
+    async fn seed(db: &LocalDb) {
         db.execute_script(
-            "INSERT INTO teams(id, name, created_at, updated_at) VALUES ('team-a', 'Team', 1, 1);
-             INSERT INTO projects(id, team_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('team-a~00000000-0000-4000-8000-000000000001', 'team-a', 'Project', 'alpha', '/tmp/nav', 1, 1);
-             INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-             VALUES ('old', 'team-a~00000000-0000-4000-8000-000000000001', 914, 'Ancient inference engine', 'closed', 1, 1),
-                    ('new', 'team-a~00000000-0000-4000-8000-000000000001', 915, 'Recent incidental result', 'active', 200, 200);
-             INSERT INTO threads(id, project_id, name, status, created_at, updated_at)
-             VALUES ('th', 'team-a~00000000-0000-4000-8000-000000000001', 'stable-name', 'closed', 1, 1);",
-        )
-        .await
-        .unwrap();
-        Arc::new(db)
-    }
-
-    async fn seed(db: &LocalDb, team: bool) {
-        let project = if team {
-            "team-a~00000000-0000-4000-8000-000000000001"
-        } else {
-            "p"
-        };
-        db.execute_script(format!(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('{project}', 'default', 'Project', 'alpha', '/tmp/nav', 1, 1);
+             VALUES ('p', 'default', 'Project', 'alpha', '/tmp/nav', 1, 1);
              INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-             VALUES ('old', '{project}', 914, 'Ancient inference engine', 'closed', 1, 1),
-                    ('new', '{project}', 915, 'Recent incidental result', 'active', 200, 200);
+             VALUES ('old', 'p', 914, 'Ancient inference engine', 'closed', 1, 1),
+                    ('new', 'p', 915, 'Recent incidental result', 'active', 200, 200);
              INSERT INTO threads(id, project_id, name, status, created_at, updated_at)
-             VALUES ('th', '{project}', 'stable-name', 'closed', 1, 1);"
-        ))
+             VALUES ('th', 'p', 'stable-name', 'closed', 1, 1);",
+        )
         .await
         .unwrap();
     }
@@ -434,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_finds_old_closed_titles_names_numbers_and_paths() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         for query in [
             "ancient",
             "inference eng",
@@ -490,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_does_not_match_scheme_and_retains_old_literal_and_stem_hits() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         dbs.local
             .execute_script(
                 "UPDATE issues SET title = 'Old sailing boats' WHERE id = 'old';
@@ -523,7 +390,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_exact_numbers_remain_distinct_across_projects() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         dbs.local
             .execute_script(
                 "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -547,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn index_authority_is_applied_before_top_docs_and_empty_means_empty() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         dbs.local.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('q', 'default', 'Other', 'other', '/tmp/other', 1, 1);
@@ -586,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn passage_resolves_exact_turn_and_run_event_and_refuses_unknown_authority() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         dbs.local.execute_script(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
              VALUES ('e', 'r', 'old', 'p', 'running', 1, 1);
@@ -670,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn workflow_child_root_tasks_resolve_turn_and_run_passages() {
         let dbs = state().await;
-        seed(&dbs.local, false).await;
+        seed(&dbs.local).await;
         dbs.local.execute_script(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
              VALUES ('e', 'r', 'old', 'p', 'running', 1, 1);

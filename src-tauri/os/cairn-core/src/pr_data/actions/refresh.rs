@@ -2414,36 +2414,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A team-prefixed job routes to its injected replica: the PR resolves from
-    /// the team DB even though the private DB is empty. Reading `orch.db.local`
-    /// (the pre-fix behavior) would miss the row and error.
-    #[tokio::test(flavor = "current_thread")]
-    async fn refresh_pr_for_job_routes_to_owning_team_replica() {
-        let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
-        let team = Arc::new(migrated_db().await);
-        orch.db.insert_team_db_for_test("teamx", team.clone()).await;
-        let job_id = "teamx~00000000-0000-4000-8000-000000000001";
-        seed_closed_local_mr(&team, job_id).await;
-
-        let cache = refresh_pr_for_job(&orch, job_id)
-            .await
-            .expect("the team-owned PR resolves from the injected replica");
-        assert_eq!(cache.state, PrState::Closed);
-        assert_eq!(cache.title.as_deref(), Some("Team PR"));
-    }
-
-    /// Fail-closed: a team-prefixed job whose replica is not open errors rather
-    /// than silently falling back to the private DB (the CAIRN-2170 split-brain
-    /// class).
-    #[tokio::test(flavor = "current_thread")]
-    async fn refresh_pr_for_job_fails_closed_without_open_replica() {
-        let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
-        let job_id = "teamx~00000000-0000-4000-8000-000000000001";
-        refresh_pr_for_job(&orch, job_id)
-            .await
-            .expect_err("a team id with no open replica must fail closed");
-    }
-
     /// A local-only open change: every read of it runs the branch-store probes
     /// (`store_branch_commit` twice, the publication probe, the local diff) with
     /// no GitHub involved, so it is the cleanest way to count what a repeat read

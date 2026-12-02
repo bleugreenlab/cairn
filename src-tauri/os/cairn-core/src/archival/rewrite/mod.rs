@@ -130,8 +130,6 @@ mod tests_classify;
 #[cfg(test)]
 mod tests_durability;
 #[cfg(test)]
-mod tests_offload;
-#[cfg(test)]
 mod tests_roundtrip;
 #[cfg(test)]
 mod tests_system_blob;
@@ -408,7 +406,6 @@ fn is_full(event: &Event) -> bool {
 
 struct Loaded {
     execution_id: String,
-    project_id: String,
     repository_id: String,
     /// An earlier archival already wrote this execution's pack.
     has_history: bool,
@@ -515,10 +512,10 @@ async fn load_metadata(
     db.read(move |conn| {
         let execution_id = execution_id.clone();
         Box::pin(async move {
-            let (project_id, repository_id) = {
+            let repository_id = {
                 let mut rows = conn
                     .query(
-                        "SELECT p.id, COALESCE(p.repository_id, p.id)
+                        "SELECT COALESCE(p.repository_id, p.id)
                          FROM jobs j JOIN projects p ON j.project_id = p.id
                          WHERE j.execution_id = ?1 LIMIT 1",
                         (execution_id.as_str(),),
@@ -527,7 +524,7 @@ async fn load_metadata(
                 let Some(row) = rows.next().await? else {
                     return Ok(None);
                 };
-                (row.text(0)?, row.text(1)?)
+                row.text(0)?
             };
 
             let has_history = conn
@@ -567,7 +564,6 @@ async fn load_metadata(
             Ok(Some((
                 Loaded {
                     execution_id,
-                    project_id,
                     repository_id,
                     has_history,
                     run_branches,
@@ -596,7 +592,6 @@ struct EventUpdate {
 #[derive(Clone)]
 struct ExecHistory {
     execution_id: String,
-    project_id: String,
     repository_id: String,
     base_sha: String,
     tip_sha: String,
@@ -715,7 +710,6 @@ fn classify(loaded: &Loaded, ranges: &[ArchiveRange]) -> Result<Classified, Stri
         let primary = primary_range(ranges);
         history = Some(ExecHistory {
             execution_id: loaded.execution_id.clone(),
-            project_id: loaded.project_id.clone(),
             repository_id: loaded.repository_id.clone(),
             base_sha: primary.base.clone(),
             tip_sha: primary.tip.clone(),

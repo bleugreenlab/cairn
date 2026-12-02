@@ -120,201 +120,6 @@ pub async fn enqueue_prepared_ordinary_launch(
         .ok_or_else(|| DbError::internal("atomically enqueued admission request disappeared"))
 }
 
-/// Runner-local journal of the exact Postgres lease generation attached to a
-/// team ordinary process. The row is recovery metadata, never local authority.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TeamOrdinaryAuthority {
-    pub request_id: String,
-    pub lease_owner: String,
-    pub lease_generation: i64,
-    pub lease_host_id: String,
-    pub pending_terminal_action: Option<String>,
-    pub pending_terminal_detail: Option<String>,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecoverableTeamOrdinaryLaunch {
-    pub workspace_id: String,
-    pub launch: PreparedOrdinaryLaunch,
-    pub authority: Option<TeamOrdinaryAuthority>,
-}
-
-pub async fn persist_team_ordinary_lease(
-    db: &LocalDb,
-    authority: TeamOrdinaryAuthority,
-) -> DbResult<()> {
-    if authority.lease_owner.is_empty() || authority.lease_host_id.is_empty() {
-        return Err(DbError::internal(
-            "team ordinary lease identity is incomplete",
-        ));
-    }
-    db.write(move |conn| {
-        let authority = authority.clone();
-        Box::pin(async move {
-            conn.execute(
-                "INSERT INTO team_ordinary_admission_authority(request_id,lease_owner,lease_generation,lease_host_id,pending_terminal_action,pending_terminal_detail,updated_at) VALUES(?1,?2,?3,?4,NULL,NULL,?5) ON CONFLICT(request_id) DO UPDATE SET lease_owner=excluded.lease_owner,lease_generation=excluded.lease_generation,lease_host_id=excluded.lease_host_id,pending_terminal_action=CASE WHEN excluded.lease_generation>team_ordinary_admission_authority.lease_generation THEN NULL ELSE team_ordinary_admission_authority.pending_terminal_action END,pending_terminal_detail=CASE WHEN excluded.lease_generation>team_ordinary_admission_authority.lease_generation THEN NULL ELSE team_ordinary_admission_authority.pending_terminal_detail END,updated_at=excluded.updated_at WHERE excluded.lease_generation >= team_ordinary_admission_authority.lease_generation",
-                params![authority.request_id.clone(), authority.lease_owner, authority.lease_generation, authority.lease_host_id, authority.updated_at],
-            ).await?;
-            // The mirror's phase is this runner's local launch fact, not
-            // authority: leased here, not yet registered. Set in the same write
-            // as the journal so reaper cover never lapses between them.
-            let leased = conn.execute(
-                "UPDATE runtime_admission_requests SET state='leased',updated_at=?2 WHERE request_id=?1 AND state='queued'",
-                params![authority.request_id, authority.updated_at],
-            ).await?;
-            // The authority granted this without a local memory check, but the
-            // mirror is now a spawn in flight that a private lane's lease must
-            // count, so it conflicts with one leasing at the same moment.
-            if leased > 0 {
-                guard_host_spawn(conn).await?;
-            }
-            Ok(())
-        })
-    })
-    .await?;
-    db.provider_admission_changed();
-    Ok(())
-}
-
-/// Record a team mirror's local launch phase as `starting` or `active`. Not
-/// fenced: the mirror has no local lease owner, and Postgres stays the only
-/// authority. The phase is a correctness input to the reaper, so this reports
-/// whether it now holds: re-recording the same phase, or a recovered relaunch
-/// moving an old `active` mirror back to `starting`, succeeds; a mirror that is
-/// missing or already terminal is a rejection (`false`), and a failed write is
-/// an error. Neither may be read as success.
-pub async fn advance_team_mirror_phase(
-    db: &LocalDb,
-    request_id: &str,
-    to: &str,
-    now: i64,
-) -> DbResult<bool> {
-    if !matches!(to, "starting" | "active") {
-        return Err(DbError::internal("invalid team mirror launch phase"));
-    }
-    let changed = db
-        .execute(
-            "UPDATE runtime_admission_requests SET state=?2,updated_at=?3 WHERE request_id=?1 AND workspace_key LIKE 'team:%' AND state IN ('queued','leased','starting','active')",
-            params![request_id.to_string(), to.to_string(), now],
-        )
-        .await?;
-    if changed > 0 {
-        db.provider_admission_changed();
-    }
-    Ok(changed == 1)
-}
-
-/// Retire the mirror of a team request Postgres has already let go of, from any
-/// phase before its process registered.
-pub async fn retire_team_mirror(
-    db: &LocalDb,
-    request_id: &str,
-    detail: &str,
-    now: i64,
-) -> DbResult<bool> {
-    let changed = db
-        .execute(
-            "UPDATE runtime_admission_requests SET state='cancelled',failure_detail=?2,updated_at=?3 WHERE request_id=?1 AND workspace_key LIKE 'team:%' AND state IN ('queued','leased','starting')",
-            params![request_id.to_string(), detail.to_string(), now],
-        )
-        .await?;
-    if changed > 0 {
-        db.provider_admission_changed();
-    }
-    Ok(changed == 1)
-}
-
-pub async fn queue_team_ordinary_terminal(
-    db: &LocalDb,
-    request_id: &str,
-    generation: i64,
-    action: &str,
-    detail: Option<&str>,
-    now: i64,
-) -> DbResult<bool> {
-    if !matches!(action, "released" | "cancelled" | "failed") {
-        return Err(DbError::internal("invalid team ordinary terminal action"));
-    }
-    let changed = db.execute(
-        "UPDATE team_ordinary_admission_authority SET pending_terminal_action=?3,pending_terminal_detail=?4,updated_at=?5 WHERE request_id=?1 AND lease_generation=?2",
-        params![request_id.to_string(), generation, action.to_string(), detail.map(str::to_string), now],
-    ).await?;
-    if changed > 0 {
-        db.provider_admission_changed();
-    }
-    Ok(changed == 1)
-}
-
-pub async fn clear_team_ordinary_terminal(
-    db: &LocalDb,
-    request_id: &str,
-    generation: i64,
-) -> DbResult<bool> {
-    let request_id = request_id.to_string();
-    let changed = db.write(move |conn| {
-        let request_id = request_id.clone();
-        Box::pin(async move {
-            let mut rows = conn.query(
-                "SELECT pending_terminal_action FROM team_ordinary_admission_authority WHERE request_id=?1 AND lease_generation=?2",
-                params![request_id.clone(), generation],
-            ).await?;
-            let Some(row) = rows.next().await? else { return Ok(false) };
-            let action = row.text(0)?;
-            conn.execute(
-                "UPDATE runtime_admission_requests SET state=?2,updated_at=strftime('%s','now') WHERE request_id=?1",
-                params![request_id.clone(), action],
-            ).await?;
-            conn.execute(
-                "DELETE FROM team_ordinary_admission_authority WHERE request_id=?1 AND lease_generation=?2",
-                params![request_id, generation],
-            ).await?;
-            Ok(true)
-        })
-    }).await?;
-    if changed {
-        db.provider_admission_changed();
-    }
-    Ok(changed)
-}
-
-pub async fn list_pending_team_ordinary_terminals(
-    db: &LocalDb,
-) -> DbResult<Vec<TeamOrdinaryAuthority>> {
-    db.query_all(
-        "SELECT request_id,lease_owner,lease_generation,lease_host_id,pending_terminal_action,pending_terminal_detail,updated_at FROM team_ordinary_admission_authority WHERE pending_terminal_action IS NOT NULL ORDER BY updated_at,request_id",
-        (),
-        |row| Ok(TeamOrdinaryAuthority { request_id: row.text(0)?, lease_owner: row.text(1)?, lease_generation: row.i64(2)?, lease_host_id: row.text(3)?, pending_terminal_action: row.opt_text(4)?, pending_terminal_detail: row.opt_text(5)?, updated_at: row.i64(6)? }),
-    ).await
-}
-
-pub async fn list_recoverable_team_ordinary_launches(
-    db: &LocalDb,
-) -> DbResult<Vec<RecoverableTeamOrdinaryLaunch>> {
-    let ids = db.query_all(
-        "SELECT p.request_id,r.workspace_key FROM prepared_ordinary_launches p JOIN runtime_admission_requests r ON r.request_id=p.request_id WHERE r.workspace_key LIKE 'team:%' AND r.state IN ('queued','leased','starting','active') ORDER BY r.enqueue_seq",
-        (),
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    ).await?;
-    let mut result = Vec::with_capacity(ids.len());
-    for (request_id, workspace_key) in ids {
-        let Some(launch) = get_prepared_ordinary_launch(db, &request_id).await? else {
-            continue;
-        };
-        let authority = db.query_opt(
-            "SELECT request_id,lease_owner,lease_generation,lease_host_id,pending_terminal_action,pending_terminal_detail,updated_at FROM team_ordinary_admission_authority WHERE request_id=?1",
-            (request_id,),
-            |row| Ok(TeamOrdinaryAuthority { request_id: row.text(0)?, lease_owner: row.text(1)?, lease_generation: row.i64(2)?, lease_host_id: row.text(3)?, pending_terminal_action: row.opt_text(4)?, pending_terminal_detail: row.opt_text(5)?, updated_at: row.i64(6)? }),
-        ).await?;
-        result.push(RecoverableTeamOrdinaryLaunch {
-            workspace_id: workspace_key.trim_start_matches("team:").to_string(),
-            launch,
-            authority,
-        });
-    }
-    Ok(result)
-}
-
 /// Provider conversation reference needed to reconstruct an ordinary backend start.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1502,13 +1307,7 @@ impl LaneBudget {
     }
 }
 
-/// A team mirror's state is this runner's local launch phase: journaling the
-/// lease moves it to `leased` in the same write, and start advances it through
-/// `starting` to `active` at registration, so team and private rows read alike.
-/// A team mirror still `queued` with a journaled lease was leased by a build
-/// that kept no local phase; whether its process registered is unknown, so it
-/// is treated like `active` and gets no cover.
-const AWAITING_LAUNCH: &str = "(r.state IN ('leased','starting') OR (r.state='queued' AND NOT EXISTS (SELECT 1 FROM team_ordinary_admission_authority a WHERE a.request_id=r.request_id)))";
+const AWAITING_LAUNCH: &str = "r.state IN ('queued','leased','starting')";
 
 /// The workspace key of the ephemeral-call admission ledger. Call rows are
 /// runner-local and carry their launch identity as `call:{run_id}`.
@@ -1754,12 +1553,10 @@ pub struct QueuedOrdinaryLaunch {
     pub turn_id: String,
 }
 
-/// Queued launches not yet leased: private rows in `queued`, and team mirrors
-/// with no journaled lease. A journaled team lease belongs to its generation-
-/// fenced terminal path, never to a queued cancellation.
+/// Queued launches not yet leased.
 pub async fn list_queued_ordinary_launches(db: &LocalDb) -> DbResult<Vec<QueuedOrdinaryLaunch>> {
     db.query_all(
-        "SELECT r.request_id,r.workspace_key,p.run_id,p.turn_id FROM runtime_admission_requests r JOIN prepared_ordinary_launches p ON p.request_id=r.request_id WHERE r.state='queued' AND NOT EXISTS (SELECT 1 FROM team_ordinary_admission_authority a WHERE a.request_id=r.request_id) ORDER BY r.enqueue_seq",
+        "SELECT r.request_id,r.workspace_key,p.run_id,p.turn_id FROM runtime_admission_requests r JOIN prepared_ordinary_launches p ON p.request_id=r.request_id WHERE r.state='queued' ORDER BY r.enqueue_seq",
         (),
         |row| {
             Ok(QueuedOrdinaryLaunch {
@@ -1881,54 +1678,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     )
     .await
     .unwrap());
-
-    persist_team_ordinary_lease(
-        &db,
-        TeamOrdinaryAuthority {
-            request_id: launch.request_id.clone(),
-            lease_owner: "runner-1".into(),
-            lease_generation: 7,
-            lease_host_id: "host-1".into(),
-            pending_terminal_action: None,
-            pending_terminal_detail: None,
-            updated_at: 3,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        !queue_team_ordinary_terminal(&db, &launch.request_id, 6, "released", None, 4,)
-            .await
-            .unwrap()
-    );
-    assert!(queue_team_ordinary_terminal(
-        &db,
-        &launch.request_id,
-        7,
-        "released",
-        Some("process exited"),
-        5,
-    )
-    .await
-    .unwrap());
-    let pending = list_pending_team_ordinary_terminals(&db).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].lease_owner, "runner-1");
-    assert_eq!(pending[0].lease_host_id, "host-1");
-    assert_eq!(pending[0].lease_generation, 7);
-    assert_eq!(
-        pending[0].pending_terminal_action.as_deref(),
-        Some("released")
-    );
-    assert!(!clear_team_ordinary_terminal(&db, &launch.request_id, 6)
-        .await
-        .unwrap());
-    assert!(clear_team_ordinary_terminal(&db, &launch.request_id, 7)
-        .await
-        .unwrap());
-    assert!(!clear_team_ordinary_terminal(&db, &launch.request_id, 7)
-        .await
-        .unwrap());
 
     let mut replacement = launch.clone();
     replacement.model = "different-model".into();
@@ -2972,74 +2721,6 @@ mod tests {
     }
 
     /// A team mirror stays `queued` locally after this runner leases and
-    /// launches it. Only a mirror with no journaled lease is awaiting launch.
-    #[tokio::test]
-    async fn a_leased_team_mirror_is_neither_a_launch_claim_nor_a_queued_launch() {
-        let db = crate::storage::migrated_test_db("admission-team-mirror-phase.db").await;
-        for run in ["run-waiting", "run-launched"] {
-            db.execute_script(format!(
-                "INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_generation,created_at,updated_at)
-                   VALUES('req-{run}','team:t','lane','ordinary:{run}','{{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}}',0,{seq},'queued',0,1,1);
-                 INSERT INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,runtime_capability_json,created_at)
-                   VALUES('req-{run}','j','{run}','s','t-{run}','x','p','resume','{{}}','','null','{{}}',1);",
-                seq = if run == "run-waiting" { 1 } else { 2 },
-            ))
-            .await
-            .unwrap();
-        }
-        persist_team_ordinary_lease(
-            &db,
-            TeamOrdinaryAuthority {
-                request_id: "req-run-launched".into(),
-                lease_owner: "runner".into(),
-                lease_generation: 1,
-                lease_host_id: "host".into(),
-                pending_terminal_action: None,
-                pending_terminal_detail: None,
-                updated_at: 1,
-            },
-        )
-        .await
-        .unwrap();
-
-        // Leased and journaled, not yet registered: still a launch in flight,
-        // but no longer a queued launch a cancellation may withdraw.
-        assert_eq!(
-            state_of(&db, "req-run-launched").await,
-            "leased",
-            "journaling the lease moves the mirror's phase in the same write"
-        );
-        assert_eq!(
-            pending_launch_run_ids(&db).await.unwrap(),
-            HashSet::from(["run-waiting".to_string(), "run-launched".to_string()])
-        );
-        assert!(
-            advance_team_mirror_phase(&db, "req-run-launched", "starting", 2)
-                .await
-                .unwrap()
-        );
-        assert!(
-            advance_team_mirror_phase(&db, "req-run-launched", "active", 3)
-                .await
-                .unwrap()
-        );
-        // Registered: a missing process is now real staleness.
-        assert_eq!(
-            pending_launch_run_ids(&db).await.unwrap(),
-            HashSet::from(["run-waiting".to_string()])
-        );
-        assert!(!retire_team_mirror(&db, "req-run-launched", "settled", 4)
-            .await
-            .unwrap());
-        let queued: Vec<_> = list_queued_ordinary_launches(&db)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|launch| launch.run_id)
-            .collect();
-        assert_eq!(queued, vec!["run-waiting".to_string()]);
-    }
-
     #[tokio::test]
     async fn memory_envelope_admits_while_headroom_holds_and_blocks_past_it() {
         let db = crate::storage::migrated_test_db("admission-memory-envelope.db").await;

@@ -149,12 +149,6 @@ async fn to_legacy_inline(db: &LocalDb) {
     )
     .await
     .unwrap();
-    db.execute_script(
-        "DELETE FROM pack_catalog_references WHERE owner_id = 'exec';
-         DELETE FROM pack_catalog;",
-    )
-    .await
-    .unwrap();
     drop_store_object(db, &hash);
 
     let mut hashes: Vec<String> = load_events(db)
@@ -220,7 +214,6 @@ async fn offload_moves_inline_packs_and_blobs_and_every_event_reads_the_same() {
     assert_eq!(report.packs_moved, 1, "{report}");
     assert_eq!(report.remaining_packs, Some(0), "{report}");
     assert_eq!(report.blobs_moved as i64, legacy_blobs, "{report}");
-    assert_eq!(report.packs_uncatalogued, 0, "{report}");
     assert!(report.drained(), "{report}");
 
     assert_eq!(inline_pack_rows(&db).await, 0);
@@ -230,17 +223,7 @@ async fn offload_moves_inline_packs_and_blobs_and_every_event_reads_the_same() {
         legacy_blobs + 1,
         "segments and the pack"
     );
-    let hash = pack_hash(&db).await.expect("repointed at the stored pack");
-    let catalogued = db
-        .query_one(
-            "SELECT COUNT(*) FROM pack_catalog_references
-             WHERE owner_kind = 'execution_history' AND owner_id = 'exec' AND content_hash = ?1",
-            (hash,),
-            |row| row.i64(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(catalogued, 1);
+    let _hash = pack_hash(&db).await.expect("repointed at the stored pack");
     assert_eq!(
         snapshot(&db).await,
         expected,

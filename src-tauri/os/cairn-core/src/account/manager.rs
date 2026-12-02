@@ -99,7 +99,6 @@ impl AccountManager {
         };
 
         upsert_account(&self.db, db_account).await?;
-        self.db.set_team_sync_authorized(true).await;
 
         let connection = AccountConnection {
             user_id: claims.sub,
@@ -162,12 +161,7 @@ impl AccountManager {
         // Clear org token cache
         self.org_token_cache.lock().await.clear();
 
-        self.db.set_team_sync_authorized(false).await;
-        if let Err(error) = delete_account(&self.db).await {
-            // The account is still connected, so roll back the runtime gate.
-            self.db.set_team_sync_authorized(true).await;
-            return Err(error);
-        }
+        delete_account(&self.db).await?;
 
         let _ = self.emitter.emit(
             "db-change",
@@ -387,7 +381,6 @@ async fn refresh_loop(
                         "Account refresh: {} consecutive 401s, clearing account and disconnecting",
                         consecutive_401s
                     );
-                    db.set_team_sync_authorized(false).await;
                     if let Err(e) = delete_account(&db).await {
                         log::error!("Account refresh: failed to clear account row: {}", e);
                     }
@@ -541,10 +534,6 @@ async fn update_org_memberships(db: &DbState, memberships_json: &str) -> Result<
         })
         .await
         .map_err(|error| account_db_error("Failed to update org memberships", error))?;
-    // Memberships changed, so a team the operator has just left may still have
-    // a live sync token. Revoking here is what makes leaving a team take effect
-    // on this machine rather than at the token's own expiry.
-    crate::security::broker::account::revoke_all_sync_tokens();
     Ok(())
 }
 
@@ -586,10 +575,6 @@ async fn upsert_account(db: &DbState, account: DbAccount) -> Result<(), String> 
         })
         .await
         .map_err(|error| account_db_error("Failed to upsert account", error))?;
-    // The row is replaced wholesale, so this may be a different user on the
-    // same machine. Tokens derived from the previous account must not carry
-    // over.
-    crate::security::broker::account::revoke_all_sync_tokens();
     Ok(())
 }
 
@@ -603,10 +588,6 @@ async fn delete_account(db: &DbState) -> Result<(), String> {
         })
         .await
         .map_err(|error| account_db_error("Failed to delete account", error))?;
-    // Deleting the row stops the device credential being read again, but sync
-    // tokens already derived from it are held in the lease book and would keep
-    // working until they expired on their own.
-    crate::security::broker::account::revoke_all_sync_tokens();
     Ok(())
 }
 

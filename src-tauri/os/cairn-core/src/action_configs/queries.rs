@@ -151,12 +151,9 @@ pub async fn copy_action_config(
         .ok_or_else(|| format!("Action config not found: {source_id}"))?;
 
     let now = chrono::Utc::now().timestamp();
-    // A project-scoped copy inherits the target project's route scope so the new
-    // id routes to the same database it is written to (CAIRN-2573); a workspace
-    // copy stays bare/local.
     let id = match target_project_id {
         Some(pid) => cairn_common::ids::mint_child(pid),
-        None => cairn_common::ids::mint_local().into_string(),
+        None => cairn_common::ids::mint_local(),
     };
     let (workspace_id, project_id) = match target_project_id {
         Some(pid) => (None, Some(pid.to_string())),
@@ -240,12 +237,9 @@ pub async fn create_action_config(
     }
 
     let now = chrono::Utc::now().timestamp();
-    // A project-scoped action inherits the project's route scope so its id routes
-    // to the database it is written to (CAIRN-2573); a workspace action stays
-    // bare/local.
     let id = match input.project_id.as_deref() {
         Some(pid) => cairn_common::ids::mint_child(pid),
-        None => cairn_common::ids::mint_local().into_string(),
+        None => cairn_common::ids::mint_local(),
     };
     let input_schema = if input.input_schema.is_some() {
         input.input_schema.clone()
@@ -431,7 +425,7 @@ pub async fn delete_action_config(db: &LocalDb, id: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::models::CreateActionConfig;
-    use crate::storage::{LocalDb, MigrationRunner};
+    use crate::storage::LocalDb;
 
     async fn db() -> LocalDb {
         let db =
@@ -579,164 +573,5 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn create_mints_project_scoped_id_inheriting_project_scope() {
-        use cairn_common::ids::{parse_route_scope, RouteScope};
-        // A team project id (team-prefixed) must yield a team-prefixed action id,
-        // so the id-keyed routing sends follow-up reads/writes to the same DB.
-        let db = db().await;
-        let team_project = "teamABC123~00000000-0000-4000-8000-000000000001";
-        seed_project(&db, team_project).await;
-
-        let action = create_action_config(&db, input("deploy", "echo", Some(team_project)))
-            .await
-            .unwrap();
-        assert_eq!(
-            parse_route_scope(&action.id),
-            Ok(RouteScope::Team("teamABC123".to_string()))
-        );
-
-        // A workspace action stays bare/local.
-        let ws = create_action_config(&db, input("build", "echo", None))
-            .await
-            .unwrap();
-        assert_eq!(parse_route_scope(&ws.id), Ok(RouteScope::Local));
-    }
-
-    /// A TEAM_MIGRATIONS replica seeded with a `teams` root and one project row.
-    /// The team schema re-roots `projects.workspace_id` to `team_id`, so a team
-    /// project row is seeded differently from the private `seed_project` helper.
-    async fn team_db_with_project(project_id: &str, is_workspace: i64) -> LocalDb {
-        use crate::storage::TEAM_MIGRATIONS;
-        let tdb = LocalDb::open(tempfile::tempdir().unwrap().keep().join("team-actions.db"))
-            .await
-            .unwrap();
-        MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-            .run(&tdb)
-            .await
-            .unwrap();
-        tdb.execute(
-            "INSERT INTO teams(id, name, created_at, updated_at) VALUES ('team1', 'T', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        let project_id = project_id.to_string();
-        tdb.write(|conn| {
-            let project_id = project_id.clone();
-            Box::pin(async move {
-                conn.execute(
-                    "INSERT INTO projects(id, team_id, name, key, repo_path, created_at, updated_at, is_workspace)
-                     VALUES (?1, 'team1', ?1, ?1, '', 1, 1, ?2)",
-                    (project_id.as_str(), is_workspace),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-        tdb
-    }
-
-    /// Regression (CAIRN-2597): the whole action-config query layer names
-    /// `workspace_id` in every statement, but the team `action_configs` schema
-    /// had DROPPED that column — so CAIRN-2573's routing of action CRUD to a team
-    /// replica errored `no column named workspace_id` for BOTH a team project and
-    /// the team workspace. With the column restored to the team head schema, a
-    /// full create→list→get→update→delete cycle succeeds against the replica.
-    #[tokio::test]
-    async fn action_crud_against_team_replica_team_workspace_scope() {
-        use cairn_common::ids::{parse_route_scope, RouteScope};
-        // The team WORKSPACE project (is_workspace = 1) is the storage anchor for
-        // a team-workspace-scoped action.
-        let ws = "team1~00000000-0000-4000-8000-0000000000ff";
-        let tdb = team_db_with_project(ws, 1).await;
-
-        let created = create_action_config(&tdb, input("deploy", "echo ws", Some(ws)))
-            .await
-            .expect("create team-workspace action into replica");
-        // The id inherits the team prefix, so id-keyed routing sends follow-ups
-        // to the same replica; workspace_id stays NULL (project-anchored).
-        assert_eq!(
-            parse_route_scope(&created.id),
-            Ok(RouteScope::Team("team1".to_string()))
-        );
-        assert_eq!(created.workspace_id, None);
-        assert_eq!(created.project_id.as_deref(), Some(ws));
-
-        let listed = list_action_configs(&tdb, None, Some(ws), false)
-            .await
-            .expect("list team-workspace actions from replica");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, created.id);
-
-        let fetched = get_action_config(&tdb, &created.id)
-            .await
-            .expect("get from replica")
-            .expect("present");
-        assert_eq!(fetched.name, "deploy");
-
-        let updated = update_action_config(
-            &tdb,
-            &created.id,
-            UpdateActionConfig {
-                name: Some("deploy2".to_string()),
-                description: None,
-                command_template: None,
-                input_schema: None,
-                output_schema: None,
-            },
-        )
-        .await
-        .expect("update on replica");
-        assert_eq!(updated.name, "deploy2");
-
-        delete_action_config(&tdb, &created.id)
-            .await
-            .expect("delete on replica");
-        assert!(get_action_config(&tdb, &created.id)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    /// A copy into the team workspace lands in the replica too (the copy INSERT
-    /// also names workspace_id).
-    #[tokio::test]
-    async fn copy_action_into_team_workspace_replica() {
-        let ws = "team1~00000000-0000-4000-8000-0000000000ff";
-        let tdb = team_db_with_project(ws, 1).await;
-        // Source lives in a private DB; copy reads source, writes target replica.
-        let src_db = db().await;
-        let source = create_action_config(&src_db, input("deploy", "echo ws", None))
-            .await
-            .unwrap();
-        let copied = copy_action_config(&src_db, &tdb, &source.id, "deploy", Some(ws))
-            .await
-            .expect("copy into team workspace replica");
-        assert_eq!(copied.project_id.as_deref(), Some(ws));
-        assert!(get_action_config(&tdb, &copied.id).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn copy_into_team_project_mints_prefixed_id() {
-        use cairn_common::ids::{parse_route_scope, RouteScope};
-        let db = db().await;
-        let team_project = "teamABC123~00000000-0000-4000-8000-000000000001";
-        seed_project(&db, team_project).await;
-        let ws = create_action_config(&db, input("deploy", "echo ws", None))
-            .await
-            .unwrap();
-
-        let copied = copy_action_config(&db, &db, &ws.id, "deploy", Some(team_project))
-            .await
-            .unwrap();
-        assert_eq!(
-            parse_route_scope(&copied.id),
-            Ok(RouteScope::Team("teamABC123".to_string()))
-        );
     }
 }

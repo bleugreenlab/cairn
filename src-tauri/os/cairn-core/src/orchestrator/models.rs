@@ -200,22 +200,10 @@ pub(crate) fn resolve_managed_cli(
             }
             error.to_string()
         })?;
-    if waited.get() {
-        if !still_wanted() {
-            return Err(format!(
-                "run {run_id} was stopped while its {cli:?} CLI installed; nothing was launched"
-            ));
-        }
-        // The wait may have outlived the team lease while the authority was
-        // unreachable; the local claim cannot tell.
-        crate::execution::jobs::confirm_team_lease_blocking(orch, run_id)?;
-        // The confirmation is a network round trip; a stop during it still
-        // wins.
-        if !still_wanted() {
-            return Err(format!(
-                "run {run_id} was stopped while its admission lease was confirmed; nothing was launched"
-            ));
-        }
+    if waited.get() && !still_wanted() {
+        return Err(format!(
+            "run {run_id} was stopped while its {cli:?} CLI installed; nothing was launched"
+        ));
     }
     Ok(resolved)
 }

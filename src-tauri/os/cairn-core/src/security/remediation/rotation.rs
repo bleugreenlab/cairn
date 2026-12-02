@@ -138,24 +138,11 @@ pub fn rotation_hook(secret_id: &SecretId, category: Option<SecretCategory>) -> 
             revocation_suffices: false,
         };
     }
-    if id.starts_with("team-sync:") {
-        return RotationHook {
-            provider: "cairn-cloud",
-            configured_at: "Settings \u{2192} Account",
-            guidance:
-                "A team sync token is minted against this device's account credential. Signing \
-                 the device out and back in mints a new one; if the device credential itself \
-                 was disclosed, rotate that instead.",
-            revocation_suffices: true,
-        };
-    }
     if id == "account-device" {
         return RotationHook {
             provider: "cairn-cloud",
             configured_at: "Settings \u{2192} Account",
-            guidance:
-                "Sign this device out of the Cairn account and sign back in. Every team sync \
-                 token minted from the disclosed credential is revoked with it.",
+            guidance: "Sign this device out of the Cairn account and sign back in.",
             revocation_suffices: false,
         };
     }
@@ -255,9 +242,6 @@ mod tests {
                 account_id: "acct".to_string(),
             },
             CredentialSource::AccountDevice,
-            CredentialSource::TeamSync {
-                team_id: "team".to_string(),
-            },
             CredentialSource::RunMcpBearer {
                 run_id: "run".to_string(),
                 node_uri: "cairn://p/CAIRN/1/1/builder".to_string(),
@@ -281,7 +265,6 @@ mod tests {
                 | CredentialSource::GitHubInstallation { .. }
                 | CredentialSource::ModelBackend { .. }
                 | CredentialSource::AccountDevice
-                | CredentialSource::TeamSync { .. }
                 | CredentialSource::RunMcpBearer { .. }
                 | CredentialSource::CodexPoolMcpBearer { .. } => {}
             }

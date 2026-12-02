@@ -240,13 +240,6 @@ async fn resolve_project(
         .ok_or_else(|| format!("Project '{project_key}' not found"))
 }
 
-/// The optional team id a `cairn://projects` create routes to, parsed from the
-/// payload (`teamId`/`team_id`). `None` lands the project's row in the private
-/// database (a local project); `Some(team)` routes it to that team's replica.
-fn project_create_team_id(payload: &Value) -> Option<String> {
-    opt_trimmed(payload, &["teamId", "team_id"])
-}
-
 /// A create's explicit default must agree with the repository's declared one:
 /// the config's `defaultBranch` is the effective default, and the row mirrors it
 /// from creation. Refused before the route, the row, or any file is written.
@@ -284,9 +277,6 @@ pub(super) async fn apply_projects_create(
     let name = req_str(payload, &["name"], "name")?;
     let repo_path = req_str(payload, &["repoPath", "repo_path"], "repoPath")?;
     let default_branch = opt_trimmed(payload, &["defaultBranch", "default_branch"]);
-    // Route to a team's shared database when the payload carries a team id;
-    // absent, the row lands in the private database exactly as before.
-    let team_id = project_create_team_id(payload);
     if let Some(requested) = default_branch.as_deref() {
         refuse_default_contradicting_config(Path::new(&repo_path), requested)?;
     }
@@ -300,10 +290,9 @@ pub(super) async fn apply_projects_create(
         name,
         key: key.clone(),
         repo_path,
-        team_id,
     };
-    let (project, target_db) = crud::create_routed(
-        &orch.db,
+    let project = crud::create(
+        &orch.db.local,
         &RealClock,
         input,
         None,
@@ -318,7 +307,7 @@ pub(super) async fn apply_projects_create(
     // The project was created by this call, so no job can reference its
     // default yet and no installer can be reading it.
     if let Some(branch) = default_branch {
-        crud::seed_default_branch_db(&target_db, &project.id, &branch)
+        crud::seed_default_branch_db(&orch.db.local, &project.id, &branch)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -1181,21 +1170,5 @@ mod tests {
         assert!(!project_patch_has_remote(Some(&json!({"hidden": true}))));
         assert!(!project_patch_has_remote(Some(&json!({"remoteUrl": "  "}))));
         assert!(!project_patch_has_remote(None));
-    }
-
-    #[test]
-    fn create_parses_optional_team_id_from_either_case() {
-        // camelCase and snake_case both resolve, trimmed.
-        assert_eq!(
-            project_create_team_id(&json!({"key": "DEMO", "teamId": "team-1"})).as_deref(),
-            Some("team-1")
-        );
-        assert_eq!(
-            project_create_team_id(&json!({"team_id": "  team-2  "})).as_deref(),
-            Some("team-2")
-        );
-        // Absent or blank -> a local project (private database).
-        assert_eq!(project_create_team_id(&json!({"key": "DEMO"})), None);
-        assert_eq!(project_create_team_id(&json!({"teamId": "   "})), None);
     }
 }

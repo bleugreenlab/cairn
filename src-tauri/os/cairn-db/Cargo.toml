@@ -26,10 +26,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "m
 # Full-text search index. Descends here from cairn-core so its ~22s compile edge
 # moves out of the core hot path (the whole point of the extraction).
 tantivy = "0.26.1"
-# Embedded Turso — the local DB engine and authoritative source pin (URL and rev).
-# scripts/ensure-tursodb.ts and scripts/build-sync-supervisor.ts read both from
-# this line, so tursodb and the sync-supervisor image build the same source
-# (CAIRN-2147 ABI invariant); keep it on one line.
+# Embedded Turso — the local DB engine.
 #
 # This is a fork pin carrying one patch: upstream 7b7f1595 plus a commit that
 # indexes MVCC root bindings by root page, so opening a cursor no longer scans
@@ -42,11 +39,7 @@ tantivy = "0.26.1"
 # root-map mutations until pager commit, clear pending reads on teardown;
 # CAIRN-3838) and the Rust binding's `Connection::set_query_timeout` and
 # `Connection::interrupt`, which LocalDb's pooled-read bound needs.
-turso = { git = "https://github.com/bleugreen/turso", rev = "7f6b07736b51cf566729e9a79584922c5f53c67f", default-features = false, features = ["sync"] }
-# Direct rustls handle so `LocalDb::ensure_crypto_provider` can install a
-# process-wide default `CryptoProvider` before turso's sync TLS client is built.
-# See the doc comment on `ensure_crypto_provider` in storage/local_db.rs.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+turso = { git = "https://github.com/bleugreen/turso", rev = "7f6b07736b51cf566729e9a79584922c5f53c67f", default-features = false }
 # Scratch dirs for `migrated_test_db` and the content store. A NORMAL dep (not
 # dev-only) because the `test-utils`-gated `migrated_test_db` helper is compiled
 # into cross-crate test-utils builds where dev-deps are absent (mirrors cairn-codec).

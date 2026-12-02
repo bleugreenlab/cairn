@@ -400,15 +400,12 @@ pub async fn run_pack_pass_at(
     let cutoff = now.saturating_sub(policy.window_secs);
     let lock = pass_lock(db);
     let _serialized = lock.lock().await;
-    match (db.team_content_store(), db.content_store().cloned()) {
-        (Some(_), _) => {
-            report.stopped = Some("a team replica has no history tier".into());
-        }
-        (None, None) => {
+    match db.content_store().cloned() {
+        None => {
             report.stopped = Some("this database has no archive store".into());
             report.halted = true;
         }
-        (None, Some(store)) => {
+        Some(store) => {
             report.bytes_per_row = bytes_per_row(db, policy).await;
             if let Err(stop) = walk(
                 db,

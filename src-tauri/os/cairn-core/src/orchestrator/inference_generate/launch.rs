@@ -50,22 +50,6 @@ pub const LAUNCH_FAILED: &str = "launchFailed";
 /// The mode of a generation run by an ordinary issue's agent.
 pub const AGENT_MODE: &str = "agent";
 
-/// Why a team project cannot generate yet. Until cairn/6489 lands, the
-/// operator's answers to a team project's questions are refused by a missing
-/// ledger table and stay pending, so the generation could never be approved.
-fn team_refusal(project_id: &str) -> Option<String> {
-    match cairn_common::ids::parse_route_scope(project_id) {
-        Ok(cairn_common::ids::RouteScope::Local) => None,
-        Ok(cairn_common::ids::RouteScope::Team(_)) => Some(
-            "a team project cannot generate a profile yet: the operator's answers to its \
-             questions stay pending until cairn://p/cairn/6489 gives team projects their answer \
-             ledger. Open a local project in Settings and generate there."
-                .to_string(),
-        ),
-        Err(error) => Some(format!("project {project_id} has no valid scope: {error}")),
-    }
-}
-
 /// The one agent node a generation's snapshot runs, or why the topology is
 /// not one Cairn can bind: anything that would run a second agent, open a pull
 /// request, act on its own or carry an output contract is refused, whichever
@@ -362,9 +346,6 @@ pub async fn launch(
     replacement: Option<&str>,
     run: Option<i64>,
 ) -> Result<LaunchedGeneration, String> {
-    if let Some(refusal) = team_refusal(project_id) {
-        return Err(refusal);
-    }
     let target = match replacement {
         Some(profile) => Some(super::replacement::capture(&orch.db.local, model, profile).await?),
         None => None,
@@ -388,8 +369,10 @@ pub async fn launch(
     let owning = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let project_key = crate::execution::ownership::project_key(&owning, project_id)
+    let project_key = crate::projects::crud::get_db(&owning, project_id)
         .await
+        .map_err(|error| error.to_string())?
+        .map(|project| project.key)
         .ok_or_else(|| format!("project {project_id} not found"))?;
     let id = uuid::Uuid::new_v4().to_string();
     let pool_key = detected.key.0.clone();
@@ -1201,14 +1184,6 @@ mod tests {
         assert!(sole_agent(&completing)
             .unwrap_err()
             .contains("control edge leaves it"));
-    }
-
-    #[test]
-    fn a_team_project_is_refused_before_anything_is_filed() {
-        assert_eq!(team_refusal("proj-1"), None);
-        let team = format!("acme~{}", uuid::Uuid::new_v4());
-        let refusal = team_refusal(&team).expect("a team project is refused");
-        assert!(refusal.contains("cairn://p/cairn/6489"), "{refusal}");
     }
 
     /// One test per backend that can serve an agent session: Claude's launch

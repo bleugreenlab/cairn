@@ -33,26 +33,6 @@ pub async fn append_issue_comment(
     .await
 }
 
-pub(crate) async fn append_issue_comment_for_remote_intent(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    project_key: &str,
-    issue_number: i32,
-    content: &str,
-    intent_id: &str,
-) -> Result<String, String> {
-    append_issue_comment_canonical(
-        orch,
-        request,
-        project_key,
-        issue_number,
-        content,
-        "user",
-        Some(intent_id),
-    )
-    .await
-}
-
 async fn append_issue_comment_canonical(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

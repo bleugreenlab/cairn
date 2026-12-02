@@ -1445,15 +1445,13 @@ mod tests {
         }
     }
 
-    const TEAM_RUN: &str = "team-1~00000000-0000-4000-8000-000000000001";
-
-    /// An unmarked run is answered from its absent marker alone: neither its
-    /// missing row nor its closed team replica is read, so neither refuses.
+    /// An unmarked run is answered from its absent marker alone without reading
+    /// its run row, so missing or ordinary runs are never refused.
     #[tokio::test]
     async fn an_unmarked_run_is_ordinary_without_reading_its_run_or_route() {
         let dbs = dbs().await;
         with_generation(&dbs, generation(RUNNING)).await;
-        for run in ["r-missing", TEAM_RUN, "r-builder"] {
+        for run in ["r-missing", "r-builder"] {
             assert_eq!(marker(&dbs, run).await, None, "{run}");
             assert!(
                 refuse_in(&dbs, &request(run, "write", file_edit()))
@@ -1462,21 +1460,6 @@ mod tests {
                 "{run}"
             );
         }
-        // The same closed replica behind a marked run refuses that call, as a
-        // failed lookup rather than a scope violation.
-        assert_eq!(
-            mark_run(&dbs.local, TEAM_RUN, Some("j-agent"), &["i9"])
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("g-1")
-        );
-        let refusal = refuse_in(&dbs, &request(TEAM_RUN, "read", json!({"path": "x"})))
-            .await
-            .unwrap();
-        assert!(refusal.contains("failed lookup"), "{refusal}");
-        assert!(refusal.contains("generation g-1"), "{refusal}");
-        assert!(!refusal.contains("may not"), "{refusal}");
     }
 
     /// Erasing a bound job erases its runs and its home with it, but not its

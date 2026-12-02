@@ -45,11 +45,8 @@ use std::time::{Duration, Instant};
 
 use super::pacing::{acquire_gate, fold_if_due, FoldTally};
 use super::progress::{self, Progress};
-use crate::orchestrator::object_plane::{
-    publish_validated_reference, validate_pack_bytes, ValidatedObjectPack,
-};
+use crate::orchestrator::object_plane::{validate_pack_bytes, ValidatedObjectPack};
 use crate::storage::content_store::{content_hash, ContentStore};
-use crate::storage::pack_catalog::{PackCatalogPublication, PackKind};
 use crate::storage::{decompress, LocalDb, RowExt, CODEC_ZSTD_V1, FOLD_AT_LOG_BYTES};
 
 /// How long after boot the first pass waits, so a backlog's first pass never
@@ -87,9 +84,6 @@ const REMAINING_PROBE: usize = 1_000;
 pub struct OffloadReport {
     pub packs_moved: usize,
     pub pack_bytes: u64,
-    /// Packs moved without a pack-catalog entry (no owning project, or a
-    /// catalog conflict). Reconstruction does not need the entry.
-    pub packs_uncatalogued: usize,
     pub packs_skipped: usize,
     pub blobs_moved: usize,
     pub blob_bytes: u64,
@@ -140,12 +134,11 @@ impl fmt::Display for OffloadReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} packs ({}, {} uncatalogued, {} skipped) and {} blobs ({}, {} skipped) in {} pages \
+            "{} packs ({}, {} skipped) and {} blobs ({}, {} skipped) in {} pages \
              (max {} rows); writes p50 {} ms, max {} ms; gate wait {} ms; {} folds (max {} ms, \
              {} skipped, {} failed); log peak {}; remaining {} packs, {} blobs; {:.1} s",
             self.packs_moved,
             mib(self.pack_bytes),
-            self.packs_uncatalogued,
             self.packs_skipped,
             self.blobs_moved,
             mib(self.blob_bytes),
@@ -185,10 +178,9 @@ pub async fn run_offload_pass(db: &LocalDb, budget: OffloadBudget) -> OffloadRep
     let started = Instant::now();
     let mut report = OffloadReport::default();
     report.fold.observe(db);
-    match (db.team_content_store(), db.content_store().cloned()) {
-        (Some(_), _) => report.error = Some("a team replica holds nothing inline".into()),
-        (None, None) => report.error = Some("this database has no content store".into()),
-        (None, Some(store)) => {
+    match db.content_store().cloned() {
+        None => report.error = Some("this database has no content store".into()),
+        Some(store) => {
             let outcome = match offload_packs(db, store.as_ref(), budget, &mut report).await {
                 Ok(()) => offload_blobs(db, store.as_ref(), budget, &mut report).await,
                 halted => halted,
@@ -240,23 +232,13 @@ async fn load_cursor(db: &LocalDb, pass: &str) -> Result<String, String> {
 /// One `execution_history` row still carrying its pack inline.
 struct InlinePack {
     execution_id: String,
-    base_sha: String,
-    tip_sha: String,
     pack: Vec<u8>,
     idx: Option<Vec<u8>>,
-    project_id: Option<String>,
-    repository_id: Option<String>,
 }
 
 async fn next_inline_pack(db: &LocalDb, after: &str) -> Result<Option<InlinePack>, String> {
     db.query_opt(
-        "SELECT h.execution_id, h.base_sha, h.tip_sha, h.pack, h.pack_idx,
-                (SELECT j.project_id FROM jobs j JOIN projects p ON p.id = j.project_id
-                  WHERE j.execution_id = h.execution_id LIMIT 1),
-                COALESCE(h.repository_id,
-                         (SELECT COALESCE(p.repository_id, p.id) FROM jobs j
-                            JOIN projects p ON p.id = j.project_id
-                           WHERE j.execution_id = h.execution_id LIMIT 1))
+        "SELECT h.execution_id, h.pack, h.pack_idx
          FROM execution_history h
          WHERE h.execution_id > ?1 AND h.pack IS NOT NULL
          ORDER BY h.execution_id LIMIT 1",
@@ -264,12 +246,8 @@ async fn next_inline_pack(db: &LocalDb, after: &str) -> Result<Option<InlinePack
         |row| {
             Ok(InlinePack {
                 execution_id: row.text(0)?,
-                base_sha: row.text(1)?,
-                tip_sha: row.text(2)?,
-                pack: row.opt_blob(3)?.unwrap_or_default(),
-                idx: row.opt_blob(4)?,
-                project_id: row.opt_text(5)?,
-                repository_id: row.opt_text(6)?,
+                pack: row.opt_blob(1)?.unwrap_or_default(),
+                idx: row.opt_blob(2)?,
             })
         },
     )
@@ -327,12 +305,8 @@ async fn move_pack(
 ) -> Result<(), RowError> {
     let InlinePack {
         execution_id,
-        base_sha,
-        tip_sha,
         pack,
         idx,
-        project_id,
-        repository_id,
     } = row;
     let Some(idx) = idx else {
         return Err(RowError::Data("the pack has no index".into()));
@@ -362,34 +336,6 @@ async fn move_pack(
             )))
         }
         Err(error) => return Err(RowError::Halt(format!("reading back pack {hash}: {error}"))),
-    }
-
-    let catalogued = match (project_id, repository_id) {
-        (Some(project_id), Some(repository_id)) => publish_validated_reference(
-            db,
-            &validated,
-            PackCatalogPublication {
-                content_hash: String::new(),
-                project_id,
-                repository_id,
-                object_format: "sha1".into(),
-                byte_count: 0,
-                pack_checksum: String::new(),
-                object_count: 0,
-                kind: PackKind::ExecutionRange,
-                base_commit: Some(base_sha),
-                tip_commit: tip_sha,
-                owner_kind: "execution_history".into(),
-                owner_id: execution_id.clone(),
-            },
-        )
-        .await
-        .map_err(|error| log::warn!("archive offload: cataloguing pack {hash}: {error}"))
-        .is_ok(),
-        _ => false,
-    };
-    if !catalogued {
-        report.packs_uncatalogued += 1;
     }
 
     let started = Instant::now();

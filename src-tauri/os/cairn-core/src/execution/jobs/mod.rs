@@ -120,7 +120,6 @@ pub(crate) mod parked_writes {
     }
 }
 
-mod team_admission_lifecycle;
 #[cfg(test)]
 pub(crate) use persistence::prepare_session_for_test;
 mod slash_commands;
@@ -136,9 +135,6 @@ pub(crate) use calls::{
 };
 pub(crate) use ordinary_admission::{
     promote_private_lane, recover_on_startup as recover_ordinary_admissions_on_startup,
-};
-pub(crate) use team_admission_lifecycle::{
-    confirm_team_lease_blocking, journal_and_retry_terminal,
 };
 // The per-call Restart action reaches this via
 // `cairn_core::internal::execution::jobs::restart_call`.

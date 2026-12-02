@@ -1208,12 +1208,6 @@ pub(crate) const PROJECT_DEFAULT_BRANCH: KeySpec = KeySpec::with_aliases(
     KeyType::Str,
     "default branch (default main)",
 );
-pub(crate) const PROJECT_TEAM_ID: KeySpec = KeySpec::with_aliases(
-    "teamId",
-    &["team_id"],
-    KeyType::Str,
-    "route this project to a team's shared database (default: local/private)",
-);
 pub(crate) const PROJECT_HIDDEN: KeySpec =
     KeySpec::new("hidden", KeyType::Bool, "hide/unhide the project");
 pub(crate) const PROJECT_REMOTE_URL: KeySpec = KeySpec::with_aliases(

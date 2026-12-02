@@ -32,7 +32,6 @@ pub mod content_store;
 pub mod events;
 pub mod history_pack;
 pub mod migration_files;
-pub mod pack_catalog;
 pub mod pipe_floor;
 pub mod plan_audit;
 pub mod publications;
@@ -45,11 +44,6 @@ pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
 pub mod usage_readings;
-
-/// Normalized team identifier. Defined here (rather than reaching up into
-/// cairn-core's `db` module) so `content_store` and `local_db` can name it
-/// within cairn-db; cairn-core re-exports this exact alias at `crate::db::TeamId`.
-pub type TeamId = String;
 
 pub use blocking::{install_bridge_runtime, panic_message, run_db_blocking};
 pub use context_tokens::get_latest_context_token_event;
@@ -70,20 +64,16 @@ pub use fact_log::{
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
 pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
 pub use local_db::{
-    db_set_paths, db_set_size, install_crypto_provider, move_db_set, AdHocRead, Caller,
-    CheckpointReport, DbCall, DrainBudget, DrainReport, HolderActivity, HolderKind, LocalDb,
-    MaintenanceRead, OverdueHolder, OverdueWriteWaiter, RetryConfig, TrackedConnection,
-    TrackedRows, CHECKPOINT_SLOW_AFTER, CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES,
-    READ_STATEMENT_BOUND,
+    db_set_paths, db_set_size, move_db_set, AdHocRead, Caller, CheckpointReport, DbCall,
+    DrainBudget, DrainReport, HolderActivity, HolderKind, LocalDb, MaintenanceRead, OverdueHolder,
+    OverdueWriteWaiter, RetryConfig, TrackedConnection, TrackedRows, CHECKPOINT_SLOW_AFTER,
+    CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, READ_STATEMENT_BOUND,
 };
 pub use migration::{
     integrity_sweep_due, integrity_sweep_since_last, repair_index_entry_drift, run_integrity_sweep,
     IntegritySweepOutcome, Migration, MigrationRunner, MigrationStep,
 };
-pub use migrations::{
-    Lineage, PrivateReason, RekeyTableManifest, ScopeTarget, TableScope, PROJECT_REKEY_MANIFEST,
-    TABLE_SCOPES, TEAM_MIGRATIONS, TURSO_MIGRATIONS,
-};
+pub use migrations::TURSO_MIGRATIONS;
 pub use posts::PostScope;
 pub use response_invocations::{
     count_response_invocations, get_response_invocation, insert_response_invocation,
@@ -99,36 +89,30 @@ pub use row::{
     FromDbRow, QueryConn, QueryRows, RowExt,
 };
 pub use runtime_admission::{
-    admission_status, advance_team_mirror_phase, awaiting_launch_run_for_session, call_launch_key,
-    cancel_queued_admission, clear_team_ordinary_terminal, enqueue_admission_request,
-    enqueue_prepared_ordinary_launch, finish_admission_by_launch_key, get_admission_request,
-    get_admission_request_by_launch_key, get_prepared_ordinary_launch, get_prepared_runtime_call,
-    heartbeat_admission, host_in_flight_bytes, lane_occupancy, launch_run_id, lease_next_admission,
-    lease_next_admission_with_capacity, lease_next_admission_within,
-    list_pending_team_ordinary_terminals, list_queued_ordinary_launches,
-    list_recoverable_team_ordinary_launches, list_unsettled_call_admissions, ordinary_launch_key,
-    pending_launch_run_ids, pending_launch_run_ids_conn, persist_prepared_ordinary_launch,
-    persist_prepared_runtime_call, persist_team_ordinary_lease, provider_admission_records,
-    queue_team_ordinary_terminal, reap_expired_admissions, renew_admission_leases,
-    requeue_orphaned_admissions, retire_team_mirror, transition_admission,
-    withdraw_queued_call_admission, withdraw_queued_ordinary_admission, AdmissionRequest,
-    AdmissionStatus, HostMemoryEnvelope, LaneBudget, LaneOccupancy, LaneShortfall, LaunchOrigin,
-    LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest, PreparedOrdinaryLaunch,
-    PreparedRuntimeCall, PreparedRuntimeCapability, PreparedRuntimeClass, PreparedRuntimeHostKind,
-    PreparedRuntimeHostRequirement, PreparedSessionStart, PreparedUserIdentity,
-    ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch,
-    RecoverableTeamOrdinaryLaunch, RuntimeAdmissionReason, RuntimeAdmissionState,
-    RuntimeHostIdentity, RuntimeResourceCapacity, RuntimeResourceClaim, SpawnWindow,
-    TeamOrdinaryAuthority, UnsettledCallAdmission, WithdrawnAdmission, CALL_ADMISSION_WORKSPACE,
-    DEFAULT_URGENT_BURST,
+    admission_status, awaiting_launch_run_for_session, call_launch_key, cancel_queued_admission,
+    enqueue_admission_request, enqueue_prepared_ordinary_launch, finish_admission_by_launch_key,
+    get_admission_request, get_admission_request_by_launch_key, get_prepared_ordinary_launch,
+    get_prepared_runtime_call, heartbeat_admission, host_in_flight_bytes, lane_occupancy,
+    launch_run_id, lease_next_admission, lease_next_admission_with_capacity,
+    lease_next_admission_within, list_queued_ordinary_launches, list_unsettled_call_admissions,
+    ordinary_launch_key, pending_launch_run_ids, pending_launch_run_ids_conn,
+    persist_prepared_ordinary_launch, persist_prepared_runtime_call, provider_admission_records,
+    reap_expired_admissions, renew_admission_leases, requeue_orphaned_admissions,
+    transition_admission, withdraw_queued_call_admission, withdraw_queued_ordinary_admission,
+    AdmissionRequest, AdmissionStatus, HostMemoryEnvelope, LaneBudget, LaneOccupancy,
+    LaneShortfall, LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest,
+    PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability, PreparedRuntimeClass,
+    PreparedRuntimeHostKind, PreparedRuntimeHostRequirement, PreparedSessionStart,
+    PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch,
+    RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity,
+    RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
+    CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{SearchIndex, SearchIndexHit, JOB_EVENTS_OUTBOX_TABLE};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use content_store::InMemoryContentStore;
-pub use content_store::{
-    ContentStore, ContentStoreError, ContentStoreFactory, FileContentStore, TeamReplicaContext,
-};
+pub use content_store::{ContentStore, ContentStoreError, FileContentStore};
 #[cfg(any(test, feature = "test-utils"))]
 pub use events::event_fixture;
 pub use events::{

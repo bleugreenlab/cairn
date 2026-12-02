@@ -286,63 +286,44 @@ async fn failed_push_insert_rolls_back_host_session_work_message_and_schedule_cu
 }
 
 #[tokio::test]
-async fn delivery_stamp_and_read_cursor_roll_back_together_on_private_and_team_schemas() {
-    for team in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = if team {
-            let db = LocalDb::open(dir.path().join("team.db")).await.unwrap();
-            MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-                .run(&db)
-                .await
-                .unwrap();
-            db.execute_script("INSERT INTO teams(id,name,created_at,updated_at) VALUES('team','Team',1,1);
-                INSERT INTO projects(id,team_id,name,key,repo_path,created_at,updated_at) VALUES('p','team','P','proj','/tmp',1,1);").await.unwrap();
-            db
-        } else {
-            let db = migrated_test_db("attention-cursor.db").await;
-            db.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-                INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','proj','/tmp',1,1);").await.unwrap();
-            db
-        };
-        db.execute_script("INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('recipient','p','idle',1,1),('child','p','running',1,1);
-            INSERT INTO runs(id,project_id,job_id,created_at,updated_at) VALUES('run','p','child',1,1);
-            INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at) VALUES('turn-1','session','run','child',1,'completed',1,1);
-            INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,turn_id,created_at) VALUES('turn','run',1,1,'text','{}','turn-1',1);
-            INSERT INTO attention_pushes(id,recipient,content_ref,wake,boundary,key,created_at) VALUES('push','recipient','cairn://p/proj/1','wake','event','catchup:child',1);").await.unwrap();
-        let result: DbResult<()> = db
-            .write(|conn| {
-                Box::pin(async move {
-                    push::stamp_delivered_conn(conn, &["push".into()], "turn").await?;
-                    push::advance_read_cursors_conn(conn, &["push".into()]).await?;
-                    Err(DbError::Internal("carrying event aborted".into()))
-                })
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(
-            push::list_pending(&db, "recipient").await.unwrap().len(),
-            1,
-            "team={team}"
-        );
-        assert_eq!(
-            push::read_cursor(&db, "recipient", "child").await.unwrap(),
-            None
-        );
-        db.write(|conn| {
+async fn delivery_stamp_and_read_cursor_roll_back_together() {
+    let db = migrated_test_db("attention-cursor.db").await;
+    db.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+        INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','proj','/tmp',1,1);").await.unwrap();
+    db.execute_script("INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('recipient','p','idle',1,1),('child','p','running',1,1);
+        INSERT INTO runs(id,project_id,job_id,created_at,updated_at) VALUES('run','p','child',1,1);
+        INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at) VALUES('turn-1','session','run','child',1,'completed',1,1);
+        INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,turn_id,created_at) VALUES('turn','run',1,1,'text','{}','turn-1',1);
+        INSERT INTO attention_pushes(id,recipient,content_ref,wake,boundary,key,created_at) VALUES('push','recipient','cairn://p/proj/1','wake','event','catchup:child',1);").await.unwrap();
+    let result: DbResult<()> = db
+        .write(|conn| {
             Box::pin(async move {
                 push::stamp_delivered_conn(conn, &["push".into()], "turn").await?;
-                push::advance_read_cursors_conn(conn, &["push".into()]).await
+                push::advance_read_cursors_conn(conn, &["push".into()]).await?;
+                Err(DbError::Internal("carrying event aborted".into()))
             })
         })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(push::list_pending(&db, "recipient").await.unwrap().len(), 1);
+    assert_eq!(
+        push::read_cursor(&db, "recipient", "child").await.unwrap(),
+        None
+    );
+    db.write(|conn| {
+        Box::pin(async move {
+            push::stamp_delivered_conn(conn, &["push".into()], "turn").await?;
+            push::advance_read_cursors_conn(conn, &["push".into()]).await
+        })
+    })
+    .await
+    .unwrap();
+    assert!(push::list_pending(&db, "recipient")
         .await
-        .unwrap();
-        assert!(push::list_pending(&db, "recipient")
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            push::read_cursor(&db, "recipient", "child").await.unwrap(),
-            Some(1)
-        );
-    }
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        push::read_cursor(&db, "recipient", "child").await.unwrap(),
+        Some(1)
+    );
 }

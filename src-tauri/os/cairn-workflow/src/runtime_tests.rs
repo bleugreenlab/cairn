@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use storage::{LocalDb, MigrationRunner, TEAM_MIGRATIONS};
+use storage::LocalDb;
 
 struct Host {
     owning: Arc<LocalDb>,
@@ -140,19 +140,10 @@ impl WorkflowHost for Host {
     }
 }
 
-async fn fixture(team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir) {
+async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let private = Arc::new(storage::migrated_test_db("workflow-private.db").await);
-    let owning = if team {
-        let db = Arc::new(LocalDb::open(dir.path().join("team.db")).await.unwrap());
-        MigrationRunner::new(TEAM_MIGRATIONS.to_vec())
-            .run(&db)
-            .await
-            .unwrap();
-        db
-    } else {
-        private.clone()
-    };
+    let owning = private.clone();
     let host = Arc::new(Host {
         owning,
         calls: Mutex::new(vec![]),
@@ -181,18 +172,8 @@ fn edge(from: &str, port: &str, to: &str) -> serde_json::Value {
     serde_json::json!({"id": format!("{from}-{to}"), "edgeType": "control", "sourceNodeId": from, "sourceHandle": port, "targetNodeId": to, "targetHandle": "control-in"})
 }
 async fn seed(db: &LocalDb, nodes: Vec<serde_json::Value>, edges: Vec<serde_json::Value>) {
-    use storage::RowExt;
-    let columns = db
-        .query_all("PRAGMA table_info(projects)", (), |row| row.text(1))
-        .await
-        .unwrap();
-    if columns.iter().any(|column| column == "team_id") {
-        db.execute_script("INSERT INTO teams(id,name,created_at,updated_at) VALUES('team','Team',1,1);
-            INSERT INTO projects(id,team_id,name,key,repo_path,created_at,updated_at) VALUES('p','team','P','proj','/tmp/workflow',1,1);").await.unwrap();
-    } else {
-        db.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','Workspace',1,1);
-            INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','workspace','P','proj','/tmp/workflow',1,1);").await.unwrap();
-    }
+    db.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','Workspace',1,1);
+        INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','workspace','P','proj','/tmp/workflow',1,1);").await.unwrap();
     db.execute_script("INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES('issue','p',1,'Issue','active','active','none',1,1);").await.unwrap();
     let snapshot = serde_json::json!({"recipe": {"id":"recipe", "name":"Recipe", "description":null, "trigger":"manual", "nodes":nodes, "edges":edges}, "agents":{}, "skills":{}, "triggerContext":{"issueId":"issue","projectId":"p","triggerType":"manual"}, "delegatedPackets":[], "createdAt":1});
     db.execute("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES('exec','recipe','issue','p','running',1,1,?1)", (snapshot.to_string(),)).await.unwrap();

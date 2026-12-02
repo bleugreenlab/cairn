@@ -242,21 +242,6 @@ pub(crate) fn release_process_admission(orch: &Orchestrator, run_id: &str) -> bo
     let Some(claim) = orch.process_state.admission_claim(run_id) else {
         return true;
     };
-    if let Some(_team_id) = claim.team_workspace_id.as_ref() {
-        if let Err(error) = crate::execution::jobs::journal_and_retry_terminal(
-            orch,
-            &claim,
-            crate::runtime_admission::AdmissionTerminalAction::Released,
-            None,
-        ) {
-            log::error!(
-                "failed to journal team process admission release for run {run_id}: {error}"
-            );
-            return false;
-        }
-        let _ = orch.process_state.take_admission_claim(run_id);
-        return true;
-    }
     let db = orch.db.local.clone();
     let workspace = claim.workspace_key.clone();
     let lane = run_db_blocking({

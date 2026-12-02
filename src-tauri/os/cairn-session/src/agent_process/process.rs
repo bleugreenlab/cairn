@@ -422,8 +422,6 @@ pub struct ProcessAdmissionClaim {
     pub launch_key: String,
     pub owner: String,
     pub generation: i64,
-    /// Team id when Postgres, rather than the local admission ledger, owns the lease.
-    pub team_workspace_id: Option<String>,
 }
 
 /// Backwards-compatible alias.
@@ -2280,7 +2278,6 @@ mod tests {
             launch_key: "ordinary:run-1".into(),
             owner: "runner-1".into(),
             generation,
-            team_workspace_id: None,
         }
     }
 

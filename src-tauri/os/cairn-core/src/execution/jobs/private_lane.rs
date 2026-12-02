@@ -966,56 +966,34 @@ pub(crate) fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usiz
         if run_settled(orch, &launch.run_id) != Some(true) {
             continue;
         }
-        let retired = if launch.workspace_key.starts_with("team:") {
-            // Postgres first: the local mirror is the obligation to retry, so it
-            // is retired only once the authority has let go of the request.
-            use super::team_admission_lifecycle::{withdraw_settled_team_request, TeamWithdrawal};
-            match withdraw_settled_team_request(orch, &launch.request_id) {
-                Ok(TeamWithdrawal::Withdrawn) => true,
-                Ok(TeamWithdrawal::Pending) => false,
-                Err(error) => {
-                    log::warn!(
-                        "team ordinary admission {} stays queued for retry: {error}",
-                        launch.request_id
-                    );
-                    false
-                }
-            }
-        } else {
-            // A private run lives in the local database beside its admission
-            // row, so withdrawing the row and returning the wake its turn was
-            // to carry are one write: the cancelled row is the last trace this
-            // sweep would ever look at, so nothing could retry a revert left
-            // for later.
-            matches!(
-                run_db_borrowed(async {
-                    orch.db
-                        .local
-                        .write(|conn| {
-                            let run_id = launch.run_id.clone();
-                            Box::pin(async move {
-                                let withdrawn = crate::storage::withdraw_queued_ordinary_admission(
-                                    conn,
-                                    &run_id,
-                                    "run settled before admission",
-                                    chrono::Utc::now().timestamp(),
+        let retired = matches!(
+            run_db_borrowed(async {
+                orch.db
+                    .local
+                    .write(|conn| {
+                        let run_id = launch.run_id.clone();
+                        Box::pin(async move {
+                            let withdrawn = crate::storage::withdraw_queued_ordinary_admission(
+                                conn,
+                                &run_id,
+                                "run settled before admission",
+                                chrono::Utc::now().timestamp(),
+                            )
+                            .await?;
+                            if let Some(withdrawn) = &withdrawn {
+                                crate::orchestrator::attention_push::return_withdrawn_delivery_conn(
+                                    conn, withdrawn,
                                 )
-                                .await?;
-                                if let Some(withdrawn) = &withdrawn {
-                                    crate::orchestrator::attention_push::return_withdrawn_delivery_conn(
-                                        conn, withdrawn,
-                                    )
-                                    .await;
-                                }
-                                Ok(withdrawn.is_some())
-                            })
+                                .await;
+                            }
+                            Ok(withdrawn.is_some())
                         })
-                        .await
-                        .map_err(|error| error.to_string())
-                }),
-                Ok(true)
-            )
-        };
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+            }),
+            Ok(true)
+        );
         if retired {
             orch.db.local.provider_admission_changed();
             withdrawn += 1;

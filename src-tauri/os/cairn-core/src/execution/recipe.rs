@@ -412,28 +412,7 @@ async fn launch_recipe_execution(
     let this_device = orch.anon_device_manager.device_id();
     let owner_device = runner_device_id.unwrap_or_else(|| this_device.clone());
 
-    // Resolve the owning database ONCE (fail-closed): a team project's rows live
-    // wholly in its synced replica, so the execution and its jobs must be created
-    // there, not in the private DB. The id-keyed resolvers cannot be used yet —
-    // the execution row does not exist — so resolve by project id.
     let db = resolve_owning_db_for_project(orch, project_id).await?;
-
-    // CAIRN-2629: if a PEER device was chosen as the runner, enforce that it has a
-    // local clone of this project before stamping ownership on it — otherwise its
-    // sweep would claim the job and fail in prepare_job with no clone. This is the
-    // authoritative guard (the picker filters as a convenience). This machine is
-    // trusted (the launch flow already blocks starting without a clone).
-    if owner_device != this_device {
-        let key = crate::execution::ownership::project_key(&db, project_id)
-            .await
-            .ok_or_else(|| "Project not found".to_string())?;
-        let can_run = crate::execution::ownership::device_has_clone(&db, &owner_device, &key).await;
-        if !can_run {
-            return Err(format!(
-                "Selected runner device {owner_device} has no local clone of this project"
-            ));
-        }
-    }
 
     let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,

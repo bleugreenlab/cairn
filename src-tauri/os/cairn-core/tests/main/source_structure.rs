@@ -1481,7 +1481,7 @@ const STORED_STATUS_UNSET: &[(&str, &str, &str)] = &[
     ),
     (
         "os/cairn-core/src/projects/migrate.rs",
-        "sweep_shared_half",
+        "sweep_project_rows",
         "deletes the project's jobs with everything under them; their facts go with their rows",
     ),
     (

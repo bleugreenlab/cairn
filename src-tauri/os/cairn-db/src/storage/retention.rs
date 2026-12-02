@@ -185,7 +185,6 @@ const SMALL: &str = "small and slow-growing; the census budget flags it if that 
 const AUTHORED: &str = "authored content, deleted only by its author or with its project";
 const ROLLUP: &str = "rollup: the long-term record history rolls up into";
 const SECURITY: &str = "security record, kept for audit";
-const TEAM_FLEET: &str = "team-replica fleet state, one row per member or intent";
 
 /// Who decides the check-verdict history tables (verdict reuse is the testing
 /// thread's).
@@ -214,7 +213,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("threads", SKELETON),
     keep("camps", SKELETON),
     keep("merge_requests", SKELETON),
-    keep("pack_catalog", SKELETON),
     // About 0.15 GB once snapshots name their skills' prompts by sha256
     // (cairn/7805); 1.66 GB on the 11-29 store before the sharing walk.
     keep(
@@ -228,8 +226,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     )
     .budget(32),
     keep("workspaces", "structural root"),
-    keep("teams", "structural root"),
-    keep("project_routes", "structural root: the project router"),
     keep("cairn_schema_migrations", "the migration ledger"),
     // History that moves to the content store: archived by the evictor once
     // its pack is proven (`history_pack::evict`), and read from the pack after.
@@ -467,10 +463,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     owned("prepared_ordinary_launches", "runtime_admission_requests").budget(384),
     owned("prepared_runtime_calls", "runtime_admission_requests"),
-    owned(
-        "team_ordinary_admission_authority",
-        "prepared_ordinary_launches",
-    ),
     // A week of settled entries plus the live ones. Unmeasured since the
     // journal stopped repeating snapshots (cairn/7252): at 65-185k state rows
     // a day of about 400 B, a week is 0.2-0.5 GB, so this leaves headroom.
@@ -536,8 +528,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("execution_trigger_sources", "executions"),
     owned("pr_node_port_fires", "executions"),
     owned("pr_publish_attempts", "action_runs"),
-    owned("pack_catalog_backfill_attempts", "execution_history"),
-    owned("pack_catalog_references", "pack_catalog"),
     // An operator request's rows name no merge request (merge_request_id is
     // NULL, and a NULL never cascades), so they live as long as their project.
     owned("merge_attempt_events", "merge_requests"),
@@ -790,9 +780,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("workflow_journal", SMALL),
     keep("workflow_progress", SMALL),
     keep("workflow_run", SMALL),
-    keep("device_presence", TEAM_FLEET),
-    keep("remote_intents", TEAM_FLEET),
-    keep("executor_registry", TEAM_FLEET),
     keep(
         "executor_absence_incidents",
         "one latest state per machine, preserving absence facts after enrollment removal",

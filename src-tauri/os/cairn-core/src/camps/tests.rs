@@ -51,7 +51,6 @@ async fn a_project_is_born_with_a_general_thread_and_base_camp() {
             name: "new".to_string(),
             key: "new".to_string(),
             repo_path: String::new(),
-            team_id: None,
         },
         None,
         None,
@@ -257,51 +256,6 @@ async fn a_camp_notice_wakes_each_thread_member() {
 /// threads' jobs. The notice reaches them: their jurisdiction is the team
 /// project the camp named, not a private-database lookup that cannot find
 /// them.
-#[tokio::test]
-async fn a_team_camp_notice_reaches_threads_that_exist_only_in_the_replica() {
-    let temp = tempfile::tempdir().unwrap();
-    let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
-    let team = std::sync::Arc::new(migrated_test_db("camps-team-replica").await);
-    let project = "teamT~6f1c0a52-8f0e-4d55-9c1a-2b8d3a1e7f01";
-    let thread = "teamT~6f1c0a52-8f0e-4d55-9c1a-2b8d3a1e7f02";
-    let job = "teamT~6f1c0a52-8f0e-4d55-9c1a-2b8d3a1e7f03";
-    // The wake is owed to the thread; its session is resolved at delivery.
-    team.execute_batch(&format!(
-        "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('{project}','w','Team','tp','',1,1);
-         INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('{thread}','{project}','general','active',1,1);
-         INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('{job}','{thread}','{project}','running','thread',1,1);"
-    ))
-    .await
-    .unwrap();
-    team.ensure_base_camp(project, 1).await.unwrap();
-    orch.db
-        .register_team_db_for_test("teamT".to_string(), team.clone())
-        .await;
-    orch.db.set_route("tp", Some("teamT".to_string())).await;
-
-    notify_camp(
-        &orch,
-        CampNotice {
-            project_id: project,
-            project_key: "tp",
-            ..rebuild_notice(BASE_CAMP_SLUG, "build-change:team")
-        },
-    )
-    .await
-    .unwrap();
-    crate::routes::drain_fact_log(&orch).await;
-    let reached = db
-        .query_all(
-            "SELECT clause_ref FROM fact_log_wakes WHERE recipient_key = ?1",
-            (format!("thread:{thread}"),),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reached, ["camp-passive:camp_notice.camp"]);
-}
-
 /// A coalesced camp wake carrying several facts shows each fact's camp line,
 /// in one message from the camp, rather than a generic count of rows.
 #[tokio::test]
