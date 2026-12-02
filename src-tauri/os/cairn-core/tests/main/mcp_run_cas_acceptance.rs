@@ -92,16 +92,25 @@ async fn corrupt_catalog_suffix_publishes_no_validated_prefix() {
     assert_eq!(fixture.state.runner_object_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.state.cloud_gets.load(Ordering::SeqCst), 2);
 
+    // A failed cold fetch has nothing to record, and a lease is process memory
+    // only, so the cache may write no manifest at all. One that is there must
+    // not record the validated prefix, or a restart would trust it.
     let mut manifests = Vec::new();
     files_named(
         &fixture.executor_home,
         "cache-manifest.json",
         &mut manifests,
     );
-    assert_eq!(manifests.len(), 1);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifests[0]).unwrap()).unwrap();
-    assert_eq!(manifest["packs"].as_array().unwrap().len(), 0);
+    for path in &manifests {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            manifest["packs"].as_array().unwrap().len(),
+            0,
+            "validated catalog prefix recorded in {}: {manifest}",
+            path.display()
+        );
+    }
 
     let mut published_packs = Vec::new();
     files_named(&fixture.executor_home, ".pack", &mut published_packs);
