@@ -279,27 +279,36 @@ pub async fn run_db_change_for_id(db: &LocalDb, run_id: &str, action: &str) -> V
 /// being announced, present only when the builder read the row after it: the
 /// operator notification center places a turn frame by it, and treats a frame
 /// without one as relevant.
-#[allow(clippy::too_many_arguments)]
-fn turn_db_change_ids(
-    action: &str,
-    turn_id: Option<&str>,
-    job_id: Option<&str>,
-    run_id: Option<&str>,
-    session_id: Option<&str>,
-    issue_id: Option<&str>,
-    project_id: Option<&str>,
-    state: Option<&str>,
-) -> Value {
+///
+/// The owning job's thread and execution travel too: they are what scope the
+/// frontend's per-execution and per-thread activity strips, which every turn
+/// boundary recolors. Without them each turn refreshed every open strip.
+#[derive(Default)]
+struct TurnScope<'a> {
+    turn_id: Option<&'a str>,
+    job_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+    session_id: Option<&'a str>,
+    issue_id: Option<&'a str>,
+    thread_id: Option<&'a str>,
+    execution_id: Option<&'a str>,
+    project_id: Option<&'a str>,
+    state: Option<&'a str>,
+}
+
+fn turn_db_change_ids(action: &str, scope: TurnScope<'_>) -> Value {
     json!({
         "table": "turns",
         "action": action,
-        "turnId": turn_id,
-        "jobId": job_id,
-        "runId": run_id,
-        "sessionId": session_id,
-        "issueId": issue_id,
-        "projectId": project_id,
-        "state": state,
+        "turnId": scope.turn_id,
+        "jobId": scope.job_id,
+        "runId": scope.run_id,
+        "sessionId": scope.session_id,
+        "issueId": scope.issue_id,
+        "threadId": scope.thread_id,
+        "executionId": scope.execution_id,
+        "projectId": scope.project_id,
+        "state": scope.state,
     })
 }
 
@@ -311,7 +320,8 @@ pub async fn turn_db_change_for_id(db: &LocalDb, turn_id: &str, action: &str) ->
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT t.job_id, t.run_id, t.session_id, j.issue_id, j.project_id, t.state
+                        "SELECT t.job_id, t.run_id, t.session_id, j.issue_id, j.project_id, t.state,
+                                j.thread_id, j.execution_id
                          FROM turns t LEFT JOIN jobs j ON j.id = t.job_id
                          WHERE t.id = ?1 LIMIT 1",
                         (turn_id.as_str(),),
@@ -319,33 +329,47 @@ pub async fn turn_db_change_for_id(db: &LocalDb, turn_id: &str, action: &str) ->
                     .await?;
                 match rows.next().await? {
                     Some(row) => Ok(Some((
-                        row.opt_text(0)?,
-                        row.opt_text(1)?,
-                        row.opt_text(2)?,
-                        row.opt_text(3)?,
-                        row.opt_text(4)?,
-                        row.opt_text(5)?,
+                        [
+                            row.opt_text(0)?,
+                            row.opt_text(1)?,
+                            row.opt_text(2)?,
+                            row.opt_text(3)?,
+                            row.opt_text(4)?,
+                            row.opt_text(5)?,
+                        ],
+                        [row.opt_text(6)?, row.opt_text(7)?],
                     ))),
                     None => Ok(None),
                 }
             })
         })
         .await;
+    let bare = TurnScope {
+        turn_id: Some(turn_id),
+        ..TurnScope::default()
+    };
     match scope {
-        Ok(Some((job_id, run_id, session_id, issue_id, project_id, state))) => turn_db_change_ids(
+        Ok(Some((
+            [job_id, run_id, session_id, issue_id, project_id, state],
+            [thread_id, execution_id],
+        ))) => turn_db_change_ids(
             action,
-            Some(turn_id),
-            job_id.as_deref(),
-            run_id.as_deref(),
-            session_id.as_deref(),
-            issue_id.as_deref(),
-            project_id.as_deref(),
-            state.as_deref(),
+            TurnScope {
+                turn_id: Some(turn_id),
+                job_id: job_id.as_deref(),
+                run_id: run_id.as_deref(),
+                session_id: session_id.as_deref(),
+                issue_id: issue_id.as_deref(),
+                thread_id: thread_id.as_deref(),
+                execution_id: execution_id.as_deref(),
+                project_id: project_id.as_deref(),
+                state: state.as_deref(),
+            },
         ),
-        Ok(None) => turn_db_change_ids(action, Some(turn_id), None, None, None, None, None, None),
+        Ok(None) => turn_db_change_ids(action, bare),
         Err(error) => {
             log::warn!("Failed to load turn scope for db-change {turn_id}: {error}");
-            turn_db_change_ids(action, Some(turn_id), None, None, None, None, None, None)
+            turn_db_change_ids(action, bare)
         }
     }
 }
@@ -358,33 +382,48 @@ pub async fn turn_db_change_for_job_id(db: &LocalDb, job_id: &str, action: &str)
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT issue_id, project_id, current_session_id FROM jobs WHERE id = ?1 LIMIT 1",
+                        "SELECT issue_id, project_id, current_session_id, thread_id, execution_id
+                         FROM jobs WHERE id = ?1 LIMIT 1",
                         (job_id.as_str(),),
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => Ok(Some((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?))),
+                    Some(row) => Ok(Some([
+                        row.opt_text(0)?,
+                        row.opt_text(1)?,
+                        row.opt_text(2)?,
+                        row.opt_text(3)?,
+                        row.opt_text(4)?,
+                    ])),
                     None => Ok(None),
                 }
             })
         })
         .await;
+    let bare = TurnScope {
+        job_id: Some(job_id),
+        ..TurnScope::default()
+    };
     match scope {
         // Several of the job's turns may have moved, so there is no one state.
-        Ok(Some((issue_id, project_id, session_id))) => turn_db_change_ids(
-            action,
-            None,
-            Some(job_id),
-            None,
-            session_id.as_deref(),
-            issue_id.as_deref(),
-            project_id.as_deref(),
-            None,
-        ),
-        Ok(None) => turn_db_change_ids(action, None, Some(job_id), None, None, None, None, None),
+        Ok(Some([issue_id, project_id, session_id, thread_id, execution_id])) => {
+            turn_db_change_ids(
+                action,
+                TurnScope {
+                    job_id: Some(job_id),
+                    session_id: session_id.as_deref(),
+                    issue_id: issue_id.as_deref(),
+                    thread_id: thread_id.as_deref(),
+                    execution_id: execution_id.as_deref(),
+                    project_id: project_id.as_deref(),
+                    ..TurnScope::default()
+                },
+            )
+        }
+        Ok(None) => turn_db_change_ids(action, bare),
         Err(error) => {
             log::warn!("Failed to load job scope for turns db-change {job_id}: {error}");
-            turn_db_change_ids(action, None, Some(job_id), None, None, None, None, None)
+            turn_db_change_ids(action, bare)
         }
     }
 }
@@ -1335,16 +1374,20 @@ mod tests {
     }
 
     #[test]
-    fn turn_db_change_ids_carries_job_run_and_project_scope() {
+    fn turn_db_change_ids_carries_job_run_thread_execution_and_project_scope() {
         let payload = turn_db_change_ids(
             "update",
-            Some("turn-1"),
-            Some("job-1"),
-            Some("run-1"),
-            Some("session-1"),
-            Some("issue-1"),
-            Some("project-1"),
-            Some("failed"),
+            TurnScope {
+                turn_id: Some("turn-1"),
+                job_id: Some("job-1"),
+                run_id: Some("run-1"),
+                session_id: Some("session-1"),
+                issue_id: Some("issue-1"),
+                thread_id: Some("thread-1"),
+                execution_id: Some("exec-1"),
+                project_id: Some("project-1"),
+                state: Some("failed"),
+            },
         );
         assert_eq!(payload["table"], "turns");
         assert_eq!(payload["state"], "failed");
@@ -1354,6 +1397,8 @@ mod tests {
         assert_eq!(payload["runId"], "run-1");
         assert_eq!(payload["sessionId"], "session-1");
         assert_eq!(payload["issueId"], "issue-1");
+        assert_eq!(payload["threadId"], "thread-1");
+        assert_eq!(payload["executionId"], "exec-1");
         assert_eq!(payload["projectId"], "project-1");
     }
 }
