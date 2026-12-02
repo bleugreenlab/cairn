@@ -131,14 +131,112 @@ pub(crate) enum SelectionMode {
     Serve,
 }
 
-pub(crate) fn routed_project_override(
-    orch: &Orchestrator,
-    provider: crate::credentials::RoutedProvider,
-    project_id: Option<&str>,
-) -> Option<String> {
-    orch.get_credential_store()?
-        .routed_project_override(provider, project_id)
-        .map(str::to_string)
+/// Which policy named an explicit account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountPolicySource {
+    /// The execution snapshot's agent policy: a thread's or an issue's run.
+    Execution,
+    /// The project's provider-account override.
+    Project,
+}
+
+impl AccountPolicySource {
+    /// What the account was selected for, as refusal and provenance text say it.
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Execution => "this execution",
+            Self::Project => "this project",
+        }
+    }
+}
+
+/// An account a policy names explicitly, and which policy named it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExplicitAccount {
+    pub(crate) id: String,
+    pub(crate) source: AccountPolicySource,
+}
+
+/// The account policy a launch routes under: the execution snapshot's explicit
+/// account, else the project's, else Automatic.
+///
+/// An explicit account the credential store no longer holds at all is a policy
+/// nothing can satisfy, so it is set aside and the next policy applies; the
+/// launch's provenance says so. An account that exists but cannot serve now
+/// (exhausted, held, signed out, out of scope) stays the policy, and routing
+/// keeps it exclusive: it holds or refuses rather than falling back.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccountPolicy {
+    pub(crate) explicit: Option<ExplicitAccount>,
+    /// Explicit selections set aside because their account was removed.
+    pub(crate) gone: Vec<ExplicitAccount>,
+}
+
+impl AccountPolicy {
+    pub(crate) fn resolve(
+        orch: &Orchestrator,
+        provider: crate::credentials::RoutedProvider,
+        project_id: Option<&str>,
+        snapshot_account: Option<&str>,
+    ) -> Self {
+        let store = orch.get_credential_store();
+        let project_account = store
+            .as_ref()
+            .and_then(|store| store.routed_project_override(provider, project_id))
+            .map(str::to_string);
+        let named = snapshot_account
+            .map(|id| ExplicitAccount {
+                id: id.to_string(),
+                source: AccountPolicySource::Execution,
+            })
+            .into_iter()
+            .chain(project_account.map(|id| ExplicitAccount {
+                id,
+                source: AccountPolicySource::Project,
+            }));
+        let mut policy = Self::default();
+        for candidate in named {
+            // Without a store nothing can be judged gone; routing reports the
+            // missing credential itself.
+            let exists = store.as_ref().is_none_or(|store| {
+                store
+                    .accounts
+                    .iter()
+                    .any(|account| account.id == candidate.id)
+            });
+            if exists {
+                policy.explicit = Some(candidate);
+                break;
+            }
+            policy.gone.push(candidate);
+        }
+        policy
+    }
+
+    /// The explicit account routing must use, or `None` for Automatic.
+    pub(crate) fn explicit_id(&self) -> Option<&str> {
+        self.explicit.as_ref().map(|explicit| explicit.id.as_str())
+    }
+
+    fn names_execution_account(&self) -> bool {
+        self.explicit
+            .as_ref()
+            .is_some_and(|explicit| explicit.source == AccountPolicySource::Execution)
+    }
+
+    /// One provenance clause per explicit selection this policy set aside.
+    fn set_aside_notes(&self) -> Vec<String> {
+        self.gone
+            .iter()
+            .map(|gone| {
+                format!(
+                    "account {} selected for {} no longer exists",
+                    gone.id,
+                    gone.source.scope()
+                )
+            })
+            .collect()
+    }
 }
 
 /// Routing's refusal of a launch.
@@ -236,30 +334,27 @@ pub(crate) fn routing_refusal(
     })
 }
 
-/// Routing's answer before any provider auth is required of it: a project
-/// override (exclusive), else the subscription with the most headroom, else
+/// Routing's answer before any provider auth is required of it: an explicit
+/// account (exclusive), else the subscription with the most headroom, else
 /// the API-key fallback or an instructive "configured but unavailable" error.
 /// `Ok(None)` or an identity without provider auth means no credential at all.
 fn route(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
     project_id: Option<&str>,
-    project_override: Option<&str>,
+    explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
     mode: SelectionMode,
 ) -> Result<Option<RoutedSelection>, RouteRefusal> {
+    let explicit_id = explicit.map(|explicit| explicit.id.as_str());
     let selected = match mode {
-        SelectionMode::Serve => orch.select_routed_identity(
-            provider,
-            project_id,
-            project_override,
-            None,
-            requested_model,
-        ),
+        SelectionMode::Serve => {
+            orch.select_routed_identity(provider, project_id, explicit_id, None, requested_model)
+        }
         SelectionMode::Probe => orch.select_routed_identity_among(
             provider,
             project_id,
-            project_override,
+            explicit_id,
             None,
             requested_model,
             &[],
@@ -272,13 +367,7 @@ fn route(
             identity,
             subscription: true,
         })),
-        None => resolve_routed_fallback(
-            orch,
-            provider,
-            project_id,
-            project_override,
-            requested_model,
-        ),
+        None => resolve_routed_fallback(orch, provider, project_id, explicit, requested_model),
     }
 }
 
@@ -293,12 +382,12 @@ pub(crate) fn select_routed_serving_identity(
     mode: SelectionMode,
 ) -> Result<RoutedSelection, String> {
     use crate::credentials::RoutedProvider;
-    let project_override = routed_project_override(orch, provider, project_id);
+    let policy = AccountPolicy::resolve(orch, provider, project_id, None);
     let selection = route(
         orch,
         provider,
         project_id,
-        project_override.as_deref(),
+        policy.explicit.as_ref(),
         requested_model,
         mode,
     )?;
@@ -334,7 +423,7 @@ fn route_session(
     pinned_account: Option<&str>,
     project_id: Option<&str>,
     requested_model: Option<&str>,
-    snapshot_account_id: Option<&str>,
+    policy: &AccountPolicy,
     mode: SelectionMode,
 ) -> Result<SessionRoute, RouteRefusal> {
     // An existing session authenticates as its pin while that account can still
@@ -349,16 +438,12 @@ fn route_session(
     }) {
         return Ok(SessionRoute::Pinned(identity));
     }
-    // The execution snapshot's explicit account is the most specific policy,
-    // then the project's.
-    let project_override = routed_project_override(orch, provider, project_id);
-    let explicit_account = snapshot_account_id.or(project_override.as_deref());
     Ok(
         match route(
             orch,
             provider,
             project_id,
-            explicit_account,
+            policy.explicit.as_ref(),
             requested_model,
             mode,
         )? {
@@ -385,7 +470,7 @@ pub(crate) fn routed_session_can_launch(
         pinned_account,
         project_id,
         requested_model,
-        snapshot_account_id,
+        &AccountPolicy::resolve(orch, provider, project_id, snapshot_account_id),
         SelectionMode::Probe,
     )
     .is_ok()
@@ -404,14 +489,17 @@ pub(crate) fn resolve_routed_session_identity(
         let session_id = session_id.to_string();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
     })?;
+    let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot_account_id);
+    // What this launch set aside before routing chose, each said in the job's
+    // provenance with where it routed instead.
+    let mut set_aside = policy.set_aside_notes();
     // A session not yet pinned runs on the account its job's selection ranked
     // cheapest, so the account its provenance names is the one it uses. The
     // execution's explicit account is the more specific policy and wins. An
     // account that became unavailable since selection falls back to routing,
     // and the job's provenance says so.
-    let mut unavailable = None;
-    if session.account_id.is_none() && snapshot_account_id.is_none() {
-        if let Some((job_id, record, account)) = selected_account(orch, &session, provider)? {
+    if session.account_id.is_none() && !policy.names_execution_account() {
+        if let Some(account) = selected_account(orch, &session, provider)? {
             match orch.resolve_available_routed_account(
                 provider,
                 project_id,
@@ -419,18 +507,28 @@ pub(crate) fn resolve_routed_session_identity(
                 requested_model,
             ) {
                 Some(identity) => {
-                    return Ok(persist_routed_account_and_resolve_identity(
+                    let resolved = persist_routed_account_and_resolve_identity(
                         orch,
                         provider,
                         session_id,
                         project_id,
                         requested_model,
                         None,
-                        account.id,
+                        account.id.clone(),
                         identity,
-                    )?)
+                    )?;
+                    record_routing_fallbacks(
+                        orch,
+                        session.job_id.as_deref(),
+                        &set_aside,
+                        Some(&account.id),
+                    );
+                    return Ok(resolved);
                 }
-                None => unavailable = Some((job_id, record, account)),
+                None => set_aside.push(format!(
+                    "account {} was unavailable at launch",
+                    account.label
+                )),
             }
         }
     }
@@ -440,28 +538,19 @@ pub(crate) fn resolve_routed_session_identity(
         session.account_id.as_deref(),
         project_id,
         requested_model,
-        snapshot_account_id,
+        &policy,
         SelectionMode::Serve,
     )?;
-    if let Some((job_id, mut record, account)) = unavailable {
-        let routed = match &route {
-            SessionRoute::Selected(selection) => selection.account_id.clone(),
-            _ => None,
-        };
-        let note = match routed {
-            Some(routed) => format!(
-                "account {} was unavailable at launch, so the session routed to {routed}",
-                account.label
-            ),
-            None => format!(
-                "account {} was unavailable at launch, so the session routed as usual",
-                account.label
-            ),
-        };
-        log::info!("[select] job {job_id}: {note}");
-        record.provenance.push_str(&format!("; {note}"));
-        if let Err(error) = orch.store_job_selection(&job_id, &record) {
-            log::warn!("could not record the account fallback on job {job_id}: {error}");
+    match &route {
+        SessionRoute::Pinned(_) => {}
+        SessionRoute::Selected(selection) => record_routing_fallbacks(
+            orch,
+            session.job_id.as_deref(),
+            &set_aside,
+            selection.account_id.as_deref(),
+        ),
+        SessionRoute::NoCredential => {
+            record_routing_fallbacks(orch, session.job_id.as_deref(), &set_aside, None)
         }
     }
     let selection = match route {
@@ -494,27 +583,69 @@ fn selected_account(
     orch: &Orchestrator,
     session: &crate::models::Session,
     provider: crate::credentials::RoutedProvider,
-) -> Result<
-    Option<(
-        String,
-        crate::execution::model_selection::SelectionRecord,
-        cairn_models::supply::SupplyAccount,
-    )>,
-    String,
-> {
-    let Some(job_id) = session.job_id.clone() else {
+) -> Result<Option<cairn_models::supply::SupplyAccount>, String> {
+    let Some(job_id) = session.job_id.as_deref() else {
         return Ok(None);
     };
-    let Some(record) = orch.job_selection(&job_id)? else {
+    let Some(record) = orch.job_selection(job_id)? else {
         return Ok(None);
     };
     if crate::credentials::RoutedProvider::for_backend(&record.chosen.backend) != Some(provider) {
         return Ok(None);
     }
-    Ok(record
-        .account
-        .clone()
-        .map(|account| (job_id, record, account)))
+    Ok(record.account)
+}
+
+/// Append to job `job_id`'s selection provenance each account choice this
+/// launch set aside, with where the session routed instead. A clause already
+/// recorded is not repeated, so a job relaunched under the same stale policy
+/// keeps one account of it. A job with no stored selection only logs it.
+fn record_routing_fallbacks(
+    orch: &Orchestrator,
+    job_id: Option<&str>,
+    set_aside: &[String],
+    routed: Option<&str>,
+) {
+    if set_aside.is_empty() {
+        return;
+    }
+    let outcome = match routed {
+        Some(routed) => format!("so the session routed to {routed}"),
+        None => "so the session routed as usual".to_string(),
+    };
+    let clauses: Vec<String> = set_aside
+        .iter()
+        .map(|note| format!("; {note}, {outcome}"))
+        .collect();
+    let job = job_id.unwrap_or("(no job)");
+    for clause in &clauses {
+        log::info!("[select] job {job}{clause}");
+    }
+    let Some(job_id) = job_id else {
+        return;
+    };
+    let mut record = match orch.job_selection(job_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!(
+                "could not read job {job_id}'s selection to record an account fallback: {error}"
+            );
+            return;
+        }
+    };
+    let mut changed = false;
+    for clause in clauses {
+        if !record.provenance.contains(&clause) {
+            record.provenance.push_str(&clause);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(error) = orch.store_job_selection(job_id, &record) {
+            log::warn!("could not record the account fallback on job {job_id}: {error}");
+        }
+    }
 }
 
 /// Pin the selected account before launch, then authenticate as whatever the
@@ -596,8 +727,8 @@ fn account_selection_diagnostic(
     requested_model: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let snapshot_override = snapshot_account_override(orch, run_id)?;
-    let project_override = routed_project_override(orch, provider, project_id);
-    let effective_override = snapshot_override.as_deref().or(project_override.as_deref());
+    let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot_override.as_deref());
+    let effective_override = policy.explicit_id();
     let candidates = orch
         .get_credential_store()
         .map(|store| {
@@ -688,13 +819,13 @@ fn snapshot_policy_account(
 }
 
 /// Resolve the non-subscription outcome after routed account selection fails.
-/// Project overrides are exclusive. Without one, a deliberately configured API
+/// An explicit account is exclusive. Without one, a deliberately configured API
 /// key remains usable before managed-account inventory is reported unavailable.
 fn resolve_routed_fallback(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
     project_id: Option<&str>,
-    project_override: Option<&str>,
+    explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
 ) -> Result<Option<RoutedSelection>, RouteRefusal> {
     let provider_name = match provider {
@@ -702,20 +833,22 @@ fn resolve_routed_fallback(
         crate::credentials::RoutedProvider::Codex => "Codex",
     };
     let model_name = requested_model.unwrap_or("the requested model");
+    let explicit_id = explicit.map(|explicit| explicit.id.as_str());
     let reason = orch
-        .routed_account_unavailable_reason(provider, project_id, project_override, requested_model)
+        .routed_account_unavailable_reason(provider, project_id, explicit_id, requested_model)
         .map(|reason| format!(" Reason: {reason}."))
         .unwrap_or_default();
 
-    if project_override.is_some() {
+    if let Some(explicit) = explicit {
         return Err(routing_refusal(
             orch,
             provider,
             project_id,
-            project_override,
+            explicit_id,
             requested_model,
             format!(
-                "The {provider_name} account selected for this project is unavailable for {model_name}.{reason}"
+                "The {provider_name} account selected for {} is unavailable for {model_name}.{reason}",
+                explicit.source.scope()
             ),
         ));
     }
@@ -3857,6 +3990,170 @@ mod tests {
                 "; account Gone was unavailable at launch, so the session routed to {routed}"
             )),
             "{provenance}"
+        );
+    }
+
+    /// An execution that hand-picked an account which was then removed resumes
+    /// on Automatic routing instead of refusing forever, and the job's
+    /// provenance says the selection was gone, once however often it relaunches.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removed_execution_account_routes_automatically_with_provenance() {
+        let db = Arc::new(migrated_db().await);
+        seed_session(&db).await;
+        let orch = test_orchestrator(db.clone());
+        let [picked, healthy] = ["Hand-picked", "Healthy"].map(|label| {
+            orch.add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                label.to_string(),
+                crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+            )
+            .unwrap()
+            .id
+        });
+        db.execute_script(format!(
+            r#"INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+                 VALUES('e', 'thread', 'i', 'p', 'running', 1, 1,
+                        '{{"agents":{{"thread":{{"providerAccount":{{"account":"{picked}"}}}}}}}}');
+               UPDATE jobs SET execution_id = 'e', agent_config_id = 'thread' WHERE id = 'j';
+               INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+                 VALUES('successor', 'j', 'claude', 'open', 2, 1, 1);"#
+        ))
+        .await
+        .unwrap();
+        let mut record = crate::execution::model_selection::pinned(
+            &cairn_config::allotment::ModelsConfig::default(),
+            &cairn_models::interface::Catalog {
+                providers: Vec::new(),
+            },
+            &crate::models::ModelSelection::new("claude", crate::models::Model::new("opus")),
+        );
+        record.provenance = "pinned claude/opus".to_string();
+        orch.store_job_selection("j", &record).unwrap();
+        orch.remove_account(&picked).unwrap();
+
+        // As a continuation resolves its launch account.
+        let snapshot_account = snapshot_account_override_for_job(&orch, "j").unwrap();
+        assert_eq!(snapshot_account.as_deref(), Some(picked.as_str()));
+        for session in ["sess", "successor"] {
+            let identity = resolve_routed_session_identity(
+                &orch,
+                crate::credentials::RoutedProvider::Claude,
+                session,
+                Some("p"),
+                Some("opus"),
+                snapshot_account.as_deref(),
+            )
+            .expect("a removed account is not a policy that refuses")
+            .expect("managed identity");
+            assert!(matches!(
+                identity.claude_auth.as_ref(),
+                Some(crate::credentials::ClaudeAuth::ManagedProfile { account_id }) if account_id == &healthy
+            ));
+        }
+        assert!(routed_session_can_launch(
+            &orch,
+            crate::credentials::RoutedProvider::Claude,
+            None,
+            Some("p"),
+            Some("opus"),
+            snapshot_account.as_deref(),
+        ));
+        let provenance = orch.job_selection("j").unwrap().unwrap().provenance;
+        let clause = format!(
+            "; account {picked} selected for this execution no longer exists, so the session routed to {healthy}"
+        );
+        assert_eq!(
+            provenance,
+            format!("pinned claude/opus{clause}"),
+            "recorded once across both launches"
+        );
+    }
+
+    /// An explicit account that exists but has no headroom is still exclusive:
+    /// routing holds the launch rather than moving it, and the refusal names
+    /// which policy selected the account.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_exhausted_explicit_account_still_holds_and_names_its_source() {
+        let db = Arc::new(migrated_db().await);
+        seed_session(&db).await;
+        let orch = test_orchestrator(db.clone());
+        let [exhausted, _healthy] = ["Exhausted", "Healthy"].map(|label| {
+            orch.add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                label.to_string(),
+                crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+                None,
+            )
+            .unwrap()
+            .id
+        });
+        orch.record_account_health(
+            &exhausted,
+            vec![cairn_models::types::usage::ProviderUsageWindow {
+                id: "weekly".to_string(),
+                label: "Weekly".to_string(),
+                scope: cairn_models::types::usage::ProviderUsageScope::Weekly,
+                scope_target: None,
+                used_percent: 100.0,
+                remaining_percent: 0.0,
+                resets_at: Some(i64::MAX),
+                reset_at_text: None,
+                window_duration_mins: None,
+            }],
+            None,
+        )
+        .unwrap();
+        let resolve = |snapshot_account: Option<&str>| {
+            resolve_routed_session_identity(
+                &orch,
+                crate::credentials::RoutedProvider::Claude,
+                "sess",
+                Some("p"),
+                Some("opus"),
+                snapshot_account,
+            )
+            .expect_err("an exhausted explicit account does not fall back")
+        };
+
+        let from_execution = resolve(Some(&exhausted));
+        assert!(
+            matches!(from_execution, RouteRefusal::NoSupply(_)),
+            "{from_execution:?}"
+        );
+        assert!(
+            from_execution.to_string().starts_with(
+                "The Claude account selected for this execution is unavailable for opus."
+            ),
+            "{from_execution}"
+        );
+
+        orch.set_project_overrides(
+            "p",
+            Some(crate::credentials::AccountOverrides {
+                anthropic_account_id: Some(exhausted.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let from_project = resolve(None);
+        assert!(
+            matches!(from_project, RouteRefusal::NoSupply(_)),
+            "{from_project:?}"
+        );
+        assert!(
+            from_project.to_string().starts_with(
+                "The Claude account selected for this project is unavailable for opus."
+            ),
+            "{from_project}"
+        );
+        assert_eq!(
+            crate::sessions::queries::get(&db, "sess")
+                .await
+                .unwrap()
+                .account_id,
+            None,
+            "nothing was pinned"
         );
     }
 

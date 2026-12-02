@@ -1180,6 +1180,61 @@ async fn a_debt_nothing_settles_opens_at_its_deadline_and_is_announced() {
     );
 }
 
+/// A launch routing refused for its configuration opens one entry on its job,
+/// naming the refusal; a repeat neither duplicates nor reorders it unless the
+/// refusal changed, and the job's next turn resolves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_launch_opens_until_the_jobs_next_turn() {
+    let (db, _orch) = seeded("stored-launch-refused").await;
+    let refuse = |reason: &'static str, at: i64| {
+        let db = db.clone();
+        async move {
+            db.write(|conn| {
+                Box::pin(async move { stored::launch_refused(conn, "j", reason, at).await })
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let now = chrono::Utc::now().timestamp();
+    let reason = "The Claude account selected for this execution is unavailable for opus.";
+    assert!(refuse(reason, now).await.changed);
+    assert!(
+        !refuse(reason, now + 1).await.changed,
+        "a repeat is a no-op"
+    );
+    let open = open_failures(&db).await;
+    assert_eq!(open.len(), 1, "{open:#?}");
+    assert_eq!(open[0].0, "agent_failed:launch_refused:j");
+    assert!(
+        open[0].2.ends_with(&format!("could not launch: {reason}")),
+        "{}",
+        open[0].2
+    );
+
+    db.execute_script(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('t2', 's', 'r', 'j', 2, 'running', 'resume', 1, 1);",
+    )
+    .await
+    .unwrap();
+    let started = db
+        .write(|conn| Box::pin(async move { stored::turn_started(conn, "j", "t2", now + 2).await }))
+        .await
+        .unwrap();
+    assert!(started.changed);
+    assert!(
+        open_failures(&db).await.is_empty(),
+        "the next turn resolves it"
+    );
+
+    assert!(
+        refuse(reason, now + 3).await.changed,
+        "a later refusal reopens it"
+    );
+    assert_eq!(open_failures(&db).await.len(), 1);
+}
+
 /// The sweep that cannot tell whether the provider lives reports it, and its
 /// report opens the entry with that cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

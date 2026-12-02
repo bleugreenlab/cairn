@@ -449,31 +449,36 @@ pub(super) fn pr_entry(
 
 /// Per turn: a warm run hosts many turns, and a dismissal closes one failure,
 /// not every later one in the same run. `cause` is why the unowned-running
-/// sweep did not continue it (its `Cause::tag`), when it reported one.
+/// sweep did not continue it (its `Cause::tag`), when it reported one. A
+/// refused launch has no turn: `source_id` names its job, and `reason` is the
+/// refusal.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn failure_entry(
     project: &ProjectRef,
     place: &JobPlace,
-    turn_id: &str,
+    source_id: &str,
     ending: &str,
     cause: Option<&str>,
+    reason: Option<&str>,
     ended_at: i64,
     resolved_at: Option<i64>,
 ) -> OperatorNotification {
     let what = match ending {
         "failed" => "failed",
         "provider_failure" => "turn failed at its provider",
+        "launch_refused" => "could not launch",
         _ => "crashed",
     };
-    let why = match cause {
-        Some("budget_spent") => "; its automatic continuations are spent",
-        Some("dispatch_failed") => "; its automatic continuation did not start",
-        Some("liveness_unknown") => "; whether its provider is alive is unknown",
-        _ => "",
+    let why = match (cause, reason) {
+        (Some("budget_spent"), _) => "; its automatic continuations are spent".to_string(),
+        (Some("dispatch_failed"), _) => "; its automatic continuation did not start".to_string(),
+        (Some("liveness_unknown"), _) => "; whether its provider is alive is unknown".to_string(),
+        (_, Some(reason)) => format!(": {reason}"),
+        _ => String::new(),
     };
     entry(
         project,
-        format!("agent_failed:{turn_id}"),
+        format!("agent_failed:{source_id}"),
         NotificationKind::AgentFailed,
         ended_at,
         format!("{} {what}{why}", place.label()),
@@ -724,6 +729,7 @@ fn render(
             &row.source_id,
             &detail_text(&row.detail, "ending").unwrap_or_else(|| "failed".to_string()),
             detail_text(&row.detail, "cause").as_deref(),
+            detail_text(&row.detail, "reason").as_deref(),
             row.at,
             resolved_at,
         )),

@@ -295,6 +295,39 @@ fn hold_unserved_launch(
     )
 }
 
+/// Tell the operator that routing refused job `job_id`'s launch for a reason
+/// waiting does not cure. Unlike a supply hold, nothing retries it, and the
+/// refusal otherwise reaches only whoever asked for the launch (a message's
+/// sender, say). The entry resolves when the job next starts a turn.
+fn report_refused_launch(orch: &Orchestrator, job_id: &str, reason: &str) {
+    let reported = run_db({
+        let dbs = orch.db.clone();
+        let job_id = job_id.to_string();
+        let reason = reason.to_string();
+        async move {
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let now = chrono::Utc::now().timestamp();
+            db.write(|conn| {
+                let job_id = job_id.clone();
+                let reason = reason.clone();
+                Box::pin(async move {
+                    cairn_db::stored_status::notifications::launch_refused(
+                        conn, &job_id, &reason, now,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    if let Err(error) = reported {
+        log::warn!("could not tell the operator job {job_id}'s launch was refused: {error}");
+    }
+}
+
 pub(super) fn enqueue_or_start(
     orch: &Orchestrator,
     prepared: &mut PreparedJob,
@@ -373,7 +406,11 @@ pub(super) fn enqueue_or_start(
                     )?;
                     return Err(refusal.reason);
                 }
-                Err(refusal) => return Err(refusal.into()),
+                Err(refusal) => {
+                    let reason = String::from(refusal);
+                    report_refused_launch(orch, &prepared.job_id, &reason);
+                    return Err(reason);
+                }
             }
         }
     }
@@ -1188,23 +1225,22 @@ fn start_leased_inner(
                     let text = format!(
                         "prepared ordinary launch account {account_id} is no longer available for {backend_name}"
                     );
-                    let explicit = crate::orchestrator::session::snapshot_account_override(
+                    let policy = crate::orchestrator::session::AccountPolicy::resolve(
                         orch,
-                        &snapshot.run_id,
-                    )?
-                    .or_else(|| {
-                        crate::orchestrator::session::routed_project_override(
+                        provider,
+                        Some(&project_id),
+                        crate::orchestrator::session::snapshot_account_override(
                             orch,
-                            provider,
-                            Some(&project_id),
-                        )
-                    });
+                            &snapshot.run_id,
+                        )?
+                        .as_deref(),
+                    );
                     if let crate::orchestrator::session::RouteRefusal::NoSupply(refusal) =
                         crate::orchestrator::session::routing_refusal(
                             orch,
                             provider,
                             Some(&project_id),
-                            explicit.as_deref(),
+                            policy.explicit_id(),
                             requested_model,
                             text.clone(),
                         )

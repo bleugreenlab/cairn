@@ -133,14 +133,14 @@ export const actionManifest = [
     label: "Previous sidebar issue",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
-    defaultSequence: keySequence(keybind("j")),
+    defaultSequence: keySequence(keybind("k")),
   },
   {
     id: "sidebar.nextIssue",
     label: "Next sidebar issue",
     category: "navigation",
     contexts: ["issueDetail", "jobSelected"],
-    defaultSequence: keySequence(keybind("k")),
+    defaultSequence: keySequence(keybind("j")),
   },
 
   // ============================================================================
@@ -183,7 +183,7 @@ export const actionManifest = [
     label: "Stop/interrupt running chat",
     category: "chat",
     contexts: ["chat"],
-    defaultSequence: keySequence(keybind("Backspace", "meta")),
+    defaultSequence: keySequence(keybind("Backspace", "ctrl", "shift")),
   },
 
   // ============================================================================

@@ -831,6 +831,9 @@ pub enum FailureEnding {
     Failed,
     Crashed,
     ProviderFailure,
+    /// No turn ran: the launch was refused for a reason no wait cures
+    /// ([`launch_refused`]). Never read from a turn's state.
+    LaunchRefused,
 }
 
 impl FailureEnding {
@@ -839,6 +842,7 @@ impl FailureEnding {
             Self::Failed => "failed",
             Self::Crashed => "interrupted",
             Self::ProviderFailure => "provider_failure",
+            Self::LaunchRefused => "launch_refused",
         }
     }
 
@@ -1079,6 +1083,63 @@ pub async fn failure_reported(
     )
     .await?;
     Ok(opened.merge(named))
+}
+
+/// Top-level job `job_id`'s launch was refused at `at` for `reason`, a
+/// configuration nothing automatic repairs (routing's `Refused`, not a supply
+/// hold): the operator owns it. One entry per job, keyed
+/// `launch_refused:{job_id}`; a later refusal reopens and re-words it, and the
+/// job's next turn resolves it ([`turn_created`]).
+pub async fn launch_refused(
+    conn: &TrackedConnection,
+    job_id: &str,
+    reason: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let Some(job) = job_facts(conn, job_id).await? else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    if job.parent_job_id.is_some() || job.ended() {
+        return Ok(StatusWritten::UNCHANGED);
+    }
+    let source_id = format!("launch_refused:{job_id}");
+    let detail = serde_json::json!({
+        "ending": FailureEnding::LaunchRefused.as_str(),
+        "reason": reason,
+    })
+    .to_string();
+    let cause = Cause {
+        source_id: &source_id,
+        project_id: &job.project_id,
+        job_id: Some(job_id),
+        turn_id: None,
+        issue_id: job.issue_id.as_deref(),
+        at,
+    };
+    let written = insert(
+        conn,
+        KIND_FAILURE,
+        &cause,
+        false,
+        false,
+        None,
+        &detail,
+        None,
+    )
+    .await?;
+    if written.changed {
+        return Ok(written);
+    }
+    announce_returned(
+        conn,
+        "UPDATE operator_notifications
+            SET cause_open = 1, resolved_at = NULL, owed_until = NULL, at = ?2, detail_json = ?3
+          WHERE kind = 'agent_failed' AND source_id = ?1
+            AND (cause_open = 0 OR detail_json IS NOT ?3)
+         RETURNING project_id",
+        params![source_id, at, detail],
+    )
+    .await
 }
 
 /// Job `job_id` started a turn at `at`: any failure still open on it, or still

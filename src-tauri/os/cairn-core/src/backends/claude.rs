@@ -1292,12 +1292,13 @@ fn rotate_depleted_account(
     let snapshot_override = crate::orchestrator::session::snapshot_account_override(orch, run_id)
         .ok()
         .flatten();
-    let project_override = crate::orchestrator::session::routed_project_override(
+    let policy = crate::orchestrator::session::AccountPolicy::resolve(
         orch,
         RoutedProvider::Claude,
         target.project_id.as_deref(),
+        snapshot_override.as_deref(),
     );
-    let explicit_policy = snapshot_override.as_deref().or(project_override.as_deref());
+    let explicit_policy = policy.explicit_id();
     let explicitly_pinned = explicit_policy == Some(target.account_id.as_str());
     let replacement = (!explicitly_pinned)
         .then(|| {

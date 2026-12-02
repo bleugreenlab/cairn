@@ -401,6 +401,7 @@ async fn agent_failures(
                 &turn_id,
                 &ending,
                 None,
+                None,
                 ended_at,
                 resolved_at,
             )

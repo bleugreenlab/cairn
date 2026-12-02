@@ -52,11 +52,14 @@ impl Orchestrator {
             requested_model,
             chrono::Utc::now().timestamp(),
         );
+        // Diagnostics list every account of the provider, in scope or not, and
+        // routing sets aside an explicit account the store no longer holds, so
+        // one missing here exists under another provider.
         if override_id.is_some_and(|id| !diagnostics.iter().any(|item| item.account_id == id)) {
-            return Some(
-                "the explicitly selected account no longer exists or is outside this project"
-                    .into(),
-            );
+            return Some(format!(
+                "the explicitly selected account is not a {} account",
+                provider.backend()
+            ));
         }
         let rejected: Vec<_> = diagnostics
             .iter()
@@ -723,7 +726,11 @@ impl Orchestrator {
         Ok(info)
     }
 
-    /// Remove an account from the store.
+    /// Remove an account from the store, with the project overrides naming
+    /// it. Execution snapshots that selected it stay as recorded: routing sets
+    /// an explicit account the store no longer holds aside at each launch and
+    /// says so in that job's provenance (`AccountPolicy` in
+    /// `orchestrator::session`).
     pub fn remove_account(&self, id: &str) -> Result<(), String> {
         let account = self
             .get_credential_store()

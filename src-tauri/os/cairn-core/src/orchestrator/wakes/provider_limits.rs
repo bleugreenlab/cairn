@@ -1954,13 +1954,16 @@ async fn hold_can_launch(
     ) {
         return Ok(true);
     }
-    let explicit = snapshot.or_else(|| {
-        crate::orchestrator::session::routed_project_override(orch, provider, project_id.as_deref())
-    });
+    let policy = crate::orchestrator::session::AccountPolicy::resolve(
+        orch,
+        provider,
+        project_id.as_deref(),
+        snapshot.as_deref(),
+    );
     let (at, account) = match orch.routed_availability(
         provider,
         project_id.as_deref(),
-        explicit.as_deref(),
+        policy.explicit_id(),
         model.as_deref(),
         now,
     ) {
