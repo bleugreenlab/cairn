@@ -974,20 +974,35 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     .unwrap_err();
 }
 
-/// A finished load of `secs` to health; `cold` when its start downloaded first.
-fn load(secs: u64, cold: bool) -> LoadRow {
+/// A finished load whose engine loaded in `secs`, after `download` seconds
+/// of fetching weights.
+fn load(secs: u64, download: u64) -> LoadRow {
     LoadRow {
         profile: String::new(),
         requested_at: 0,
         sent_at: None,
         finished_at: 0,
         healthy: true,
-        load_ms: Some(secs * 1_000),
+        load_ms: Some((secs + download) * 1_000),
         reason: None,
         footprint: None,
         footprint_source: None,
         peak: None,
-        cold,
+        timing: Some(cairn_common::executor_protocol::StartTiming {
+            total_ms: (secs + download) * 1_000,
+            download_ms: download * 1_000,
+            engine_load_ms: Some(secs * 1_000),
+            ..Default::default()
+        }),
+    }
+}
+
+/// A load recorded before starts were split, or by an executor that does
+/// not split them: `secs` to health, all of it unaccounted.
+fn unsplit_load(secs: u64) -> LoadRow {
+    LoadRow {
+        timing: None,
+        ..load(secs, 0)
     }
 }
 
@@ -996,7 +1011,8 @@ fn failed_load() -> LoadRow {
         healthy: false,
         load_ms: None,
         reason: Some("the start command exited 1".into()),
-        ..load(0, false)
+        timing: None,
+        ..load(0, 0)
     }
 }
 
@@ -1016,19 +1032,16 @@ fn sparks_windows(history: &[(&str, Vec<LoadRow>)]) -> EffectiveSettings {
     )[&key]
 }
 
-fn measured(secs: u64, cold: bool) -> SettingOrigin {
-    SettingOrigin::Measured(MeasuredLoad { secs, cold })
+fn measured(secs: u64) -> SettingOrigin {
+    SettingOrigin::Measured(MeasuredLoad { secs })
 }
 
-/// The 11-02 bbs case: a first load of 3m 31s that pulled its image, then
-/// two of 12 s. The windows follow the 12 s reload, down to their floors.
+/// The 11-02 bbs case: a first load of 3m 31s, then two of 12 s. The
+/// windows follow the 12 s reload, down to their floors.
 #[test]
 fn a_pools_windows_follow_its_latest_load_not_its_slowest() {
-    let windows = sparks_windows(&[(
-        "dsv4f-tp2",
-        vec![load(12, false), load(12, false), load(211, false)],
-    )]);
-    assert_eq!(windows.idle.origin, measured(12, false));
+    let windows = sparks_windows(&[("dsv4f-tp2", vec![load(12, 0), load(12, 0), load(211, 0)])]);
+    assert_eq!(windows.idle.origin, measured(12));
     assert_eq!(
         (
             windows.idle.secs,
@@ -1038,31 +1051,53 @@ fn a_pools_windows_follow_its_latest_load_not_its_slowest() {
         (15 * 60, 10 * 60, 5 * 60)
     );
 
-    let failed_since = sparks_windows(&[("dsv4f-tp2", vec![failed_load(), load(12, false)])]);
+    let failed_since = sparks_windows(&[("dsv4f-tp2", vec![failed_load(), load(12, 0)])]);
     assert_eq!(
         failed_since.idle.origin,
-        measured(12, false),
+        measured(12),
         "a failed start measures nothing"
     );
 }
 
+/// A load that was never split measures nothing, however recent: legacy
+/// rows keep the built-in windows rather than a startup total.
 #[test]
-fn a_pool_with_no_healthy_load_keeps_the_built_in_windows() {
-    for history in [vec![], vec![("dsv4f-tp2", vec![failed_load()])]] {
+fn a_pool_with_no_measured_engine_load_keeps_the_built_in_windows() {
+    for history in [
+        vec![],
+        vec![("dsv4f-tp2", vec![failed_load()])],
+        vec![("dsv4f-tp2", vec![unsplit_load(524)])],
+    ] {
         let windows = sparks_windows(&history);
         assert_eq!(windows, EffectiveSettings::default());
     }
+    let older = sparks_windows(&[("dsv4f-tp2", vec![unsplit_load(524), load(12, 0)])]);
+    assert_eq!(
+        older.idle.origin,
+        measured(12),
+        "an older split load still counts"
+    );
 }
 
-/// A load whose start pulled its image is passed over while a load from cache
-/// is on record, and counts, marked so, while none is.
+/// Inkling-2-Mini's first load: 8m 44s to health, 8m 31s of it fetching
+/// weights, 5 s of engine load. The windows derive from the 5 s, so all three
+/// sit at their floors.
 #[test]
-fn a_load_that_downloaded_first_counts_only_until_one_from_cache_is_measured() {
-    let pulled_again = sparks_windows(&[("dsv4f-tp2", vec![load(211, true), load(12, false)])]);
-    assert_eq!(pulled_again.idle.origin, measured(12, false));
-
-    let only_pulled = sparks_windows(&[("dsv4f-tp2", vec![load(211, true)])]);
-    assert_eq!(only_pulled.idle.origin, measured(211, true));
+fn a_first_load_that_downloaded_its_weights_counts_only_its_engine_load() {
+    let windows = sparks_windows(&[("dsv4f-tp2", vec![load(5, 511 + 8)])]);
+    assert_eq!(windows.idle.origin, measured(5));
+    assert_eq!(
+        (
+            windows.idle.secs,
+            windows.min_residency.secs,
+            windows.load_bound.secs
+        ),
+        (15 * 60, 10 * 60, 5 * 60)
+    );
+    assert_eq!(
+        windows.idle.to_string(),
+        "15m (from the latest measured engine load of 5s)"
+    );
 }
 
 /// One pool's windows cover reloading whichever model it holds: the slowest
@@ -1070,10 +1105,10 @@ fn a_load_that_downloaded_first_counts_only_until_one_from_cache_is_measured() {
 #[test]
 fn a_pool_takes_the_slowest_of_its_deployments_latest_loads() {
     let windows = sparks_windows(&[
-        ("dsv4f-tp2", vec![load(300, false), load(600, false)]),
-        ("qwen36-fast", vec![load(40, false)]),
+        ("dsv4f-tp2", vec![load(300, 0), load(600, 0)]),
+        ("qwen36-fast", vec![load(40, 0)]),
     ]);
-    assert_eq!(windows.idle.origin, measured(300, false));
+    assert_eq!(windows.idle.origin, measured(300));
 }
 
 /// The host: one pass against a real store and a fake fleet.
@@ -1167,9 +1202,15 @@ mod host {
         let db = Arc::new(sparks_db("models-host-catalog").await);
         db.execute(
             "INSERT INTO inference_deployment_loads
-               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms)
-             VALUES (?1, ?1, 0, 1211000, 'healthy', 1211000)",
-            params![DSV4F],
+               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, timing_json)
+             VALUES (?1, ?1, 0, 524000, 'healthy', 524000, ?2)",
+            params![
+                DSV4F,
+                serde_json::to_string(
+                    &crate::orchestrator::inference_control::tests::split_timing()
+                )
+                .unwrap()
+            ],
         )
         .await
         .unwrap();
@@ -1262,7 +1303,11 @@ mod host {
                     },
                 ) => {
                     assert_eq!(pool, SPARKS);
-                    assert_eq!(*expected_load_ms, Some(1_211_000));
+                    assert_eq!(
+                        *expected_load_ms,
+                        Some(5_000),
+                        "the engine's load, not the 8m 44s startup"
+                    );
                 }
                 ("loaded", ModelAvailability::Loaded { pool }) => assert_eq!(pool, SPARKS),
                 (
@@ -1274,7 +1319,11 @@ mod host {
                     },
                 ) => {
                     assert_eq!(pool, SPARKS);
-                    assert_eq!(*expected_load_ms, Some(1_211_000));
+                    assert_eq!(
+                        *expected_load_ms,
+                        Some(5_000),
+                        "the engine's load, not the 8m 44s startup"
+                    );
                     assert!((before - requested) as u64 <= *elapsed_ms);
                     assert!(*elapsed_ms <= (after - requested) as u64);
                 }
@@ -1302,7 +1351,7 @@ mod host {
                 encoded["availability"]
             );
             if label != "loaded" {
-                assert_eq!(encoded["availability"]["expectedLoadMs"], 1_211_000);
+                assert_eq!(encoded["availability"]["expectedLoadMs"], 5_000);
             }
             if label == "loading" {
                 let elapsed = encoded["availability"]["elapsedMs"].as_u64().unwrap();
@@ -1876,13 +1925,7 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
         book.pools = vec![pool(&["sp1", "sp2"])];
         book.settings.insert(
             SPARKS.into(),
-            EffectiveSettings::derive(
-                None,
-                Some(MeasuredLoad {
-                    secs: 1211,
-                    cold: false,
-                }),
-            ),
+            EffectiveSettings::derive(None, Some(MeasuredLoad { secs: 1211 })),
         );
         let resident = super::rules::Resident::chosen(
             &book.catalog[&d("dsv4f-tp2")],
@@ -1945,13 +1988,7 @@ async fn a_cached_catalog_reads_live_placement_and_phase_changes() {
         book.pools.push(pool(&["fast"]));
         book.settings.insert(
             "fast".into(),
-            EffectiveSettings::derive(
-                None,
-                Some(MeasuredLoad {
-                    secs: 10,
-                    cold: false,
-                }),
-            ),
+            EffectiveSettings::derive(None, Some(MeasuredLoad { secs: 10 })),
         );
     }
     // Placement chooses the earlier deployment id, not the shortest load estimate.

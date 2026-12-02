@@ -595,13 +595,34 @@ fn need_line(
     }
 }
 
-/// What a cold load's line says of it.
-fn cold_note(load: &LoadRow) -> &'static str {
-    if load.cold {
-        ", cold: its start downloaded what it serves first"
-    } else {
-        ""
+/// Bytes in decimal units, as a download is usually read: `16.8 GB`.
+fn bytes(count: u64) -> String {
+    let value = count as f64;
+    match count {
+        0..=999 => format!("{count} B"),
+        1_000..=999_999 => format!("{:.1} kB", value / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1} MB", value / 1e6),
+        _ => format!("{:.1} GB", value / 1e9),
     }
+}
+
+/// How a load's time to health divides, as its head clocked its start, or
+/// that it was not split.
+fn split_note(load: &LoadRow) -> String {
+    let Some(timing) = &load.timing else {
+        return " (startup, not split into download and load)".to_string();
+    };
+    let engine = timing.engine_load_ms.map_or_else(
+        || "engine load not reported".to_string(),
+        |ms| format!("engine load {}", duration(ms)),
+    );
+    format!(
+        ": weights {} downloaded in {} ({} cached), other preparation {}, {engine}",
+        bytes(timing.weights.transferred),
+        duration(timing.download_ms),
+        bytes(timing.weights.cached),
+        duration(timing.prepare_ms),
+    )
 }
 
 /// A load's settled footprint and attributed peak.
@@ -617,7 +638,6 @@ fn load_footprint(load: &LoadRow) -> String {
         .unwrap_or_else(|| "—".into());
     format!("{settled}; peak {peak}")
 }
-
 fn load_line(view: &InferenceView, load: &LoadRow) -> String {
     let waited = load
         .sent_at
@@ -633,7 +653,7 @@ fn load_line(view: &InferenceView, load: &LoadRow) -> String {
             "- {}: healthy after {}{}{waited}; settled footprint {}{}",
             at(view, load.finished_at),
             duration(ms),
-            cold_note(load),
+            split_note(load),
             load_footprint(load),
             load.reason
                 .as_deref()
@@ -744,20 +764,29 @@ pub(crate) fn render_deployment(view: &InferenceView, id: &str, params: &[QueryP
                 out,
                 "- last measured load: {} to health{}, finished {}",
                 duration(load.load_ms.unwrap_or_default()),
-                cold_note(load),
+                split_note(load),
                 at(view, load.finished_at)
             );
             let reference = loads.and_then(|loads| inference_control::reference_load(loads));
-            match reference.filter(|reference| !std::ptr::eq(*reference, load)) {
-                Some(warm) => {
+            match reference {
+                Some(reference) if std::ptr::eq(reference, load) => {
                     let _ = writeln!(
                         out,
-                        "; its pool's windows weigh its latest load from cache instead, {} to health, finished {}",
-                        duration(warm.load_ms.unwrap_or_default()),
-                        at(view, warm.finished_at)
+                        "; its pool's windows weigh its engine load of {}",
+                        duration(reference.engine_load_ms().unwrap_or_default())
                     );
                 }
-                None => out.push_str("; its pool's windows weigh this load for it\n"),
+                Some(reference) => {
+                    let _ = writeln!(
+                        out,
+                        "; its pool's windows weigh the engine load of {} measured on the load finished {} instead",
+                        duration(reference.engine_load_ms().unwrap_or_default()),
+                        at(view, reference.finished_at)
+                    );
+                }
+                None => out.push_str(
+                    "; no engine load is measured apart from its downloads yet, so its pool's windows weigh none of its loads\n",
+                ),
             }
         }
         None => out.push_str("- last measured load: none yet\n"),
@@ -1017,7 +1046,14 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
         parts.push(format!("stage {}", row.stage));
     }
     if let Some(ms) = row.load_ms {
-        parts.push(format!("loaded in {}", duration(ms.max(0) as u64)));
+        let engine = match row.timing.as_ref().and_then(|timing| timing.engine_load_ms) {
+            Some(engine) => format!(" (engine load {})", duration(engine)),
+            None => " (startup, not split into download and load)".to_string(),
+        };
+        parts.push(format!(
+            "healthy after {}{engine}",
+            duration(ms.max(0) as u64)
+        ));
     }
     let profile = view
         .inventory

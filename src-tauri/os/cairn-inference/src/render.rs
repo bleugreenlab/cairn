@@ -19,6 +19,15 @@
 //! Stop and the failed-start cleanup remove every rank's container, which is
 //! idempotent.
 //!
+//! Every start reports what it does on stderr in cairn-common's versioned
+//! `inference_start_events` vocabulary (`events_prelude`, `CAIRN_FETCH`):
+//! the head first announces every rank's pinned files, then each rank says
+//! when each file is cached, transferring (sampled as it grows), verified or
+//! failed, when its source checkout, image pull or runtime install begins and
+//! ends, and when it launches its engine. A peer's stderr reaches the head's
+//! log over ssh, so the head's executor clocks the whole start from one log
+//! and splits its time into download, preparation and engine load.
+//!
 //! A native profile runs on its one machine as a process of the executor's
 //! account: the only way to Apple silicon's GPU. Its start fetches and
 //! verifies the pinned files as a container's does, into the machine's own
@@ -439,49 +448,177 @@ const HF_GET: &str = r#"hf_get() { if [ -z "${HF_TOKEN:-}" ] && [ -s "$hf/token"
 
 const RUNTIME: &str = r#"if command -v docker >/dev/null 2>&1; then rt=docker; elif command -v podman >/dev/null 2>&1; then rt=podman; else echo "neither docker nor podman is installed on $(hostname)" >&2; exit 1; fi"#;
 
-/// `$hf`, the machine's Hugging Face cache, and [`HF_GET`].
+/// What begins every event line a start prints: cairn-common's
+/// `inference_start_events::START_EVENT_MARKER`, which this facet cannot
+/// name, held equal to it by a test.
+const EVENT_MARKER: &str = "cairn-inference-event/1 ";
+
+/// The helpers a start reports itself with, on stderr, so a peer's events
+/// reach the head's log over ssh like the head's own (see cairn-common's
+/// `inference_start_events`): `cairn_event <event> <rank> [<more JSON>]`,
+/// `cairn_begin`/`cairn_end` around a preparation step, and `cairn_size`, a
+/// file's size on GNU and BSD alike.
+fn events_prelude(out: &mut String) {
+    let _ = write!(
+        out,
+        r#"cairn_event() {{ printf '{EVENT_MARKER}{{"event":"%s","rank":%s%s}}\n' "$1" "$2" "${{3:-}}" >&2; }}
+cairn_begin() {{ cairn_event prepareBegin "$1" ",\"step\":\"$2\""; }}
+cairn_end() {{ cairn_event prepareEnd "$1" ",\"step\":\"$2\",\"cached\":$3"; }}
+cairn_size() {{ stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0; }}
+"#
+    );
+}
+
+/// `cairn_fetch <rank> <file> <expected|-> <url> <dest> <sha256|blob> <pin>`:
+/// fetch one pinned file into `dest` unless it is there, verified against its
+/// pin and landing whole or not at all, saying so as it goes. While the
+/// transfer runs it samples the partial file's size every
+/// `cairn_progress_every` ticks of 0.2s. A transfer or verification that
+/// fails says why, removes the partial file and ends the start.
+const CAIRN_FETCH: &str = r#"cairn_progress_every=10
+cairn_verify() {
+  case "$2" in
+    sha256) echo "$3  $1" | sha256sum -c --quiet - ;;
+    blob) [ "$({ printf 'blob %d\0' "$(wc -c <"$1")"; cat "$1"; } | sha1sum | cut -d ' ' -f 1)" = "$3" ] ;;
+    *) return 1 ;;
+  esac
+}
+cairn_fetch() {
+  local rank="$1" id="$2" expected="$3" url="$4" f="$5" kind="$6" pin="$7" pid ticks=0
+  if [ -f "$f" ]; then
+    cairn_event cached "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  if [ "$expected" = - ]; then
+    cairn_event fetchBegin "$rank" ",\"file\":\"$id\""
+  else
+    cairn_event fetchBegin "$rank" ",\"file\":\"$id\",\"expected\":$expected"
+  fi
+  hf_get "$url" "$f.part" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.2
+    ticks=$((ticks + 1))
+    if [ $((ticks % cairn_progress_every)) -eq 0 ] && [ -f "$f.part" ]; then
+      cairn_event fetchProgress "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f.part")"
+    fi
+  done
+  if ! wait "$pid"; then
+    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"transfer\""
+    rm -f "$f.part"
+    exit 1
+  fi
+  if ! cairn_verify "$f.part" "$kind" "$pin"; then
+    echo "$id does not match its pinned $kind" >&2
+    cairn_event fetchFailed "$rank" ",\"file\":\"$id\",\"reason\":\"checksum\""
+    rm -f "$f.part"
+    exit 1
+  fi
+  mv "$f.part" "$f"
+  cairn_event fetchEnd "$rank" ",\"file\":\"$id\",\"bytes\":$(cairn_size "$f")"
+}
+"#;
+
+/// `$hf`, the machine's Hugging Face cache, [`HF_GET`] and [`CAIRN_FETCH`].
+/// Needs [`events_prelude`] before it.
 fn cache_prelude(out: &mut String) {
     out.push_str("hf=\"${HF_HOME:-$HOME/.cache/huggingface}\"\n");
     out.push_str(HF_GET);
     out.push('\n');
+    out.push_str(CAIRN_FETCH);
 }
 
-/// Fetch every pinned file into `$hf` before the server starts, each
-/// verified against its pin and landing whole or not at all, and make each
-/// pinned repository's directory there.
-fn fetch_pinned(out: &mut String, profile: &InferenceProfile) {
-    let fetch = |out: &mut String, repo: &str, revision: &str, path: &str, verify: String| {
+/// A pinned file as its events name it, `repo@revision/path`. It is printed
+/// inside a JSON string by the shell, unescaped, so it may hold nothing JSON
+/// would need escaped; the location checks already keep every real name
+/// within that, and this holds it for the events.
+fn file_id(
+    profile: &InferenceProfile,
+    repo: &str,
+    revision: &str,
+    path: &str,
+) -> Result<String, Refusal> {
+    let id = format!("{repo}@{revision}/{path}");
+    if id
+        .chars()
+        .any(|c| !c.is_ascii_graphic() || matches!(c, '"' | '\\' | '\''))
+    {
+        return Err(Refusal(format!(
+            "profile {} pins {id:?}, whose name a start could not report",
+            profile.id
+        )));
+    }
+    Ok(id)
+}
+
+/// The `fetchPlan` event of rank `rank`, printed literally so it can lead the
+/// head's script before any rank's helpers are defined: every pinned file,
+/// and their bytes when each pins its size.
+fn fetch_plan(out: &mut String, profile: &InferenceProfile, rank: usize) {
+    let sizes: Vec<Option<u64>> = profile
+        .model
+        .config_files
+        .iter()
+        .map(|file| file.size)
+        .chain(profile.model.weights.iter().map(|weight| weight.size))
+        .collect();
+    let bytes = sizes
+        .iter()
+        .copied()
+        .sum::<Option<u64>>()
+        .map_or(String::new(), |bytes| format!(",\"bytes\":{bytes}"));
+    let line = format!(
+        "{EVENT_MARKER}{{\"event\":\"fetchPlan\",\"rank\":{rank},\"files\":{}{bytes}}}",
+        sizes.len()
+    );
+    let _ = writeln!(out, "printf '%s\\n' {} >&2", quote(&line));
+}
+
+/// Fetch every pinned file into `$hf` before the server starts, as rank
+/// `rank`, and make each pinned repository's directory there.
+fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Result<(), Refusal> {
+    let mut fetch = |repo: &str,
+                     revision: &str,
+                     path: &str,
+                     size: Option<u64>,
+                     kind: &str,
+                     pin: &str|
+     -> Result<(), Refusal> {
         let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{path}");
         let _ = writeln!(
             out,
-            "f=\"$hf\"/{}\nif [ ! -f \"$f\" ]; then mkdir -p \"$(dirname \"$f\")\"; hf_get {} \"$f.part\"; {verify}; mv \"$f.part\" \"$f\"; fi",
-            quote(cached_path("", repo, revision, path).trim_start_matches('/')),
+            "cairn_fetch {rank} {} {} {} \"$hf\"/{} {kind} {}",
+            quote(&file_id(profile, repo, revision, path)?),
+            size.map_or("-".to_string(), |size| size.to_string()),
             quote(&url),
+            quote(cached_path("", repo, revision, path).trim_start_matches('/')),
+            quote(pin),
         );
+        Ok(())
     };
     for file in &profile.model.config_files {
-        let verify = match (&file.sha256, &file.git_blob) {
-            (Some(sha256), _) => {
-                format!("echo {}\"  $f.part\" | sha256sum -c --quiet -", quote(sha256))
-            }
-            (None, Some(blob)) => format!(
-                "[ \"$({{ printf 'blob %d\\0' \"$(wc -c <\"$f.part\")\"; cat \"$f.part\"; }} | sha1sum | cut -d ' ' -f 1)\" = {} ] || {{ echo \"$f.part does not match its pinned git blob\" >&2; exit 1; }}",
-                quote(blob)
-            ),
+        let (kind, pin) = match (&file.sha256, &file.git_blob) {
+            (Some(sha256), _) => ("sha256", sha256),
+            (None, Some(blob)) => ("blob", blob),
             (None, None) => unreachable!("checked by ConfigFile::problem"),
         };
-        fetch(out, &file.repo, &file.revision, &file.path, verify);
+        fetch(&file.repo, &file.revision, &file.path, file.size, kind, pin)?;
     }
     for weight in &profile.model.weights {
-        let verify = format!(
-            "echo {}\"  $f.part\" | sha256sum -c --quiet -",
-            quote(&weight.sha256)
-        );
-        fetch(out, &weight.repo, &weight.revision, &weight.path, verify);
+        fetch(
+            &weight.repo,
+            &weight.revision,
+            &weight.path,
+            weight.size,
+            "sha256",
+            &weight.sha256,
+        )?;
     }
     for repo in profile.model.repos() {
         let _ = writeln!(out, "mkdir -p \"$hf\"/{}", quote(&cache_dir(repo)));
     }
+    Ok(())
 }
 
 /// The script one rank runs on its own machine.
@@ -499,6 +636,7 @@ fn rank_script(
     out.push_str("set -euo pipefail\n");
     out.push_str(RUNTIME);
     out.push('\n');
+    events_prelude(&mut out);
     let cache = mounts_cache(container);
     if cache {
         cache_prelude(&mut out);
@@ -509,7 +647,7 @@ fn rank_script(
         let _ = writeln!(out, "src=\"{SOURCES}/{}\"", files.commit);
         let _ = writeln!(
             out,
-            "if [ ! -d \"$src/.git\" ]; then rm -rf \"$src.part\"; mkdir -p \"$src.part\"; git -C \"$src.part\" init -q; git -C \"$src.part\" fetch -q --depth 1 {} {}; git -C \"$src.part\" checkout -q FETCH_HEAD; mv \"$src.part\" \"$src\"; fi",
+            "cairn_begin {rank} source\nif [ ! -d \"$src/.git\" ]; then rm -rf \"$src.part\"; mkdir -p \"$src.part\"; git -C \"$src.part\" init -q; git -C \"$src.part\" fetch -q --depth 1 {} {}; git -C \"$src.part\" checkout -q FETCH_HEAD; mv \"$src.part\" \"$src\"; cairn_end {rank} source false; else cairn_end {rank} source true; fi",
             quote(&files.url),
             quote(&files.commit)
         );
@@ -518,8 +656,17 @@ fn rank_script(
     // Cairn fetches every pinned file before the container starts, since
     // the container reaches the cache only read-only.
     if cache {
-        fetch_pinned(&mut out, profile);
+        fetch_pinned(&mut out, profile, rank)?;
     }
+
+    // The image is pulled as a step of its own, so its time is not taken
+    // for the engine's load.
+    no_newline(profile, &container.image)?;
+    let image = quote(&container.image);
+    let _ = writeln!(
+        out,
+        "cairn_begin {rank} image\nif \"$rt\" image inspect {image} >/dev/null 2>&1; then cairn_end {rank} image true; else \"$rt\" pull {image}; cairn_end {rank} image false; fi"
+    );
 
     let _ = writeln!(
         out,
@@ -693,11 +840,11 @@ fn rank_script(
             }
         },
     }
-    no_newline(profile, &container.image)?;
     for arg in &container.args {
         command.push(quote(&fill(arg)?));
     }
     out.push_str(&runtime_flags);
+    let _ = writeln!(out, "cairn_event engineStart {rank}");
     let _ = writeln!(
         out,
         "{}\"$rt\" run {} {}{}",
@@ -725,6 +872,11 @@ fn start_script(
         "#!/usr/bin/env bash\n# Rendered by Cairn from profile {} for deployment {}.\nset -euo pipefail\n{REQUIRE_KEY}",
         profile.id, deployment.id
     );
+    if mounts_cache(container) {
+        for rank in 0..ranks.machines.len() {
+            fetch_plan(&mut out, profile, rank);
+        }
+    }
     for (rank, peer) in ranks.machines.iter().enumerate().skip(1) {
         let script = rank_script(profile, container, deployment, ranks, rank)?;
         let address = peer.address.as_deref().expect("checked by Ranks::of");
@@ -865,13 +1017,13 @@ stop_server() {{
 }
 
 /// Fetch the artifact into `$art`, check its hash and make it runnable, once:
-/// `$art/.complete` marks one that was.
+/// `$art/.complete` marks one that was. Reported as the `runtime` step.
 fn install_artifact(out: &mut String, native: &Native) {
     let artifact = &native.artifact;
     let file = format!("\"$art\"/{}", quote(artifact.file_name()));
     let _ = writeln!(
         out,
-        "if [ ! -f \"$art/.complete\" ]; then\n  rm -rf \"$art\"\n  mkdir -p \"$art\"\n  curl -fsSL --retry 3 -o {file} {url}\n  echo {sha}\"  \"{file} | sha256sum -c --quiet -",
+        "cairn_begin 0 runtime\nif [ ! -f \"$art/.complete\" ]; then\n  rm -rf \"$art\"\n  mkdir -p \"$art\"\n  curl -fsSL --retry 3 -o {file} {url}\n  echo {sha}\"  \"{file} | sha256sum -c --quiet -",
         url = quote(&artifact.url),
         sha = quote(&artifact.sha256),
     );
@@ -891,7 +1043,9 @@ fn install_artifact(out: &mut String, native: &Native) {
             );
         }
     }
-    out.push_str("  touch \"$art/.complete\"\nfi\n");
+    out.push_str(
+        "  touch \"$art/.complete\"\n  cairn_end 0 runtime false\nelse\n  cairn_end 0 runtime true\nfi\n",
+    );
 }
 
 fn native_start_script(
@@ -909,8 +1063,10 @@ fn native_start_script(
         native.server.label(),
         native.artifact.version.replace(['\n', '\r'], " "),
     );
+    events_prelude(&mut out);
     cache_prelude(&mut out);
-    fetch_pinned(&mut out, profile);
+    fetch_plan(&mut out, profile, 0);
+    fetch_pinned(&mut out, profile, 0)?;
     native_prelude(&mut out, native, deployment);
     install_artifact(&mut out, native);
 
@@ -997,7 +1153,7 @@ fn native_start_script(
     ));
     let _ = writeln!(
         out,
-        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\"",
+        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\"",
         command.join(" "),
     );
     let answered = match native.server {
@@ -1542,13 +1698,14 @@ mod tests {
             );
         }
         assert!(
-            gang.contains("hf_get 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json'"),
-            "vLLM's config files are fetched before it starts"
+            gang.contains("cairn_fetch 1 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json' 727 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json'"),
+            "vLLM's config files are fetched before it starts, on every rank"
         );
-        assert!(gang.contains("= '8b4b87fc69023e7a224eb6563753aaf3223d8b98' ]"));
+        assert!(gang.contains("cairn_fetch 0 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp@6821d6ad3681a4b137b066b76094fa82ebd0a380/config.json'"));
+        assert!(gang.contains(" blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'\n"));
         assert!(
-            gang.contains("hf_get 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors'"),
-            "and so are its weights"
+            gang.contains("1073741824 'https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Vision-Exp/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/model-00001-of-00049.safetensors'"),
+            "and so are its weights, with their pinned size"
         );
     }
 
@@ -1857,8 +2014,14 @@ mod tests {
         assert!(start.contains("art=\"$HOME/.cairn/inference/artifacts\"/'a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8'"));
         assert!(start.contains("| sha256sum -c --quiet -"));
         assert!(
-            start.contains("hf_get 'https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"),
+            start.contains("cairn_fetch 0 'Qwen/Qwen3-Embedding-4B-GGUF@6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf' 1073741824 'https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/resolve/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf'"),
             "the weights are fetched and verified as a container's are"
+        );
+        assert!(start.contains("cairn_begin 0 runtime\nif [ ! -f \"$art/.complete\" ]; then"));
+        assert!(
+            start.find("cairn_event engineStart 0\nnohup env").unwrap()
+                > start.find("stop_server\n").unwrap(),
+            "the engine's load is timed from its launch"
         );
         assert!(
             start.contains("\"$art\"/'llama-b12283/llama-server' '-m' \"$hf\"'/hub/models--Qwen--Qwen3-Embedding-4B-GGUF/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380/Qwen3-Embedding-4B-Q8_0.gguf' '--alias' 'Qwen/Qwen3-Embedding-4B'"),
@@ -2064,6 +2227,278 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    }
+
+    #[test]
+    fn every_rank_pulls_its_image_and_reports_its_launch() {
+        let start = render(
+            &dspark(),
+            &deployment("d", &["bginf-sp1", "bginf-sp2"], 8888),
+            &sparks(),
+        )
+        .unwrap()
+        .start;
+        let image = format!("'ghcr.io/anemll/dspark-vllm-gx10@sha256:{SHA}'");
+        for rank in [1, 0] {
+            let pull = start
+                .find(&format!("cairn_begin {rank} image\nif \"$rt\" image inspect {image} >/dev/null 2>&1; then cairn_end {rank} image true; else \"$rt\" pull {image}; cairn_end {rank} image false; fi"))
+                .unwrap_or_else(|| panic!("rank {rank} pulls its image: {start}"));
+            let launch = start
+                .find(&format!("cairn_event engineStart {rank}\n"))
+                .unwrap();
+            assert!(pull < launch);
+            assert!(start[launch..]
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("\"$rt\" run -d"));
+            assert!(start.contains(&format!(
+                "cairn_begin {rank} source\nif [ ! -d \"$src/.git\" ]"
+            )));
+        }
+    }
+
+    #[test]
+    fn the_event_marker_is_the_one_the_executor_reads() {
+        assert_eq!(
+            EVENT_MARKER,
+            cairn_common::inference_start_events::START_EVENT_MARKER
+        );
+    }
+
+    /// The head announces every rank's fetch before any rank runs, as the
+    /// shell prints it.
+    #[cfg(unix)]
+    #[test]
+    fn the_head_announces_every_ranks_fetch_first() {
+        use cairn_common::inference_start_events::StartEvent;
+
+        let start = render(
+            &dspark(),
+            &deployment("d", &["bginf-sp1", "bginf-sp2"], 8888),
+            &sparks(),
+        )
+        .unwrap()
+        .start;
+        let head: String = start
+            .lines()
+            .take_while(|line| !line.starts_with("# rank"))
+            .filter(|line| line.starts_with("printf"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&head)
+            .output()
+            .unwrap();
+        let plans: Vec<StartEvent> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(StartEvent::from_line)
+            .collect();
+        let plan = |rank| StartEvent::FetchPlan {
+            rank,
+            files: 3,
+            bytes: Some(727 + 11_422_947 + (1 << 30)),
+        };
+        assert_eq!(plans, [plan(0), plan(1)]);
+
+        let mut unsized_profile = dspark();
+        unsized_profile.model.weights[0].size = None;
+        let start = render(
+            &unsized_profile,
+            &deployment("d", &["bginf-sp1", "bginf-sp2"], 8888),
+            &sparks(),
+        )
+        .unwrap()
+        .start;
+        assert!(start.contains(r#"{"event":"fetchPlan","rank":0,"files":3}'"#));
+    }
+
+    #[test]
+    fn a_file_name_an_event_could_not_carry_is_refused() {
+        let mut profile = embedder();
+        profile.model.weights[0].path = "model\"x.gguf".into();
+        render(&profile, &deployment("embed", &["fedora"], 8090), &fedora()).unwrap_err();
+    }
+
+    /// What the rendered fetch helper does in bash, and what it says on
+    /// stderr, parsed as the executor parses it.
+    #[cfg(unix)]
+    mod fetch_helper {
+        use super::*;
+        use cairn_common::inference_start_events::{FetchFailure, StartEvent};
+
+        struct Ran {
+            ok: bool,
+            events: Vec<StartEvent>,
+            stdout: String,
+        }
+
+        /// Run `body` after the rendered preludes, in a scratch directory
+        /// `$d` holding `$src`, 5000 zero bytes, whose sha256 is `$pin`.
+        fn run(dir: &std::path::Path, body: &str) -> Ran {
+            let mut script = String::from("set -euo pipefail\n");
+            events_prelude(&mut script);
+            cache_prelude(&mut script);
+            script.push_str("cairn_progress_every=1\n");
+            script.push_str("src=\"$d/src\"; head -c 5000 /dev/zero >\"$src\"; pin=\"$(sha256sum \"$src\" | cut -d ' ' -f 1)\"\n");
+            script.push_str(body);
+            let output = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("d", dir)
+                .env("HF_HOME", dir.join("hf"))
+                .env_remove("HF_TOKEN")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Ran {
+                ok: output.status.success(),
+                events: stderr.lines().filter_map(StartEvent::from_line).collect(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            }
+        }
+
+        fn samples(events: &[StartEvent]) -> Vec<u64> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    StartEvent::FetchProgress { bytes, .. } => Some(*bytes),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_growing_transfer_is_sampled_and_an_unknown_size_is_not_invented() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = run(
+                dir.path(),
+                "hf_get() { for i in 1 2 3 4 5; do head -c 1000 /dev/zero >>\"$2\"; sleep 0.3; done; }\ncairn_fetch 2 'o/m@r/w.gguf' - unused \"$d/hf/w.gguf\" sha256 \"$pin\"\n",
+            );
+            assert!(ran.ok, "{:?}", ran.events);
+            let file = || "o/m@r/w.gguf".to_string();
+            assert_eq!(
+                ran.events.first(),
+                Some(&StartEvent::FetchBegin {
+                    rank: 2,
+                    file: file(),
+                    expected: None
+                })
+            );
+            assert_eq!(
+                ran.events.last(),
+                Some(&StartEvent::FetchEnd {
+                    rank: 2,
+                    file: file(),
+                    bytes: 5000
+                })
+            );
+            let samples = samples(&ran.events);
+            assert!(samples.windows(2).all(|w| w[0] <= w[1]), "{samples:?}");
+            assert!(
+                samples.first() < samples.last() && samples.len() >= 3,
+                "{samples:?}"
+            );
+            assert!(dir.path().join("hf/w.gguf").exists());
+            assert!(!dir.path().join("hf/w.gguf.part").exists());
+        }
+
+        #[test]
+        fn a_fetched_file_is_cached_the_next_time_and_transfers_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = run(
+                dir.path(),
+                "cairn_fetch 0 'o/m@r/a' 5000 \"file://$src\" \"$d/hf/a\" sha256 \"$pin\"\nhf_get() { echo transferred; }\ncairn_fetch 0 'o/m@r/a' 5000 \"file://$src\" \"$d/hf/a\" sha256 \"$pin\"\n",
+            );
+            assert!(ran.ok, "{:?}", ran.events);
+            assert_eq!(
+                ran.events.first(),
+                Some(&StartEvent::FetchBegin {
+                    rank: 0,
+                    file: "o/m@r/a".into(),
+                    expected: Some(5000)
+                })
+            );
+            let begins = ran
+                .events
+                .iter()
+                .filter(|event| matches!(event, StartEvent::FetchBegin { .. }))
+                .count();
+            assert_eq!(begins, 1);
+            assert_eq!(
+                &ran.events[ran.events.len() - 2..],
+                [
+                    StartEvent::FetchEnd {
+                        rank: 0,
+                        file: "o/m@r/a".into(),
+                        bytes: 5000
+                    },
+                    StartEvent::Cached {
+                        rank: 0,
+                        file: "o/m@r/a".into(),
+                        bytes: 5000
+                    }
+                ]
+            );
+            assert!(!ran.stdout.contains("transferred"));
+        }
+
+        #[test]
+        fn a_checksum_or_transfer_failure_leaves_nothing_and_ends_the_start() {
+            let dir = tempfile::tempdir().unwrap();
+            let wrong = "0".repeat(64);
+            let ran = run(
+                dir.path(),
+                &format!("cairn_fetch 0 'o/m@r/b' - \"file://$src\" \"$d/hf/b\" sha256 {wrong}\necho unreachable\n"),
+            );
+            assert!(!ran.ok);
+            assert_eq!(
+                ran.events.last(),
+                Some(&StartEvent::FetchFailed {
+                    rank: 0,
+                    file: "o/m@r/b".into(),
+                    reason: FetchFailure::Checksum
+                })
+            );
+            assert!(!ran.stdout.contains("unreachable"));
+            assert!(!dir.path().join("hf/b").exists());
+            assert!(!dir.path().join("hf/b.part").exists());
+
+            let ran = run(
+                dir.path(),
+                "hf_get() { head -c 10 /dev/zero >\"$2\"; return 22; }\ncairn_fetch 0 'o/m@r/c' - unused \"$d/hf/c\" sha256 \"$pin\"\necho unreachable\n",
+            );
+            assert!(!ran.ok);
+            assert!(matches!(
+                ran.events.last(),
+                Some(StartEvent::FetchFailed {
+                    reason: FetchFailure::Transfer,
+                    ..
+                })
+            ));
+            assert!(!ran.stdout.contains("unreachable"));
+            assert!(!dir.path().join("hf/c.part").exists());
+        }
+
+        #[test]
+        fn a_transfer_that_restarts_samples_a_smaller_size() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = run(
+                dir.path(),
+                "hf_get() { head -c 3000 /dev/zero >\"$2\"; sleep 0.5; head -c 500 /dev/zero >\"$2\"; sleep 0.5; head -c 4500 /dev/zero >>\"$2\"; sleep 0.3; }\ncairn_fetch 0 'o/m@r/d' 5000 unused \"$d/hf/d\" sha256 \"$pin\"\n",
+            );
+            assert!(ran.ok, "{:?}", ran.events);
+            let samples = samples(&ran.events);
+            assert!(
+                samples.windows(2).any(|w| w[1] < w[0]),
+                "the restart shows as a smaller sample: {samples:?}"
+            );
+            assert!(matches!(
+                ran.events.last(),
+                Some(StartEvent::FetchEnd { bytes: 5000, .. })
+            ));
+        }
     }
 
     #[test]

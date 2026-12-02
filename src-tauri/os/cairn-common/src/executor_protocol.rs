@@ -6,7 +6,7 @@
 
 use crate::protocol::{CallbackRequest, CallbackResponse};
 use crate::wire_vocabulary::{
-    CellAdmissionKind, CellPriority, Measurement, MeasurementGap, MeasurementReading,
+    CellAdmissionKind, CellPriority, Measurement, MeasurementGap, MeasurementReading, PrepareStep,
     ResidentRelayId, ResidentRuntimeAsset, ServiceBounds,
 };
 use serde::{Deserialize, Serialize};
@@ -10253,7 +10253,24 @@ pub struct LearnedResourceEstimate {
 /// Cairn packages. What a runner gets wrong talking to an older executor:
 /// nothing; the item is shaped like any shell-launched command. No
 /// [`ProcessBatchItem`] field, sentinel or default changes.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 182;
+///
+/// Version 183 (cairn/7922) splits an inference start's time into weight
+/// download, other preparation and engine load. A rendered start's helper
+/// prints versioned events ([`crate::inference_start_events`]) into the
+/// start's output, peer ranks' included, and the head clocks them:
+/// [`DeploymentPhaseReport::Starting`] gains a defaulted `progress`
+/// ([`StartProgress`]), and [`DeploymentPhaseReport::Healthy`] replaces
+/// `downloaded` with a defaulted `timing` ([`StartTiming`]). What a runner
+/// gets wrong talking to an older executor: that executor sends no timing, so
+/// every load it heads is recorded as unsplit, and the runner, which now
+/// derives every pool window and expected load only from a measured engine
+/// load, silently falls back to the built-in windows for each pool that
+/// executor heads; its `downloaded` is dropped. That is a wrong read rather
+/// than a refusal, so the number moves. A `DeploymentReport` travels the
+/// plain control channel rather than the retained queue, so a final Healthy
+/// lost to a link drop leaves its load unsplit too, which is the same safe
+/// fallback.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 183;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -27923,17 +27940,23 @@ pub struct DeploymentScript {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum DeploymentPhaseReport {
-    Starting,
+    /// The start script is running. `progress` is what its Cairn-rendered
+    /// helper has said so far ([`crate::inference_start_events`]); `None`
+    /// before it said anything, and always for a script Cairn did not render.
+    Starting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<StartProgress>,
+    },
     /// The health URL answers 2xx, though the start script may still be
     /// running. `ran_start` is false when it already answered, so the start
-    /// script was not run. `downloaded` is true when the start script's
-    /// output shows it pulled a container image before the model served, so
-    /// the load took longer than a reload from the machine's cache would.
+    /// script was not run. `timing` splits a start that ran into weight
+    /// download, other preparation and engine load, as the head clocked its
+    /// script's events; `None` when no start ran.
     Healthy {
         #[serde(default)]
         ran_start: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        downloaded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<StartTiming>,
     },
     Stopping,
     /// The health URL does not answer: after a stop, or on a probe.
@@ -27941,6 +27964,82 @@ pub enum DeploymentPhaseReport {
     Failed {
         reason: String,
     },
+}
+
+/// What a start is doing now.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StartStep {
+    /// Fetching pinned weight and configuration files.
+    Weights,
+    Prepare(PrepareStep),
+    /// The engine was launched and is loading its model.
+    EngineLoad,
+}
+
+/// Pinned-file bytes of a start. `done` counts bytes transferred by this start,
+/// those still in flight included; `cached` counts bytes that were already on
+/// the machines. `total` is the sum every rank's manifest declares, `None`
+/// when any file declared no size: an unknown total is never estimated.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightBytes {
+    pub done: u64,
+    pub cached: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// A running start's progress, as its head reads its script's events.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartProgress {
+    pub step: StartStep,
+    /// The rank whose event set `step`.
+    pub rank: u32,
+    pub weights: WeightBytes,
+}
+
+/// One preparation step of a finished start.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepTiming {
+    pub step: PrepareStep,
+    pub rank: u32,
+    pub ms: u64,
+    /// Nothing was fetched: the step found its result already there.
+    pub cached: bool,
+}
+
+/// The pinned files of a finished start.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WeightTotals {
+    pub transferred: u64,
+    pub cached: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    pub files_fetched: u32,
+    pub files_cached: u32,
+}
+
+/// How a start that ran spent its time, from the head receiving the command
+/// to its health check answering. `download_ms` is the wall-clock union of
+/// every rank's fetches, so ranks fetching at once are not summed.
+/// `engine_load_ms` runs from the last rank's engine launch to health, `None`
+/// when the script announced no launch (one Cairn did not render); it is what
+/// a reload costs. `prepare_ms` is the rest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StartTiming {
+    pub total_ms: u64,
+    pub download_ms: u64,
+    pub prepare_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_load_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepTiming>,
+    pub weights: WeightTotals,
 }
 
 /// A model placement holds resident on one machine, as the runner's placement
@@ -29752,9 +29851,85 @@ mod tests {
             ExecutorMessage::DeploymentReport {
                 command_id: "start-1".into(),
                 deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Starting { progress: None },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "start-1".into(),
+                deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Starting {
+                    progress: Some(StartProgress {
+                        step: StartStep::Weights,
+                        rank: 1,
+                        weights: WeightBytes {
+                            done: 8_000_000_000,
+                            cached: 727,
+                            total: Some(16_800_000_000),
+                        },
+                    }),
+                },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "start-1".into(),
+                deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Starting {
+                    progress: Some(StartProgress {
+                        step: StartStep::Prepare(PrepareStep::Image),
+                        rank: 0,
+                        weights: WeightBytes {
+                            done: 4_096,
+                            cached: 0,
+                            total: None,
+                        },
+                    }),
+                },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "start-1".into(),
+                deployment: "dsv4f-tp2".into(),
                 phase: DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: true,
+                    timing: Some(StartTiming {
+                        total_ms: 524_000,
+                        download_ms: 511_000,
+                        prepare_ms: 8_000,
+                        engine_load_ms: Some(5_000),
+                        steps: vec![StepTiming {
+                            step: PrepareStep::Image,
+                            rank: 0,
+                            ms: 2_000,
+                            cached: true,
+                        }],
+                        weights: WeightTotals {
+                            transferred: 16_800_000_000,
+                            cached: 0,
+                            total: Some(16_800_000_000),
+                            files_fetched: 4,
+                            files_cached: 0,
+                        },
+                    }),
+                },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "start-1".into(),
+                deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Healthy {
+                    ran_start: true,
+                    timing: Some(StartTiming {
+                        total_ms: 30_000,
+                        download_ms: 0,
+                        prepare_ms: 30_000,
+                        engine_load_ms: None,
+                        steps: vec![],
+                        weights: WeightTotals::default(),
+                    }),
+                },
+            },
+            ExecutorMessage::DeploymentReport {
+                command_id: "probe-1".into(),
+                deployment: "dsv4f-tp2".into(),
+                phase: DeploymentPhaseReport::Healthy {
+                    ran_start: false,
+                    timing: None,
                 },
             },
             ExecutorMessage::DeploymentReport {

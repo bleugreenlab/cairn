@@ -24,6 +24,7 @@ pub mod home_retention;
 pub mod identity;
 pub mod ids;
 pub mod imports;
+pub mod inference_start_events;
 pub mod install_staging;
 pub mod kernel_lock;
 #[cfg(unix)]

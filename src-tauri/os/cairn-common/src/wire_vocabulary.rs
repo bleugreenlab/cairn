@@ -297,3 +297,17 @@ impl<T> Measurement<T> {
         now_unix_ms.saturating_sub(self.measured_at_unix_ms)
     }
 }
+
+/// A preparation step of a rendered inference start other than fetching
+/// weights: what a start's events name (`inference_start_events`) and what
+/// the executor reports of them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum PrepareStep {
+    /// Checking out the profile's pinned source files.
+    Source,
+    /// Pulling the container image.
+    Image,
+    /// Fetching and installing a native engine's pinned artifact.
+    Runtime,
+}

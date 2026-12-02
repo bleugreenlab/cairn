@@ -199,7 +199,7 @@ impl Host for Fleet {
 }
 
 /// Each pool's windows: the idle override, else derived from what a reload
-/// costs now, the slowest of its deployments' reference loads
+/// costs now, the slowest of its deployments' measured engine loads
 /// ([`inference_control::reference_load`]).
 fn pool_settings(
     pools: &[Pool],
@@ -216,8 +216,7 @@ fn pool_settings(
                 .filter_map(|a| inference_control::reference_load(history.get(&a.deployment)?))
                 .filter_map(|load| {
                     Some(MeasuredLoad {
-                        secs: load.load_ms?.div_ceil(1_000),
-                        cold: load.cold,
+                        secs: load.engine_load_ms()?.div_ceil(1_000),
                     })
                 })
                 .max_by_key(|load| load.secs);

@@ -50,7 +50,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use cairn_common::executor_protocol::DeploymentApiKey;
+use cairn_common::executor_protocol::{DeploymentApiKey, StartTiming};
 use cairn_db::turso::params;
 use cairn_inference::control::{Phase, START_REPORT_BOUND_SECS, STOP_REPORT_BOUND_SECS};
 use cairn_inference::verify::{self, ChatSample, EmbedSample, Speeds, Stage};
@@ -226,6 +226,8 @@ pub struct VerificationRow {
     /// What `footprint` was read from, as its load recorded it
     /// ([`FootprintSource`]); `None` before sources were recorded.
     pub footprint_source: Option<String>,
+    /// How the load it measured spent its time, when its head split it.
+    pub timing: Option<StartTiming>,
     /// The context the profile configures, confirmed enforced; the endpoint's
     /// own maximum when the profile configures none.
     pub context_tokens: Option<i64>,
@@ -290,7 +292,7 @@ const COLUMNS: &str =
     "id, profile_id, profile_digest, pool_id, deployment_id, machines_json, requested_by,
     started_at, finished_at, outcome, stage, reason, load_ms, footprint_json, context_tokens,
     kv_tokens, ttft_ms, decode_tps, prefill_tps, embed_tps, engine_version, generation_id, run_id,
-    created_deployment, footprint_source, endpoint_max_tokens";
+    created_deployment, footprint_source, endpoint_max_tokens, timing_json";
 
 fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::storage::DbError> {
     Ok(VerificationRow {
@@ -322,6 +324,9 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
         created_deployment: row.i64(23)? != 0,
         footprint_source: row.opt_text(24)?,
         endpoint_max_tokens: row.opt_i64(25)?,
+        timing: row
+            .opt_text(26)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -407,6 +412,7 @@ fn served_context(
 #[derive(Debug, Default)]
 struct Measured {
     load_ms: Option<u64>,
+    timing: Option<StartTiming>,
     footprint: Option<BTreeMap<String, u64>>,
     footprint_source: Option<FootprintSource>,
     context: Option<u64>,
@@ -420,7 +426,8 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
     db.execute(
         "UPDATE inference_verifications SET load_ms = ?2, footprint_json = ?3, context_tokens = ?4,
                 kv_tokens = ?5, ttft_ms = ?6, decode_tps = ?7, prefill_tps = ?8, embed_tps = ?9,
-                engine_version = ?10, footprint_source = ?11, endpoint_max_tokens = ?12
+                engine_version = ?10, footprint_source = ?11, endpoint_max_tokens = ?12,
+                timing_json = ?13
           WHERE id = ?1",
         params![
             id,
@@ -436,7 +443,10 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
             m.speeds.embed_tps,
             m.version.clone(),
             m.footprint_source.map(FootprintSource::as_str),
-            m.endpoint_max.map(|v| v as i64)
+            m.endpoint_max.map(|v| v as i64),
+            m.timing
+                .as_ref()
+                .map(|t| serde_json::to_string(t).expect("timings serialize"))
         ],
     )
     .await
@@ -1235,6 +1245,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             });
         if let Some(load) = &load {
             measured.load_ms = load.load_ms;
+            measured.timing = load.timing.clone();
             measured.footprint = load.footprint_evidence(attributed_only).cloned();
             measured.footprint_source = measured
                 .footprint
@@ -1944,8 +1955,9 @@ machines:
                     self.db
                                 .execute(
                                     "INSERT INTO inference_deployment_loads
-                                       (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, footprint_json)
-                                     VALUES (?1, 'r', ?2, ?2, 'healthy', 42000, '{\"box\":9663676416}')",
+                                       (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, footprint_json, timing_json)
+                                     VALUES (?1, 'r', ?2, ?2, 'healthy', 42000, '{\"box\":9663676416}',
+                                             '{\"totalMs\":42000,\"downloadMs\":30000,\"prepareMs\":2000,\"engineLoadMs\":10000,\"weights\":{\"transferred\":0,\"cached\":0,\"filesFetched\":0,\"filesCached\":0}}')",
                                     params![deployment, now],
                                 )
                                 .await
@@ -2426,6 +2438,11 @@ machines:
         assert_eq!(row.stage, "done");
         assert_eq!(row.pool, "box");
         assert_eq!(row.load_ms, Some(42_000));
+        assert_eq!(
+            row.timing.as_ref().and_then(|timing| timing.engine_load_ms),
+            Some(10_000),
+            "the verification keeps how its load divided"
+        );
         assert_eq!(row.footprint.as_ref().unwrap()["box"], 9 << 30);
         assert_eq!(row.embed_tps, Some(2_000.0));
         assert_eq!(row.engine_version.as_deref(), Some("0.32.0"));

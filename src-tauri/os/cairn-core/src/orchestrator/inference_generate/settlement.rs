@@ -358,6 +358,7 @@ mod tests {
             load_ms: Some(524_000),
             footprint: Some(BTreeMap::from([("box".to_string(), 16u64 << 30)])),
             footprint_source: None,
+            timing: None,
             context_tokens: Some(131_072),
             endpoint_max_tokens: None,
             kv_tokens: None,

@@ -1230,10 +1230,12 @@ dependencies = [
 name = "cairn-inference"
 version = "0.13.8"
 dependencies = [
+ "cairn-common",
  "cairn-models-types",
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
 ]
 
 [[package]]

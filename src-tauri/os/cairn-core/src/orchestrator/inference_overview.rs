@@ -19,7 +19,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_common::executor_protocol::{
-    model_gpus, EngineMemoryReading, ExecutorHealthSnapshot, GpuMemory, GpuVendor,
+    model_gpus, EngineMemoryReading, ExecutorHealthSnapshot, GpuMemory, GpuVendor, StartProgress,
+    StartStep,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_inference::control::Phase;
@@ -119,11 +120,28 @@ pub struct RunningModel {
 #[serde(rename_all = "camelCase")]
 pub struct Loading {
     pub elapsed_ms: u64,
-    /// What a reload of this deployment costs now, as its pool's windows
-    /// weigh it ([`inference_control::reference_load`]).
+    /// What a reload of this deployment costs now: its latest measured
+    /// engine load, as its pool's windows weigh it
+    /// ([`inference_control::reference_load`]).
     pub expected_ms: Option<u64>,
     /// Requests waiting for it.
     pub waiting: u32,
+    /// What its start is doing now, as its head last reported; `None` before
+    /// the head said anything, and for a start Cairn did not render.
+    pub step: Option<StartStep>,
+    /// How far its pinned files have arrived, with the same provenance.
+    pub download: Option<DownloadProgress>,
+}
+
+/// A start's pinned files so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    /// Bytes on the machines now: transferred by this start, in flight
+    /// included, plus those already cached.
+    pub bytes: u64,
+    /// Every rank's pinned bytes; `None` when a file pins no size.
+    pub total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -374,6 +392,8 @@ pub(crate) struct Sources<'a> {
     pub inventory: &'a Inventory,
     pub phases: &'a BTreeMap<DeploymentId, Phase>,
     pub loads: &'a BTreeMap<DeploymentId, Vec<LoadRow>>,
+    /// Each starting deployment's latest progress from its head.
+    pub progress: &'a BTreeMap<DeploymentId, StartProgress>,
     /// What placement holds and decides about local models.
     pub models: &'a ModelsView,
     pub machines: &'a BTreeMap<String, MachineFacts>,
@@ -452,7 +472,21 @@ impl Sources<'_> {
     }
 
     fn reference_load_ms(&self, deployment: &DeploymentId) -> Option<u64> {
-        inference_control::reference_load(self.loads.get(deployment)?)?.load_ms
+        inference_control::reference_load(self.loads.get(deployment)?)?.engine_load_ms()
+    }
+
+    /// The reference load of a deployment of `profile` on the pool keyed
+    /// `pool`.
+    fn profile_load_ms(&self, profile: &InferenceProfile, pool: &str) -> Option<u64> {
+        self.inventory
+            .deployments
+            .values()
+            .filter(|d| d.profile == profile.id)
+            .filter(|d| {
+                self.pool_of(&d.id)
+                    .is_some_and(|p| p.key.to_string() == pool)
+            })
+            .find_map(|d| self.reference_load_ms(&d.id))
     }
 
     /// The newest measured footprint, per machine, among those that are
@@ -493,10 +527,16 @@ impl Sources<'_> {
         let resident = self.models.resident(deployment);
         let waiting = self.waiting(deployment);
         let expected_ms = self.reference_load_ms(deployment);
+        let progress = self.progress.get(deployment);
         let loading = |at: i64| Loading {
             elapsed_ms: since(self.now, at),
             expected_ms,
             waiting: waiting.len() as u32,
+            step: progress.map(|progress| progress.step),
+            download: progress.map(|progress| DownloadProgress {
+                bytes: progress.weights.done + progress.weights.cached,
+                total: progress.weights.total,
+            }),
         };
         let (state, loading, failed) = match self.phases.get(deployment) {
             Some(Phase::Healthy { .. }) => (RunningState::Ready, None, None),
@@ -1123,10 +1163,14 @@ impl Sources<'_> {
                         .and_then(LoadRow::peak_evidence)
                         .filter(|_| passed)
                         .map(|peak| peak.values().sum()),
+                    // The engine's own load: a verification's startup total
+                    // may be mostly its first download.
                     load_ms: row
-                        .load_ms
-                        .filter(|_| passed)
-                        .and_then(|ms| u64::try_from(ms).ok()),
+                        .timing
+                        .as_ref()
+                        .and_then(|timing| timing.engine_load_ms)
+                        .or_else(|| self.profile_load_ms(profile, &row.pool))
+                        .filter(|_| passed),
                     decode_tokens_per_sec: row.decode_tps.or(row.embed_tps).filter(|_| passed),
                     first_token_ms: row
                         .ttft_ms
@@ -1374,6 +1418,7 @@ async fn with_sources<T>(
     let inventory = super::inference_route::served_inventory(orch).await?;
     let phases = inference_control::deployment_phases(db).await?;
     let loads = inference_control::load_history(db).await?;
+    let progress = inference_control::start_progress(db).await?;
     let models = models::view(orch).await?;
     let machines: BTreeMap<String, MachineFacts> = orch
         .fleet
@@ -1412,6 +1457,7 @@ async fn with_sources<T>(
         inventory: &inventory,
         phases: &phases,
         loads: &loads,
+        progress: &progress,
         models: &models,
         machines: &machines,
         engines: &engines,
@@ -2026,7 +2072,16 @@ deployments:
             footprint: Some(footprint.iter().map(|(m, b)| (m.to_string(), *b)).collect()),
             footprint_source: Some(inference_control::FootprintSource::GpuReading),
             peak: None,
-            cold: false,
+            timing: Some(engine_loaded(ms)),
+        }
+    }
+
+    /// A start whose whole time was its engine's load.
+    fn engine_loaded(ms: u64) -> cairn_common::executor_protocol::StartTiming {
+        cairn_common::executor_protocol::StartTiming {
+            total_ms: ms,
+            engine_load_ms: Some(ms),
+            ..Default::default()
         }
     }
 
@@ -2050,6 +2105,7 @@ deployments:
         inventory: Inventory,
         phases: BTreeMap<DeploymentId, Phase>,
         loads: BTreeMap<DeploymentId, Vec<LoadRow>>,
+        progress: BTreeMap<DeploymentId, StartProgress>,
         models: ModelsView,
         machines: BTreeMap<String, MachineFacts>,
         engines: BTreeMap<DeploymentId, EngineSummary>,
@@ -2066,6 +2122,7 @@ deployments:
                 inventory: inventory(),
                 phases: BTreeMap::new(),
                 loads: BTreeMap::new(),
+                progress: BTreeMap::new(),
                 models: placement(),
                 machines: BTreeMap::new(),
                 engines: BTreeMap::new(),
@@ -2089,6 +2146,7 @@ deployments:
                 inventory: &self.inventory,
                 phases: &self.phases,
                 loads: &self.loads,
+                progress: &self.progress,
                 models: &self.models,
                 machines: &self.machines,
                 engines: &self.engines,
@@ -2247,8 +2305,77 @@ deployments:
                 elapsed_ms: 180_000,
                 expected_ms: Some(300_000),
                 waiting: 2,
+                step: None,
+                download: None,
             }),
             "the newer load, not the slower"
+        );
+    }
+
+    /// Inkling-2-Mini's case: a first load of 8m 44s, 8m 31s of it fetching
+    /// weights and 5 s of engine load, then a reload under way. The reload is
+    /// expected to take the 5 s, and the page sees how far its weights are.
+    #[test]
+    fn a_loading_model_expects_its_engine_load_and_shows_its_download() {
+        use cairn_common::executor_protocol::{StartTiming, WeightBytes};
+
+        let mut world = World::new();
+        world.phases.insert(
+            "dsv4f-tp2".into(),
+            Phase::Starting {
+                since_ms: 400_000,
+                requested_ms: 420_000,
+            },
+        );
+        let mut first = healthy_load(524_000, &[]);
+        first.timing = Some(StartTiming {
+            total_ms: 524_000,
+            download_ms: 511_000,
+            prepare_ms: 8_000,
+            engine_load_ms: Some(5_000),
+            ..StartTiming::default()
+        });
+        let mut legacy = healthy_load(524_000, &[]);
+        legacy.timing = None;
+        world
+            .loads
+            .insert("dsv4f-tp2".into(), vec![legacy.clone(), first]);
+        world.progress.insert(
+            "dsv4f-tp2".into(),
+            StartProgress {
+                step: StartStep::Weights,
+                rank: 1,
+                weights: WeightBytes {
+                    done: 6_000_000_000,
+                    cached: 727,
+                    total: Some(16_800_000_000),
+                },
+            },
+        );
+        let overview = world.overview();
+        let loading = pool(&overview, SPARKS).running[0].loading.unwrap();
+        assert_eq!(
+            loading.expected_ms,
+            Some(5_000),
+            "the unsplit load is passed over"
+        );
+        assert_eq!(loading.step, Some(StartStep::Weights));
+        assert_eq!(
+            loading.download,
+            Some(DownloadProgress {
+                bytes: 6_000_000_727,
+                total: Some(16_800_000_000)
+            })
+        );
+
+        world.loads.insert("dsv4f-tp2".into(), vec![legacy]);
+        world.progress.clear();
+        let overview = world.overview();
+        let loading = pool(&overview, SPARKS).running[0].loading.unwrap();
+        assert_eq!(
+            (loading.expected_ms, loading.download),
+            (None, None),
+            "a startup total is never an estimate"
         );
     }
 
@@ -2332,10 +2459,7 @@ deployments:
             }
         );
         // 6 × 2 min is under the 15-minute floor.
-        let two_minutes = Some(MeasuredLoad {
-            secs: 120,
-            cold: false,
-        });
+        let two_minutes = Some(MeasuredLoad { secs: 120 });
         world.sparks().settings = EffectiveSettings::derive(None, two_minutes);
         assert_eq!(
             pool(&world.overview(), SPARKS).unload_idle,
@@ -2433,6 +2557,7 @@ deployments:
             load_ms: Some(300_000),
             footprint: Some(BTreeMap::from([("fedora".to_string(), 9 * GIB)])),
             footprint_source: None,
+            timing: Some(engine_loaded(300_000)),
             context_tokens: None,
             endpoint_max_tokens: None,
             kv_tokens: None,

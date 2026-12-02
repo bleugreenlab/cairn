@@ -486,13 +486,7 @@ fn availability_view(
             key: key.clone(),
             members: vec![],
             rate_gbps: None,
-            settings: EffectiveSettings::derive(
-                Some(600),
-                Some(MeasuredLoad {
-                    secs: 1211,
-                    cold: false,
-                }),
-            ),
+            settings: EffectiveSettings::derive(Some(600), Some(MeasuredLoad { secs: 1211 })),
             warm_model: None,
             idle_override_secs: Some(600),
             idle_since: None,

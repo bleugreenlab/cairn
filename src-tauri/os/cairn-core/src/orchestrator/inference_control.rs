@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use cairn_common::executor_protocol::{
     DeploymentApiKey, DeploymentOperation, DeploymentPhaseReport, DeploymentScript,
-    EngineMemoryReading, ExecutorHealthSnapshot,
+    EngineMemoryReading, ExecutorHealthSnapshot, StartProgress, StartTiming,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
@@ -231,9 +231,18 @@ pub struct LoadRow {
     /// What `footprint` was read from. `None` on a row recorded before the
     /// source was, which was always the GPU reading.
     pub footprint_source: Option<FootprintSource>,
-    /// The start downloaded what it serves before serving it, as its head saw
-    /// in the start's output, so this load is not what a reload costs.
-    pub cold: bool,
+    /// How the start spent its time, as its head clocked it: `None` for a
+    /// load whose start was not split (one Cairn did not render, an executor
+    /// that predates the split, or a load recorded before it).
+    pub timing: Option<StartTiming>,
+}
+
+impl LoadRow {
+    /// The engine's own load, from its launch to health: what a reload from
+    /// the machines' caches costs.
+    pub fn engine_load_ms(&self) -> Option<u64> {
+        self.timing.as_ref()?.engine_load_ms
+    }
 }
 
 /// What a recorded footprint was read from.
@@ -289,16 +298,18 @@ impl LoadRow {
 }
 
 /// The load a deployment's reload is judged by, from its loads newest first:
-/// the newest healthy measured load that downloaded nothing, else the newest
-/// healthy measured load. Never the slowest on record, which lets one load
-/// that pulled an image, or ran on a saturated machine, set its pool's
-/// windows for as long as the record keeps it.
+/// the newest healthy load whose engine load was measured apart from its
+/// downloads and preparation ([`LoadRow::engine_load_ms`]). A first load
+/// that fetched every weight is as good a sample as any, since its engine
+/// load excludes the fetch. A load that was not split is never one: its
+/// startup total says nothing of what a reload costs, so with none measured
+/// the windows stay at their built-in values. Never the slowest on record,
+/// which would let one load on a saturated machine set its pool's windows
+/// for as long as the record keeps it.
 pub fn reference_load(loads: &[LoadRow]) -> Option<&LoadRow> {
-    let mut measured = loads
+    loads
         .iter()
-        .filter(|load| load.healthy && load.load_ms.is_some());
-    let newest = measured.clone().next()?;
-    Some(measured.find(|load| !load.cold).unwrap_or(newest))
+        .find(|load| load.healthy && load.engine_load_ms().is_some())
 }
 
 pub async fn load_states(db: &LocalDb) -> Result<BTreeMap<DeploymentId, StateRow>, String> {
@@ -338,7 +349,7 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
     let rows = db
         .query_all(
             "SELECT deployment_id, profile_id, requested_at, sent_at, finished_at, outcome, load_ms,
-                    reason, footprint_json, cold, footprint_source, peak_json
+                    reason, footprint_json, timing_json, footprint_source, peak_json
                FROM inference_deployment_loads ORDER BY deployment_id, id DESC",
             (),
             |row| {
@@ -355,8 +366,10 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
                         footprint: row
                             .opt_text(8)?
                             .and_then(|json| serde_json::from_str(&json).ok()),
+                        timing: row
+                            .opt_text(9)?
+                            .and_then(|json| serde_json::from_str(&json).ok()),
                         peak: row.opt_text(11)?.and_then(|json| serde_json::from_str(&json).ok()),
-                        cold: row.i64(9)? != 0,
                         footprint_source: row
                             .opt_text(10)?
                             .as_deref()
@@ -540,6 +553,11 @@ async fn transition(
                 return Ok(None);
             };
             let json = serde_json::to_string(&phase).expect("phases serialize");
+            // A start's progress is kept only while that same start runs.
+            let keeps_progress = matches!(phase, Phase::Starting { .. })
+                && current
+                    .as_ref()
+                    .is_some_and(|row| row.command_id == command_id);
             conn.execute(
                 "INSERT INTO inference_deployment_state
                    (deployment_id, phase_json, command_id, updated_at)
@@ -547,8 +565,15 @@ async fn transition(
                  ON CONFLICT(deployment_id) DO UPDATE SET
                    phase_json = excluded.phase_json,
                    command_id = excluded.command_id,
-                   updated_at = excluded.updated_at",
-                params![id.as_str(), json, command_id.clone(), now_ms],
+                   updated_at = excluded.updated_at,
+                   progress_json = CASE WHEN ?5 = 1 THEN progress_json ELSE NULL END",
+                params![
+                    id.as_str(),
+                    json,
+                    command_id.clone(),
+                    now_ms,
+                    i64::from(keeps_progress)
+                ],
             )
             .await?;
             Ok(Some((
@@ -628,11 +653,16 @@ async fn record_late_exit(
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Mark the load that made `id` healthy cold when its start, `command_id`,
-/// downloaded what it serves. Health may have been seen first by a probe, so
-/// the load is found through the start the row still holds, not through the
-/// transition the report made.
-async fn record_cold(db: &LocalDb, id: &DeploymentId, command_id: &str) -> Result<(), String> {
+/// Record on the load that made `id` healthy how its start, `command_id`,
+/// spent its time. Health may have been seen first by a probe, so the load is
+/// found through the start the row still holds, not through the transition
+/// the report made; a start the row no longer holds records nothing.
+async fn record_timing(
+    db: &LocalDb,
+    id: &DeploymentId,
+    command_id: &str,
+    timing: &StartTiming,
+) -> Result<(), String> {
     let Some(row) = load_states(db).await?.remove(id) else {
         return Ok(());
     };
@@ -642,14 +672,59 @@ async fn record_cold(db: &LocalDb, id: &DeploymentId, command_id: &str) -> Resul
     if row.command_id.as_deref() != Some(command_id) {
         return Ok(());
     }
+    let json = serde_json::to_string(timing).expect("timings serialize");
     db.execute(
-        "UPDATE inference_deployment_loads SET cold = 1
+        "UPDATE inference_deployment_loads SET timing_json = ?3
           WHERE deployment_id = ?1 AND finished_at = ?2 AND outcome = 'healthy'",
-        params![id.as_str(), since_ms],
+        params![id.as_str(), since_ms, json],
     )
     .await
     .map(|_| ())
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
+}
+
+/// Keep a starting deployment's latest progress, when it is the progress of
+/// the start its row holds and the row is still starting. A superseded
+/// start's progress, arriving late, is dropped.
+async fn record_progress(
+    db: &LocalDb,
+    id: &DeploymentId,
+    command_id: &str,
+    progress: &StartProgress,
+) -> Result<(), String> {
+    let Some(row) = load_states(db).await?.remove(id) else {
+        return Ok(());
+    };
+    if !matches!(row.phase, Phase::Starting { .. }) || row.command_id.as_deref() != Some(command_id)
+    {
+        return Ok(());
+    }
+    let json = serde_json::to_string(progress).expect("progress serializes");
+    db.execute(
+        "UPDATE inference_deployment_state SET progress_json = ?3
+          WHERE deployment_id = ?1 AND command_id = ?2",
+        params![id.as_str(), command_id, json],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| format!("write inference_deployment_state: {error}"))
+}
+
+/// Each starting deployment's latest progress, from its head.
+pub async fn start_progress(db: &LocalDb) -> Result<BTreeMap<DeploymentId, StartProgress>, String> {
+    let rows = db
+        .query_all(
+            "SELECT deployment_id, progress_json FROM inference_deployment_state
+              WHERE progress_json IS NOT NULL",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| format!("read inference_deployment_state: {error}"))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, json)| Some((DeploymentId::new(id), serde_json::from_str(&json).ok()?)))
+        .collect())
 }
 
 /// Record the settled footprint, and what it was read from, on the load that
@@ -1030,7 +1105,7 @@ pub(crate) async fn request(
 /// Map the head's report onto the facet's vocabulary.
 fn report_of(phase: DeploymentPhaseReport) -> Report {
     match phase {
-        DeploymentPhaseReport::Starting => Report::Starting,
+        DeploymentPhaseReport::Starting { .. } => Report::Starting,
         DeploymentPhaseReport::Healthy { ran_start, .. } => Report::Healthy { ran_start },
         DeploymentPhaseReport::Stopping => Report::Stopping,
         DeploymentPhaseReport::Stopped => Report::Stopped,
@@ -1046,13 +1121,19 @@ pub(crate) async fn on_report(
 ) -> Result<(), String> {
     let inventory = load_inventory(db).await?;
     let id = DeploymentId::new(report.deployment.as_str());
-    let downloaded = matches!(
-        report.phase,
+    let timing = match &report.phase {
         DeploymentPhaseReport::Healthy {
             ran_start: true,
-            downloaded: true
-        }
-    );
+            timing: Some(timing),
+        } => Some(timing.clone()),
+        _ => None,
+    };
+    let progress = match &report.phase {
+        DeploymentPhaseReport::Starting {
+            progress: Some(progress),
+        } => Some(*progress),
+        _ => None,
+    };
     let command_id = report.command_id.clone();
     let (observation, matching) = if report.command_id.starts_with(PROBE_PREFIX) {
         (
@@ -1072,8 +1153,11 @@ pub(crate) async fn on_report(
         )
     };
     apply(db, &inventory, &id, observation, matching, None, now_ms).await?;
-    if downloaded {
-        record_cold(db, &id, &command_id).await?;
+    if let Some(timing) = timing {
+        record_timing(db, &id, &command_id, &timing).await?;
+    }
+    if let Some(progress) = progress {
+        record_progress(db, &id, &command_id, &progress).await?;
     }
     Ok(())
 }
@@ -1939,7 +2023,7 @@ pub(crate) mod tests {
                 "start-old",
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             3_000,
@@ -1950,7 +2034,10 @@ pub(crate) mod tests {
 
         on_report(
             &db,
-            report(&start_id, DeploymentPhaseReport::Starting),
+            report(
+                &start_id,
+                DeploymentPhaseReport::Starting { progress: None },
+            ),
             3_000,
         )
         .await
@@ -1961,7 +2048,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             302_000,
@@ -2079,7 +2166,10 @@ pub(crate) mod tests {
         assert!(matches!(operation, DeploymentOperation::Start { .. }));
         on_report(
             db,
-            report(&start_id, DeploymentPhaseReport::Starting),
+            report(
+                &start_id,
+                DeploymentPhaseReport::Starting { progress: None },
+            ),
             3_000,
         )
         .await
@@ -2141,7 +2231,7 @@ pub(crate) mod tests {
             footprint: Some(BTreeMap::from([(STUDIO.to_string(), bytes)])),
             peak: None,
             footprint_source: source,
-            cold: false,
+            timing: None,
         }
     }
 
@@ -2452,7 +2542,7 @@ pub(crate) mod tests {
                 &probe_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: false,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             403_000,
@@ -2480,7 +2570,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             404_000,
@@ -2520,32 +2610,47 @@ pub(crate) mod tests {
         );
     }
 
-    /// A start that pulled its image marks its load cold, whether its own
-    /// report or a probe saw health first.
+    /// The 8m44s first load of a model whose weights were not on the machine.
+    pub(crate) fn split_timing() -> StartTiming {
+        StartTiming {
+            total_ms: 524_000,
+            download_ms: 511_000,
+            prepare_ms: 8_000,
+            engine_load_ms: Some(5_000),
+            ..StartTiming::default()
+        }
+    }
+
+    /// A start's timing lands on its load whether its own report or a probe
+    /// saw health first, and another command's lands nowhere.
     #[tokio::test]
-    async fn a_start_that_downloaded_marks_its_load_cold() {
-        let pulled = DeploymentPhaseReport::Healthy {
+    async fn a_starts_timing_lands_on_its_load_and_a_superseded_ones_does_not() {
+        let timed = DeploymentPhaseReport::Healthy {
             ran_start: true,
-            downloaded: true,
+            timing: Some(split_timing()),
         };
-        async fn cold(db: &LocalDb) -> Vec<(Option<u64>, bool)> {
+        async fn engine(db: &LocalDb) -> Vec<(Option<u64>, Option<u64>)> {
             load_history(db).await.unwrap()[&DeploymentId::from(DSV4F)]
                 .iter()
-                .map(|load| (load.load_ms, load.cold))
+                .map(|load| (load.load_ms, load.engine_load_ms()))
                 .collect()
         }
 
-        let db = sparks_db("inference-control-cold-reported").await;
+        let db = sparks_db("inference-control-timing-reported").await;
         let heads = FakeHeads::default();
         heads.attach(SP1, 110, 0);
         heads.attach(SP2, 110, 0);
         let start_id = started(&db, &heads).await;
-        on_report(&db, report(&start_id, pulled.clone()), 213_000)
+        on_report(&db, report(&start_id, timed.clone()), 213_000)
             .await
             .unwrap();
-        assert_eq!(cold(&db).await, [(Some(211_000), true)]);
+        assert_eq!(
+            engine(&db).await,
+            [(Some(211_000), Some(5_000))],
+            "the startup total stays the runner's own, beside the head's split"
+        );
 
-        let db = sparks_db("inference-control-cold-probed").await;
+        let db = sparks_db("inference-control-timing-probed").await;
         let heads = FakeHeads::default();
         heads.attach(SP1, 110, 0);
         heads.attach(SP2, 110, 0);
@@ -2559,26 +2664,91 @@ pub(crate) mod tests {
                 &probe_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: false,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             213_000,
         )
         .await
         .unwrap();
-        assert_eq!(cold(&db).await, [(Some(211_000), false)]);
-        on_report(&db, report("start-old", pulled.clone()), 214_000)
+        assert_eq!(engine(&db).await, [(Some(211_000), None)]);
+        on_report(&db, report("start-old", timed.clone()), 214_000)
             .await
             .unwrap();
         assert_eq!(
-            cold(&db).await,
-            [(Some(211_000), false)],
-            "another command's report marks nothing"
+            engine(&db).await,
+            [(Some(211_000), None)],
+            "another command's timing is recorded nowhere"
         );
-        on_report(&db, report(&start_id, pulled), 214_000)
+        on_report(&db, report(&start_id, timed), 214_000)
             .await
             .unwrap();
-        assert_eq!(cold(&db).await, [(Some(211_000), true)]);
+        assert_eq!(engine(&db).await, [(Some(211_000), Some(5_000))]);
+    }
+
+    /// A starting deployment keeps its own start's latest progress, drops a
+    /// superseded start's, and lets it go once it is no longer starting.
+    #[tokio::test]
+    async fn only_the_running_starts_progress_is_kept_and_only_while_it_runs() {
+        use cairn_common::executor_protocol::{StartStep, WeightBytes};
+
+        let db = sparks_db("inference-control-progress").await;
+        let heads = FakeHeads::default();
+        heads.attach(SP1, 110, 0);
+        heads.attach(SP2, 110, 0);
+        let start_id = started(&db, &heads).await;
+        let at = |done| DeploymentPhaseReport::Starting {
+            progress: Some(StartProgress {
+                step: StartStep::Weights,
+                rank: 1,
+                weights: WeightBytes {
+                    done,
+                    cached: 0,
+                    total: Some(16_800_000_000),
+                },
+            }),
+        };
+        async fn held(db: &LocalDb) -> Option<u64> {
+            start_progress(db)
+                .await
+                .unwrap()
+                .get(&DeploymentId::from(DSV4F))
+                .map(|progress| progress.weights.done)
+        }
+        on_report(&db, report(&start_id, at(1_000)), 4_000)
+            .await
+            .unwrap();
+        assert_eq!(held(&db).await, Some(1_000));
+        on_report(&db, report("start-old", at(9_999)), 5_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            held(&db).await,
+            Some(1_000),
+            "a superseded start's progress is dropped"
+        );
+        on_report(&db, report(&start_id, at(8_000_000_000)), 6_000)
+            .await
+            .unwrap();
+        assert_eq!(held(&db).await, Some(8_000_000_000));
+        on_report(
+            &db,
+            report(
+                &start_id,
+                DeploymentPhaseReport::Healthy {
+                    ran_start: true,
+                    timing: Some(split_timing()),
+                },
+            ),
+            530_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            held(&db).await,
+            None,
+            "a healthy deployment carries no start progress"
+        );
     }
 
     #[tokio::test]
@@ -2595,7 +2765,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             302_000,
@@ -2629,7 +2799,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             400_000,
@@ -2703,7 +2873,7 @@ pub(crate) mod tests {
                 &start_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: true,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             100_000,
@@ -2782,7 +2952,7 @@ pub(crate) mod tests {
                 "probe-1",
                 DeploymentPhaseReport::Healthy {
                     ran_start: false,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             2_000,
@@ -2855,7 +3025,7 @@ pub(crate) mod tests {
                 &probe_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: false,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             4_000,
@@ -2909,7 +3079,7 @@ pub(crate) mod tests {
                 &probe_id,
                 DeploymentPhaseReport::Healthy {
                     ran_start: false,
-                    downloaded: false,
+                    timing: None,
                 },
             ),
             3_000,

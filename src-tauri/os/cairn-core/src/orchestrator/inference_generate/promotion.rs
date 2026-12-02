@@ -973,6 +973,7 @@ requirements: {{machines: 1}}
             load_ms: None,
             footprint: None,
             footprint_source: None,
+            timing: None,
             context_tokens: None,
             endpoint_max_tokens: None,
             kv_tokens: None,

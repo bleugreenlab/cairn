@@ -13,3 +13,9 @@ cairn-models-types = { path = "../cairn-models-types" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
+
+# The start-event vocabulary the rendered helper prints, which the executor
+# parses: tests hold the two to one contract.
+[dev-dependencies]
+cairn-common = { path = "../cairn-common" }
+tempfile = "3"

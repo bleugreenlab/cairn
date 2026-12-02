@@ -9,14 +9,16 @@
 //! measured at four minutes is protected for sixteen and given up at twelve,
 //! whatever anyone sets. The multiples are starting values, not a cost model.
 //!
-//! What a reload costs now is each deployment's latest healthy load, passing
-//! over one whose start downloaded what it serves (a container image pull)
-//! while a load from cache is on record
-//! ([`inference_control::reference_load`](crate::orchestrator::inference_control::reference_load)),
-//! and the slowest of those across the pool's deployments, since the pool's
-//! windows must cover reloading whichever model it holds. It is never the
-//! slowest load on record: a first load that pulled its image would otherwise
-//! govern the pool for as long as the record kept it.
+//! What a reload costs now is each deployment's latest measured engine load:
+//! the time from its engine's launch to health, which its head clocks apart
+//! from fetching weights, pulling an image or installing a runtime
+//! ([`inference_control::reference_load`](crate::orchestrator::inference_control::reference_load)).
+//! A load whose start was not split measures nothing here, since its startup
+//! total may be mostly downloading; with no engine load measured, the
+//! built-in windows hold. The pool takes the slowest of its deployments'
+//! figures, since its windows must cover reloading whichever model it holds.
+//! It is never the slowest load on record, which would let one load on a
+//! saturated machine govern the pool for as long as the record kept it.
 
 use std::fmt;
 
@@ -25,14 +27,12 @@ use serde::Serialize;
 /// Epoch milliseconds.
 pub type Ms = i64;
 
-/// The load a pool's windows derive from: its time to health in whole
-/// seconds, and whether it downloaded what it serves first, which it is only
-/// when no load from cache is on record.
+/// The load a pool's windows derive from: an engine load, from launch to
+/// health, in whole seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeasuredLoad {
     pub secs: u64,
-    pub cold: bool,
 }
 
 /// Where an effective setting came from.
@@ -66,18 +66,12 @@ impl fmt::Display for Setting {
         write!(f, "{}", duration_label(self.secs))?;
         match self.origin {
             SettingOrigin::Operator => f.write_str(" (operator)"),
-            SettingOrigin::Measured(load) => {
-                write!(
-                    f,
-                    " (from the latest measured load of {}",
-                    duration_label(load.secs)
-                )?;
-                if load.cold {
-                    f.write_str(", which downloaded first; no load from cache is measured yet")?;
-                }
-                f.write_str(")")
-            }
-            SettingOrigin::BuiltIn => f.write_str(" (built-in; no load measured yet)"),
+            SettingOrigin::Measured(load) => write!(
+                f,
+                " (from the latest measured engine load of {})",
+                duration_label(load.secs)
+            ),
+            SettingOrigin::BuiltIn => f.write_str(" (built-in; no engine load measured yet)"),
         }
     }
 }
@@ -188,7 +182,7 @@ mod tests {
     use super::*;
 
     fn warm(secs: u64) -> Option<MeasuredLoad> {
-        Some(MeasuredLoad { secs, cold: false })
+        Some(MeasuredLoad { secs })
     }
 
     #[test]
@@ -204,10 +198,11 @@ mod tests {
         assert_eq!(measured.min_residency.secs, 32 * MINUTE);
         assert_eq!(
             measured.load_bound.origin,
-            SettingOrigin::Measured(MeasuredLoad {
-                secs: 8 * MINUTE,
-                cold: false
-            })
+            SettingOrigin::Measured(MeasuredLoad { secs: 8 * MINUTE })
+        );
+        assert_eq!(
+            measured.load_bound.to_string(),
+            "24m (from the latest measured engine load of 8m)"
         );
     }
 }
