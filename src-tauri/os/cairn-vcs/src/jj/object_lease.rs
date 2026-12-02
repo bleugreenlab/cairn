@@ -221,19 +221,23 @@ mod tests {
 
         let path = directory.path().to_path_buf();
         let waiting = std::thread::spawn(move || {
-            let began = Instant::now();
             let reclamation = Reclamation::begin(&path, Duration::from_secs(30)).unwrap();
+            let granted = Instant::now();
             // Leases taken while it waited, and while it runs, do not hold it.
             let _newer = ObjectLease::acquire(&path).unwrap();
-            (began.elapsed(), reclamation)
+            (granted, reclamation)
         });
         std::thread::sleep(Duration::from_millis(100));
         // Taken after the reclamation began waiting: granted, and not waited for.
         let newer = ObjectLease::acquire(directory.path()).unwrap();
         assert!(!waiting.is_finished(), "the older lease still holds it");
+        let released = Instant::now();
         drop(older);
-        let (waited, reclamation) = waiting.join().unwrap();
-        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        let (granted, reclamation) = waiting.join().unwrap();
+        assert!(
+            granted >= released,
+            "granted before the older lease was released"
+        );
         drop(newer);
         drop(reclamation);
     }
