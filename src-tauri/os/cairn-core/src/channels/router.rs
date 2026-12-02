@@ -511,7 +511,7 @@ struct SweepPlan {
     /// announcement or deadline accounted for is reported, because a write site
     /// that forgets to announce itself is otherwise a silent minute of delay.
     reportable: bool,
-    now: Instant,
+    now: Now,
     presence_moved: bool,
     binding_moved: bool,
     outbound_moved: bool,
@@ -523,7 +523,7 @@ struct SweepPlan {
 
 impl SweepPlan {
     fn due(&self, at: Option<Instant>) -> bool {
-        at.is_some_and(|at| at <= self.now)
+        at.is_some_and(|at| at <= self.now.instant)
     }
 }
 
@@ -831,13 +831,61 @@ struct Offer {
     announced: bool,
 }
 
+/// One reading of the two clocks a delivery decision compares against: tokio's,
+/// which paces the router's own waits and attention deadlines, and the wall
+/// clock, in which the ledger writes and checks a failed send's retry schedule
+/// (`next_attempt_at`).
+///
+/// A decision takes the pair as an argument rather than reading the wall clock
+/// where it compares, so the due check, the ledger claim that re-checks it, and
+/// the schedule a failure writes all stand on one reading. A test that pauses
+/// tokio's clock can then hold this one still too; otherwise real time passing
+/// on a loaded host makes a send due that the test means to be inside its
+/// backoff.
+#[derive(Debug, Clone, Copy)]
+struct Now {
+    instant: Instant,
+    epoch_ms: i64,
+}
+
+impl Now {
+    fn read() -> Self {
+        Self::at(Instant::now())
+    }
+
+    /// `instant` paired with the wall clock as it reads now.
+    fn at(instant: Instant) -> Self {
+        Self {
+            instant,
+            epoch_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// This reading carried forward to a later `instant` on tokio's clock, so a
+    /// step after a slow call (a presence lookup, a send) keeps to the wall time
+    /// its decision was made against.
+    fn advanced_to(self, instant: Instant) -> Self {
+        let elapsed = instant.saturating_duration_since(self.instant);
+        Self {
+            instant,
+            epoch_ms: self
+                .epoch_ms
+                .saturating_add(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)),
+        }
+    }
+
+    /// The instant a wall-clock time in epoch milliseconds falls at, or this
+    /// one if it has passed.
+    fn instant_at(self, at_ms: i64) -> Instant {
+        let wait = at_ms.saturating_sub(self.epoch_ms).max(0) as u64;
+        self.instant + Duration::from_millis(wait)
+    }
+}
+
 /// The instant a wall-clock time in epoch milliseconds falls at, or now if it
 /// has passed. Ledger schedules are wall-clock; the router waits on tokio's.
 fn instant_at_epoch_ms(at_ms: i64) -> Instant {
-    let wait = at_ms
-        .saturating_sub(chrono::Utc::now().timestamp_millis())
-        .max(0) as u64;
-    Instant::now() + Duration::from_millis(wait)
+    Now::read().instant_at(at_ms)
 }
 
 /// What a route submission's gate is keyed and sent under.
@@ -1471,7 +1519,7 @@ impl ChannelRouter {
                 reply_to: None,
             },
             presence,
-            now,
+            Now::at(now),
         )
         .await
     }
@@ -1811,7 +1859,7 @@ impl ChannelRouter {
                         deadline: now + remaining,
                     },
                 );
-            self.deliver_or_defer(gate, presence, now).await?;
+            self.deliver_or_defer(gate, presence, Now::at(now)).await?;
             let updated = ledger::get_by_id(self.ledger(), &record.id)
                 .await?
                 .ok_or("recovered route intent disappeared")?;
@@ -1905,7 +1953,7 @@ impl ChannelRouter {
         // consults the presence passed here: the message is never deferred into
         // `deferred_attention`, and so can never be expired by presence
         // cancellation either.
-        self.deliver_or_defer(gate, OperatorPresence::Away, Instant::now())
+        self.deliver_or_defer(gate, OperatorPresence::Away, Now::read())
             .await
     }
 
@@ -2686,13 +2734,15 @@ impl ChannelRouter {
     /// earns the next sweep.
     fn plan(&self, reason: SweepReason) -> SweepPlan {
         let epochs = self.wake.epochs();
-        let now = Instant::now();
+        let now = Now::read();
         let mut state = self.state();
         let previous = state.epochs.replace(epochs);
         let moved = |field: fn(&super::WakeEpochs) -> u64| {
             previous.is_none_or(|previous| field(&previous) != field(&epochs))
         };
-        let recheck = state.presence_recheck_at.is_some_and(|at| at <= now);
+        let recheck = state
+            .presence_recheck_at
+            .is_some_and(|at| at <= now.instant);
         state.backlog = false;
         let message_backlog = std::mem::take(&mut state.message_backlog);
         SweepPlan {
@@ -3127,10 +3177,16 @@ impl ChannelRouter {
     /// Every gate step, whatever moved.
     #[cfg(test)]
     async fn sweep_live_gates(&self) -> Result<(), String> {
+        self.sweep_live_gates_at(Now::read()).await
+    }
+
+    /// Every gate step, whatever moved, decided against `now`.
+    #[cfg(test)]
+    async fn sweep_live_gates_at(&self, now: Now) -> Result<(), String> {
         let plan = SweepPlan {
             full: true,
             reportable: false,
-            now: Instant::now(),
+            now,
             presence_moved: true,
             binding_moved: true,
             outbound_moved: true,
@@ -3208,7 +3264,9 @@ impl ChannelRouter {
             .lock()
             .expect("deferred attention set poisoned")
             .values()
-            .any(|attention| attention.gate.kind == "route" && attention.deadline <= plan.now);
+            .any(|attention| {
+                attention.gate.kind == "route" && attention.deadline <= plan.now.instant
+            });
         let route_retry_due = plan.due(self.state().route_retry_at);
         let recovery_announced =
             plan.outbound_moved || plan.presence_moved || route_grace_due || route_retry_due;
@@ -3237,15 +3295,16 @@ impl ChannelRouter {
             OperatorPresence::Away
         };
         trace.step("presence");
-        let now = Instant::now();
+        let now = plan.now.advanced_to(Instant::now());
         if retry_held {
             take_acts();
-            self.retry_held_routes(presence, now).await;
+            self.retry_held_routes(presence, now.instant).await;
             self.report_unannounced(plan, "held_routes", held_announced);
         }
         if let Some(pending_routes) = pending_routes {
             take_acts();
-            self.recover_routes(pending_routes, presence, now).await?;
+            self.recover_routes(pending_routes, presence, now.instant)
+                .await?;
             self.report_unannounced(plan, "route_recovery", recovery_announced);
             trace.step("route_recovery");
         }
@@ -3290,7 +3349,7 @@ impl ChannelRouter {
             } else if delivered >= SWEEP_LIMIT {
                 self.state().backlog = true;
             } else if self
-                .send_claimed(attention.id, attention.gate, false)
+                .send_claimed(attention.id, attention.gate, false, now)
                 .await?
             {
                 delivered += 1;
@@ -3500,10 +3559,10 @@ impl ChannelRouter {
                     let announced = if !self.claims.holds(&key) {
                         true
                     } else if let Some(attention) = deferred.get(&key) {
-                        plan.presence_moved || attention.deadline <= plan.now
+                        plan.presence_moved || attention.deadline <= plan.now.instant
                     } else {
                         // Claimed and owing nothing: not this sweep's work.
-                        *unsent.get(&key)? <= plan.now
+                        *unsent.get(&key)? <= plan.now.instant
                     };
                     (plan.full || announced).then(|| Offer {
                         gate: gate.clone(),
@@ -3571,7 +3630,7 @@ impl ChannelRouter {
         let plan = SweepPlan {
             full: true,
             reportable: false,
-            now: Instant::now(),
+            now: Now::read(),
             presence_moved: true,
             binding_moved: true,
             outbound_moved: true,
@@ -3674,7 +3733,7 @@ impl ChannelRouter {
         &self,
         gate: Gate,
         presence: OperatorPresence,
-        now: Instant,
+        now: Now,
     ) -> Result<bool, String> {
         let delivery_key = gate.delivery_key(self.provider_id, &self.destination);
         let deferred = self
@@ -3683,14 +3742,17 @@ impl ChannelRouter {
             .expect("deferred attention set poisoned")
             .remove(&delivery_key);
         if let Some(deferred) = deferred {
-            if attention_timing(presence, now, deferred.deadline) == AttentionTiming::Defer {
+            if attention_timing(presence, now.instant, deferred.deadline) == AttentionTiming::Defer
+            {
                 self.deferred_attention
                     .lock()
                     .expect("deferred attention set poisoned")
                     .insert(delivery_key.clone(), deferred);
                 return Ok(false);
             }
-            return self.send_claimed(deferred.id, deferred.gate, false).await;
+            return self
+                .send_claimed(deferred.id, deferred.gate, false, now)
+                .await;
         }
         let conversation = gate.conversation.as_deref().unwrap_or(&self.destination);
         if let Some(record) = ledger::get_by_conversation_binding(
@@ -3705,10 +3767,7 @@ impl ChannelRouter {
             return match record.status.as_str() {
                 "pending" => {
                     if gate.is_presence_aware() && presence == OperatorPresence::Present {
-                        let age_ms = chrono::Utc::now()
-                            .timestamp_millis()
-                            .saturating_sub(record.created_at)
-                            as u64;
+                        let age_ms = now.epoch_ms.saturating_sub(record.created_at) as u64;
                         if let Some(remaining) =
                             ATTENTION_GRACE.checked_sub(Duration::from_millis(age_ms))
                         {
@@ -3720,21 +3779,19 @@ impl ChannelRouter {
                                     DeferredAttention {
                                         id: record.id,
                                         gate,
-                                        deadline: now + remaining,
+                                        deadline: now.instant + remaining,
                                     },
                                 );
                             return Ok(false);
                         }
                     }
-                    self.send_claimed(record.id, gate, false).await
+                    self.send_claimed(record.id, gate, false, now).await
                 }
                 "failed"
                     if record.attempts < MAX_ATTEMPTS
-                        && record
-                            .next_attempt_at
-                            .is_some_and(|at| at <= chrono::Utc::now().timestamp_millis()) =>
+                        && record.next_attempt_at.is_some_and(|at| at <= now.epoch_ms) =>
                 {
-                    self.send_claimed(record.id, gate, true).await
+                    self.send_claimed(record.id, gate, true, now).await
                 }
                 // Waiting out its backoff. A failure with no schedule is an
                 // ambiguous outcome that is deliberately never re-sent, so it
@@ -3743,7 +3800,7 @@ impl ChannelRouter {
                     self.owe(
                         gate.kind,
                         delivery_key,
-                        record.next_attempt_at.map(instant_at_epoch_ms),
+                        record.next_attempt_at.map(|at| now.instant_at(at)),
                     );
                     Ok(false)
                 }
@@ -3769,12 +3826,12 @@ impl ChannelRouter {
                     DeferredAttention {
                         id,
                         gate,
-                        deadline: now + ATTENTION_GRACE,
+                        deadline: now.instant + ATTENTION_GRACE,
                     },
                 );
             return Ok(false);
         }
-        self.send_claimed(id, gate, false).await
+        self.send_claimed(id, gate, false, now).await
     }
 
     /// Record whether a claimed delivery still owes a send, and when it is
@@ -3807,9 +3864,21 @@ impl ChannelRouter {
 
     /// Reports whether this call put something on the wire, so a sweep's batch
     /// bounds sends rather than gates examined.
-    async fn send_claimed(&self, id: String, gate: Gate, retry: bool) -> Result<bool, String> {
+    ///
+    /// `now` is the reading the caller decided this send against. The claim
+    /// re-checks a retry's schedule, and a failure writes the next one, on that
+    /// reading carried forward, never on a fresh wall-clock read: a fresh read
+    /// could disagree with the decision.
+    async fn send_claimed(
+        &self,
+        id: String,
+        gate: Gate,
+        retry: bool,
+        now: Now,
+    ) -> Result<bool, String> {
         let delivery_key = gate.delivery_key(self.provider_id, &self.destination);
         let kind = gate.kind;
+        let now = now.advanced_to(Instant::now());
         // An outage spends nothing: an unavailable provider is never called, so a
         // message cannot exhaust its attempts unseen while the provider is down.
         // A degraded provider is running and is called, and its failures spend.
@@ -3819,19 +3888,18 @@ impl ChannelRouter {
             self.provider.health(),
             super::ChannelHealth::Unavailable { .. }
         ) {
-            self.owe(kind, delivery_key, Some(Instant::now() + UNPACED_RETRY));
+            self.owe(kind, delivery_key, Some(now.instant + UNPACED_RETRY));
             return Ok(false);
         }
-        let now = chrono::Utc::now().timestamp_millis();
         let claimed = if retry {
-            ledger::begin_retry_delivery(self.ledger(), &id, now, MAX_ATTEMPTS).await?
+            ledger::begin_retry_delivery(self.ledger(), &id, now.epoch_ms, MAX_ATTEMPTS).await?
         } else {
-            ledger::begin_delivery(self.ledger(), &id, now).await?
+            ledger::begin_delivery(self.ledger(), &id, now.epoch_ms).await?
         };
         if !claimed {
             // Another sweep holds the attempt, or the row has moved on. The next
             // offer reads the row and settles it either way.
-            self.owe(kind, delivery_key, Some(Instant::now() + UNPACED_RETRY));
+            self.owe(kind, delivery_key, Some(now.instant + UNPACED_RETRY));
             return Ok(false);
         }
         record_act(|| format!("{kind} {}", gate.binding_ref));
@@ -3858,7 +3926,9 @@ impl ChannelRouter {
             context_header: gate.context,
             reply_to: gate.reply_to,
         };
-        match self.provider.send(&message).await {
+        let outcome = self.provider.send(&message).await;
+        let now = now.advanced_to(Instant::now());
+        match outcome {
             Ok(sent) => {
                 log::info!(
                     "channel delivered {} {} as {}",
@@ -3872,7 +3942,7 @@ impl ChannelRouter {
                     &sent.primary_guid,
                     sent.caption_guid.as_deref(),
                     options_json.as_deref(),
-                    chrono::Utc::now().timestamp_millis(),
+                    now.epoch_ms,
                 )
                 .await?;
                 self.owe(kind, delivery_key, None);
@@ -3901,7 +3971,7 @@ impl ChannelRouter {
                     .checked_mul(1u32 << shift)
                     .unwrap_or(RETRY_CAP)
                     .min(RETRY_CAP);
-                let failed_at = chrono::Utc::now().timestamp_millis();
+                let failed_at = now.epoch_ms;
                 ledger::mark_failed(
                     self.ledger(),
                     &id,
@@ -3918,7 +3988,7 @@ impl ChannelRouter {
                         message.conversation,
                     );
                 }
-                let retry_at = Instant::now() + backoff;
+                let retry_at = now.instant + backoff;
                 self.owe(
                     kind,
                     delivery_key,
@@ -9009,7 +9079,7 @@ mod tests {
         };
 
         assert!(!router
-            .deliver_or_defer(gate, OperatorPresence::Away, Instant::now())
+            .deliver_or_defer(gate, OperatorPresence::Away, Now::read())
             .await
             .unwrap());
         assert_eq!(provider.sends.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -10353,21 +10423,41 @@ mod tests {
         // Away, so presence never defers the asks and every offer is a send.
         set_operator_presence_mode(OperatorPresenceMode::Idle);
 
+        // The retry schedule the failures wrote, in wall-clock milliseconds.
+        let ledger = &db;
+        let schedule = |bound: &'static str| async move {
+            ledger
+                .query_opt_i64(
+                    &format!(
+                    "SELECT {bound}(next_attempt_at) FROM channel_outbound WHERE kind = 'question'"
+                ),
+                    (),
+                )
+                .await
+                .unwrap()
+                .expect("a failed send is scheduled for retry")
+        };
+        // Every sweep below decides against a wall time chosen from that
+        // schedule, so however much real time a loaded host lets pass, the
+        // retry falls due exactly where the test puts it.
+        let at = |epoch_ms: i64| Now {
+            instant: Instant::now(),
+            epoch_ms,
+        };
+
         router.sweep_live_gates().await.unwrap();
         assert_eq!(attempts().await, 2, "both questions were tried once");
         assert_eq!(computes(), 1);
+        let (first_due, last_due) = (schedule("MIN").await, schedule("MAX").await);
 
-        // Inside the backoff: offered, read, and left alone.
+        // A millisecond inside the backoff: offered, read, and left alone.
         tokio::time::advance(UNPACED_RETRY).await;
-        router.sweep_live_gates().await.unwrap();
-        assert_eq!(attempts().await, 2);
+        router.sweep_live_gates_at(at(first_due - 1)).await.unwrap();
+        assert_eq!(attempts().await, 2, "no send is retried inside its backoff");
 
-        // The backoff elapses. The ledger is the only thing that moved.
-        db.execute("UPDATE channel_outbound SET next_attempt_at = 0", ())
-            .await
-            .unwrap();
+        // The backoff elapses. Time is the only thing that moved.
         tokio::time::advance(UNPACED_RETRY).await;
-        router.sweep_live_gates().await.unwrap();
+        router.sweep_live_gates_at(at(last_due)).await.unwrap();
         set_operator_presence_mode(OperatorPresenceMode::Auto);
 
         assert_eq!(
