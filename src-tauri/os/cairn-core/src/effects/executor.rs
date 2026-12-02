@@ -9,8 +9,9 @@
 
 use async_trait::async_trait;
 
-use super::types::{EffectResult, WorkflowEffect};
+use super::types::EffectResult;
 use crate::orchestrator::Orchestrator;
+pub use cairn_workflow::runtime::Workload;
 
 /// Host-specific effect executor.
 ///
@@ -27,9 +28,11 @@ pub trait EffectExecutor: Send + Sync {
     ///
     /// Returns `Some(result)` if the effect produces feedback for the core
     /// reducer. Returns `None` for fire-and-forget effects.
+    /// Once an action workload is accepted, report failures as `ActionFailed`:
+    /// its durable dispatch is already claimed and cannot be retried as a new action.
     async fn execute(
         &self,
         orch: &Orchestrator,
-        effect: WorkflowEffect,
+        workload: Workload,
     ) -> Result<Option<EffectResult>, String>;
 }

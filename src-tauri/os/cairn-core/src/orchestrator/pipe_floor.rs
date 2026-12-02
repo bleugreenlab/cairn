@@ -53,6 +53,42 @@ const CENSUS_DEADLINE: Duration = Duration::from_secs(3);
 /// stops on an unconfirmed release.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+impl Orchestrator {
+    /// Measure this orchestrator's floor from evidence the test drives, on
+    /// every platform, with no sampler. It admits until engaged.
+    pub(crate) fn measure_pipe_floor_for_test(&mut self) {
+        self.pipe_health = cairn_common::pipe_health::PipeHealthMonitor::with_evidence(
+            cairn_common::pipe_health::PipeHealth::new(true),
+        );
+    }
+
+    fn observe_pipe_capacity_for_test(&self, at_unix_ms: u64, bytes: u64) {
+        self.pipe_health
+            .observe(cairn_common::wire_vocabulary::Measurement::measured(
+                at_unix_ms,
+                PipeCapacity {
+                    accepted_bytes: bytes,
+                    at_least: false,
+                },
+            ));
+    }
+
+    /// A fresh reading below the floor: process launches are refused.
+    pub(crate) fn engage_pipe_floor_for_test(&self) {
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        self.observe_pipe_capacity_for_test(now, 512);
+    }
+
+    /// Two healthy readings spaced as measured recovery requires.
+    pub(crate) fn clear_pipe_floor_for_test(&self) {
+        use cairn_common::pipe_health::{RECOVERED_AT_BYTES, RECOVERY_SPACING_MS};
+        let now = chrono::Utc::now().timestamp_millis() as u64 + 1;
+        self.observe_pipe_capacity_for_test(now, RECOVERED_AT_BYTES);
+        self.observe_pipe_capacity_for_test(now + RECOVERY_SPACING_MS, RECOVERED_AT_BYTES);
+    }
+}
+
 impl Orchestrator {
     /// The runner host's fresh-pipe floor when it refuses new processes now,
     /// assessed at the moment of asking. `None` admits, including under a

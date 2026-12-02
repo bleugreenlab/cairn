@@ -1425,6 +1425,9 @@ fn finalize_run_inner(
         // exit is then the only event that will ever release its slot and stop
         // it. Idempotent when the first finalize already did both.
         crate::execution::jobs::on_call_run_finalized(orch, run_id);
+        // The same settlers never journal a workflow call either, so its link
+        // can outlive its run. Journal it here; a no-op once the link is gone.
+        maybe_journal_call_result(orch, run_id, job_id_for_run(orch, run_id).as_deref());
         // Still emit run-completed so task handlers waiting on this event are unblocked.
         let _ = orch
             .services
@@ -1507,9 +1510,9 @@ fn finalize_run_inner(
 
     // Journal a workflow-parented call's result on completion (CAIRN-2498), so a
     // host-restart replay of the workflow short-circuits this ordinal instead of
-    // re-running the call. This is the genuine first finalize (the re-entry above
-    // already returned), and the link is deleted after storing so it is never
-    // double-recorded. Best-effort: a journal failure never affects the run.
+    // re-running the call. The link is deleted after storing, so a re-entry
+    // journals only a run some other path settled without finalizing.
+    // Best-effort: a journal failure never affects the run.
     maybe_journal_call_result(orch, run_id, job_id.as_deref());
 
     if had_active_turn {

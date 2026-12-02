@@ -58,7 +58,7 @@
 //! window and horizon are constants: a knob an operator had to set to recover
 //! from a convoy would be situational state.
 //!
-//! ## One pass per lane
+//! ## One pass per lane, and starts beside it
 //!
 //! Promotion is triggered from many places (an enqueue, a release, a finalize,
 //! the pipe floor recovering, the process sweep), each of which used to start
@@ -69,6 +69,27 @@
 //! running pass checks that mark under the same lock it ends under, so a
 //! trigger is never lost between the queue draining and the pass ending.
 //! However many triggers land during a pass, exactly one more pass runs.
+//!
+//! A pass covers claims only: the lease, reading the leased launch's prepared
+//! payload, and the boot ramp's warming registration. Each leased start then
+//! runs on a thread of its own, because a start can take minutes (a managed
+//! CLI's first install, a transcript repair, a provider handshake) and the
+//! next queued launch must not wait behind it. A start promotes its lane again
+//! once it settles, whether it registered a process, failed, or handed its
+//! lease back to the queue. That pass admits what the settled start leaves
+//! room for, and it is what reconsiders a blocked head whose eviction was
+//! skipped while the start was in flight.
+//!
+//! The single-flight bounds how many claimers a lane has. It is not what keeps
+//! a launch from starting twice. That is the lease itself (a row leaves
+//! `queued` once, in one write transaction, and on a live boot nothing but the
+//! start's own pipe-floor handback returns a `leased` or `starting` row to the
+//! queue), the lease generation every later transition is fenced on, and the
+//! per-job launch lock, under which a start withdraws when its session already
+//! has a process or another run holds the job's launch claim. A start in
+//! flight stays charged against host memory through its `leased`/`starting`
+//! row (an unmeasured claim at [`DEFAULT_SPAWN_RSS`]), which is what bounds how
+//! many run at once once the boot ramp is over.
 
 use super::{run_db, run_db_borrowed};
 use crate::agent_process::gc::SpawnRoom;
@@ -79,7 +100,7 @@ use crate::storage::{
 };
 use cairn_session::agent_process::gc::{memory_reserve, DEFAULT_SPAWN_RSS};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const WORKSPACE: &str = "private-runtime";
@@ -193,25 +214,40 @@ pub struct PrivateLaneLedger {
     /// window read, the lease it decides, and the warming registration that
     /// lease implies. Without it, concurrent passes (a restart's enqueue burst
     /// fires one each) all read the same count and lease past the window.
+    /// Nothing else runs under it: not the start, and not an eviction.
     ramp_admission: Mutex<()>,
-    /// Which lanes have a promotion pass running. See [`LaneSingleFlight`].
+    /// Which lanes have a promotion pass running, and how many leased starts
+    /// are in flight. See [`LaneSingleFlight`].
     passes: LaneSingleFlight,
+    /// Whether the ramp section was free each time a blocked head asked the
+    /// warm GC for room.
+    #[cfg(test)]
+    room_requests: Mutex<Vec<bool>>,
 }
 
 /// At most one promotion pass per `(workspace, lane)` at a time, with every
-/// trigger that arrives during a pass folded into one more run of it.
+/// trigger that arrives during a pass folded into one more run of it. Also
+/// counts the leased starts that run beside the passes, so a test can wait
+/// for a lane to settle.
 #[derive(Default)]
 pub(crate) struct LaneSingleFlight {
-    /// A lane is present while a pass on it runs; its value is whether a
-    /// trigger arrived since the pass last checked.
-    running: Mutex<HashMap<(String, String), bool>>,
-    /// Signalled whenever a pass ends.
+    flights: Mutex<Flights>,
+    /// Signalled whenever a pass ends or a start settles.
     ended: Condvar,
 }
 
+#[derive(Default)]
+struct Flights {
+    /// A lane is present while a pass on it runs; its value is whether a
+    /// trigger arrived since the pass last checked.
+    running: HashMap<(String, String), bool>,
+    /// Leased starts running on threads of their own.
+    starts: usize,
+}
+
 impl LaneSingleFlight {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), bool>> {
-        self.running
+    fn lock(&self) -> std::sync::MutexGuard<'_, Flights> {
+        self.flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -220,12 +256,12 @@ impl LaneSingleFlight {
     /// run again and return `None`: the running pass covers this trigger.
     pub(crate) fn enter(&self, workspace: &str, lane: &str) -> Option<LanePass<'_>> {
         let key = (workspace.to_string(), lane.to_string());
-        let mut running = self.lock();
-        if let Some(rerun) = running.get_mut(&key) {
+        let mut flights = self.lock();
+        if let Some(rerun) = flights.running.get_mut(&key) {
             *rerun = true;
             return None;
         }
-        running.insert(key.clone(), false);
+        flights.running.insert(key.clone(), false);
         Some(LanePass {
             flight: self,
             key,
@@ -233,13 +269,30 @@ impl LaneSingleFlight {
         })
     }
 
-    /// Wait until no pass runs on any lane, or `limit` passes.
+    /// Wait until no pass runs on any lane and no leased start is in flight,
+    /// or `limit` passes. A settling start promotes again before it stops
+    /// counting, so the two never both read idle between a start and the pass
+    /// it triggers.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_idle(&self, limit: Duration) {
-        let running = self.lock();
-        let _ = self
-            .ended
-            .wait_timeout_while(running, limit, |running| !running.is_empty());
+        let flights = self.lock();
+        let _ = self.ended.wait_timeout_while(flights, limit, |flights| {
+            !flights.running.is_empty() || flights.starts > 0
+        });
+    }
+}
+
+/// One leased start running beside the lane's passes. Dropping it (including
+/// by unwinding) stops counting the start.
+pub(crate) struct StartInFlight(Arc<PrivateLaneLedger>);
+
+impl Drop for StartInFlight {
+    fn drop(&mut self) {
+        let flight = &self.0.passes;
+        let mut flights = flight.lock();
+        flights.starts = flights.starts.saturating_sub(1);
+        drop(flights);
+        flight.ended.notify_all();
     }
 }
 
@@ -257,16 +310,16 @@ impl LanePass<'_> {
     /// `false` ends the pass, under the same lock as the check, so a trigger
     /// either lands before it (and is served) or finds no pass and starts one.
     pub(crate) fn again(&mut self) -> bool {
-        let mut running = self.flight.lock();
-        if let Some(rerun) = running.get_mut(&self.key) {
+        let mut flights = self.flight.lock();
+        if let Some(rerun) = flights.running.get_mut(&self.key) {
             if *rerun {
                 *rerun = false;
                 return true;
             }
         }
-        running.remove(&self.key);
+        flights.running.remove(&self.key);
         self.ended = true;
-        drop(running);
+        drop(flights);
         self.flight.ended.notify_all();
         false
     }
@@ -275,7 +328,7 @@ impl LanePass<'_> {
 impl Drop for LanePass<'_> {
     fn drop(&mut self) {
         if !self.ended {
-            self.flight.lock().remove(&self.key);
+            self.flight.lock().running.remove(&self.key);
             self.flight.ended.notify_all();
         }
     }
@@ -287,15 +340,36 @@ impl PrivateLaneLedger {
         self.passes.enter(workspace, lane)
     }
 
-    /// Wait for every running promotion pass to end, so a test that drives
-    /// promotion sees the outcome of a pass a background trigger was running.
+    /// Count one leased start in flight until the returned guard drops. Taken
+    /// by the pass that leased it, before the start's thread exists, so a
+    /// waiter never sees the pass end with the start not yet counted.
+    pub(crate) fn start_in_flight(self: &Arc<Self>) -> StartInFlight {
+        self.passes.lock().starts += 1;
+        StartInFlight(self.clone())
+    }
+
+    /// Wait for every running promotion pass to end and every leased start to
+    /// settle, so a test that drives promotion sees its whole outcome.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_for_passes(&self) {
         self.passes.wait_idle(Duration::from_secs(30));
     }
 
+    #[cfg(test)]
+    fn note_room_request(&self) {
+        let free = self.ramp_admission.try_lock().is_ok();
+        self.room_requests.lock().unwrap().push(free);
+    }
+
+    /// Whether the ramp section was free at each request for room, in order.
+    #[cfg(test)]
+    pub(crate) fn room_requests(&self) -> Vec<bool> {
+        self.room_requests.lock().unwrap().clone()
+    }
+
     /// Hold the ramp's admission critical section. The caller drops it before
-    /// starting the leased launch, so a slow spawn never serializes the lane.
+    /// starting the leased launch, so a slow spawn never serializes the lane,
+    /// and before asking the warm GC for room, which leases nothing.
     pub(crate) fn lock_ramp_admission(&self) -> std::sync::MutexGuard<'_, ()> {
         self.ramp_admission
             .lock()
@@ -559,6 +633,8 @@ pub(crate) fn spawn_produced_first_output(orch: &Orchestrator, run_id: &str) {
 /// Ask the warm GC for room on behalf of a blocked queue head. The caller has
 /// established that nothing in the lane is mid-spawn.
 pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &LaneShortfall) {
+    #[cfg(test)]
+    orch.private_lanes.note_room_request();
     let evicted = match shortfall {
         LaneShortfall::Memory {
             head_estimate_bytes,
@@ -591,7 +667,8 @@ pub(super) fn make_room_for_head(orch: &Orchestrator, lane: &str, shortfall: &La
         LaneShortfall::Streams { .. }
         | LaneShortfall::Ramp { .. }
         | LaneShortfall::StartupRecovery
-        | LaneShortfall::PipeHealth { .. } => Vec::new(),
+        | LaneShortfall::PipeHealth { .. }
+        | LaneShortfall::MemoryUnmeasured { .. } => Vec::new(),
     };
     if !evicted.is_empty() {
         log::info!(
@@ -852,6 +929,9 @@ pub(crate) fn describe_shortfall(shortfall: &LaneShortfall) -> String {
         LaneShortfall::PipeHealth { assessment } => format!(
             "this host refuses new processes, whatever memory is free ({})",
             assessment.describe()
+        ),
+        LaneShortfall::MemoryUnmeasured { in_flight_requests } => format!(
+            "this host's memory cannot be measured, so the lane starts one launch at a time ({in_flight_requests} starting)"
         ),
     }
 }

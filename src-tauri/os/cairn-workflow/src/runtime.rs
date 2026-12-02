@@ -25,6 +25,7 @@ pub enum WorkflowOwner<'a> {
 
 /// External work requested by the engine. Durable workflow mutations never
 /// cross this interface.
+#[derive(Debug)]
 pub enum Workload {
     AgentJobs {
         jobs: Vec<crate::models::Job>,
@@ -35,6 +36,8 @@ pub enum Workload {
         execution_id: String,
         node_id: String,
         ctx: crate::effects::types::EffectContext,
+        /// Preloaded before the dispatch claim, so host execution needs no fallible preflight.
+        node: Box<crate::models::RecipeNode>,
     },
 }
 
@@ -113,6 +116,10 @@ pub trait WorkflowHost: Send + Sync {
         node_name: &str,
         command: &str,
     ) -> Result<ExecutedCheckpoint, String>;
+    /// Actions arrive after their durable dispatch claim and with preflight
+    /// complete. Return execution failures as `ActionFailed`, not `Err`: an
+    /// error must not strand that claim or follow an external side effect.
+    /// Agent handover errors instead return claimed jobs to host settlement.
     async fn execute(&self, workload: Workload) -> Result<Option<EffectResult>, String>;
     /// Exclude every other writer of `execution_id`'s snapshot while the DAG is
     /// reduced. The reduction expands delegated packets by rewriting that
@@ -124,11 +131,45 @@ pub trait WorkflowHost: Send + Sync {
     }
 }
 
+pub const DEFAULT_CHECKPOINT_PERMITS: usize = 16;
+pub const DEFAULT_ACTION_PERMITS: usize = 8;
+pub const DEFAULT_CONDITION_PERMITS: usize = 8;
+
+/// Shared limits for long external operations, independent of execution lanes.
+#[derive(Clone)]
+pub struct EffectPermits {
+    pub checkpoint: Arc<tokio::sync::Semaphore>,
+    pub action: Arc<tokio::sync::Semaphore>,
+    pub condition: Arc<tokio::sync::Semaphore>,
+}
+
+impl EffectPermits {
+    pub fn new(checkpoint: usize, action: usize, condition: usize) -> Self {
+        assert!(checkpoint > 0 && action > 0 && condition > 0);
+        Self {
+            checkpoint: Arc::new(tokio::sync::Semaphore::new(checkpoint)),
+            action: Arc::new(tokio::sync::Semaphore::new(action)),
+            condition: Arc::new(tokio::sync::Semaphore::new(condition)),
+        }
+    }
+}
+
+impl Default for EffectPermits {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_CHECKPOINT_PERMITS,
+            DEFAULT_ACTION_PERMITS,
+            DEFAULT_CONDITION_PERMITS,
+        )
+    }
+}
+
 /// Resources for workflow operations. The private outbox is distinct from each
 /// entity's owning database, including when that entity lives in a team replica.
 #[derive(Clone)]
 pub struct WorkflowRuntime {
     pub(crate) host: Arc<dyn WorkflowHost>,
+    pub permits: EffectPermits,
     pub(crate) private_db: Arc<LocalDb>,
     pub(crate) emitter: Arc<dyn EventEmitter>,
     pub(crate) config_dir: PathBuf,
@@ -142,8 +183,10 @@ impl WorkflowRuntime {
         emitter: Arc<dyn EventEmitter>,
         config_dir: PathBuf,
         effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
+        permits: EffectPermits,
     ) -> Self {
         Self {
+            permits,
             host,
             private_db,
             emitter,

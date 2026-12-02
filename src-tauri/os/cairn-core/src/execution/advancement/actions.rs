@@ -40,13 +40,27 @@ pub(crate) async fn settle_advance<T>(
     orch: &Orchestrator,
     result: Result<T, cairn_workflow::advancement::AdvanceError>,
 ) -> Result<T, String> {
+    settle_advance_chain(orch, result)
+        .await
+        .map_err(|error| error.message)
+}
+
+/// Settle agent handovers while preserving unfinished effects for lane retry.
+pub(crate) async fn settle_advance_chain<T>(
+    orch: &Orchestrator,
+    result: Result<T, cairn_workflow::advancement::AdvanceError>,
+) -> Result<T, cairn_workflow::effects::dispatch::ChainFailure> {
     match result {
         Ok(jobs) => Ok(jobs),
         Err(error) => {
             if !error.claimed_agent_jobs.is_empty() {
                 hand_over_claimed_jobs(orch, error.claimed_agent_jobs, &error.message).await;
             }
-            Err(error.message)
+            Err(cairn_workflow::effects::dispatch::ChainFailure {
+                message: error.message,
+                unexecuted: error.unexecuted,
+                unacked_outbox_ids: error.unacked_outbox_ids,
+            })
         }
     }
 }
@@ -64,7 +78,7 @@ async fn hand_over_claimed_jobs(orch: &Orchestrator, jobs: Vec<Job>, cause: &str
         Some(executor) => executor
             .execute(
                 orch,
-                crate::effects::types::WorkflowEffect::StartAgentJobs {
+                cairn_workflow::runtime::Workload::AgentJobs {
                     jobs: jobs.clone(),
                     cause: cairn_workflow::effects::types::WakeCause::System,
                 },

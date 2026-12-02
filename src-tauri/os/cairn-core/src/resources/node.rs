@@ -3148,9 +3148,12 @@ async fn render_pr_publish_history(
     if action.action_config_id != "builtin:pr" {
         return Ok(None);
     }
-    let node =
-        crate::execution::actions::load_action_node(orch, action_run_id, &action.execution_id)
-            .await?;
+    let node = cairn_workflow::effects::run::load_action_node(
+        &crate::workflow_host::runtime(orch),
+        action_run_id,
+        &action.execution_id,
+    )
+    .await?;
     if node.node_type != crate::models::RecipeNodeType::Pr {
         return Ok(None);
     }

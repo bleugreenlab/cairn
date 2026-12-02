@@ -36,26 +36,6 @@ fn parse_json_option(
 // Shared helpers — called by both Tauri and cairn-server hosts
 // ============================================================================
 
-/// Load the typed recipe node for an action_run from the execution snapshot.
-///
-/// Both hosts need this when handling `WorkflowEffect::ExecuteAction`.
-pub async fn load_action_node(
-    orch: &Orchestrator,
-    action_run_id: &str,
-    execution_id: &str,
-) -> Result<RecipeNode, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
-    let node_id = action_run_node_id(&db, action_run_id).await?;
-    let snapshot = load_execution_snapshot(&db, execution_id).await?;
-
-    snapshot
-        .recipe
-        .nodes
-        .into_iter()
-        .find(|n| n.id == node_id)
-        .ok_or_else(|| format!("Node {} not found in snapshot", node_id))
-}
-
 /// Complete an action_run after execution: mark it complete in the database.
 ///
 /// This is the shared post-execution logic that was duplicated in both
@@ -1698,17 +1678,6 @@ async fn load_execution_snapshot(
 
     serde_json::from_str(&snapshot_json)
         .map_err(|e| format!("Failed to parse execution snapshot: {}", e))
-}
-
-async fn action_run_node_id(db: &LocalDb, action_run_id: &str) -> Result<String, String> {
-    let action_run_id = action_run_id.to_string();
-    db.query_text(
-        "SELECT recipe_node_id FROM action_runs WHERE id = ?1",
-        params![action_run_id.as_str()],
-    )
-    .await
-    .and_then(|value| value.ok_or_else(|| DbError::Row("action_run not found".to_string())))
-    .map_err(|e| format!("action_run not found: {}", e))
 }
 
 async fn get_action_run(db: &LocalDb, action_run_id: &str) -> Result<ActionRun, String> {

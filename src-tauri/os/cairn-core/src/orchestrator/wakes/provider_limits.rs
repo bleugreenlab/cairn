@@ -2318,7 +2318,7 @@ async fn resolve_supply_hold(
                 executor
                     .execute(
                         orch,
-                        crate::effects::types::WorkflowEffect::StartAgentJobs {
+                        crate::effects::executor::Workload::AgentJobs {
                             jobs: ready,
                             cause: crate::execution::jobs::WakeCause::System,
                         },

@@ -34,37 +34,64 @@ pub async fn execute_effects(
     mut effects: Vec<WorkflowEffect>,
 ) -> Result<EffectLoopReport, AdvanceError> {
     let mut report = EffectLoopReport::default();
+    let mut acks = Vec::new();
 
     while !effects.is_empty() {
         let mut batch = std::mem::take(&mut effects).into_iter();
         while let Some(effect) = batch.next() {
             log::debug!("Executing effect: {:?}", effect);
-            let result = execute_effect(runtime, effect, &mut effects).await;
+            let retry_effect = effect.clone();
+            let result = execute_effect(runtime, effect, &mut effects, &mut acks).await;
             match result {
                 Ok(true) => report.effects_executed += 1,
                 Ok(false) => {}
                 Err(mut error) => {
+                    // A failed StartAgentJobs already placed its jobs in the
+                    // error; settlement owns the handover, never chain retry.
+                    if !matches!(retry_effect, WorkflowEffect::StartAgentJobs { .. }) {
+                        error.unexecuted.push(retry_effect);
+                    }
                     for unexecuted in batch.chain(effects.drain(..)) {
-                        if let WorkflowEffect::StartAgentJobs { jobs, .. } = unexecuted {
-                            error.claimed_agent_jobs.extend(jobs);
+                        match unexecuted {
+                            WorkflowEffect::StartAgentJobs { jobs, .. } => {
+                                error.claimed_agent_jobs.extend(jobs);
+                            }
+                            other => error.unexecuted.push(other),
                         }
                     }
+                    error.unacked_outbox_ids.extend(acks);
                     return Err(error);
                 }
             }
         }
     }
 
+    for (index, id) in acks.iter().enumerate() {
+        if let Err(message) = mark_outbox_done(runtime, id).await {
+            return Err(AdvanceError {
+                message,
+                claimed_agent_jobs: Vec::new(),
+                unexecuted: Vec::new(),
+                unacked_outbox_ids: acks[index..].to_vec(),
+            });
+        }
+    }
     Ok(report)
 }
 
 /// Execute one effect, queueing any follow-on effects onto `effects`.
 /// Returns whether it executed: a PR dispatch another pass already claimed is
 /// skipped and not counted.
+///
+/// Retry invariant: an error must precede the external side effect, or the
+/// operation must be idempotent. Completed effects are never retried. Agent
+/// handovers are settled separately, and checkpoint/decision failures become
+/// typed results rather than errors after their external call.
 async fn execute_effect(
     runtime: &WorkflowRuntime,
     effect: WorkflowEffect,
     effects: &mut Vec<WorkflowEffect>,
+    acks: &mut Vec<String>,
 ) -> Result<bool, AdvanceError> {
     match effect {
         // ── DAG advancement ──
@@ -72,6 +99,9 @@ async fn execute_effect(
             execution_id,
             outbox_entry_id,
         } => {
+            if let Some(entry_id) = outbox_entry_id {
+                acks.push(entry_id);
+            }
             let (agent_jobs, new_effects) =
                 crate::effects::dag::reduce_dag(runtime, &execution_id).await?;
             if !agent_jobs.is_empty() {
@@ -82,14 +112,7 @@ async fn execute_effect(
             }
             effects.extend(new_effects);
 
-            // Mark the specific outbox entry as done (row-level acknowledgement).
-            // Only root AdvanceDag effects from apply_step_outcome carry an
-            // outbox_entry_id. Follow-on effects from reduce_dag have None.
-            if let Some(ref entry_id) = outbox_entry_id {
-                if let Err(error) = mark_outbox_done(runtime, entry_id).await {
-                    log::warn!("Failed to mark outbox entry done: {}", error);
-                }
-            }
+            // Acknowledge only after every cascading effect has completed.
         }
 
         // ── Lifecycle messaging ──
@@ -126,15 +149,12 @@ async fn execute_effect(
             node_name,
             ..
         } => {
-            if let Some(verdict) =
-                evaluate_condition(runtime, &execution_id, &node_id, &node_name).await
-            {
-                effects.extend(reduce_effect_result(EffectResult::ConditionEvaluated {
-                    execution_id,
-                    node_id,
-                    verdict,
-                }));
-            }
+            let verdict = evaluate_condition(runtime, &execution_id, &node_id, &node_name).await?;
+            effects.extend(reduce_effect_result(EffectResult::ConditionEvaluated {
+                execution_id,
+                node_id,
+                verdict,
+            }));
         }
 
         // ── Checkpoint handling ──
@@ -199,6 +219,8 @@ async fn execute_effect(
                 return Err(AdvanceError {
                     message,
                     claimed_agent_jobs: jobs,
+                    unexecuted: Vec::new(),
+                    unacked_outbox_ids: Vec::new(),
                 });
             }
         }
@@ -208,6 +230,13 @@ async fn execute_effect(
             node_id,
             ctx,
         } => {
+            let _permit = runtime
+                .permits
+                .action
+                .acquire()
+                .await
+                .expect("effect semaphore remains open");
+            let node = load_action_node(runtime, &action_run_id, &execution_id).await?;
             if !crate::pr_publish_attempts::claim_dispatch(runtime, &action_run_id).await? {
                 return Ok(false);
             }
@@ -218,6 +247,7 @@ async fn execute_effect(
                     execution_id,
                     node_id,
                     ctx,
+                    node: Box::new(node),
                 })
                 .await?
             {
@@ -252,7 +282,16 @@ pub async fn run_checkpoint(
         };
     }
 
-    let (commit_sha, output) = match runtime.host.checkpoint(job_id, node_name, command).await {
+    let checkpoint_result = {
+        let _permit = runtime
+            .permits
+            .checkpoint
+            .acquire()
+            .await
+            .expect("effect semaphore remains open");
+        runtime.host.checkpoint(job_id, node_name, command).await
+    };
+    let (commit_sha, output) = match checkpoint_result {
         Ok(result) => (Some(result.coordinate), result.output),
         Err(e) => {
             // The command could not even be spawned. Record it as a failed run
@@ -366,30 +405,24 @@ pub(crate) async fn record_condition_verdict(
 
 /// Evaluate a condition node to a routed or blocked verdict.
 ///
-/// `None` only when the owning database cannot be resolved, because then there
-/// is nowhere to record a row. Every other failure is a blocked verdict.
+/// Ownership lookup failures are retryable before any model call. Other
+/// failures remain typed blocked verdicts that the store records durably.
 pub(crate) async fn evaluate_condition(
     runtime: &WorkflowRuntime,
     execution_id: &str,
     node_id: &str,
     node_name: &str,
-) -> Option<crate::conditions::ConditionVerdict> {
+) -> Result<crate::conditions::ConditionVerdict, String> {
     use crate::conditions::ConditionVerdict;
 
     // Condition nodes read the execution snapshot + upstream artifacts; for a
     // team execution those rows live in the synced replica, so resolve the
     // owning database rather than reading the private DB (CAIRN-2197).
-    let db = match runtime.database(WorkflowOwner::Execution(execution_id)) {
-        Ok(db) => db,
-        Err(error) => {
-            log::error!(
-                "Failed to resolve owning database for condition node '{}': {}",
-                node_name,
-                error
-            );
-            return None;
-        }
-    };
+    let db = runtime
+        .database(WorkflowOwner::Execution(execution_id))
+        .map_err(|error| {
+            format!("Failed to resolve owning database for condition node '{node_name}': {error}")
+        })?;
 
     let verdict = match crate::conditions::load_condition_node(&db, execution_id, node_id).await {
         Err(error) => ConditionVerdict::Blocked {
@@ -403,6 +436,12 @@ pub(crate) async fn evaluate_condition(
                     decision: None,
                 },
                 Ok(context) => {
+                    let _permit = runtime
+                        .permits
+                        .condition
+                        .acquire()
+                        .await
+                        .expect("effect semaphore remains open");
                     crate::conditions::evaluate_condition_node(
                         runtime.host.as_ref(),
                         execution_id,
@@ -423,7 +462,7 @@ pub(crate) async fn evaluate_condition(
             log::warn!("Condition node '{node_name}' blocked, routed nowhere: {reason}");
         }
     }
-    Some(verdict)
+    Ok(verdict)
 }
 
 async fn mark_outbox_done(runtime: &WorkflowRuntime, id: &str) -> Result<(), String> {
@@ -447,4 +486,38 @@ async fn mark_outbox_done(runtime: &WorkflowRuntime, id: &str) -> Result<(), Str
         })
         .await
         .map_err(|error| format!("Failed to mark outbox entry done: {error}"))
+}
+
+/// Resolve action preflight before claiming its dispatch. Once claimed, hosts
+/// report action failures as typed results rather than retryable errors.
+pub async fn load_action_node(
+    runtime: &WorkflowRuntime,
+    action_run_id: &str,
+    execution_id: &str,
+) -> Result<crate::models::RecipeNode, String> {
+    let db = runtime.database(WorkflowOwner::Execution(execution_id))?;
+    let node_id = db
+        .query_text(
+            "SELECT recipe_node_id FROM action_runs WHERE id = ?1",
+            (action_run_id.to_owned(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Action run {action_run_id} not found"))?;
+    let execution_id = execution_id.to_owned();
+    let snapshot = db
+        .read(|conn| {
+            let execution_id = execution_id.clone();
+            Box::pin(async move {
+                crate::advancement::load_execution_snapshot_conn(conn, &execution_id).await
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    snapshot
+        .recipe
+        .nodes
+        .into_iter()
+        .find(|node| node.id == node_id)
+        .ok_or_else(|| format!("Node {node_id} not found in snapshot"))
 }

@@ -9,7 +9,11 @@ use runtime::{DecisionRequest, WorkflowHost, WorkflowOwner, WorkflowRuntime, Wor
 use std::{
     collections::HashSet,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 use storage::LocalDb;
 
@@ -17,6 +21,11 @@ struct Host {
     owning: Arc<LocalDb>,
     calls: Mutex<Vec<String>>,
     checkpoint_passes: Mutex<Vec<bool>>,
+    checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    condition_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    fail_database: AtomicUsize,
+    fail_approval: AtomicBool,
+    job_database_countdown: AtomicUsize,
     head: Mutex<String>,
     /// The host's answer to a decision node; `None` means none is expected.
     condition_answer: Mutex<Option<Result<Decision, String>>>,
@@ -32,7 +41,22 @@ struct Host {
 
 #[async_trait]
 impl WorkflowHost for Host {
-    fn database(&self, _: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String> {
+    fn database(&self, owner: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String> {
+        if self
+            .fail_database
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err("injected database failure".into());
+        }
+        if matches!(owner, WorkflowOwner::Job(_))
+            && self
+                .job_database_countdown
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+        {
+            return Err("injected approval failure".into());
+        }
         Ok(self.owning.clone())
     }
     async fn databases(&self) -> Vec<Arc<LocalDb>> {
@@ -62,6 +86,10 @@ impl WorkflowHost for Host {
             .clone()
             .expect("programmatic condition must not request a model");
         self.condition_requests.lock().unwrap().push(request);
+        let gate = self.condition_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let during = self.during_condition.lock().unwrap().take();
         if let Some(sql) = during {
             self.owning.execute_script(&sql).await.unwrap();
@@ -97,6 +125,14 @@ impl WorkflowHost for Host {
         _: &str,
     ) -> Result<conditions::ExecutedCheckpoint, String> {
         self.calls.lock().unwrap().push("checkpoint".into());
+        let gate = self.checkpoint_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        // History resolves the job once before approval resolves it again.
+        if self.fail_approval.swap(false, Ordering::SeqCst) {
+            self.job_database_countdown.store(2, Ordering::SeqCst);
+        }
         let passed = self.checkpoint_passes.lock().unwrap().remove(0);
         Ok(conditions::ExecutedCheckpoint {
             coordinate: self.head.lock().unwrap().clone(),
@@ -148,6 +184,11 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         owning,
         calls: Mutex::new(vec![]),
         checkpoint_passes: Mutex::new(vec![]),
+        checkpoint_gate: Mutex::new(None),
+        condition_gate: Mutex::new(None),
+        fail_database: AtomicUsize::new(0),
+        fail_approval: AtomicBool::new(false),
+        job_database_countdown: AtomicUsize::new(0),
         head: Mutex::new("head-one".into()),
         condition_answer: Mutex::new(None),
         condition_requests: Mutex::new(vec![]),
@@ -161,6 +202,7 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         Arc::new(CapturingEmitter::new()),
         dir.path().to_path_buf(),
         None,
+        runtime::EffectPermits::new(16, 8, 8),
     );
     (runtime, host, dir)
 }
@@ -172,11 +214,24 @@ fn edge(from: &str, port: &str, to: &str) -> serde_json::Value {
     serde_json::json!({"id": format!("{from}-{to}"), "edgeType": "control", "sourceNodeId": from, "sourceHandle": port, "targetNodeId": to, "targetHandle": "control-in"})
 }
 async fn seed(db: &LocalDb, nodes: Vec<serde_json::Value>, edges: Vec<serde_json::Value>) {
-    db.execute_script("INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','Workspace',1,1);
-        INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','workspace','P','proj','/tmp/workflow',1,1);").await.unwrap();
-    db.execute_script("INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES('issue','p',1,'Issue','active','active','none',1,1);").await.unwrap();
-    let snapshot = serde_json::json!({"recipe": {"id":"recipe", "name":"Recipe", "description":null, "trigger":"manual", "nodes":nodes, "edges":edges}, "agents":{}, "skills":{}, "triggerContext":{"issueId":"issue","projectId":"p","triggerType":"manual"}, "delegatedPackets":[], "createdAt":1});
-    db.execute("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES('exec','recipe','issue','p','running',1,1,?1)", (snapshot.to_string(),)).await.unwrap();
+    seed_execution(db, "exec", nodes, edges).await;
+}
+async fn seed_execution(
+    db: &LocalDb,
+    execution_id: &str,
+    nodes: Vec<serde_json::Value>,
+    edges: Vec<serde_json::Value>,
+) {
+    db.execute_script("INSERT OR IGNORE INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','Workspace',1,1);
+        INSERT OR IGNORE INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','workspace','P','proj','/tmp/workflow',1,1);").await.unwrap();
+    let issue_id = if execution_id == "exec" {
+        "issue".to_string()
+    } else {
+        format!("issue-{execution_id}")
+    };
+    db.execute("INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at) VALUES(?1,'p',(SELECT COUNT(*) + 1 FROM issues),'Issue','active','active','none',1,1)", (issue_id.as_str(),)).await.unwrap();
+    let snapshot = serde_json::json!({"recipe": {"id":"recipe", "name":"Recipe", "description":null, "trigger":"manual", "nodes":nodes, "edges":edges}, "agents":{}, "skills":{}, "triggerContext":{"issueId":issue_id,"projectId":"p","triggerType":"manual"}, "delegatedPackets":[], "createdAt":1});
+    db.execute("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot) VALUES(?1,'recipe',?3,'p','running',1,1,?2)", params![execution_id, snapshot.to_string(), issue_id]).await.unwrap();
 }
 async fn count(db: &LocalDb, sql: &str) -> i64 {
     db.query_one(sql.to_string(), (), |row| {
@@ -622,27 +677,11 @@ async fn a_route_recorded_during_reevaluation_wins_and_the_late_answer_is_discar
 #[tokio::test]
 async fn failed_reduction_leaves_private_outbox_pending() {
     let (runtime, _host, _dir) = fixture(true).await;
-    let entry = effects::outbox::insert_pending_with_payload_async(
-        &runtime.private_db,
-        "advance_dag",
-        "exec",
-        "{}",
-    )
-    .await
-    .unwrap();
-    assert!(
-        effects::run::execute_effects(&runtime, vec![advance(Some(entry))])
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        count(
-            &runtime.private_db,
-            "SELECT COUNT(*) FROM effect_outbox WHERE state = 'pending'"
-        )
-        .await,
-        1
-    );
+    let entry = retry_entry(&runtime, "exec").await;
+    let (tx, task, _) = dispatcher(&runtime, Duration::from_secs(60));
+    tx.send(advance(Some(entry))).unwrap();
+    wait_count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE state='pending' AND retry_at IS NOT NULL AND attempts=1", 1).await;
+    task.abort();
 }
 
 #[tokio::test]
@@ -701,6 +740,9 @@ async fn pr_fixture_with_review(
 async fn reduce_dag_dispatches_a_rearmed_pr_action_once() {
     for team in [false, true] {
         let (runtime, host, _dir, id) = pr_fixture(team).await;
+        assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
+            .await
+            .unwrap());
         advancement::mark_action_run_failed(&runtime, &id, "push rejected").unwrap();
         *host.head.lock().unwrap() = "new-revision".into();
         let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
@@ -735,6 +777,9 @@ async fn reduce_dag_dispatches_a_rearmed_pr_action_once() {
 #[tokio::test]
 async fn pr_retry_unchanged_failure_stays_terminal_and_cap_stops_changed_inputs() {
     let (runtime, host, _dir, id) = pr_fixture(false).await;
+    assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
+        .await
+        .unwrap());
     advancement::mark_action_run_failed(&runtime, &id, "permanent").unwrap();
     for _ in 0..3 {
         assert!(advancement::rearm_failed_pr_actions(&runtime, "exec")
@@ -772,6 +817,9 @@ async fn failed_pr_publication_retry_revives_review_and_advances_resolution_once
             "SELECT resolution_generation FROM issues WHERE id='issue'",
         )
         .await;
+        assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
+            .await
+            .unwrap());
         advancement::mark_action_run_failed(&runtime, &id, "push rejected").unwrap();
         assert_eq!(
             count(
@@ -1088,6 +1136,9 @@ async fn pr_retry_missing_baseline_snapshot_type_and_supersession_fail_closed() 
 #[tokio::test]
 async fn concurrent_pr_rearm_claims_one_attempt() {
     let (runtime, host, _dir, id) = pr_fixture(false).await;
+    assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
+        .await
+        .unwrap());
     advancement::mark_action_run_failed(&runtime, &id, "failure").unwrap();
     *host.head.lock().unwrap() = "changed".into();
     let first = runtime.clone();
@@ -1761,4 +1812,633 @@ async fn a_live_retry_after_quiet_failure_gets_a_new_resolution_identity() {
         .unwrap();
     assert_eq!(outcome.newly_terminal_issue_ids, ["issue"]);
     assert_eq!(count(&host.owning, "SELECT COUNT(*) FROM issues WHERE status='failed' AND quiet_failure_generation <> resolution_generation").await, 1, "the historical quiet marker must not suppress the retry's new failure");
+}
+
+// These tests use real reductions and real outbox rows; only external work is gated.
+fn dispatcher(
+    runtime: &WorkflowRuntime,
+    backoff: Duration,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<WorkflowEffect>,
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+) {
+    use effects::dispatch::{ChainFailure, EffectDispatcher, RetryPolicy};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let engine = runtime.clone();
+    let task = EffectDispatcher::spawn_with_policy(
+        rx,
+        move |effects| {
+            let engine = engine.clone();
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                effects::run::execute_effects(&engine, effects)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| {
+                        assert!(
+                            error.claimed_agent_jobs.is_empty(),
+                            "fixture must not lose claimed jobs"
+                        );
+                        ChainFailure {
+                            message: error.message,
+                            unexecuted: error.unexecuted,
+                            unacked_outbox_ids: error.unacked_outbox_ids,
+                        }
+                    })
+            }
+        },
+        runtime.private_db.clone(),
+        RetryPolicy {
+            initial_backoff: backoff,
+            max_backoff: backoff,
+            max_attempts: 3,
+        },
+    );
+    (tx, task, starts)
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("workflow did not reach expected boundary");
+}
+
+async fn wait_count(db: &LocalDb, sql: &str, expected: i64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count(db, sql).await != expected {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect(sql);
+}
+
+async fn retry_entry(runtime: &WorkflowRuntime, execution_id: &str) -> String {
+    effects::outbox::insert_pending_with_payload_async(
+        &runtime.private_db,
+        "advance_dag",
+        execution_id,
+        "{}",
+    )
+    .await
+    .unwrap()
+}
+
+async fn seed_ready_job(host: &Host, execution_id: &str, kind: &str) {
+    let mut work = node(
+        if kind == "checkpoint" {
+            "check"
+        } else {
+            "agent"
+        },
+        kind,
+    );
+    if kind == "checkpoint" {
+        work["checkpointConfig"] = serde_json::json!({"command":"true"});
+    }
+    let node_id = work["id"].as_str().unwrap().to_string();
+    seed_execution(
+        &host.owning,
+        execution_id,
+        vec![node("trigger", "trigger"), work],
+        vec![edge("trigger", "control-out", &node_id)],
+    )
+    .await;
+    host.owning.execute(
+        "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,node_name,uri_segment,branch,created_at,updated_at) VALUES(?1,?2,?3,(SELECT issue_id FROM executions WHERE id=?2),'p','pending',?3,?3,'test-branch',1,1)",
+        params![format!("{execution_id}-job"), execution_id, node_id],
+    ).await.unwrap();
+}
+
+fn advance_execution(execution_id: &str) -> WorkflowEffect {
+    WorkflowEffect::AdvanceDag {
+        execution_id: execution_id.into(),
+        outbox_entry_id: None,
+    }
+}
+
+#[tokio::test]
+async fn slow_checkpoint_on_a_does_not_block_advance_of_b() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_ready_job(&host, "a", "checkpoint").await;
+    seed_ready_job(&host, "b", "agent").await;
+    host.checkpoint_passes.lock().unwrap().push(true);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *host.checkpoint_gate.lock().unwrap() = Some(gate.clone());
+    let (tx, task, _) = dispatcher(&runtime, Duration::from_millis(10));
+    tx.send(advance_execution("a")).unwrap();
+    wait_until(|| host.calls.lock().unwrap().contains(&"checkpoint".into())).await;
+    tx.send(advance_execution("b")).unwrap();
+    wait_until(|| host.calls.lock().unwrap().contains(&"agent".into())).await;
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE execution_id='b' AND status='running'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        0
+    );
+    gate.notify_one();
+    wait_count(
+        &host.owning,
+        "SELECT COUNT(*) FROM jobs WHERE execution_id='a' AND status='complete'",
+        1,
+    )
+    .await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn chains_of_one_execution_never_overlap() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_condition(&host, decision_node(yes_or_no())).await;
+    *host.condition_answer.lock().unwrap() = Some(Ok(picked("no")));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *host.condition_gate.lock().unwrap() = Some(gate.clone());
+    let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(10));
+    tx.send(advance(None)).unwrap();
+    wait_until(|| host.condition_requests.lock().unwrap().len() == 1).await;
+    tx.send(advance(None)).unwrap();
+    // Give the router time to accept the second root while the first model call is blocked.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM condition_evaluations").await,
+        0
+    );
+    gate.notify_one();
+    wait_until(|| starts.load(Ordering::SeqCst) == 2).await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.condition_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM condition_evaluations").await,
+        1
+    );
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "agent")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn transient_reduction_failure_retries_mid_session_once() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_ready_job(&host, "exec", "checkpoint").await;
+    host.checkpoint_passes.lock().unwrap().push(true);
+    let entry = retry_entry(&runtime, "exec").await;
+    host.fail_database.store(1, Ordering::SeqCst);
+    let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(100));
+    tx.send(advance(Some(entry))).unwrap();
+    wait_count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE state='pending' AND retry_at IS NOT NULL AND attempts=1", 1).await;
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='done'",
+        1,
+    )
+    .await;
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE status='complete'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        1
+    );
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "checkpoint")
+            .count(),
+        1
+    );
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failure_after_checkpoint_retries_only_unexecuted() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_ready_job(&host, "exec", "checkpoint").await;
+    host.checkpoint_passes.lock().unwrap().push(true);
+    host.fail_approval.store(true, Ordering::SeqCst);
+    let entry = retry_entry(&runtime, "exec").await;
+    let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(100));
+    tx.send(advance(Some(entry))).unwrap();
+    wait_count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE state='pending' AND retry_at IS NOT NULL AND attempts=1", 1).await;
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE status='complete'"
+        )
+        .await,
+        0
+    );
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='done'",
+        1,
+    )
+    .await;
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE status='complete'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        1
+    );
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "checkpoint")
+            .count(),
+        1
+    );
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn parked_reservation_row_is_not_retried() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_ready_job(&host, "exec", "agent").await;
+    retry_entry(&runtime, "exec").await;
+    let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(1));
+    // An unrelated failing root exercises retry while the parked execution stays untouched.
+    tx.send(advance_execution("missing")).unwrap();
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='failed'",
+        1,
+    )
+    .await;
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    assert_eq!(count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE dedupe_key='exec' AND state='pending' AND retry_at IS NULL AND attempts=0").await, 1);
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE status='pending'"
+        )
+        .await,
+        1
+    );
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert_eq!(count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE state='failed' AND attempts=3 AND last_error IS NOT NULL AND retry_at IS NOT NULL").await, 1);
+    seed_ready_job(&host, "missing", "agent").await;
+    tx.send(advance_execution("missing")).unwrap();
+    wait_until(|| host.calls.lock().unwrap().contains(&"agent".into())).await;
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE execution_id='missing' AND status='running'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 4);
+    assert_eq!(count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE dedupe_key='exec' AND state='pending' AND retry_at IS NULL AND attempts=0").await, 1);
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn action_load_failure_does_not_consume_pr_dispatch_claim() {
+    let (runtime, host, _dir) = fixture(true).await;
+    let mut pr = node("pr", "pr");
+    pr["actionConfig"] = serde_json::json!({});
+    seed(
+        &host.owning,
+        vec![node("trigger", "trigger"), pr],
+        vec![edge("trigger", "control-out", "pr")],
+    )
+    .await;
+    let (_, mut roots) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
+    roots.retain(|effect| matches!(effect, WorkflowEffect::ExecuteAction { .. }));
+    assert_eq!(roots.len(), 1);
+    let snapshot = host
+        .owning
+        .query_one(
+            "SELECT snapshot FROM executions WHERE id='exec'",
+            (),
+            |row| {
+                use storage::RowExt;
+                row.text(0)
+            },
+        )
+        .await
+        .unwrap();
+    host.owning
+        .execute("UPDATE executions SET snapshot='{}' WHERE id='exec'", ())
+        .await
+        .unwrap();
+
+    let failure = effects::run::execute_effects(&runtime, roots)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM action_runs WHERE status='pending'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM pr_publish_attempts WHERE dispatched_at IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert_eq!(failure.unexecuted.len(), 1);
+
+    host.owning
+        .execute(
+            "UPDATE executions SET snapshot=?1 WHERE id='exec'",
+            (snapshot,),
+        )
+        .await
+        .unwrap();
+    effects::run::execute_effects(&runtime, failure.unexecuted)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "action")
+            .count(),
+        1
+    );
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM action_runs WHERE status='complete'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn transient_reduction_failure_with_condition_decides_once() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_condition(&host, decision_node(yes_or_no())).await;
+    *host.condition_answer.lock().unwrap() = Some(Ok(picked("no")));
+    let entry = retry_entry(&runtime, "exec").await;
+    host.fail_database.store(1, Ordering::SeqCst);
+    let (tx, task, _) = dispatcher(&runtime, Duration::from_millis(1));
+    tx.send(advance(Some(entry))).unwrap();
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='done'",
+        1,
+    )
+    .await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.condition_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM condition_evaluations").await,
+        1
+    );
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "agent")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_permits_bound_direct_callers_without_starving_conditions() {
+    let (mut runtime, host, _dir) = fixture(true).await;
+    runtime.permits = runtime::EffectPermits::new(1, 1, 1);
+    seed_ready_job(&host, "a", "checkpoint").await;
+    seed_ready_job(&host, "b", "checkpoint").await;
+    seed_condition(&host, decision_node(yes_or_no())).await;
+    *host.condition_answer.lock().unwrap() = Some(Ok(picked("no")));
+    *host.checkpoint_passes.lock().unwrap() = vec![true, true];
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *host.checkpoint_gate.lock().unwrap() = Some(gate.clone());
+    let first_runtime = runtime.clone();
+    let first = tokio::spawn(async move {
+        effects::run::run_checkpoint(&first_runtime, "a-job", "check", "true", false).await
+    });
+    wait_until(|| {
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "checkpoint")
+            .count()
+            == 1
+    })
+    .await;
+    let second_runtime = runtime.clone();
+    let second = tokio::spawn(async move {
+        effects::run::run_checkpoint(&second_runtime, "b-job", "check", "true", false).await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "checkpoint")
+            .count(),
+        1
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        effects::run::execute_effects(&runtime, vec![advance(None)]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(host.condition_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM condition_evaluations").await,
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        0
+    );
+    gate.notify_one();
+    first.await.unwrap();
+    wait_until(|| {
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "checkpoint")
+            .count()
+            == 2
+    })
+    .await;
+    gate.notify_one();
+    second.await.unwrap();
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn transient_condition_ownership_failure_retries_before_deciding() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_condition(&host, decision_node(yes_or_no())).await;
+    *host.condition_answer.lock().unwrap() = Some(Ok(picked("no")));
+    let (_, mut roots) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
+    roots.retain(|effect| matches!(effect, WorkflowEffect::EvaluateCondition { .. }));
+    assert_eq!(roots.len(), 1);
+    host.fail_database.store(1, Ordering::SeqCst);
+    let (tx, task, _) = dispatcher(&runtime, Duration::from_millis(100));
+    tx.send(roots.remove(0)).unwrap();
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='pending' AND retry_at IS NOT NULL",
+        1,
+    )
+    .await;
+    assert!(host.condition_requests.lock().unwrap().is_empty());
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='done'",
+        1,
+    )
+    .await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.condition_requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM condition_evaluations").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_chain_ack_retries_without_repeating_checkpoint() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_ready_job(&host, "exec", "checkpoint").await;
+    host.checkpoint_passes.lock().unwrap().push(true);
+    let entry = retry_entry(&runtime, "exec").await;
+    runtime
+        .private_db
+        .execute_script(
+            "CREATE TRIGGER reject_effect_ack BEFORE UPDATE OF state ON effect_outbox
+         WHEN NEW.state='done'
+         BEGIN SELECT RAISE(ABORT, 'injected acknowledgement failure'); END;",
+        )
+        .await
+        .unwrap();
+    let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(100));
+    tx.send(advance(Some(entry))).unwrap();
+    wait_count(&runtime.private_db, "SELECT COUNT(*) FROM effect_outbox WHERE state='pending' AND retry_at IS NOT NULL AND attempts=1", 1).await;
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM jobs WHERE status='complete'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        1
+    );
+    runtime
+        .private_db
+        .execute_script("DROP TRIGGER reject_effect_ack;")
+        .await
+        .unwrap();
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE state='done'",
+        1,
+    )
+    .await;
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "checkpoint")
+            .count(),
+        1
+    );
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM checkpoint_runs").await,
+        1
+    );
 }

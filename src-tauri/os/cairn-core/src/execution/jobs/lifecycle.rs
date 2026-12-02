@@ -9537,6 +9537,7 @@ mod tests {
                 Box::new(RegisteringBackend::default())
             });
         super::super::ordinary_admission::promote_private_lane_blocking(&orch, "lane").unwrap();
+        orch.private_lanes.wait_for_passes();
         let admission = crate::storage::get_admission_request(&db, "req-queued")
             .await
             .unwrap()

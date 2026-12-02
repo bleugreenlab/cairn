@@ -1,8 +1,8 @@
-use crate::effects::types::WorkflowEffect;
 use crate::models::{AgentConfig, DelegatedStatus};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_workflow::delegated_packets as packets;
+use cairn_workflow::runtime::Workload;
 
 use crate::execution::delegation::{
     create_call_packet, create_or_reuse_task_packet, CreateCallPacketInput,
@@ -530,7 +530,7 @@ pub(super) async fn dispatch_ready_agent_jobs(
     executor
         .execute(
             orch,
-            WorkflowEffect::StartAgentJobs {
+            Workload::AgentJobs {
                 jobs: ready_jobs,
                 cause: cairn_workflow::effects::types::WakeCause::System,
             },

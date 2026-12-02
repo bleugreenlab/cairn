@@ -660,15 +660,17 @@ pub(crate) fn promote_private_lane(orch: &Orchestrator, lane: &str) {
     });
 }
 
-/// Drain every queued launch the lane can admit right now. Each pass measures
+/// Lease every queued launch the lane can admit right now. Each pass measures
 /// the budget afresh (see `private_lane`), records the decision for the
 /// surfaces that display it, and when the head is blocked with nothing mid-spawn
 /// asks the warm GC for room on its behalf. Inside the boot horizon it also
 /// leases against the boot ramp's warm-up window.
 ///
 /// One pass per lane runs at a time (see `private_lane`'s "One pass per
-/// lane"). A call that finds one running returns at once, and that pass
-/// drains once more on its behalf.
+/// lane, and starts beside it"). A call that finds one running returns at
+/// once, and that pass drains once more on its behalf. The pass covers claims
+/// only: each leased launch starts on a thread of its own, which promotes the
+/// lane again once the start settles.
 pub(super) fn promote_private_lane_blocking(orch: &Orchestrator, lane: &str) -> Result<(), String> {
     let Some(mut pass) = orch.private_lanes.enter_pass(WORKSPACE, lane) else {
         return Ok(());
@@ -700,12 +702,28 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
         let lane_owned = lane.to_string();
         let owner = owner.clone();
         // While the ramp is on, the window read, the lease it decides, and the
-        // warming registration below are one critical section across passes;
-        // the start itself runs outside it.
+        // warming registration below are one critical section across passes.
+        // Nothing else runs under it: not an eviction, and not the start.
         let ramp_admission = super::private_lane::boot_ramp_active(orch)
             .then(|| orch.private_lanes.lock_ramp_admission());
         let spawn_window = super::private_lane::boot_ramp_window(orch);
         let budget = super::private_lane::private_lane_budget(orch);
+        // Concurrent starts stand on a memory measurement that charges each
+        // one. Without it the lane starts one launch at a time: a failed
+        // measurement keeps the bound it would have applied, because forty CLI
+        // starts at once on this host is the convoy the boot ramp answers.
+        if budget.memory.is_none() {
+            let in_flight_requests = lane_starts_in_flight(orch, lane)?;
+            if in_flight_requests > 0 {
+                orch.private_lanes.record(
+                    WORKSPACE,
+                    lane,
+                    budget,
+                    Some(crate::storage::LaneShortfall::MemoryUnmeasured { in_flight_requests }),
+                );
+                return Ok(());
+            }
+        }
         let floor = orch.process_floor_refusal();
         let now = chrono::Utc::now().timestamp();
         let decision = run_db(async move {
@@ -745,6 +763,9 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
             } => {
                 orch.private_lanes
                     .record(WORKSPACE, lane, budget, Some(shortfall.clone()));
+                // A blocked head leases nothing and registers no warming
+                // spawn, so nothing below belongs to the ramp's section.
+                drop(ramp_admission);
                 // A ramp hold waits for a warming spawn to speak. Evicting a warm
                 // process frees memory, not a warm-up slot, and the release that
                 // frees one promotes again.
@@ -752,9 +773,9 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                     super::private_lane::note_ramp_hold(orch, &head_request_id);
                     return Ok(());
                 }
-                // A spawn in flight is about to change what the probe reads and
-                // will re-trigger promotion when it settles; evicting now would
-                // decide against a measurement that is already stale.
+                // A spawn in flight is about to change what the probe reads, and
+                // its start promotes the lane again when it settles; evicting now
+                // would decide against a measurement that is already stale.
                 if in_flight_requests == 0 {
                     super::private_lane::make_room_for_head(orch, lane, &shortfall);
                 }
@@ -787,19 +808,64 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
                 .begin_warming(&run_id, lane, &request_id, lease.urgent);
         }
         drop(ramp_admission);
-        let started = start_leased(orch, OrdinaryLease::Private(lease), snapshot);
+        spawn_leased_start(orch, lane, lease, snapshot, warms);
+        // Continue until the capacity-aware repository declines another lease.
+        // The start just spawned is charged to this lease through its
+        // `leased`/`starting` row, so the next lease decides against it.
+    }
+}
+
+/// `leased` or `starting` rows on the private `lane`: starts in flight there.
+fn lane_starts_in_flight(orch: &Orchestrator, lane: &str) -> Result<u64, String> {
+    let db = orch.db.local.clone();
+    let lane = lane.to_string();
+    run_db(async move {
+        crate::storage::lane_occupancy(&db, WORKSPACE)
+            .await
+            .map(|lanes| {
+                lanes
+                    .into_iter()
+                    .find(|occupancy| occupancy.lane == lane)
+                    .map_or(0, |occupancy| occupancy.in_flight_requests)
+            })
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Start a leased launch on a thread of its own, off the lane's single-flight
+/// pass, then promote the lane again. That pass is what admits the next launch
+/// when this start fails, hands its lease back to the queue, or settles with a
+/// blocked head behind it whose eviction was skipped while it was in flight.
+fn spawn_leased_start(
+    orch: &Orchestrator,
+    lane: &str,
+    lease: crate::storage::AdmissionRequest,
+    snapshot: crate::storage::PreparedOrdinaryLaunch,
+    warms: bool,
+) {
+    let in_flight = orch.private_lanes.start_in_flight();
+    let starter = orch.clone();
+    let lane = lane.to_string();
+    orch.spawn_blocking_detached(move || {
+        let orch = starter;
+        let request_id = lease.request_id.clone();
+        let run_id = snapshot.run_id.clone();
+        let started = start_leased(&orch, OrdinaryLease::Private(lease), snapshot);
         if warms {
-            super::private_lane::settle_warming_start(orch, &run_id, &started);
+            super::private_lane::settle_warming_start(&orch, &run_id, &started);
         }
         if let Err(error) = started {
             // start_leased has already closed this generation and failed its
             // job; the next queued launch still deserves the freed slot.
             log::warn!("ordinary admission {request_id} failed to start: {error}");
         }
-        // Continue until the capacity-aware repository declines another lease.
-        // This drains all currently available slots rather than requiring one
-        // unrelated enqueue/finalize callback per promotion.
-    }
+        if let Err(error) = promote_private_lane_blocking(&orch, &lane) {
+            log::warn!("ordinary admission lane {lane} stopped promoting: {error}");
+        }
+        // Counted until the pass above has entered, so a test waiting for
+        // the lane to settle never sees the gap between the two.
+        drop(in_flight);
+    });
 }
 
 fn start_leased(
@@ -1507,9 +1573,11 @@ mod tests {
         let (orch, _, snapshot) = lifecycle_fixture("ordinary-queued-watchdog-successor.db").await;
         set_ceiling(&orch, 4);
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
-            starts.clone(),
-        )));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
         crate::storage::persist_prepared_ordinary_launch(&orch.db.local, snapshot)
             .await
             .unwrap();
@@ -1577,7 +1645,7 @@ mod tests {
             .unwrap()
         );
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
         let lease = crate::runs::watchdog_ledger::get_watchdog_lease(
             &orch.db.local,
@@ -1618,8 +1686,8 @@ mod tests {
         )
         .await
         .unwrap());
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
+        promote_and_settle(&orch);
 
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(orch.process_state.has_process("cold"), Some(true));
@@ -2337,13 +2405,20 @@ mod tests {
             .unwrap()
     }
 
+    /// One promotion pass, then every start it leased and every pass those
+    /// starts trigger as they settle: the whole outcome of the trigger.
+    fn promote_and_settle(orch: &Orchestrator) {
+        super::promote_private_lane_blocking(orch, "lane").unwrap();
+        orch.private_lanes.wait_for_passes();
+    }
+
     /// Promote until `run` registers. A release re-triggers promotion in the
     /// background, so an explicit pass can find the next head already leased
     /// and mid-start; yielding lets that pass finish rather than racing it.
     /// Callers still assert the start count, so a double start is never hidden.
     async fn promote_until_started(orch: &Orchestrator, run: &str) {
         for _ in 0..200 {
-            super::promote_private_lane_blocking(orch, "lane").unwrap();
+            promote_and_settle(orch);
             if orch.process_state.has_process(run) == Some(true) {
                 return;
             }
@@ -2430,9 +2505,11 @@ mod tests {
     ) {
         let (orch, _, snapshot) = lifecycle_fixture("ordinary-terminal-head.db").await;
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
-            starts.clone(),
-        )));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
         orch.db
             .local
             .execute(
@@ -2444,7 +2521,7 @@ mod tests {
         queue_launch(&orch, &snapshot, 2, "crashed").await;
         queue_launch(&orch, &snapshot, 3, "starting").await;
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
 
         assert_eq!(
             request_state(&orch, "req2").await,
@@ -2565,7 +2642,7 @@ mod tests {
         brief(&orch, "r2", "t2", "j2").await;
         assert!(!delivery_returned(&orch, "j2", "t2").await);
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
 
         assert!(delivery_returned(&orch, "j2", "t2").await);
     }
@@ -2592,7 +2669,7 @@ mod tests {
             .unwrap();
         brief(&orch, "r2", "t2", "j2").await;
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
 
         assert_eq!(request_state(&orch, "req2").await.0, "cancelled");
         assert!(!delivery_returned(&orch, "j2", "t2").await);
@@ -2831,7 +2908,7 @@ mod tests {
 
         // The ceiling is full, so the head is blocked; nothing is mid-spawn,
         // so the promoter gives up the idle warm process holding the unit.
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(orch.process_state.has_process("cold"), Some(false));
         assert_eq!(request_state(&orch, "req").await.0, "released");
 
@@ -3144,7 +3221,7 @@ mod tests {
 
             super::recover_on_startup(&orch).await;
             super::recover_on_startup(&orch).await;
-            super::promote_private_lane_blocking(&orch, "lane").unwrap();
+            promote_and_settle(&orch);
 
             assert_eq!(
                 starts.load(std::sync::atomic::Ordering::SeqCst),
@@ -3230,9 +3307,11 @@ mod tests {
     async fn watchdog_reclaim_cannot_start_the_same_prepared_launch_twice() {
         let (orch, request, snapshot) = lifecycle_fixture("ordinary-watchdog-reclaim.db").await;
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
-            starts.clone(),
-        )));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
 
         super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot).unwrap();
         orch.db.local.execute(
@@ -3245,7 +3324,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
 
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1,
             "watchdog reclamation must not cross the backend start boundary for a consumed prepared launch");
@@ -3966,6 +4045,10 @@ mod tests {
         for pass in passes {
             pass.await.unwrap().unwrap();
         }
+        let settle = orch.clone();
+        tokio::task::spawn_blocking(move || settle.private_lanes.wait_for_passes())
+            .await
+            .unwrap();
         assert_eq!(started(&starts), 4);
         assert_eq!(orch.private_lanes.warming_runs().len(), 4);
         assert_eq!(
@@ -3978,12 +4061,142 @@ mod tests {
         );
     }
 
-    /// Triggers that land while a pass is mid-start fold into it: none of them
-    /// claims beside it, each returns at once, and what was queued meanwhile
-    /// is started, once, by the pass they folded into.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn triggers_during_a_pass_fold_into_it_instead_of_claiming_beside_it() {
-        let (orch, _, snapshot) = lifecycle_fixture("lane-single-flight.db").await;
+    /// A backend whose start of `gated` waits until the test opens its gate,
+    /// then registers its process (or, with `fail`, refuses); every other run
+    /// registers at once. Starts are counted per run, so a double start shows.
+    struct GatedBackend {
+        starts: StartCounts,
+        gated: String,
+        fail: bool,
+        gate: Gate,
+    }
+
+    impl AgentBackend for GatedBackend {
+        fn name(&self) -> &str {
+            "Claude"
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
+            Ok(Vec::new())
+        }
+        fn serves(
+            &self,
+            _: &crate::orchestrator::Orchestrator,
+            _: Option<&str>,
+        ) -> Vec<cairn_models::types::catalog::ServedVerb> {
+            Vec::new()
+        }
+        fn start_session(
+            &self,
+            config: SessionConfig,
+            orch: &Orchestrator,
+            _admitted: crate::backends::Admitted,
+        ) -> Result<(), String> {
+            let run_id = config.run_id;
+            *self
+                .starts
+                .lock()
+                .unwrap()
+                .entry(run_id.clone())
+                .or_default() += 1;
+            if run_id == self.gated {
+                let (open, opened) = &*self.gate;
+                drop(
+                    opened
+                        .wait_while(open.lock().unwrap(), |open| !*open)
+                        .unwrap(),
+                );
+                if self.fail {
+                    return Err("injected start failure".into());
+                }
+            }
+            orch.process_state
+                .register_process(
+                    run_id.clone(),
+                    crate::agent_process::process::RunHandle::test_handle(
+                        Some(config.session_start.session_id()),
+                        None,
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+        fn supports_resume(&self) -> bool {
+            true
+        }
+        fn supports_warm_processes(&self) -> bool {
+            true
+        }
+    }
+
+    type StartCounts = Arc<Mutex<std::collections::HashMap<String, usize>>>;
+    type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+    fn install_gated(
+        orch: &Orchestrator,
+        gated: &str,
+        fail: bool,
+    ) -> (StartCounts, Gate, impl Sized) {
+        let starts = StartCounts::default();
+        let gate: Gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (counted, held, gated) = (starts.clone(), gate.clone(), gated.to_string());
+        let backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            orch,
+            move || {
+                Box::new(GatedBackend {
+                    starts: counted.clone(),
+                    gated: gated.clone(),
+                    fail,
+                    gate: held.clone(),
+                })
+            },
+        );
+        (starts, gate, backend)
+    }
+
+    fn open_gate(gate: &Gate) {
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    fn starts_of(starts: &StartCounts, run: &str) -> usize {
+        starts.lock().unwrap().get(run).copied().unwrap_or(0)
+    }
+
+    async fn until_state(orch: &Orchestrator, id: &str, states: &[&str]) {
+        for _ in 0..1_000 {
+            if states.contains(&request_state(orch, id).await.0.as_str()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "{id} never reached {states:?}; it is {}",
+            request_state(orch, id).await.0
+        );
+    }
+
+    async fn settle(orch: &Orchestrator) {
+        let settling = orch.clone();
+        tokio::task::spawn_blocking(move || settling.private_lanes.wait_for_passes())
+            .await
+            .unwrap();
+    }
+
+    fn promote_in_background(orch: &Orchestrator) {
+        let orch = orch.clone();
+        std::thread::spawn(move || super::promote_private_lane_blocking(&orch, "lane").unwrap());
+    }
+
+    /// The fixture's own request removed, so the lane holds only what a test
+    /// queues.
+    async fn empty_lane_fixture(
+        name: &str,
+        gc: Arc<crate::agent_process::gc::WarmProcessGC>,
+    ) -> (Orchestrator, crate::storage::PreparedOrdinaryLaunch) {
+        let (orch, _, snapshot) = lifecycle_fixture_with_gc(name, Some(gc)).await;
         orch.db
             .local
             .execute(
@@ -3992,20 +4205,34 @@ mod tests {
             )
             .await
             .unwrap();
+        (orch, snapshot)
+    }
+
+    /// A start that takes minutes (a managed CLI's first install) holds no
+    /// pass: the pass that leased it returns, the triggers that land meanwhile
+    /// each return at once, the launch queued behind it leases and starts
+    /// beside it, and neither launch reaches the backend twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_start_does_not_delay_the_next_admission_and_never_starts_twice() {
+        use crate::execution::jobs::parked_writes::until;
+        let limit = std::time::Duration::from_secs(10);
+        let (orch, snapshot) = empty_lane_fixture("lane-slow-start.db", roomy_gc()).await;
         queue_launch(&orch, &snapshot, 1, "starting").await;
-        let (starts, _backend) =
-            install_slow_claude_like(&orch, std::time::Duration::from_millis(1500));
+        let (starts, gate, _backend) = install_gated(&orch, "r1", false);
+
         let first = {
             let orch = orch.clone();
             tokio::task::spawn_blocking(move || super::promote_private_lane_blocking(&orch, "lane"))
         };
-        for _ in 0..500 {
-            if started(&starts) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(started(&starts), 1, "the first pass is mid-start");
+        until("r1's start reaches the backend", || {
+            starts_of(&starts, "r1") == 1
+        })
+        .await;
+        tokio::time::timeout(limit, first)
+            .await
+            .expect("the pass that leased r1 does not wait for its start")
+            .unwrap()
+            .unwrap();
 
         queue_launch(&orch, &snapshot, 2, "starting").await;
         let triggers: Vec<_> = (0..10)
@@ -4017,27 +4244,349 @@ mod tests {
             })
             .collect();
         for trigger in triggers {
-            trigger.await.unwrap().unwrap();
+            tokio::time::timeout(limit, trigger)
+                .await
+                .expect("a trigger returns while r1 is still starting")
+                .unwrap()
+                .unwrap();
         }
+        until_state(&orch, "req2", &["active"]).await;
+        assert_eq!(orch.process_state.has_process("r2"), Some(true));
+        let req1 = crate::storage::get_admission_request(&orch.db.local, "req1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            request_state(&orch, "req2").await.0,
-            "queued",
-            "no trigger claimed beside the running pass"
+            (req1.state.as_str(), req1.lease_generation),
+            ("starting", 1),
+            "r1 is still mid-start under its original lease"
         );
 
-        first.await.unwrap().unwrap();
-        assert_eq!(
-            started(&starts),
-            2,
-            "the running pass started what was queued"
-        );
-        assert_eq!(request_state(&orch, "req2").await.0, "active");
+        open_gate(&gate);
+        settle(&orch).await;
+        assert_eq!(request_state(&orch, "req1").await.0, "active");
+        assert_eq!(starts_of(&starts, "r1"), 1);
+        assert_eq!(starts_of(&starts, "r2"), 1);
         assert!(
             orch.private_lanes
                 .enter_pass(super::WORKSPACE, "lane")
                 .is_some(),
-            "the pass ended and freed the lane"
+            "every pass ended and freed the lane"
         );
+    }
+
+    /// Two launches of one session whose starts overlap: the second waits on
+    /// the job's launch lock while the first is mid-start, then withdraws
+    /// rather than start a second process for the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_starts_for_one_session_reach_the_backend_once() {
+        use crate::execution::jobs::parked_writes::until;
+        let (orch, snapshot) = empty_lane_fixture("lane-same-session.db", roomy_gc()).await;
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        let (starts, gate, _backend) = install_gated(&orch, "r1", false);
+        promote_in_background(&orch);
+        until("r1's start reaches the backend", || {
+            starts_of(&starts, "r1") == 1
+        })
+        .await;
+
+        // r2 is a second launch of r1's job and session, queued while r1's
+        // start holds the job's launch lock.
+        queue_launch(&orch, &snapshot, 2, "starting").await;
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE runs SET job_id='j1', session_id='s1' WHERE id='r2';
+                 UPDATE turns SET job_id='j1', session_id='s1', sequence=2 WHERE id='t2';
+                 UPDATE prepared_ordinary_launches SET job_id='j1', session_id='s1',
+                   session_start_json=replace(session_start_json,'s2','s1') WHERE request_id='req2';",
+            )
+            .await
+            .unwrap();
+        promote_in_background(&orch);
+        until_state(&orch, "req2", &["leased"]).await;
+        assert_eq!(starts_of(&starts, "r2"), 0, "r2 waits behind r1's start");
+
+        open_gate(&gate);
+        settle(&orch).await;
+        assert_eq!(starts_of(&starts, "r1"), 1);
+        assert_eq!(
+            starts_of(&starts, "r2"),
+            0,
+            "the session's second launch never started"
+        );
+        assert_ne!(orch.process_state.has_process("r2"), Some(true));
+        let req2 = request_state(&orch, "req2").await.0;
+        assert!(
+            !matches!(req2.as_str(), "leased" | "starting" | "active"),
+            "r2's lease was closed, not left holding a unit: {req2}"
+        );
+    }
+
+    /// A start running off the pass is still charged against host memory
+    /// through its `leased`/`starting` row, at the unmeasured-claim estimate
+    /// when its claim declares none: a lane with no unit ceiling and room for
+    /// one more process leases one and holds the rest, however many are
+    /// queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_in_flight_is_charged_so_memory_stops_the_pass_after_it() {
+        // 16 GiB keeps a 2 GiB reserve; 3.5 GiB available leaves 1.5 GiB of
+        // headroom, room for one unmeasured claim (1 GiB) and not two.
+        let gc = Arc::new(crate::agent_process::gc::WarmProcessGC::with_probe(
+            6,
+            Arc::new(crate::agent_process::memory::StubMemoryProbe::new(Some(
+                crate::agent_process::memory::SystemMemory {
+                    total: 16 << 30,
+                    available: 7 << 29,
+                },
+            ))),
+        ));
+        let (orch, _, snapshot) =
+            lifecycle_fixture_with_gc("lane-memory-charge.db", Some(gc)).await;
+        // The fixture's session is active, so no lease here is the empty
+        // lane's, which admits without a memory check.
+        hold_cold_active(&orch).await;
+        // The fixture's own request holds enqueue sequence 1.
+        for n in 2..=4 {
+            queue_launch(&orch, &snapshot, n, "starting").await;
+        }
+        let (starts, gate, _backend) = install_gated(&orch, "r2", false);
+
+        let pass = orch.clone();
+        tokio::task::spawn_blocking(move || super::promote_private_lane_blocking(&pass, "lane"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            request_state(&orch, "req2").await.0.as_str(),
+            "leased" | "starting"
+        ));
+        for id in ["req3", "req4"] {
+            assert_eq!(request_state(&orch, id).await.0, "queued");
+        }
+        let budget = crate::execution::jobs::private_lane_budgets(&orch)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|budget| budget.lane == "lane")
+            .unwrap();
+        assert!(
+            matches!(
+                budget.shortfall,
+                Some(crate::storage::LaneShortfall::Memory {
+                    in_flight_bytes,
+                    ..
+                }) if in_flight_bytes == 1 << 30
+            ),
+            "the head waits on the 1 GiB charged to r2's start: {:?}",
+            budget.shortfall
+        );
+
+        open_gate(&gate);
+        settle(&orch).await;
+        for run in ["r2", "r3", "r4"] {
+            assert!(starts_of(&starts, run) <= 1, "{run} started at most once");
+        }
+    }
+
+    /// The ramp's critical section covers only the window read, the lease and
+    /// the warming registration: a blocked head asks the warm GC for room
+    /// with it released, so an eviction never stalls the other lanes' passes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_head_asks_for_room_outside_the_ramp_section() {
+        let (mut orch, _, snapshot) =
+            lifecycle_fixture_with_gc("ramp-room-request.db", Some(roomy_gc())).await;
+        orch.boot_at = chrono::Utc::now().timestamp();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
+        set_ceiling(&orch, 1);
+        hold_cold_active(&orch).await;
+        orch.process_state.transition_to_warm("cold");
+        queue_launch(&orch, &snapshot, 2, "starting").await;
+
+        promote_and_settle(&orch);
+
+        let requests = orch.private_lanes.room_requests();
+        assert_eq!(
+            requests.first(),
+            Some(&true),
+            "the blocked head asked for room with the ramp section free: {requests:?}"
+        );
+        assert_eq!(orch.process_state.has_process("cold"), Some(false));
+    }
+
+    /// Without a memory measurement to charge starts against, the lane starts
+    /// one launch at a time, and each settling start admits the next with no
+    /// other trigger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unmeasured_host_starts_one_launch_at_a_time() {
+        use crate::execution::jobs::parked_writes::until;
+        let unmeasured = Arc::new(crate::agent_process::gc::WarmProcessGC::with_probe(
+            6,
+            Arc::new(crate::agent_process::memory::StubMemoryProbe::new(None)),
+        ));
+        let (orch, snapshot) = empty_lane_fixture("lane-unmeasured.db", unmeasured).await;
+        for n in 1..=3 {
+            queue_launch(&orch, &snapshot, n, "starting").await;
+        }
+        let (starts, gate, _backend) = install_gated(&orch, "r1", false);
+
+        let pass = orch.clone();
+        tokio::task::spawn_blocking(move || super::promote_private_lane_blocking(&pass, "lane"))
+            .await
+            .unwrap()
+            .unwrap();
+        until("r1's start reaches the backend", || {
+            starts_of(&starts, "r1") == 1
+        })
+        .await;
+        for _ in 0..3 {
+            let trigger = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::promote_private_lane_blocking(&trigger, "lane")
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        assert_eq!(request_state(&orch, "req1").await.0, "starting");
+        for id in ["req2", "req3"] {
+            assert_eq!(request_state(&orch, id).await.0, "queued");
+        }
+        let budget = crate::execution::jobs::private_lane_budgets(&orch)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|budget| budget.lane == "lane")
+            .unwrap();
+        assert_eq!(
+            budget.shortfall,
+            Some(crate::storage::LaneShortfall::MemoryUnmeasured {
+                in_flight_requests: 1
+            })
+        );
+
+        open_gate(&gate);
+        for id in ["req1", "req2", "req3"] {
+            until_state(&orch, id, &["active"]).await;
+        }
+        settle(&orch).await;
+        for run in ["r1", "r2", "r3"] {
+            assert_eq!(starts_of(&starts, run), 1, "{run} started once");
+        }
+    }
+
+    /// A start that hands its lease back at the fresh-pipe floor promotes its
+    /// lane again, and that pass must not lease the row straight back into
+    /// another handback. It cannot: every claim reads the floor before it
+    /// selects anything, the empty lane's exemption included, and refuses a
+    /// process-adding launch while the floor is engaged. That refusal is the
+    /// bound, not a backoff: one lease taken on a reading the floor overtook,
+    /// one handback, then nothing until the floor clears.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipe_floor_handback_is_not_leased_again_until_the_floor_clears() {
+        use crate::execution::jobs::parked_writes::{
+            hold_the_only_write_slot, until, waiting_from,
+        };
+        let (mut orch, snapshot) = empty_lane_fixture("lane-floor-handback.db", roomy_gc()).await;
+        orch.measure_pipe_floor_for_test();
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
+        let lease = |orch: &Orchestrator| {
+            let db = orch.db.local.clone();
+            async move {
+                let request = crate::storage::get_admission_request(&db, "req1")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (request.state, request.lease_generation)
+            }
+        };
+        let promote = |orch: &Orchestrator| {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::promote_private_lane_blocking(&orch, "lane").unwrap();
+                orch.private_lanes.wait_for_passes();
+            })
+        };
+
+        // The claim reads a healthy floor, then parks; the floor engages
+        // before the lease commits, so the start meets the floor.
+        let db = orch.db.local.clone();
+        let (release, holder) = hold_the_only_write_slot(&db).await;
+        let pass = promote(&orch);
+        until("the claim parks on a healthy floor reading", || {
+            waiting_from(&db, "runtime_admission.rs") == 1
+        })
+        .await;
+        orch.engage_pipe_floor_for_test();
+        release.add_permits(1);
+        holder.await.unwrap();
+        pass.await.unwrap();
+        assert_eq!(
+            lease(&orch).await,
+            ("queued".to_string(), 1),
+            "leased once on the overtaken reading, handed back once"
+        );
+
+        let writes = db.write_transaction_count();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            db.write_transaction_count(),
+            writes,
+            "nothing claims while the floor holds and no trigger arrives"
+        );
+        promote(&orch).await.unwrap();
+        assert_eq!(
+            lease(&orch).await,
+            ("queued".to_string(), 1),
+            "a trigger under the floor is refused at the claim"
+        );
+        assert_eq!(started(&starts), 0);
+
+        orch.clear_pipe_floor_for_test();
+        promote(&orch).await.unwrap();
+        assert_eq!(lease(&orch).await, ("active".to_string(), 2));
+        assert_eq!(started(&starts), 1);
+    }
+
+    /// The pass that leased a start no longer runs after it, so the start
+    /// itself promotes again when it settles: a start that fails frees its
+    /// unit for the launch queued behind it with no other trigger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_that_fails_off_the_pass_promotes_the_launch_behind_it() {
+        let (orch, snapshot) = empty_lane_fixture("lane-failed-start.db", roomy_gc()).await;
+        set_ceiling(&orch, 1);
+        queue_launch(&orch, &snapshot, 1, "starting").await;
+        queue_launch(&orch, &snapshot, 2, "starting").await;
+        let (starts, gate, _backend) = install_gated(&orch, "r1", true);
+
+        let pass = orch.clone();
+        tokio::task::spawn_blocking(move || super::promote_private_lane_blocking(&pass, "lane"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request_state(&orch, "req2").await.0,
+            "queued",
+            "the pass ended with r1 holding the lane's one unit"
+        );
+
+        open_gate(&gate);
+        wait_until_started(&orch, "r2").await;
+        assert_eq!(request_state(&orch, "req1").await.0, "failed");
+        assert_eq!(starts_of(&starts, "r1"), 1);
+        assert_eq!(starts_of(&starts, "r2"), 1);
+        settle(&orch).await;
     }
 
     /// The claim itself parked in the database, as on 11-08: triggers that
@@ -4118,6 +4667,7 @@ mod tests {
         holder.await.unwrap();
         enqueue.await.unwrap();
         first.await.unwrap().unwrap();
+        settle(&orch).await;
         assert_eq!(started(&starts), 1, "the rerun started the enqueued launch");
         assert_eq!(request_state(&orch, "req2").await.0, "active");
         assert_eq!(db.pooled_writes_waiting(), 0);
@@ -4142,7 +4692,7 @@ mod tests {
             .unwrap();
         queue_launch(&orch, &snapshot, 2, "starting").await;
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         crate::execution::jobs::promote_private_lanes_for_test(&orch);
         crate::runs::reap::reap_stale_runs(&orch);
 
@@ -4619,7 +5169,7 @@ mod tests {
         let orch = ramp_fixture("boot-ramp-window.db", 6).await;
         let (starts, _backend) = install_claude_like(&orch);
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 4);
         for n in 5..=6 {
             assert_eq!(request_state(&orch, &format!("req{n}")).await.0, "queued");
@@ -4665,7 +5215,7 @@ mod tests {
             .unwrap();
         let (starts, _backend) = install_claude_like(&orch);
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(request_state(&orch, "req1").await.0, "failed");
         assert_eq!(started(&starts), 4, "r2 through r5 take the window");
         assert_eq!(orch.process_state.has_process("r5"), Some(true));
@@ -4678,11 +5228,11 @@ mod tests {
         let orch = ramp_fixture("boot-ramp-timeout.db", 5).await;
         let (starts, _backend) = install_claude_like(&orch);
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 4);
         orch.private_lanes
             .backdate_warming("r1", super::super::private_lane::BOOT_RAMP_WARMING_TIMEOUT);
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 5);
         assert!(!orch.private_lanes.warming_runs().contains("r1"));
     }
@@ -4703,7 +5253,7 @@ mod tests {
             queue_launch(&orch, &snapshot, n, "starting").await;
         }
         let (starts, _backend) = install_claude_like(&orch);
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 4);
 
         queue_launch(&orch, &snapshot, 6, "starting").await;
@@ -4715,7 +5265,7 @@ mod tests {
             )
             .await
             .unwrap();
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(orch.process_state.has_process("r6"), Some(true));
         assert_eq!(request_state(&orch, "req5").await.0, "queued");
         assert_eq!(
@@ -4730,7 +5280,7 @@ mod tests {
         let mut orch = ramp_fixture("boot-ramp-past-horizon.db", 6).await;
         orch.boot_at = 0;
         let (starts, _backend) = install_claude_like(&orch);
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 6);
         assert!(orch.private_lanes.warming_runs().is_empty());
     }
@@ -4809,7 +5359,7 @@ mod tests {
             .unwrap()
         );
 
-        super::promote_private_lane_blocking(&orch, "lane").unwrap();
+        promote_and_settle(&orch);
         assert_eq!(started(&starts), 0);
         assert_eq!(request_state(&orch, "req").await.0, "queued");
 

@@ -1506,6 +1506,7 @@ pub(super) mod unstarted_child_tests {
         seed, test_orchestrator,
     };
     use crate::execution::delegation::DelegatedTaskSessionMode;
+    use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
 
     const ANCHOR: &str = "T1";
@@ -1522,9 +1523,9 @@ pub(super) mod unstarted_child_tests {
         async fn execute(
             &self,
             _orch: &Orchestrator,
-            effect: WorkflowEffect,
+            effect: Workload,
         ) -> Result<Option<EffectResult>, String> {
-            if let WorkflowEffect::StartAgentJobs { jobs, .. } = effect {
+            if let Workload::AgentJobs { jobs, .. } = effect {
                 self.started
                     .lock()
                     .unwrap()
@@ -1552,7 +1553,7 @@ pub(super) mod unstarted_child_tests {
         async fn execute(
             &self,
             _orch: &Orchestrator,
-            _effect: WorkflowEffect,
+            _effect: Workload,
         ) -> Result<Option<EffectResult>, String> {
             Err("the runner refused the start".to_string())
         }
@@ -1570,10 +1571,10 @@ pub(super) mod unstarted_child_tests {
         async fn execute(
             &self,
             _orch: &Orchestrator,
-            effect: WorkflowEffect,
+            effect: Workload,
         ) -> Result<Option<EffectResult>, String> {
             match effect {
-                WorkflowEffect::ExecuteAction { execution_id, .. } => {
+                Workload::Action { execution_id, .. } => {
                     *self.actions.lock().unwrap() += 1;
                     Ok(Some(EffectResult::ActionComplete { execution_id }))
                 }

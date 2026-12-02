@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use cairn_workflow::{
     advancement::RecomputeOutcome,
     conditions::ExecutedCheckpoint,
-    effects::types::{EffectResult, JobEvent, WorkflowEffect},
+    effects::types::{EffectResult, JobEvent},
     runtime::{
         DecisionRequest, ParentResume, WorkflowHost, WorkflowOwner, WorkflowRuntime, Workload,
     },
@@ -23,6 +23,7 @@ pub(crate) fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
         orch.services.emitter.clone(),
         orch.config_dir.clone(),
         orch.effect_tx.clone(),
+        orch.effect_permits.clone(),
     )
 }
 
@@ -214,24 +215,10 @@ impl WorkflowHost for CoreWorkflowHost {
         Box::new(self.0.execution_lock(execution_id).lock_owned().await)
     }
     async fn execute(&self, workload: Workload) -> Result<Option<EffectResult>, String> {
-        let effect = match workload {
-            Workload::AgentJobs { jobs, cause } => WorkflowEffect::StartAgentJobs { jobs, cause },
-            Workload::Action {
-                action_run_id,
-                execution_id,
-                node_id,
-                ctx,
-            } => WorkflowEffect::ExecuteAction {
-                action_run_id,
-                execution_id,
-                node_id,
-                ctx,
-            },
-        };
         if let Some(executor) = self.0.executor.get() {
-            executor.execute(&self.0, effect).await
+            executor.execute(&self.0, workload).await
         } else {
-            log::error!("No executor configured — cannot execute {effect:?}");
+            log::error!("No executor configured — cannot execute {workload:?}");
             Ok(None)
         }
     }

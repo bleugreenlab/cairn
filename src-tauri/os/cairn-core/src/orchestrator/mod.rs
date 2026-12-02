@@ -808,6 +808,7 @@ impl OrchestratorBuilder {
             notifier: self.notifier,
             api_config: self.api_config,
             effect_tx: self.effect_tx,
+            effect_permits: cairn_workflow::runtime::EffectPermits::default(),
             browser_command_tx: self.browser_command_tx,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
             executor: Arc::new(OnceLock::new()),
@@ -1755,6 +1756,7 @@ pub struct Orchestrator {
     ///
     /// `None` when the host hasn't set up an effect drainer yet (backward compat).
     pub effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
+    pub(crate) effect_permits: cairn_workflow::runtime::EffectPermits,
 
     /// Sender into the app-side browser drain task. Core dispatch and execution
     /// teardown push [`BrowserCommand`](crate::browsers::BrowserCommand)s here;

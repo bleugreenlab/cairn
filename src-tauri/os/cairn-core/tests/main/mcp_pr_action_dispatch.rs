@@ -539,8 +539,16 @@ impl RetryFixture {
         assert_eq!(
             attempt_count(&db).await,
             1,
-            "initial dispatch records its input revision"
+            "reduction journals one attempt"
         );
+        // Effects are inspected, not executed, so cross the executor's claim
+        // boundary here: it is where the initial input revision is captured.
+        assert!(cairn_workflow::pr_publish_attempts::claim_dispatch(
+            &cairn_core::internal::workflow_runtime(&orch),
+            &action_run_id,
+        )
+        .await
+        .unwrap());
         assert!(
             db.query_text(
                 "SELECT input_revision FROM pr_publish_attempts WHERE attempt = 1",

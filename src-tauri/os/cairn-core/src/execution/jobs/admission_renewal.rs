@@ -175,6 +175,12 @@ impl AdmissionRenewal {
     fn registered(&self) -> usize {
         self.leases().len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_registered(&self, request_id: &str, generation: i64) -> bool {
+        self.leases()
+            .contains_key(&(request_id.to_string(), generation))
+    }
 }
 
 async fn renew_every_interval(renewal: Weak<AdmissionRenewal>, interval: Duration) {

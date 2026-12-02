@@ -70,24 +70,7 @@ pub async fn enqueue_prepared_ordinary_launch(
         let capability = capability.clone();
         let identity_override = identity_override.clone();
         Box::pin(async move {
-            let mut rows = conn.query(
-                "SELECT request_id FROM runtime_admission_requests WHERE workspace_key=?1 AND launch_key=?2",
-                params![new.workspace_key.clone(), new.launch_key.clone()],
-            ).await?;
-            let request_id = if let Some(row) = rows.next().await? {
-                row.text(0)?
-            } else {
-                let mut seq_rows = conn.query(
-                    "SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM runtime_admission_requests WHERE workspace_key=?1 AND resource_lane=?2",
-                    params![new.workspace_key.clone(), new.resource_lane.clone()],
-                ).await?;
-                let seq = seq_rows.next().await?.expect("aggregate row").i64(0)?;
-                conn.execute(
-                    "INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-                    params![new.request_id.clone(),new.workspace_key,new.resource_lane,new.launch_key,claim_json,i64::from(new.urgent),seq,new.now],
-                ).await?;
-                new.request_id
-            };
+            let request_id = insert_admission_request(conn, &new, &claim_json).await?;
             conn.execute(
                 "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id,launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json],
@@ -357,29 +340,57 @@ pub struct PreparedRuntimeCall {
     pub prepared_json: String,
 }
 
-pub async fn persist_prepared_runtime_call(
+/// Idempotently records a call's admission request and its prepared payload in
+/// one transaction. A queued call row is leasable the moment it commits, and a
+/// lease that finds no payload closes the row, so the payload must already be
+/// there. A payload that conflicts with the one already recorded for the same
+/// request rolls the whole write back.
+pub async fn enqueue_call_admission(
     db: &LocalDb,
+    new: NewAdmissionRequest,
     call: PreparedRuntimeCall,
-    now: i64,
-) -> DbResult<()> {
-    let changed = db.execute(
-        "INSERT INTO prepared_runtime_calls(request_id,run_id,prepared_json,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(request_id) DO NOTHING",
-        params![call.request_id.clone(), call.run_id.clone(), call.prepared_json.clone(), now],
-    )
-    .await?;
-    if changed > 0 {
-        db.provider_admission_changed();
-    }
-    if get_prepared_runtime_call(db, &call.request_id)
+) -> DbResult<AdmissionRequest> {
+    let claim_json = encode_json(&new.resource_claim, "runtime resource claim")?;
+    let resolved_id = db
+        .write(move |conn| {
+            let new = new.clone();
+            let call = call.clone();
+            let claim_json = claim_json.clone();
+            Box::pin(async move {
+                let request_id = insert_admission_request(conn, &new, &claim_json).await?;
+                if request_id != call.request_id {
+                    return Err(DbError::internal(
+                        "prepared call identity conflicts with its durable admission",
+                    ));
+                }
+                conn.execute(
+                    "INSERT INTO prepared_runtime_calls(request_id,run_id,prepared_json,created_at) VALUES(?1,?2,?3,?4) ON CONFLICT(request_id) DO NOTHING",
+                    params![call.request_id.clone(), call.run_id.clone(), call.prepared_json.clone(), new.now],
+                )
+                .await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT run_id,prepared_json FROM prepared_runtime_calls WHERE request_id=?1",
+                        (call.request_id.clone(),),
+                    )
+                    .await?;
+                let persisted = match rows.next().await? {
+                    Some(row) => Some((row.text(0)?, row.text(1)?)),
+                    None => None,
+                };
+                if persisted != Some((call.run_id, call.prepared_json)) {
+                    return Err(DbError::internal(
+                        "prepared call identity conflicts with its durable admission",
+                    ));
+                }
+                Ok(request_id)
+            })
+        })
+        .await?;
+    db.provider_admission_changed();
+    get_admission_request(db, &resolved_id)
         .await?
-        .as_ref()
-        != Some(&call)
-    {
-        return Err(DbError::internal(
-            "prepared call identity conflicts with its durable admission",
-        ));
-    }
-    Ok(())
+        .ok_or_else(|| DbError::internal("enqueued call admission disappeared"))
 }
 
 pub async fn get_prepared_runtime_call(
@@ -703,18 +714,66 @@ pub async fn enqueue_admission_request(
             "failed to serialize runtime resource claim: {error}"
         ))
     })?;
-    let resolved_id = db.write(move |conn| { let new = new.clone(); let claim_json = claim_json.clone(); Box::pin(async move {
-        let mut rows = conn.query("SELECT request_id FROM runtime_admission_requests WHERE workspace_key=?1 AND launch_key=?2", params![new.workspace_key.clone(), new.launch_key.clone()]).await?;
-        if let Some(row) = rows.next().await? { return row.text(0); }
-        let mut seq_rows = conn.query("SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM runtime_admission_requests WHERE workspace_key=?1 AND resource_lane=?2", params![new.workspace_key.clone(), new.resource_lane.clone()]).await?;
-        let seq = seq_rows.next().await?.expect("aggregate row").i64(0)?;
-        conn.execute("INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)", params![new.request_id.clone(),new.workspace_key,new.resource_lane,new.launch_key,claim_json,i64::from(new.urgent),seq,new.now]).await?;
-        Ok(new.request_id)
-    })}).await.and_then(|id| if id.is_empty() { Err(DbError::internal("empty admission request id")) } else { Ok(id) })?;
+    let resolved_id = db
+        .write(move |conn| {
+            let new = new.clone();
+            let claim_json = claim_json.clone();
+            Box::pin(async move { insert_admission_request(conn, &new, &claim_json).await })
+        })
+        .await
+        .and_then(|id| {
+            if id.is_empty() {
+                Err(DbError::internal("empty admission request id"))
+            } else {
+                Ok(id)
+            }
+        })?;
     db.provider_admission_changed();
     get_admission_request(db, &resolved_id)
         .await?
         .ok_or_else(|| DbError::internal("enqueued admission request disappeared"))
+}
+
+/// Insert `new` at the tail of its lane unless its workspace already holds a
+/// request for the same launch key. Returns the request id that stands for the
+/// launch, existing or new. Every enqueue goes through here, inside its own
+/// write transaction, so the sequence read and the insert are one step.
+async fn insert_admission_request(
+    conn: &crate::storage::TrackedConnection,
+    new: &NewAdmissionRequest,
+    claim_json: &str,
+) -> DbResult<String> {
+    let mut rows = conn
+        .query(
+            "SELECT request_id FROM runtime_admission_requests WHERE workspace_key=?1 AND launch_key=?2",
+            params![new.workspace_key.clone(), new.launch_key.clone()],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        return row.text(0);
+    }
+    let mut seq_rows = conn
+        .query(
+            "SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM runtime_admission_requests WHERE workspace_key=?1 AND resource_lane=?2",
+            params![new.workspace_key.clone(), new.resource_lane.clone()],
+        )
+        .await?;
+    let seq = seq_rows.next().await?.expect("aggregate row").i64(0)?;
+    conn.execute(
+        "INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+        params![
+            new.request_id.clone(),
+            new.workspace_key.clone(),
+            new.resource_lane.clone(),
+            new.launch_key.clone(),
+            claim_json.to_string(),
+            i64::from(new.urgent),
+            seq,
+            new.now
+        ],
+    )
+    .await?;
+    Ok(new.request_id.clone())
 }
 
 /// Lease one request with restart-persistent bounded priority fairness.
@@ -843,6 +902,11 @@ pub enum LaneShortfall {
     PipeHealth {
         assessment: cairn_common::pipe_health::PipeHealthAssessment,
     },
+    /// The host's memory cannot be measured and a start is already in flight
+    /// on the lane. With no measurement to charge it against, the lane starts
+    /// one launch at a time.
+    #[serde(rename_all = "camelCase")]
+    MemoryUnmeasured { in_flight_requests: u64 },
 }
 
 /// The boot ramp's warm-up window, passed by a promoter that bounds how many
@@ -2010,20 +2074,26 @@ mod tests {
         }
     }
 
+    fn prepared_call(id: &str, run_id: &str) -> PreparedRuntimeCall {
+        PreparedRuntimeCall {
+            request_id: id.into(),
+            run_id: run_id.into(),
+            prepared_json: r#"{"prompt":"persisted"}"#.into(),
+        }
+    }
+
     #[tokio::test]
     async fn prepared_call_payload_survives_reopen_and_is_reconstructable() {
         let db = crate::storage::migrated_test_db("prepared-runtime-call.db").await;
-        let admission = enqueue_admission_request(&db, request("one", false, 1))
+        let prepared = prepared_call("one", "run-one");
+        let admission = enqueue_call_admission(&db, request("one", false, 1), prepared.clone())
             .await
             .unwrap();
-        let prepared = PreparedRuntimeCall {
-            request_id: admission.request_id.clone(),
-            run_id: "run-one".into(),
-            prepared_json: r#"{"prompt":"persisted"}"#.into(),
-        };
-        persist_prepared_runtime_call(&db, prepared.clone(), 1)
+        assert_eq!(admission.state, "queued");
+        let again = enqueue_call_admission(&db, request("one", false, 2), prepared.clone())
             .await
             .unwrap();
+        assert_eq!(again, admission, "a repeated enqueue is the same request");
         assert_eq!(
             get_prepared_runtime_call(&db, &admission.request_id)
                 .await
@@ -2037,6 +2107,37 @@ mod tests {
                 .unwrap()
                 .request_id,
             admission.request_id
+        );
+    }
+
+    /// A queued call row is leasable the moment it commits, so it never
+    /// commits without its payload: a payload the database refuses leaves no
+    /// row behind for a pass to lease and close as unreadable.
+    #[tokio::test]
+    async fn a_call_whose_payload_is_refused_leaves_no_admission_row() {
+        let db = crate::storage::migrated_test_db("call-enqueue-atomic.db").await;
+        enqueue_call_admission(
+            &db,
+            request("other", false, 1),
+            prepared_call("other", "run-one"),
+        )
+        .await
+        .unwrap();
+
+        enqueue_call_admission(
+            &db,
+            request("one", false, 2),
+            prepared_call("one", "run-one"),
+        )
+        .await
+        .expect_err("a payload naming a run another call already holds is refused");
+
+        assert_eq!(
+            get_admission_request_by_launch_key(&db, "w", "one")
+                .await
+                .unwrap(),
+            None,
+            "the refused payload took its admission row with it"
         );
     }
 
@@ -3503,7 +3604,7 @@ async fn provider_records_include_prepared_calls_and_follow_lane_cursor() {
         ("urgent", true, "a"),
         ("other", false, "b"),
     ] {
-        enqueue_admission_request(
+        enqueue_call_admission(
             &db,
             NewAdmissionRequest {
                 request_id: id.into(),
@@ -3519,11 +3620,6 @@ async fn provider_records_include_prepared_calls_and_follow_lane_cursor() {
                 urgent,
                 now: 10,
             },
-        )
-        .await
-        .unwrap();
-        persist_prepared_runtime_call(
-            &db,
             PreparedRuntimeCall {
                 request_id: id.into(),
                 run_id: format!("run:{id}"),
@@ -3532,7 +3628,6 @@ async fn provider_records_include_prepared_calls_and_follow_lane_cursor() {
                 "prompt":"secret prompt", "agent_config":{"credential":"secret"}})
                 .to_string(),
             },
-            10,
         )
         .await
         .unwrap();

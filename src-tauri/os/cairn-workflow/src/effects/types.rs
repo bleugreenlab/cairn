@@ -36,6 +36,7 @@ pub enum EffectSource {
 ///
 /// The engine sequences every effect. Its host supplies workload execution,
 /// completion calls, repository access, and application publication.
+#[derive(Clone)]
 pub enum WorkflowEffect {
     // ── Workflow effects (handled by the effect loop) ──────────────────────
     /// Advance the DAG for an execution.
@@ -108,6 +109,27 @@ pub enum WorkflowEffect {
         node_name: String,
         ctx: EffectContext,
     },
+}
+
+impl WorkflowEffect {
+    /// Execution lane for a root effect. Job-keyed effects currently occur only
+    /// as follow-ons; the shared serial unkeyed lane is a totality fallback,
+    /// not a live dispatch path.
+    pub fn execution_key(&self) -> Option<&str> {
+        match self {
+            Self::AdvanceDag { execution_id, .. }
+            | Self::ExecuteAction { execution_id, .. }
+            | Self::EvaluateCondition { execution_id, .. }
+            | Self::StoreConditionEvaluation { execution_id, .. } => Some(execution_id),
+            Self::RunCheckpointCommand { ctx, .. } => ctx.execution_id.as_deref(),
+            Self::StartAgentJobs { .. }
+            | Self::EmitLifecycleMessage { .. }
+            | Self::ApplyCheckpointApproval { .. }
+            | Self::BlockCheckpointJob { .. }
+            | Self::MarkJobFailed { .. }
+            | Self::MarkActionRunFailed { .. } => None,
+        }
+    }
 }
 
 /// Results from effect execution that feed back into the workflow reducer.
@@ -248,6 +270,7 @@ impl std::fmt::Debug for EffectResult {
     }
 }
 
+#[derive(Clone)]
 pub enum JobEvent {
     Started,
     Completed,

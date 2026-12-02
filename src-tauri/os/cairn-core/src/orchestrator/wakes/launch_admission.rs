@@ -273,7 +273,7 @@ async fn redispatch(orch: &Orchestrator, job_id: &str) {
     let handed = executor
         .execute(
             orch,
-            crate::effects::types::WorkflowEffect::StartAgentJobs {
+            cairn_workflow::runtime::Workload::AgentJobs {
                 jobs: vec![job],
                 cause: cairn_workflow::effects::types::WakeCause::System,
             },

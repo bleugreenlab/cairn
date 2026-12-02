@@ -134,6 +134,69 @@ async fn mark_failed_conn(conn: &TrackedConnection, id: &str, error: &str) -> Db
     Ok(())
 }
 
+/// Record a failed chain's outstanding rows before its in-session retry.
+/// The deadline is Unix seconds; ordinary pending rows retain a NULL deadline.
+pub async fn schedule_retry_async(
+    db: &LocalDb,
+    ids: &[String],
+    error: &str,
+    retry_at: i64,
+) -> DbResult<()> {
+    db.write(|conn| {
+        let ids = ids.to_vec();
+        let error = error.to_string();
+        Box::pin(async move {
+            let now = chrono::Utc::now().timestamp();
+            for id in ids {
+                conn.execute(
+                    "UPDATE effect_outbox
+                     SET state = 'pending', attempts = attempts + 1,
+                         last_error = ?1, retry_at = ?2, updated_at = ?3
+                     WHERE id = ?4 AND state IN ('pending', 'running')",
+                    params![error.as_str(), retry_at, now, id.as_str()],
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Persist restart debt for a failed chain that had no outbox row.
+/// A fresh row avoids borrowing an advance parked on a reservation.
+pub async fn ensure_retry_row_async(
+    db: &LocalDb,
+    execution_id: &str,
+    error: &str,
+    retry_at: i64,
+) -> DbResult<String> {
+    db.write(|conn| {
+        let execution_id = execution_id.to_string();
+        let error = error.to_string();
+        Box::pin(async move {
+            let now = chrono::Utc::now().timestamp();
+            let id = format!("eob-{}", uuid::Uuid::new_v4());
+            conn.execute(
+                "INSERT INTO effect_outbox(
+                     id, kind, dedupe_key, payload_json, state, attempts,
+                     last_error, retry_at, created_at, updated_at
+                 ) VALUES (?1, 'advance_dag', ?2, '{}', 'pending', 1, ?3, ?4, ?5, ?5)",
+                params![
+                    id.as_str(),
+                    execution_id.as_str(),
+                    error.as_str(),
+                    retry_at,
+                    now
+                ],
+            )
+            .await?;
+            Ok(id)
+        })
+    })
+    .await
+}
+
 pub async fn mark_done_by_key_async(db: &LocalDb, kind: &str, dedupe_key: &str) -> DbResult<()> {
     db.write(|conn| {
         let kind = kind.to_string();
@@ -353,9 +416,16 @@ mod tests {
         insert_advance_dag(&db, "exec-1").await;
 
         let entries = drain_pending_async(&db).await.unwrap();
+        schedule_retry_async(&db, &[entries[0].id.clone()], "transient", 123)
+            .await
+            .unwrap();
         mark_failed_async(&db, &entries[0].id, "something broke")
             .await
             .unwrap();
+        schedule_retry_async(&db, &[entries[0].id.clone()], "late retry", 999)
+            .await
+            .unwrap();
+        assert!(drain_pending_async(&db).await.unwrap().is_empty());
 
         db.read(|conn| {
             Box::pin(async move {
@@ -365,6 +435,59 @@ mod tests {
                 let row = rows.next().await?.unwrap();
                 assert_eq!(row.text(0)?, "failed");
                 assert_eq!(row.opt_text(1)?.as_deref(), Some("something broke"));
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_retry_metadata_and_parked_rows() {
+        let (_temp, db) = test_db().await;
+        let parked = insert_advance_dag(&db, "exec-1").await;
+        let first = ensure_retry_row_async(&db, "exec-1", "first failure", 123)
+            .await
+            .unwrap();
+        let second = ensure_retry_row_async(&db, "exec-2", "second failure", 124)
+            .await
+            .unwrap();
+        assert_ne!(parked, first);
+
+        schedule_retry_async(&db, &[first.clone(), second.clone()], "retry failed", 456)
+            .await
+            .unwrap();
+        schedule_retry_async(&db, &[], "no debt", 999)
+            .await
+            .unwrap();
+
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT id, kind, dedupe_key, payload_json, state, attempts,
+                                last_error, retry_at FROM effect_outbox ORDER BY id",
+                        (),
+                    )
+                    .await?;
+                let mut count = 0;
+                while let Some(row) = rows.next().await? {
+                    count += 1;
+                    assert_eq!(row.text(1)?, "advance_dag");
+                    assert_eq!(row.text(3)?, "{}");
+                    assert_eq!(row.text(4)?, "pending");
+                    if row.text(0)? == parked {
+                        assert_eq!(row.i64(5)?, 0);
+                        assert_eq!(row.opt_text(6)?, None);
+                        assert_eq!(row.opt_i64(7)?, None);
+                    } else {
+                        assert!(row.text(0)? == first || row.text(0)? == second);
+                        assert_eq!(row.i64(5)?, 2);
+                        assert_eq!(row.text(6)?, "retry failed");
+                        assert_eq!(row.i64(7)?, 456);
+                    }
+                }
+                assert_eq!(count, 3);
                 Ok(())
             })
         })

@@ -12,6 +12,9 @@ use super::*;
 pub struct AdvanceError {
     pub message: String,
     pub claimed_agent_jobs: Vec<Job>,
+    /// Effects that have not completed, excluding agent-job handovers.
+    pub unexecuted: Vec<crate::effects::types::WorkflowEffect>,
+    pub unacked_outbox_ids: Vec<String>,
 }
 
 impl std::fmt::Display for AdvanceError {
@@ -25,6 +28,8 @@ impl From<String> for AdvanceError {
         Self {
             message,
             claimed_agent_jobs: Vec::new(),
+            unexecuted: Vec::new(),
+            unacked_outbox_ids: Vec::new(),
         }
     }
 }
@@ -615,13 +620,8 @@ pub async fn reevaluate_condition(
     use crate::effects::types::WorkflowEffect;
 
     let name = reevaluable_condition(runtime, execution_id, node_id).await?;
-    let verdict = crate::effects::run::evaluate_condition(runtime, execution_id, node_id, &name)
-        .await
-        .ok_or_else(|| {
-            format!(
-                "Condition '{name}' could not be re-evaluated: its execution's database is unavailable"
-            )
-        })?;
+    let verdict =
+        crate::effects::run::evaluate_condition(runtime, execution_id, node_id, &name).await?;
     match record_condition_verdict(runtime, execution_id, node_id, &verdict).await? {
         RecordedVerdict::Routed => {
             crate::effects::run::execute_effects(
