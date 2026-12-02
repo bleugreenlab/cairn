@@ -206,11 +206,10 @@ impl Returned {
         let mut results = self.results.clone();
         if let Some(identity) = &self.identity {
             for result in results.values_mut().filter_map(|r| r.as_mut().ok()) {
-                if result.publication.is_none() {
-                    result.publication = Some(crate::fleet::PublicationCoordination::for_request(
-                        identity.clone(),
-                    ));
-                }
+                let publication = result.publication.take().unwrap_or_else(|| {
+                    crate::fleet::PublicationCoordination::for_request(identity.clone())
+                });
+                result.publication = Some(publication.delivered_by_durable_request());
             }
         }
         PlannedCheckBatchOutcome {
@@ -238,6 +237,11 @@ struct Context {
     final_recording: Option<super::super::CheckAdoptionRecordingPlan>,
     #[serde(default)]
     terminal: Option<super::super::ManualConfiguredCheckResult>,
+    /// Why the fleet refused this request's consumer delivery. A refusal can
+    /// never succeed on repetition, so once it is kept here the request is
+    /// never delivered again.
+    #[serde(default)]
+    delivery_refused: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -563,6 +567,7 @@ pub(super) async fn file(
         fold: None,
         final_recording: None,
         terminal: None,
+        delivery_refused: None,
     })
     .map_err(|e| e.to_string())?;
     let accepted = accept_with_context(
@@ -662,6 +667,22 @@ async fn claim_for(
     }
 }
 
+#[cfg(test)]
+static DRIVE_PASSES: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(Default::default);
+
+/// How many passes [`drive`] has made over request `id` in this process.
+#[cfg(test)]
+pub(crate) fn drive_passes_for_test(id: &str) -> usize {
+    DRIVE_PASSES.lock().unwrap().get(id).copied().unwrap_or(0)
+}
+
+/// Drives one write request until a pass finishes. A pass that ends in an
+/// error is retried: every error it returns is one the same pass may outlive
+/// (a store that did not commit, a lane still running, evidence not yet
+/// learned). A delivery the fleet refuses is not such an error: it is kept on
+/// the request as its terminal delivery outcome and the pass finishes
+/// ([`deliver_checkpointed`]).
 pub(super) async fn drive(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -669,6 +690,14 @@ pub(super) async fn drive(
     live: Option<Box<PlannedCheckRequest>>,
 ) {
     loop {
+        #[cfg(test)]
+        {
+            *DRIVE_PASSES
+                .lock()
+                .unwrap()
+                .entry(id.to_string())
+                .or_default() += 1;
+        }
         match drive_inner(orch, db.clone(), id, live.clone()).await {
             Ok(()) => return,
             Err(error) => {
@@ -722,7 +751,7 @@ async fn drive_inner(
                 },
             )
             .await;
-            deliver_checkpointed(orch, &row, &c, terminal.observation_id.as_deref()).await?;
+            deliver_checkpointed(orch, &db, &row, &c, terminal.observation_id.as_deref()).await?;
         }
         return Ok(());
     }
@@ -954,25 +983,63 @@ async fn drive_inner(
     let c = context(&db, id)
         .await?
         .ok_or("write context disappeared after recording")?;
-    deliver_checkpointed(orch, &row, &c, manual.observation_id.as_deref()).await?;
+    deliver_checkpointed(orch, &db, &row, &c, manual.observation_id.as_deref()).await?;
     SETTLED.send_modify(|g| *g += 1);
     Ok(())
 }
 
+/// Hand the request's recorded observation to its consumer of the physical
+/// lane, or withdraw that consumer when nothing was recorded.
+///
+/// A consumer that already holds a terminal disposition (`recorded_undelivered`
+/// once withdrawn or once its lane was lost after recording, `cancelled`,
+/// `lost`) has nothing left to take, and a delivery the fleet refuses can
+/// never succeed. Either ends this request's delivery for good; a refusal is
+/// kept as `delivery_refused`, so no later pass or boot delivers it again.
+/// Only a delivery that did not commit is returned for retry.
 async fn deliver_checkpointed(
     orch: &Orchestrator,
+    db: &LocalDb,
     row: &CheckRequestRow,
     c: &Context,
     observation: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(identity) = c.returned.as_ref().and_then(|r| r.identity.as_ref()) {
-        match observation {
-            Some(observation)=>orch.fleet.deliver_check_consumer(identity,&row.suite,"write",&row.id,observation).await?,
-            None=>orch.fleet.withdraw_check_consumer(identity,&row.suite,"write",&row.id,
-                "durable write result produced no accepted observation; its full result and delta remain on the request row").await?,
+    use crate::execution::cache::ObservationWriteError;
+    let Some(identity) = c.returned.as_ref().and_then(|r| r.identity.as_ref()) else {
+        return Ok(());
+    };
+    if c.delivery_refused.is_some() {
+        return Ok(());
+    }
+    let consumer = orch
+        .fleet
+        .check_consumer_state(identity, &row.suite, "write", &row.id)
+        .await?;
+    if consumer
+        .as_deref()
+        .is_some_and(|state| matches!(state, "recorded_undelivered" | "cancelled" | "lost"))
+    {
+        return Ok(());
+    }
+    let Some(observation) = observation else {
+        return orch.fleet.withdraw_check_consumer(identity,&row.suite,"write",&row.id,
+            "durable write result produced no accepted observation; its full result and delta remain on the request row").await;
+    };
+    match orch
+        .fleet
+        .deliver_check_consumer(identity, &row.suite, "write", &row.id, observation)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(ObservationWriteError::Transient(error)) => Err(error),
+        Err(ObservationWriteError::Refused(reason)) => {
+            log::warn!(
+                "write request {}: delivery of observation {observation} was refused: {reason}; the request keeps its answer and is not delivered again",
+                row.id
+            );
+            checkpoint(db, &row.id, "delivery_refused", &reason).await
         }
     }
-    Ok(())
 }
 
 static FINALIZERS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
@@ -1099,7 +1166,7 @@ pub(super) async fn rearm_deliveries(orch: &Orchestrator, db: &Arc<LocalDb>) {
         for row in rows {
             if let Ok(Some(c)) = context(db, &row.id).await {
                 if let Err(error) =
-                    deliver_checkpointed(orch, &row, &c, row.observation_id.as_deref()).await
+                    deliver_checkpointed(orch, db, &row, &c, row.observation_id.as_deref()).await
                 {
                     log::warn!("write request {} retained delivery: {error}", row.id);
                 }
@@ -1210,6 +1277,7 @@ pub(crate) async fn install_granted_write_for_test(
         fold: None,
         final_recording: None,
         terminal: None,
+        delivery_refused: None,
     };
     db.execute(
         "UPDATE check_requests SET context_json=?2,commit_sha=?3 WHERE id=?1",

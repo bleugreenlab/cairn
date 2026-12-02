@@ -1134,6 +1134,30 @@ impl Fleet {
         self.maybe_finish_check_locked(&db, &claim).await
     }
 
+    /// The durable state of one consumer of a physical lane, or `None` when the
+    /// store is not attached or holds no such consumer.
+    pub(crate) async fn check_consumer_state(
+        &self,
+        identity: &RequestIdentity,
+        check_name: &str,
+        consumer: &str,
+        consumer_ref: &str,
+    ) -> Result<Option<String>, ObservationWriteError> {
+        let db = self.check_adoptions.lock().unwrap().db.clone();
+        let Some(db) = db else {
+            return Ok(None);
+        };
+        Ok(store::waiters(&db, &identity.0, &identity.1)
+            .await?
+            .into_iter()
+            .find(|waiter| {
+                waiter.check_name == check_name
+                    && waiter.consumer == consumer
+                    && waiter.consumer_ref == consumer_ref
+            })
+            .map(|waiter| waiter.state))
+    }
+
     pub(crate) async fn deliver_check_consumer(
         &self,
         identity: &RequestIdentity,

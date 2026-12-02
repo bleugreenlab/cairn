@@ -2553,6 +2553,9 @@ where
                 let request_identity = publication
                     .as_ref()
                     .and_then(|publication| publication.request_identity());
+                let delivered_by_request = publication
+                    .as_ref()
+                    .is_some_and(|publication| publication.is_delivered_by_durable_request());
                 // A corruption result is provisional. The publisher retains the
                 // original execution's guard across the one uncached retry, keeping
                 // every coalesced sibling blocked until the retry is recorded.
@@ -3008,11 +3011,16 @@ where
                                 .record_check_claim_observation(request, &plan.name, &recorded.id)
                                 .await?;
                             // Main cadence delivers only after reporting its lane.
-                            // Reloaded batches have their own consumer delivery driver.
+                            // Reloaded batches and durable write requests have
+                            // their own consumer delivery driver, including a
+                            // request's result that a write wave records again:
+                            // the wave owns no consumer of that lane, and a
+                            // delivery in its name is refused.
                             if !orch.fleet.is_check_adoption_reloaded(request)
                                 && producer.consumer != CheckConsumer::MainCadence
                                 && !(producer.consumer == CheckConsumer::Write
                                     && producer.request_id.is_some())
+                                && !delivered_by_request
                                 && orch.fleet.check_claim(request).is_some()
                             {
                                 if let Some(guard) = consumer_guard.as_ref() {

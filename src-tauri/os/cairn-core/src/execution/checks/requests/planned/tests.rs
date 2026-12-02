@@ -147,6 +147,7 @@ async fn accepted_with(
         fold: None,
         final_recording: None,
         terminal: None,
+        delivery_refused: None,
     };
     let spec = CheckRequestSpec {
         consumer: CheckConsumer::Write,
@@ -239,6 +240,16 @@ async fn returned_fixer_checkpoint_replays_delta_and_cannot_fold_a_convergence_p
         .unwrap();
     let c = context(&orch.db.local, &id).await.unwrap().unwrap();
     let replay = c.returned.unwrap().outcome(&orch, &id, &c.write_lane);
+    assert!(
+        replay.results[&0]
+            .as_ref()
+            .unwrap()
+            .publication
+            .as_ref()
+            .unwrap()
+            .is_delivered_by_durable_request(),
+        "a wave recording this result again must not deliver for the request's lane"
+    );
     assert_eq!(replay.delta.unwrap().delta_commit, "rewrite");
     assert_eq!(replay.request.unwrap().request_id, "physical");
     assert_eq!(
@@ -592,6 +603,179 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
         .unwrap()
         .returned
         .is_none());
+}
+
+/// The physical lane `returned()` names, led by another request's consumer.
+fn lane() -> crate::storage::check_lane_adoptions::Claim {
+    crate::storage::check_lane_adoptions::Claim {
+        request_id: "physical".into(),
+        attempt_id: "attempt".into(),
+        project_id: "p".into(),
+        check_names: vec!["fix".into()],
+        platform: "macos".into(),
+        commit_sha: "commit".into(),
+        input_hashes: vec!["input".into()],
+        recording_plans: Vec::new(),
+        consumer: "requested".into(),
+        consumer_ref: "leader".into(),
+        executor_id: "executor".into(),
+        machine: "host".into(),
+        granted_at_ms: 1,
+        state: "lost".into(),
+        stopped_at_ms: Some(2),
+        evidence: Some("its claim settlement was refused".into()),
+        observation_id: None,
+        updated_ms: 2,
+    }
+}
+
+fn lane_consumer(
+    lane: &crate::storage::check_lane_adoptions::Claim,
+    consumer_ref: &str,
+    state: &str,
+) -> crate::storage::check_lane_adoptions::Waiter {
+    crate::storage::check_lane_adoptions::Waiter {
+        request_id: lane.request_id.clone(),
+        attempt_id: lane.attempt_id.clone(),
+        check_name: "fix".into(),
+        item_index: 0,
+        consumer: "write".into(),
+        consumer_ref: consumer_ref.into(),
+        state: state.into(),
+        observation_id: Some("source".into()),
+        evidence: None,
+        updated_ms: 2,
+    }
+}
+
+/// A verifier whose result recorded as observation `source` on `lane()`,
+/// with only its consumer delivery left to do.
+async fn recorded_verifier(orch: &Orchestrator, key: &str) -> String {
+    let id = accepted(orch, key, WriteLanePhase::Verifier).await;
+    let db = &orch.db.local;
+    checkpoint(db, &id, "returned", &returned()).await.unwrap();
+    checkpoint(db, &id, "terminal", &terminal()).await.unwrap();
+    checkpoint(db, &id, "recorded", &true).await.unwrap();
+    db.execute(
+        "UPDATE check_requests SET observation_id='source' WHERE id=?1",
+        (id.clone(),),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+async fn drive_to_completion(orch: &Orchestrator, id: &str) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        drive(orch, orch.db.local.clone(), id, None),
+    )
+    .await
+    .expect("the driver finishes instead of retrying the delivery");
+}
+
+/// A consumer whose lane was lost after its observation recorded holds the
+/// terminal `recorded_undelivered`. Its request settles in one pass and its
+/// driver stops; nothing redelivers to it, and the disposition stands.
+#[tokio::test]
+async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "terminal-consumer").await;
+    let lane = lane();
+    crate::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[lane_consumer(&lane, &id, "recorded_undelivered")],
+    )
+    .await
+    .unwrap();
+    drive_to_completion(&orch, &id).await;
+    assert_eq!(drive_passes_for_test(&id), 1);
+    let consumers =
+        crate::storage::check_lane_adoptions::waiters(&orch.db.local, "physical", "attempt")
+            .await
+            .unwrap();
+    assert_eq!(consumers[0].state, "recorded_undelivered");
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.is_open());
+    assert_eq!(row.observation_id.as_deref(), Some("source"));
+}
+
+/// A delivery the fleet refuses can never succeed. The request keeps the
+/// refusal as its delivery outcome, its driver finishes, and a later pass
+/// reads that outcome instead of delivering again.
+#[tokio::test]
+async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = recorded_verifier(&orch, "refused-consumer").await;
+    let lane = lane();
+    crate::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[lane_consumer(&lane, "another-request", "recorded")],
+    )
+    .await
+    .unwrap();
+    drive_to_completion(&orch, &id).await;
+    assert_eq!(drive_passes_for_test(&id), 1);
+    let refused = context(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .delivery_refused
+        .expect("the refusal is the request's durable delivery outcome");
+    assert!(refused.contains("no durable write consumer"), "{refused}");
+    drive_to_completion(&orch, &id).await;
+    assert_eq!(drive_passes_for_test(&id), 2);
+}
+
+/// An error a later pass may outlive (here, a granted row whose grant
+/// evidence is not yet known) is retried, and the driver finishes on the pass
+/// that succeeds.
+#[tokio::test]
+async fn a_transient_error_is_retried_until_a_pass_succeeds() {
+    let (_root, orch) = super::super::tests::row_fixture().await;
+    let id = accepted(&orch, "transient-driver", WriteLanePhase::Fixer).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET state='running',request_id='unlearned-physical' WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    let mut settled = subscribe_settlements();
+    let driver = tokio::spawn({
+        let orch = orch.clone();
+        let id = id.clone();
+        async move { drive(&orch, orch.db.local.clone(), &id, None).await }
+    });
+    while drive_passes_for_test(&id) < 2 {
+        settled.changed().await.unwrap();
+    }
+    assert!(!driver.is_finished(), "a transient error ended the driver");
+    // What it waited to learn arrives: no grant, and a cancel.
+    orch.db
+        .local
+        .execute(
+            "UPDATE check_requests SET state='accepted',cancel_requested_by='operator' WHERE id=?1",
+            (id.clone(),),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), driver)
+        .await
+        .expect("the driver finishes on the pass that succeeds")
+        .unwrap();
+    assert!(drive_passes_for_test(&id) >= 3);
+    let row = load_request_by_id(&orch.db.local, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "cancelled");
 }
 
 #[test]

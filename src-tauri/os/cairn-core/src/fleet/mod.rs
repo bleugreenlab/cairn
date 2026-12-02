@@ -575,6 +575,10 @@ impl CheckCandidateStatus {
 pub(crate) struct PublicationCoordination {
     state: Arc<PublicationState>,
     consumer: Option<Arc<CheckConsumerGuard>>,
+    /// The result came back from a durable write request, whose own driver
+    /// delivers that request's consumer of the lane. Whoever records it again
+    /// (the write wave) is not a consumer of the lane and delivers nothing.
+    delivered_by_request: bool,
 }
 
 #[derive(Debug)]
@@ -929,7 +933,17 @@ impl PublicationCoordination {
                 notify: Notify::new(),
             }),
             consumer: None,
+            delivered_by_request: false,
         }
+    }
+
+    pub(crate) fn delivered_by_durable_request(mut self) -> Self {
+        self.delivered_by_request = true;
+        self
+    }
+
+    pub(crate) fn is_delivered_by_durable_request(&self) -> bool {
+        self.delivered_by_request
     }
 
     pub(crate) fn with_consumer_guard(mut self, guard: Arc<CheckConsumerGuard>) -> Self {

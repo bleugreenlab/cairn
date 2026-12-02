@@ -1814,6 +1814,7 @@ impl Fleet {
                     publication: PublicationCoordination {
                         state: execution.publication.state.clone(),
                         consumer: self.take_check_consumer_guard(&identity),
+                        delivered_by_request: false,
                     },
                     account: account.clone(),
                 }),

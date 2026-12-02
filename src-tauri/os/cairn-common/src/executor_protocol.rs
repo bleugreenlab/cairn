@@ -7271,6 +7271,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8014 does not move the number. The runner marks a check result that a
+/// durable write request handed back to its write wave, so the wave's recorder
+/// no longer delivers to a lane consumer it does not own, and a write request
+/// whose consumer already holds a terminal disposition, or whose delivery is
+/// refused, stops redelivering. All of it is runner-local state and runner
+/// database rows; no frame, field or variant changes, so a runner talking to an
+/// older executor gets nothing wrong.
+///
 /// cairn/7969 does not move the number. Lint-only refactors on both sides of
 /// the link: the runner's writer queue boxes the `ExecutorMessage` it holds
 /// before encoding it, and the executor passes its heartbeat interval and
