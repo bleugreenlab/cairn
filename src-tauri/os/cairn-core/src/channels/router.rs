@@ -10428,9 +10428,9 @@ mod tests {
         let schedule = |bound: &'static str| async move {
             ledger
                 .query_opt_i64(
-                    &format!(
-                    "SELECT {bound}(next_attempt_at) FROM channel_outbound WHERE kind = 'question'"
-                ),
+                    format!(
+                        "SELECT {bound}(next_attempt_at) FROM channel_outbound WHERE kind = 'question'"
+                    ),
                     (),
                 )
                 .await
