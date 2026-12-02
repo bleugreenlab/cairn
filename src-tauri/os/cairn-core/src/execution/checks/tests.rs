@@ -3934,6 +3934,62 @@ fn lowercase_denial_in_lane_output_stays_an_ordinary_red() {
     );
 }
 
+#[test]
+fn launch_broker_refusal_is_infrastructure_and_never_reusable() {
+    let command = "bun run claude:pin:check";
+    // Observation 222453's recorded tail, with no workload stdout.
+    let output = "stderr:\nlaunch broker EOF";
+    for output in [
+        output,
+        "\n\nstderr:\nlaunch broker EOF\n",
+        "stderr:\nlaunch broker EOF\n\n\nExit code: 1",
+    ] {
+        let classification =
+            classify_check_failure(command, Some(1), false, false, None, output).unwrap();
+        assert_eq!(classification.kind, CheckFailureKind::Infrastructure);
+        assert!(!check_reuse_decision(command, Some(classification.kind), None).reusable);
+        assert_eq!(
+            output.lines().nth(classification.evidence_line.unwrap()),
+            Some("launch broker EOF")
+        );
+    }
+}
+
+#[test]
+fn launch_broker_mentions_are_not_launch_refusals() {
+    let command = "bun run claude:pin:check";
+    for output in [
+        "launch broker EOF",
+        "stdout mentions launch broker EOF\n\nstderr:\nlaunch broker EOF",
+        "stderr:\nlaunch broker EOF\nworkload diagnostic",
+        "stderr:\nquoted: launch broker EOF",
+        "> stderr:\n> launch broker EOF",
+        "test launch broker EOF ... ok",
+        "test launch broker EOF ... FAILED",
+    ] {
+        for exit in [0, 1] {
+            assert_eq!(
+                classify_check_failure(command, Some(exit), false, false, None, output),
+                None,
+                "exit {exit}: {output}"
+            );
+        }
+    }
+    for exit in [0, 2] {
+        assert_eq!(
+            classify_check_failure(
+                command,
+                Some(exit),
+                false,
+                false,
+                None,
+                "stderr:\nlaunch broker EOF"
+            ),
+            None
+        );
+    }
+}
+
 /// cairn/4650 specimen 4: an OOM killer's SIGTERM reached `rust-tests` as
 /// exit 143 and rendered as a red about the change. A termination signal
 /// is a killed run on every lane; a crash signal is still the process's own

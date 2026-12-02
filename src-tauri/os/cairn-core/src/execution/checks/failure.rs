@@ -1174,6 +1174,30 @@ pub(super) fn classify_check_failure(
     if names_a_failing_test && !parsed.is_some_and(|result| result.parser == RUST_LINT_PARSER) {
         return None;
     }
+    // The executor item body puts stderr after stdout under this header.
+    // Require an empty stdout and the entire stderr diagnostic: a quotation
+    // or workload that merely mentions the broker is not a launch refusal.
+    if exit_code == Some(1)
+        && output
+            .trim()
+            .strip_prefix("stderr:\n")
+            .is_some_and(|stderr| {
+                let stderr = stderr.trim_end();
+                let stderr = stderr.strip_suffix("\n\nExit code: 1").unwrap_or(stderr);
+                stderr.trim() == "launch broker EOF"
+            })
+    {
+        return Some(FailureClassification {
+            kind: CheckFailureKind::Infrastructure,
+            reason: "Cairn: the launch broker refused the check before its workload started"
+                .to_string(),
+            evidence_line: output
+                .lines()
+                .position(|line| line.trim() == "launch broker EOF"),
+            cache_corruption: false,
+            implied_requirement: None,
+        });
+    }
     let cache_corruption = lines.iter().position(|line| {
         line.to_ascii_lowercase()
             .contains("memory map must have a non-zero length")
