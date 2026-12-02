@@ -117,9 +117,10 @@ pub use content_store::{ContentStore, ContentStoreError, FileContentStore};
 pub use events::event_fixture;
 pub use events::{
     build_execution_pack, compress, count_commits_ahead, decompress, list_range_commits,
-    reconstruct_events, reconstruct_events_reporting, render_range_file_diffs, render_range_patch,
-    NodeDiffFile, ObjectStore, RangeCommit, RangeFileSummary, RangePatch, Reconstruction,
-    ResolvePathError, CODEC_NONE, CODEC_ZSTD_V1, RECONSTRUCT_BATCH_BYTES, RECONSTRUCT_BATCH_ROWS,
+    range_changed_paths, reconstruct_events, reconstruct_events_reporting, render_range_file_diffs,
+    render_range_patch, NodeDiffFile, ObjectStore, RangeCommit, RangeFileSummary, RangePatch,
+    Reconstruction, ResolvePathError, CODEC_NONE, CODEC_ZSTD_V1, RECONSTRUCT_BATCH_BYTES,
+    RECONSTRUCT_BATCH_ROWS,
 };
 
 /// A freshly migrated, temp-backed test database named `name`, with `.db`

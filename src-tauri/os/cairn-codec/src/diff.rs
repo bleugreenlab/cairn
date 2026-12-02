@@ -298,6 +298,24 @@ pub fn render_range_file_diffs(
     Ok(files)
 }
 
+/// The paths a range changes, sorted: the tree walk behind
+/// [`render_range_file_diffs`] without aligning a single file, so it answers
+/// "did this range touch X" without reading any blob.
+pub fn range_changed_paths(
+    store: &ObjectStore,
+    base_hex: &str,
+    tip_hex: &str,
+) -> Result<Vec<String>, String> {
+    let base_oid =
+        ObjectId::from_hex(base_hex.as_bytes()).map_err(|e| format!("invalid base sha: {e}"))?;
+    let tip_oid =
+        ObjectId::from_hex(tip_hex.as_bytes()).map_err(|e| format!("invalid tip sha: {e}"))?;
+    Ok(range_changes(store, &base_oid, &tip_oid)?
+        .into_iter()
+        .map(|change| change.path)
+        .collect())
+}
+
 /// Count commits on the first-parent chain from `tip` back to (but not
 /// including) `base`, resolved through the layered [`ObjectStore`]. Bounded so a
 /// missing base or a cycle can't spin; an unparseable coordinate yields 0.
@@ -1004,6 +1022,12 @@ mod tests {
         let gone = by_path["gone.txt"];
         assert_eq!(gone.status, "removed");
         assert_eq!((gone.additions, gone.deletions), (0, 1));
+
+        // The paths-only walk names exactly the files the rendered diff carries.
+        assert_eq!(
+            range_changed_paths(&store, &base, &tip).unwrap(),
+            vec!["added.txt", "edit.txt", "gone.txt"]
+        );
     }
     /// LCS length by the full quadratic table: the reference the alignment's
     /// minimality is checked against, on inputs small enough to afford it.

@@ -15,7 +15,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::storage::{count_commits_ahead, render_range_file_diffs, NodeDiffFile, ObjectStore};
+use crate::storage::{
+    count_commits_ahead, range_changed_paths, render_range_file_diffs, NodeDiffFile, ObjectStore,
+};
 use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Aggregate change counts for a node's branch-coordinate group. `files_changed`
@@ -354,15 +356,16 @@ async fn load_execution_history(
     Ok(Some((base_sha, tip_sha, pack)))
 }
 
-/// Resolve and render a node's own work as a diff. Returns `Ok(None)` when
-/// neither the live store nor archived execution history supplies a coherent
-/// base/tip pair.
-pub async fn node_base_tip_diff(
+/// A node's own work as a store plus the `base..tip` range it occupies: live
+/// from the branch store, or from the archived range pack after teardown.
+/// `Ok(None)` when neither supplies a coherent base/tip pair. Every rendering of
+/// "what this node changed" resolves its range here, so they cannot disagree.
+async fn resolve_node_range(
     db: &LocalDb,
     job_id: &str,
     jj_binary_path: &str,
     config_dir: &Path,
-) -> Result<Option<NodeDiff>, String> {
+) -> Result<Option<(ObjectStore, String, String)>, String> {
     let Some(coords) = load_diff_coords(db, job_id)
         .await
         .map_err(|e| format!("loading node diff coordinates: {e}"))?
@@ -408,6 +411,40 @@ pub async fn node_base_tip_diff(
         let store = ObjectStore::new(repo, pack)
             .map_err(|e| format!("building archived object store: {e}"))?;
         (store, base, tip)
+    };
+    Ok(Some((store, base_hex, tip_hex)))
+}
+
+/// The paths a node's own work changes, without rendering any patch: the cheap
+/// presence answer for "does this file have a diff". Same range, and so the same
+/// paths, as [`node_base_tip_diff`].
+pub async fn node_changed_paths(
+    db: &LocalDb,
+    job_id: &str,
+    jj_binary_path: &str,
+    config_dir: &Path,
+) -> Result<Option<Vec<String>>, String> {
+    let Some((store, base_hex, tip_hex)) =
+        resolve_node_range(db, job_id, jj_binary_path, config_dir).await?
+    else {
+        return Ok(None);
+    };
+    range_changed_paths(&store, &base_hex, &tip_hex).map(Some)
+}
+
+/// Resolve and render a node's own work as a diff. Returns `Ok(None)` when
+/// neither the live store nor archived execution history supplies a coherent
+/// base/tip pair.
+pub async fn node_base_tip_diff(
+    db: &LocalDb,
+    job_id: &str,
+    jj_binary_path: &str,
+    config_dir: &Path,
+) -> Result<Option<NodeDiff>, String> {
+    let Some((store, base_hex, tip_hex)) =
+        resolve_node_range(db, job_id, jj_binary_path, config_dir).await?
+    else {
+        return Ok(None);
     };
 
     let files = render_range_file_diffs(&store, &base_hex, &tip_hex)?;
@@ -608,6 +645,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(diff.is_none());
+            let paths = node_changed_paths(&db, "owner", "", std::path::Path::new("/tmp"))
+                .await
+                .unwrap();
+            assert!(paths.is_none(), "the paths lookup resolves the same range");
         }
     }
 }
