@@ -28,6 +28,7 @@
 
 mod event;
 mod input;
+mod refusal;
 mod terminal;
 mod usage;
 
@@ -40,6 +41,7 @@ pub use event::{
     MCP_CALL_TOOL, REVIEW_PERMISSION_MODE,
 };
 pub use input::{user_message, UnsupportedInput};
+pub use refusal::{classify_refusal, ProviderRefusal};
 pub use terminal::{
     CairnToolFailure, CairnToolFailureKind, NativeDenial, Observation, TurnFailure, TurnOutcome,
     TurnTracker,

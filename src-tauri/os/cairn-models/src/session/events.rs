@@ -120,6 +120,13 @@ pub enum SessionEvent {
     ContextEstimate {
         last_model_call_tokens: u64,
     },
+    /// Antigravity named an account condition as the cause of the turn's end
+    /// (a quota, or a lapsed sign-in), in its own error text. It precedes that
+    /// turn's [`Self::TurnComplete`]. `evidence` is the text it was read from.
+    ProviderRefused {
+        refusal: crate::wire::agy_stream::ProviderRefusal,
+        evidence: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,13 +527,17 @@ impl StderrTail {
         Self(lines)
     }
 
-    /// `": <tail>"`, or nothing when stderr was silent.
-    fn suffix(&self) -> String {
-        let tail = self
-            .0
+    /// The tail as written, one line per line.
+    fn lines(&self) -> String {
+        self.0
             .lock()
             .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// `": <tail>"`, or nothing when stderr was silent.
+    fn suffix(&self) -> String {
+        let tail = self.lines();
         let tail = tail.trim();
         if tail.is_empty() {
             String::new()
@@ -733,7 +744,18 @@ impl EventReader {
                                 return ReadEnd::Closed;
                             }
                             std::thread::sleep(STDERR_SETTLE);
-                            owed
+                            // A process that died owing a turn said why, if
+                            // anywhere, on stderr: a signed-out agy exits
+                            // before it reports any result.
+                            let tail = stderr.lines();
+                            crate::wire::agy_stream::classify_refusal(&tail)
+                                .map(|refusal| SessionEvent::ProviderRefused {
+                                    refusal,
+                                    evidence: tail.clone(),
+                                })
+                                .into_iter()
+                                .chain(owed)
+                                .collect()
                         }
                     };
                     for event in &mut mapped {

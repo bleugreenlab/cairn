@@ -214,6 +214,29 @@ impl SessionProvider for AgyCli {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl SessionEvents {
+    /// A recorded agy process's streams, read as a session opened as `start`
+    /// to which `written` messages were sent. For a session runtime's tests,
+    /// which replay what a real process printed.
+    pub fn agy_replay(
+        stdout: Box<dyn std::io::BufRead + Send>,
+        stderr: Option<Box<dyn std::io::BufRead + Send>>,
+        start: &AgyStart,
+        written: u64,
+    ) -> Self {
+        let ledger = Arc::new(Mutex::new(TurnLedger {
+            written,
+            ..TurnLedger::default()
+        }));
+        Self::AgyStream {
+            stdout,
+            stderr,
+            mapper: AgyEventMapper::new(start, vec!["cairn".to_string()], None, ledger),
+        }
+    }
+}
+
 /// Writes user messages to an agy process's stdin and signals it.
 pub struct AgyControl {
     stdin: Box<dyn Write + Send>,

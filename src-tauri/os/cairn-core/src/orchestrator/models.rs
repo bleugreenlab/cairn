@@ -60,6 +60,8 @@ pub struct ModelRuntime {
     pub speech: Arc<dyn SpeechTransport>,
     pub claude: Arc<dyn SessionProvider>,
     pub codex: Arc<dyn CodexSessionProvider>,
+    /// Every Antigravity (`agy`) process.
+    pub agy: Arc<dyn SessionProvider>,
     /// Where session processes run.
     pub host: Arc<dyn SessionHost>,
     /// The CLIs the local host launches (Codex and Claude Code), installed
@@ -115,6 +117,7 @@ impl ModelRuntime {
             speech: Arc::new(HttpSpeech),
             claude: Arc::new(ClaudeCli),
             codex: Arc::new(CodexAppServer),
+            agy: Arc::new(cairn_models::session::agy::AgyCli),
             host: Arc::new(cairn_models::session::local::LocalSessionHost::new(
                 process,
                 crate::backends::codex::cairn_codex_home(),

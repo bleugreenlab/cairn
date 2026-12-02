@@ -566,6 +566,10 @@ pub enum ProviderLimitGate {
     ToolInFlight,
     /// Every automatic resume since the limit failed.
     LaunchFailed,
+    /// The provider declared no reset, so nothing but the operator ends it.
+    UndeclaredReset,
+    /// The provider's CLI is signed out; the operator signs in, then continues.
+    AuthenticationRequired,
 }
 
 impl ProviderLimitGate {
@@ -573,10 +577,15 @@ impl ProviderLimitGate {
     /// automatic resolution, so a value this build does not know still reads
     /// as waiting for the operator, never as ungated.
     pub(crate) fn from_resume_gate(gate: &str) -> Self {
-        if gate == crate::orchestrator::wakes::RESUME_GATE_TOOL_IN_FLIGHT {
-            Self::ToolInFlight
-        } else {
-            Self::LaunchFailed
+        use crate::orchestrator::wakes::{
+            RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
+            RESUME_GATE_UNDECLARED_RESET,
+        };
+        match gate {
+            RESUME_GATE_TOOL_IN_FLIGHT => Self::ToolInFlight,
+            RESUME_GATE_UNDECLARED_RESET => Self::UndeclaredReset,
+            RESUME_GATE_AUTHENTICATION_REQUIRED => Self::AuthenticationRequired,
+            _ => Self::LaunchFailed,
         }
     }
 }
@@ -635,6 +644,18 @@ impl Hold {
                 ..
             } => {
                 "it is held after a provider usage limit, and every automatic resume since has failed; it reads this once the operator continues it".into()
+            }
+            Hold::ProviderLimit {
+                gate: Some(ProviderLimitGate::UndeclaredReset),
+                ..
+            } => {
+                "it is held after a provider usage limit that named no reset time; it reads this once the operator continues it".into()
+            }
+            Hold::ProviderLimit {
+                gate: Some(ProviderLimitGate::AuthenticationRequired),
+                ..
+            } => {
+                "it is held because the provider's CLI is signed out; it reads this once the operator signs in and continues it".into()
             }
             Hold::ProviderLimit {
                 retry_not_before: Some(at),
@@ -725,6 +746,10 @@ impl Hold {
             Hold::Tasks { .. } => "waiting: dependencies".into(),
             Hold::Question => "waiting: operator answer".into(),
             Hold::Permission => "waiting: permission decision".into(),
+            Hold::ProviderLimit {
+                gate: Some(ProviderLimitGate::AuthenticationRequired),
+                ..
+            } => "held: authentication required".into(),
             Hold::ProviderLimit { gate: Some(_), .. } => {
                 "held: provider limit, needs continue".into()
             }

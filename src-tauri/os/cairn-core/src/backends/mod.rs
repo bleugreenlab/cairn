@@ -21,6 +21,7 @@
 //! the three verbs and `--tools ""`) and keeps provider built-ins off.
 
 pub mod actual;
+pub mod agy;
 mod anthropic_messages;
 use cairn_models::types::catalog;
 pub mod claude;
@@ -442,6 +443,7 @@ pub trait AgentBackend: Send + Sync {
 pub(crate) fn backend_for_name(name: Option<&str>) -> Box<dyn AgentBackend> {
     match name {
         Some("codex") => Box::new(codex::CodexBackend),
+        Some(agy::AGY_BACKEND_KEY) => Box::new(agy::AgyBackend),
         Some("openrouter") => Box::new(openrouter::OpenRouterBackend),
         Some(opencode::OPENCODE_BACKEND_KEY) => Box::new(opencode::OpenCodeBackend),
         Some(typesafe::TYPESAFE_BACKEND_KEY) => Box::new(typesafe::TypeSafeBackend),

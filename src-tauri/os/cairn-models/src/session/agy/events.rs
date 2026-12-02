@@ -263,6 +263,17 @@ impl AgyEventMapper {
                 None
             }
         };
+        let refused = match (&outcome, &self.refused) {
+            (TurnOutcome::Failed(failure), None) => {
+                failure
+                    .refusal()
+                    .map(|refusal| SessionEvent::ProviderRefused {
+                        refusal,
+                        evidence: result.error.clone().unwrap_or_default(),
+                    })
+            }
+            _ => None,
+        };
         let retires = outcome.retires_process() || self.refused.is_some();
         let (status, text, error) = match (outcome, &self.refused) {
             (_, Some(refusal)) => (TurnStatus::Failed, None, Some(refusal.clone())),
@@ -288,14 +299,17 @@ impl AgyEventMapper {
         }
         self.tracker = self.tracker.next_turn();
         self.streaming.clear();
-        vec![SessionEvent::TurnComplete {
-            status,
-            text,
-            structured: None,
-            usage,
-            cost_usd: None,
-            error,
-        }]
+        refused
+            .into_iter()
+            .chain([SessionEvent::TurnComplete {
+                status,
+                text,
+                structured: None,
+                usage,
+                cost_usd: None,
+                error,
+            }])
+            .collect()
     }
 
     /// The stream closed. Each message written and never answered gets its

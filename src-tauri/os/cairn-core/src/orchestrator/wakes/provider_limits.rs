@@ -98,6 +98,16 @@ pub struct ProviderLimitHold {
 /// that call a second time, so only an explicit continue resumes the work.
 pub const RESUME_GATE_TOOL_IN_FLIGHT: &str = "tool_in_flight";
 
+/// The provider reported a limit and no time it resets. A provider whose only
+/// voice is its own output (Antigravity) gives Cairn nothing else to wait on,
+/// so the hold waits for the operator rather than re-asking on a clock: each
+/// re-ask would be a turn spent against the same exhausted quota.
+pub const RESUME_GATE_UNDECLARED_RESET: &str = "undeclared_reset";
+
+/// The provider's CLI is not signed in. Only the operator signs in, in the
+/// CLI itself, so only the operator's continue resumes the work.
+pub const RESUME_GATE_AUTHENTICATION_REQUIRED: &str = "authentication_required";
+
 /// A launch cannot be retried without changing durable session state.
 /// Attempt counts alone never establish that a failure is permanent.
 pub const RESUME_GATE_LAUNCH_FAILED: &str = "launch_failed";

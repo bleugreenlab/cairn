@@ -535,6 +535,7 @@ pub fn capabilities(wire: Wire, model: &str) -> Option<SpeechCapabilities> {
         | Wire::OpenAiDecisions
         | Wire::SystemOne
         | Wire::ClaudeStreamJson
+        | Wire::AgyStreamJson
         | Wire::CodexAppServer
         | Wire::OpenRouterImages
         | Wire::OpenAiImages

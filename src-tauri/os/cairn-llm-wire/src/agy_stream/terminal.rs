@@ -110,6 +110,17 @@ pub enum TurnFailure {
     UncorrelatedResult,
 }
 
+impl TurnFailure {
+    /// The account condition agy named as this failure's cause, read only from
+    /// agy's own error, never from a tool's output.
+    pub fn refusal(&self) -> Option<super::ProviderRefusal> {
+        match self {
+            Self::Provider { message, .. } => super::classify_refusal(message),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for TurnFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
