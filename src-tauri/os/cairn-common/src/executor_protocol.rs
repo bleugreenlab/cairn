@@ -7278,6 +7278,14 @@ pub struct LearnedResourceEstimate {
 /// frame, field, cadence and give-up is unchanged, so a runner talking to an
 /// older executor gets nothing wrong.
 ///
+/// cairn/7966 does not move the number. The launch broker no longer refuses a
+/// launch whose registration outlasts a wall clock, and a refused root launch
+/// is reported as the existing `CellUnavailableReason::Spawn` with a
+/// diagnostic, a refused child as the existing `FailedAfterExecution`. The
+/// helper handshake is local to one executor binary, and no frame, field or
+/// variant changes, so a runner talking to an older executor reads exactly what
+/// it read before: that executor's exit 1.
+///
 /// cairn/7930 does not move the number. An executor answers a warm managed-
 /// object preparation from the closures it already proved in this process,
 /// keeps its in-flight cache leases in memory only, and records pack last use

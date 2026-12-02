@@ -1177,6 +1177,12 @@ pub(super) fn classify_check_failure(
     // The executor item body puts stderr after stdout under this header.
     // Require an empty stdout and the entire stderr diagnostic: a quotation
     // or workload that merely mentions the broker is not a launch refusal.
+    //
+    // Transitional. Since cairn/7966 an executor reports a refused root launch
+    // itself, as `CellUnavailableReason::Spawn` with a diagnostic opening
+    // `launch refused before the command ran:`, so the helper's exit never
+    // reaches this classifier. Remove this match once no fleet executor runs a
+    // build older than cairn/7966.
     if exit_code == Some(1)
         && output
             .trim()
