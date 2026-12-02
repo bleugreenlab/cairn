@@ -42,6 +42,7 @@ pub(crate) fn stage_said(stage: &RunStage) -> String {
         }
         RunStage::Downloading { bytes, total } => match (bytes, total) {
             (Some(bytes), Some(total)) => format!("downloading {bytes} of {total} bytes"),
+            (Some(bytes), None) => format!("downloading {bytes} bytes so far (total unknown)"),
             _ => "downloading (progress unknown)".into(),
         },
         RunStage::Loading => "loading".into(),

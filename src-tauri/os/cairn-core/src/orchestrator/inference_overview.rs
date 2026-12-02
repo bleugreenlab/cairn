@@ -144,6 +144,16 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
+impl DownloadProgress {
+    /// How far the start `progress` reports has fetched its pinned files.
+    pub(crate) fn of(progress: &StartProgress) -> Self {
+        Self {
+            bytes: progress.weights.done + progress.weights.cached,
+            total: progress.weights.total,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rates {
@@ -533,10 +543,7 @@ impl Sources<'_> {
             expected_ms,
             waiting: waiting.len() as u32,
             step: progress.map(|progress| progress.step),
-            download: progress.map(|progress| DownloadProgress {
-                bytes: progress.weights.done + progress.weights.cached,
-                total: progress.weights.total,
-            }),
+            download: progress.map(DownloadProgress::of),
         };
         let (state, loading, failed) = match self.phases.get(deployment) {
             Some(Phase::Healthy { .. }) => (RunningState::Ready, None, None),

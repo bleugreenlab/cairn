@@ -34,11 +34,14 @@
 //! run is unfinished. A verified generation whose handover a crash
 //! interrupted gets its ordinary (cached) load here.
 //!
-//! `downloading {bytes, total}` is part of the stage contract, and its counts
-//! are unknown (`null`) until the executor reports weight-fetch progress; no
-//! stage is ever inferred from elapsed time or an artifact's size, so today a
-//! starting deployment reads as `loading`.
+//! A starting deployment reads as `downloading {bytes, total}` while its head
+//! reports the weight-fetch step, and as `loading` before the head says
+//! anything and once it reports any later step. The counts are the head's
+//! (`inference_overview::DownloadProgress`), `null` while it has not reported
+//! them; no stage or count is ever inferred from elapsed time or an
+//! artifact's size.
 
+use cairn_common::executor_protocol::StartStep;
 use cairn_db::turso::params;
 use cairn_inference::control::Phase;
 use cairn_inference::{DeploymentId, InferenceProfileId};
@@ -48,6 +51,7 @@ use super::inference::{
     load_inventory, now_ms, write_inventory_held, Authoring, Removals, INVENTORY,
 };
 use super::inference_generate::{self as generate, GenerationRow, STARTING, VERIFIED};
+use super::inference_overview::DownloadProgress;
 use super::inference_verify::{
     deployment_on, identity_conflict, load_verification, ordinary_deployment_id, VerificationRow,
 };
@@ -336,8 +340,9 @@ pub enum RunStage {
     Question,
     /// The operator is asked to approve exactly what the draft runs.
     Approval,
-    /// The weights are being fetched. The counts are unknown (`null`) until
-    /// the executor reports fetch progress; they are never estimated.
+    /// Its deployment's head reports fetching the pinned weights. The counts
+    /// are the head's, unknown (`null`) until it reports them; `total` is
+    /// also unknown when a file pins no size. They are never estimated.
     Downloading {
         bytes: Option<u64>,
         total: Option<u64>,
@@ -488,6 +493,10 @@ pub(crate) struct Facts {
     pub verification: Option<VerificationRow>,
     pub request: Option<(Request, Option<Wait>)>,
     pub phase: Option<Phase>,
+    /// What the deployment's start is doing, as its head last reported.
+    pub step: Option<StartStep>,
+    /// How far that start has fetched its pinned files, as its head reported.
+    pub download: Option<DownloadProgress>,
     /// The engine the generation's current draft runs.
     pub draft_engine: Option<String>,
     pub now: i64,
@@ -508,6 +517,25 @@ fn why_ended(generation: &GenerationRow) -> String {
     }
 }
 
+/// Whether the deployment's head reports its start fetching the pinned
+/// weights, and the stage that is: `downloading` then, else `loading`.
+fn starting(facts: &Facts) -> (RunStage, bool) {
+    let fetching = matches!(facts.phase, Some(Phase::Starting { .. }))
+        && facts.step == Some(StartStep::Weights);
+    if !fetching {
+        return (RunStage::Loading, false);
+    }
+    (
+        RunStage::Downloading {
+            bytes: facts.download.map(|download| download.bytes),
+            total: facts.download.and_then(|download| download.total),
+        },
+        true,
+    )
+}
+
+const FETCHING: &str = "its deployment is fetching its weights";
+
 /// The stage `run` is at, read from `facts`, and what it waits on.
 pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>) {
     match run.outcome.as_deref() {
@@ -525,22 +553,30 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
     if let Some((request, wait)) = &facts.request {
         return match &request.state {
             RequestState::Ready { .. } if healthy => (RunStage::Ready, None),
-            RequestState::Ready { .. } => (
-                RunStage::Loading,
-                facts
-                    .phase
-                    .as_ref()
-                    .map(|phase| format!("its deployment is {}", phase.label())),
-            ),
+            RequestState::Ready { .. } => {
+                let (stage, fetching) = starting(facts);
+                let detail = if fetching {
+                    Some(FETCHING.to_string())
+                } else {
+                    facts
+                        .phase
+                        .as_ref()
+                        .map(|phase| format!("its deployment is {}", phase.label()))
+                };
+                (stage, detail)
+            }
             RequestState::Failed { reason, .. } => (failure_of(reason), None),
             RequestState::Cancelled { .. } => (RunStage::Cancelled, None),
-            RequestState::Waiting => (
-                RunStage::Loading,
-                Some(match wait {
-                    Some(wait) => wait.describe(facts.now),
-                    None => "waiting for placement's next pass".to_string(),
-                }),
-            ),
+            RequestState::Waiting => {
+                let (stage, fetching) = starting(facts);
+                let detail = match (wait, fetching) {
+                    (Some(wait), true) => format!("{FETCHING} ({})", wait.describe(facts.now)),
+                    (None, true) => FETCHING.to_string(),
+                    (Some(wait), false) => wait.describe(facts.now),
+                    (None, false) => "waiting for placement's next pass".to_string(),
+                };
+                (stage, Some(detail))
+            }
         };
     }
     let Some(generation) = &facts.generation else {
@@ -580,13 +616,15 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
                             verification.id, verification.stage
                         )),
                     ),
-                    _ => (
-                        RunStage::Loading,
-                        Some(match &facts.phase {
+                    _ => {
+                        let (stage, fetching) = starting(facts);
+                        let detail = match &facts.phase {
+                            _ if fetching => FETCHING.to_string(),
                             Some(phase) => format!("its deployment is {}", phase.label()),
                             None => "waiting for placement to start it".to_string(),
-                        }),
-                    ),
+                        };
+                        (stage, Some(detail))
+                    }
                 }
             }
             "passed" => {
@@ -716,12 +754,18 @@ async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
                 .as_ref()
                 .map(|row| DeploymentId::from(row.deployment.as_str()))
         });
-    let phase = match deployment {
-        Some(deployment) => super::inference_control::load_states(db)
-            .await?
-            .get(&deployment)
-            .map(|row| row.phase.clone()),
-        None => None,
+    let (phase, progress) = match deployment {
+        Some(deployment) => (
+            super::inference_control::load_states(db)
+                .await?
+                .get(&deployment)
+                .map(|row| row.phase.clone()),
+            super::inference_control::start_progress(db)
+                .await?
+                .get(&deployment)
+                .copied(),
+        ),
+        None => (None, None),
     };
     let draft_engine = match generation
         .as_ref()
@@ -740,6 +784,8 @@ async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
         verification,
         request,
         phase,
+        step: progress.map(|progress| progress.step),
+        download: progress.as_ref().map(DownloadProgress::of),
         draft_engine,
         now: crate::fleet::unix_time_ms() as i64,
     })
@@ -1435,7 +1481,7 @@ mod tests {
                 }
             ),
             RunStage::Loading,
-            "a starting deployment is loading: no download stage is made up from it"
+            "a start its head has said nothing about is loading: no download is made up"
         );
         for checking in ["health", "benchmark"] {
             assert_eq!(
@@ -1638,6 +1684,117 @@ mod tests {
             ),
             "no candidates left: nothing is being retried"
         );
+    }
+
+    #[test]
+    fn a_starting_deployment_downloads_while_its_head_fetches_weights_then_loads() {
+        let starting = Some(Phase::Starting {
+            since_ms: 1,
+            requested_ms: 1,
+        });
+        let arms = || {
+            [
+                (
+                    "a ready request whose deployment is not healthy",
+                    Facts {
+                        request: Some((request(RequestState::Ready { at: 1 }), None)),
+                        phase: starting.clone(),
+                        ..Facts::default()
+                    },
+                ),
+                (
+                    "a waiting request whose deployment is starting",
+                    Facts {
+                        generation: Some(generation(VERIFIED)),
+                        request: Some((request(RequestState::Waiting), None)),
+                        phase: starting.clone(),
+                        ..Facts::default()
+                    },
+                ),
+                (
+                    "a verification starting its deployment",
+                    Facts {
+                        generation: Some(generation(RUNNING)),
+                        verification: Some(verification("running", "start")),
+                        phase: starting.clone(),
+                        ..Facts::default()
+                    },
+                ),
+            ]
+        };
+        let gib = 1 << 30;
+        for (arm, facts) in arms() {
+            let counted = Facts {
+                step: Some(StartStep::Weights),
+                download: Some(DownloadProgress {
+                    bytes: 9 * gib,
+                    total: Some(17 * gib),
+                }),
+                ..facts.clone()
+            };
+            let (said, detail) = project(&run(), &counted);
+            assert_eq!(
+                said,
+                RunStage::Downloading {
+                    bytes: Some(9 * gib),
+                    total: Some(17 * gib),
+                },
+                "{arm}: the head's counts"
+            );
+            assert!(
+                detail.is_some_and(|detail| detail.starts_with(FETCHING)),
+                "{arm}: it says what it waits on"
+            );
+
+            let unsized_file = Facts {
+                step: Some(StartStep::Weights),
+                download: Some(DownloadProgress {
+                    bytes: 9 * gib,
+                    total: None,
+                }),
+                ..facts.clone()
+            };
+            assert_eq!(
+                stage(&run(), unsized_file),
+                RunStage::Downloading {
+                    bytes: Some(9 * gib),
+                    total: None,
+                },
+                "{arm}: a file that pins no size leaves the total unknown"
+            );
+
+            let uncounted = Facts {
+                step: Some(StartStep::Weights),
+                ..facts.clone()
+            };
+            assert_eq!(
+                stage(&run(), uncounted),
+                RunStage::Downloading {
+                    bytes: None,
+                    total: None,
+                },
+                "{arm}: counts the head has not reported stay unknown"
+            );
+
+            let loading = Facts {
+                step: Some(StartStep::EngineLoad),
+                download: Some(DownloadProgress {
+                    bytes: 17 * gib,
+                    total: Some(17 * gib),
+                }),
+                ..facts.clone()
+            };
+            assert_eq!(
+                stage(&run(), loading),
+                RunStage::Loading,
+                "{arm}: the engine loading is loading"
+            );
+            assert_eq!(
+                stage(&run(), facts),
+                RunStage::Loading,
+                "{arm}: a head that said nothing is not guessed to be downloading"
+            );
+        }
     }
 
     #[test]
