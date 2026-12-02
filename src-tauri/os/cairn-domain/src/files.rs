@@ -16,8 +16,14 @@ pub struct BranchInfo {
 #[serde(rename_all = "camelCase")]
 pub struct FileContent {
     pub path: String,
+    /// The file's text, or only its leading part when `truncated` is set.
     pub content: String,
     pub language: Option<String>,
+    /// Whether `content` stops short of the file. A truncated file must never
+    /// be edited and saved back, which would replace the file with its prefix.
+    pub truncated: bool,
+    /// The whole file's size in bytes, whatever `content` carries.
+    pub size: u64,
 }
 
 /// Map file extensions to language identifiers for syntax highlighting

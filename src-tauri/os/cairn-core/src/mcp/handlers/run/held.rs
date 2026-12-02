@@ -45,13 +45,18 @@ async fn held_ref_transaction(
     context: &str,
     args: &[&str],
 ) -> Result<(), String> {
+    let owned_repository = repository.to_path_buf();
+    let owned_context = context.to_string();
+    let command: Vec<String> = std::iter::once("update-ref")
+        .chain(args.iter().copied())
+        .map(str::to_string)
+        .collect();
     crate::jj::with_packed_refs_patience_async(
         crate::jj::PackedRefs::Checkout(repository),
         context,
-        || {
-            let mut command = vec!["update-ref"];
-            command.extend_from_slice(args);
-            super::git_output(repository, &command, context).map(|_| ())
+        move || {
+            let command: Vec<&str> = command.iter().map(String::as_str).collect();
+            super::git_output(&owned_repository, &command, &owned_context).map(|_| ())
         },
     )
     .await

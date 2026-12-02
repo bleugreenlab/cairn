@@ -88,6 +88,29 @@ impl PackedRefs<'_> {
     }
 }
 
+/// A [`PackedRefs`] that owns its directory, so the patience holding it can
+/// move onto the blocking pool for a recovery decision and come back.
+enum OwnedScope {
+    JjStore(PathBuf),
+    Checkout(PathBuf),
+}
+
+impl OwnedScope {
+    fn new(scope: PackedRefs<'_>) -> Self {
+        match scope {
+            PackedRefs::JjStore(dir) => Self::JjStore(dir.to_path_buf()),
+            PackedRefs::Checkout(dir) => Self::Checkout(dir.to_path_buf()),
+        }
+    }
+
+    fn borrowed(&self) -> PackedRefs<'_> {
+        match self {
+            Self::JjStore(dir) => PackedRefs::JjStore(dir),
+            Self::Checkout(dir) => PackedRefs::Checkout(dir),
+        }
+    }
+}
+
 /// The directory holding `packed-refs` for `checkout`: its `.git` directory in
 /// the ordinary case, the shared common directory when `checkout` is a linked
 /// worktree (whose `.git` is a file pointing into `<common>/worktrees/<name>`),
@@ -237,9 +260,9 @@ enum Recovery {
 
 /// The policy itself, held apart from how a caller sleeps so that the blocking
 /// and async wrappers share one decision procedure rather than two copies of it.
-struct Patience<'a> {
-    scope: PackedRefs<'a>,
-    ctx: &'a str,
+struct Patience {
+    scope: OwnedScope,
+    ctx: String,
     started: Instant,
     attempts: u32,
     contention_ended: Option<Instant>,
@@ -249,12 +272,12 @@ struct Patience<'a> {
     probed: bool,
 }
 
-impl<'a> Patience<'a> {
-    fn new(scope: PackedRefs<'a>, ctx: &'a str) -> Self {
+impl Patience {
+    fn new(scope: PackedRefs<'_>, ctx: &str) -> Self {
         let started = Instant::now();
         Self {
-            scope,
-            ctx,
+            scope: OwnedScope::new(scope),
+            ctx: ctx.to_string(),
             started,
             attempts: 0,
             contention_ended: None,
@@ -336,7 +359,7 @@ impl<'a> Patience<'a> {
         // of the wait still decides.
         if !self.probed && self.started.elapsed() >= STALE_PROBE_AFTER {
             self.probed = true;
-            match heal_stale_lock(self.scope, self.ctx, STALE_PROBE_AFTER) {
+            match heal_stale_lock(self.scope.borrowed(), &self.ctx, STALE_PROBE_AFTER) {
                 Ok(true) => {
                     self.healed = true;
                     return Ok(Recovery::RetryNow);
@@ -363,7 +386,7 @@ impl<'a> Patience<'a> {
             return Err(self.give_up(error, None));
         }
         self.healed = true;
-        match heal_stale_lock(self.scope, self.ctx, LOCK_WAIT) {
+        match heal_stale_lock(self.scope.borrowed(), &self.ctx, LOCK_WAIT) {
             Ok(true) => Ok(Recovery::RetryNow),
             Ok(false) => Err(self.give_up(error, None)),
             Err(proof_error) => Err(self.give_up(
@@ -377,7 +400,7 @@ impl<'a> Patience<'a> {
     /// it stands now: a live holder, a burst of writers, or a stale lock that
     /// could not be removed.
     fn give_up(&self, error: String, refusal: Option<&str>) -> String {
-        let diagnosis = give_up_diagnosis(self.scope, refusal);
+        let diagnosis = give_up_diagnosis(self.scope.borrowed(), refusal);
         log::warn!(
             "{}: gave up after {} attempts and {:.1}s: {diagnosis}",
             self.ctx,
@@ -417,7 +440,7 @@ pub(crate) fn with_packed_refs_patience_for<T>(
 }
 
 fn run_with_patience<T>(
-    mut patience: Patience<'_>,
+    mut patience: Patience,
     mut op: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let result = loop {
@@ -440,26 +463,49 @@ fn run_with_patience<T>(
 
 /// [`with_packed_refs_patience`] for an async caller.
 ///
-/// The waiting is what takes seconds; `op` itself is a short `git` or `jj`
-/// invocation. So the wait yields to the runtime and the operation runs inline,
-/// rather than moving a whole ref transaction onto the blocking pool.
-pub async fn with_packed_refs_patience_async<T>(
+/// Each attempt of `op` (a `git` or `jj` subprocess) and each recovery
+/// decision (which may run `lsof` and remove a lock) runs on the blocking pool,
+/// one hop at a time, while the waits between attempts sleep on the runtime.
+/// A contended ref write therefore holds a blocking thread only while a process
+/// is actually running, never for the seconds of patience around it, and never
+/// stalls an async worker.
+pub async fn with_packed_refs_patience_async<T, F>(
     scope: PackedRefs<'_>,
     ctx: &str,
-    mut op: impl FnMut() -> Result<T, String>,
-) -> Result<T, String> {
+    mut op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnMut() -> Result<T, String> + Send + 'static,
+{
+    let joined = |error: tokio::task::JoinError| format!("{ctx}: blocking task failed: {error}");
     let mut patience = Patience::new(scope, ctx);
     loop {
         patience.attempting();
-        match op() {
+        let (returned, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = op();
+            (op, outcome)
+        })
+        .await
+        .map_err(joined)?;
+        op = returned;
+        let error = match outcome {
             Ok(value) => {
                 patience.settled();
                 return Ok(value);
             }
-            Err(error) => match patience.recover(error)? {
-                Recovery::Wait(delay) => tokio::time::sleep(delay).await,
-                Recovery::RetryNow => {}
-            },
+            Err(error) => error,
+        };
+        let (returned, recovery) = tokio::task::spawn_blocking(move || {
+            let recovery = patience.recover(error);
+            (patience, recovery)
+        })
+        .await
+        .map_err(joined)?;
+        patience = returned;
+        match recovery? {
+            Recovery::Wait(delay) => tokio::time::sleep(delay).await,
+            Recovery::RetryNow => {}
         }
     }
 }
@@ -936,13 +982,20 @@ mod tests {
     #[tokio::test]
     async fn async_contention_that_clears_is_waited_out() {
         let temp = TempDir::new().unwrap();
-        let attempts = AtomicU32::new(0);
-        with_packed_refs_patience_async(PackedRefs::Checkout(temp.path()), "unit test", || {
-            if attempts.fetch_add(1, Ordering::SeqCst) < 3 {
-                return Err("The lock for the packed-ref file could not be obtained".to_string());
-            }
-            Ok(())
-        })
+        let attempts = std::sync::Arc::new(AtomicU32::new(0));
+        let counted = attempts.clone();
+        with_packed_refs_patience_async(
+            PackedRefs::Checkout(temp.path()),
+            "unit test",
+            move || {
+                if counted.fetch_add(1, Ordering::SeqCst) < 3 {
+                    return Err(
+                        "The lock for the packed-ref file could not be obtained".to_string()
+                    );
+                }
+                Ok(())
+            },
+        )
         .await
         .unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 4);

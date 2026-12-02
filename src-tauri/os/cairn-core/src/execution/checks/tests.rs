@@ -1726,7 +1726,12 @@ async fn sealed_check_ref_delete_waits_for_a_held_then_released_packed_refs_lock
         started.elapsed() >= std::time::Duration::from_secs(1),
         "the fixture must actually have made the deletion wait"
     );
-    assert!(!check_ref_is_held(&reference));
+    // The sweep releases the ref once the deletion's result reaches it, which
+    // is after the ref has left the disk; held-past-deletion is the safe order.
+    wait_until("the retired reference is released", || {
+        !check_ref_is_held(&reference)
+    })
+    .await;
 }
 
 /// Releases that arrive together are retired by one ref transaction, and a

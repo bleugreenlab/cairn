@@ -911,12 +911,35 @@ async fn git_check_ref_write(
     input: Option<&str>,
     context: &str,
 ) -> Result<String, String> {
+    let owned_repository = repository.to_path_buf();
+    let owned_args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let owned_input = input.map(str::to_string);
+    let owned_context = context.to_string();
     crate::jj::with_packed_refs_patience_async(
         crate::jj::PackedRefs::Checkout(repository),
         context,
-        || git_check_run(repository, args, input, context),
+        move || {
+            let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            git_check_run(
+                &owned_repository,
+                &args,
+                owned_input.as_deref(),
+                &owned_context,
+            )
+        },
     )
     .await
+}
+
+/// Run synchronous git plumbing on the blocking pool. Check publication is
+/// reached from async tasks, and a `git` subprocess waited on inline would hold
+/// a runtime worker for as long as the process runs.
+async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("git task failed: {error}"))?
 }
 
 fn git_check_output(repository: &Path, args: &[&str], context: &str) -> Result<String, String> {
@@ -992,17 +1015,22 @@ async fn publish_check_commit_ref_with_verifier<F>(
     verify: F,
 ) -> Result<TemporaryCheckRef, String>
 where
-    F: FnOnce(&Path, &str) -> Result<String, String>,
+    F: FnOnce(&Path, &str) -> Result<String, String> + Send + 'static,
 {
     // No store lock: jj never imports `refs/cairn/checks/*`, creating a loose
     // ref takes no `packed-refs.lock`, and the ref-store sweep and git gc both
     // already run outside the store lock. The create is an old-value compare,
     // so it cannot clobber anything.
-    git_check_output(
-        repository,
-        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-        "verify sealed check commit in the managed Git backend",
-    )?;
+    let object_repository = repository.to_path_buf();
+    let object = format!("{commit}^{{commit}}");
+    off_worker(move || {
+        git_check_output(
+            &object_repository,
+            &["cat-file", "-e", &object],
+            "verify sealed check commit in the managed Git backend",
+        )
+    })
+    .await?;
     let reference = format!("refs/cairn/checks/{request_id}");
     let absent = "0".repeat(commit.len());
     git_check_ref_write(
@@ -1023,7 +1051,9 @@ where
         commit: commit.to_string(),
         armed: true,
     };
-    let resolved = match verify(repository, &temporary_ref.reference) {
+    let verify_repository = repository.to_path_buf();
+    let verify_reference = temporary_ref.reference.clone();
+    let resolved = match off_worker(move || verify(&verify_repository, &verify_reference)).await {
         Ok(resolved) => resolved,
         Err(error) => {
             temporary_ref.retire();
