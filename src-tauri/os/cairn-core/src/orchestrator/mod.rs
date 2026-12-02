@@ -42,6 +42,7 @@ pub mod inference_import;
 pub(crate) mod inference_keys;
 pub mod inference_metrics;
 pub mod inference_models;
+pub mod inference_options;
 pub mod inference_overview;
 pub mod inference_pins;
 pub mod inference_reverify;

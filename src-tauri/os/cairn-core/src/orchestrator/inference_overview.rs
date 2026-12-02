@@ -258,6 +258,10 @@ pub struct ProfileFit {
     pub memory_bytes: Option<u64>,
     pub load_ms: Option<u64>,
     pub decode_tokens_per_sec: Option<f64>,
+    /// The passing verification's time to first token.
+    pub first_token_ms: Option<u64>,
+    /// When the passing verification finished.
+    pub verified_at: Option<i64>,
     pub failed: Option<String>,
     /// A verification on the pool is under way.
     pub verifying: bool,
@@ -409,6 +413,16 @@ fn engine_label(engine: &Engine) -> String {
     match engine {
         Engine::Container(container) => container.server.label().to_string(),
         Engine::Native(native) => format!("{} (native)", native.server.label()),
+        other => other.kind().to_string(),
+    }
+}
+
+/// The server an engine runs (`llama.cpp`, `oMLX`), or its kind when it names
+/// none.
+pub(crate) fn server_label(engine: &Engine) -> String {
+    match engine {
+        Engine::Container(container) => container.server.label().to_string(),
+        Engine::Native(native) => native.server.label().to_string(),
         other => other.kind().to_string(),
     }
 }
@@ -778,10 +792,14 @@ impl Sources<'_> {
     /// current, and promoted if generated) that fits, else a generation. A
     /// profile that fits but nothing has verified here is not taken: a run
     /// generates rather than quietly verify it.
+    ///
+    /// With `source` (a build's repository), only a profile whose weights
+    /// come from that repository is taken.
     pub(crate) fn run_choice(
         &self,
         pool: &PoolKey,
         model: &str,
+        source: Option<&str>,
     ) -> Result<super::inference_run::RunChoice, String> {
         use super::inference_run::RunChoice;
         let pool = self
@@ -794,6 +812,28 @@ impl Sources<'_> {
         let Some(group) = groups.iter().find(|g| same_model(&g.name, model)) else {
             return Ok(RunChoice::Generate);
         };
+        let built_from = |profile: &InferenceProfile| {
+            source.is_none_or(|repo| {
+                profile
+                    .model
+                    .weights
+                    .iter()
+                    .any(|weights| weights.repo.eq_ignore_ascii_case(repo))
+            })
+        };
+        let group = &ModelGroup {
+            name: group.name.clone(),
+            record: group.record,
+            profiles: group
+                .profiles
+                .iter()
+                .copied()
+                .filter(|profile| built_from(profile))
+                .collect(),
+        };
+        if group.profiles.is_empty() {
+            return Ok(RunChoice::Generate);
+        }
         // Only a current pass on this pool vouches for a profile here: the
         // load menu also offers a deployment nothing has verified, a run does
         // not.
@@ -821,6 +861,52 @@ impl Sources<'_> {
             },
             None => RunChoice::Generate,
         })
+    }
+
+    /// Per detected pool, what a run of `model` there loads as it is: the
+    /// size, quantization and engine of the verified profile [`Self::run_choice`]
+    /// takes, or `None` where a run would generate.
+    pub(crate) fn ready_lines(
+        &self,
+        model: &str,
+        source: Option<&str>,
+    ) -> Vec<(String, Option<String>)> {
+        use super::inference_run::RunChoice;
+        self.models
+            .pools
+            .iter()
+            .map(|pool| {
+                let line = match self.run_choice(&pool.key, model, source) {
+                    Ok(RunChoice::Load { profile } | RunChoice::Materialize { profile }) => self
+                        .inventory
+                        .profiles
+                        .get(&InferenceProfileId::from(profile.as_str()))
+                        .map(|profile| self.profile_line(pool, profile)),
+                    _ => None,
+                };
+                (pool.key.to_string(), line)
+            })
+            .collect()
+    }
+
+    /// `34 GiB · 4bit · oMLX`: what `profile` takes on `pool`, measured where
+    /// it was, else declared, and how it runs.
+    fn profile_line(&self, pool: &PoolView, profile: &InferenceProfile) -> String {
+        let memory = self
+            .profile_fit(profile)
+            .into_iter()
+            .find(|fit| fit.pool == pool.key.as_str())
+            .and_then(|fit| fit.memory_bytes)
+            .or(Self::declared_size(profile).0);
+        [
+            memory.map(super::inference_options::gib),
+            profile.quantization.clone(),
+            Some(engine_label(&profile.engine)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
     }
 
     fn profile_offer(
@@ -1035,6 +1121,11 @@ impl Sources<'_> {
                         .filter(|_| passed)
                         .and_then(|ms| u64::try_from(ms).ok()),
                     decode_tokens_per_sec: row.decode_tps.or(row.embed_tps).filter(|_| passed),
+                    first_token_ms: row
+                        .ttft_ms
+                        .filter(|_| passed)
+                        .and_then(|ms| u64::try_from(ms).ok()),
+                    verified_at: row.finished_at.filter(|_| passed),
                     failed: (row.outcome == "failed")
                         .then(|| row.reason.clone().unwrap_or_else(|| "failed".to_string())),
                     verifying: row.outcome == "running",
@@ -1070,6 +1161,8 @@ impl Sources<'_> {
                     memory_bytes: size,
                     load_ms: self.reference_load_ms(id),
                     decode_tokens_per_sec: None,
+                    first_token_ms: None,
+                    verified_at: None,
                     failed: loads
                         .and_then(|loads| loads.first())
                         .filter(|load| !load.healthy)
@@ -1342,8 +1435,18 @@ pub(crate) async fn run_choice(
     orch: &Orchestrator,
     pool: &PoolKey,
     model: &str,
+    source: Option<&str>,
 ) -> Result<super::inference_run::RunChoice, String> {
-    with_sources(orch, |sources| sources.run_choice(pool, model)).await?
+    with_sources(orch, |sources| sources.run_choice(pool, model, source)).await?
+}
+
+/// [`Sources::ready_lines`], read from the same sources a run reads.
+pub(crate) async fn ready_lines(
+    orch: &Orchestrator,
+    model: &str,
+    source: Option<&str>,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    with_sources(orch, |sources| sources.ready_lines(model, source)).await
 }
 
 pub async fn overview(orch: &Orchestrator) -> Result<InferenceOverview, String> {
@@ -1519,6 +1622,22 @@ pub async fn search_models(
     super::inference_models::search(&super::inference_models::Web::new()?, query).await
 }
 
+/// The quantized builds of `base` Hugging Face lists, for the page's build
+/// override.
+pub async fn model_builds(base: &str) -> Result<Vec<super::inference_models::Build>, String> {
+    super::inference_models::builds(&super::inference_models::Web::new()?, base.trim()).await
+}
+
+/// What running `model` (with `source`, a build's repository, when named)
+/// would mean on each pool.
+pub async fn run_options(
+    orch: &Orchestrator,
+    model: &str,
+    source: Option<&str>,
+) -> Result<super::inference_options::RunOptions, String> {
+    super::inference_options::run_options(orch, model, source).await
+}
+
 /// A started generation as the page needs it: its record's id and the
 /// ordinary issue it runs in, which the page opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1542,7 +1661,8 @@ pub async fn start_generation(
     replacement: Option<&str>,
 ) -> Result<StartedGeneration, String> {
     let launched =
-        super::inference_generate::launch(orch, project_id, model, pool, replacement, None).await?;
+        super::inference_generate::launch(orch, project_id, model, pool, replacement, None, None)
+            .await?;
     Ok(StartedGeneration {
         generation_id: launched.generation.id,
         issue_uri: launched.issue_uri,
@@ -1557,8 +1677,14 @@ pub async fn start_run(
     project_id: Option<&str>,
     model: &str,
     pool: &str,
+    source: Option<&str>,
 ) -> Result<super::inference_run::RunView, String> {
-    super::inference_run::start(orch, model, pool, project_id, OPERATOR).await
+    super::inference_run::start(orch, model, pool, project_id, OPERATOR, source).await
+}
+
+/// Cancel run `id` for the operator.
+pub async fn cancel_run(orch: &Orchestrator, id: i64) -> Result<String, String> {
+    super::inference_run::cancel(orch, id, OPERATOR).await
 }
 
 /// Every run, newest first, each with its stage.
@@ -2247,6 +2373,8 @@ deployments:
                 memory_bytes: Some(200 * GIB),
                 load_ms: Some(420_000),
                 decode_tokens_per_sec: None,
+                first_token_ms: None,
+                verified_at: None,
                 failed: None,
                 verifying: false,
                 predicted: false,
@@ -2316,8 +2444,11 @@ deployments:
     #[test]
     fn a_profile_s_fit_is_its_newest_verification_per_pool() {
         let mut world = World::new();
+        let mut passed = verification("qwen3-embed-4b", "fedora", "passed");
+        passed.ttft_ms = Some(67);
+        passed.finished_at = Some(1_000);
         world.verifications = vec![
-            verification("qwen3-embed-4b", "fedora", "passed"),
+            passed,
             verification("qwen3-embed-4b", "fedora", "failed"),
             verification("qwen3-embed-4b", SPARKS, "running"),
         ];
@@ -2332,6 +2463,8 @@ deployments:
                     memory_bytes: Some(9 * GIB),
                     load_ms: Some(300_000),
                     decode_tokens_per_sec: Some(2_400.0),
+                    first_token_ms: Some(67),
+                    verified_at: Some(1_000),
                     failed: None,
                     verifying: false,
                     predicted: false,
@@ -2342,6 +2475,8 @@ deployments:
                     memory_bytes: None,
                     load_ms: None,
                     decode_tokens_per_sec: None,
+                    first_token_ms: None,
+                    verified_at: None,
                     failed: None,
                     verifying: true,
                     predicted: false,
@@ -2486,7 +2621,7 @@ profiles:
         let mut world = sparks_with_embed_container(10 * GIB);
         let sparks = PoolKey::from(SPARKS);
         let choice =
-            |world: &World, model: &str| world.sources().run_choice(&sparks, model).unwrap();
+            |world: &World, model: &str| world.sources().run_choice(&sparks, model, None).unwrap();
         assert_eq!(
             choice(&world, DSV4),
             RunChoice::Generate,
@@ -2514,6 +2649,35 @@ profiles:
             },
             "verified here with no deployment here: its ordinary deployment is written"
         );
+        let built_from = |source: &str| {
+            world
+                .sources()
+                .run_choice(&sparks, EMBED, Some(source))
+                .unwrap()
+        };
+        assert_eq!(
+            built_from("qwen/qwen3-embedding-4b-gguf"),
+            RunChoice::Materialize {
+                profile: "qwen3-embed-4b-gguf".into()
+            },
+            "a chosen build its verified profile's weights come from loads it"
+        );
+        assert_eq!(
+            built_from("mlx-community/Qwen3-Embedding-4B-4bit-DWQ"),
+            RunChoice::Generate,
+            "another build has no verified profile: the run generates with it"
+        );
+        let ready = world.sources().ready_lines(EMBED, None);
+        assert_eq!(
+            ready
+                .iter()
+                .find(|(pool, _)| pool == SPARKS)
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("9 GiB · q8_0 · llama.cpp"),
+            "a ready pool says what it loads: its measured size, build and engine"
+        );
         world.verifications = vec![verification("qwen3-embed-4b-gguf", "fedora", "passed")];
         assert_eq!(
             choice(&world, EMBED),
@@ -2530,7 +2694,7 @@ profiles:
         assert_eq!(choice(&world, "nobody/Unregistered"), RunChoice::Generate);
         assert!(world
             .sources()
-            .run_choice(&PoolKey::from("nowhere"), EMBED)
+            .run_choice(&PoolKey::from("nowhere"), EMBED, None)
             .is_err());
     }
 

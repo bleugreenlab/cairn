@@ -630,6 +630,7 @@ pub(super) async fn dispatch(
                 pool,
                 project.as_deref(),
                 &by,
+                payload_str(payload, "source", &[]),
             )
             .await
             .map_err(fail)?;
@@ -642,6 +643,24 @@ pub(super) async fn dispatch(
             );
             *applied_data = Some(serde_json::json!({ "run": view.id, "view": view }));
             Ok(Some(said))
+        }
+        (CairnResource::InferenceRun { id }, ChangeMode::Patch) => {
+            match item
+                .payload
+                .as_ref()
+                .and_then(|payload| payload_str(payload, "action", &[]))
+            {
+                Some("cancel") => {}
+                _ => return Err(fail("payload.action must be \"cancel\"".into())),
+            }
+            if dry_run {
+                return Ok(Some(format!("Would cancel run {id}")));
+            }
+            let by = actor(orch, request, None).await;
+            crate::orchestrator::inference_run::cancel(orch, *id, &by)
+                .await
+                .map(Some)
+                .map_err(fail)
         }
         (CairnResource::InferenceRequests, ChangeMode::Patch) => {
             let payload = item

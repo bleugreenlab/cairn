@@ -292,13 +292,14 @@ pub(crate) async fn render_fit(orch: &Orchestrator, params: &[QueryParam]) -> St
         let model = registered(orch, required(URI, params, "model")?).await?;
         let pool = required(URI, params, "pool")?;
         let stated = stated(orch, params).await?;
-        let (detected, hardware) = generate::hardware_of(orch, pool, &stated)?;
         let (files, _) = files_of(&model).await?;
-        let fits = generate::fit_sources(
+        let (detected, _, fits) = generate::fit_on(
+            orch,
             &model,
             &files,
+            pool,
             find_query_value(params, "source"),
-            &hardware,
+            &stated,
         )?;
         Ok::<_, String>((as_data, model, detected.key.0, fits))
     }

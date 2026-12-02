@@ -176,6 +176,7 @@ fn launch_prompt(
     model: &str,
     pool: &str,
     target: Option<&super::replacement::Target>,
+    build: Option<&str>,
 ) -> String {
     let mut description = format!(
         "Work out how to run {model} on {pool}. Generation: {id} \
@@ -190,6 +191,13 @@ fn launch_prompt(
          operator to come back when it finishes. Read its result on waking and repair \
          failures before resubmitting; keep only a verified draft."
     );
+    if let Some(build) = build {
+        description.push_str(&format!(
+            "\n\nThe operator chose the build: run {model} from the weights in the Hugging Face \
+             repository `{build}`. Choose the engine that serves those weights; if none can, end \
+             the generation saying why rather than switching builds."
+        ));
+    }
     let Some(target) = target else {
         return description;
     };
@@ -326,7 +334,8 @@ pub struct LaunchedGeneration {
 /// `run` is an operator's run that wants what it verifies kept loaded: the
 /// generation is bound to it in the transaction that records it.
 /// `replacement` names an existing profile to regenerate in place; only the
-/// operator's start reaches this with one.
+/// operator's start reaches this with one. `build` is a build's repository
+/// the operator chose, which the agent is asked to run.
 ///
 /// Everything that can be refused is refused before the issue exists: a team
 /// project, a replacement target that cannot be regenerated as it stands, the
@@ -345,6 +354,7 @@ pub async fn launch(
     pool: &str,
     replacement: Option<&str>,
     run: Option<i64>,
+    build: Option<&str>,
 ) -> Result<LaunchedGeneration, String> {
     let target = match replacement {
         Some(profile) => Some(super::replacement::capture(&orch.db.local, model, profile).await?),
@@ -382,7 +392,7 @@ pub async fn launch(
     )
     .map_err(|error| error.to_string())?;
     let (title, description) = filing(model, &pool_key);
-    let prompt = launch_prompt(&id, model, &pool_key, target.as_ref());
+    let prompt = launch_prompt(&id, model, &pool_key, target.as_ref(), build);
     let mut agents = snapshot.agents.clone();
     let agent_id = agent
         .agent_config
@@ -1240,12 +1250,17 @@ mod tests {
         assert!(!ordinary
             .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
             .any(|word| uuid::Uuid::parse_str(word).is_ok()));
-        assert!(launch_prompt(id, "org/M", "bbs", None).contains(id));
+        assert!(launch_prompt(id, "org/M", "bbs", None, None).contains(id));
+        let chosen = launch_prompt(id, "org/M", "bbs", None, Some("mlx-community/M-4bit"));
+        assert!(
+            chosen.contains("`mlx-community/M-4bit`"),
+            "a run's chosen build is the agent's to run: {chosen}"
+        );
         assert_eq!(title, "Run org/M on bbs");
         assert!(!ordinary.contains("Regenerating"));
 
         let body = r#"{"id":"edited","engine":{"env":{"HF_TOKEN":"${secret:hf}"}},"note":"````"}"#;
-        let description = launch_prompt("g1", "org/M", "bbs", Some(&target(body)));
+        let description = launch_prompt("g1", "org/M", "bbs", Some(&target(body)), None);
         assert!(
             description.ends_with(&format!("`````json\n{body}\n`````\n")),
             "{description}"
@@ -1344,7 +1359,7 @@ mod tests {
             .await
             .is_err());
 
-        let description = launch_prompt("g1", "m", "bbs", Some(&saved));
+        let description = launch_prompt("g1", "m", "bbs", Some(&saved), None);
         db.execute(
             "INSERT INTO comments (id, issue_id, content, source, created_at) VALUES ('snapshot', 'issue-1', ?1, 'agent', 1)",
             params![description.as_str()],

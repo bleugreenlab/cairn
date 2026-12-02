@@ -370,7 +370,7 @@ pub(crate) async fn withdraw_approval_question(orch: &Orchestrator, generation: 
 
 /// The attempt that is a generation's last candidate (the generated door
 /// reserves at most three).
-const LAST_ATTEMPT: i64 = 3;
+pub(crate) const LAST_ATTEMPT: i64 = 3;
 
 /// End `generation` exhausted: the operator rejected its last candidate.
 async fn exhaust(

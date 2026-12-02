@@ -81,12 +81,94 @@ pub(crate) fn served_names_blocking(
 
 static LISTENER_STATUS: RwLock<Option<String>> = RwLock::new(None);
 
-/// Record where the served API's listener stands (`serving on 0.0.0.0:80`,
-/// or why it is not bound), for the surfaces that show it.
+/// The listener's `scheme://address` while it serves.
+static LISTENER_URL: RwLock<Option<String>> = RwLock::new(None);
+
+/// Record where the served API's listener stands when it is not serving
+/// (`off`, `binding 0.0.0.0:80`, or why it is not bound), for the surfaces
+/// that show it.
 pub fn set_listener_status(status: impl Into<String>) {
     *LISTENER_STATUS
         .write()
         .unwrap_or_else(|error| error.into_inner()) = Some(status.into());
+    *LISTENER_URL
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+/// Record that the served API's listener serves at `url`
+/// (`http://0.0.0.0:80`).
+pub fn set_listener_serving(url: &str) {
+    set_listener_status(format!("serving on {url}"));
+    *LISTENER_URL
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = Some(url.to_string());
+}
+
+/// The base URL a client on the network sends OpenAI-compatible requests to
+/// (`http://studio.local:80/v1`) while the listener serves; `None` while it
+/// does not. A listener bound to every interface is addressed by this
+/// machine's hostname.
+pub fn served_api_address() -> Option<String> {
+    let url = LISTENER_URL
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()?;
+    Some(format!(
+        "{}/v1",
+        for_clients(&url, hostname_of_this_machine)
+    ))
+}
+
+fn hostname_of_this_machine() -> Option<String> {
+    hostname::get()
+        .ok()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// `url` with an unspecified bind address (`0.0.0.0`, `[::]`) replaced by
+/// `hostname`, which a client can reach.
+fn for_clients(url: &str, hostname: impl FnOnce() -> Option<String>) -> String {
+    let Some((scheme, address)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    match address.parse::<std::net::SocketAddr>() {
+        Ok(socket) if socket.ip().is_unspecified() => match hostname() {
+            Some(host) => format!("{scheme}://{host}:{}", socket.port()),
+            None => url.to_string(),
+        },
+        _ => url.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn a_served_address_names_a_reachable_host_and_only_while_serving() {
+        let host = || Some("studio.local".to_string());
+        assert_eq!(
+            for_clients("http://0.0.0.0:80", host),
+            "http://studio.local:80"
+        );
+        assert_eq!(
+            for_clients("https://[::]:8443", host),
+            "https://studio.local:8443"
+        );
+        assert_eq!(
+            for_clients("http://192.168.1.20:80", host),
+            "http://192.168.1.20:80"
+        );
+        set_listener_serving("http://127.0.0.1:8080");
+        assert_eq!(
+            served_api_address().as_deref(),
+            Some("http://127.0.0.1:8080/v1")
+        );
+        set_listener_status("off (no servedApi.bind or --served-api-listen)");
+        assert_eq!(served_api_address(), None);
+    }
 }
 
 /// Where the served API's listener stands; `off` when nothing started one.

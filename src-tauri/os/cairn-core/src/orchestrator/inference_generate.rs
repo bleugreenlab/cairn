@@ -36,6 +36,7 @@ use crate::storage::{LocalDb, RowExt};
 mod approval;
 pub(crate) use approval::{
     approval_answered, approval_draft, draft_replaced, request_approval, stamp_operator_answers,
+    LAST_ATTEMPT,
 };
 pub use approval::{
     approval_holds, approval_question, approve_payload, current_draft, unapproved_draft,
@@ -420,6 +421,23 @@ pub fn fit_sources(
             }
         })
         .collect())
+}
+
+/// What fits of `model` on `pool`: every weight source's fit (only
+/// `source`'s, a source key, when named) against the pool's hardware as its
+/// executors report it, stated where `stated` says. The one reading behind
+/// `cairn://inference/fit` and the page's run options.
+pub fn fit_on(
+    orch: &Orchestrator,
+    model: &Model,
+    files: &RepoFiles,
+    pool: &str,
+    source: Option<&str>,
+    stated: &BTreeMap<String, StatedHardware>,
+) -> Result<(Pool, PoolHw, Vec<FitAnswer>), String> {
+    let (detected, hardware) = hardware_of(orch, pool, stated)?;
+    let fits = fit_sources(model, files, source, &hardware)?;
+    Ok((detected, hardware, fits))
 }
 
 fn is_zero(bytes: &u64) -> bool {
@@ -1200,6 +1218,84 @@ pub struct GenerationView {
     /// surface, once it was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_summary: Option<summary::ApprovalSummary>,
+    /// Exactly what that approval runs, as the page shows it collapsed: the
+    /// surface's sha256, its command line and the checksums of its files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_surface: Option<ApprovalSurface>,
+}
+
+/// A runnable surface as the operator reads it before approving it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalSurface {
+    /// The surface digest the approval names.
+    pub sha256: String,
+    /// The command it starts: a native program and its arguments, or a
+    /// container's image, entrypoint and arguments.
+    pub command: String,
+    /// Every pinned weight and configuration file, with its checksum.
+    pub files: Vec<SurfaceFile>,
+    /// A native engine's pinned artifact's checksum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceFile {
+    pub repo: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+/// `surface` (a [`runnable_surface`]) as the operator reads it.
+pub fn approval_surface(surface: &Value) -> ApprovalSurface {
+    let words = |key: &str| -> Vec<String> {
+        match surface.get(key) {
+            Some(Value::String(word)) => vec![word.clone()],
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let quoted = |word: String| {
+        if word.is_empty() || word.contains(char::is_whitespace) {
+            format!("'{word}'")
+        } else {
+            word
+        }
+    };
+    let command = ["program", "image", "entrypoint", "args"]
+        .iter()
+        .flat_map(|key| words(key))
+        .map(quoted)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let files = ["weights", "configFiles"]
+        .iter()
+        .filter_map(|key| surface.get(*key)?.as_array())
+        .flatten()
+        .filter_map(|file| {
+            Some(SurfaceFile {
+                repo: file.get("repo")?.as_str()?.to_string(),
+                path: file.get("path")?.as_str()?.to_string(),
+                sha256: file.get("sha256")?.as_str()?.to_string(),
+            })
+        })
+        .collect();
+    ApprovalSurface {
+        sha256: surface_digest(surface),
+        command,
+        files,
+        artifact_sha256: surface
+            .get("artifact")
+            .and_then(|artifact| artifact.get("sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
 }
 
 pub async fn generation_views(orch: &Orchestrator) -> Result<Vec<GenerationView>, String> {
@@ -1220,6 +1316,12 @@ pub async fn generation_view(orch: &Orchestrator, row: GenerationRow) -> Generat
         Some(_) => summary::stored(&orch.db.local, &row).await,
         None => None,
     };
+    // Shown beside the summary, from the same revision, once approval of it
+    // was asked for.
+    let approval_surface = surface
+        .as_ref()
+        .filter(|_| approval_summary.is_some())
+        .map(approval_surface);
     GenerationView {
         status: row.state.clone(),
         row,
@@ -1227,6 +1329,7 @@ pub async fn generation_view(orch: &Orchestrator, row: GenerationRow) -> Generat
         surface_digest: surface.as_ref().map(surface_digest),
         surface,
         approval_summary,
+        approval_surface,
     }
 }
 
@@ -1279,6 +1382,35 @@ mod tests {
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn an_approval_shows_the_surface_s_command_and_its_files_checksums() {
+        let surface = serde_json::json!({
+            "schema": 2,
+            "engine": "native",
+            "weights": [{"repo": "mlx-community/M-4bit", "revision": "r", "path": "model.safetensors", "sha256": SHA}],
+            // A git-stored configuration file has no sha256 to show.
+            "configFiles": [{"repo": "mlx-community/M-4bit", "revision": "r", "path": "config.json", "gitBlob": "abc"}],
+            "artifact": {"url": "https://example/omlx.whl", "version": "0.8.4", "sha256": SHA},
+            "program": "omlx",
+            "args": ["serve", "--model-dir", "/models dir", "--port", "{port}"],
+        });
+        let shown = approval_surface(&surface);
+        assert_eq!(shown.sha256, surface_digest(&surface));
+        assert_eq!(
+            shown.command,
+            "omlx serve --model-dir '/models dir' --port {port}"
+        );
+        assert_eq!(
+            shown.files,
+            vec![SurfaceFile {
+                repo: "mlx-community/M-4bit".into(),
+                path: "model.safetensors".into(),
+                sha256: SHA.into(),
+            }]
+        );
+        assert_eq!(shown.artifact_sha256.as_deref(), Some(SHA));
+    }
 
     /// A native profile that sets no context approves exactly the surface it
     /// did before the field existed; setting one changes what is approved.

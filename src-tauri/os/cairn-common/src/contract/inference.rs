@@ -471,18 +471,26 @@ const RUN_PROJECT: KeySpec = KeySpec::new(
     "the project a generation is filed in when the run has to generate a profile; the calling agent's own project when absent, and refused when neither names one",
 );
 
+const RUN_SOURCE: KeySpec = KeySpec::new(
+    "source",
+    KeyType::Str,
+    "a build's Hugging Face repository: only a verified profile with its weights loads as it is, and a generation is asked to run it",
+);
+
+const RUN_ACTION: KeySpec = KeySpec::new("action", KeyType::Str, "cancel");
+
 pub(crate) const INFERENCE_RUNS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceRuns,
     uri_template: "cairn://inference/runs",
     name: "Inference runs",
-    description: "Every run of a model on a pool, newest first, with its stage: choosing, question, approval, downloading {bytes, total} (unknown until the executor reports fetch progress), loading, checking, ready, or failed with its reason, and links to its generation, agent, question or approval, verification, deployment and request. Append {model, pool} to run one: a current verified profile that fits the pool is an ordinary load request (its ordinary deployment written first if it has none there); otherwise a profile generation starts and what its verification passes stays loaded under the model's real name. A repeated run of the same model and pool returns the unfinished one. Settings > Inference starts the same run.",
+    description: "Every run of a model on a pool, newest first, with its stage: choosing, question, approval, downloading {bytes, total} (unknown until the executor reports fetch progress), loading, checking, ready, cancelled, or failed with its reason, the engine's last error line, and while its generation is still trying, which attempt of how many; and links to its generation, agent, question or approval, verification, deployment and request. Append {model, pool} to run one: a current verified profile that fits the pool is an ordinary load request (its ordinary deployment written first if it has none there); otherwise, when something of the model fits the pool, a profile generation starts and what its verification passes stays loaded under the model's real name. A repeated run of the same model and pool returns the unfinished one. Settings > Inference starts the same run.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[RUN_MODEL, RUN_POOL],
-        optional: &[RUN_PROJECT],
+        optional: &[RUN_PROJECT, RUN_SOURCE],
         label: "run a model on a pool: load it, generating and verifying a profile first when none fits",
         example: r#"write({changes:[{target:"cairn://inference/runs",mode:"append",payload:{model:"Qwen/Qwen3-Embedding-4B",pool:"halo"}}]})"#,
     }],
@@ -492,11 +500,17 @@ pub(crate) const INFERENCE_RUN_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::InferenceRun,
     uri_template: "cairn://inference/runs/{id}",
     name: "Inference run",
-    description: "One run of a model on a pool: its stage, read from the generation, approval, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed.",
+    description: "One run of a model on a pool: its stage, read from the generation, approval, verification, deployment and request it links (never stored), what that stage waits on, and how it ended. Ready means its ordinary deployment is healthy under its request, not merely that a verification passed. A patch with action cancel stops its generation's agent and ends the generation, cancels a request still waiting, and ends the run cancelled; what a ready request loaded stays loaded under placement's ordinary rules.",
     read_projections: &[FORMAT_JSON],
     related: INFERENCE_BACK,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Patch,
+        required: &[RUN_ACTION],
+        optional: &[],
+        label: "cancel the run",
+        example: r#"write({changes:[{target:"cairn://inference/runs/7",mode:"patch",payload:{action:"cancel"}}]})"#,
+    }],
 };
 
 pub(crate) const INFERENCE_DEPLOYMENTS_CONTRACT: ResourceContract = ResourceContract {

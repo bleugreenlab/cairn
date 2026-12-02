@@ -481,6 +481,92 @@ const QUANT_SUFFIXES: &[&str] = &[
     "-8bit",
 ];
 
+/// The base model a search listing's entry is a build of, read from its id
+/// and tags alone (a listing carries no files): the model it tags as
+/// `base_model:quantized:`, else, for a repository named with a quantization
+/// suffix, its name without it. `None` when the entry is a model of its own,
+/// which a fine-tune, merge or adapter of another model is, even as a GGUF.
+pub fn listed_base(repo: &str, tags: &[&str]) -> Option<String> {
+    if let Some(base) = tags
+        .iter()
+        .find_map(|tag| tag.strip_prefix("base_model:quantized:"))
+    {
+        return Some(base.to_string());
+    }
+    // `base_model:<relation>:<repo>` with any other relation.
+    if tags.iter().any(|tag| {
+        tag.strip_prefix("base_model:")
+            .is_some_and(|rest| rest.split_once(':').is_some())
+    }) {
+        return None;
+    }
+    QUANT_SUFFIXES
+        .iter()
+        .find_map(|suffix| repo.strip_suffix(suffix))
+        .map(str::to_string)
+}
+
+/// What a build's repository name says it holds: its quantization and, for
+/// GGUF and MLX, its format (`4bit MLX`, `q4_k_m GGUF`, `nvfp4`, `GGUF`).
+/// `None` when the name says neither.
+pub fn build_label(repo: &str) -> Option<String> {
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let mut quantization: Option<String> = None;
+    let mut format: Option<&str> = None;
+    for token in name.split('-').rev() {
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "gguf" => format = format.or(Some("GGUF")),
+            "mlx" => format = format.or(Some("MLX")),
+            _ if quantization.is_none() && is_quant_token(&lower) => quantization = Some(lower),
+            _ => {}
+        }
+    }
+    match (quantization, format) {
+        (Some(quantization), Some(format)) => Some(format!("{quantization} {format}")),
+        (Some(quantization), None) => Some(quantization),
+        (None, Some(format)) => Some(format.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Whether one `-`-separated token of a repository name is a quantization:
+/// a GGUF type (`Q4_K_M`, `IQ3_XS`, `TQ1_0`), MLX's `4bit`, or a named
+/// scheme. Model names start with `q` too (`Qwen3`), so a GGUF type needs a
+/// digit after its letters.
+fn is_quant_token(lower: &str) -> bool {
+    let gguf = ["iq", "tq", "q"].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    let bits = lower
+        .strip_suffix("bit")
+        .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit()));
+    gguf || bits
+        || matches!(
+            lower,
+            "nvfp4"
+                | "mxfp4"
+                | "mxfp8"
+                | "fp8"
+                | "fp4"
+                | "awq"
+                | "gptq"
+                | "int4"
+                | "int8"
+                | "bf16"
+                | "fp16"
+                | "f16"
+        )
+}
+
+/// The modalities a Hugging Face pipeline tag says a model takes and gives,
+/// as a search listing names it.
+pub fn pipeline_modalities(pipeline: &str) -> Option<Modalities> {
+    serves(pipeline, false).map(|(_, modalities)| modalities)
+}
+
 /// Parse the model API answer and, when the repository has one, its
 /// `config.json`.
 pub fn parse(api: &str, config: Option<&str>) -> Result<HfRepo, String> {
@@ -840,6 +926,63 @@ mod tests {
         assert_eq!(facts.head_dim, Some(256));
         assert_eq!(facts.kv_elements_per_token(), Some(10 * 2 * 256 * 2));
         assert!(!repo.is_derivative());
+    }
+
+    #[test]
+    fn a_listing_entry_names_its_base_by_tag_else_by_its_quantized_name() {
+        let tagged = [
+            "gguf",
+            "base_model:thinkingmachines/Inkling-2-Mini",
+            "base_model:quantized:thinkingmachines/Inkling-2-Mini",
+        ];
+        assert_eq!(
+            listed_base("unsloth/Inkling-2-Mini-GGUF", &tagged).as_deref(),
+            Some("thinkingmachines/Inkling-2-Mini")
+        );
+        assert_eq!(
+            listed_base("someone/Inkling-2-Mini-GGUF", &["gguf"]).as_deref(),
+            Some("someone/Inkling-2-Mini"),
+            "untagged: the suffix is stripped"
+        );
+        let adapter = ["gguf", "base_model:adapter:thinkingmachines/Inkling-2-Mini"];
+        assert_eq!(
+            listed_base("AtomicChat/Inkling-2-Mini-Uncensored-GGUF", &adapter),
+            None,
+            "an adapter is a model of its own, even as a GGUF"
+        );
+        assert_eq!(
+            listed_base("thinkingmachines/Inkling-2-Mini", &["8-bit"]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_build_s_name_says_its_quantization_and_format() {
+        assert_eq!(
+            build_label("mlx-community/Qwen3.6-35B-A3B-4bit").as_deref(),
+            Some("4bit")
+        );
+        assert_eq!(
+            build_label("lmstudio/Inkling-2-Mini-MLX-8bit").as_deref(),
+            Some("8bit MLX")
+        );
+        assert_eq!(
+            build_label("someone/Qwen3-8B-Q4_K_M-GGUF").as_deref(),
+            Some("q4_k_m GGUF")
+        );
+        assert_eq!(
+            build_label("unsloth/Inkling-2-Mini-GGUF").as_deref(),
+            Some("GGUF")
+        );
+        assert_eq!(
+            build_label("nvidia/Qwen3.6-35B-A3B-NVFP4").as_deref(),
+            Some("nvfp4")
+        );
+        assert_eq!(
+            build_label("Qwen/Qwen3-Embedding-4B"),
+            None,
+            "Qwen3 is a name"
+        );
     }
 
     #[test]

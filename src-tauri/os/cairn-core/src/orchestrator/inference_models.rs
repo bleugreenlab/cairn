@@ -10,12 +10,15 @@
 //! base model's profiles. A gated repository is refused, naming the gate;
 //! Hugging Face credentials are not something Cairn holds.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 use cairn_inference::hf::{self, HfRepo};
 use cairn_inference::{Inventory, Model, WeightFile};
+use cairn_models::types::catalog::Modality;
+use futures_util::StreamExt;
 
 use super::inference::{write_inventory, Authoring, Removals};
 use crate::storage::LocalDb;
@@ -132,13 +135,74 @@ impl Hub for Web {
 
 const SEARCH_LIMIT: usize = 20;
 const SEARCH_BYTES: usize = 256 * 1024;
+/// A build listing asks only for each entry's pipeline tag, about 130 bytes
+/// an entry, so a page of a thousand is a true count for any model yet.
+const BUILDS_LIMIT: usize = 1000;
+const BUILDS_BYTES: usize = 512 * 1024;
+/// How many build listings one search reads at once.
+const FAN_OUT: usize = 4;
+/// How long a base's build listing is reused: the page searches as the
+/// operator types.
+const BUILDS_FRESH: Duration = Duration::from_secs(300);
 
-/// Repository identity only; searching never resolves or registers a model.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// One model a search found: a base model, whatever builds of it matched.
+/// Searching never registers a model.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchModel {
-    pub repo: String,
+    /// The base model's repository id: its real name.
+    pub base: String,
+    /// The organisation that publishes it.
+    pub maker: String,
+    pub inputs: Vec<Modality>,
+    pub outputs: Vec<Modality>,
+    /// How many quantized builds of it Hugging Face lists, from any
+    /// publisher; `None` when the listing could not be read.
+    pub builds: Option<usize>,
 }
 
+/// One quantized build of a base model, as Hugging Face lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Build {
+    pub repo: String,
+    /// What its name says it holds (`4bit MLX`, `q4_k_m GGUF`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+}
+
+fn valid_repo(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+}
+
+/// One bounded anonymous listing, under search's per-call timeout.
+async fn listing(hub: &dyn Hub, url: String, max_bytes: usize) -> Result<String, String> {
+    tokio::time::timeout(Duration::from_secs(10), hub.get_bounded(url, max_bytes))
+        .await
+        .map_err(|_| "Hugging Face search timed out".to_string())??
+        .ok_or_else(|| "Hugging Face model search is unavailable".to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ListedEntry {
+    id: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    pipeline_tag: Option<String>,
+}
+
+/// The models `query` finds, one per base model: a quantized build found by
+/// name is folded into the model it quantizes (its `base_model:quantized:`
+/// tag, followed through a build of a build, else its name without a
+/// quantization suffix), and a fine-tune or adapter stays a model of its
+/// own. Each model carries how many builds of it Hugging Face lists and its
+/// modalities, from the listing's pipeline tag or, without one, a read of
+/// the model.
 pub async fn search(hub: &dyn Hub, query: &str) -> Result<Vec<SearchModel>, String> {
     if query.len() > 200 || query.chars().any(char::is_control) {
         return Err(
@@ -155,34 +219,187 @@ pub async fn search(hub: &dyn Hub, query: &str) -> Result<Vec<SearchModel>, Stri
     url.query_pairs_mut()
         .append_pair("search", query)
         .append_pair("limit", "20");
-    let body = tokio::time::timeout(
-        Duration::from_secs(10),
-        hub.get_bounded(url.to_string(), SEARCH_BYTES),
-    )
-    .await
-    .map_err(|_| "Hugging Face search timed out".to_string())??
-    .ok_or("Hugging Face model search is unavailable")?;
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        id: String,
-    }
-    let entries: Vec<Entry> = serde_json::from_str(&body)
+    let body = listing(hub, url.to_string(), SEARCH_BYTES).await?;
+    let entries: Vec<ListedEntry> = serde_json::from_str(&body)
         .map_err(|error| format!("invalid Hugging Face model search response: {error}"))?;
     let mut seen = std::collections::BTreeSet::new();
-    Ok(entries
+    let hits: Vec<ListedEntry> = entries
+        .into_iter()
+        .filter(|entry| valid_repo(&entry.id) && seen.insert(entry.id.to_ascii_lowercase()))
+        .take(SEARCH_LIMIT)
+        .collect();
+    let groups = group_by_base(&hits);
+    let models = futures_util::stream::iter(groups.into_iter().map(|group| async move {
+        let builds = match builds(hub, &group.base).await {
+            Ok(builds) => Some(builds.len()),
+            Err(why) => {
+                log::warn!("inference: listing {}'s builds failed: {why}", group.base);
+                None
+            }
+        };
+        let modalities = match group.pipeline.as_deref().and_then(hf::pipeline_modalities) {
+            Some(modalities) => Some(modalities),
+            None => read_repo(hub, &group.base, None)
+                .await
+                .ok()
+                .and_then(|read| read.facts.modalities),
+        };
+        let (inputs, outputs) = modalities.map(|m| (m.input, m.output)).unwrap_or_default();
+        SearchModel {
+            maker: group
+                .base
+                .split_once('/')
+                .map(|(maker, _)| maker.to_string())
+                .unwrap_or_default(),
+            base: group.base,
+            inputs,
+            outputs,
+            builds,
+        }
+    }))
+    .buffered(FAN_OUT)
+    .collect::<Vec<_>>()
+    .await;
+    Ok(models)
+}
+
+/// The hits of one base model, in the order search found them.
+struct BaseGroup {
+    base: String,
+    /// The base's own pipeline tag when it was among the hits, else the
+    /// first build's.
+    pipeline: Option<String>,
+}
+
+fn group_by_base(hits: &[ListedEntry]) -> Vec<BaseGroup> {
+    let listed: Vec<Option<(String, bool)>> = hits
+        .iter()
+        .map(|hit| {
+            let tags: Vec<&str> = hit.tags.iter().map(String::as_str).collect();
+            let tagged = tags
+                .iter()
+                .any(|tag| tag.starts_with("base_model:quantized:"));
+            hf::listed_base(&hit.id, &tags).map(|base| (base, tagged))
+        })
+        .collect();
+    // A base read from a quantized name keeps its build's organisation
+    // (`someone/X-GGUF` strips to `someone/X`); a hit that is a model of its
+    // own with that name is the base meant.
+    let own_by_name: BTreeMap<String, &str> = hits
+        .iter()
+        .zip(&listed)
+        .filter(|(_, listed)| listed.is_none())
+        .filter_map(|(hit, _)| {
+            let (_, name) = hit.id.split_once('/')?;
+            Some((name.to_ascii_lowercase(), hit.id.as_str()))
+        })
+        .collect();
+    let base_of = |index: usize| -> String {
+        let mut base = hits[index].id.clone();
+        let mut at = index;
+        // Follow a build of a build to the model at the bottom, as far as the
+        // hits tell it.
+        for _ in 0..hits.len() {
+            let Some((next, tagged)) = &listed[at] else {
+                break;
+            };
+            base = if *tagged {
+                next.clone()
+            } else {
+                next.split_once('/')
+                    .and_then(|(_, name)| own_by_name.get(&name.to_ascii_lowercase()))
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| next.clone())
+            };
+            match hits
+                .iter()
+                .position(|hit| hit.id.eq_ignore_ascii_case(&base))
+            {
+                Some(found) if found != at => at = found,
+                _ => break,
+            }
+        }
+        base
+    };
+    let mut groups: Vec<BaseGroup> = Vec::new();
+    for (index, hit) in hits.iter().enumerate() {
+        let base = base_of(index);
+        if !valid_repo(&base) {
+            continue;
+        }
+        let own = hit.id.eq_ignore_ascii_case(&base);
+        match groups
+            .iter_mut()
+            .find(|group| group.base.eq_ignore_ascii_case(&base))
+        {
+            Some(group) if own && hit.pipeline_tag.is_some() => {
+                group.pipeline = hit.pipeline_tag.clone();
+            }
+            Some(group) => {
+                if group.pipeline.is_none() {
+                    group.pipeline = hit.pipeline_tag.clone();
+                }
+            }
+            None => groups.push(BaseGroup {
+                base,
+                pipeline: hit.pipeline_tag.clone(),
+            }),
+        }
+    }
+    groups
+}
+
+type BuildCache = std::sync::Mutex<BTreeMap<(String, String), (std::time::Instant, Vec<Build>)>>;
+
+static BUILDS: BuildCache = std::sync::Mutex::new(BTreeMap::new());
+
+/// The quantized builds of `base` Hugging Face lists, from any publisher
+/// (a trusted quantizer's are only some of them), each named once, read
+/// again after [`BUILDS_FRESH`].
+pub async fn builds(hub: &dyn Hub, base: &str) -> Result<Vec<Build>, String> {
+    if !valid_repo(base) {
+        return Err(format!("{base:?} is not a Hugging Face repository id"));
+    }
+    let key = (hub.base().to_string(), base.to_string());
+    // Tests each fake their own Hugging Face at the one address.
+    let cached = (!cfg!(test))
+        .then(|| {
+            BUILDS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&key)
+                .filter(|(at, _)| at.elapsed() < BUILDS_FRESH)
+                .map(|(_, builds)| builds.clone())
+        })
+        .flatten();
+    if let Some(builds) = cached {
+        return Ok(builds);
+    }
+    let url = format!(
+        "{}/api/models?filter=base_model:quantized:{base}&limit={BUILDS_LIMIT}&expand[]=pipeline_tag",
+        hub.base().trim_end_matches('/')
+    );
+    let body = listing(hub, url, BUILDS_BYTES).await?;
+    let entries: Vec<ListedEntry> = serde_json::from_str(&body)
+        .map_err(|error| format!("invalid Hugging Face build listing for {base}: {error}"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let builds: Vec<Build> = entries
         .into_iter()
         .filter(|entry| {
-            !entry.id.is_empty()
-                && entry.id.len() <= 200
-                && entry
-                    .id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+            valid_repo(&entry.id)
+                && !entry.id.eq_ignore_ascii_case(base)
                 && seen.insert(entry.id.to_ascii_lowercase())
         })
-        .take(SEARCH_LIMIT)
-        .map(|entry| SearchModel { repo: entry.id })
-        .collect())
+        .map(|entry| Build {
+            quantization: hf::build_label(&entry.id),
+            repo: entry.id,
+        })
+        .collect();
+    BUILDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key, (std::time::Instant::now(), builds.clone()));
+    Ok(builds)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -594,73 +811,164 @@ pub(crate) mod tests {
         }
     }
 
-    struct SearchHub {
-        body: String,
+    /// Hugging Face listings by URL; anything else is a 404.
+    #[derive(Default)]
+    struct ListingHub {
+        bodies: BTreeMap<String, String>,
         calls: std::sync::Mutex<Vec<String>>,
     }
 
-    impl Hub for SearchHub {
+    impl Hub for ListingHub {
         fn fetch(&self, url: String, headers: Vec<(&'static str, String)>) -> Fetched<'_> {
             assert!(headers.is_empty(), "search is anonymous");
+            let body = self
+                .bodies
+                .get(&url)
+                .or_else(|| {
+                    // The search listing is keyed by its path alone.
+                    url.contains("?search=")
+                        .then(|| self.bodies.get("search"))
+                        .flatten()
+                })
+                .cloned();
             self.calls.lock().unwrap().push(url);
-            Box::pin(async { Ok(Some(self.body.clone())) })
+            Box::pin(async move { Ok(body) })
         }
     }
 
+    fn builds_url(base: &str) -> String {
+        format!("{HUGGING_FACE}/api/models?filter=base_model:quantized:{base}&limit=1000&expand[]=pipeline_tag")
+    }
+
+    const SEARCH_INKLING: &str =
+        include_str!("../../../cairn-inference/tests/fixtures/hf/search-inkling.list.json");
+    const INKLING_BUILDS: &str = include_str!(
+        "../../../cairn-inference/tests/fixtures/hf/builds-thinkingmachines--Inkling-2-Mini.list.json"
+    );
+
     #[tokio::test]
-    async fn search_is_one_encoded_bounded_listing_without_repository_reads() {
-        let body = serde_json::to_string(
-            &(0..30)
-                .map(|i| {
-                    serde_json::json!({
-                        "id": format!("org/model-{i}"), "modelId": format!("org/model-{i}"),
-                        "config": {"ignored": true}, "siblings": [{"rfilename": "ignored"}]
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let hub = SearchHub {
-            body,
-            calls: Default::default(),
-        };
-        let results = search(&hub, " Qwen/hello &limit=999 ").await.unwrap();
-        assert_eq!(results.len(), 20);
-        assert_eq!(results[0].repo, "org/model-0");
+    async fn search_folds_the_live_listing_into_one_model_per_base_with_its_build_count() {
+        let mut hub = ListingHub::default();
+        hub.bodies.insert("search".into(), SEARCH_INKLING.into());
+        hub.bodies.insert(
+            builds_url("thinkingmachines/Inkling-2-Mini"),
+            INKLING_BUILDS.into(),
+        );
+        let results = search(&hub, " inkling &limit=999 ").await.unwrap();
+        let bases: Vec<&str> = results.iter().map(|r| r.base.as_str()).collect();
+        assert_eq!(
+            bases,
+            [
+                "thinkingmachines/Inkling-2-Mini",
+                "poseljacob/Inkling-2-Mini-tweet-v5",
+                // An adapter, a fine-tune and their GGUFs are models of their own.
+                "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+                "harness-hub/Inkling-2-Mini-pi-adapted",
+                "ccore/Inkling-2-Mini-3D-Coder",
+                "nokeepai/Inkling-2-Mini-Unbound",
+                // Inkling-2-Small-Derisked, tagged a quantization, folds in here.
+                "thinkingmachines/Inkling-2-Small",
+            ],
+            "twenty hits are seven models; a build of a build (Abiray's GGUF of \
+             ISTA-DASLab's GGUF) folds into the model at the bottom"
+        );
+        let mini = &results[0];
+        assert_eq!(mini.maker, "thinkingmachines");
+        assert_eq!(mini.inputs, vec![Modality::Text, Modality::Image]);
+        assert_eq!(mini.outputs, vec![Modality::Text]);
+        let listed = serde_json::from_str::<Vec<serde_json::Value>>(INKLING_BUILDS)
+            .unwrap()
+            .len();
+        assert_eq!(
+            mini.builds,
+            Some(listed),
+            "every publisher's build counts, not only a trusted quantizer's"
+        );
+        assert!(listed > 100, "the count is not cut at a page of 100");
+        assert_eq!(
+            results[1].builds, None,
+            "a listing that could not be read is unknown, not zero"
+        );
+        assert!(
+            results[1].inputs.is_empty(),
+            "no pipeline tag and no readable repository: modalities unknown"
+        );
+
         let calls = hub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
         let url = reqwest::Url::parse(&calls[0]).unwrap();
         assert_eq!(url.path(), "/api/models");
         let params: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-        assert_eq!(params["search"], "Qwen/hello &limit=999");
+        assert_eq!(params["search"], "inkling &limit=999");
         assert_eq!(params["limit"], "20");
         assert!(!params.contains_key("full"));
-        assert!(!params.contains_key("config"));
+        assert!(
+            calls.iter().all(|call| !call.contains("author=")),
+            "build counts are never restricted to one publisher: {calls:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untagged_quantized_hit_folds_by_its_name_into_a_hit_of_that_name() {
+        let mut hub = ListingHub::default();
+        hub.bodies.insert(
+            "search".into(),
+            r#"[{"id":"someone/Model-GGUF","tags":["gguf"]},
+                {"id":"org/Model","pipeline_tag":"feature-extraction"},
+                {"id":"else/Other-4bit","tags":["mlx"]}]"#
+                .into(),
+        );
+        hub.bodies.insert(
+            builds_url("org/Model"),
+            r#"[{"id":"someone/Model-GGUF"},{"id":"SOMEONE/Model-GGUF"},{"id":"org/Model"},{"id":"mlx-community/Model-4bit"}]"#.into(),
+        );
+        let results = search(&hub, "model").await.unwrap();
+        let bases: Vec<&str> = results.iter().map(|r| r.base.as_str()).collect();
+        assert_eq!(bases, ["org/Model", "else/Other"]);
+        assert_eq!(results[0].outputs, vec![Modality::Embeddings]);
+        assert_eq!(
+            results[0].builds,
+            Some(2),
+            "deduplicated, the base itself left out"
+        );
+        let listed = builds(&hub, "org/Model").await.unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                Build {
+                    repo: "someone/Model-GGUF".into(),
+                    quantization: Some("GGUF".into())
+                },
+                Build {
+                    repo: "mlx-community/Model-4bit".into(),
+                    quantization: Some("4bit".into())
+                },
+            ]
+        );
     }
 
     #[tokio::test]
     async fn search_validates_before_fetch_and_bounds_and_validates_the_response() {
-        let mut hub = SearchHub {
-            body: "[]".into(),
-            calls: Default::default(),
-        };
+        let mut hub = ListingHub::default();
         assert!(search(&hub, "bad\nquery").await.is_err());
         assert!(search(&hub, &"x".repeat(201)).await.is_err());
         assert!(search(&hub, "  ").await.unwrap().is_empty());
         assert!(hub.calls.lock().unwrap().is_empty());
-        hub.body = "x".repeat(SEARCH_BYTES + 1);
+        hub.bodies
+            .insert("search".into(), "x".repeat(SEARCH_BYTES + 1));
         assert!(search(&hub, "x").await.unwrap_err().contains("too large"));
-        hub.body = "{}".into();
+        hub.bodies.insert("search".into(), "{}".into());
         assert!(search(&hub, "x").await.unwrap_err().contains("invalid"));
-        hub.body =
+        hub.bodies.insert(
+            "search".into(),
             r#"[{"id":"org/a"},{"id":"ORG/a"},{"id":"bad?url"},{"id":"org/b","modelId":"org/b"}]"#
-                .into();
+                .into(),
+        );
         assert_eq!(
             search(&hub, "x")
                 .await
                 .unwrap()
                 .iter()
-                .map(|r| r.repo.as_str())
+                .map(|r| r.base.as_str())
                 .collect::<Vec<_>>(),
             ["org/a", "org/b"]
         );

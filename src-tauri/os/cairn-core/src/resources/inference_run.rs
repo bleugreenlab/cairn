@@ -47,7 +47,30 @@ pub(crate) fn stage_said(stage: &RunStage) -> String {
         RunStage::Loading => "loading".into(),
         RunStage::Checking => "checking: its verification checks health and benchmarks it".into(),
         RunStage::Ready => "ready".into(),
-        RunStage::Failed { reason } => format!("failed: {reason}"),
+        RunStage::Cancelled => "cancelled".into(),
+        RunStage::Failed {
+            reason,
+            engine_error,
+            retrying,
+        } => {
+            let mut said = format!("failed: {reason}");
+            if let Some(error) = engine_error {
+                said.push_str(&format!(" (engine: {error})"));
+            }
+            if let Some(retrying) = retrying {
+                said.push_str(&format!(
+                    "; its generation is trying again{}, attempt {} of {}",
+                    retrying
+                        .engine
+                        .as_deref()
+                        .map(|engine| format!(" with {engine}"))
+                        .unwrap_or_default(),
+                    retrying.attempt,
+                    retrying.of
+                ));
+            }
+            said
+        }
     }
 }
 

@@ -92,10 +92,14 @@ pub struct RunRow {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// The build (a Hugging Face repository) the run was started with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 const COLUMNS: &str = "id, model, pool_id, project_id, requested_by, generation_id, profile_id, \
-     deployment_id, request_id, verification_id, outcome, reason, created_at, updated_at, finished_at";
+     deployment_id, request_id, verification_id, outcome, reason, created_at, updated_at, finished_at, \
+     source";
 
 fn row_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RunRow> {
     Ok(RunRow {
@@ -114,6 +118,7 @@ fn row_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RunRow> {
         created_at: row.i64(12)?,
         updated_at: row.i64(13)?,
         finished_at: row.opt_i64(14)?,
+        source: row.opt_text(15)?,
     })
 }
 
@@ -200,6 +205,7 @@ async fn claim(
     project: Option<&str>,
     by: &str,
     now: i64,
+    source: Option<&str>,
 ) -> Result<(RunRow, bool), String> {
     let candidate = RunRow {
         id: 0,
@@ -217,6 +223,7 @@ async fn claim(
         created_at: now,
         updated_at: now,
         finished_at: None,
+        source: source.map(str::to_string),
     };
     db.write(move |conn| {
         let candidate = candidate.clone();
@@ -237,14 +244,15 @@ async fn claim(
             let mut inserted = conn
                 .query(
                     "INSERT INTO inference_runs
-                       (model, pool_id, project_id, requested_by, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
+                       (model, pool_id, project_id, requested_by, created_at, updated_at, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) RETURNING id",
                     params![
                         candidate.model.clone(),
                         candidate.pool.clone(),
                         candidate.project_id.clone(),
                         candidate.requested_by.clone(),
-                        candidate.created_at
+                        candidate.created_at,
+                        candidate.source.clone()
                     ],
                 )
                 .await?;
@@ -340,9 +348,80 @@ pub enum RunStage {
     Checking,
     /// Its ordinary deployment is healthy under its request.
     Ready,
+    /// It was cancelled: by the operator, or its request or generation was.
+    Cancelled,
+    /// It did not start, or its latest attempt failed while its generation
+    /// is still open and trying again.
+    #[serde(rename_all = "camelCase")]
     Failed {
+        /// What broke, in one line.
         reason: String,
+        /// The last line of the error output the engine or placement gave.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        engine_error: Option<String>,
+        /// Set while its generation is open with candidates left: Cairn is
+        /// trying again.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retrying: Option<Retrying>,
     },
+}
+
+/// The attempt a generation is making after a failed one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retrying {
+    pub attempt: i64,
+    pub of: i64,
+    /// The engine its newer draft runs, once it wrote one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+}
+
+impl RunStage {
+    /// A failure with nothing more known than `reason`.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self::Failed {
+            reason: reason.into(),
+            engine_error: None,
+            retrying: None,
+        }
+    }
+}
+
+/// The last non-empty line of `text`: an engine's error output ends with what
+/// broke.
+fn last_line(text: Option<&str>) -> Option<String> {
+    text?
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// A failure read from `text`: its first line, and its last when there is
+/// more than one.
+fn failure_of(text: &str) -> RunStage {
+    let reason = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(text)
+        .to_string();
+    let engine_error = last_line(Some(text)).filter(|last| *last != reason);
+    RunStage::Failed {
+        reason,
+        engine_error,
+        retrying: None,
+    }
+}
+
+/// What a failed verification at `stage` broke, in one line.
+fn attempt_failed(stage: &str) -> String {
+    match stage {
+        "health" => "It failed its health check".to_string(),
+        "benchmark" => "It failed its benchmark".to_string(),
+        _ => "It failed while loading".to_string(),
+    }
 }
 
 /// Where to look for each part of a run.
@@ -389,6 +468,9 @@ pub struct RunView {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// The build it was started with, which a retry runs again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A question a generation's agent still waits on.
@@ -406,6 +488,8 @@ pub(crate) struct Facts {
     pub verification: Option<VerificationRow>,
     pub request: Option<(Request, Option<Wait>)>,
     pub phase: Option<Phase>,
+    /// The engine the generation's current draft runs.
+    pub draft_engine: Option<String>,
     pub now: i64,
 }
 
@@ -428,11 +512,10 @@ fn why_ended(generation: &GenerationRow) -> String {
 pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>) {
     match run.outcome.as_deref() {
         Some("ready") => return (RunStage::Ready, None),
+        Some("cancelled") => return (RunStage::Cancelled, None),
         Some(_) => {
             return (
-                RunStage::Failed {
-                    reason: run.reason.clone().unwrap_or_else(|| "it ended".to_string()),
-                },
+                failure_of(run.reason.as_deref().unwrap_or("it ended")),
                 None,
             )
         }
@@ -449,18 +532,8 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
                     .as_ref()
                     .map(|phase| format!("its deployment is {}", phase.label())),
             ),
-            RequestState::Failed { reason, .. } => (
-                RunStage::Failed {
-                    reason: reason.clone(),
-                },
-                None,
-            ),
-            RequestState::Cancelled { .. } => (
-                RunStage::Failed {
-                    reason: "its load request was cancelled".to_string(),
-                },
-                None,
-            ),
+            RequestState::Failed { reason, .. } => (failure_of(reason), None),
+            RequestState::Cancelled { .. } => (RunStage::Cancelled, None),
             RequestState::Waiting => (
                 RunStage::Loading,
                 Some(match wait {
@@ -479,10 +552,19 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
             Some("its generation's agent is starting".to_string()),
         );
     }
+    if generation.state == generate::CANCELLED {
+        return (RunStage::Cancelled, None);
+    }
     if !generation.is_open() && generation.state != VERIFIED {
         return (
             RunStage::Failed {
                 reason: why_ended(generation),
+                engine_error: facts
+                    .verification
+                    .as_ref()
+                    .filter(|verification| verification.outcome == "failed")
+                    .and_then(|verification| last_line(verification.reason.as_deref())),
+                retrying: None,
             },
             None,
         );
@@ -532,6 +614,31 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
     }
     if !facts.pending.is_empty() {
         return (RunStage::Question, None);
+    }
+    // Its latest attempt failed and the generation is still open: what broke
+    // shows until the next attempt is asked for or verified, beside what
+    // Cairn is trying instead.
+    if let Some(verification) = facts
+        .verification
+        .as_ref()
+        .filter(|verification| verification.outcome == "failed" && generation.is_open())
+    {
+        let newer_draft = generation
+            .draft_written_at
+            .is_some_and(|at| at > verification.started_at);
+        let retrying = (generation.attempts < generate::LAST_ATTEMPT).then(|| Retrying {
+            attempt: generation.attempts + 1,
+            of: generate::LAST_ATTEMPT,
+            engine: facts.draft_engine.clone().filter(|_| newer_draft),
+        });
+        return (
+            RunStage::Failed {
+                reason: attempt_failed(&verification.stage),
+                engine_error: last_line(verification.reason.as_deref()),
+                retrying,
+            },
+            None,
+        );
     }
     (RunStage::Choosing, None)
 }
@@ -616,12 +723,24 @@ async fn facts(orch: &Orchestrator, run: &RunRow) -> Result<Facts, String> {
             .map(|row| row.phase.clone()),
         None => None,
     };
+    let draft_engine = match generation
+        .as_ref()
+        .and_then(|generation| generation.draft_profile.as_deref())
+    {
+        Some(draft) => load_inventory(db)
+            .await?
+            .profiles
+            .get(&InferenceProfileId::from(draft))
+            .map(|profile| super::inference_overview::server_label(&profile.engine)),
+        None => None,
+    };
     Ok(Facts {
         generation,
         pending,
         verification,
         request,
         phase,
+        draft_engine,
         now: crate::fleet::unix_time_ms() as i64,
     })
 }
@@ -699,6 +818,7 @@ pub async fn view(orch: &Orchestrator, run: RunRow) -> Result<RunView, String> {
         created_at: run.created_at,
         updated_at: run.updated_at,
         finished_at: run.finished_at,
+        source: run.source,
     })
 }
 
@@ -749,20 +869,24 @@ async fn registered_model(orch: &Orchestrator, model: &str) -> Result<String, St
 
 /// Run `model` on `pool` for `requested_by`: the one action behind the
 /// resource and the desktop. A run that has to generate files its issue in
-/// `project`, and is refused before anything is written without one.
-/// Answers the run, which a repeated start for the same model and pool
-/// returns while it is unfinished.
+/// `project`, and is refused before anything is written without one, or when
+/// nothing of the model fits the pool. With `source` (a build's repository),
+/// only a verified profile with that build's weights loads as it is, and a
+/// generation is asked to run that build. Answers the run, which a repeated
+/// start for the same model and pool returns while it is unfinished.
 pub async fn start(
     orch: &Orchestrator,
     model: &str,
     pool: &str,
     project: Option<&str>,
     requested_by: &str,
+    source: Option<&str>,
 ) -> Result<RunView, String> {
     let model = registered_model(orch, model).await?;
     let detected = generate::resolve_pool(orch, pool)?;
     let pool_key = detected.key.clone();
     let project = project.map(str::trim).filter(|project| !project.is_empty());
+    let source = source.map(str::trim).filter(|source| !source.is_empty());
     // A finished-in-fact run (ready, or its request failed) is ended first, so
     // this start rechecks health and eligibility rather than returning it.
     for run in unfinished(&orch.db.local).await? {
@@ -770,11 +894,19 @@ pub async fn start(
             reconcile_run(orch, &run).await?;
         }
     }
-    let choice = super::inference_overview::run_choice(orch, &pool_key, &model).await?;
+    let choice = super::inference_overview::run_choice(orch, &pool_key, &model, source).await?;
     if choice == RunChoice::Generate && project.is_none() {
         return Err(format!(
             "{model} has no verified profile that fits pool {pool_key}, so running it generates one as an issue in a project, and no project was named; start it from a project (the desktop passes the open one)"
         ));
+    }
+    if choice == RunChoice::Generate {
+        if let Some(why) =
+            super::inference_options::generate_refusal(orch, &model, pool_key.as_str(), source)
+                .await
+        {
+            return Err(format!("{model} does not fit pool {pool_key}: {why}"));
+        }
     }
     let (run, created) = claim(
         &orch.db.local,
@@ -783,13 +915,14 @@ pub async fn start(
         project,
         requested_by,
         now_ms(),
+        source,
     )
     .await?;
     if !created {
         return view(orch, run).await;
     }
     orch.notifier.emit_change("inference_runs");
-    if let Err(why) = begin(orch, &run, &choice, &detected, project).await {
+    if let Err(why) = begin(orch, &run, &choice, &detected, project, source).await {
         finish(&orch.db.local, run.id, "failed", Some(&why)).await?;
         orch.notifier.emit_change("inference_runs");
         return Err(format!(
@@ -810,6 +943,7 @@ async fn begin(
     choice: &RunChoice,
     pool: &crate::fleet::pools::Pool,
     project: Option<&str>,
+    source: Option<&str>,
 ) -> Result<(), String> {
     match choice {
         RunChoice::Load { profile } => request(orch, run, profile).await,
@@ -828,11 +962,48 @@ async fn begin(
                 run.pool.as_str(),
                 None,
                 Some(run.id),
+                source,
             )
             .await
             .map(drop)
         }
     }
+}
+
+/// Cancel run `id` for `by`: its generation's agent is stopped and the
+/// generation ends cancelled, a request still waiting is cancelled, and the
+/// run ends `cancelled`. A request already answered ready has nothing left to
+/// cancel: what it loaded stays under placement's ordinary rules, as any
+/// load's does, and unloading it is its own act.
+pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, String> {
+    let db = &orch.db.local;
+    let run = get_run(db, id)
+        .await?
+        .ok_or_else(|| format!("there is no run {id}"))?;
+    if let Some(outcome) = &run.outcome {
+        return Err(format!("run {id} already ended {outcome}"));
+    }
+    let facts = facts(orch, &run).await?;
+    if let Some(generation) = facts.generation.as_ref().filter(|g| g.is_open()) {
+        if let Err(error) = generate::cancel(orch, &generation.id).await {
+            log::warn!("inference: cancelling run {id}'s generation failed: {error}");
+        }
+    }
+    if let Some((request, _)) = facts
+        .request
+        .as_ref()
+        .filter(|(request, _)| matches!(request.state, RequestState::Waiting))
+    {
+        if let Err(error) = models::cancel(orch, request.id, by).await {
+            log::warn!("inference: cancelling run {id}'s request failed: {error}");
+        }
+    }
+    finish(db, id, "cancelled", Some(&format!("cancelled by {by}"))).await?;
+    orch.notifier.emit_change("inference_runs");
+    Ok(format!(
+        "Cancelled run {id} of {} on {}",
+        run.model, run.pool
+    ))
 }
 
 /// Held while a run's ordinary request is looked for and, if there is none,
@@ -974,15 +1145,19 @@ async fn reconcile_run(orch: &Orchestrator, run: &RunRow) -> Result<bool, String
             .await?;
             changed = true;
         }
-        return Ok(match project(run, &facts).0 {
-            RunStage::Ready => finish(db, run.id, "ready", None).await?,
-            RunStage::Failed { reason } => {
-                let outcome = if matches!(request.state, RequestState::Cancelled { .. }) {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                finish(db, run.id, outcome, Some(&reason)).await?
+        return Ok(match (project(run, &facts).0, &request.state) {
+            (RunStage::Ready, _) => finish(db, run.id, "ready", None).await?,
+            (RunStage::Cancelled, _) => {
+                finish(
+                    db,
+                    run.id,
+                    "cancelled",
+                    Some("its load request was cancelled"),
+                )
+                .await?
+            }
+            (_, RequestState::Failed { reason, .. }) => {
+                finish(db, run.id, "failed", Some(reason)).await?
             }
             _ => changed,
         });
@@ -1114,6 +1289,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             finished_at: None,
+            source: None,
         }
     }
 
@@ -1336,9 +1512,39 @@ mod tests {
                     ..Facts::default()
                 }
             ),
+            RunStage::failed("no room")
+        );
+        assert_eq!(
+            stage(
+                &run(),
+                Facts {
+                    request: Some((
+                        request(RequestState::Failed {
+                            at: 1,
+                            reason: "the load failed\nTraceback\n  ...\nValueError: Unsupported model type: inkling2\n".into()
+                        }),
+                        None
+                    )),
+                    ..Facts::default()
+                }
+            ),
             RunStage::Failed {
-                reason: "no room".into()
-            }
+                reason: "the load failed".into(),
+                engine_error: Some("ValueError: Unsupported model type: inkling2".into()),
+                retrying: None,
+            },
+            "a failed load says what broke and the engine's last error line"
+        );
+        assert_eq!(
+            stage(
+                &run(),
+                Facts {
+                    request: Some((request(RequestState::Cancelled { at: 1 }), None)),
+                    ..Facts::default()
+                }
+            ),
+            RunStage::Cancelled,
+            "a cancelled request is not a failure"
         );
         let mut exhausted = generation("exhausted");
         exhausted.outcome = Some(serde_json::json!({"why": "its third candidate failed"}));
@@ -1350,13 +1556,87 @@ mod tests {
                     ..Facts::default()
                 }
             ),
-            RunStage::Failed {
-                reason: "generation g ended exhausted: its third candidate failed".into()
-            }
+            RunStage::failed("generation g ended exhausted: its third candidate failed")
+        );
+        assert_eq!(
+            stage(
+                &run(),
+                Facts {
+                    generation: Some(generation(
+                        crate::orchestrator::inference_generate::CANCELLED
+                    )),
+                    ..Facts::default()
+                }
+            ),
+            RunStage::Cancelled
         );
         let mut ended = run();
         ended.outcome = Some("ready".into());
         assert_eq!(stage(&ended, Facts::default()), RunStage::Ready);
+        ended.outcome = Some("cancelled".into());
+        assert_eq!(
+            stage(&ended, Facts::default()),
+            RunStage::Cancelled,
+            "a cancelled run is dropped by the page, never shown as failed"
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_shows_while_its_generation_tries_again_unless_the_operator_is_asked() {
+        let mut failed = verification("failed", "start");
+        failed.started_at = 10;
+        failed.reason = Some(
+            "oMLX exited while loading\nTraceback (most recent call last):\nValueError: Unsupported model type: inkling2\n"
+                .into(),
+        );
+        let mut open = generation(RUNNING);
+        open.attempts = 1;
+        open.draft_written_at = Some(5);
+        let facts = |open: &GenerationRow| Facts {
+            generation: Some(open.clone()),
+            verification: Some(failed.clone()),
+            draft_engine: Some("oMLX".into()),
+            ..Facts::default()
+        };
+        assert_eq!(
+            stage(&run(), facts(&open)),
+            RunStage::Failed {
+                reason: "It failed while loading".into(),
+                engine_error: Some("ValueError: Unsupported model type: inkling2".into()),
+                retrying: Some(Retrying {
+                    attempt: 2,
+                    of: 3,
+                    engine: None,
+                }),
+            },
+            "the failed draft is no engine Cairn is trying instead"
+        );
+        open.draft_written_at = Some(20);
+        let mut newer = facts(&open);
+        newer.draft_engine = Some("llama.cpp".into());
+        assert!(
+            matches!(
+                stage(&run(), newer),
+                RunStage::Failed { retrying: Some(Retrying { engine: Some(engine), .. }), .. }
+                    if engine == "llama.cpp"
+            ),
+            "a newer draft names what Cairn is trying instead"
+        );
+        let mut asked = facts(&open);
+        asked.pending = vec![pending("approval")];
+        assert_eq!(
+            stage(&run(), asked),
+            RunStage::Approval,
+            "an approval the operator can act on wins over the failure"
+        );
+        open.attempts = 3;
+        assert!(
+            matches!(
+                stage(&run(), facts(&open)),
+                RunStage::Failed { retrying: None, .. }
+            ),
+            "no candidates left: nothing is being retried"
+        );
     }
 
     #[test]
@@ -1371,8 +1651,26 @@ mod tests {
             serde_json::json!({"kind": "downloading", "bytes": null, "total": null})
         );
         assert_eq!(
-            serde_json::to_value(RunStage::Failed { reason: "x".into() }).unwrap(),
+            serde_json::to_value(RunStage::failed("x")).unwrap(),
             serde_json::json!({"kind": "failed", "reason": "x"})
+        );
+        assert_eq!(
+            serde_json::to_value(RunStage::Failed {
+                reason: "x".into(),
+                engine_error: Some("y".into()),
+                retrying: Some(Retrying {
+                    attempt: 2,
+                    of: 3,
+                    engine: Some("llama.cpp".into()),
+                }),
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "failed", "reason": "x", "engineError": "y",
+                "retrying": {"attempt": 2, "of": 3, "engine": "llama.cpp"}})
+        );
+        assert_eq!(
+            serde_json::to_value(RunStage::Cancelled).unwrap(),
+            serde_json::json!({"kind": "cancelled"})
         );
     }
 
@@ -1380,8 +1678,8 @@ mod tests {
     async fn a_repeated_or_concurrent_start_returns_the_one_unfinished_run() {
         let db = crate::storage::migrated_test_db("inference-run-claim").await;
         let (a, b) = tokio::join!(
-            claim(&db, "org/Model", "box", Some("p"), "operator", 1),
-            claim(&db, "org/Model", "box", Some("p"), "operator", 1),
+            claim(&db, "org/Model", "box", Some("p"), "operator", 1, None),
+            claim(&db, "org/Model", "box", Some("p"), "operator", 1, None),
         );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(a.0.id, b.0.id);
@@ -1390,30 +1688,123 @@ mod tests {
             1,
             "exactly one start records the run"
         );
-        let (again, created) = claim(&db, "org/Model", "box", None, "agent", 2)
+        let (again, created) = claim(&db, "org/Model", "box", None, "agent", 2, None)
             .await
             .unwrap();
         assert_eq!((again.id, created), (a.0.id, false));
         // Another pool is another run.
-        let (other, created) = claim(&db, "org/Model", "halo", None, "agent", 2)
+        let (other, created) = claim(&db, "org/Model", "halo", None, "agent", 2, None)
             .await
             .unwrap();
         assert!(created && other.id != a.0.id);
         // Once it ended, a start records a new run, and the old one stays readable.
         assert!(finish(&db, a.0.id, "ready", None).await.unwrap());
         assert!(!finish(&db, a.0.id, "failed", Some("late")).await.unwrap());
-        let (next, created) = claim(&db, "org/Model", "box", None, "operator", 3)
+        let (next, created) = claim(&db, "org/Model", "box", None, "operator", 3, None)
             .await
             .unwrap();
         assert!(created && next.id != a.0.id);
         let ended = get_run(&db, a.0.id).await.unwrap().unwrap();
         assert_eq!(ended.outcome.as_deref(), Some("ready"));
+        // The build a run starts with is kept for its retry.
+        let (built, _) = claim(
+            &db,
+            "org/Model",
+            "halo2",
+            None,
+            "operator",
+            4,
+            Some("someone/Model-GGUF"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get_run(&db, built.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .source
+                .as_deref(),
+            Some("someone/Model-GGUF")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
+        let orch = crate::resources::references::test_orchestrator(
+            crate::storage::migrated_test_db("inference-run-cancel").await,
+        );
+        let db = &orch.db.local;
+        let request_for = |run: i64, pool: &'static str| async move {
+            models::store::insert_request(
+                db,
+                &PoolKey::from(pool),
+                &DeploymentId::from("d"),
+                "org/Model",
+                &requester(run),
+                1,
+            )
+            .await
+            .unwrap()
+        };
+        let state_of = |id: i64| async move {
+            models::store::load_requests(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|request| request.id == id)
+                .unwrap()
+                .state
+        };
+
+        // Choosing: nothing bound yet.
+        let (choosing, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
+            .await
+            .unwrap();
+        cancel(&orch, choosing.id, "operator").await.unwrap();
+        let ended = get_run(db, choosing.id).await.unwrap().unwrap();
+        assert_eq!(ended.outcome.as_deref(), Some("cancelled"));
+        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
+        assert!(cancel(&orch, choosing.id, "operator")
+            .await
+            .unwrap_err()
+            .contains("already ended"));
+
+        // Waiting on placement: its request is cancelled with it.
+        let (waiting, _) = claim(db, "org/Model", "halo", None, "operator", now_ms(), None)
+            .await
+            .unwrap();
+        let request = request_for(waiting.id, "halo").await;
+        cancel(&orch, waiting.id, "operator").await.unwrap();
+        assert!(matches!(
+            state_of(request).await,
+            RequestState::Cancelled { .. }
+        ));
+        let ended = get_run(db, waiting.id).await.unwrap().unwrap();
+        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
+
+        // Ready: the answered request has nothing left to cancel.
+        let (ready, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
+            .await
+            .unwrap();
+        let request = request_for(ready.id, "box").await;
+        models::store::settle(db, &[(request, RequestState::Ready { at: 2 })])
+            .await
+            .unwrap();
+        cancel(&orch, ready.id, "operator").await.unwrap();
+        assert!(matches!(
+            state_of(request).await,
+            RequestState::Ready { .. }
+        ));
+        let ended = get_run(db, ready.id).await.unwrap().unwrap();
+        assert_eq!(ended.outcome.as_deref(), Some("cancelled"));
+        assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn reconcilers_racing_for_a_runs_request_make_exactly_one() {
         let db = crate::storage::migrated_test_db("inference-run-one-request").await;
-        let (run, _) = claim(&db, "org/Model", "box", None, "operator", 1)
+        let (run, _) = claim(&db, "org/Model", "box", None, "operator", 1, None)
             .await
             .unwrap();
         let made = std::sync::atomic::AtomicUsize::new(0);
