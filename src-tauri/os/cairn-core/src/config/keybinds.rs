@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn rejects_override_conflicting_with_default() {
         let mut file = KeybindsFile::default();
-        file.set_keybind("sidebar.previousIssue", vec![stroke("k", vec![])])
+        file.set_keybind("sidebar.previousIssue", vec![stroke("j", vec![])])
             .unwrap_err();
     }
     #[test]

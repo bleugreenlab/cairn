@@ -1206,11 +1206,6 @@ const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
         "moves a pending turn's session and sequence only",
     ),
     (
-        "execution/jobs/ordinary_admission.rs",
-        "enqueue_or_start",
-        "binds run_id to a pending turn",
-    ),
-    (
         "execution/jobs/stale_plan.rs",
         "record_pending_notice",
         "writes plan_notice_base_commit only",

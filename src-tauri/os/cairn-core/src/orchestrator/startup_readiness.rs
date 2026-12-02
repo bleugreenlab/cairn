@@ -250,6 +250,7 @@ mod tests {
         assert_eq!(
             files_calling(&sources, "register_process(", "fn register_process("),
             [
+                "backends/agy.rs",
                 "backends/claude.rs",
                 "backends/codex/backend_impl.rs",
                 "backends/http_loop/mod.rs"
