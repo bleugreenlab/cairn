@@ -207,6 +207,11 @@ fn run_release_job(job: ReleaseJob) {
             Ok(status) => {
                 log::debug!("codex pool: released thread {thread_id} ({status:?})");
                 stats.uncertain.remove(&thread_id);
+                // Past the horizon a thread is no longer reported, so it need
+                // not be kept; pruning here bounds the map between snapshots.
+                stats
+                    .released
+                    .retain(|_, at| now.duration_since(*at) < AWAITING_UNLOAD_HORIZON);
                 stats.released.insert(thread_id, now);
                 ReleaseState::Released
             }
@@ -630,7 +635,8 @@ fn key_digest(key: &str) -> String {
 pub struct CodexAppServerPool {
     pools: Mutex<HashMap<PoolKey, Arc<PooledAppServer>>>,
     /// Per-key init lock so two simultaneous first-callers don't double-spawn or
-    /// double-login the same app-server.
+    /// double-login the same app-server. Entries nobody holds are dropped at
+    /// the next acquisition; a lock someone holds or waits on never is.
     init_locks: Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>,
     /// Out of lookup, still serving the calls that started on them.
     retiring: Mutex<Vec<Arc<PooledAppServer>>>,
@@ -759,15 +765,15 @@ impl CodexAppServerPool {
         if let Some(existing) = self.pools.lock().unwrap().get(key).cloned() {
             return Ok(existing);
         }
-        // Serialize first-caller construction for this key.
-        let init_lock = self
-            .init_locks
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _guard = init_lock.lock().unwrap();
+        // Serialize first-caller construction for this key. The lock guards no
+        // data, so a `build` that panicked under it leaves nothing to distrust:
+        // poison is ignored rather than wedging the key for good.
+        let init_lock = {
+            let mut locks = self.init_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(key.clone()).or_default().clone()
+        };
+        let _guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Another caller may have finished building while we waited.
         if let Some(existing) = self.pools.lock().unwrap().get(key).cloned() {
             return Ok(existing);
@@ -860,6 +866,28 @@ mod tests {
             Vec::new(),
             Arc::new(Mutex::new(Vec::new())),
         ))
+    }
+
+    /// A build that panics under its key's init lock must not leave the key
+    /// unusable, nor the lock behind once nobody holds it.
+    #[test]
+    fn a_panicking_build_does_not_wedge_its_key() {
+        let pool = Arc::new(CodexAppServerPool::default());
+        let key = versioned_key("a", Some("1.0.0"));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.ensure(&key, |_| panic!("build panicked"));
+        }));
+        assert!(panicked.is_err());
+
+        let refused = pool.ensure(&key, |_| Err("refused".to_string()));
+        assert_eq!(refused.err().as_deref(), Some("refused"));
+        let _ = pool.ensure(&versioned_key("b", Some("1.0.0")), |_| {
+            Err("refused".to_string())
+        });
+        assert!(
+            pool.init_locks.lock().unwrap().len() <= 1,
+            "unheld init locks are pruned"
+        );
     }
 
     fn notification(thread_id: &str, method: &str) -> Value {

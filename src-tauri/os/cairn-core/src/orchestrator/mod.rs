@@ -125,6 +125,24 @@ pub use account_manager::AccountManager;
 pub use attention::{AttentionEvent, AttentionFact, AttentionFactKey};
 
 type CallSettlementLocks = HashMap<(String, String), Arc<Mutex<()>>>;
+
+/// Get or create `key`'s lock in a map of per-key locks, first dropping every
+/// entry nobody else references.
+///
+/// Anyone holding or waiting on one of these locks keeps its own `Arc` to it,
+/// so an entry only the map references guards nothing: the next caller for
+/// its key gets a new lock, and no one can still be using the old one. A held
+/// or awaited lock is never dropped. Pruning on every acquisition bounds the
+/// map by the locks in use rather than by every key seen since boot.
+fn shared_keyed_lock<K, L>(map: &Mutex<HashMap<K, Arc<L>>>, key: K) -> Arc<L>
+where
+    K: Eq + std::hash::Hash,
+    L: Default,
+{
+    let mut locks = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(key).or_default().clone()
+}
 type ReviewLogGeneration = Arc<Mutex<Option<String>>>;
 type ProviderUsageSnapshots = Arc<cairn_models::usage::book::UsageBook>;
 pub(crate) type ProviderUsageCaptures = Arc<Mutex<HashSet<(String, String)>>>;
@@ -2532,10 +2550,7 @@ impl Orchestrator {
 
     /// Get or create a per-execution lock for serializing snapshot mutations.
     pub fn execution_lock(&self, execution_id: &str) -> Arc<TokioMutex<()>> {
-        let mut map = self.execution_locks.lock().unwrap();
-        map.entry(execution_id.to_string())
-            .or_insert_with(|| Arc::new(TokioMutex::new(())))
-            .clone()
+        shared_keyed_lock(&self.execution_locks, execution_id.to_string())
     }
 
     /// Claim a fixed terminal turn while holding its job's launch lock. Callers
@@ -2593,27 +2608,17 @@ impl Orchestrator {
     /// Answer discovery and persistence share one per-turn authority, separate
     /// from launch so a write being drained can still reach its boundary.
     pub(crate) fn call_settlement_lock(&self, run_id: &str, turn_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .call_settlement_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A waiter keeps its own Arc before locking; only map-exclusive entries
-        // can be removed without splitting settlement authority.
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks
-            .entry((run_id.to_string(), turn_id.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        shared_keyed_lock(
+            &self.call_settlement_locks,
+            (run_id.to_string(), turn_id.to_string()),
+        )
     }
 
     /// Get or create a per-job lock serializing that job's launch critical
     /// section (idle decision -> run insert -> turn allocation -> spawn ->
     /// registry registration). See `job_launch_locks`.
     pub fn job_launch_lock(&self, job_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.job_launch_locks.lock().unwrap();
-        map.entry(job_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        shared_keyed_lock(&self.job_launch_locks, job_id.to_string())
     }
 
     /// Claim this job's launch on behalf of `run_id`, for a launch whose process
@@ -4700,6 +4705,41 @@ mod tests {
         assert!(fleet_is_warming(0, boot_at, 1_089_999));
         assert!(!fleet_is_warming(0, boot_at, 1_090_000));
         assert!(!fleet_is_warming(1, boot_at, 1_001_000));
+    }
+
+    /// Per-key lock maps keep only the locks someone holds or waits on. A
+    /// held lock survives every prune and is the one later callers share; an
+    /// abandoned one goes at the next acquisition.
+    #[test]
+    fn keyed_lock_maps_prune_only_unreferenced_locks() {
+        let map: Mutex<HashMap<String, Arc<Mutex<()>>>> = Mutex::new(HashMap::new());
+        let held = shared_keyed_lock(&map, "job-held".to_string());
+        let guard = held.lock().unwrap();
+        let waiter = shared_keyed_lock(&map, "job-held".to_string());
+        assert!(Arc::ptr_eq(&held, &waiter), "one lock per key");
+        drop(shared_keyed_lock(&map, "job-done".to_string()));
+
+        let other = shared_keyed_lock(&map, "job-other".to_string());
+        let keys: HashSet<String> = map.lock().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            HashSet::from(["job-held".to_string(), "job-other".to_string()]),
+            "the abandoned lock went; the held one stayed"
+        );
+
+        drop(waiter);
+        let again = shared_keyed_lock(&map, "job-held".to_string());
+        assert!(
+            Arc::ptr_eq(&held, &again),
+            "still held, so still the same lock"
+        );
+        assert!(again.try_lock().is_err(), "and it is still locked");
+        drop(guard);
+        drop((held, again, other));
+
+        let fresh = shared_keyed_lock(&map, "job-next".to_string());
+        assert_eq!(map.lock().unwrap().len(), 1, "released locks are pruned");
+        drop(fresh);
     }
 
     async fn test_db() -> Arc<DbState> {

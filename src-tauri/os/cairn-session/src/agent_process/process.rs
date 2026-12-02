@@ -611,6 +611,11 @@ pub struct RunRegistry {
     generations: HashMap<String, u64>,
     next_generation: u64,
     session_index: HashMap<String, String>, // session_id → run_id
+    /// Advanced by every change to which runs are registered, under which
+    /// generation, with which leader: the only facts memory watches follow.
+    /// A handle's leader is fixed before it is registered, so registering and
+    /// removing are the only writers.
+    structure: u64,
 }
 
 impl RunRegistry {
@@ -642,6 +647,7 @@ impl RunRegistry {
             .next_generation
             .checked_add(1)
             .expect("run registration generations exhausted");
+        self.structure = self.structure.wrapping_add(1);
         self.generations
             .insert(run_id.clone(), self.next_generation);
         let displaced = handle.session_id.as_ref().and_then(|sid| {
@@ -665,6 +671,7 @@ impl RunRegistry {
 
     pub fn remove(&mut self, run_id: &str) -> Option<RunHandle> {
         if let Some(handle) = self.by_id.remove(run_id) {
+            self.structure = self.structure.wrapping_add(1);
             self.generations.remove(run_id);
             if let Some(ref sid) = handle.session_id {
                 self.session_index.remove(sid);
@@ -840,6 +847,12 @@ pub struct LiveTree {
 
 /// Registry lock whose mutable guards reconcile memory watches after unlocking.
 /// Generation invalidation happens under the registry lock; retirement never does.
+///
+/// A guard reconciles only when the registry's structure moved while it was
+/// held (a run registered or removed), when asked to, or when a previous
+/// registration attempt failed and is owed a retry. Turn bookkeeping and
+/// activity stamps take the guard mutably many times a second per agent and
+/// change nothing a watch follows.
 #[derive(Default)]
 pub struct ProcessRegistry {
     inner: Mutex<RunRegistry>,
@@ -849,7 +862,23 @@ pub struct ProcessRegistry {
 pub struct ProcessRegistryGuard<'a> {
     owner: &'a ProcessRegistry,
     inner: Option<std::sync::MutexGuard<'a, RunRegistry>>,
-    dirty: bool,
+    structure_at_lock: u64,
+    mutated: bool,
+    reconcile_requested: bool,
+}
+impl ProcessRegistryGuard<'_> {
+    /// Reconcile memory watches when this guard is released even if no run
+    /// was registered or removed under it.
+    pub fn reconcile_memory_on_release(&mut self) {
+        self.reconcile_requested = true;
+    }
+
+    fn owes_reconcile(&self) -> bool {
+        let registry = self.inner.as_ref().unwrap();
+        self.reconcile_requested
+            || registry.structure != self.structure_at_lock
+            || (self.mutated && self.owner.memory.retry_owed.load(Ordering::Acquire))
+    }
 }
 impl std::ops::Deref for ProcessRegistryGuard<'_> {
     type Target = RunRegistry;
@@ -859,13 +888,13 @@ impl std::ops::Deref for ProcessRegistryGuard<'_> {
 }
 impl std::ops::DerefMut for ProcessRegistryGuard<'_> {
     fn deref_mut(&mut self) -> &mut RunRegistry {
-        self.dirty = true;
+        self.mutated = true;
         self.inner.as_mut().unwrap()
     }
 }
 impl Drop for ProcessRegistryGuard<'_> {
     fn drop(&mut self) {
-        if !self.dirty || std::thread::panicking() {
+        if std::thread::panicking() || !self.owes_reconcile() {
             return;
         }
         let registry = self.inner.as_ref().unwrap();
@@ -881,15 +910,17 @@ impl Drop for ProcessRegistryGuard<'_> {
             .collect();
         let revision = self.owner.revision.fetch_add(1, Ordering::SeqCst) + 1;
         {
-            let mut index = self.owner.memory.index.lock().unwrap();
+            let mut guard = self.owner.memory.index.lock().unwrap();
+            let index = &mut *guard;
             index.desired = trees
                 .iter()
                 .map(|tree| (tree.run_id.clone(), (tree.leader.clone(), tree.generation)))
                 .collect();
+            let desired = &index.desired;
             index.registered.retain(|id, (anchor, generation, _)| {
-                trees.iter().any(|tree| {
-                    tree.run_id == *id && tree.leader == *anchor && tree.generation == *generation
-                })
+                desired
+                    .get(id)
+                    .is_some_and(|(leader, wanted)| leader == anchor && wanted == generation)
             });
         }
         drop(self.inner.take());
@@ -905,16 +936,20 @@ impl ProcessRegistry {
     }
     pub fn lock(&self) -> std::sync::LockResult<ProcessRegistryGuard<'_>> {
         match self.inner.lock() {
-            Ok(inner) => Ok(ProcessRegistryGuard {
-                owner: self,
-                inner: Some(inner),
-                dirty: false,
-            }),
-            Err(error) => Err(std::sync::PoisonError::new(ProcessRegistryGuard {
-                owner: self,
-                inner: Some(error.into_inner()),
-                dirty: false,
-            })),
+            Ok(inner) => Ok(self.guard(inner)),
+            Err(error) => Err(std::sync::PoisonError::new(self.guard(error.into_inner()))),
+        }
+    }
+    fn guard<'a>(
+        &'a self,
+        inner: std::sync::MutexGuard<'a, RunRegistry>,
+    ) -> ProcessRegistryGuard<'a> {
+        ProcessRegistryGuard {
+            owner: self,
+            structure_at_lock: inner.structure,
+            inner: Some(inner),
+            mutated: false,
+            reconcile_requested: false,
         }
     }
 }
@@ -938,6 +973,9 @@ struct RunnerMemoryBindings {
     evidence: Mutex<
         HashMap<cairn_procmem::WatchId, cairn_common::executor_protocol::MemoryDiagnosticReading>,
     >,
+    /// The last reconciliation could not start a watch it wanted. The next
+    /// mutable registry guard retries, as every mutable guard once did.
+    retry_owed: std::sync::atomic::AtomicBool,
 }
 #[derive(Default)]
 struct RunnerMemoryLifecycle {
@@ -962,11 +1000,17 @@ impl RunnerMemoryBindings {
         }
         lifecycle.revision = revision;
         let empty = trees.is_empty();
-        lifecycle.watches.retain(|id, (anchor, generation, _)| {
-            trees.iter().any(|tree| {
-                tree.run_id == *id && tree.leader == *anchor && tree.generation == *generation
-            })
-        });
+        {
+            let wanted: HashMap<&str, (&ProcessAnchor, u64)> = trees
+                .iter()
+                .map(|tree| (tree.run_id.as_str(), (&tree.leader, tree.generation)))
+                .collect();
+            lifecycle.watches.retain(|id, (anchor, generation, _)| {
+                wanted
+                    .get(id.as_str())
+                    .is_some_and(|(leader, wanted)| *leader == anchor && wanted == generation)
+            });
+        }
         let mut failed = false;
         for tree in trees {
             if lifecycle.watches.contains_key(&tree.run_id) {
@@ -1016,6 +1060,7 @@ impl RunnerMemoryBindings {
                 observer.registration_failed();
             }
         }
+        self.retry_owed.store(failed, Ordering::Release);
         drop(lifecycle);
     }
 }
@@ -1060,9 +1105,8 @@ impl AgentProcessState {
         if memory.sampler.set(sampler).is_err() {
             return;
         }
-        // DerefMut marks this guard for reconciliation, after releasing it.
         if let Ok(mut registry) = self.processes.lock() {
-            let _ = &mut *registry;
+            registry.reconcile_memory_on_release();
         }
     }
 
@@ -1070,7 +1114,8 @@ impl AgentProcessState {
     /// This lock is independent of the watch lifecycle/retirement lock.
     pub fn cache_memory_tick(&self, batch: &cairn_procmem::TickBatch<'_>) {
         let mut evidence = self.processes.memory.evidence.lock().unwrap();
-        evidence.retain(|id, _| batch.watches.iter().any(|w| w.id == *id));
+        let live: HashSet<cairn_procmem::WatchId> = batch.watches.iter().map(|w| w.id).collect();
+        evidence.retain(|id, _| live.contains(id));
         for watch in batch.watches {
             if let cairn_procmem::SamplingStatus::Measured(reading) = &watch.status {
                 evidence.insert(
@@ -2279,6 +2324,44 @@ mod tests {
             owner: "runner-1".into(),
             generation,
         }
+    }
+
+    /// Turn bookkeeping and activity stamps take the registry mutably far more
+    /// often than runs come and go; only the latter moves what memory watches
+    /// follow, so only the latter reconciles them.
+    #[test]
+    fn only_registration_and_removal_reconcile_memory_watches() {
+        let state = AgentProcessState::default();
+        let revision = || state.processes.revision.load(Ordering::SeqCst);
+        state
+            .register_process(
+                "run-1".into(),
+                RunHandle::test_handle(Some("session-1"), Some("job-1")),
+            )
+            .unwrap();
+        let registered = revision();
+        assert_eq!(registered, 1);
+
+        state
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut("run-1")
+            .unwrap()
+            .touch();
+        assert!(state.begin_turn("run-1", "turn-1"));
+        assert!(state.end_turn("run-1"));
+        assert_eq!(revision(), registered, "no run came or went");
+
+        state
+            .processes
+            .lock()
+            .unwrap()
+            .reconcile_memory_on_release();
+        assert_eq!(revision(), registered + 1, "an explicit request reconciles");
+
+        assert!(state.stop_and_remove("run-1"));
+        assert_eq!(revision(), registered + 2);
     }
 
     /// A workflow runtime holds no agent handle; its bound lease is what

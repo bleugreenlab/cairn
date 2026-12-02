@@ -102,6 +102,10 @@ pub struct AppendResult {
 /// are buffered and flushed to the DB on a cadence ([`FLUSH_INTERVAL`]); IPC
 /// deltas carry only newly-produced scalars on a separate, faster cadence
 /// ([`EMIT_INTERVAL`]).
+///
+/// The emit markers are byte offsets into the append-only strings, each the
+/// string's length at the last emit, so they always sit on a scalar boundary
+/// and taking a delta costs the delta, not a rescan of everything streamed.
 #[derive(Debug)]
 pub struct StreamAccumulator {
     content: String,
@@ -111,8 +115,8 @@ pub struct StreamAccumulator {
     pending: Vec<StreamChunkInput>,
     last_flush: Instant,
     last_emit: Instant,
-    emitted_content_len: i32,
-    emitted_thinking_len: i32,
+    emitted_content_bytes: usize,
+    emitted_thinking_bytes: usize,
 }
 
 impl Default for StreamAccumulator {
@@ -132,8 +136,8 @@ impl StreamAccumulator {
             pending: Vec::new(),
             last_flush: now,
             last_emit: now,
-            emitted_content_len: 0,
-            emitted_thinking_len: 0,
+            emitted_content_bytes: 0,
+            emitted_thinking_bytes: 0,
         }
     }
 
@@ -181,7 +185,8 @@ impl StreamAccumulator {
 
     /// Whether any produced scalars have not yet been emitted over IPC.
     pub fn has_unemitted(&self) -> bool {
-        self.emitted_content_len < self.content_len || self.emitted_thinking_len < self.thinking_len
+        self.emitted_content_bytes < self.content.len()
+            || self.emitted_thinking_bytes < self.thinking.len()
     }
 
     /// Whether the emit cadence has elapsed and there is un-emitted content.
@@ -194,15 +199,8 @@ impl StreamAccumulator {
     /// [`StreamAccumulator::should_emit`]) and forced at boundaries (finalize,
     /// thinking-token system events) where the interval is ignored.
     pub fn take_emit_delta(&mut self) -> EmitDelta {
-        let content_delta = scalar_tail(&self.content, self.emitted_content_len, self.content_len);
-        if content_delta.is_some() {
-            self.emitted_content_len = self.content_len;
-        }
-        let thinking_delta =
-            scalar_tail(&self.thinking, self.emitted_thinking_len, self.thinking_len);
-        if thinking_delta.is_some() {
-            self.emitted_thinking_len = self.thinking_len;
-        }
+        let content_delta = take_tail(&self.content, &mut self.emitted_content_bytes);
+        let thinking_delta = take_tail(&self.thinking, &mut self.emitted_thinking_bytes);
         self.last_emit = Instant::now();
         EmitDelta {
             content_delta,
@@ -255,19 +253,17 @@ fn scrub_delta(text: &str) -> String {
     scrubbed
 }
 
-/// Return the scalar tail of `s` after `emitted` scalar values, or `None` if no
-/// new scalars are present. Slices on a `char_indices` boundary so multibyte
-/// scalars (accents, emoji) are never split.
-fn scalar_tail(s: &str, emitted: i32, total: i32) -> Option<String> {
-    if emitted >= total {
+/// Return what `s` gained since the `emitted` byte offset, or `None` if
+/// nothing, and advance the offset to the end. The offset is only ever a
+/// previous length of the append-only `s`, so the slice starts on a scalar
+/// boundary and multibyte scalars (accents, emoji) are never split.
+fn take_tail(s: &str, emitted: &mut usize) -> Option<String> {
+    if *emitted >= s.len() {
         return None;
     }
-    let byte_idx = s
-        .char_indices()
-        .nth(emitted as usize)
-        .map(|(idx, _)| idx)
-        .unwrap_or(s.len());
-    Some(s[byte_idx..].to_string())
+    let tail = s[*emitted..].to_string();
+    *emitted = s.len();
+    Some(tail)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -324,5 +320,43 @@ impl ActiveMessageStream {
         }
         .observed()
         .to_event_json()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_deltas_slice_multibyte_scalars_on_their_boundaries() {
+        let mut acc = StreamAccumulator::new();
+        assert!(!acc.has_unemitted());
+
+        acc.push_content("héllo ");
+        acc.push_thinking("ß");
+        let first = acc.take_emit_delta();
+        assert_eq!(first.content_delta.as_deref(), Some("héllo "));
+        assert_eq!(first.content_len, 6);
+        assert_eq!(first.thinking_delta.as_deref(), Some("ß"));
+        assert_eq!(first.thinking_len, 1);
+        assert!(!acc.has_unemitted());
+
+        acc.push_content("😀 wörld");
+        assert!(acc.has_unemitted());
+        let second = acc.take_emit_delta();
+        assert_eq!(second.content_delta.as_deref(), Some("😀 wörld"));
+        assert_eq!(second.content_len, 13);
+        assert_eq!(second.thinking_delta, None, "thinking gained nothing");
+        assert_eq!(second.thinking_len, 1);
+
+        acc.push_thinking("→ 思考");
+        let third = acc.take_emit_delta();
+        assert_eq!(third.content_delta, None);
+        assert_eq!(third.thinking_delta.as_deref(), Some("→ 思考"));
+        assert_eq!(third.thinking_len, 5);
+
+        let idle = acc.take_emit_delta();
+        assert_eq!((idle.content_delta, idle.thinking_delta), (None, None));
+        assert_eq!(idle.content_len, 13, "lengths stay absolute");
     }
 }

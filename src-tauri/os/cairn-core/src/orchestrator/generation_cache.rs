@@ -564,12 +564,30 @@ pub(crate) struct GenerationCacheCounters {
     pub invalidated_during_compute: u64,
 }
 
+/// How long a [`GenerationCache`] key may go unread before a sweep may drop
+/// it. Keys are jobs and pull requests, so without this the maps grow with
+/// every job the process has served since boot.
+const IDLE_EVICTION: Duration = Duration::from_secs(10 * 60);
+
+/// The shortest interval between two eviction sweeps of one
+/// [`GenerationCache`], so a sweep's walk over every key is paid at most once
+/// a minute rather than per read.
+const EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
 struct GenerationCacheState<V> {
     generations: HashMap<String, u64>,
     cells: HashMap<(String, u64), Arc<Cell<V>>>,
     /// Invalidations per key since that key was last computed, reported on the
     /// `computed` line so cause and effect stay together.
     invalidations_since_compute: HashMap<String, u64>,
+    /// When each key was last read, for idle eviction.
+    last_read: HashMap<String, Instant>,
+    /// The last generation handed out, to any key. Generations are unique
+    /// across the cache, so a key evicted and created again can never present
+    /// a generation that a reader still in flight from before the eviction
+    /// would mistake for its own.
+    next_generation: u64,
+    last_sweep: Option<Instant>,
     activity: ActivityTally,
 }
 
@@ -579,6 +597,9 @@ impl<V> Default for GenerationCacheState<V> {
             generations: HashMap::new(),
             cells: HashMap::new(),
             invalidations_since_compute: HashMap::new(),
+            last_read: HashMap::new(),
+            next_generation: 0,
+            last_sweep: None,
             activity: ActivityTally::default(),
         }
     }
@@ -587,6 +608,74 @@ impl<V> Default for GenerationCacheState<V> {
 impl<V> GenerationCacheState<V> {
     fn current_generation(&self, key: &str) -> u64 {
         self.generations.get(key).copied().unwrap_or_default()
+    }
+
+    fn fresh_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
+    /// The key's generation, giving it a fresh one if it has none.
+    fn generation_or_insert(&mut self, key: &str) -> u64 {
+        if let Some(generation) = self.generations.get(key) {
+            return *generation;
+        }
+        let generation = self.fresh_generation();
+        self.generations.insert(key.to_string(), generation);
+        generation
+    }
+
+    fn note_read(&mut self, key: &str, now: Instant) {
+        match self.last_read.get_mut(key) {
+            Some(at) => *at = now,
+            None => {
+                self.last_read.insert(key.to_string(), now);
+            }
+        }
+    }
+
+    /// Drop every key unread for [`IDLE_EVICTION`] whose cells no reader
+    /// holds, at most once per [`EVICTION_SWEEP_INTERVAL`].
+    ///
+    /// A reader holds its cell from before its computation starts until after
+    /// it has checked the generation, so an unheld key has no flight to
+    /// disturb. Dropping it costs the next reader a computation and changes
+    /// nothing else: a missing key reads as no published value, which is what
+    /// any freshness rule already handles.
+    fn sweep(&mut self, now: Instant) {
+        if self
+            .last_sweep
+            .is_some_and(|at| now.saturating_duration_since(at) < EVICTION_SWEEP_INTERVAL)
+        {
+            return;
+        }
+        self.last_sweep = Some(now);
+        let held: HashSet<&str> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| Arc::strong_count(cell) > 1)
+            .map(|((key, _), _)| key.as_str())
+            .collect();
+        let cold: Vec<String> = self
+            .generations
+            .keys()
+            .filter(|key| !held.contains(key.as_str()))
+            .filter(|key| {
+                self.last_read
+                    .get(*key)
+                    .is_none_or(|at| now.saturating_duration_since(*at) >= IDLE_EVICTION)
+            })
+            .cloned()
+            .collect();
+        if cold.is_empty() {
+            return;
+        }
+        let cold: HashSet<String> = cold.into_iter().collect();
+        self.generations.retain(|key, _| !cold.contains(key));
+        self.cells.retain(|(key, _), _| !cold.contains(key));
+        self.invalidations_since_compute
+            .retain(|key, _| !cold.contains(key));
+        self.last_read.retain(|key, _| !cold.contains(key));
     }
 
     /// What the flight at `generation` settled to, or `None` while it is still
@@ -658,9 +747,8 @@ impl<V: Clone> GenerationCache<V> {
         key: &str,
         reason: &'static str,
     ) -> u64 {
-        let generation = state.generations.entry(key.to_string()).or_default();
-        *generation = generation.wrapping_add(1);
-        let generation = *generation;
+        let generation = state.fresh_generation();
+        state.generations.insert(key.to_string(), generation);
         state.cells.retain(|(cached_key, _), _| cached_key != key);
         *state
             .invalidations_since_compute
@@ -694,7 +782,17 @@ impl<V: Clone> GenerationCache<V> {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
-        Self::advance_locked(&mut state, self.label, key, reason)
+        let generation = Self::advance_locked(&mut state, self.label, key, reason);
+        state.sweep(Instant::now());
+        generation
+    }
+
+    /// Run an eviction sweep as of `now`, regardless of when the last one ran.
+    #[cfg(test)]
+    fn sweep_at(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        state.last_sweep = None;
+        state.sweep(now);
     }
 
     /// Advance the generation only when the value published at the current
@@ -814,7 +912,10 @@ impl<V: Clone> GenerationCache<V> {
         loop {
             let (generation, cell, state_kind, invalidations) = {
                 let mut state = self.state.lock().ok()?;
-                let mut generation = *state.generations.entry(key.to_string()).or_default();
+                let now = Instant::now();
+                state.sweep(now);
+                state.note_read(key, now);
+                let mut generation = state.generation_or_insert(key);
                 if let Freshness::Within(max_age) = freshness {
                     let published = state.settled(key, generation).is_some();
                     let expired = state
@@ -897,8 +998,14 @@ impl<V: Clone> GenerationCache<V> {
                 );
             }
 
-            let current = self.generation(key);
-            if current == generation {
+            // A key evicted since this read began has no generation, which is
+            // never this one, so the read retries rather than trusting it.
+            let current = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|state| state.generations.get(key).copied());
+            if current == Some(generation) {
                 if value.is_none() {
                     // A failed computation is not a fact about the projection.
                     // Drop the cell so the next reader retries instead of
@@ -912,7 +1019,7 @@ impl<V: Clone> GenerationCache<V> {
             self.invalidated_during_compute
                 .fetch_add(1, Ordering::Relaxed);
             log::debug!(
-                "{} cache retry key={key} generation={generation} current_generation={current} reason=invalidated-during-compute",
+                "{} cache retry key={key} generation={generation} current_generation={current:?} reason=invalidated-during-compute",
                 self.label
             );
         }
@@ -949,6 +1056,15 @@ where
 /// back. That reader is served what is published and starts the rebuild, whose
 /// own announcement brings the fresh answer.
 const READ_HORIZON: Duration = Duration::from_secs(60);
+
+/// How long after its last read a [`CadencedCache`] key may be forgotten.
+///
+/// Keys are jobs, so without this a cache keeps a slot for every job seen
+/// since boot and every invalidation of a whole-cache input walks them all.
+/// Only a slot with nothing left to say is forgotten (see
+/// [`Slot::forgettable`]); far past [`READ_HORIZON`] so that a reader answering
+/// an idle announcement is still served the published value.
+const EVICTION_HORIZON: Duration = Duration::from_secs(10 * 60);
 
 struct Published<V> {
     value: V,
@@ -1014,6 +1130,24 @@ impl<V> Slot<V> {
 
     fn owes_rebuild(&self, now: tokio::time::Instant) -> bool {
         self.dirty() && (self.urgent || !self.waiters.is_empty() || self.hot(now))
+    }
+
+    /// Whether dropping this slot changes nothing but the next read's cost.
+    ///
+    /// No driver or waiter may hold it, and nobody may have read it within
+    /// [`EVICTION_HORIZON`]. It must also owe no announcement: a slot that has
+    /// published is kept until its stale announcement has gone out, because
+    /// a forgotten slot is never announced again and a mounted reader would
+    /// keep its stale answer. Once announced, further invalidations announce
+    /// nothing anyway.
+    fn forgettable(&self, now: tokio::time::Instant) -> bool {
+        !self.driving
+            && !self.urgent
+            && self.waiters.is_empty()
+            && self
+                .last_read
+                .is_none_or(|read| now.duration_since(read) >= EVICTION_HORIZON)
+            && (self.published.is_none() || self.idle_announced)
     }
 }
 
@@ -1239,14 +1373,35 @@ where
         table: Option<&'static str>,
         predicate: impl Fn(&str) -> bool,
     ) {
-        let keys: Vec<String> = self
-            .slots
-            .lock()
-            .map(|slots| slots.keys().filter(|key| predicate(key)).cloned().collect())
-            .unwrap_or_default();
-        for key in keys {
-            self.advance(&key, reason, table, false);
+        // One lock for the whole walk, which also forgets the slots that have
+        // nothing left to say: this runs on every committed write to a
+        // whole-cache input, and is the walk that grew with every key.
+        let advanced: Vec<(String, bool)> = {
+            let Ok(mut slots) = self.slots.lock() else {
+                return;
+            };
+            let now = tokio::time::Instant::now();
+            slots.retain(|_, slot| !slot.forgettable(now));
+            let keys: Vec<String> = slots.keys().filter(|key| predicate(key)).cloned().collect();
+            keys.into_iter()
+                .map(|key| {
+                    let announce_idle = self.advance_locked(&mut slots, &key, false);
+                    (key, announce_idle)
+                })
+                .collect()
+        };
+        for (key, announce_idle) in &advanced {
+            self.note(Activity::Invalidated { key, reason, table });
+            if *announce_idle {
+                (self.announce)(key);
+            }
         }
+    }
+
+    /// How many keys this cache holds a slot for.
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.lock().unwrap().len()
     }
 
     /// Invalidate one key once `delay` has passed, on the bound runtime.
@@ -1275,29 +1430,40 @@ where
             let Ok(mut slots) = self.slots.lock() else {
                 return;
             };
-            let slot = slots.entry(key.to_string()).or_default();
-            slot.generation += 1;
-            slot.invalidations += 1;
-            if urgent && slot.published.is_some() {
-                slot.urgent = true;
-                slot.wake.notify_one();
-            }
-            if slot.owes_rebuild(tokio::time::Instant::now()) {
-                self.drive_locked(key, slot);
-                false
-            } else if slot.published.is_some() && !slot.idle_announced {
-                // Nobody is reading this key, so it is not rebuilt. Saying once
-                // that it went stale is what lets a reader that is still
-                // mounted, but has had no reason to ask lately, come back.
-                slot.idle_announced = true;
-                true
-            } else {
-                false
-            }
+            self.advance_locked(&mut slots, key, urgent)
         };
         self.note(Activity::Invalidated { key, reason, table });
         if announce_idle {
             (self.announce)(key);
+        }
+    }
+
+    /// Advance one key under the held slot map. Returns whether the caller
+    /// owes the key's idle announcement, which it makes after unlocking.
+    fn advance_locked(
+        &self,
+        slots: &mut HashMap<String, Slot<V>>,
+        key: &str,
+        urgent: bool,
+    ) -> bool {
+        let slot = slots.entry(key.to_string()).or_default();
+        slot.generation += 1;
+        slot.invalidations += 1;
+        if urgent && slot.published.is_some() {
+            slot.urgent = true;
+            slot.wake.notify_one();
+        }
+        if slot.owes_rebuild(tokio::time::Instant::now()) {
+            self.drive_locked(key, slot);
+            false
+        } else if slot.published.is_some() && !slot.idle_announced {
+            // Nobody is reading this key, so it is not rebuilt. Saying once
+            // that it went stale is what lets a reader that is still
+            // mounted, but has had no reason to ask lately, come back.
+            slot.idle_announced = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1916,6 +2082,50 @@ mod tests {
         assert_eq!(cache.generation("k"), warm_generation + 1);
     }
 
+    /// A key nobody has read for the idle horizon is dropped, unless a reader
+    /// still holds one of its cells; one read again later computes afresh
+    /// under a generation it never had before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_keys_are_evicted_unless_a_reader_holds_them() {
+        let cache: GenerationCache<u64> = GenerationCache::new("test");
+        let computations = AtomicUsize::new(0);
+        let compute = || async {
+            computations.fetch_add(1, Ordering::SeqCst);
+            Some(1u64)
+        };
+        cache.get_or_compute("cold", compute).await;
+        cache.get_or_compute("held", compute).await;
+        let held_generation = cache.generation("held");
+        let held_cell = cache
+            .state
+            .lock()
+            .unwrap()
+            .cells
+            .get(&("held".to_string(), held_generation))
+            .cloned()
+            .unwrap();
+
+        cache.sweep_at(Instant::now());
+        assert_ne!(cache.generation("cold"), 0, "recently read keys stay");
+
+        let later = Instant::now() + IDLE_EVICTION + Duration::from_secs(1);
+        cache.sweep_at(later);
+        assert_eq!(cache.generation("cold"), 0, "the idle key is gone");
+        assert_eq!(
+            cache.generation("held"),
+            held_generation,
+            "a held key stays"
+        );
+
+        drop(held_cell);
+        cache.sweep_at(later);
+        assert_eq!(cache.generation("held"), 0);
+
+        assert_eq!(cache.get_or_compute("held", compute).await, Some(1));
+        assert_ne!(cache.generation("held"), held_generation);
+        assert_eq!(computations.load(Ordering::SeqCst), 3);
+    }
+
     /// A value that is still fresh is not disturbed by a reader checking.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fresh_value_is_not_invalidated_by_the_freshness_check() {
@@ -2078,6 +2288,44 @@ mod tests {
             c.cache.generation("k"),
             500,
             "every invalidation still counted"
+        );
+    }
+
+    /// A slot unread past the eviction horizon is kept until its stale
+    /// announcement has gone out, then forgotten by the next whole-cache walk;
+    /// a slot read recently is kept regardless.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_slots_are_forgotten_only_after_their_announcement() {
+        let c = cadenced(Duration::from_secs(1));
+        c.cache.get("quiet").await.unwrap();
+        c.cache.settle("quiet").await;
+        tokio::time::sleep(EVICTION_HORIZON + Duration::from_secs(1)).await;
+        c.cache.get("recent").await.unwrap();
+        c.cache.settle("recent").await;
+        let announced = c.announced.lock().unwrap().len();
+
+        c.cache.invalidate_matching("test", |_| true);
+        assert_eq!(
+            c.cache.slot_count(),
+            2,
+            "the quiet slot is owed its announcement"
+        );
+        assert_eq!(
+            c.announced.lock().unwrap()[announced..],
+            ["test:quiet".to_string()]
+        );
+
+        c.cache.invalidate_matching("test", |_| true);
+        assert_eq!(c.cache.slot_count(), 1, "announced and unread: forgotten");
+        assert_eq!(c.cache.generation("quiet"), 0);
+        c.cache.settle("recent").await;
+        assert_eq!(c.cache.published("recent"), Some(1), "the read slot stays");
+
+        c.value.store(2, Ordering::SeqCst);
+        assert_eq!(
+            c.cache.get("quiet").await,
+            Ok(2),
+            "a returning reader waits on a fresh build"
         );
     }
 

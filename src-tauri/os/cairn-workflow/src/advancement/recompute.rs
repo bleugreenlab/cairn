@@ -359,41 +359,44 @@ impl TurnFacts {
 const UNSERVED_LAUNCH: &str =
     "(state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')";
 
+/// One row of a job's turn facts: the latest work turn's state (0), end reason
+/// (4) and end time (6); the absolute latest turn's state (1) and end reason
+/// (5); the latest authoritative outcome (2); and whether a provider hold owns
+/// the job's current turn (3). Each turn is read once, by one index seek,
+/// however many of its columns the facts use.
+fn turn_facts_sql() -> String {
+    format!(
+        "SELECT w.state, l.state, o.state,
+           EXISTS (
+             SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
+             WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
+           ),
+           w.end_reason, l.end_reason, w.ended
+         FROM (SELECT 1) AS anchor
+         LEFT JOIN (
+           SELECT state, end_reason, COALESCE(ended_at, updated_at) AS ended FROM turns
+           WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+           ORDER BY created_at DESC, sequence DESC LIMIT 1
+         ) AS w ON 1 = 1
+         LEFT JOIN (
+           SELECT state, end_reason FROM turns
+           WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
+           ORDER BY created_at DESC, sequence DESC LIMIT 1
+         ) AS l ON 1 = 1
+         LEFT JOIN (
+           SELECT state FROM turns
+           WHERE job_id = ?1 AND start_reason != 'memory_review'
+             AND state IN ('complete', 'failed')
+           ORDER BY created_at DESC, sequence DESC LIMIT 1
+         ) AS o ON 1 = 1"
+    )
+}
+
 pub async fn turn_facts(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<TurnFacts> {
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT
-               (SELECT state FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               (SELECT state FROM turns
-                WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               (SELECT state FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review'
-                  AND state IN ('complete', 'failed')
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               EXISTS (
-                 SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
-                 WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
-               ),
-               (SELECT end_reason FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               (SELECT end_reason FROM turns
-                WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               (SELECT COALESCE(ended_at, updated_at) FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1)"
-            ),
-            (job_id,),
-        )
-        .await?;
+    let mut rows = conn.query(&turn_facts_sql(), (job_id,)).await?;
     let Some(row) = rows.next().await? else {
         return Ok(TurnFacts::default());
     };
@@ -3098,6 +3101,312 @@ mod turnless_settlement_tests {
                     Ok(())
                 })
             }).await.unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod turn_facts_tests {
+    use super::*;
+
+    /// The seven-subquery form `turn_facts` replaced, kept to prove the
+    /// collapsed query answers identically.
+    fn seven_subquery_sql() -> String {
+        format!(
+            "SELECT
+               (SELECT state FROM turns
+                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+                ORDER BY created_at DESC, sequence DESC LIMIT 1),
+               (SELECT state FROM turns
+                WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
+                ORDER BY created_at DESC, sequence DESC LIMIT 1),
+               (SELECT state FROM turns
+                WHERE job_id = ?1 AND start_reason != 'memory_review'
+                  AND state IN ('complete', 'failed')
+                ORDER BY created_at DESC, sequence DESC LIMIT 1),
+               EXISTS (
+                 SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
+                 WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
+               ),
+               (SELECT end_reason FROM turns
+                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+                ORDER BY created_at DESC, sequence DESC LIMIT 1),
+               (SELECT end_reason FROM turns
+                WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
+                ORDER BY created_at DESC, sequence DESC LIMIT 1),
+               (SELECT COALESCE(ended_at, updated_at) FROM turns
+                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+                ORDER BY created_at DESC, sequence DESC LIMIT 1)"
+        )
+    }
+
+    type FactsRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
+
+    async fn facts_row(
+        conn: &cairn_db::storage::TrackedConnection,
+        sql: &str,
+        job_id: &str,
+    ) -> DbResult<Option<FactsRow>> {
+        let mut rows = conn.query(sql, (job_id,)).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            row.opt_text(0)?,
+            row.opt_text(1)?,
+            row.opt_text(2)?,
+            row.i64(3)?,
+            row.opt_text(4)?,
+            row.opt_text(5)?,
+            row.opt_i64(6)?,
+        )))
+    }
+
+    #[tokio::test]
+    async fn collapsed_turn_facts_query_matches_the_seven_subquery_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("facts.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/tmp/p',1,1);
+             INSERT INTO executions(id,recipe_id,project_id,status,started_at,seq,snapshot)
+               VALUES('e','r','p','running',1,1,'{}');",
+        )
+        .await
+        .unwrap();
+
+        // (job, current turn, turns as (suffix, state, start_reason, sequence,
+        // created_at, end_reason, ended_at, yield_reason)).
+        type Turn = (
+            &'static str,
+            &'static str,
+            &'static str,
+            i64,
+            i64,
+            Option<&'static str>,
+            Option<i64>,
+            Option<&'static str>,
+        );
+        let cases: Vec<(&str, Option<&str>, Vec<Turn>)> = vec![
+            ("no-turns", None, vec![]),
+            (
+                "single-complete",
+                None,
+                vec![(
+                    "a",
+                    "complete",
+                    "initial",
+                    1,
+                    10,
+                    Some("completed"),
+                    Some(20),
+                    None,
+                )],
+            ),
+            (
+                "review-trails-work",
+                None,
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        1,
+                        10,
+                        Some("completed"),
+                        Some(20),
+                        None,
+                    ),
+                    ("b", "running", "memory_review", 2, 30, None, None, None),
+                ],
+            ),
+            (
+                "review-only",
+                None,
+                vec![(
+                    "a",
+                    "complete",
+                    "memory_review",
+                    1,
+                    10,
+                    None,
+                    Some(11),
+                    None,
+                )],
+            ),
+            (
+                "refused-launch-after-work",
+                None,
+                vec![
+                    ("a", "failed", "initial", 1, 10, Some("error"), None, None),
+                    (
+                        "b",
+                        "cancelled",
+                        "resume",
+                        2,
+                        40,
+                        Some("launch_refused"),
+                        Some(41),
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "created-at-tie-broken-by-sequence",
+                None,
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        1,
+                        10,
+                        Some("completed"),
+                        Some(12),
+                        None,
+                    ),
+                    (
+                        "b",
+                        "interrupted",
+                        "resume",
+                        2,
+                        10,
+                        Some("user_stop"),
+                        None,
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "outcome-older-than-latest",
+                None,
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        1,
+                        10,
+                        Some("completed"),
+                        Some(15),
+                        None,
+                    ),
+                    (
+                        "b",
+                        "cancelled",
+                        "resume",
+                        2,
+                        20,
+                        Some("user_stop"),
+                        Some(25),
+                        None,
+                    ),
+                    ("c", "pending", "resume", 3, 30, None, None, None),
+                ],
+            ),
+            (
+                "provider-hold",
+                Some("b"),
+                vec![
+                    (
+                        "a",
+                        "complete",
+                        "initial",
+                        1,
+                        10,
+                        Some("completed"),
+                        Some(15),
+                        None,
+                    ),
+                    (
+                        "b",
+                        "yielded",
+                        "resume",
+                        2,
+                        20,
+                        None,
+                        None,
+                        Some("provider_limit"),
+                    ),
+                    ("c", "running", "memory_review", 3, 30, None, None, None),
+                ],
+            ),
+            (
+                "yield-not-provider",
+                Some("a"),
+                vec![(
+                    "a",
+                    "yielded",
+                    "initial",
+                    1,
+                    10,
+                    None,
+                    None,
+                    Some("ask_user"),
+                )],
+            ),
+        ];
+        let collapsed = turn_facts_sql();
+        let seven = seven_subquery_sql();
+        for (job, current, turns) in cases {
+            let collapsed = collapsed.clone();
+            let seven = seven.clone();
+            db.write(move |conn| {
+                let turns = turns.clone();
+                let collapsed = collapsed.clone();
+                let seven = seven.clone();
+                Box::pin(async move {
+                    conn.execute(
+                        "INSERT INTO jobs(id,project_id,execution_id,status,created_at,updated_at)
+                         VALUES(?1,'p','e','running',1,1)",
+                        (job,),
+                    )
+                    .await?;
+                    for (suffix, state, reason, sequence, created_at, end_reason, ended_at, yield_reason) in turns {
+                        conn.execute(
+                            "INSERT INTO turns(id,job_id,state,start_reason,sequence,created_at,updated_at,
+                               session_id,end_reason,ended_at,yield_reason)
+                             VALUES(?1,?2,?3,?4,?5,?6,?6,?2,?7,?8,?9)",
+                            params![
+                                format!("{job}-{suffix}"),
+                                job,
+                                state,
+                                reason,
+                                sequence,
+                                created_at,
+                                end_reason,
+                                ended_at,
+                                yield_reason
+                            ],
+                        )
+                        .await?;
+                    }
+                    if let Some(current) = current {
+                        conn.execute(
+                            "UPDATE jobs SET current_turn_id=?2 WHERE id=?1",
+                            (job, format!("{job}-{current}")),
+                        )
+                        .await?;
+                    }
+                    let expected = facts_row(conn, &seven, job).await?;
+                    assert!(expected.is_some(), "{job}: the old form always yields a row");
+                    assert_eq!(facts_row(conn, &collapsed, job).await?, expected, "{job}");
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
         }
     }
 }
