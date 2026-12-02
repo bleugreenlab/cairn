@@ -229,7 +229,8 @@ fn pool_settings(
         .collect()
 }
 
-/// A deployment's need on each of its machines: its last settled load, else
+/// A deployment's phase-correct need on each machine: its attributed peak while
+/// loading, at least its ordinary need; once healthy its last settled load, else
 /// what its profile states, else what is predicted from what the profile runs,
 /// a share of memory taken of what each machine reports
 /// ([`inference_control::need_of`]). Refused when nothing predicts one.
@@ -238,12 +239,13 @@ fn need_of(
     id: &DeploymentId,
     history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
     readings: &BTreeMap<String, MachineReading>,
+    phase: Option<&Phase>,
 ) -> Result<Need, String> {
     let deployment = inventory
         .deployments
         .get(id)
         .ok_or_else(|| format!("there is no deployment {id}"))?;
-    inference_control::need_of(inventory, deployment, history.get(id), |machine| {
+    inference_control::need_of(inventory, deployment, history.get(id), phase, |machine| {
         readings.get(machine)?.total_bytes
     })
 }
@@ -494,7 +496,12 @@ async fn pass_locked(
         .state
         .residents
         .keys()
-        .map(|id| (id.clone(), need_of(&inventory, id, &history, &readings)))
+        .map(|id| {
+            (
+                id.clone(),
+                need_of(&inventory, id, &history, &readings, phases.get(id)),
+            )
+        })
         .collect();
     let footprints: BTreeMap<DeploymentId, BTreeMap<String, u64>> = needs
         .iter()

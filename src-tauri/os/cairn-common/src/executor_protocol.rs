@@ -27954,8 +27954,9 @@ pub struct MachineModelResident {
     pub deployment: String,
     /// The deployment's phase: reserving, starting, healthy or stopping.
     pub phase: String,
-    /// The model's footprint on this machine: its last settled load, else
-    /// what its profile states. `None` is unmeasured.
+    /// The model's phase-correct need on this machine: at least its last
+    /// attributed peak while loading; its settled footprint once healthy,
+    /// falling back to the profile's stated or predicted need. `None` is unmeasured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_bytes: Option<u64>,
     /// Whether the footprint is the memory batch work uses (unified memory).

@@ -250,6 +250,18 @@ pub struct VerificationRow {
 }
 
 impl VerificationRow {
+    /// The load this verification measured, while it remains in load history.
+    pub fn measured_load<'a>(
+        &self,
+        loads: Option<&'a Vec<super::inference_control::LoadRow>>,
+    ) -> Option<&'a super::inference_control::LoadRow> {
+        loads?.iter().find(|load| {
+            load.profile == self.profile
+                && load.finished_at >= self.started_at
+                && self.finished_at.is_some_and(|end| load.finished_at <= end)
+        })
+    }
+
     /// Its footprint, when that is evidence of `profile`'s need: on an Apple
     /// profile only one read from its engine
     /// ([`requires_attributed_footprint`]). Another is a legacy machine-wide

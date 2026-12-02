@@ -226,6 +226,8 @@ pub struct LoadRow {
     pub reason: Option<String>,
     /// What the deployment held per machine once the load had settled.
     pub footprint: Option<BTreeMap<String, u64>>,
+    /// The attributed engine's load peak, per machine.
+    pub peak: Option<BTreeMap<String, u64>>,
     /// What `footprint` was read from. `None` on a row recorded before the
     /// source was, which was always the GPU reading.
     pub footprint_source: Option<FootprintSource>,
@@ -271,6 +273,12 @@ pub fn requires_attributed_footprint(profile: &InferenceProfile) -> bool {
 }
 
 impl LoadRow {
+    pub fn peak_evidence(&self) -> Option<&BTreeMap<String, u64>> {
+        self.peak
+            .as_ref()
+            .filter(|_| self.footprint_source == Some(FootprintSource::EngineTree))
+    }
+
     /// Its footprint, when that is evidence of the need
     /// ([`requires_attributed_footprint`]).
     pub fn footprint_evidence(&self, attributed_only: bool) -> Option<&BTreeMap<String, u64>> {
@@ -330,7 +338,7 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
     let rows = db
         .query_all(
             "SELECT deployment_id, profile_id, requested_at, sent_at, finished_at, outcome, load_ms,
-                    reason, footprint_json, cold, footprint_source
+                    reason, footprint_json, cold, footprint_source, peak_json
                FROM inference_deployment_loads ORDER BY deployment_id, id DESC",
             (),
             |row| {
@@ -347,6 +355,7 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
                         footprint: row
                             .opt_text(8)?
                             .and_then(|json| serde_json::from_str(&json).ok()),
+                        peak: row.opt_text(11)?.and_then(|json| serde_json::from_str(&json).ok()),
                         cold: row.i64(9)? != 0,
                         footprint_source: row
                             .opt_text(10)?
@@ -409,7 +418,9 @@ impl Need {
     }
 }
 
-/// A deployment's need on each of its machines: its newest measured load when
+/// While loading or awaiting admission, the last attributed peak raises the ordinary
+/// need; once healthy, only the settled need remains. No peak is estimated.
+/// A deployment's ordinary need on each of its machines: its newest measured load when
 /// that covers every machine, else what its profile states, else what
 /// [`predict_need`] (`cairn_inference::fit`) predicts from what the profile
 /// runs (a share of a machine's memory is taken of `total_of` it, and the
@@ -418,6 +429,33 @@ impl Need {
 /// naming what is missing, when the profile gives nothing to predict from:
 /// the one placement may not weigh, so its start is refused, never sent blind.
 pub fn need_of(
+    inventory: &Inventory,
+    deployment: &Deployment,
+    loads: Option<&Vec<LoadRow>>,
+    phase: Option<&Phase>,
+    total_of: impl Fn(&str) -> Option<u64>,
+) -> Result<Need, String> {
+    let mut need = settled_need(inventory, deployment, loads, total_of)?;
+    if !matches!(phase, Some(Phase::Healthy { .. })) {
+        if let Some(peak) = loads.into_iter().flatten().find_map(LoadRow::peak_evidence) {
+            for machine in &deployment.machines {
+                if let Some(peak) = peak.get(machine.as_str()) {
+                    let bytes = need
+                        .per_machine
+                        .entry(machine.as_str().to_string())
+                        .or_default();
+                    if *peak > *bytes {
+                        *bytes = *peak;
+                        need.basis = NeedBasis::Measured;
+                    }
+                }
+            }
+        }
+    }
+    Ok(need)
+}
+
+fn settled_need(
     inventory: &Inventory,
     deployment: &Deployment,
     loads: Option<&Vec<LoadRow>>,
@@ -625,11 +663,12 @@ async fn record_footprint(
     finished_at: i64,
     footprint: &BTreeMap<String, u64>,
     source: FootprintSource,
+    peak: Option<&BTreeMap<String, u64>>,
     attributed_only: bool,
 ) -> Result<(), String> {
     let json = serde_json::to_string(footprint).expect("footprints serialize");
     db.execute(
-        "UPDATE inference_deployment_loads SET footprint_json = ?3, footprint_source = ?4
+        "UPDATE inference_deployment_loads SET footprint_json = ?3, footprint_source = ?4, peak_json = ?6
           WHERE deployment_id = ?1 AND finished_at = ?2 AND outcome = 'healthy'
             AND (footprint_json IS NULL
                  OR (?5 = 1 AND (footprint_source IS NULL OR footprint_source <> 'engine_tree')))",
@@ -638,7 +677,8 @@ async fn record_footprint(
             finished_at,
             json,
             source.as_str(),
-            i64::from(attributed_only)
+            i64::from(attributed_only),
+            peak.map(|peak| serde_json::to_string(peak).expect("peaks serialize"))
         ],
     )
     .await
@@ -1137,10 +1177,15 @@ fn allocations_of(
     deployment: &Deployment,
     readings: &BTreeMap<String, MachineReading>,
     history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
+    phase: Option<&Phase>,
 ) -> BTreeMap<MachineName, Allocation> {
-    let need = need_of(inventory, deployment, history.get(&deployment.id), |m| {
-        readings.get(m)?.total_bytes
-    })
+    let need = need_of(
+        inventory,
+        deployment,
+        history.get(&deployment.id),
+        phase,
+        |m| readings.get(m)?.total_bytes,
+    )
     .map(|need| need.per_machine)
     .unwrap_or_default();
     deployment
@@ -1186,6 +1231,24 @@ fn settled_footprint(
         footprint.insert(machine.as_str().to_string(), bytes);
     }
     Some((footprint, source))
+}
+
+/// A peak counts only when every machine attributes a complete reading to this engine.
+fn load_peak(
+    deployment: &Deployment,
+    readings: &BTreeMap<String, MachineReading>,
+) -> Option<BTreeMap<String, u64>> {
+    let name = cairn_inference::render::container_name(deployment.id.as_str(), 0);
+    deployment
+        .machines
+        .iter()
+        .map(|machine| {
+            let engines = readings.get(machine.as_str())?.engines.value()?;
+            let engine = engines.iter().find(|engine| engine.name == name)?;
+            engine.complete_bytes()?;
+            Some((machine.as_str().to_string(), engine.peak_bytes?))
+        })
+        .collect()
 }
 
 /// One pass over every deployment Cairn controls.
@@ -1253,7 +1316,13 @@ pub(crate) async fn tick(
                 // Probed while starting too: health answering is what makes
                 // it healthy, whether or not the start script has ended.
                 probe(heads, probes, deployment, &plan, &readings, now_ms);
-                let allocations = allocations_of(&inventory, deployment, &readings, &history);
+                let allocations = allocations_of(
+                    &inventory,
+                    deployment,
+                    &readings,
+                    &history,
+                    Some(&row.phase),
+                );
                 let lost = probes
                     .allocations
                     .entry(id.clone())
@@ -1296,8 +1365,18 @@ pub(crate) async fn tick(
                     if let Some((footprint, source)) =
                         settled_footprint(deployment, &readings, attributed_only)
                     {
-                        record_footprint(db, id, *since_ms, &footprint, source, attributed_only)
-                            .await?;
+                        let peak = load_peak(deployment, &readings)
+                            .filter(|_| source == FootprintSource::EngineTree);
+                        record_footprint(
+                            db,
+                            id,
+                            *since_ms,
+                            &footprint,
+                            source,
+                            peak.as_ref(),
+                            attributed_only,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -2060,6 +2139,7 @@ pub(crate) mod tests {
             load_ms: Some(1),
             reason: None,
             footprint: Some(BTreeMap::from([(STUDIO.to_string(), bytes)])),
+            peak: None,
             footprint_source: source,
             cold: false,
         }
@@ -2071,7 +2151,7 @@ pub(crate) mod tests {
         inventory.insert_profile(apple(QWEN));
         let on_studio = deployment(QWEN, &[STUDIO]);
         let need = |inventory: &Inventory, loads: Vec<LoadRow>| {
-            need_of(inventory, &on_studio, Some(&loads), |_| None).unwrap()
+            need_of(inventory, &on_studio, Some(&loads), None, |_| None).unwrap()
         };
         for legacy in [None, Some(FootprintSource::GpuReading)] {
             let need = need(&inventory, vec![settled(LEGACY, legacy)]);
@@ -2096,6 +2176,93 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn load_peak_is_reserved_until_healthy() {
+        use crate::fleet::models::room::{resident_misfit, resident_room};
+        use cairn_common::executor_protocol::MachineModelResident;
+        let mut inventory = Inventory::default();
+        inventory.insert_profile(apple(QWEN));
+        let deployment = deployment(QWEN, &[STUDIO]);
+        let settled_bytes = (15.8 * (1u64 << 30) as f64) as u64;
+        let peak_bytes = (23.8 * (1u64 << 30) as f64) as u64;
+        let mut load = settled(settled_bytes, Some(FootprintSource::EngineTree));
+        load.peak = Some(BTreeMap::from([(STUDIO.to_string(), peak_bytes)]));
+        let phases = [
+            Phase::Reserving {
+                since_ms: 0,
+                waiting_on: None,
+            },
+            Phase::Starting {
+                since_ms: 0,
+                requested_ms: 0,
+            },
+            Phase::Healthy {
+                since_ms: 1,
+                load_ms: Some(1),
+            },
+        ];
+        for phase in &phases {
+            let loads = vec![load.clone()];
+            let need =
+                need_of(&inventory, &deployment, Some(&loads), Some(phase), |_| None).unwrap();
+            let healthy = matches!(phase, Phase::Healthy { .. });
+            assert_eq!(
+                need.per_machine[STUDIO],
+                if healthy { settled_bytes } else { peak_bytes }
+            );
+            let resident = MachineModelResident {
+                model: QWEN.into(),
+                deployment: QWEN.into(),
+                phase: phase.label().into(),
+                held_bytes: Some(need.per_machine[STUDIO]),
+                unified: true,
+                pinned: false,
+                leased: false,
+                evictable_at_unix_ms: None,
+            };
+            let residents = [resident];
+            assert_eq!(
+                resident_room(&residents, Some(settled_bytes)).unmet_bytes,
+                if healthy {
+                    0
+                } else {
+                    peak_bytes - settled_bytes
+                }
+            );
+            assert_eq!(
+                resident_misfit(10 << 30, 4 << 30, &residents, Some(settled_bytes)).is_some(),
+                !healthy
+            );
+        }
+        for source in [None, Some(FootprintSource::GpuReading)] {
+            load.footprint_source = source;
+            let loads = vec![load.clone()];
+            let need = need_of(&inventory, &deployment, Some(&loads), None, |_| None).unwrap();
+            assert_eq!(need.per_machine[STUDIO], 34_000_000_000);
+            assert!(loads[0].peak_evidence().is_none());
+        }
+        load.footprint_source = Some(FootprintSource::EngineTree);
+        load.peak = None;
+        for phase in &phases {
+            let loads = vec![load.clone()];
+            assert_eq!(
+                need_of(&inventory, &deployment, Some(&loads), Some(phase), |_| None)
+                    .unwrap()
+                    .per_machine[STUDIO],
+                settled_bytes
+            );
+        }
+        // A low peak must not replace a larger settled footprint.
+        load.peak = Some(BTreeMap::from([(STUDIO.to_string(), 1)]));
+        let loads = vec![load];
+        assert_eq!(
+            need_of(&inventory, &deployment, Some(&loads), None, |_| None)
+                .unwrap()
+                .per_machine[STUDIO],
+            settled_bytes
+        );
+    }
+
+    #[test]
     fn an_apple_engine_is_lost_only_by_its_own_reading() {
         use cairn_common::executor_protocol::EngineMemoryState;
         let mut inventory = Inventory::default();
@@ -2114,7 +2281,9 @@ pub(crate) mod tests {
         };
         let mut watch = AllocationWatch::default();
         let mut observe = |readings: BTreeMap<String, MachineReading>| {
-            watch.observe(&allocations_of(&inventory, &on_studio, &readings, &history))
+            watch.observe(&allocations_of(
+                &inventory, &on_studio, &readings, &history, None,
+            ))
         };
         // Loaded past half its stated 34 GB: counted.
         assert_eq!(
@@ -2206,13 +2375,12 @@ pub(crate) mod tests {
         let inventory = load_inventory(&db).await.unwrap();
         let qwen = &inventory.deployments[&DeploymentId::from(QWEN)];
         let loads = load_history(&db).await.unwrap();
-        let need = need_of(&inventory, qwen, loads.get(&qwen.id), |_| None).unwrap();
+        let need = need_of(&inventory, qwen, loads.get(&qwen.id), None, |_| None).unwrap();
         assert_eq!(need.basis, NeedBasis::Stated);
 
-        heads.apple(
-            SP1,
-            vec![engine(QWEN, EngineMemoryState::Complete, Some(ENGINE))],
-        );
+        let mut measured_engine = engine(QWEN, EngineMemoryState::Complete, Some(ENGINE));
+        measured_engine.peak_bytes = Some(ENGINE + (8 << 30));
+        heads.apple(SP1, vec![measured_engine]);
         tick(&db, &heads, &mut probes, 6_000 + SETTLE_MS)
             .await
             .unwrap();
@@ -2221,9 +2389,22 @@ pub(crate) mod tests {
             (ENGINE, Some(FootprintSource::EngineTree))
         );
         let loads = load_history(&db).await.unwrap();
-        let need = need_of(&inventory, qwen, loads.get(&qwen.id), |_| None).unwrap();
+        let need = need_of(&inventory, qwen, loads.get(&qwen.id), None, |_| None).unwrap();
         assert_eq!(need.basis, NeedBasis::Measured);
-        assert_eq!(need.per_machine[SP1], ENGINE);
+        assert_eq!(need.per_machine[SP1], ENGINE + (8 << 30));
+        assert_eq!(
+            loads[&qwen.id][0].peak_evidence().unwrap()[SP1],
+            ENGINE + (8 << 30)
+        );
+        let healthy_need = need_of(
+            &inventory,
+            qwen,
+            loads.get(&qwen.id),
+            Some(&healthy),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(healthy_need.per_machine[SP1], ENGINE);
 
         // Measured now, it is not measured again.
         heads.apple(

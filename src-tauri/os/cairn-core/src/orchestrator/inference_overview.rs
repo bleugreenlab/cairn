@@ -256,6 +256,7 @@ pub struct ProfileFit {
     pub pool: String,
     pub fits: bool,
     pub memory_bytes: Option<u64>,
+    pub peak_bytes: Option<u64>,
     pub load_ms: Option<u64>,
     pub decode_tokens_per_sec: Option<f64>,
     /// The passing verification's time to first token.
@@ -563,6 +564,7 @@ impl Sources<'_> {
             self.inventory,
             record,
             self.loads.get(deployment),
+            self.phases.get(deployment),
             |machine| Some(self.machines.get(machine)?.memory?.0),
         );
         let Ok(need) = need else {
@@ -1116,6 +1118,11 @@ impl Sources<'_> {
                         .footprint_evidence(Some(profile))
                         .filter(|_| passed)
                         .map(|footprint| footprint.values().sum()),
+                    peak_bytes: row
+                        .measured_load(self.loads.get(&DeploymentId::from(row.deployment.as_str())))
+                        .and_then(LoadRow::peak_evidence)
+                        .filter(|_| passed)
+                        .map(|peak| peak.values().sum()),
                     load_ms: row
                         .load_ms
                         .filter(|_| passed)
@@ -1158,7 +1165,19 @@ impl Sources<'_> {
                 ProfileFit {
                     pool: key,
                     fits: fits_here,
-                    memory_bytes: size,
+                    memory_bytes: {
+                        let settled = self.footprint(id);
+                        if settled.is_empty() {
+                            size
+                        } else {
+                            Some(settled.values().sum())
+                        }
+                    },
+                    peak_bytes: loads
+                        .into_iter()
+                        .flatten()
+                        .find_map(LoadRow::peak_evidence)
+                        .map(|peak| peak.values().sum()),
                     load_ms: self.reference_load_ms(id),
                     decode_tokens_per_sec: None,
                     first_token_ms: None,
@@ -2006,6 +2025,7 @@ deployments:
             reason: None,
             footprint: Some(footprint.iter().map(|(m, b)| (m.to_string(), *b)).collect()),
             footprint_source: Some(inference_control::FootprintSource::GpuReading),
+            peak: None,
             cold: false,
         }
     }
@@ -2344,6 +2364,15 @@ deployments:
                 &[("sp1", 101 * GIB), ("sp2", 99 * GIB)],
             )],
         );
+        let load = &mut world
+            .loads
+            .get_mut(&DeploymentId::from("dsv4f-tp2"))
+            .unwrap()[0];
+        load.footprint_source = Some(inference_control::FootprintSource::EngineTree);
+        load.peak = Some(BTreeMap::from([
+            ("sp1".into(), 110 * GIB),
+            ("sp2".into(), 108 * GIB),
+        ]));
         world.measures.insert(
             "dsv4f-tp2".into(),
             EngineMeasure {
@@ -2371,6 +2400,7 @@ deployments:
                 pool: SPARKS.into(),
                 fits: true,
                 memory_bytes: Some(200 * GIB),
+                peak_bytes: Some(218 * GIB),
                 load_ms: Some(420_000),
                 decode_tokens_per_sec: None,
                 first_token_ms: None,
@@ -2461,6 +2491,7 @@ deployments:
                     pool: "fedora".into(),
                     fits: true,
                     memory_bytes: Some(9 * GIB),
+                    peak_bytes: None,
                     load_ms: Some(300_000),
                     decode_tokens_per_sec: Some(2_400.0),
                     first_token_ms: Some(67),
@@ -2473,6 +2504,7 @@ deployments:
                     pool: SPARKS.into(),
                     fits: true,
                     memory_bytes: None,
+                    peak_bytes: None,
                     load_ms: None,
                     decode_tokens_per_sec: None,
                     first_token_ms: None,

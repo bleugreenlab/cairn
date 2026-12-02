@@ -550,9 +550,16 @@ fn need_line(
 ) -> String {
     use crate::orchestrator::inference_control::{need_of, NeedBasis};
     const RESERVES: &str = "placement reserves this on each machine, and a start goes once each has this much free, draining only the checks that cover a shortfall";
-    let need = need_of(&view.inventory, deployment, loads, |machine| {
-        view.deployment_control.readings.get(machine)?.total_bytes
-    });
+    let need = need_of(
+        &view.inventory,
+        deployment,
+        loads,
+        view.deployment_control
+            .states
+            .get(&deployment.id)
+            .map(|row| &row.phase),
+        |machine| view.deployment_control.readings.get(machine)?.total_bytes,
+    );
     let need = match need {
         Ok(need) => need,
         Err(why) => {
@@ -577,7 +584,7 @@ fn need_line(
     }
     match &need.basis {
         NeedBasis::Measured => format!(
-            "- measured footprint (what it held once settled): {each}; {RESERVES}\n"
+            "- measured memory need: {each}; {RESERVES}\n"
         ),
         NeedBasis::Stated => format!(
             "- memory need, as its profile states (`requirements.memory`): {each}; {RESERVES}, and its first load's measured footprint replaces it\n"
@@ -597,26 +604,18 @@ fn cold_note(load: &LoadRow) -> &'static str {
     }
 }
 
-/// A load's settled footprint, and what it was read from.
-fn load_footprint(view: &InferenceView, load: &LoadRow) -> String {
-    let Some(footprint) = &load.footprint else {
-        return "not recorded yet".to_string();
-    };
-    let attributed_only = view
-        .inventory
-        .profiles
-        .get(&cairn_inference::InferenceProfileId::from(
-            load.profile.as_str(),
-        ))
-        .is_some_and(inference_control::requires_attributed_footprint);
-    let line = footprint_line(footprint);
-    if load.footprint_evidence(attributed_only).is_none() {
-        return format!("{line} (legacy machine-wide reading, superseded)");
-    }
-    match load.footprint_source {
-        Some(inference_control::FootprintSource::EngineTree) => format!("{line}, its engine's own"),
-        _ => line,
-    }
+/// A load's settled footprint and attributed peak.
+fn load_footprint(load: &LoadRow) -> String {
+    let settled = load
+        .footprint
+        .as_ref()
+        .map(footprint_line)
+        .unwrap_or_else(|| "—".into());
+    let peak = load
+        .peak_evidence()
+        .map(footprint_line)
+        .unwrap_or_else(|| "—".into());
+    format!("{settled}; peak {peak}")
 }
 
 fn load_line(view: &InferenceView, load: &LoadRow) -> String {
@@ -635,7 +634,7 @@ fn load_line(view: &InferenceView, load: &LoadRow) -> String {
             at(view, load.finished_at),
             duration(ms),
             cold_note(load),
-            load_footprint(view, load),
+            load_footprint(load),
             load.reason
                 .as_deref()
                 .map(|late| format!("; its start script then ended badly: {late}"))
@@ -1036,7 +1035,17 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
         } else {
             ""
         };
-        parts.push(format!("memory {}{superseded}", per.join(", ")));
+        parts.push(format!("settled {}{superseded}", per.join(", ")));
+        let peak = row
+            .measured_load(
+                view.deployment_control
+                    .loads
+                    .get(&DeploymentId::from(row.deployment.as_str())),
+            )
+            .and_then(LoadRow::peak_evidence)
+            .map(footprint_line)
+            .unwrap_or_else(|| "—".into());
+        parts.push(format!("peak {peak}"));
     }
     parts.extend(context_facts(row, profile));
     if let Some(kv) = row.kv_tokens {
