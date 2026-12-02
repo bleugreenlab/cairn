@@ -1129,7 +1129,7 @@ mod host_snapshot_tests {
 
         let fx = fixture("host-select-thread.db").await;
         seed_thread_session(&fx, None).await;
-        selection::serve_claude_and_codex(&fx.orch, selection::two_makers());
+        selection::serve_claude_and_codex(&fx.orch, selection::codex_on_top());
 
         select_job_model(&fx.orch, &fx.db, &fx.job("j").await, None).unwrap();
         let stored = fx

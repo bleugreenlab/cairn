@@ -437,16 +437,12 @@ pub(super) fn sorted_accounts(
     Ok(accounts)
 }
 
-fn level_text(level: f64) -> String {
-    format!("{}", (level * 100.0).round() / 100.0)
-}
-
 /// `cairn://models/ladder`: the view the Models page reads, as text.
 pub(crate) fn render_ladder(
     params: &[QueryParam],
     view: impl FnOnce() -> Result<crate::orchestrator::model_selection::LadderView, String>,
 ) -> String {
-    use crate::orchestrator::model_selection::LadderRung;
+    use crate::orchestrator::model_selection::LadderMember;
     const URI: &str = "cairn://models/ladder";
     if let Some(error) = unsupported(URI, params, &[]) {
         return error;
@@ -456,48 +452,14 @@ pub(crate) fn render_ladder(
         Err(error) => return format!("Could not read the ladder: {error}"),
     };
     let mut out = String::from("# Model ladder\n\n");
-    out.push_str("An allotment (`models: [sm, md, lg]`, `models: [lg, claude/fable]`) names pools and models; a launch selects inside it. Band pools are slices of the 0..1 capability ladder below; set pools are hand-picked. Change any of it with a `cairn://settings` patch of `models`.\n");
-    out.push_str("\nA benchmark level (the expected solve rate on the anchor's reference panel, fitted from licensed public benchmarks) is an input, never a setting. It is a solve rate, not a ladder position, so it is mapped onto this ladder through the entries here that have both a level and a benchmark level. Mapped, it places a model the ladder holds no level for when an allotment names it or a set pool holds it, and it is shown beside a stored level, which always wins. Band pools hold only what the ladder places.\n");
-    out.push_str("\n## Pools\n\n");
-    for pool in &view.pools {
-        let kind = match (&pool.band, &pool.members) {
-            (Some(band), _) => format!("band {}–{}", level_text(band.min), level_text(band.max)),
-            (None, Some(members)) if members.is_empty() => "set, empty".to_string(),
-            (None, Some(members)) => format!("set [{}]", members.join(", ")),
-            (None, None) => "band (no bounds)".to_string(),
-        };
-        let description = if pool.description.is_empty() {
-            "(no description)"
-        } else {
-            pool.description.as_str()
-        };
-        let _ = writeln!(out, "- `{}` {kind}: {description}", pool.id);
-    }
-    let rung_line = |rung: &LadderRung| {
-        let mut line = format!("- `{}`", rung.model);
-        if let Some(level) = rung.level {
-            let _ = write!(line, " {}", level_text(level));
-            let source = match rung.level_source {
-                Some(cairn_config::allotment::LevelSource::Seeded) => "seeded",
-                Some(cairn_config::allotment::LevelSource::Measured) => "measured",
-                Some(cairn_config::allotment::LevelSource::Benchmarks) => "benchmarks",
-                Some(cairn_config::allotment::LevelSource::Set) | None => "set",
-            };
-            match &rung.level_from {
-                Some(from) => {
-                    let _ = write!(line, " ({source}: {from})");
-                }
-                None => {
-                    let _ = write!(line, " ({source})");
-                }
-            }
-        }
+    out.push_str("An allotment (`models: [sm, md, lg]`, `models: [lg, claude/fable]`) names pools and models; a launch selects inside it. Bands are listed highest first, and that order is all that ranks them. The models in one band are equally capable: a launch takes its allotment's top band and, inside it, the cheapest supply, then the workspace's provider order, then the model id. Set pools are hand-picked. Change any of it with a `cairn://settings` patch of `models` (a band pool is `{id, name?, band: true}`, a ladder entry `{model, band?, options?}`).\n");
+    let member_line = |member: &LadderMember| {
         let mut facts: Vec<String> = Vec::new();
-        facts.push(match &rung.maker {
+        facts.push(match &member.maker {
             Some(maker) => format!("by {maker}"),
             None => "maker unknown".to_string(),
         });
-        for (key, value) in &rung.options {
+        for (key, value) in &member.options {
             let value = match value {
                 crate::models::PresetOptionValue::Str(value) => value.clone(),
                 crate::models::PresetOptionValue::Bool(value) => value.to_string(),
@@ -505,96 +467,43 @@ pub(crate) fn render_ladder(
             };
             facts.push(format!("{key} {value}"));
         }
-        if !rung.pools.is_empty() {
-            facts.push(format!("in {}", rung.pools.join(", ")));
+        if !member.pools.is_empty() {
+            facts.push(format!("in {}", member.pools.join(", ")));
         }
-        if let Some(newer) = &rung.superseded_by {
+        if let Some(newer) = &member.superseded_by {
             facts.push(format!("superseded by {newer}"));
         }
-        if let Some(hint) = &rung.benchmark {
-            facts.push(match (rung.level, hint.position, &rung.band) {
-                (None, Some(position), Some(band)) => format!(
-                    "placed by benchmarks at {} ({band}): {}",
-                    level_text(position),
-                    hint.summary
-                ),
-                _ => hint.summary.clone(),
-            });
+        match (&member.benchmark, &member.identity_note) {
+            (Some(benchmark), _) => facts.push(benchmark.clone()),
+            (None, Some(note)) => facts.push(note.clone()),
+            (None, None) => {}
         }
-        if rung.benchmark.is_none() {
-            if let Some(note) = &rung.identity_note {
-                facts.push(note.clone());
-            }
-        }
-        let _ = write!(line, " — {}", facts.join(", "));
-        line
+        format!("- `{}` — {}", member.model, facts.join(", "))
     };
-    out.push_str("\n## Ladder\n");
-    for band in view.bands.iter().rev() {
-        let _ = writeln!(
-            out,
-            "\n### {} ({}–{})\n",
-            band.id,
-            level_text(band.min),
-            level_text(band.max)
-        );
-        let members: Vec<&LadderRung> = view
-            .rungs
-            .iter()
-            .filter(|rung| rung.level.is_some() && rung.band.as_deref() == Some(band.id.as_str()))
-            .collect();
-        if members.is_empty() {
-            out.push_str("Nothing on the ladder here.\n");
+    out.push_str("\n## Bands\n");
+    for band in &view.bands {
+        if band.name == band.id {
+            let _ = writeln!(out, "\n### {}\n", band.id);
+        } else {
+            let _ = writeln!(out, "\n### {} (`{}`)\n", band.name, band.id);
         }
-        for rung in members {
-            out.push_str(&rung_line(rung));
+        if band.members.is_empty() {
+            out.push_str("Empty.\n");
+        }
+        for member in &band.members {
+            out.push_str(&member_line(member));
             out.push('\n');
         }
     }
-    let off: Vec<&LadderRung> = view
-        .rungs
-        .iter()
-        .filter(|rung| rung.level.is_none())
-        .collect();
-    if !off.is_empty() {
-        out.push_str("\n### Off the ladder (launch options only; selected only when named or in a set pool)\n\n");
-        for rung in off {
-            out.push_str(&rung_line(rung));
-            out.push('\n');
-        }
-    }
-    out.push_str("\n## Unranked\n\n");
-    if view.unranked.is_empty() {
-        out.push_str("Every served session model on an installed provider is on the ladder.\n");
-    } else {
-        out.push_str("Served session models on installed providers with no level. Named directly, one the benchmarks place selects in that band; one they do not cover counts as the top of its allotment.\n\n");
-        for model in &view.unranked {
-            match (&model.benchmark, &model.band) {
-                (Some(hint), Some(band)) if hint.position.is_some() => {
-                    let _ = writeln!(
-                        out,
-                        "- `{}` placed by benchmarks at {} ({band}): {}",
-                        model.model,
-                        level_text(hint.position.unwrap_or(hint.level)),
-                        hint.summary
-                    );
-                }
-                (Some(hint), _) => {
-                    let _ = writeln!(out, "- `{}` {} (not placed)", model.model, hint.summary);
-                }
-                (None, _) => {
-                    let _ = writeln!(
-                        out,
-                        "- `{}`{}",
-                        model.model,
-                        model
-                            .identity_note
-                            .as_ref()
-                            .map(|note| format!(" — {note}"))
-                            .unwrap_or_default()
-                    );
-                }
-            }
+    if !view.pools.is_empty() {
+        out.push_str("\n## Set pools\n\n");
+        for pool in &view.pools {
+            let members = if pool.members.is_empty() {
+                "empty".to_string()
+            } else {
+                format!("[{}]", pool.members.join(", "))
+            };
+            let _ = writeln!(out, "- `{}` set {members}", pool.id);
         }
     }
     let defaults: Vec<String> = view
@@ -607,6 +516,28 @@ pub(crate) fn render_ladder(
         "\nDefault allotment (a definition naming none): [{}]",
         defaults.join(", ")
     );
+    out.push_str("\n## Not in a band\n\n");
+    if view.unplaced.is_empty() {
+        out.push_str("Every served session model on an installed provider is in a band.\n");
+    } else {
+        out.push_str("Served session models on installed providers that no band holds. Named directly or held by a set pool, one selects in the band the benchmarks suggest; with no suggestion it counts as the top of its allotment. A suggestion never puts a model in a band.\n\n");
+        for model in &view.unplaced {
+            let mut facts: Vec<String> = Vec::new();
+            if let Some(band) = &model.suggested_band {
+                facts.push(format!("suggested {band}"));
+            }
+            match (&model.benchmark, &model.identity_note) {
+                (Some(benchmark), _) => facts.push(benchmark.clone()),
+                (None, Some(note)) => facts.push(note.clone()),
+                (None, None) => {}
+            }
+            if facts.is_empty() {
+                let _ = writeln!(out, "- `{}`", model.model);
+            } else {
+                let _ = writeln!(out, "- `{}` — {}", model.model, facts.join(", "));
+            }
+        }
+    }
     if !view.conversion_notes.is_empty() {
         out.push_str("\n## From the conversion of tiers\n\n");
         for note in &view.conversion_notes {
@@ -615,23 +546,10 @@ pub(crate) fn render_ladder(
     }
     if !view.benchmark_attribution.is_empty() {
         out.push_str("\n## Benchmark data\n\n");
-        match &view.benchmark_note {
-            Some(note) => {
-                let _ = writeln!(out, "{note}\n");
-            }
-            None => {
-                let points: Vec<String> = view
-                    .benchmark_calibration
-                    .iter()
-                    .map(|[x, y]| format!("{x:.3} → {}", level_text(*y)))
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "Solve rates map onto this ladder through its own entries that have both a level and a benchmark level (solve rate → level): {}. Between them the map interpolates; beyond them it continues at its own overall slope. Within a product line, releases are placed in release order: one the benchmarks rank above a newer release is pooled with it, and a newer release with too few results of its own is placed at least where its predecessor is, which places it but calibrates nothing.\n",
-                    points.join(", ")
-                );
-            }
+        if let Some(note) = &view.benchmark_note {
+            let _ = writeln!(out, "{note}\n");
         }
+        out.push_str("A suggestion compares a model's benchmark solve rate with each band's lowest measured member: it is the highest band whose lowest member the model reaches, else the lowest band with a measured member. A release placed at its predecessor's level for want of results of its own calibrates nothing.\n\n");
         for line in &view.benchmark_attribution {
             let _ = writeln!(out, "- {line}");
         }
@@ -733,9 +651,9 @@ pub(crate) fn render_selection(
         let mut line = format!("- `{}`", candidate.model);
         if let Some(band) = &candidate.band {
             let _ = write!(line, " {band}");
-        }
-        if let Some(level) = candidate.level {
-            let _ = write!(line, " {}", level_text(level));
+            if candidate.band_source == Some(cairn_config::allotment::BandSource::Benchmarks) {
+                line.push_str(" (suggested by benchmarks)");
+            }
         }
         if let Some(maker) = &candidate.maker {
             let _ = write!(line, ", by {maker}");

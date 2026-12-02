@@ -126,6 +126,11 @@ fn settings_section_request(
     )
 }
 
+/// The refusal for a `models` patch in the numeric shape bands replaced.
+/// Reading such a value would convert it against its own mins, which is not
+/// what a writer naming levels means now that a band is a set.
+const RETIRED_LEVELS: &str = "`models` no longer takes numeric levels: a band pool is `{id, name?, band: true}`, ranked by its order in `pools` (highest first), and a ladder entry is `{model, band?, options?}` naming its band pool. Read the current value at cairn://models/ladder. See docs/backends.md#model-selection";
+
 /// The refusal for a key of the tier grid that `models` replaced.
 pub(crate) fn retired_settings_key(key: &str) -> Option<String> {
     matches!(key, "tierDefaults" | "tiers" | "backends").then(|| {
@@ -382,6 +387,11 @@ fn write_settings_sections(
         // Compare under the same lock that applies preferences, before any other
         // store is touched. A separate preflight followed by an unconditional save
         // would still allow a concurrent whole-key write to be lost.
+        if let Some(models) = obj.get("models") {
+            if cairn_config::allotment::holds_retired_levels(models) {
+                return Err(RETIRED_LEVELS.to_string());
+            }
+        }
         let has_preferences = PREF_KEYS.iter().any(|key| obj.contains_key(*key));
         if has_preferences {
             // UpdateSettings ignores unknown keys, so the section objects pass through
@@ -829,6 +839,10 @@ mod tests {
             (
                 serde_json::json!({"keybinds": {}, "expectedRevision": "stale"}),
                 "",
+            ),
+            (
+                serde_json::json!({"models": {"pools": [{"id": "lg", "band": {"min": 0.5}}], "ladder": [{"model": "claude/opus", "level": 0.8}], "defaultModels": ["lg"]}}),
+                "no longer takes numeric levels",
             ),
         ] {
             let error = refusal(payload.clone());

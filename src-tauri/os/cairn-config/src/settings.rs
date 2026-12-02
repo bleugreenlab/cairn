@@ -1880,6 +1880,100 @@ pub fn retire_rung_efforts(config_dir: &std::path::Path) -> Result<bool, String>
     )
 }
 
+/// The file in the config directory that keeps the workspace's `models` as it
+/// was when its numeric ladder levels were retired: the backup of what the
+/// conversion read. Nothing reads it.
+pub const RETIRED_LEVELS_FILE: &str = "models-levels.retired.yaml";
+
+/// Rewrite `models` without numeric levels: band pools ranked by their old
+/// `band.min`, highest first, become `band: true`, and each ladder entry's
+/// `level` becomes the band it fell in (see the `models` reader in
+/// [`crate::allotment`], which does the conversion; every read already sees
+/// its result). The old block is archived to [`RETIRED_LEVELS_FILE`] first.
+///
+/// Returns whether anything was rewritten; a second run changes nothing.
+pub fn retire_ladder_levels(config_dir: &std::path::Path) -> Result<bool, String> {
+    mutate_workspace_settings(
+        config_dir,
+        "cairn: model bands replace ladder levels",
+        |root| {
+            let Some(models) = root.get(MODELS_KEY).cloned() else {
+                return Ok(false);
+            };
+            let raw = serde_json::to_value(&models)
+                .map_err(|error| format!("Failed to read models: {error}"))?;
+            if !crate::allotment::holds_retired_levels(&raw) {
+                return Ok(false);
+            }
+            let converted: ModelsConfig = serde_yaml::from_value(models.clone())
+                .map_err(|error| format!("Failed to parse models: {error}"))?;
+            archive_retired_levels(config_dir, &models)?;
+            let value = serde_yaml::to_value(&converted)
+                .map_err(|error| format!("Failed to serialize models: {error}"))?;
+            root.insert(serde_yaml::Value::String(MODELS_KEY.to_string()), value);
+            Ok(true)
+        },
+    )
+}
+
+/// The workspace's band table from before levels were retired, as (band id,
+/// min): read from [`RETIRED_LEVELS_FILE`], else from a `settings.yaml` not
+/// yet rewritten, else empty. A project overlay's leftover levels were
+/// written against this table, so they resolve against it
+/// ([`crate::allotment::ModelsOverlay::resolve_retired_levels`]).
+pub fn archived_band_mins(config_dir: &std::path::Path) -> Vec<(String, f64)> {
+    let mins = |text: &str| -> Vec<(String, f64)> {
+        let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+            return Vec::new();
+        };
+        root.get(MODELS_KEY)
+            .and_then(|models| models.get("pools"))
+            .and_then(serde_yaml::Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|pool| {
+                let id = pool.get("id")?.as_str()?.to_string();
+                let min = pool.get("band")?.get("min")?.as_f64()?;
+                Some((id, min))
+            })
+            .collect()
+    };
+    [
+        config_dir.join(RETIRED_LEVELS_FILE),
+        get_settings_path(config_dir),
+    ]
+    .iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .map(|text| mins(&text))
+    .find(|found| !found.is_empty())
+    .unwrap_or_default()
+}
+
+/// Keep the `models` block that held levels beside `settings.yaml`. The
+/// first archive is kept: a later one can only be levels restored by hand.
+fn archive_retired_levels(
+    config_dir: &std::path::Path,
+    models: &serde_yaml::Value,
+) -> Result<(), String> {
+    let path = config_dir.join(RETIRED_LEVELS_FILE);
+    if path.exists() {
+        return Ok(());
+    }
+    let mut root = serde_yaml::Mapping::new();
+    root.insert(MODELS_KEY.into(), models.clone());
+    let yaml = serde_yaml::to_string(&root)
+        .map_err(|error| format!("Failed to serialize the retired ladder levels: {error}"))?;
+    std::fs::write(
+        &path,
+        format!(
+            "# This workspace's models as they were when ladder levels became band membership.\n\
+             # A backup only; models live in settings.yaml.\n\
+             {yaml}"
+        ),
+    )
+    .map_err(|error| format!("Failed to write {}: {error}", path.display()))
+}
+
 /// The file in the config directory that keeps the workspace's tier grid as
 /// it was when it was retired from `settings.yaml`.
 ///
@@ -4168,6 +4262,106 @@ routeCallsViaOpenRouter: true
         assert_eq!(converted(temp.path()), before);
 
         assert!(!retire_rung_efforts(temp.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(get_settings_path(temp.path())).unwrap(),
+            written
+        );
+    }
+
+    /// The operator's file as it stood: four band pools with mins, sixteen
+    /// sourced levels, four `fastMode` options. Every model is kept in the
+    /// band its level fell in, the old block is archived, and a second run
+    /// changes nothing.
+    #[test]
+    fn stored_ladder_levels_become_bands_with_every_model_kept() {
+        let temp = TempDir::new().unwrap();
+        let entries = [
+            ("claude/haiku", 0.13, false),
+            ("codex/gpt-6-luna", 0.13, true),
+            ("openrouter/~deepseek/deepseek-flash-latest", 0.13, false),
+            ("ollama/qwen3.8:27b-mlx", 0.13, false),
+            ("custom:acc_e0880682/dsv4-flash", 0.13, false),
+            ("claude/sonnet", 0.38, false),
+            ("codex/gpt-6.1-terra", 0.38, true),
+            ("openrouter/anthropic/claude-haiku-5.5", 0.38, false),
+            ("ollama/qwen3.8:latest", 0.38, false),
+            ("claude/opus", 0.63, false),
+            ("codex/gpt-6.1-sol", 0.63, true),
+            ("openrouter/meta/muse-spark-open", 0.63, false),
+            ("openrouter/moonshotai/kimi-k3", 0.63, false),
+            ("claude/fable", 0.88, false),
+            ("codex/gpt-6-astra", 0.88, true),
+            ("claude/bare-number", 0.5, false),
+        ];
+        let mut yaml = String::from(
+            "enabledProviders: [claude, codex]\nmodels:\n  pools:\n  - id: sm\n    description: small\n    band:\n      min: 0.0\n  - id: md\n    description: medium\n    band:\n      min: 0.25\n  - id: lg\n    description: large\n    band:\n      min: 0.5\n  - id: xl\n    description: The hardest work, above lg.\n    band:\n      min: 0.75\n  ladder:\n",
+        );
+        for (model, level, fast) in entries {
+            if model == "claude/bare-number" {
+                yaml.push_str(&format!("  - model: {model}\n    level: {level}\n"));
+                continue;
+            }
+            yaml.push_str(&format!(
+                "  - model: {model}\n    level:\n      value: {level}\n      source: seeded\n      from: converted from a tier\n"
+            ));
+            if fast {
+                yaml.push_str("    options:\n      fastMode: false\n");
+            }
+        }
+        yaml.push_str("  - model: claude/unplaced\n  defaultModels:\n  - md\n");
+        write_settings(temp.path(), &yaml);
+        let before = converted(temp.path());
+
+        assert!(retire_ladder_levels(temp.path()).unwrap());
+        let written = std::fs::read_to_string(get_settings_path(temp.path())).unwrap();
+        assert!(!written.contains("level"), "{written}");
+        assert!(!written.contains("min:"), "{written}");
+        assert!(written.contains("enabledProviders"), "{written}");
+        assert_eq!(written.matches("fastMode: false").count(), 4, "{written}");
+        let models = converted(temp.path());
+        assert_eq!(models, before);
+        models.validate().unwrap();
+        let pools: Vec<(&str, &str)> = models
+            .pools
+            .iter()
+            .map(|pool| (pool.id.as_str(), pool.label()))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                ("xl", "XL"),
+                ("lg", "Large"),
+                ("md", "Medium"),
+                ("sm", "Small")
+            ]
+        );
+        assert_eq!(models.ladder.len(), entries.len() + 1);
+        for (model, level, fast) in entries {
+            let rung = models
+                .rung(&crate::allotment::parse_model_ref(model).unwrap())
+                .unwrap();
+            let expected = match level {
+                l if l >= 0.75 => "xl",
+                l if l >= 0.5 => "lg",
+                l if l >= 0.25 => "md",
+                _ => "sm",
+            };
+            assert_eq!(rung.band.as_deref(), Some(expected), "{model}");
+            assert_eq!(rung.options.contains_key("fastMode"), fast, "{model}");
+        }
+        assert_eq!(
+            models
+                .rung(&crate::allotment::parse_model_ref("claude/unplaced").unwrap())
+                .unwrap()
+                .band,
+            None
+        );
+        assert_eq!(band(&models, "lg").len(), 5);
+        let archive = std::fs::read_to_string(temp.path().join(RETIRED_LEVELS_FILE)).unwrap();
+        assert!(archive.contains("min: 0.75"), "{archive}");
+        assert!(archive.contains("value: 0.88"), "{archive}");
+
+        assert!(!retire_ladder_levels(temp.path()).unwrap());
         assert_eq!(
             std::fs::read_to_string(get_settings_path(temp.path())).unwrap(),
             written

@@ -148,8 +148,9 @@ impl Orchestrator {
     ///
     /// Runs at startup after the installed-provider set is recorded, since
     /// only installed providers' cells become ladder entries. Idempotent: once
-    /// `models` is on disk this never revisits it. Also removes the per-model
-    /// efforts earlier versions stored on ladder entries.
+    /// `models` is on disk this never revisits it. Also rewrites numeric
+    /// ladder levels as band membership, and removes the per-model efforts
+    /// earlier versions stored on ladder entries.
     pub fn migrate_models(&self) -> Result<Option<Vec<String>>, String> {
         let enabled = self.enabled_providers();
         let migrated = settings::migrate_models(&self.config_dir, &enabled)?;
@@ -187,13 +188,20 @@ impl Orchestrator {
         if retired {
             log::info!("Removed the retired tier grid from this workspace's settings");
         }
+        let levels_retired = settings::retire_ladder_levels(&self.config_dir)?;
+        if levels_retired {
+            log::info!(
+                "Converted this workspace's ladder levels to band membership; the old block is kept in {}",
+                settings::RETIRED_LEVELS_FILE
+            );
+        }
         let efforts_retired = settings::retire_rung_efforts(&self.config_dir)?;
         if efforts_retired {
             log::info!(
                 "Removed per-model efforts from this workspace's ladder; effort now comes from each launch's task, else its provider's default"
             );
         }
-        if migrated.is_some() || retired || efforts_retired {
+        if migrated.is_some() || retired || levels_retired || efforts_retired {
             let _ = self.services.emitter.emit(
                 "config-changed",
                 serde_json::json!({"entity_type": "settings"}),

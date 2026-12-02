@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cairn_config::allotment::{
-    model_ref, parse_allotment, AllotmentEntry, Band, LevelSource, ModelsConfig, PoolKind,
+    model_ref, parse_allotment, AllotmentEntry, ModelsConfig, PoolKind, Rung,
 };
 use cairn_config::project_settings::{
     convert_project_tiers, get_project_config_path, load_project_settings_read_only,
@@ -23,7 +23,6 @@ use cairn_config::settings::{
 use cairn_db::storage::run_db_blocking;
 use cairn_models::interface::{Catalog, CatalogProvider, ModelScope, Models};
 use cairn_models::supply::SupplyInputs;
-use cairn_models::types::benchmarks::Basis;
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::types::usage::ProviderUsageWindow;
 use serde::Serialize;
@@ -57,120 +56,94 @@ pub struct SelectionPreview {
     pub record: Result<SelectionRecord, String>,
 }
 
-/// The pools, bands and ladder as Settings → Models and
+/// The bands, pools and ladder as Settings → Models and
 /// `cairn://models/ladder` show them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LadderView {
-    pub pools: Vec<LadderPool>,
-    /// The band pools, lowest first.
-    pub bands: Vec<Band>,
-    /// Every ladder entry, highest level first; entries off the ladder
-    /// (launch options without a level) last.
-    pub rungs: Vec<LadderRung>,
-    /// Served session models on installed providers with no level, each with
-    /// where the benchmarks would place it.
-    pub unranked: Vec<UnrankedModel>,
+    /// The band pools, highest first, each with its members.
+    pub bands: Vec<LadderBand>,
+    /// The hand-picked pools.
+    pub pools: Vec<LadderSet>,
     pub default_models: Vec<AllotmentEntry>,
     pub conversion_notes: Vec<String>,
+    /// Served session models on installed providers that no band holds,
+    /// each with the band the benchmarks suggest. A suggestion is a label:
+    /// it never puts a model in a band.
+    pub unplaced: Vec<UnplacedModel>,
     /// The credit lines the benchmark data's license requires.
     pub benchmark_attribution: Vec<String>,
-    /// The anchor the benchmark levels are on (`v1`).
-    pub benchmark_anchor: String,
-    /// The points (solve rate, ladder level) the map from benchmark levels
-    /// onto this ladder runs through; empty when it is not calibrated.
-    pub benchmark_calibration: Vec<[f64; 2]>,
-    /// What to do when it is not calibrated, said once for every surface.
+    /// What to do when no band can calibrate suggestions yet.
     pub benchmark_note: Option<String>,
 }
 
-/// Where the shipped benchmark fit places a model: an input beside the
-/// ladder, never a stored level.
+/// One band pool and the models in it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BenchmarkHint {
-    /// The expected solve rate on the anchor's reference panel, and its interval.
-    pub level: f64,
-    pub low: f64,
-    pub high: f64,
-    pub sources: Vec<String>,
-    pub anchor: String,
-    /// The solve rate mapped onto this ladder, with its interval mapped too;
-    /// `None` while the ladder has fewer than two calibration rungs.
-    pub position: Option<f64>,
-    pub position_low: Option<f64>,
-    pub position_high: Option<f64>,
-    /// What "Place at" records as the level's `from`:
-    /// `benchmarks 0.655 → 0.82 via your ladder, anchor v1`.
-    pub from: Option<String>,
-    /// `benchmarks: 0.655 solve rate → 0.82 on your ladder [0.78, 0.86], 3 sources, anchor v1`,
-    /// or the raw solve rate alone when the ladder is not calibrated.
-    pub summary: String,
-    /// The fit's own solve rate when release order moved it (`level` is then
-    /// the pooled one), and the releases of its line it was pooled with.
-    pub measured: Option<f64>,
-    pub pooled_with: Vec<String>,
-    /// For a release with too few results of its own, the earlier release of
-    /// its line whose level it takes as a floor.
-    pub at_least: Option<String>,
+pub struct LadderBand {
+    pub id: String,
+    /// What a person reads: the pool's `name`, else its id.
+    pub name: String,
+    pub description: String,
+    /// In ladder order; the members of a band are unordered.
+    pub members: Vec<LadderMember>,
 }
 
-fn benchmark_hint(
-    placer: &BenchmarkPlacer<'_>,
-    provider: &str,
-    model: &str,
-) -> Option<BenchmarkHint> {
+/// One hand-picked pool.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LadderSet {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// As `provider/model`.
+    pub members: Vec<String>,
+}
+
+/// One ladder entry in a band, as the backend reads it against the catalog.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LadderMember {
+    /// `provider/model`.
+    pub model: String,
+    pub maker: Option<String>,
+    pub options: BTreeMap<String, PresetOptionValue>,
+    /// Alias observation provenance, including when benchmarks cannot place it.
+    pub identity_note: Option<String>,
+    /// What the shipped benchmark fit says about it, in words, for
+    /// `cairn://models/ladder`.
+    pub benchmark: Option<String>,
+    /// A newer release of this model's product line the same provider offers
+    /// (`provider/model`, the newest), when there is one.
+    pub superseded_by: Option<String>,
+    /// The hand-picked pools it is also a member of.
+    pub pools: Vec<String>,
+}
+
+/// A served model no band holds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnplacedModel {
+    /// `provider/model`.
+    pub model: String,
+    /// The band the benchmarks suggest, which is where an allotment naming
+    /// it selects it.
+    pub suggested_band: Option<String>,
+    pub identity_note: Option<String>,
+    pub benchmark: Option<String>,
+}
+
+/// What the shipped benchmark fit says about `model`, with its alias
+/// provenance: `benchmarks: 0.655 solve rate [..], 3 sources, anchor v1`.
+fn benchmark_text(placer: &BenchmarkPlacer<'_>, provider: &str, model: &str) -> Option<String> {
     let placed = placer.placement(provider, model)?;
-    let position = placer.position(placed.level);
-    let (position_low, position_high) = (placer.position(placed.low), placer.position(placed.high));
-    let note = placed
-        .basis_note()
-        .map(|note| format!("; {note}"))
-        .unwrap_or_default();
-    let summary = match (position, position_low, position_high) {
-        (Some(at), _, _) if placed.is_floor() => format!(
-            "benchmarks: at least {:.3} solve rate → at least {at:.2} on your ladder, anchor {}{note}",
-            placed.level, placed.anchor
-        ),
-        (Some(at), Some(low), Some(high)) => format!(
-            "benchmarks: {:.3} solve rate → {at:.2} on your ladder [{low:.2}, {high:.2}], {} source{}, anchor {}{note}",
-            placed.level,
-            placed.sources.len(),
-            if placed.sources.len() == 1 { "" } else { "s" },
-            placed.anchor
-        ),
+    let summary = match placed.basis_note() {
+        Some(note) if !placed.summary().contains(&note) => format!("{}; {note}", placed.summary()),
         _ => placed.summary(),
     };
-    let identity_note = placer.identity_note(provider, model);
-    let summary = match &identity_note {
+    Some(match placer.identity_note(provider, model) {
         Some(note) => format!("{summary}; {note}"),
         None => summary,
-    };
-    let (measured, pooled_with, at_least) = match &placed.basis {
-        Basis::Measured => (None, Vec::new(), None),
-        Basis::Ordered {
-            measured,
-            pooled_with,
-        } => (Some(*measured), pooled_with.clone(), None),
-        Basis::AtLeast { succeeds } => (None, Vec::new(), Some(succeeds.clone())),
-    };
-    Some(BenchmarkHint {
-        measured,
-        pooled_with,
-        at_least,
-        from: placer.from_text(&placed).map(|from| match &identity_note {
-            Some(note) => format!("{from}; {note}"),
-            None => from,
-        }),
-        summary,
-        position,
-        position_low,
-        position_high,
-        level: placed.level,
-        low: placed.low,
-        high: placed.high,
-        sources: placed.sources,
-        anchor: placed.anchor,
     })
 }
 
@@ -195,134 +168,74 @@ fn superseded_by(provider: &CatalogProvider, model: &str) -> Option<String> {
         .map(|(_, newer)| format!("{key}/{newer}"))
 }
 
-/// A served model with no level on the ladder.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UnrankedModel {
-    /// `provider/model`.
-    pub model: String,
-    /// Where the benchmarks place it, when they cover it.
-    pub benchmark: Option<BenchmarkHint>,
-    /// Alias observation provenance, including when benchmarks cannot place it.
-    pub identity_note: Option<String>,
-    /// The band the benchmark level falls in, which is where an allotment
-    /// naming it selects it.
-    pub band: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LadderPool {
-    pub id: String,
-    pub description: String,
-    /// The slice of the ladder a band pool holds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub band: Option<Band>,
-    /// A hand-picked pool's members, as `provider/model`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub members: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LadderRung {
-    /// `provider/model`.
-    pub model: String,
-    /// The stored level only; a benchmark placement is in `benchmark`.
-    pub level: Option<f64>,
-    pub level_source: Option<LevelSource>,
-    /// What the level was derived from, in words.
-    pub level_from: Option<String>,
-    /// The band of the level selection uses: the stored one, else the
-    /// benchmark placement.
-    pub band: Option<String>,
-    /// Where the benchmarks place this model, shown beside a stored level
-    /// and never replacing it.
-    pub benchmark: Option<BenchmarkHint>,
-    /// Alias observation provenance, including when benchmarks cannot place it.
-    pub identity_note: Option<String>,
-    /// A newer release of this model's product line the same provider offers
-    /// (`provider/model`, the newest), when there is one.
-    pub superseded_by: Option<String>,
-    pub maker: Option<String>,
-    pub options: BTreeMap<String, PresetOptionValue>,
-    /// The hand-picked pools it is a member of.
-    pub pools: Vec<String>,
-}
-
 /// The ladder view of `models` against `catalog`.
 pub fn ladder_view(models: &ModelsConfig, catalog: &Catalog) -> LadderView {
     let placer = BenchmarkPlacer::new(models, catalog);
-    let bands = models.bands();
     let provider = |key: &str| {
         catalog
             .providers
             .iter()
             .find(|provider| provider.descriptor.key.as_ref() == key)
     };
+    let member = |rung: &Rung| {
+        let model = rung.model.model.as_str();
+        let on = provider(&rung.model.backend);
+        LadderMember {
+            model: model_ref(&rung.model),
+            maker: on.and_then(|provider| provider.maker(model)),
+            options: rung.options.clone(),
+            identity_note: on.and_then(|provider| provider.identity_note(model)),
+            benchmark: benchmark_text(&placer, &rung.model.backend, model),
+            superseded_by: on.and_then(|provider| superseded_by(provider, model)),
+            pools: models
+                .pools
+                .iter()
+                .filter(|pool| {
+                    matches!(&pool.kind, PoolKind::Set { members } if members.contains(&rung.model))
+                })
+                .map(|pool| pool.id.clone())
+                .collect(),
+        }
+    };
+    let bands = models
+        .pools
+        .iter()
+        .filter(|pool| pool.kind == PoolKind::Band)
+        .map(|pool| LadderBand {
+            id: pool.id.clone(),
+            name: pool.label().to_string(),
+            description: pool.description.clone(),
+            members: models
+                .ladder
+                .iter()
+                .filter(|rung| rung.band.as_deref() == Some(pool.id.as_str()))
+                .map(member)
+                .collect(),
+        })
+        .collect();
     let pools = models
         .pools
         .iter()
-        .map(|pool| LadderPool {
-            id: pool.id.clone(),
-            description: pool.description.clone(),
-            band: match pool.kind {
-                PoolKind::Band { .. } => bands.iter().find(|band| band.id == pool.id).cloned(),
-                PoolKind::Set { .. } => None,
-            },
-            members: match &pool.kind {
-                PoolKind::Set { members } => Some(members.iter().map(model_ref).collect()),
-                PoolKind::Band { .. } => None,
-            },
+        .filter_map(|pool| match &pool.kind {
+            PoolKind::Set { members } => Some(LadderSet {
+                id: pool.id.clone(),
+                name: pool.label().to_string(),
+                description: pool.description.clone(),
+                members: members.iter().map(model_ref).collect(),
+            }),
+            PoolKind::Band => None,
         })
         .collect();
-    let mut rungs: Vec<LadderRung> = models
-        .ladder
-        .iter()
-        .map(|rung| {
-            let model = rung.model.model.as_str();
-            let on = provider(&rung.model.backend);
-            let benchmark = benchmark_hint(&placer, &rung.model.backend, model);
-            LadderRung {
-                model: model_ref(&rung.model),
-                level: rung.level.as_ref().map(|level| level.value),
-                level_source: rung.level.as_ref().map(|level| level.source),
-                level_from: rung.level.as_ref().and_then(|level| level.from.clone()),
-                band: rung
-                    .level
-                    .as_ref()
-                    .map(|level| level.value)
-                    .or(benchmark.as_ref().and_then(|hint| hint.position))
-                    .and_then(|level| models.band_of(level))
-                    .map(|band| band.id),
-                identity_note: on.and_then(|provider| provider.identity_note(model)),
-                benchmark,
-                superseded_by: on.and_then(|provider| superseded_by(provider, model)),
-                maker: on.and_then(|provider| provider.maker(model)),
-                options: rung.options.clone(),
-                pools: models
-                    .pools
-                    .iter()
-                    .filter(|pool| {
-                        matches!(&pool.kind, PoolKind::Set { members } if members.contains(&rung.model))
-                    })
-                    .map(|pool| pool.id.clone())
-                    .collect(),
-            }
-        })
-        .collect();
-    rungs.sort_by(|left, right| match (left.level, right.level) {
-        (Some(a), Some(b)) => b.total_cmp(&a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    let laddered = |key: &str, model: &str| {
+    let in_a_band = |key: &str, model: &str| {
         models.ladder.iter().any(|rung| {
-            rung.level.is_some() && rung.model.backend == key && rung.model.model.as_str() == model
+            rung.band
+                .as_deref()
+                .is_some_and(|band| models.is_band(band))
+                && rung.model.backend == key
+                && rung.model.model.as_str() == model
         })
     };
-    let mut unranked: Vec<UnrankedModel> = Vec::new();
+    let mut unplaced: Vec<UnplacedModel> = Vec::new();
     for provider in catalog
         .providers
         .iter()
@@ -336,41 +249,28 @@ pub fn ladder_view(models: &ModelsConfig, catalog: &Catalog) -> LadderView {
             let served = provider.admit(&model.model, VerbKind::Session).is_ok();
             let entry = format!("{key}/{}", model.model);
             if served
-                && !laddered(key, &model.model)
-                && !unranked.iter().any(|known| known.model == entry)
+                && !in_a_band(key, &model.model)
+                && !unplaced.iter().any(|known| known.model == entry)
             {
-                let benchmark = benchmark_hint(&placer, key, &model.model);
-                unranked.push(UnrankedModel {
-                    band: benchmark
-                        .as_ref()
-                        .and_then(|hint| hint.position)
-                        .and_then(|position| models.band_of(position))
-                        .map(|band| band.id),
-                    benchmark,
+                unplaced.push(UnplacedModel {
+                    suggested_band: placer.suggest(key, &model.model),
                     identity_note: provider.identity_note(&model.model),
+                    benchmark: benchmark_text(&placer, key, &model.model),
                     model: entry,
                 });
             }
         }
     }
     let shipped = cairn_models::types::benchmarks::shipped();
-    let calibration: Vec<[f64; 2]> = placer
-        .map()
-        .map(|map| map.points().iter().map(|&(x, y)| [x, y]).collect())
-        .unwrap_or_default();
     LadderView {
-        benchmark_note: calibration
-            .is_empty()
-            .then(|| format!("Benchmark levels are not placed yet: {CALIBRATE_BENCHMARKS}.")),
-        benchmark_calibration: calibration,
-        pools,
         bands,
-        rungs,
-        unranked,
+        pools,
         default_models: models.default_models.clone(),
         conversion_notes: models.conversion_notes.clone(),
+        unplaced,
         benchmark_attribution: shipped.attribution(),
-        benchmark_anchor: shipped.anchor.clone(),
+        benchmark_note: (!placer.is_calibrated())
+            .then(|| format!("No band suggestions yet: {CALIBRATE_BENCHMARKS}.")),
     }
 }
 
@@ -425,6 +325,8 @@ impl Orchestrator {
         let mut files = vec![
             get_settings_path(&self.config_dir),
             self.config_dir.join(RETIRED_GRID_FILE),
+            self.config_dir
+                .join(cairn_config::settings::RETIRED_LEVELS_FILE),
         ];
         files.extend(project_path.as_deref().map(get_project_config_path));
         self.models_memo.get(project_path.clone(), &files, || {
@@ -453,7 +355,13 @@ impl Orchestrator {
                 )
                 .map(|(overlay, _)| overlay),
             };
-            if let Some(overlay) = overlay {
+            if let Some(mut overlay) = overlay {
+                // Levels a project wrote with no band table of its own were
+                // written against the workspace's, as it stood then.
+                overlay.resolve_retired_levels(
+                    &models,
+                    &cairn_config::settings::archived_band_mins(&self.config_dir),
+                );
                 models.overlay(&overlay);
             }
         }
@@ -836,7 +744,7 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::model_selection::tests::{catalog, models, run, windows};
+    use crate::execution::model_selection::tests::{catalog, models, run, rung, windows};
     use crate::resources::models::{render_ladder, render_selection};
 
     #[test]
@@ -891,20 +799,18 @@ mod tests {
                 assert!(note.contains(report), "{note}");
             }
             let view = ladder_view(&models, &catalog);
-            let opus = view
-                .rungs
+            let lg = view.bands.iter().find(|band| band.id == "lg").unwrap();
+            let opus = lg
+                .members
                 .iter()
                 .find(|r| r.model == "claude/opus")
                 .unwrap();
-            assert_eq!(opus.level, Some(0.83));
-            assert_eq!(opus.level_source, Some(LevelSource::Set));
             assert_eq!(opus.identity_note.as_deref(), Some(note.as_str()));
             let text = render_ladder(&[], || Ok(view.clone()));
             assert!(text.contains(&note), "{text}");
             if report == Some("claude-opus-4-6") && age == 0 && version.is_none() {
                 let hint = opus.benchmark.as_ref().expect("fresh alias benchmark");
-                assert!(hint.summary.contains(&note));
-                assert!(hint.from.as_ref().expect("calibrated").contains(&note));
+                assert!(hint.contains(&note), "{hint}");
                 let mut unplaced = models.clone();
                 unplaced
                     .ladder
@@ -933,8 +839,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    record.candidates[0].level_source,
-                    Some(LevelSource::Benchmarks)
+                    record.candidates[0].band_source,
+                    Some(cairn_config::allotment::BandSource::Benchmarks)
                 );
                 assert_eq!(
                     record.candidates[0].identity_note.as_deref(),
@@ -950,7 +856,7 @@ mod tests {
             };
             let unranked = ladder_view(&unranked_models, &catalog);
             let alias = unranked
-                .unranked
+                .unplaced
                 .iter()
                 .find(|m| m.model == "claude/opus")
                 .unwrap();
@@ -981,7 +887,7 @@ mod tests {
                 .iter()
                 .find(|c| c.model == "claude/opus")
                 .unwrap();
-            assert_eq!(candidate.level, Some(0.83));
+            assert_eq!(candidate.band.as_deref(), Some("lg"));
             assert_eq!(candidate.identity_note.as_deref(), Some(note.as_str()));
             assert!(record
                 .candidates
@@ -1008,33 +914,32 @@ mod tests {
     }
 
     #[test]
-    fn the_ladder_view_places_rungs_in_bands_with_maker() {
+    fn the_ladder_view_lists_bands_highest_first_with_their_members() {
         let view = ladder_view(&models(), &catalog());
         let bands: Vec<&str> = view.bands.iter().map(|band| band.id.as_str()).collect();
-        assert_eq!(bands, ["sm", "md", "lg"]);
-        let sol = &view.rungs[0];
-        assert_eq!(sol.model, "codex/gpt-5.6-sol");
-        assert_eq!(sol.band.as_deref(), Some("lg"));
-        assert_eq!(sol.maker.as_deref(), Some("openai"));
-        assert_eq!(sol.level_source, Some(LevelSource::Set));
-        let glm = view
-            .rungs
+        assert_eq!(bands, ["lg", "md", "sm"]);
+        let lg: Vec<&str> = view.bands[0]
+            .members
             .iter()
-            .find(|rung| rung.model == "opencode-go/glm-5.3")
+            .map(|member| member.model.as_str())
+            .collect();
+        assert_eq!(lg, ["claude/opus", "codex/gpt-5.6-sol"]);
+        let sol = &view.bands[0].members[1];
+        assert_eq!(sol.maker.as_deref(), Some("openai"));
+        let glm = view.bands[1]
+            .members
+            .iter()
+            .find(|member| member.model == "opencode-go/glm-5.3")
             .unwrap();
         assert_eq!(glm.maker.as_deref(), Some("z-ai"));
-        assert_eq!(glm.band.as_deref(), Some("md"));
         let myth = view.pools.iter().find(|pool| pool.id == "myth").unwrap();
-        assert_eq!(
-            myth.members.as_deref(),
-            Some(&["claude/fable".to_string()][..])
-        );
-        let unranked: Vec<&str> = view.unranked.iter().map(|u| u.model.as_str()).collect();
-        assert!(unranked.contains(&"codex/gpt-5.6-terra"));
-        assert!(!unranked.contains(&"codex/gpt-5.6-sol"));
-        // Models the benchmarks do not cover keep today's view.
-        assert!(view.unranked.iter().all(|u| u.benchmark.is_none()));
-        assert!(sol.benchmark.is_none());
+        assert_eq!(myth.members, ["claude/fable".to_string()]);
+        let unplaced: Vec<&str> = view.unplaced.iter().map(|u| u.model.as_str()).collect();
+        assert!(unplaced.contains(&"codex/gpt-5.6-terra"));
+        assert!(!unplaced.contains(&"codex/gpt-5.6-sol"));
+        // Nothing in a band is benchmarked, so nothing is suggested.
+        assert!(view.unplaced.iter().all(|u| u.suggested_band.is_none()));
+        assert!(view.benchmark_note.is_some());
         assert!(!view.benchmark_attribution.is_empty());
     }
 
@@ -1075,63 +980,48 @@ mod tests {
         catalog.providers.push(provider);
 
         let mut models = models();
-        // Well-separated benchmarked releases calibrate solve rates onto this ladder.
-        for (native, level) in [
-            ("openrouter/meta-llama/llama-3.2-1b-instruct", 0.1),
-            ("openrouter/meta-llama/llama-3.3-70b-instruct", 0.7),
-        ] {
-            models.ladder.push(cairn_config::allotment::Rung {
-                model: cairn_config::allotment::parse_model_ref(native).unwrap(),
-                level: Some(cairn_config::allotment::Level::set(level)),
-                options: BTreeMap::new(),
-            });
-        }
+        // Benchmarked members of two bands calibrate suggestions.
+        models
+            .ladder
+            .push(rung("openrouter/meta-llama/llama-3.2-1b-instruct", "sm"));
+        models
+            .ladder
+            .push(rung("openrouter/meta-llama/llama-3.3-70b-instruct", "lg"));
         let original = models.clone();
         let view = ladder_view(&models, &catalog);
         let text = render_ladder(&[], || Ok(view.clone()));
         for (native, canonical) in offers {
             let reference = format!("openrouter/{native}");
-            assert_eq!(
-                catalog.benchmark("openrouter", native).unwrap().canonical,
-                canonical
-            );
-            let hint = view
-                .rungs
+            let placement = catalog.benchmark("openrouter", native).unwrap();
+            assert_eq!(placement.canonical, canonical);
+            let member = view
+                .bands
                 .iter()
-                .find(|rung| rung.model == reference)
-                .and_then(|rung| rung.benchmark.as_ref())
-                .or_else(|| {
-                    view.unranked
-                        .iter()
-                        .find(|model| model.model == reference)
-                        .and_then(|model| model.benchmark.as_ref())
-                })
+                .flat_map(|band| &band.members)
+                .find(|member| member.model == reference);
+            let unplaced = view.unplaced.iter().find(|model| model.model == reference);
+            let hint = member
+                .and_then(|member| member.benchmark.clone())
+                .or_else(|| unplaced.and_then(|model| model.benchmark.clone()))
                 .expect(native);
-            let placement = cairn_models::types::benchmarks::shipped()
-                .model(canonical)
-                .unwrap();
-            assert_eq!(
-                (hint.level, hint.low, hint.high),
-                (placement.level, placement.low, placement.high),
-                "{native}"
-            );
-            assert!(hint.position.is_some(), "{native}");
+            assert!(hint.starts_with(&placement.summary()), "{native}: {hint}");
+            if let Some(unplaced) = unplaced {
+                assert!(unplaced.suggested_band.is_some(), "{native}");
+            }
             let line = text
                 .lines()
                 .find(|line| line.contains(&format!("`{reference}`")))
                 .unwrap();
-            assert!(line.contains(&hint.summary), "{line}");
-            assert!(line.contains("on your ladder"), "{line}");
+            assert!(line.contains(&hint), "{line}");
         }
         assert_eq!(models, original);
-        println!("{text}");
     }
 
-    /// A stored level stays the level, with the benchmark placement beside it
-    /// as a hint; an unranked model the benchmarks cover shows its placement
-    /// and band.
+    /// A model no band holds carries the band the benchmarks suggest from
+    /// the bands' own members, and is never put in it; a floor calibrates
+    /// nothing.
     #[test]
-    fn the_ladder_view_hints_benchmarks_beside_a_stored_level_and_places_the_unranked() {
+    fn unplaced_models_carry_a_suggested_band_and_are_not_placed() {
         let mut catalog = catalog();
         let openrouter = |models: &[&str]| cairn_models::interface::CatalogProvider {
             descriptor: cairn_models::types::catalog::descriptor("openrouter")
@@ -1162,93 +1052,43 @@ mod tests {
         catalog
             .providers
             .push(openrouter(&["anthropic/claude-opus-4.6", "openai/gpt-5.5"]));
-        let stored = |model: &str, level: f64| cairn_config::allotment::Rung {
-            model: cairn_config::allotment::parse_model_ref(model).unwrap(),
-            level: Some(cairn_config::allotment::Level::set(level)),
-            options: BTreeMap::new(),
-        };
-        let shipped = cairn_models::types::benchmarks::shipped();
-        let rate = |id: &str| shipped.model(id).expect("shipped").level;
+        let rate = |model: &str| catalog.benchmark("openrouter", model).unwrap().level;
         let gpt_of = |view: &LadderView| {
-            view.unranked
+            view.unplaced
                 .iter()
                 .find(|u| u.model == "openrouter/openai/gpt-5.5")
                 .cloned()
                 .unwrap()
         };
 
-        // One calibration rung fixes no scale: hints, but nothing placed.
+        // No band has a benchmarked member: a hint, but no suggestion.
         let mut models = models();
-        models
-            .ladder
-            .push(stored("openrouter/anthropic/claude-opus-4.6", 0.8));
         let alone = ladder_view(&models, &catalog);
         let gpt = gpt_of(&alone);
-        let raw = gpt.benchmark.as_ref().expect("a hint");
-        assert_eq!((raw.position, gpt.band.as_deref()), (None, None));
-        assert!(alone.benchmark_calibration.is_empty());
+        assert!(gpt.benchmark.is_some());
+        assert_eq!(gpt.suggested_band, None);
+        assert!(alone.benchmark_note.is_some());
 
-        let point = |id: &str, level: f64| {
-            let placed = shipped.model(id).expect("shipped");
-            cairn_config::allotment::CalibrationPoint {
-                at: placed.level,
-                low: placed.low,
-                high: placed.high,
-                level,
-            }
-        };
-
-        // Two the benchmarks cannot tell apart are one point: a converted
-        // Codex grid (gpt-5.3-codex at md's centre, gpt-5.5 at lg's) does not
-        // calibrate.
-        let mut codex = crate::execution::model_selection::tests::models();
-        codex.ladder.push(stored("codex/gpt-5.3-codex", 0.505));
-        codex.ladder.push(stored("codex/gpt-5.5", 0.835));
-        let near = ladder_view(&codex, &catalog);
-        assert!(near.benchmark_calibration.is_empty());
-        assert_eq!(gpt_of(&near).benchmark.unwrap().position, None);
-
-        // Two it can: the user's own levels set the scale.
-        models.ladder.push(stored("opencode-go/kimi-k2.5", 0.5));
+        // Opus 4.6 in lg and kimi in md calibrate.
+        models
+            .ladder
+            .push(rung("openrouter/anthropic/claude-opus-4.6", "lg"));
+        models.ladder.push(rung("opencode-go/kimi-k2.5", "md"));
         let view = ladder_view(&models, &catalog);
-        let map = cairn_config::allotment::LevelMap::fit([
-            point("claude-opus-4.6", 0.8),
-            point("kimi-k2.5", 0.5),
-        ])
-        .expect("claude-opus-4.6 and kimi-k2.5 are distinguishable");
-        let opus = view
-            .rungs
-            .iter()
-            .find(|rung| rung.model == "openrouter/anthropic/claude-opus-4.6")
-            .unwrap();
-        assert_eq!(opus.level, Some(0.8));
-        assert_eq!(opus.level_source, Some(LevelSource::Set));
-        assert_eq!(opus.band.as_deref(), Some("lg"));
-
-        let gpt = gpt_of(&view);
-        let placed = gpt.benchmark.as_ref().expect("placed");
-        let expected = map.position(rate("gpt-5.5"));
-        assert_eq!(placed.position, Some(expected));
-        assert_eq!(gpt.band, models.band_of(expected).map(|band| band.id));
+        let expected = if rate("openai/gpt-5.5") >= rate("anthropic/claude-opus-4.6") {
+            "lg"
+        } else {
+            "md"
+        };
+        assert_eq!(gpt_of(&view).suggested_band.as_deref(), Some(expected));
         assert_eq!(view.benchmark_note, None);
+        assert!(view
+            .bands
+            .iter()
+            .flat_map(|band| &band.members)
+            .all(|member| member.model != "openrouter/openai/gpt-5.5"));
 
-        // A band edit moves where a placement falls; the position follows
-        // only the calibration rungs.
-        let mut moved = models.clone();
-        for pool in &mut moved.pools {
-            if pool.id == "lg" {
-                pool.kind = cairn_config::allotment::PoolKind::Band {
-                    min: expected + 0.01,
-                };
-            }
-        }
-        let after = gpt_of(&ladder_view(&moved, &catalog));
-        assert_eq!(after.benchmark.as_ref().unwrap().position, Some(expected));
-        assert_eq!(after.band.as_deref(), Some("md"));
-
-        // Release order: a pooled release shows what the fit measured, a newer
-        // release with too few results takes its predecessor's level as a
-        // floor, and an older rung names the newest release that replaces it.
+        // An older member names the newest release of its line.
         catalog
             .providers
             .retain(|p| p.descriptor.key != "openrouter");
@@ -1258,61 +1098,38 @@ mod tests {
             "anthropic/claude-opus-5.5",
         ]));
         let ordered = ladder_view(&models, &catalog);
-        let opus = ordered
-            .rungs
+        let opus = ordered.bands[0]
+            .members
             .iter()
-            .find(|rung| rung.model == "openrouter/anthropic/claude-opus-4.6")
+            .find(|member| member.model == "openrouter/anthropic/claude-opus-4.6")
             .unwrap();
         assert_eq!(
             opus.superseded_by.as_deref(),
             Some("openrouter/anthropic/claude-opus-5.5")
         );
-        let hint = opus.benchmark.as_ref().unwrap();
-        assert_eq!(hint.pooled_with, vec!["claude-opus-4.7".to_string()]);
-        assert!(hint.measured.unwrap() > hint.level, "{hint:?}");
-        let unranked = |id: &str| {
-            ordered
-                .unranked
-                .iter()
-                .find(|u| u.model == id)
-                .cloned()
-                .unwrap()
-        };
-        let newest = unranked("openrouter/anthropic/claude-opus-5.5");
-        let floor = newest.benchmark.as_ref().unwrap();
-        assert_eq!(floor.at_least.as_deref(), Some("claude-opus-4.8"));
-        let predecessor = unranked("openrouter/anthropic/claude-opus-4.8");
-        assert_eq!(
-            floor.position,
-            predecessor.benchmark.as_ref().unwrap().position
-        );
-        // A floor places but never calibrates: with it and one measured rung,
-        // the ladder still has a single calibration point.
+        // A floor (a release with too few results of its own) calibrates
+        // nothing: a band holding only it suggests nothing.
         let mut floored = crate::execution::model_selection::tests::models();
         floored
             .ladder
-            .push(stored("openrouter/anthropic/claude-opus-5.5", 0.9));
-        floored.ladder.push(stored("opencode-go/kimi-k2.5", 0.5));
-        assert!(ladder_view(&floored, &catalog)
-            .benchmark_calibration
-            .is_empty());
+            .push(rung("openrouter/anthropic/claude-opus-5.5", "lg"));
+        assert!(ladder_view(&floored, &catalog).benchmark_note.is_some());
     }
 
     #[test]
-    fn the_ladder_renders_bands_highest_first_with_each_rungs_facts() {
-        let text = render_ladder(&[], || Ok(ladder_view(&models(), &catalog())));
-        let lg = text.find("### lg (0.67–1)").expect(&text);
-        let sm = text.find("### sm (0–0.34)").expect(&text);
+    fn the_ladder_renders_bands_highest_first_with_their_members() {
+        let mut models = models();
+        models.pools[0].name = Some("Large".into());
+        let text = render_ladder(&[], || Ok(ladder_view(&models, &catalog())));
+        let lg = text.find("### Large (`lg`)\n").expect(&text);
+        let sm = text.find("### sm\n").expect(&text);
         assert!(lg < sm, "{text}");
         assert!(
             text.lines()
-                .any(|line| line == "- `codex/gpt-5.6-sol` 0.85 (set) — by openai"),
+                .any(|line| line == "- `codex/gpt-5.6-sol` — by openai"),
             "{text}"
         );
-        assert!(
-            text.contains("- `myth` set [claude/fable]: hand-picked"),
-            "{text}"
-        );
+        assert!(text.contains("- `myth` set [claude/fable]"), "{text}");
         assert!(text.contains("- `codex/gpt-5.6-terra`"), "{text}");
         assert!(
             text.contains("Default allotment (a definition naming none): [md]"),
@@ -1495,6 +1312,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
     }
 
+    /// A project overlay that moved models by level, written against a
+    /// workspace with its own band ids and thresholds, places them in the
+    /// workspace's bands as they stood before levels were retired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_overlays_levels_resolve_against_the_workspaces_archived_bands() {
+        use cairn_config::allotment::{model_ref, AllotmentEntry};
+        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        std::fs::write(
+            orch.config_dir.join("settings.yaml"),
+            "enabledProviders: [claude]\nmodels:\n  pools:\n  - {id: routine, band: {min: 0.0}}\n  - {id: expert, band: {min: 0.6}}\n  ladder:\n  - {model: claude/sonnet, level: 0.3}\n  defaultModels: [routine]\n",
+        )
+        .unwrap();
+        orch.migrate_models().unwrap();
+        assert!(orch
+            .config_dir
+            .join(cairn_config::settings::RETIRED_LEVELS_FILE)
+            .exists());
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
+        std::fs::write(
+            repo.path().join(".cairn/config.yaml"),
+            "models:\n  ladder:\n  - {model: claude/opus, level: 0.7}\n  - {model: claude/haiku, level: 0.55}\n",
+        )
+        .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('p', 'default', 'P', 'p', ?1, 1, 1)",
+                cairn_db::turso::params![repo.path().to_string_lossy().to_string()],
+            )
+            .await
+            .unwrap();
+
+        let models = orch.effective_models(Some("p")).unwrap();
+        let band = |id: &str| -> Vec<String> {
+            models
+                .expand(
+                    &[AllotmentEntry::Pool(id.into())],
+                    &cairn_config::allotment::unplaced,
+                )
+                .unwrap()
+                .candidates
+                .iter()
+                .map(|candidate| model_ref(&candidate.model))
+                .collect()
+        };
+        // 0.55 is below the workspace's own 0.6 threshold, so routine.
+        assert_eq!(band("expert"), ["claude/opus"]);
+        assert_eq!(band("routine"), ["claude/haiku", "claude/sonnet"]);
+        models.validate().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn effective_models_rereads_only_after_a_file_changes() {
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
@@ -1598,7 +1469,7 @@ mod tests {
         assert_eq!(after, orch.get_settings().models.unwrap());
         assert_eq!(after.pools, before.pools);
         let ladder = orch.models_ladder(None).unwrap();
-        assert_eq!(ladder.pools.len(), after.pools.len());
+        assert_eq!(ladder.bands.len() + ladder.pools.len(), after.pools.len());
 
         let refusal = orch
             .preview_selection(None, Some(&["xl".to_string()]), VerbKind::Session)

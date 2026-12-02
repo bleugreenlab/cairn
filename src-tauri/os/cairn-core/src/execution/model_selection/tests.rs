@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use cairn_config::allotment::{
-    parse_allotment, parse_model_ref, ExpandedAllotment, Level, LevelMap, ModelsConfig, Pool,
-    PoolKind, Rung,
+    parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig, Pool, PoolKind, Rung,
 };
 use cairn_models::interface::{Catalog, CatalogProvider};
 use cairn_models::supply::SupplyInputs;
@@ -71,10 +70,10 @@ pub(crate) fn catalog() -> Catalog {
     }
 }
 
-fn rung(model: &str, level: f64) -> Rung {
+pub(crate) fn rung(model: &str, band: &str) -> Rung {
     Rung {
         model: parse_model_ref(model).unwrap(),
-        level: Some(Level::set(level)),
+        band: Some(band.into()),
         options: BTreeMap::new(),
     }
 }
@@ -127,22 +126,24 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
     assert_eq!(default.extras.reasoning_effort, None);
 }
 
-fn band(id: &str, min: f64) -> Pool {
+fn band(id: &str) -> Pool {
     Pool {
         id: id.into(),
+        name: None,
         description: format!("{id} work"),
-        kind: PoolKind::Band { min },
+        kind: PoolKind::Band,
     }
 }
 
 pub(crate) fn models() -> ModelsConfig {
     ModelsConfig {
         pools: vec![
-            band("sm", 0.0),
-            band("md", 0.34),
-            band("lg", 0.67),
+            band("lg"),
+            band("md"),
+            band("sm"),
             Pool {
                 id: "myth".into(),
+                name: None,
                 description: "hand-picked".into(),
                 kind: PoolKind::Set {
                     members: vec![parse_model_ref("claude/fable").unwrap()],
@@ -150,11 +151,11 @@ pub(crate) fn models() -> ModelsConfig {
             },
         ],
         ladder: vec![
-            rung("claude/haiku", 0.17),
-            rung("claude/sonnet", 0.5),
-            rung("opencode-go/glm-5.3", 0.45),
-            rung("claude/opus", 0.83),
-            rung("codex/gpt-5.6-sol", 0.85),
+            rung("claude/haiku", "sm"),
+            rung("claude/sonnet", "md"),
+            rung("opencode-go/glm-5.3", "md"),
+            rung("claude/opus", "lg"),
+            rung("codex/gpt-5.6-sol", "lg"),
         ],
         ..ModelsConfig::default()
     }
@@ -238,23 +239,68 @@ fn the_top_of_the_allotment_runs_and_supply_orders_the_band() {
     )
     .unwrap();
     assert_eq!(record.band.as_deref(), Some("lg"));
-    // Codex's expiring week beats Claude's headroom, despite opus' level.
+    // Codex's expiring week beats Claude's headroom, despite Claude leading
+    // the provider order.
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
-    // Without usage, both are unpriced metered and the higher level wins.
+    // Without usage, both are unpriced metered and provider order decides.
     let flat = run(
         &["sm", "md", "lg"],
         &ResolvedConstraints::default(),
         &no_windows,
     )
     .unwrap();
-    assert_eq!(chosen(&flat), "codex/gpt-5.6-sol");
+    assert_eq!(chosen(&flat), "claude/opus");
     let small = run(&["sm", "md"], &ResolvedConstraints::default(), &windows).unwrap();
     assert_eq!(small.band.as_deref(), Some("md"));
     assert_eq!(chosen(&small), "claude/sonnet");
 }
 
+/// Two models in one band at equal cost: provider order decides, then the
+/// model id. Nothing else about a model ranks it inside its band.
 #[test]
-fn a_model_off_the_ladder_sits_at_the_top() {
+fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
+    let catalog = catalog();
+    let mut models = models();
+    models
+        .ladder
+        .iter_mut()
+        .find(|rung| rung.model.model.as_str() == "sonnet")
+        .unwrap()
+        .band = Some("lg".into());
+    let ctx = SelectionContext {
+        models: &models,
+        catalog: &catalog,
+        supply: SupplyInputs {
+            store: None,
+            project_id: None,
+            assignments: &[],
+            provider_windows: &no_windows,
+            now: NOW,
+        },
+    };
+    let record = select(
+        &ctx,
+        &parse_allotment(&["lg"]).unwrap(),
+        VerbKind::Session,
+        &ResolvedConstraints::default(),
+        &TopOfAllotment,
+    )
+    .unwrap();
+    let ranked: Vec<&str> = record
+        .candidates
+        .iter()
+        .filter(|c| c.class.is_some())
+        .map(|c| c.model.as_str())
+        .collect();
+    assert_eq!(
+        ranked,
+        ["claude/opus", "claude/sonnet", "codex/gpt-5.6-sol"]
+    );
+    assert_eq!(chosen(&record), "claude/opus");
+}
+
+#[test]
+fn a_model_in_no_band_sits_at_the_top() {
     let record = run(
         &["md", "myth"],
         &ResolvedConstraints::default(),
@@ -268,73 +314,36 @@ fn a_model_off_the_ladder_sits_at_the_top() {
         .filter(|c| c.class.is_some())
         .map(|c| c.model.as_str())
         .collect();
-    assert!(top.contains(&"claude/fable"), "{top:?}");
-    // Off the ladder ranks ahead of laddered models at equal cost.
+    assert_eq!(
+        top,
+        ["claude/fable", "claude/sonnet", "opencode-go/glm-5.3"]
+    );
     assert_eq!(chosen(&record), "claude/fable");
 }
 
-/// A named model with no ladder entry is placed where the shipped benchmarks
-/// put it, instead of counting as the top; a stored level is never replaced.
+/// A named model in no band takes the band the shipped benchmarks suggest
+/// from the bands' own members, instead of counting as the top; a band the
+/// operator set is never replaced.
 #[test]
-fn a_named_model_off_the_ladder_takes_its_benchmark_level() {
-    let shipped = cairn_models::types::benchmarks::shipped();
-    let placed = shipped
-        .model("claude-opus-4.6")
-        .expect("the shipped fit places claude-opus-4.6")
-        .clone();
+fn a_named_model_in_no_band_takes_its_suggested_band() {
     let mut catalog = catalog();
     catalog.providers.push(provider(
         "openrouter",
-        vec![discovered("anthropic/claude-opus-4.6", &[], None)],
+        vec![
+            discovered("anthropic/claude-opus-4.6", &[], None),
+            discovered("anthropic/claude-opus-4.5", &[], None),
+            discovered("openai/gpt-5.5", &[], None),
+        ],
     ));
-    let mut models = models();
-    // With no calibration rung the benchmarks place nothing: the named model
-    // counts as the top, as a model off the ladder always has.
-    {
-        let ctx = SelectionContext {
-            models: &models,
-            catalog: &catalog,
-            supply: SupplyInputs {
-                store: None,
-                project_id: None,
-                assignments: &[],
-                provider_windows: &no_windows,
-                now: NOW,
-            },
-        };
-        let record = select(
-            &ctx,
-            &parse_allotment(&["sm", "openrouter/anthropic/claude-opus-4.6"]).unwrap(),
-            VerbKind::Session,
-            &ResolvedConstraints::default(),
-            &TopOfAllotment,
-        )
-        .unwrap();
-        let opus = record
-            .candidates
-            .iter()
-            .find(|c| c.model == "openrouter/anthropic/claude-opus-4.6")
-            .unwrap();
-        assert_eq!((opus.level, opus.level_source), (None, None));
-    }
-    // Two calibration rungs on the user's ladder set the scale.
-    models.ladder.push(rung("openrouter/openai/gpt-5.5", 0.9));
-    models
-        .ladder
-        .push(rung("openrouter/anthropic/claude-opus-4.5", 0.6));
-    let point = |id: &str, level: f64| {
-        let placed = shipped.model(id).expect("shipped");
-        cairn_config::allotment::CalibrationPoint {
-            at: placed.level,
-            low: placed.low,
-            high: placed.high,
-            level,
-        }
+    let rate = |model: &str| {
+        catalog
+            .benchmark("openrouter", model)
+            .expect("the shipped fit covers it")
+            .level
     };
-    let map = LevelMap::fit([point("gpt-5.5", 0.9), point("claude-opus-4.5", 0.6)])
-        .expect("gpt-5.5 and claude-opus-4.5 are distinguishable");
-    let position = map.position(placed.level);
-    let ctx = |models: &ModelsConfig| -> SelectionRecord {
+    let (opus_46, gpt_55) = (rate("anthropic/claude-opus-4.6"), rate("openai/gpt-5.5"));
+    let allotment = parse_allotment(&["sm", "openrouter/anthropic/claude-opus-4.6"]).unwrap();
+    let select_in = |models: &ModelsConfig| -> SelectionRecord {
         let ctx = SelectionContext {
             models,
             catalog: &catalog,
@@ -348,33 +357,67 @@ fn a_named_model_off_the_ladder_takes_its_benchmark_level() {
         };
         select(
             &ctx,
-            &parse_allotment(&["sm", "openrouter/anthropic/claude-opus-4.6"]).unwrap(),
+            &allotment,
             VerbKind::Session,
             &ResolvedConstraints::default(),
             &TopOfAllotment,
         )
         .unwrap()
     };
-    let record = ctx(&models);
-    let expected = models.band_of(position).unwrap().id;
-    assert_eq!(record.band.as_deref(), Some(expected.as_str()));
-    assert_eq!(chosen(&record), "openrouter/anthropic/claude-opus-4.6");
-    let opus = &record.candidates[0];
-    assert_eq!(opus.level, Some(position));
-    assert_eq!(opus.level_source, Some(LevelSource::Benchmarks));
+    let opus_in = |record: &SelectionRecord| {
+        record
+            .candidates
+            .iter()
+            .find(|c| c.model == "openrouter/anthropic/claude-opus-4.6")
+            .cloned()
+            .unwrap()
+    };
 
-    // A level the user set stands, whatever the benchmarks say.
+    // No band has a benchmarked member: nothing is suggested, and the named
+    // model counts as the top, as a model in no band always has.
+    let mut models = models();
+    let record = select_in(&models);
+    assert_eq!(
+        (opus_in(&record).band, opus_in(&record).band_source),
+        (None, None)
+    );
+
+    // Benchmarked members calibrate: lg's threshold is gpt-5.5's solve rate,
+    // md's is opus 4.5's.
+    models.ladder.push(rung("openrouter/openai/gpt-5.5", "lg"));
     models
         .ladder
-        .push(rung("openrouter/anthropic/claude-opus-4.6", 0.2));
-    let held = ctx(&models);
-    let opus = held
-        .candidates
-        .iter()
-        .find(|c| c.model == "openrouter/anthropic/claude-opus-4.6")
-        .unwrap();
-    assert_eq!(opus.level, Some(0.2));
-    assert_eq!(opus.level_source, Some(LevelSource::Set));
+        .push(rung("openrouter/anthropic/claude-opus-4.5", "md"));
+    // Below lg's threshold it is md: either md's threshold is met, or md is
+    // the lowest band with one.
+    let expected = if opus_46 >= gpt_55 { "lg" } else { "md" };
+    let record = select_in(&models);
+    assert_eq!(record.band.as_deref(), Some(expected));
+    assert_eq!(chosen(&record), "openrouter/anthropic/claude-opus-4.6");
+    let opus = opus_in(&record);
+    assert_eq!(opus.band.as_deref(), Some(expected));
+    assert_eq!(
+        opus.band_source,
+        Some(cairn_config::allotment::BandSource::Benchmarks)
+    );
+    assert!(
+        record
+            .provenance
+            .contains(&format!("band {expected} suggested by benchmarks")),
+        "{}",
+        record.provenance
+    );
+
+    // A band the operator set stands, whatever the benchmarks say.
+    models
+        .ladder
+        .push(rung("openrouter/anthropic/claude-opus-4.6", "sm"));
+    let held = opus_in(&select_in(&models));
+    assert_eq!(held.band.as_deref(), Some("sm"));
+    assert_eq!(
+        held.band_source,
+        Some(cairn_config::allotment::BandSource::Ladder)
+    );
 }
 
 #[test]
@@ -519,4 +562,29 @@ fn the_record_round_trips_through_json() {
     let json = serde_json::to_string(&record).unwrap();
     let back: SelectionRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(back, record);
+}
+
+/// A record stored before bands became sets carries a requirement
+/// `capability` and candidate `level`s; it still reads, without them.
+#[test]
+fn a_record_stored_with_levels_still_reads() {
+    let stored = r#"{
+        "allotment": ["sm", "md", "lg"],
+        "requirement": {"capability": {"kind": "top"}, "effort": null, "source": {"kind": "allotmentTop"}, "note": "lg = top of [sm, md, lg]"},
+        "band": "lg",
+        "candidates": [
+            {"model": "codex/gpt-5.6-sol", "level": 0.85, "band": "lg", "maker": "openai", "class": "expiring", "note": "cheap"},
+            {"model": "claude/fable", "level": 0.9, "levelSource": "benchmarks", "band": "lg", "maker": null, "class": null, "note": "set aside"}
+        ],
+        "chosen": {"backend": "codex", "model": "gpt-5.6-sol"},
+        "maker": "openai",
+        "extras": {},
+        "provenance": "lg = top of [sm, md, lg] → codex/gpt-5.6-sol"
+    }"#;
+    let record: SelectionRecord = serde_json::from_str(stored).unwrap();
+    assert_eq!(record.band.as_deref(), Some("lg"));
+    assert_eq!(record.candidates.len(), 2);
+    assert_eq!(record.candidates[1].band_source, None);
+    assert_eq!(record.requirement.source, RequirementSource::AllotmentTop);
+    assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
 }

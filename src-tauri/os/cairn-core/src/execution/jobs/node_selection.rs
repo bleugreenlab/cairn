@@ -407,48 +407,59 @@ pub(super) mod tests {
     use super::*;
     use crate::models::UpdateSettings;
     use crate::orchestrator::models::tests::bare_orchestrator;
-    use cairn_config::allotment::{
-        model_ref, parse_model_ref, Level, ModelsConfig, Pool, PoolKind, Rung,
-    };
+    use cairn_config::allotment::{model_ref, parse_model_ref, ModelsConfig, Pool, PoolKind, Rung};
     use cairn_models::types::catalog::{claude_models, DiscoveredModel, ProviderModelCatalog};
 
-    fn band(id: &str, min: f64) -> Pool {
+    fn band(id: &str) -> Pool {
         Pool {
             id: id.into(),
+            name: None,
             description: format!("{id} work"),
-            kind: PoolKind::Band { min },
+            kind: PoolKind::Band,
         }
     }
 
-    fn rung(model: &str, level: f64) -> Rung {
+    fn rung(model: &str, band: &str) -> Rung {
         Rung {
             model: parse_model_ref(model).unwrap(),
-            level: Some(Level::set(level)),
+            band: Some(band.into()),
             options: Default::default(),
         }
     }
 
-    /// sm, md and lg bands over `rungs`.
-    fn ladder(rungs: &[(&str, f64)]) -> ModelsConfig {
+    /// lg, md and sm bands over `rungs`.
+    fn ladder(rungs: &[(&str, &str)]) -> ModelsConfig {
         ModelsConfig {
-            pools: vec![band("sm", 0.0), band("md", 0.34), band("lg", 0.67)],
+            pools: vec![band("lg"), band("md"), band("sm")],
             ladder: rungs
                 .iter()
-                .map(|(model, level)| rung(model, *level))
+                .map(|(model, band)| rung(model, band))
                 .collect(),
             ..ModelsConfig::default()
         }
     }
 
-    /// Each band holds one Anthropic and one OpenAI model, OpenAI's higher,
-    /// so an unconstrained node picks OpenAI and a reviewer must not.
+    /// md and lg each hold one Anthropic and one OpenAI model, and Claude
+    /// leads the provider order, so an unconstrained node picks Anthropic and
+    /// a reviewer must not.
     pub(in crate::execution::jobs) fn two_makers() -> ModelsConfig {
         ladder(&[
-            ("claude/haiku", 0.17),
-            ("claude/sonnet", 0.45),
-            ("codex/gpt-5.6-terra", 0.5),
-            ("claude/opus", 0.83),
-            ("codex/gpt-5.6-sol", 0.85),
+            ("claude/haiku", "sm"),
+            ("claude/sonnet", "md"),
+            ("codex/gpt-5.6-terra", "md"),
+            ("claude/opus", "lg"),
+            ("codex/gpt-5.6-sol", "lg"),
+        ])
+    }
+
+    /// Codex's sol alone at the top, so an unconstrained node picks it over
+    /// the provider order.
+    pub(in crate::execution::jobs) fn codex_on_top() -> ModelsConfig {
+        ladder(&[
+            ("claude/haiku", "sm"),
+            ("claude/sonnet", "md"),
+            ("claude/opus", "md"),
+            ("codex/gpt-5.6-sol", "lg"),
         ])
     }
 
@@ -491,7 +502,8 @@ pub(super) mod tests {
     }
 
     /// `orch` selects within `models` on Claude and Codex, with no accounts, so
-    /// supply orders by ladder level.
+    /// every candidate costs the same and provider order (the catalog's:
+    /// Claude, then Codex) decides.
     pub(in crate::execution::jobs) fn serve_claude_and_codex(
         orch: &Orchestrator,
         models: ModelsConfig,
@@ -664,7 +676,7 @@ pub(super) mod tests {
         let after = preview().await;
         let review = step(&after, "review").record().cloned().unwrap();
         assert_eq!(review, predicted_review);
-        assert_eq!(model_ref(&review.chosen), "claude/sonnet");
+        assert_eq!(model_ref(&review.chosen), "codex/gpt-5.6-terra");
         assert_eq!(
             unsubjected(review),
             unsubjected(launch(&orch, &db, "review").unwrap())
@@ -675,13 +687,16 @@ pub(super) mod tests {
     async fn a_node_stores_its_selection_at_launch_and_a_resumed_job_keeps_it() {
         let (orch, db, _repo) = execution(two_makers(), &[("builder-1", None, None)]).await;
         let stored = launch(&orch, &db, "builder-1").unwrap();
-        assert_eq!(model_ref(&stored.chosen), "codex/gpt-5.6-sol");
+        assert_eq!(model_ref(&stored.chosen), "claude/opus");
         assert_eq!(stored.subject.job_id.as_deref(), Some("builder-1"));
-        assert_eq!(job(&db, "builder-1").model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(job(&db, "builder-1").model.as_deref(), Some("opus"));
 
-        // The ladder moves: a node launching now would take opus.
+        // The ladder moves: a node launching now would take sol.
         orch.update_settings(UpdateSettings {
-            models: Some(ladder(&[("claude/opus", 0.9), ("codex/gpt-5.6-sol", 0.7)])),
+            models: Some(ladder(&[
+                ("claude/opus", "md"),
+                ("codex/gpt-5.6-sol", "lg"),
+            ])),
             ..Default::default()
         })
         .unwrap();
@@ -689,7 +704,7 @@ pub(super) mod tests {
             .preview_selection(Some("p"), Some(&["lg".to_string()]), VerbKind::Session)
             .record
             .unwrap();
-        assert_eq!(model_ref(&now.chosen), "claude/opus");
+        assert_eq!(model_ref(&now.chosen), "codex/gpt-5.6-sol");
 
         // Resumed: the job keeps its launch fact and its record.
         select_job_model(&orch, &db, &job(&db, "builder-1"), None).unwrap();
@@ -712,7 +727,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(
             agent.selection.as_ref().map(model_ref).as_deref(),
-            Some("codex/gpt-5.6-sol")
+            Some("claude/opus")
         );
         assert_eq!(agent.extras.as_ref(), Some(&stored.extras));
     }
@@ -724,7 +739,7 @@ pub(super) mod tests {
     async fn a_forking_task_selects_on_its_forked_sessions_provider() {
         let codex_only: &[&str] = &["codex/gpt-5.6-sol"];
         let (orch, db, _repo) = execution(
-            two_makers(),
+            codex_on_top(),
             &[
                 ("task-fork", None, None),
                 ("task-codex", Some(codex_only), None),
@@ -762,7 +777,7 @@ pub(super) mod tests {
         }
 
         // Unrestricted, [sm, md, lg] takes Codex's sol; the fork keeps it on
-        // Claude, where the parent's session lives.
+        // Claude, where the parent's session lives, in the top band it has.
         let forked = launch(&orch, &db, "task-fork").unwrap();
         assert_eq!(model_ref(&forked.chosen), "claude/opus");
 
@@ -772,18 +787,18 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reviewer_reads_its_builders_stored_choice_and_relaxes_only_the_band() {
-        let terra_lg: &[&str] = &["codex/gpt-5.6-terra", "lg"];
-        let md_sol: &[&str] = &["md", "codex/gpt-5.6-sol"];
-        let openai_only: &[&str] = &["codex/gpt-5.6-sol", "codex/gpt-5.6-terra"];
+        let sonnet_lg: &[&str] = &["claude/sonnet", "lg"];
+        let md_opus: &[&str] = &["md", "claude/opus"];
+        let anthropic_only: &[&str] = &["claude/opus", "claude/sonnet"];
         let (orch, db, _repo) = execution(
             two_makers(),
             &[
                 ("builder-1", Some(&["md"]), None),
                 ("builder-2", Some(&["lg"]), None),
                 ("review-same", None, Some("builder-1")),
-                ("review-up", Some(terra_lg), Some("builder-1")),
-                ("review-down", Some(md_sol), Some("builder-2")),
-                ("review-none", Some(openai_only), Some("builder-2")),
+                ("review-up", Some(sonnet_lg), Some("builder-1")),
+                ("review-down", Some(md_opus), Some("builder-2")),
+                ("review-none", Some(anthropic_only), Some("builder-2")),
                 ("builder-pinned", None, None),
                 ("review-pinned", None, Some("builder-pinned")),
             ],
@@ -796,26 +811,26 @@ pub(super) mod tests {
 
         assert_eq!(
             model_ref(&launch(&orch, &db, "builder-1").unwrap().chosen),
-            "codex/gpt-5.6-terra"
+            "claude/sonnet"
         );
         assert_eq!(
             model_ref(&launch(&orch, &db, "builder-2").unwrap().chosen),
-            "codex/gpt-5.6-sol"
+            "claude/opus"
         );
 
         // The builder's band, another maker.
         let same = launch(&orch, &db, "review-same").unwrap();
-        assert_eq!(model_ref(&same.chosen), "claude/sonnet");
+        assert_eq!(model_ref(&same.chosen), "codex/gpt-5.6-terra");
         assert_eq!(same.band.as_deref(), Some("md"));
         assert!(same.relaxations.is_empty(), "{:?}", same.relaxations);
 
         // md holds only the builder's maker here: up to lg first.
         let up = launch(&orch, &db, "review-up").unwrap();
-        assert_eq!(model_ref(&up.chosen), "claude/opus");
+        assert_eq!(model_ref(&up.chosen), "codex/gpt-5.6-sol");
 
         // Nothing above lg: down to md.
         let down = launch(&orch, &db, "review-down").unwrap();
-        assert_eq!(model_ref(&down.chosen), "claude/sonnet");
+        assert_eq!(model_ref(&down.chosen), "codex/gpt-5.6-terra");
 
         // A pinned builder stores its pin as its choice, so its reviewer has
         // one to read: the band of the pin's ladder entry, its maker.
@@ -833,13 +848,10 @@ pub(super) mod tests {
         let reads_pin = launch(&orch, &db, "review-pinned").unwrap();
         assert_eq!(model_ref(&reads_pin.chosen), "codex/gpt-5.6-sol");
 
-        // Every band holds only OpenAI: the maker rule gives way rather than
-        // refusing the launch, and the stored line says so.
+        // Every band holds only Anthropic: the maker rule gives way rather
+        // than refusing the launch, and the stored line says so.
         let open = launch(&orch, &db, "review-none").unwrap();
-        assert_eq!(model_ref(&open.chosen), "codex/gpt-5.6-sol");
-        assert_eq!(
-            job(&db, "review-none").model.as_deref(),
-            Some("gpt-5.6-sol")
-        );
+        assert_eq!(model_ref(&open.chosen), "claude/opus");
+        assert_eq!(job(&db, "review-none").model.as_deref(), Some("opus"));
     }
 }

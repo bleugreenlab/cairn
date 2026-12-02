@@ -1,12 +1,11 @@
 //! Model pools, the capability ladder, and allotments.
 //!
-//! A **pool** is a named, described set of models the user owns. A *band*
-//! pool is a slice of the **ladder**: every model on the ladder has a level in
-//! 0..1, and a band pool holds the entries whose level falls between its own
-//! `min` and the next band's. A *set* pool is hand-picked. `sm`, `md` and `lg`
-//! are seeded band pools, not built-in meanings: the user may rename,
-//! redescribe or delete them. Each pool carries a description because the
-//! judgment that later picks within an allotment reads it.
+//! A **pool** is a named set of models the user owns. A *band* pool is one
+//! rung of the **ladder**: an unordered set of models the operator considers
+//! equally capable. Bands are ranked by where they appear in `pools`, highest
+//! first, and by nothing else; inside a band selection takes the cheapest
+//! supply. A *set* pool is hand-picked. `sm`, `md` and `lg` are seeded band
+//! pools, not built-in meanings: the user may rename or delete them.
 //!
 //! An **allotment** is what a definition or recipe node names: any union of
 //! pools and specific `provider/model` pairs (`models: [sm, md, lg]`,
@@ -15,8 +14,9 @@
 //!
 //! This module is configuration only: the shapes, their grammar and
 //! validation, how an allotment expands into candidates on bands, and the
-//! one-time conversion from the tier x provider preset grid. Choosing among
-//! candidates (requirement, constraints, supply) belongs to cairn-core.
+//! conversions from the shapes it replaced (the tier x provider preset grid,
+//! and numeric ladder levels). Choosing among candidates (requirement,
+//! constraints, supply) belongs to cairn-core.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -26,9 +26,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::{Model, ModelSelection, Preset, PresetOptionValue, RuntimeExtras};
 
 /// The `models` settings key.
+///
+/// Reading it converts the retired numeric shape (band pools with
+/// `band: {min}` and ladder entries with a `level`), so every reader sees
+/// bands; see [`read_models`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "ModelsFile")]
 pub struct ModelsConfig {
+    /// Band pools, highest first, and set pools.
     #[serde(default)]
     pub pools: Vec<Pool>,
     #[serde(default)]
@@ -57,20 +62,57 @@ impl Default for ModelsConfig {
     }
 }
 
-/// A named, described set of models.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsFile {
+    #[serde(default)]
+    pools: Vec<PoolFile>,
+    #[serde(default)]
+    ladder: Vec<RungFile>,
+    #[serde(default = "default_default_models")]
+    default_models: Vec<AllotmentEntry>,
+    #[serde(default)]
+    conversion_notes: Vec<String>,
+}
+
+impl TryFrom<ModelsFile> for ModelsConfig {
+    type Error = String;
+
+    fn try_from(file: ModelsFile) -> Result<Self, String> {
+        let (pools, ladder, _) = read_models(file.pools, file.ladder, false)?;
+        Ok(Self {
+            pools,
+            ladder,
+            default_models: file.default_models,
+            conversion_notes: file.conversion_notes,
+        })
+    }
+}
+
+/// A named set of models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "PoolFile", into = "PoolFile")]
 pub struct Pool {
     pub id: String,
+    /// What the Models page calls it (`Large` for `lg`); the id when unset.
+    /// Renaming changes this alone, so definitions naming the id still read.
+    pub name: Option<String>,
     pub description: String,
     pub kind: PoolKind,
 }
 
+impl Pool {
+    /// The name a person reads: `name`, else the id.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PoolKind {
-    /// Every ladder entry whose level is at least `min` and below the next
-    /// band's `min` (1.0 inclusive for the highest band).
-    Band { min: f64 },
+    /// The ladder entries whose `band` is this pool's id. Its rank is its
+    /// place among the band pools.
+    Band,
     /// Hand-picked models.
     Set { members: Vec<ModelSelection> },
 }
@@ -79,7 +121,9 @@ pub enum PoolKind {
 #[serde(rename_all = "camelCase")]
 struct PoolFile {
     id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     band: Option<BandFile>,
@@ -87,38 +131,52 @@ struct PoolFile {
     members: Option<Vec<String>>,
 }
 
+/// `band: true`, or the retired `band: {min: ..}` a `models` read converts.
 #[derive(Serialize, Deserialize)]
-struct BandFile {
-    min: f64,
+#[serde(untagged)]
+enum BandFile {
+    Flag(bool),
+    Retired { min: f64 },
 }
 
 impl TryFrom<PoolFile> for Pool {
     type Error = String;
 
     fn try_from(file: PoolFile) -> Result<Self, String> {
-        let kind = match (file.band, file.members) {
-            (Some(band), None) => PoolKind::Band { min: band.min },
-            (None, Some(members)) => PoolKind::Set {
+        let band = match file.band {
+            Some(BandFile::Flag(flag)) => flag,
+            Some(BandFile::Retired { .. }) => {
+                return Err(format!(
+                    "pool '{}' has `band: {{ min: .. }}`, which was retired; write `band: true`: bands rank by their order in `pools`, highest first",
+                    file.id
+                ))
+            }
+            None => false,
+        };
+        let kind = match (band, file.members) {
+            (true, None) => PoolKind::Band,
+            (false, Some(members)) => PoolKind::Set {
                 members: members
                     .iter()
                     .map(|member| parse_model_ref(member))
                     .collect::<Result<_, _>>()?,
             },
-            (Some(_), Some(_)) => {
+            (true, Some(_)) => {
                 return Err(format!(
                     "pool '{}' has both `band` and `members`; a pool is a band of the ladder or a hand-picked set, not both",
                     file.id
                 ))
             }
-            (None, None) => {
+            (false, None) => {
                 return Err(format!(
-                    "pool '{}' needs `band: {{ min: .. }}` or `members: [provider/model, ..]`",
+                    "pool '{}' needs `band: true` or `members: [provider/model, ..]`",
                     file.id
                 ))
             }
         };
         Ok(Pool {
             id: file.id,
+            name: file.name.filter(|name| !name.trim().is_empty()),
             description: file.description,
             kind,
         })
@@ -128,11 +186,12 @@ impl TryFrom<PoolFile> for Pool {
 impl From<Pool> for PoolFile {
     fn from(pool: Pool) -> Self {
         let (band, members) = match pool.kind {
-            PoolKind::Band { min } => (Some(BandFile { min }), None),
+            PoolKind::Band => (Some(BandFile::Flag(true)), None),
             PoolKind::Set { members } => (None, Some(members.iter().map(model_ref).collect())),
         };
         PoolFile {
             id: pool.id,
+            name: pool.name,
             description: pool.description,
             band,
             members,
@@ -140,7 +199,7 @@ impl From<Pool> for PoolFile {
     }
 }
 
-/// One model's place on the ladder and how it launches.
+/// One model's band and how it launches.
 ///
 /// A rung carries no effort: effort is a property of the work, so a launch
 /// takes its requirement's effort, else the provider's default.
@@ -152,10 +211,10 @@ pub struct Rung {
         deserialize_with = "deserialize_model_ref"
     )]
     pub model: ModelSelection,
-    /// Capability on 0..1, with where that number came from. `None` keeps the
-    /// entry's launch options without placing it on the ladder.
+    /// The band pool it belongs to. `None` keeps the entry's launch options
+    /// without putting it in any band.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level: Option<Level>,
+    pub band: Option<String>,
     /// Launch options other than effort (`serviceTier`, `fastMode`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, PresetOptionValue>,
@@ -179,98 +238,153 @@ impl Rung {
 
 const EFFORT_OPTION: &str = "reasoningEffort";
 
-/// A model's position on the ladder and its provenance.
-///
-/// A record rather than a bare number so a position can say whether a person
-/// set it, Cairn seeded it, or a measurement put it there, and so later
-/// refinements (a per-kind adjustment, a calibration from escalations) extend
-/// the record instead of reshaping the ladder. In YAML a bare number is a
-/// level the operator set.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "LevelFile", into = "LevelFile")]
-pub struct Level {
-    pub value: f64,
-    pub source: LevelSource,
-    /// What the number was derived from, in words ("converted from the md
-    /// tier"). Required in spirit for anything but [`LevelSource::Set`].
-    pub from: Option<String>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RungFile {
+    #[serde(deserialize_with = "deserialize_model_ref")]
+    model: ModelSelection,
+    #[serde(default)]
+    band: Option<String>,
+    /// The retired numeric position a `models` read converts to a band.
+    #[serde(default)]
+    level: Option<RetiredLevel>,
+    #[serde(default)]
+    options: BTreeMap<String, PresetOptionValue>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LevelSource {
-    /// A person chose it.
-    #[default]
-    Set,
-    /// Cairn proposed it as a starting point.
-    Seeded,
-    /// Measured from outcomes.
-    Measured,
-    /// Placed at run time by the shipped benchmark fit, for a model with no
-    /// stored level. Never stored: a ladder rung carrying it is refused, so
-    /// a benchmark refresh can never move a level the ladder holds.
-    Benchmarks,
-}
-
-impl Level {
-    pub fn set(value: f64) -> Self {
-        Self {
-            value,
-            source: LevelSource::Set,
-            from: None,
-        }
-    }
-
-    pub fn seeded(value: f64, from: impl Into<String>) -> Self {
-        Self {
-            value,
-            source: LevelSource::Seeded,
-            from: Some(from.into()),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
+/// A retired ladder level: a bare number, or `{value, source?, from?}`.
+#[derive(Deserialize)]
 #[serde(untagged)]
-enum LevelFile {
+enum RetiredLevel {
     Bare(f64),
-    Sourced {
-        value: f64,
-        #[serde(default)]
-        source: LevelSource,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<String>,
-    },
+    Sourced { value: f64 },
 }
 
-impl From<LevelFile> for Level {
-    fn from(file: LevelFile) -> Self {
-        match file {
-            LevelFile::Bare(value) => Level::set(value),
-            LevelFile::Sourced {
-                value,
-                source,
-                from,
-            } => Level {
-                value,
-                source,
-                from,
-            },
+impl RetiredLevel {
+    fn value(&self) -> f64 {
+        match self {
+            Self::Bare(value) | Self::Sourced { value } => *value,
         }
     }
 }
 
-impl From<Level> for LevelFile {
-    fn from(level: Level) -> Self {
-        match (level.source, level.from) {
-            (LevelSource::Set, None) => LevelFile::Bare(level.value),
-            (source, from) => LevelFile::Sourced {
-                value: level.value,
-                source,
-                from,
-            },
+/// Where a level fell when no band of the file being read says: equal
+/// spacing over the seeded bands, which is the spacing seeded workspaces had.
+const SEED_LEVEL_MINS: &[(&str, f64)] = &[("xl", 0.75), ("lg", 0.5), ("md", 0.25), ("sm", 0.0)];
+
+/// Pools and ladder entries as read, with the retired numeric shape
+/// converted: band pools that carried `band: {min}` are ordered by it,
+/// highest first, and become `band: true` (a seeded id gains its name); a
+/// ladder entry's `level` becomes the band whose `[min, next min)` holds it,
+/// a level below every min going to the lowest band. An entry's own `band`
+/// wins over its level, and no entry is ever dropped.
+///
+/// The mins come from this file's retired bands. A workspace file with none
+/// spaces its own band pools evenly, else uses [`SEED_LEVEL_MINS`]. A project
+/// overlay with none (one that only moved models) cannot know the band table
+/// it was written against, so with `defer` its levels come back unresolved,
+/// for [`ModelsOverlay::resolve_retired_levels`] to place against the
+/// workspace's.
+fn read_models(
+    pools: Vec<PoolFile>,
+    ladder: Vec<RungFile>,
+    defer: bool,
+) -> Result<(Vec<Pool>, Vec<Rung>, Vec<(ModelSelection, f64)>), String> {
+    let mut retired: Vec<(f64, PoolFile)> = Vec::new();
+    let mut rest: Vec<PoolFile> = Vec::new();
+    for mut pool in pools {
+        match pool.band {
+            Some(BandFile::Retired { min }) => {
+                pool.band = Some(BandFile::Flag(true));
+                if pool.name.is_none() {
+                    pool.name = seed_band_name(&pool.id).map(str::to_string);
+                }
+                retired.push((min, pool));
+            }
+            _ => rest.push(pool),
         }
     }
+    retired.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let mut mins: Vec<(String, f64)> = retired
+        .iter()
+        .map(|(min, pool)| (pool.id.clone(), *min))
+        .collect();
+    let pools: Vec<PoolFile> = retired
+        .into_iter()
+        .map(|(_, pool)| pool)
+        .chain(rest)
+        .collect();
+    let defer = defer && mins.is_empty();
+    if mins.is_empty() {
+        let bands: Vec<&str> = pools
+            .iter()
+            .filter(|pool| matches!(pool.band, Some(BandFile::Flag(true))))
+            .map(|pool| pool.id.as_str())
+            .collect();
+        let count = bands.len() as f64;
+        mins = if bands.is_empty() {
+            SEED_LEVEL_MINS
+                .iter()
+                .map(|(id, min)| (id.to_string(), *min))
+                .collect()
+        } else {
+            bands
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (id.to_string(), (count - 1.0 - index as f64) / count))
+                .collect()
+        };
+    }
+    let band_at = |level: f64| band_in(&mins, level);
+    let mut deferred: Vec<(ModelSelection, f64)> = Vec::new();
+    let ladder = ladder
+        .into_iter()
+        .map(|rung| {
+            let band = match (rung.band, rung.level) {
+                (Some(band), _) => Some(band),
+                (None, Some(level)) if defer => {
+                    deferred.push((rung.model.clone(), level.value()));
+                    None
+                }
+                (None, level) => level.and_then(|level| band_at(level.value())),
+            };
+            Rung {
+                band,
+                model: rung.model,
+                options: rung.options,
+            }
+        })
+        .collect();
+    let pools = pools
+        .into_iter()
+        .map(Pool::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok((pools, ladder, deferred))
+}
+
+/// The band whose `[min, next min)` holds `level` in `mins` (highest first),
+/// a level below every min falling to the lowest band.
+fn band_in(mins: &[(String, f64)], level: f64) -> Option<String> {
+    mins.iter()
+        .find(|(_, min)| level >= *min)
+        .or_else(|| mins.last())
+        .map(|(id, _)| id.clone())
+}
+
+/// Whether a `models` value (workspace key or project overlay) still holds
+/// the retired numeric shape: a band pool with `band: {min}`, or a ladder
+/// entry with a `level`. Reading converts it either way; this is what says
+/// the file on disk should be rewritten, or a write refused.
+pub fn holds_retired_levels(models: &serde_json::Value) -> bool {
+    let listed = |key: &str| {
+        models
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    listed("pools").any(|pool| pool.get("band").is_some_and(serde_json::Value::is_object))
+        || listed("ladder").any(|rung| rung.get("level").is_some())
 }
 
 /// One entry of an allotment: a pool, or one model on one provider.
@@ -445,19 +559,19 @@ fn deserialize_model_ref<'de, D: Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct Band {
     pub id: String,
-    pub min: f64,
-    /// The next band's `min`, or 1.0 for the highest band.
-    pub max: f64,
+    /// What a person reads: the pool's `name`, else its id.
+    pub name: String,
 }
 
-impl Band {
-    pub fn centre(&self) -> f64 {
-        round2(self.min + (self.max - self.min) / 2.0)
-    }
-}
-
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
+/// How a candidate came to be in its band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BandSource {
+    /// Its ladder entry names the band.
+    Ladder,
+    /// It has no ladder band, and the shipped benchmark fit suggested one.
+    /// Never stored: a suggestion places a candidate for one selection only.
+    Benchmarks,
 }
 
 /// One model an allotment can run, where it sits, and how it launches.
@@ -466,16 +580,11 @@ fn round2(x: f64) -> f64 {
 pub struct Candidate {
     #[serde(serialize_with = "serialize_model_ref")]
     pub model: ModelSelection,
-    /// Its ladder level, when it has one: the stored level, or for a model
-    /// with none, where the benchmarks place it.
-    pub level: Option<f64>,
-    /// Where `level` came from. [`LevelSource::Benchmarks`] marks a
-    /// placement rather than a stored level.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub level_source: Option<LevelSource>,
-    /// The band its level falls in. `None` for a model off the ladder, which
-    /// counts as the top of the allotment that names it.
+    /// Its band. `None` for a model in no band, which counts as the top of
+    /// the allotment that names it.
     pub band: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_source: Option<BandSource>,
     /// Named directly in the allotment rather than reached through a pool.
     pub named: bool,
     #[serde(skip)]
@@ -487,30 +596,23 @@ pub struct Candidate {
 #[serde(rename_all = "camelCase")]
 pub struct ExpandedAllotment {
     pub entries: Vec<AllotmentEntry>,
-    /// Every model the allotment can run, each once, highest level first and
-    /// models off the ladder ahead of all of them.
+    /// Every model the allotment can run, each once: models in no band
+    /// first, then by band, highest first, then by `provider/model`.
     pub candidates: Vec<Candidate>,
-    /// The bands its laddered candidates occupy, lowest first.
+    /// The bands its candidates occupy, highest first.
     pub bands: Vec<Band>,
 }
 
 impl ExpandedAllotment {
-    /// The allotment's highest band, `None` when no candidate is on the
-    /// ladder (every candidate is then the top).
+    /// The allotment's highest band, `None` when no candidate is in a band
+    /// (every candidate is then the top).
     pub fn top(&self) -> Option<&Band> {
-        self.bands.last()
-    }
-
-    /// The lowest band whose upper bound reaches `x`, else the top band.
-    pub fn band_at(&self, x: f64) -> Option<&Band> {
-        self.bands
-            .iter()
-            .find(|band| band.max >= x)
-            .or_else(|| self.top())
+        self.bands.first()
     }
 
     /// The candidates in `band` (an allotment band id, or `None` for the
-    /// top when nothing is laddered). Models off the ladder belong to the top.
+    /// top when no candidate is in a band). Models in no band belong to the
+    /// top.
     pub fn in_band(&self, band: Option<&str>) -> Vec<&Candidate> {
         let top = self.top().map(|top| top.id.as_str());
         self.candidates
@@ -523,122 +625,21 @@ impl ExpandedAllotment {
             .collect()
     }
 
-    /// The band ids to try after `band` when nothing in it satisfies a
+    /// The bands to try after `band` when nothing in it satisfies a
     /// constraint: each nearer band above, then each nearer band below.
     pub fn relaxations_from(&self, band: &str) -> Vec<&Band> {
         let Some(index) = self.bands.iter().position(|known| known.id == band) else {
             return Vec::new();
         };
-        let above = self.bands[index + 1..].iter();
-        let below = self.bands[..index].iter().rev();
+        let above = self.bands[..index].iter().rev();
+        let below = self.bands[index + 1..].iter();
         above.chain(below).collect()
     }
 }
 
-/// A monotone map from another 0..1 scale onto this ladder's levels, fitted
-/// through pairs (the other scale's value, the level the ladder holds) for the
-/// same models.
-///
-/// The benchmark fit's levels are expected solve rates, not positions on a
-/// user's ladder: the shipped ones span roughly 0.3 to 0.8 while a seeded
-/// ladder runs 0.17 to 0.835. Placing a model the ladder holds no level for
-/// goes through this map, fitted on the models the ladder does hold, so it
-/// lands where the user's own levels say models like it belong.
-///
-/// Points the other scale cannot tell apart fix no scale between them: two
-/// calibration models inside each other's intervals would turn noise into a
-/// band boundary. So points are first pooled while a point's interval
-/// overlaps the interval of its group's first point. The pooled points are
-/// then fitted isotonically (pool-adjacent-violators, sorted by the other
-/// scale), interpolated linearly between them, and extended beyond the ends
-/// at the map's own overall slope, so the outside sits on the same scale as
-/// the inside. The result is clamped to 0..1.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LevelMap {
-    points: Vec<(f64, f64)>,
-}
-
-/// One model the ladder holds a level for and the other scale also places:
-/// where the other scale puts it (`at`, with its interval) and its level here.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CalibrationPoint {
-    pub at: f64,
-    pub low: f64,
-    pub high: f64,
-    pub level: f64,
-}
-
-impl LevelMap {
-    /// The map through `points`, or `None` when fewer than two
-    /// distinguishable points survive pooling (one point fixes no scale).
-    pub fn fit(points: impl IntoIterator<Item = CalibrationPoint>) -> Option<Self> {
-        let mut points: Vec<CalibrationPoint> = points
-            .into_iter()
-            .filter(|p| p.at.is_finite() && p.level.is_finite())
-            .collect();
-        points.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.level.total_cmp(&b.level)));
-        // Groups of points the other scale cannot tell apart, as (sum at,
-        // sum level, count, the group's first point's upper bound).
-        let mut groups: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for p in points {
-            match groups.last_mut() {
-                Some(group) if p.low <= group.3 => {
-                    group.0 += p.at;
-                    group.1 += p.level;
-                    group.2 += 1.0;
-                }
-                _ => groups.push((p.at, p.level, 1.0, p.high)),
-            }
-        }
-        // Blocks of (sum at, sum level, count); a block whose mean level is
-        // above the next one's, or that shares its position, is merged with it.
-        let mut blocks: Vec<(f64, f64, f64)> = Vec::new();
-        for (x, y, n, _) in groups {
-            blocks.push((x, y, n));
-            while blocks.len() >= 2 {
-                let (a, b) = (blocks[blocks.len() - 2], blocks[blocks.len() - 1]);
-                let violates = a.1 / a.2 > b.1 / b.2 || a.0 / a.2 >= b.0 / b.2;
-                if !violates {
-                    break;
-                }
-                blocks.pop();
-                let last = blocks.len() - 1;
-                blocks[last] = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
-            }
-        }
-        let points: Vec<(f64, f64)> = blocks.into_iter().map(|(x, y, n)| (x / n, y / n)).collect();
-        (points.len() >= 2).then_some(Self { points })
-    }
-
-    /// Where `x` on the other scale sits on this ladder.
-    pub fn position(&self, x: f64) -> f64 {
-        let points = &self.points;
-        let (first, last) = (points[0], points[points.len() - 1]);
-        let slope = (last.1 - first.1) / (last.0 - first.0);
-        let y = if x <= first.0 {
-            first.1 + (x - first.0) * slope
-        } else if x >= last.0 {
-            last.1 + (x - last.0) * slope
-        } else {
-            let i = points
-                .windows(2)
-                .position(|pair| x <= pair[1].0)
-                .expect("x lies inside the fitted range");
-            let ((x0, y0), (x1, y1)) = (points[i], points[i + 1]);
-            y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-        };
-        y.clamp(0.0, 1.0)
-    }
-
-    /// The pooled points the map runs through, lowest first.
-    pub fn points(&self) -> &[(f64, f64)] {
-        &self.points
-    }
-}
-
-/// The placement lookup for [`ModelsConfig::expand`] when nothing beyond the
-/// ladder places models.
-pub fn unplaced(_: &ModelSelection) -> Option<Level> {
+/// The suggestion lookup for [`ModelsConfig::expand`] when nothing beyond
+/// the ladder suggests bands.
+pub fn unplaced(_: &ModelSelection) -> Option<String> {
     None
 }
 
@@ -647,37 +648,22 @@ impl ModelsConfig {
         self.pools.iter().find(|pool| pool.id == id)
     }
 
-    /// The band pools, lowest first, each bounded above by the next.
+    /// The band pools, highest first.
     pub fn bands(&self) -> Vec<Band> {
-        let mut mins: Vec<(&str, f64)> = self
-            .pools
+        self.pools
             .iter()
-            .filter_map(|pool| match pool.kind {
-                PoolKind::Band { min } => Some((pool.id.as_str(), min)),
-                PoolKind::Set { .. } => None,
-            })
-            .collect();
-        mins.sort_by(|left, right| left.1.total_cmp(&right.1));
-        mins.iter()
-            .enumerate()
-            .map(|(index, (id, min))| Band {
-                id: id.to_string(),
-                min: *min,
-                max: mins.get(index + 1).map_or(1.0, |next| next.1),
+            .filter(|pool| pool.kind == PoolKind::Band)
+            .map(|pool| Band {
+                id: pool.id.clone(),
+                name: pool.label().to_string(),
             })
             .collect()
     }
 
-    /// The band `level` falls in. A level below the lowest band's `min` is
-    /// in the lowest band.
-    pub fn band_of(&self, level: f64) -> Option<Band> {
-        let bands = self.bands();
-        bands
-            .iter()
-            .rev()
-            .find(|band| level >= band.min)
-            .or_else(|| bands.first())
-            .cloned()
+    /// Whether `id` is a band pool.
+    pub fn is_band(&self, id: &str) -> bool {
+        self.pool(id)
+            .is_some_and(|pool| pool.kind == PoolKind::Band)
     }
 
     pub fn rung(&self, model: &ModelSelection) -> Option<&Rung> {
@@ -705,15 +691,15 @@ impl ModelsConfig {
 
     /// Expand an allotment into its candidates and bands.
     ///
-    /// `placed` says where something other than the ladder places a model
-    /// (the shipped benchmark fit). It is asked only for a model the
-    /// allotment reaches by name or through a set pool that has no stored
-    /// level; a stored level always wins, and band pools grow only from the
-    /// ladder itself. Pass [`unplaced`] when nothing else places models.
+    /// A model's band is its ladder entry's. `suggest` names a band for a
+    /// model the allotment reaches by name or through a set pool that has no
+    /// ladder band (the shipped benchmark fit); a ladder band always wins,
+    /// and band pools grow only from the ladder itself. Pass [`unplaced`]
+    /// when nothing suggests bands.
     pub fn expand(
         &self,
         allotment: &[AllotmentEntry],
-        placed: &dyn Fn(&ModelSelection) -> Option<Level>,
+        suggest: &dyn Fn(&ModelSelection) -> Option<String>,
     ) -> Result<ExpandedAllotment, String> {
         self.check_allotment(allotment)?;
         let mut candidates: Vec<Candidate> = Vec::new();
@@ -723,37 +709,33 @@ impl ModelsConfig {
                 return;
             }
             let rung = self.rung(model).cloned();
-            let level = rung
+            let stored = rung
                 .as_ref()
-                .and_then(|rung| rung.level.clone())
-                .or_else(|| placed(model));
-            let level_source = level.as_ref().map(|level| level.source);
-            let level = level.map(|level| level.value);
+                .and_then(|rung| rung.band.clone())
+                .filter(|band| self.is_band(band));
+            let (band, band_source) = match stored {
+                Some(band) => (Some(band), Some(BandSource::Ladder)),
+                None => match suggest(model).filter(|band| self.is_band(band)) {
+                    Some(band) => (Some(band), Some(BandSource::Benchmarks)),
+                    None => (None, None),
+                },
+            };
             candidates.push(Candidate {
                 model: model.clone(),
-                level,
-                level_source,
-                band: level
-                    .and_then(|level| self.band_of(level))
-                    .map(|band| band.id),
+                band,
+                band_source,
                 named,
                 rung,
             });
         };
-        let bands = self.bands();
         for entry in allotment {
             match entry {
                 AllotmentEntry::Model(model) => add(model, true),
                 AllotmentEntry::Pool(id) => match &self.pool(id).expect("checked").kind {
                     PoolKind::Set { members } => members.iter().for_each(|model| add(model, false)),
-                    PoolKind::Band { .. } => {
+                    PoolKind::Band => {
                         for rung in &self.ladder {
-                            let in_band = rung
-                                .level
-                                .as_ref()
-                                .and_then(|level| self.band_of(level.value))
-                                .is_some_and(|band| band.id == *id);
-                            if in_band {
+                            if rung.band.as_deref() == Some(id.as_str()) {
                                 add(&rung.model, false);
                             }
                         }
@@ -761,19 +743,25 @@ impl ModelsConfig {
                 },
             }
         }
-        candidates.sort_by(|left, right| match (left.level, right.level) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(left), Some(right)) => right.total_cmp(&left),
+        let bands = self.bands();
+        let rank = |band: &Option<String>| {
+            band.as_ref()
+                .and_then(|band| bands.iter().position(|known| known.id == *band))
+                .map_or(0, |index| index + 1)
+        };
+        candidates.sort_by(|left, right| {
+            rank(&left.band)
+                .cmp(&rank(&right.band))
+                .then_with(|| model_ref(&left.model).cmp(&model_ref(&right.model)))
         });
         let occupied: Vec<Band> = bands
-            .into_iter()
+            .iter()
             .filter(|band| {
                 candidates
                     .iter()
                     .any(|c| c.band.as_deref() == Some(&band.id))
             })
+            .cloned()
             .collect();
         Ok(ExpandedAllotment {
             entries: allotment.to_vec(),
@@ -797,44 +785,24 @@ impl ModelsConfig {
                 return Err(format!("two pools are named '{id}'"));
             }
             ids.push(id);
-            if let PoolKind::Band { min } = pool.kind {
-                if !(0.0..1.0).contains(&min) {
-                    return Err(format!(
-                        "band '{id}' starts at {min}; a band's min is in 0..1"
-                    ));
-                }
-            }
         }
-        let bands = self.bands();
-        for pair in bands.windows(2) {
-            if pair[0].min == pair[1].min {
-                return Err(format!(
-                    "bands '{}' and '{}' both start at {}",
-                    pair[0].id, pair[1].id, pair[0].min
-                ));
-            }
-        }
+        let bands: Vec<String> = self.bands().into_iter().map(|band| band.id).collect();
         let mut models: Vec<&ModelSelection> = Vec::new();
         for rung in &self.ladder {
             if models.contains(&&rung.model) {
                 return Err(format!("{} is on the ladder twice", model_ref(&rung.model)));
             }
             models.push(&rung.model);
-            if rung
-                .level
-                .as_ref()
-                .is_some_and(|level| level.source == LevelSource::Benchmarks)
-            {
-                return Err(format!(
-                    "{}'s level has source 'benchmarks', which is a placement the benchmarks make at run time and is never stored; set the level (or record it as seeded from the benchmarks) instead",
-                    model_ref(&rung.model)
-                ));
-            }
-            if let Some(value) = rung.level.as_ref().map(|level| level.value) {
-                if !(0.0..=1.0).contains(&value) {
+            if let Some(band) = &rung.band {
+                if !bands.contains(band) {
                     return Err(format!(
-                        "{}'s level is {value}; it is a position in 0..1",
-                        model_ref(&rung.model)
+                        "{} is in band '{band}', which is not a band pool (bands: {})",
+                        model_ref(&rung.model),
+                        if bands.is_empty() {
+                            "none".to_string()
+                        } else {
+                            bands.join(", ")
+                        }
                     ));
                 }
             }
@@ -844,8 +812,9 @@ impl ModelsConfig {
     }
 
     /// Lay a project overlay over this workspace config: pools merge by id
-    /// and ladder entries by model, the overlay winning; a `defaultModels`
-    /// the overlay sets replaces the workspace's.
+    /// and ladder entries by model, the overlay winning; a band pool the
+    /// workspace lacks ranks below its bands. A `defaultModels` the overlay
+    /// sets replaces the workspace's.
     pub fn overlay(&mut self, overlay: &ModelsOverlay) {
         for pool in &overlay.pools {
             match self.pools.iter_mut().find(|known| known.id == pool.id) {
@@ -896,7 +865,7 @@ impl ModelsConfig {
 
 /// A project's `models` key: additions and replacements over the workspace's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "ModelsOverlayFile")]
 pub struct ModelsOverlay {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pools: Vec<Pool>,
@@ -904,6 +873,36 @@ pub struct ModelsOverlay {
     pub ladder: Vec<Rung>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_models: Option<Vec<AllotmentEntry>>,
+    /// Retired levels the overlay's own file could not place, having no band
+    /// mins of its own; their entries are in `ladder` with no band until
+    /// [`Self::resolve_retired_levels`] places them. Never written.
+    #[serde(skip)]
+    pub retired_levels: Vec<(ModelSelection, f64)>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelsOverlayFile {
+    #[serde(default)]
+    pools: Vec<PoolFile>,
+    #[serde(default)]
+    ladder: Vec<RungFile>,
+    #[serde(default)]
+    default_models: Option<Vec<AllotmentEntry>>,
+}
+
+impl TryFrom<ModelsOverlayFile> for ModelsOverlay {
+    type Error = String;
+
+    fn try_from(file: ModelsOverlayFile) -> Result<Self, String> {
+        let (pools, ladder, retired_levels) = read_models(file.pools, file.ladder, true)?;
+        Ok(Self {
+            pools,
+            ladder,
+            default_models: file.default_models,
+            retired_levels,
+        })
+    }
 }
 
 impl ModelsOverlay {
@@ -911,11 +910,51 @@ impl ModelsOverlay {
         self.pools.is_empty() && self.ladder.is_empty() && self.default_models.is_none()
     }
 
+    /// Place the retired levels this overlay could not place alone, against
+    /// the band table it was written over: `archived` (the workspace's band
+    /// mins from before levels were retired, as (band id, min)) restricted to
+    /// bands that still exist, else the workspace's and this overlay's bands
+    /// spaced evenly, highest first. Call it before [`ModelsConfig::overlay`].
+    pub fn resolve_retired_levels(&mut self, workspace: &ModelsConfig, archived: &[(String, f64)]) {
+        if self.retired_levels.is_empty() {
+            return;
+        }
+        let mut bands: Vec<String> = workspace.bands().into_iter().map(|band| band.id).collect();
+        for pool in &self.pools {
+            if pool.kind == PoolKind::Band && !bands.contains(&pool.id) {
+                bands.push(pool.id.clone());
+            }
+        }
+        let mut mins: Vec<(String, f64)> = archived
+            .iter()
+            .filter(|(id, _)| bands.contains(id))
+            .cloned()
+            .collect();
+        mins.sort_by(|left, right| right.1.total_cmp(&left.1));
+        if mins.is_empty() {
+            let count = bands.len() as f64;
+            mins = bands
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (id.clone(), (count - 1.0 - index as f64) / count))
+                .collect();
+        }
+        for (model, level) in std::mem::take(&mut self.retired_levels) {
+            if let Some(rung) = self
+                .ladder
+                .iter_mut()
+                .find(|rung| rung.model == model && rung.band.is_none())
+            {
+                rung.band = band_in(&mins, level);
+            }
+        }
+    }
+
     /// The overlay that turns `base` into `target` under
     /// [`ModelsConfig::overlay`]: every pool and ladder entry that differs or
     /// is new. An overlay cannot delete, so an entry `base` has and `target`
-    /// lacks comes back with its level cleared, which takes it off the ladder
-    /// (out of every band) while keeping how it launches.
+    /// lacks comes back with its band cleared, which takes it out of every
+    /// band while keeping how it launches.
     pub fn between(base: &ModelsConfig, target: &ModelsConfig) -> Self {
         let pools = target
             .pools
@@ -930,9 +969,9 @@ impl ModelsOverlay {
             .cloned()
             .collect();
         for rung in &base.ladder {
-            if rung.level.is_some() && target.rung(&rung.model).is_none() {
+            if rung.band.is_some() && target.rung(&rung.model).is_none() {
                 ladder.push(Rung {
-                    level: None,
+                    band: None,
                     ..rung.clone()
                 });
             }
@@ -943,6 +982,7 @@ impl ModelsOverlay {
             pools,
             ladder,
             default_models,
+            retired_levels: Vec::new(),
         }
     }
 }
@@ -950,21 +990,37 @@ impl ModelsOverlay {
 // === Seeded pools ===
 
 /// The pools a workspace starts with, and that the tiers of the same names
-/// convert to. Seeds only: the user owns them from the first save.
-pub const SEED_BANDS: &[(&str, &str)] = &[
+/// convert to, as (id, name, description). Seeds only: the user owns them
+/// from the first save.
+pub const SEED_BANDS: &[(&str, &str, &str)] = &[
     (
         "sm",
+        "Small",
         "Mechanical or local work: lookups, exploration, summaries, single-file edits.",
     ),
     (
         "md",
+        "Medium",
         "Routine engineering: a feature or fix in a defined scope, across a few files.",
     ),
     (
         "lg",
+        "Large",
         "Open-ended or high-stakes work: planning, architecture, review, subtle debugging, migrations.",
     ),
 ];
+
+/// The display name of a seeded band id (`lg` is `Large`), including `xl`,
+/// which a four-tier grid converted to.
+pub fn seed_band_name(id: &str) -> Option<&'static str> {
+    if id == "xl" {
+        return Some("XL");
+    }
+    SEED_BANDS
+        .iter()
+        .find(|(seeded, _, _)| *seeded == id)
+        .map(|(_, name, _)| *name)
+}
 
 // === One-time conversion from the tier x provider grid ===
 
@@ -988,15 +1044,15 @@ pub struct Conversion {
 
 /// Convert a tier grid into pools and ladder entries.
 ///
-/// - A grid's `tiers` list was always an ordered capability list, so every
-///   tier becomes a band pool, in list order, starting at its index over the
-///   number of tiers. A seeded id (`sm`, `md`, `lg`) carries the seeded
-///   description; any other tier says what it was converted from and which
-///   tier it sat above. Nothing in a grid expresses a reserved model, so no
-///   set pool is produced.
-/// - Every cell on an installed provider becomes a ladder entry at its
-///   band's centre; a model in several tiers keeps the highest tier's level
-///   and options.
+/// - A grid's `tiers` list was always an ordered capability list, lowest
+///   first, so every tier becomes a band pool and the pools list them
+///   highest first. A seeded id (`sm`, `md`, `lg`, `xl`) carries the seeded
+///   name, and `sm`, `md` and `lg` the seeded description; any other tier
+///   says what it was converted from and which tier it sat above. Nothing in
+///   a grid expresses a reserved model, so no set pool is produced.
+/// - Every cell on an installed provider becomes a ladder entry in its
+///   tier's band; a model in several tiers keeps the highest tier's band and
+///   options.
 /// - A cell's `reasoningEffort` is not carried over: effort comes from the
 ///   work a launch is for, else the provider's default. Other options move
 ///   across unchanged.
@@ -1017,19 +1073,14 @@ pub fn convert_tiers(
     let pools: Vec<Pool> = tiers
         .iter()
         .enumerate()
+        .rev()
         .map(|(index, id)| Pool {
             id: id.to_string(),
+            name: seed_band_name(id).map(str::to_string),
             description: band_description(id, index.checked_sub(1).map(|below| tiers[below])),
-            kind: PoolKind::Band {
-                min: round2(index as f64 / tiers.len() as f64),
-            },
+            kind: PoolKind::Band,
         })
         .collect();
-    let shell = ModelsConfig {
-        pools: pools.clone(),
-        ..ModelsConfig::default()
-    };
-    let bands = shell.bands();
 
     let cell = |backend: &str, tier: &str| -> Option<&Preset> {
         legacy
@@ -1048,27 +1099,24 @@ pub fn convert_tiers(
 
     // Lowest tier first, so a higher tier's cell replaces a lower one's.
     let mut ladder: Vec<(usize, Rung, Vec<String>)> = Vec::new();
-    for (rank, band) in bands.iter().enumerate() {
+    for (rank, tier) in tiers.iter().enumerate() {
         for backend in enabled {
-            let Some(preset) = cell(backend, &band.id) else {
+            let Some(preset) = cell(backend, tier) else {
                 continue;
             };
             let selection = ModelSelection::new(backend.clone(), preset.model.clone());
             let rung = Rung {
                 model: selection.clone(),
-                level: Some(Level::seeded(
-                    band.centre(),
-                    format!("converted from the {} tier", band.id),
-                )),
+                band: Some(tier.to_string()),
                 options: options_of(preset),
             };
-            let here = format!("{backend}/{}", band.id);
+            let here = format!("{backend}/{tier}");
             match ladder
                 .iter_mut()
                 .find(|(_, known, _)| known.model == selection)
             {
                 Some(existing) if rank > existing.0 => {
-                    let previous = format!("{backend}/{}", bands[existing.0].id);
+                    let previous = format!("{backend}/{}", tiers[existing.0]);
                     existing.2.push(previous);
                     existing.0 = rank;
                     existing.1 = rung;
@@ -1083,21 +1131,20 @@ pub fn convert_tiers(
             notes.push(format!(
                 "{} was in several tiers; it sits in {} and keeps that cell's options (also in {})",
                 model_ref(&rung.model),
-                bands[*rank].id,
+                tiers[*rank],
                 others.join(", ")
             ));
         }
     }
-    for band in &bands {
+    for tier in &tiers {
         let providers: Vec<&String> = enabled
             .iter()
-            .filter(|backend| cell(backend, &band.id).is_some())
+            .filter(|backend| cell(backend, tier).is_some())
             .collect();
-        if let Some(default) = legacy.tier_defaults.get(&band.id) {
+        if let Some(default) = legacy.tier_defaults.get(*tier) {
             if providers.len() > 1 && providers.contains(&default) {
                 notes.push(format!(
-                    "{} defaulted to {default}; its models on every installed provider now share the {} band, and the one with the cheapest supply right now runs",
-                    band.id, band.id
+                    "{tier} defaulted to {default}; its models on every installed provider now share the {tier} band, and the one with the cheapest supply right now runs"
                 ));
             }
         }
@@ -1114,8 +1161,8 @@ pub fn convert_tiers(
     let default_models = if pools.iter().any(|pool| pool.id == "md") {
         default_default_models()
     } else {
-        bands
-            .last()
+        pools
+            .first()
             .map(|band| vec![AllotmentEntry::Pool(band.id.clone())])
             .unwrap_or_else(default_default_models)
     };
@@ -1136,7 +1183,7 @@ pub fn convert_tiers(
 /// seeded id, else where the tier came from and what it sat above, for the
 /// operator to rewrite.
 fn band_description(tier: &str, below: Option<&str>) -> String {
-    if let Some((_, seeded)) = SEED_BANDS.iter().find(|(id, _)| *id == tier) {
+    if let Some((_, _, seeded)) = SEED_BANDS.iter().find(|(id, _, _)| *id == tier) {
         return seeded.to_string();
     }
     match below {
@@ -1169,18 +1216,19 @@ pub fn convert_decision_model(raw: &str, legacy: &LegacyTiers<'_>, pools: &[Pool
 mod tests {
     use super::*;
 
-    fn pool(id: &str, min: f64) -> Pool {
+    fn pool(id: &str) -> Pool {
         Pool {
             id: id.into(),
+            name: None,
             description: format!("{id} work"),
-            kind: PoolKind::Band { min },
+            kind: PoolKind::Band,
         }
     }
 
-    fn rung(model: &str, level: f64) -> Rung {
+    fn rung(model: &str, band: &str) -> Rung {
         Rung {
             model: parse_model_ref(model).unwrap(),
-            level: Some(Level::set(level)),
+            band: Some(band.into()),
             options: BTreeMap::new(),
         }
     }
@@ -1188,24 +1236,25 @@ mod tests {
     fn config() -> ModelsConfig {
         ModelsConfig {
             pools: vec![
-                pool("lg", 0.67),
-                pool("sm", 0.0),
-                pool("md", 0.34),
+                pool("lg"),
+                pool("md"),
                 Pool {
                     id: "pinned".into(),
+                    name: None,
                     description: "hand-picked for the work that names it".into(),
                     kind: PoolKind::Set {
                         members: vec![parse_model_ref("claude/fable").unwrap()],
                     },
                 },
+                pool("sm"),
             ],
             ladder: vec![
-                rung("claude/haiku", 0.17),
-                rung("codex/gpt-5.6-luna", 0.2),
-                rung("claude/sonnet", 0.5),
-                rung("opencode-go/glm-5.3", 0.45),
-                rung("claude/opus", 0.83),
-                rung("codex/gpt-5.6-sol", 0.9),
+                rung("claude/haiku", "sm"),
+                rung("codex/gpt-5.6-luna", "sm"),
+                rung("claude/sonnet", "md"),
+                rung("opencode-go/glm-5.3", "md"),
+                rung("claude/opus", "lg"),
+                rung("codex/gpt-5.6-sol", "lg"),
             ],
             ..ModelsConfig::default()
         }
@@ -1213,6 +1262,10 @@ mod tests {
 
     fn entries(raw: &[&str]) -> Vec<AllotmentEntry> {
         parse_allotment(raw).unwrap()
+    }
+
+    fn refs(candidates: &[&Candidate]) -> Vec<String> {
+        candidates.iter().map(|c| model_ref(&c.model)).collect()
     }
 
     #[test]
@@ -1243,36 +1296,42 @@ mod tests {
             .unwrap();
     }
 
+    /// Bands rank by their place in `pools`, highest first, with set pools
+    /// between them counting for nothing; a band reads as its name.
     #[test]
-    fn bands_are_ordered_by_min_and_bounded_by_the_next() {
-        let bands = config().bands();
-        let shape: Vec<(&str, f64, f64)> = bands
-            .iter()
-            .map(|b| (b.id.as_str(), b.min, b.max))
+    fn bands_rank_by_their_place_in_pools() {
+        let mut models = config();
+        models.pools[0].name = Some("Large".into());
+        let bands: Vec<(String, String)> = models
+            .bands()
+            .into_iter()
+            .map(|band| (band.id, band.name))
             .collect();
         assert_eq!(
-            shape,
-            [("sm", 0.0, 0.34), ("md", 0.34, 0.67), ("lg", 0.67, 1.0)]
+            bands,
+            [
+                ("lg".to_string(), "Large".to_string()),
+                ("md".to_string(), "md".to_string()),
+                ("sm".to_string(), "sm".to_string())
+            ]
         );
-        assert_eq!(config().band_of(0.34).unwrap().id, "md");
-        assert_eq!(config().band_of(0.3399).unwrap().id, "sm");
-        assert_eq!(config().band_of(1.0).unwrap().id, "lg");
+        assert!(models.is_band("md"));
+        assert!(!models.is_band("pinned"));
     }
 
     #[test]
-    fn a_model_off_the_ladder_is_the_top_of_its_allotment() {
+    fn a_model_in_no_band_is_the_top_of_its_allotment() {
         let expanded = config()
             .expand(&entries(&["sm", "md", "pinned"]), &unplaced)
             .unwrap();
         assert_eq!(expanded.top().unwrap().id, "md");
-        let top: Vec<String> = expanded
-            .in_band(Some("md"))
-            .iter()
-            .map(|c| model_ref(&c.model))
-            .collect();
         assert_eq!(
-            top,
+            refs(&expanded.in_band(Some("md"))),
             ["claude/fable", "claude/sonnet", "opencode-go/glm-5.3"]
+        );
+        assert_eq!(
+            refs(&expanded.in_band(Some("sm"))),
+            ["claude/haiku", "codex/gpt-5.6-luna"]
         );
         let alone = config()
             .expand(&entries(&["claude/fable"]), &unplaced)
@@ -1283,43 +1342,12 @@ mod tests {
     }
 
     #[test]
-    fn placement_at_x_takes_the_lowest_band_reaching_it() {
-        let expanded = config()
-            .expand(&entries(&["sm", "md", "lg"]), &unplaced)
-            .unwrap();
-        assert_eq!(expanded.band_at(0.34).unwrap().id, "sm");
-        assert_eq!(expanded.band_at(0.35).unwrap().id, "md");
-        assert_eq!(expanded.band_at(1.0).unwrap().id, "lg");
-        // An allotment without the band x needs places it at its own top.
-        let small = config().expand(&entries(&["sm", "md"]), &unplaced).unwrap();
-        assert_eq!(small.band_at(0.9).unwrap().id, "md");
-        // And one without a low band starts at its lowest.
-        let big = config().expand(&entries(&["md", "lg"]), &unplaced).unwrap();
-        assert_eq!(big.band_at(0.1).unwrap().id, "md");
-    }
-
-    fn benchmarks(value: f64) -> Level {
-        Level {
-            value,
-            source: LevelSource::Benchmarks,
-            from: Some("benchmarks, anchor v1".into()),
-        }
-    }
-
-    #[test]
-    fn a_benchmark_level_places_only_a_model_with_no_stored_level() {
-        let mut models = config();
-        models.ladder.push(Rung {
-            level: Some(Level::seeded(0.3, "converted from the sm tier")),
-            ..rung("claude/haiku-seeded", 0.0)
-        });
-        // Every model would be placed at 0.9: only the unranked one is.
-        let everywhere = |_: &ModelSelection| Some(benchmarks(0.9));
+    fn a_suggested_band_places_only_a_model_with_no_ladder_band() {
+        let models = config();
+        // Every model would be suggested into lg: only the band-less one is.
+        let everywhere = |_: &ModelSelection| Some("lg".to_string());
         let expanded = models
-            .expand(
-                &entries(&["pinned", "claude/sonnet", "claude/haiku-seeded"]),
-                &everywhere,
-            )
+            .expand(&entries(&["pinned", "claude/sonnet"]), &everywhere)
             .unwrap();
         let by = |name: &str| {
             expanded
@@ -1329,80 +1357,19 @@ mod tests {
                 .unwrap()
         };
         let fable = by("claude/fable");
-        assert_eq!(fable.level, Some(0.9));
-        assert_eq!(fable.level_source, Some(LevelSource::Benchmarks));
         assert_eq!(fable.band.as_deref(), Some("lg"));
+        assert_eq!(fable.band_source, Some(BandSource::Benchmarks));
         let sonnet = by("claude/sonnet");
-        assert_eq!(sonnet.level, Some(0.5));
-        assert_eq!(sonnet.level_source, Some(LevelSource::Set));
-        let seeded = by("claude/haiku-seeded");
-        assert_eq!(seeded.level, Some(0.3));
-        assert_eq!(seeded.level_source, Some(LevelSource::Seeded));
-        // A band pool grows only from the ladder: placement adds nobody to lg.
+        assert_eq!(sonnet.band.as_deref(), Some("md"));
+        assert_eq!(sonnet.band_source, Some(BandSource::Ladder));
+        // A band pool grows only from the ladder: a suggestion adds nobody to lg.
         let lg = models.expand(&entries(&["lg"]), &everywhere).unwrap();
         let members: Vec<String> = lg.candidates.iter().map(|c| model_ref(&c.model)).collect();
-        assert_eq!(members, ["codex/gpt-5.6-sol", "claude/opus"]);
-    }
-
-    #[test]
-    fn a_level_map_is_monotone_interpolates_and_extends_at_its_own_slope() {
-        let p = |at: f64, half: f64, level: f64| CalibrationPoint {
-            at,
-            low: at - half,
-            high: at + half,
-            level,
-        };
-        let map =
-            LevelMap::fit([p(0.5, 0.02, 0.505), p(0.7, 0.02, 0.835), p(0.3, 0.02, 0.17)]).unwrap();
-        assert_eq!(map.points(), &[(0.3, 0.17), (0.5, 0.505), (0.7, 0.835)]);
-        assert!((map.position(0.6) - 0.67).abs() < 1e-9);
-        // Beyond the ends, the overall slope (0.665 / 0.4), not 1.
-        assert!((map.position(0.75) - (0.835 + 0.05 * 1.6625)).abs() < 1e-9);
-        assert!((map.position(0.2) - (0.17 - 0.1 * 1.6625)).abs() < 1e-9);
-        assert_eq!(map.position(0.99), 1.0);
-        assert_eq!(map.position(0.0), 0.0);
-        // A pair out of order is pooled with its neighbour, never followed.
-        let pooled =
-            LevelMap::fit([p(0.4, 0.02, 0.6), p(0.5, 0.02, 0.4), p(0.7, 0.02, 0.9)]).unwrap();
-        assert_eq!(pooled.points().len(), 2);
-        assert!((pooled.points()[0].1 - 0.5).abs() < 1e-9);
-        let mut last = 0.0;
-        for step in 0..=100 {
-            let y = pooled.position(step as f64 / 100.0);
-            assert!(y >= last - 1e-12);
-            last = y;
-        }
-        // A 0.655 solve rate the user put at 0.80 and a 0.45 one at 0.40.
-        let user = LevelMap::fit([p(0.655, 0.04, 0.80), p(0.45, 0.04, 0.40)]).unwrap();
-        let between = user.position(0.55);
-        assert!(0.40 < between && between < 0.80, "{between}");
-        assert!(user.position(0.5) < between && between < user.position(0.6));
-        assert!(user.position(0.77) > 0.80);
-        // One point, or two that pool into one, fix no scale.
-        assert_eq!(LevelMap::fit([p(0.5, 0.0, 0.5)]), None);
-        assert_eq!(LevelMap::fit([p(0.5, 0.0, 0.6), p(0.6, 0.0, 0.4)]), None);
-        assert_eq!(LevelMap::fit([p(0.5, 0.0, 0.4), p(0.5, 0.0, 0.6)]), None);
-    }
-
-    #[test]
-    fn calibration_points_the_benchmarks_cannot_tell_apart_fix_no_scale() {
-        let p = |at: f64, low: f64, high: f64, level: f64| CalibrationPoint {
-            at,
-            low,
-            high,
-            level,
-        };
-        // A converted Codex grid: gpt-5.3-codex at md's centre and gpt-5.5 at
-        // lg's, whose shipped intervals overlap. Two near-peers are one point.
-        let codex = [p(0.638, 0.588, 0.694, 0.505), p(0.700, 0.656, 0.753, 0.835)];
-        assert_eq!(LevelMap::fit(codex), None);
-        // A covered smaller model calibrates it, with the near-peers pooled, so
-        // two models 0.021 apart in solve rate stay close on the ladder.
-        let map = LevelMap::fit([codex[0], codex[1], p(0.45, 0.42, 0.48, 0.17)]).unwrap();
-        assert_eq!(map.points().len(), 2);
-        let gap = map.position(0.676) - map.position(0.655);
-        // Unpooled, the pair alone gave these two a gap of 0.11 and a band boundary.
-        assert!((0.0..0.06).contains(&gap), "{gap}");
+        assert_eq!(members, ["claude/opus", "codex/gpt-5.6-sol"]);
+        // A suggestion naming no band places nothing.
+        let nowhere = |_: &ModelSelection| Some("pinned".to_string());
+        let fable = models.expand(&entries(&["pinned"]), &nowhere).unwrap();
+        assert_eq!(fable.candidates[0].band, None);
     }
 
     #[test]
@@ -1419,92 +1386,241 @@ mod tests {
     }
 
     #[test]
-    fn validation_refuses_duplicates_and_out_of_range() {
+    fn validation_refuses_duplicates_and_unknown_bands() {
         let mut twice = config();
-        twice.ladder.push(rung("claude/haiku", 0.1));
+        twice.ladder.push(rung("claude/haiku", "md"));
         assert!(twice.validate().unwrap_err().contains("twice"));
-        let mut level = config();
-        level.ladder[0].level = Some(Level::set(1.5));
-        assert!(level.validate().unwrap_err().contains("0..1"));
+        let mut unknown = config();
+        unknown.ladder[0].band = Some("pinned".into());
+        let error = unknown.validate().unwrap_err();
+        assert!(
+            error.contains("not a band pool (bands: lg, md, sm)"),
+            "{error}"
+        );
         let mut same = config();
-        same.pools.push(pool("xl", 0.67));
-        assert!(same.validate().unwrap_err().contains("both start"));
+        same.pools.push(pool("md"));
+        assert!(same.validate().unwrap_err().contains("two pools"));
         let mut slash = config();
-        slash.pools.push(pool("a/b", 0.9));
+        slash.pools.push(pool("a/b"));
         assert!(slash.validate().is_err());
-        let mut stored = config();
-        stored.ladder[0].level = Some(benchmarks(0.4));
-        assert!(stored.validate().unwrap_err().contains("never stored"));
+        let mut loose = config();
+        loose.ladder[0].band = None;
+        loose.validate().unwrap();
         config().validate().unwrap();
-    }
-
-    #[test]
-    fn a_level_keeps_its_source_and_a_bare_number_is_set() {
-        let yaml = "model: claude/opus\nlevel: {value: 0.83, source: seeded, from: converted from the lg tier}\n";
-        let rung: Rung = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(
-            rung.level,
-            Some(Level::seeded(0.83, "converted from the lg tier"))
-        );
-        let bare: Rung = serde_yaml::from_str("model: claude/opus\nlevel: 0.9\n").unwrap();
-        assert_eq!(bare.level, Some(Level::set(0.9)));
-        assert_eq!(
-            serde_yaml::to_string(&bare).unwrap(),
-            "model: claude/opus\nlevel: 0.9\n"
-        );
     }
 
     #[test]
     fn the_yaml_shape_round_trips() {
         let yaml = r#"
 pools:
+  - id: lg
+    name: Large
+    band: true
   - id: sm
     description: small
-    band: { min: 0.0 }
+    band: true
   - id: pinned
     description: hand-picked
     members: [claude/fable]
 ladder:
   - model: openrouter/anthropic/claude-sonnet-4.5
-    level: 0.5
+    band: sm
     options: { serviceTier: priority }
+  - model: claude/opus
 defaultModels: [sm]
 "#;
         let parsed: ModelsConfig = serde_yaml::from_str(yaml).unwrap();
+        parsed.validate().unwrap();
         assert_eq!(parsed.ladder[0].model.backend, "openrouter");
+        assert_eq!(parsed.ladder[0].band.as_deref(), Some("sm"));
+        assert_eq!(parsed.ladder[1].band, None);
+        assert_eq!(parsed.pools[0].label(), "Large");
         assert_eq!(
             parsed.ladder[0].option_extras().service_tier.as_deref(),
             Some("priority")
         );
-        let again: ModelsConfig =
-            serde_yaml::from_str(&serde_yaml::to_string(&parsed).unwrap()).unwrap();
+        let written = serde_yaml::to_string(&parsed).unwrap();
+        assert!(written.contains("band: true"), "{written}");
+        let again: ModelsConfig = serde_yaml::from_str(&written).unwrap();
         assert_eq!(again, parsed);
-        let both = "pools: [{id: x, band: {min: 0.1}, members: [claude/opus]}]";
+        let both = "pools: [{id: x, band: true, members: [claude/opus]}]";
         assert!(serde_yaml::from_str::<ModelsConfig>(both).is_err());
+        // A lone pool in the retired shape is refused with the new one named.
+        let retired = serde_yaml::from_str::<Pool>("{id: x, band: {min: 0.5}}").unwrap_err();
+        assert!(retired.to_string().contains("band: true"), "{retired}");
+    }
+
+    /// The operator's shape: four band pools with mins, levels bare and
+    /// sourced, options. Every model is kept, in the band its level fell in,
+    /// and what is written back holds no number.
+    #[test]
+    fn retired_levels_read_as_bands_and_nothing_is_lost() {
+        let yaml = r#"
+pools:
+  - {id: sm, description: small, band: {min: 0.0}}
+  - {id: md, description: medium, band: {min: 0.25}}
+  - {id: lg, description: large, band: {min: 0.5}}
+  - {id: xl, band: {min: 0.75}}
+  - {id: pinned, members: [claude/fable]}
+ladder:
+  - {model: claude/fable, level: {value: 0.9, source: set}}
+  - {model: claude/opus, level: 0.62}
+  - {model: codex/gpt-6.1-sol, level: {value: 0.5, source: seeded, from: converted from the lg tier}, options: {fastMode: false}}
+  - {model: claude/sonnet, level: 0.49}
+  - {model: claude/haiku, level: 0.05}
+  - {model: local/tiny, level: -0.1}
+  - {model: or/kimi, band: md, level: 0.99}
+  - {model: or/loose, options: {serviceTier: flex}}
+defaultModels: [md]
+"#;
+        let raw: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+        assert!(holds_retired_levels(&raw));
+        let models: ModelsConfig = serde_yaml::from_str(yaml).unwrap();
+        models.validate().unwrap();
+        let order: Vec<(&str, &str)> = models
+            .pools
+            .iter()
+            .map(|pool| (pool.id.as_str(), pool.label()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("xl", "XL"),
+                ("lg", "Large"),
+                ("md", "Medium"),
+                ("sm", "Small"),
+                ("pinned", "pinned")
+            ]
+        );
+        assert_eq!(models.pool("lg").unwrap().description, "large");
+        let band = |model: &str| {
+            models
+                .rung(&parse_model_ref(model).unwrap())
+                .unwrap()
+                .band
+                .clone()
+        };
+        assert_eq!(models.ladder.len(), 8);
+        assert_eq!(band("claude/fable").as_deref(), Some("xl"));
+        assert_eq!(band("claude/opus").as_deref(), Some("lg"));
+        assert_eq!(band("codex/gpt-6.1-sol").as_deref(), Some("lg"));
+        assert_eq!(band("claude/sonnet").as_deref(), Some("md"));
+        assert_eq!(band("claude/haiku").as_deref(), Some("sm"));
+        assert_eq!(band("local/tiny").as_deref(), Some("sm"));
+        // An entry's own band wins over a level it still carries.
+        assert_eq!(band("or/kimi").as_deref(), Some("md"));
+        assert_eq!(band("or/loose"), None);
+        let sol = models
+            .rung(&parse_model_ref("codex/gpt-6.1-sol").unwrap())
+            .unwrap();
+        assert_eq!(
+            sol.options.get("fastMode"),
+            Some(&PresetOptionValue::Bool(false))
+        );
+
+        let written = serde_yaml::to_string(&models).unwrap();
+        assert!(!written.contains("level"), "{written}");
+        assert!(!written.contains("min"), "{written}");
+        let rewritten: serde_json::Value = serde_yaml::from_str(&written).unwrap();
+        assert!(!holds_retired_levels(&rewritten));
+        // Reading the converted shape again changes nothing.
+        assert_eq!(
+            serde_yaml::from_str::<ModelsConfig>(&written).unwrap(),
+            models
+        );
+    }
+
+    /// An overlay that only moved models by level has no band table of its
+    /// own: its levels wait for the workspace's, then resolve against the
+    /// workspace's archived mins (custom ids and thresholds), else its bands
+    /// spaced evenly. An overlay with mins of its own resolves alone.
+    #[test]
+    fn an_overlay_of_levels_alone_resolves_against_the_workspaces_bands() {
+        let yaml = "ladder:\n- {model: claude/opus, level: 0.7}\n- {model: claude/haiku, level: 0.3}\n- {model: claude/sonnet, band: routine, level: 0.9}\n";
+        let overlay: ModelsOverlay = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(overlay.retired_levels.len(), 2);
+        assert!(overlay.ladder[..2].iter().all(|rung| rung.band.is_none()));
+        assert_eq!(overlay.ladder[2].band.as_deref(), Some("routine"));
+
+        let workspace = ModelsConfig {
+            pools: vec![pool("expert"), pool("routine")],
+            ..ModelsConfig::default()
+        };
+        let archived = vec![("routine".to_string(), 0.0), ("expert".to_string(), 0.6)];
+        let mut against_archive = overlay.clone();
+        against_archive.resolve_retired_levels(&workspace, &archived);
+        let bands: Vec<Option<&str>> = against_archive
+            .ladder
+            .iter()
+            .map(|rung| rung.band.as_deref())
+            .collect();
+        assert_eq!(bands, [Some("expert"), Some("routine"), Some("routine")]);
+        assert!(against_archive.retired_levels.is_empty());
+        let mut merged = workspace.clone();
+        merged.overlay(&against_archive);
+        let expert = merged
+            .expand(&[AllotmentEntry::Pool("expert".into())], &unplaced)
+            .unwrap();
+        assert_eq!(model_ref(&expert.candidates[0].model), "claude/opus");
+
+        // No archive: the workspace's bands, evenly spaced (expert from 0.5).
+        let mut spaced = overlay.clone();
+        spaced.resolve_retired_levels(&workspace, &[]);
+        assert_eq!(spaced.ladder[0].band.as_deref(), Some("expert"));
+        assert_eq!(spaced.ladder[1].band.as_deref(), Some("routine"));
+
+        // Mins of its own: resolved as it is read.
+        let own: ModelsOverlay = serde_yaml::from_str(
+            "pools:\n- {id: hi, band: {min: 0.8}}\n- {id: lo, band: {min: 0.0}}\nladder:\n- {model: claude/opus, level: 0.7}\n",
+        )
+        .unwrap();
+        assert!(own.retired_levels.is_empty());
+        assert_eq!(own.ladder[0].band.as_deref(), Some("lo"));
     }
 
     #[test]
     fn an_overlay_merges_pools_by_id_and_rungs_by_model() {
         let mut base = config();
         base.overlay(&ModelsOverlay {
-            pools: vec![Pool {
-                id: "md".into(),
-                description: "project md".into(),
-                kind: PoolKind::Band { min: 0.4 },
-            }],
-            ladder: vec![rung("claude/sonnet", 0.7), rung("claude/fable", 0.95)],
+            pools: vec![
+                Pool {
+                    description: "project md".into(),
+                    ..pool("md")
+                },
+                pool("xs"),
+            ],
+            ladder: vec![rung("claude/sonnet", "lg"), rung("claude/fable", "xs")],
             default_models: Some(entries(&["lg"])),
+            retired_levels: Vec::new(),
         });
         assert_eq!(base.pool("md").unwrap().description, "project md");
-        assert_eq!(base.pools.len(), 4);
+        assert_eq!(base.pools.len(), 5);
+        // A band the workspace lacks ranks below its own.
+        let bands: Vec<String> = base.bands().into_iter().map(|band| band.id).collect();
+        assert_eq!(bands, ["lg", "md", "sm", "xs"]);
         assert_eq!(
             base.rung(&parse_model_ref("claude/sonnet").unwrap())
                 .unwrap()
-                .level,
-            Some(Level::set(0.7))
+                .band
+                .as_deref(),
+            Some("lg")
         );
         assert_eq!(base.ladder.len(), 7);
         assert_eq!(base.default_models, entries(&["lg"]));
+        base.validate().unwrap();
+    }
+
+    #[test]
+    fn an_overlay_between_two_configs_clears_the_band_of_a_removed_entry() {
+        let base = config();
+        let mut target = config();
+        target
+            .ladder
+            .retain(|rung| rung.model.model.as_str() != "opus");
+        let overlay = ModelsOverlay::between(&base, &target);
+        assert_eq!(overlay.ladder.len(), 1);
+        assert_eq!(model_ref(&overlay.ladder[0].model), "claude/opus");
+        assert_eq!(overlay.ladder[0].band, None);
     }
 
     // === Conversion fixtures ===
@@ -1626,6 +1742,20 @@ defaultModels: [sm]
             .all(|rung| rung.model.backend != "openrouter"));
         // MYTH is the band above LG, and fable sits in it.
         assert_eq!(band_models(models, "myth"), ["claude/fable"]);
+        let bands: Vec<(String, String)> = models
+            .bands()
+            .into_iter()
+            .map(|band| (band.id, band.name))
+            .collect();
+        assert_eq!(
+            bands,
+            [
+                ("myth".to_string(), "myth".to_string()),
+                ("lg".to_string(), "Large".to_string()),
+                ("md".to_string(), "Medium".to_string()),
+                ("sm".to_string(), "Small".to_string())
+            ]
+        );
         assert_eq!(
             converted.decision_model.as_deref(),
             Some("codex/gpt-5.6-sol")
@@ -1648,14 +1778,7 @@ defaultModels: [sm]
         );
         let sonnet = &converted.models.ladder[0];
         assert_eq!(converted.models.ladder.len(), 1);
-        assert_eq!(
-            converted
-                .models
-                .band_of(sonnet.level.as_ref().unwrap().value)
-                .unwrap()
-                .id,
-            "lg"
-        );
+        assert_eq!(sonnet.band.as_deref(), Some("lg"));
     }
 
     /// Effort belongs to the work, not the model: a cell's effort, on or off

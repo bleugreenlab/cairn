@@ -408,7 +408,8 @@ pub struct UpdateSettings {
     /// Refuse the entire update if the workspace document no longer matches.
     pub expected_revision: Option<String>,
     /// Replace the pools, ladder and default allotment. Refused when it does
-    /// not validate (an unknown pool in `defaultModels`, a level off 0..1).
+    /// not validate (an unknown pool in `defaultModels`, a ladder entry in a
+    /// band that is not a band pool).
     pub models: Option<crate::allotment::ModelsConfig>,
     /// Replace the installed-provider set (adding or removing providers).
     /// Rejected when it would leave call routing pointing at a provider the

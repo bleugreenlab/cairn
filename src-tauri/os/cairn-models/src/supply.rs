@@ -245,24 +245,18 @@ pub fn supply_for(
 #[derive(Debug, Clone, PartialEq)]
 pub struct SupplyKey<'a> {
     pub supply: &'a Supply,
-    pub level: Option<f64>,
     /// Position of the candidate's provider in the workspace's order.
     pub provider_order: usize,
     pub model: &'a str,
 }
 
-/// The supply order: cost, then the higher ladder level, then the
-/// workspace's provider order, then the model id. `Less` runs first.
+/// The supply order inside one band, whose members are equally capable by
+/// the operator's word: cost, then the workspace's provider order, then the
+/// model id, which is stable where display names are not. `Less` runs first.
 pub fn compare(left: &SupplyKey<'_>, right: &SupplyKey<'_>) -> Ordering {
     left.supply
         .cost
         .compare(&right.supply.cost)
-        .then_with(|| match (left.level, right.level) {
-            (Some(a), Some(b)) => b.total_cmp(&a),
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        })
         .then_with(|| left.provider_order.cmp(&right.provider_order))
         .then_with(|| left.model.cmp(right.model))
 }
@@ -339,45 +333,32 @@ mod tests {
     }
 
     #[test]
-    fn cost_decides_before_level_and_level_before_provider_order() {
+    fn cost_decides_before_provider_order_and_provider_order_before_model() {
         let expiring = subscription("a", week(64.0, 14.0, Some(31.0)));
         let headroom = subscription("b", week(90.0, 100.0, None));
-        let key = |supply, level, provider_order, model| SupplyKey {
+        let key = |supply, provider_order, model| SupplyKey {
             supply,
-            level,
             provider_order,
             model,
         };
-        // A lower model on expiring allotment beats a higher one on headroom.
+        // Expiring allotment beats headroom, whatever the provider order.
         assert_eq!(
-            compare(
-                &key(&expiring, Some(0.5), 1, "glm"),
-                &key(&headroom, Some(0.6), 0, "sonnet")
-            ),
+            compare(&key(&expiring, 1, "glm"), &key(&headroom, 0, "sonnet")),
             Ordering::Less
         );
-        // Equal cost: the higher level wins, then provider order, then id.
+        // Equal cost: provider order, then the model id.
         let same = subscription("c", week(90.0, 100.0, None));
         assert_eq!(
-            compare(
-                &key(&headroom, Some(0.5), 1, "x"),
-                &key(&same, Some(0.4), 0, "y")
-            ),
+            compare(&key(&headroom, 0, "z"), &key(&same, 1, "a")),
             Ordering::Less
         );
         assert_eq!(
-            compare(
-                &key(&headroom, Some(0.5), 0, "z"),
-                &key(&same, Some(0.5), 1, "a")
-            ),
+            compare(&key(&headroom, 0, "a"), &key(&same, 0, "b")),
             Ordering::Less
         );
         assert_eq!(
-            compare(
-                &key(&headroom, Some(0.5), 0, "a"),
-                &key(&same, Some(0.5), 0, "b")
-            ),
-            Ordering::Less
+            compare(&key(&headroom, 0, "b"), &key(&same, 0, "a")),
+            Ordering::Greater
         );
     }
 }

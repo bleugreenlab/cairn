@@ -4,8 +4,10 @@
 //! [`select`] is the one entry point. It expands the allotment against the
 //! workspace's pools and ladder, keeps the candidates the catalog serves for
 //! the verb (a filter on `serves`; the launch doors still `admit`), asks the
-//! [`RequirementResolver`] for a capability, places that on a band, applies
-//! node constraints, ranks the band by supply, and sets effort. The result is
+//! [`RequirementResolver`] for a requirement, takes the allotment's top band,
+//! applies node constraints, ranks the band by supply, and sets effort. The
+//! members of a band are equally capable by the operator's word, so nothing
+//! but supply, provider order and the model id orders them. The result is
 //! a [`SelectionRecord`] stored on the job, so a constrained reviewer reads
 //! its builder's choice and a resumed job never re-selects.
 //!
@@ -22,8 +24,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use cairn_config::allotment::{
-    model_ref, AllotmentEntry, CalibrationPoint, Candidate, ExpandedAllotment, Level, LevelMap,
-    LevelSource, ModelsConfig,
+    model_ref, AllotmentEntry, BandSource, Candidate, ExpandedAllotment, ModelsConfig,
 };
 use cairn_models::interface::{BenchmarkPlacement, Catalog, CatalogProvider};
 use cairn_models::supply::{
@@ -36,25 +37,25 @@ use serde::{Deserialize, Serialize};
 use crate::models::{ModelSelection, RuntimeExtras};
 
 pub use constraints::ResolvedConstraints;
-pub use requirement::{
-    Capability, Requirement, RequirementResolver, RequirementSource, TopOfAllotment,
-};
+pub use requirement::{Requirement, RequirementResolver, RequirementSource, TopOfAllotment};
 
 /// One candidate as the selection saw it.
+///
+/// Records stored before bands became sets also carry `level` and
+/// `levelSource`, and their requirement a `capability`; serde skips them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RankedCandidate {
     /// `provider/model`.
     pub model: String,
-    pub level: Option<f64>,
-    /// Where `level` came from; `benchmarks` for a model the shipped
-    /// benchmark fit placed because the ladder holds no level for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level_source: Option<LevelSource>,
-    /// The observed identity of a floating alias, independent of its level.
+    /// The observed identity of a floating alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_note: Option<String>,
     pub band: Option<String>,
+    /// `benchmarks` when the band is the shipped fit's suggestion for a
+    /// model no band holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_source: Option<BandSource>,
     pub maker: Option<String>,
     /// The supply class, absent when the candidate was set aside before
     /// ranking (outside the band, or excluded by a constraint).
@@ -188,47 +189,57 @@ pub fn effective_allotment(
     }
 }
 
-/// What the Models page and `cairn://models/ladder` say when the ladder cannot
-/// yet map benchmark levels onto itself.
-pub const CALIBRATE_BENCHMARKS: &str = "place two covered models the benchmarks can tell apart (a frontier model and a smaller one) to calibrate benchmark placement";
+/// What `cairn://models/ladder` says when no band has a benchmarked member,
+/// so the benchmarks cannot suggest a band for anything.
+pub const CALIBRATE_BENCHMARKS: &str =
+    "place a benchmarked model in a band to calibrate suggestions";
 
-/// Where the shipped benchmark fit places models on this workspace's ladder.
+/// Where the shipped benchmark fit suggests a band for a model no band holds.
 ///
-/// A benchmark level is an expected solve rate, not a ladder position, so it
-/// is mapped through the ladder's own calibration rungs (entries with both a
-/// stored level and a benchmark level) by [`LevelMap`]. Rungs whose benchmark
-/// intervals overlap count as one point; with fewer than two distinguishable
-/// points nothing is placed, and the raw solve rate is still shown as a hint.
-/// A floor (a release placed at its predecessor's level for want of results
-/// of its own) places but never calibrates: it was not measured.
+/// The bands calibrate it with their own members: a band's threshold is the
+/// lowest measured solve rate among its benchmarked members. A floor (a
+/// release placed at its predecessor's level for want of results of its own)
+/// calibrates nothing: it was not measured. A model's suggestion is the
+/// highest band whose threshold its solve rate reaches, else the lowest band
+/// that has a threshold; with no benchmarked member in any band there is no
+/// suggestion. A suggestion is never stored and never places a model on the
+/// Models page; selection reads it only for a candidate with no ladder band.
 pub struct BenchmarkPlacer<'a> {
     catalog: &'a Catalog,
-    map: Option<LevelMap>,
+    /// (band id, threshold), highest band first, for each band with a
+    /// benchmarked member.
+    thresholds: Vec<(String, f64)>,
 }
 
 impl<'a> BenchmarkPlacer<'a> {
     pub fn new(models: &ModelsConfig, catalog: &'a Catalog) -> Self {
-        let points = models.ladder.iter().filter_map(|rung| {
-            let stored = rung.level.as_ref()?.value;
-            let placed = catalog
-                .benchmark(&rung.model.backend, rung.model.model.as_str())
-                .filter(|placed| !placed.is_floor())?;
-            Some(CalibrationPoint {
-                at: placed.level,
-                low: placed.low,
-                high: placed.high,
-                level: stored,
+        let thresholds = models
+            .bands()
+            .into_iter()
+            .filter_map(|band| {
+                let lowest = models
+                    .ladder
+                    .iter()
+                    .filter(|rung| rung.band.as_deref() == Some(band.id.as_str()))
+                    .filter_map(|rung| {
+                        catalog
+                            .benchmark(&rung.model.backend, rung.model.model.as_str())
+                            .filter(|placed| !placed.is_floor())
+                            .map(|placed| placed.level)
+                    })
+                    .min_by(f64::total_cmp)?;
+                Some((band.id, lowest))
             })
-        });
+            .collect();
         Self {
             catalog,
-            map: LevelMap::fit(points),
+            thresholds,
         }
     }
 
-    /// The map from solve rate to this ladder, when it is calibrated.
-    pub fn map(&self) -> Option<&LevelMap> {
-        self.map.as_ref()
+    /// Whether any band has a benchmarked member to calibrate suggestions.
+    pub fn is_calibrated(&self) -> bool {
+        !self.thresholds.is_empty()
     }
 
     /// The raw shipped placement of `model` on `provider`.
@@ -244,42 +255,19 @@ impl<'a> BenchmarkPlacer<'a> {
             .identity_note(model)
     }
 
-    /// A solve rate as a position on this ladder, when it is calibrated.
-    pub fn position(&self, solve_rate: f64) -> Option<f64> {
-        self.map.as_ref().map(|map| map.position(solve_rate))
+    /// The band the benchmarks suggest for `model` on `provider`.
+    pub fn suggest(&self, provider: &str, model: &str) -> Option<String> {
+        let rate = self.placement(provider, model)?.level;
+        self.thresholds
+            .iter()
+            .find(|(_, threshold)| rate >= *threshold)
+            .or_else(|| self.thresholds.last())
+            .map(|(band, _)| band.clone())
     }
 
-    /// How a mapped level records where it came from:
-    /// `benchmarks 0.655 → 0.82 via your ladder, anchor v1`, then what release
-    /// order did to the level when it did anything.
-    pub fn from_text(&self, placed: &BenchmarkPlacement) -> Option<String> {
-        let position = self.position(placed.level)?;
-        let text = format!(
-            "benchmarks {}{:.3} → {position:.2} via your ladder, anchor {}",
-            if placed.is_floor() { "at least " } else { "" },
-            placed.level,
-            placed.anchor
-        );
-        Some(match placed.basis_note() {
-            Some(note) => format!("{text}; {note}"),
-            None => text,
-        })
-    }
-
-    /// The placement [`ModelsConfig::expand`] uses for a model with no stored
-    /// level: its benchmark solve rate mapped onto this ladder.
-    pub fn level(&self, model: &ModelSelection) -> Option<Level> {
-        let placed = self.placement(&model.backend, model.model.as_str())?;
-        Some(Level {
-            value: self.position(placed.level)?,
-            source: LevelSource::Benchmarks,
-            from: self.from_text(&placed).map(|from| {
-                match self.identity_note(&model.backend, model.model.as_str()) {
-                    Some(note) => format!("{from}; {note}"),
-                    None => from,
-                }
-            }),
-        })
+    /// [`Self::suggest`] for a selection, as [`ModelsConfig::expand`] asks it.
+    pub fn suggested_band(&self, model: &ModelSelection) -> Option<String> {
+        self.suggest(&model.backend, model.model.as_str())
     }
 }
 
@@ -324,7 +312,7 @@ pub fn select(
     let placer = BenchmarkPlacer::new(ctx.models, ctx.catalog);
     let expanded = ctx
         .models
-        .expand(allotment, &|model| placer.level(model))
+        .expand(allotment, &|model| placer.suggested_band(model))
         .map_err(refuse)?;
     if expanded.candidates.is_empty() {
         return Err(refuse(format!(
@@ -391,13 +379,10 @@ pub fn select(
             .collect(),
     };
 
-    // 2. The requirement, placed on a band.
+    // 2. The requirement, and the allotment's top band.
     let requirement = resolver.requirement(&served);
     let mut relaxations: Vec<String> = Vec::new();
-    let mut band: Option<String> = match requirement.capability {
-        Capability::Top => served.top().map(|band| band.id.clone()),
-        Capability::At(x) => served.band_at(x).map(|band| band.id.clone()),
-    };
+    let mut band: Option<String> = served.top().map(|band| band.id.clone());
     if let Some((node, record)) = &constraints.same_band_as {
         band = same_band(ctx.models, &served, node, record, &mut relaxations);
     }
@@ -500,7 +485,13 @@ pub fn select(
         (Ok(ls), Ok(rs)) => supply::compare(&key(left, ls), &key(right, rs)),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
-        (Err(_), Err(_)) => left.order.cmp(&right.order),
+        (Err(_), Err(_)) => left.order.cmp(&right.order).then_with(|| {
+            left.candidate
+                .model
+                .model
+                .as_str()
+                .cmp(right.candidate.model.model.as_str())
+        }),
     });
     let sole_named = expanded.candidates.len() == 1 && expanded.candidates[0].named;
     let (first, first_supply) = &ranked[0];
@@ -562,10 +553,9 @@ pub fn select(
         .iter()
         .map(|(l, supply)| RankedCandidate {
             model: model_ref(&l.candidate.model),
-            level: l.candidate.level,
-            level_source: l.candidate.level_source,
             identity_note: l.provider.identity_note(l.candidate.model.model.as_str()),
             band: l.candidate.band.clone(),
+            band_source: l.candidate.band_source,
             maker: l.maker.clone(),
             class: supply.as_ref().ok().map(|s| s.cost.class()),
             note: match supply {
@@ -615,18 +605,13 @@ pub fn select(
         }),
     }
     notes.extend(effort_note);
-    if first.candidate.level_source == Some(LevelSource::Benchmarks) {
-        if let Some(from) = placer
-            .level(&first.candidate.model)
-            .and_then(|level| level.from)
-        {
-            notes.push(format!("level from {from}"));
+    if first.candidate.band_source == Some(BandSource::Benchmarks) {
+        if let Some(band) = &first.candidate.band {
+            notes.push(format!("band {band} suggested by benchmarks"));
         }
     }
-    if first.candidate.level_source != Some(LevelSource::Benchmarks) {
-        if let Some(note) = first.provider.identity_note(chosen.model.as_str()) {
-            notes.push(note);
-        }
+    if let Some(note) = first.provider.identity_note(chosen.model.as_str()) {
+        notes.push(note);
     }
     let provenance = supply::provenance_line(
         &requirement.note,
@@ -657,15 +642,18 @@ pub const PROVIDER_DEFAULT_EFFORT: &str = "effort: provider default";
 /// entry (none when it is off the ladder) and with the catalog's maker, so a
 /// constraint naming the job reads what it runs on.
 pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) -> SelectionRecord {
-    let level = models
+    let placer = BenchmarkPlacer::new(models, catalog);
+    let stored = models
         .rung(pin)
-        .and_then(|rung| rung.level.clone())
-        .or_else(|| BenchmarkPlacer::new(models, catalog).level(pin));
-    let level_source = level.as_ref().map(|level| level.source);
-    let level = level.map(|level| level.value);
-    let band = level
-        .and_then(|level| models.band_of(level))
-        .map(|band| band.id);
+        .and_then(|rung| rung.band.clone())
+        .filter(|band| models.is_band(band));
+    let (band, band_source) = match stored {
+        Some(band) => (Some(band), Some(BandSource::Ladder)),
+        None => match placer.suggested_band(pin) {
+            Some(band) => (Some(band), Some(BandSource::Benchmarks)),
+            None => (None, None),
+        },
+    };
     let maker = catalog
         .providers
         .iter()
@@ -675,7 +663,6 @@ pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) ->
     SelectionRecord {
         allotment: vec![AllotmentEntry::Model(pin.clone())],
         requirement: Requirement {
-            capability: Capability::Top,
             effort: None,
             source: RequirementSource::Pinned,
             note: "pinned".to_string(),
@@ -683,11 +670,9 @@ pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) ->
         band: band.clone(),
         candidates: vec![RankedCandidate {
             model: reference.clone(),
-            level,
-            level_source,
-            identity_note: BenchmarkPlacer::new(models, catalog)
-                .identity_note(&pin.backend, pin.model.as_str()),
+            identity_note: placer.identity_note(&pin.backend, pin.model.as_str()),
             band,
+            band_source,
             maker: maker.clone(),
             class: None,
             note: "pinned".to_string(),
@@ -697,9 +682,7 @@ pub fn pinned(models: &ModelsConfig, catalog: &Catalog, pin: &ModelSelection) ->
         account: None,
         extras: RuntimeExtras::default(),
         relaxations: Vec::new(),
-        provenance: match BenchmarkPlacer::new(models, catalog)
-            .identity_note(&pin.backend, pin.model.as_str())
-        {
+        provenance: match placer.identity_note(&pin.backend, pin.model.as_str()) {
             Some(note) => format!("pinned to {reference}; {note}"),
             None => format!("pinned to {reference}"),
         },
@@ -725,7 +708,6 @@ enum MakerOutcome<'a> {
 fn key<'a>(live: &'a Live<'_>, supply: &'a Supply) -> SupplyKey<'a> {
     SupplyKey {
         supply,
-        level: live.candidate.level,
         provider_order: live.order,
         model: live.candidate.model.model.as_str(),
     }
@@ -734,10 +716,9 @@ fn key<'a>(live: &'a Live<'_>, supply: &'a Supply) -> SupplyKey<'a> {
 fn aside(candidate: &Candidate, maker: Option<String>, note: String) -> RankedCandidate {
     RankedCandidate {
         model: model_ref(&candidate.model),
-        level: candidate.level,
-        level_source: candidate.level_source,
         identity_note: None,
         band: candidate.band.clone(),
+        band_source: candidate.band_source,
         maker,
         class: None,
         note,
@@ -778,8 +759,8 @@ fn same_band(
     }
     let all = models.bands();
     let index = all.iter().position(|band| band.id == theirs)?;
-    let above = all[index + 1..].iter();
-    let below = all[..index].iter().rev();
+    let above = all[..index].iter().rev();
+    let below = all[index + 1..].iter();
     let nearest = above
         .chain(below)
         .find(|band| served.bands.iter().any(|ours| ours.id == band.id))
