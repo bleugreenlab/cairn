@@ -2,7 +2,9 @@
 //! code navigation, backed by the in-process ast-grep engine (`crate::symbols`).
 //!
 //! The node-scoped resource (`cairn://p/proj/N/EXEC/NODE/symbols[/<symbol>]`)
-//! resolves the node's authenticated branch coordinate; the project-scoped
+//! resolves the same coordinate the node's `file:` reads do (its own branch,
+//! else the base branch a branchless node such as a thread runs on, stamped
+//! with the commit that answered); the project-scoped
 //! fallback (`cairn://p/proj/symbols[/<symbol>]`) roots at the user's explicit
 //! live checkout. Both parse files on demand with no language-server index.
 
@@ -49,12 +51,9 @@ pub(crate) async fn read_node_symbols(
         Ok(job) => job,
         Err(error) => return format!("Error loading node job: {error}"),
     };
-    let Some(branch) = job.branch.as_deref() else {
-        return "instance unavailable — node has no branch".to_string();
-    };
     let run_id = match latest_run_id_for_job(&db, &job.id).await {
         Ok(run_id) => run_id,
-        Err(error) => return error,
+        Err(error) => return format!("instance unavailable — {error}"),
     };
     let request = crate::mcp::types::McpCallbackRequest {
         answer_bound_ms: None,
@@ -66,14 +65,16 @@ pub(crate) async fn read_node_symbols(
         tool_use_id: None,
         origin: None,
     };
+    // The same coordinate the node's own `file:` reads resolve: its branch, else
+    // the base branch it runs on (a thread), else the project default.
     let resolution =
-        match crate::mcp::handlers::branch::resolve_for_read(orch, &request, branch).await {
+        match crate::mcp::handlers::branch::resolve_current_for_read(orch, &request).await {
             Ok(resolution) => resolution,
-            Err(error) => return error.to_string(),
+            Err(error) => return format!("instance unavailable — {error}"),
         };
     let service = match crate::mcp::handlers::read::object_read::ObjectReadService::new(
         resolution.object_repository_path.clone(),
-        resolution.commit_id,
+        resolution.commit_id.clone(),
         String::new(),
     ) {
         Ok(service) => service,
@@ -94,7 +95,23 @@ pub(crate) async fn read_node_symbols(
         .into_iter()
         .filter_map(|(path, bytes)| String::from_utf8(bytes).ok().map(|text| (path, text)))
         .collect::<Vec<_>>();
-    dispatch_texts(&texts, symbol, params)
+    let body = dispatch_texts(&texts, symbol, params);
+    if job.branch.is_some() {
+        return body;
+    }
+    format!(
+        "{}\n\n{body}",
+        base_provenance(&resolution.rev, &resolution.commit_id)
+    )
+}
+
+/// The line that tells a branchless node's reader which tree answered: the
+/// base branch it runs on, not a worktree of its own.
+fn base_provenance(rev: &str, commit_id: &str) -> String {
+    let short = commit_id
+        .get(..commit_id.len().min(12))
+        .unwrap_or(commit_id);
+    format!("answered from {rev} @ {short} (this node has no branch; it reads the base branch it runs on)")
 }
 
 pub(crate) async fn read_project_symbols(
@@ -297,5 +314,7 @@ mod tests {
     #[test]
     fn bad_integer_returns_error_message() {
         build_projection(&[qp("-C", "abc")]).unwrap_err();
+        assert!(base_provenance("main", "0123456789abcdef")
+            .starts_with("answered from main @ 0123456789ab "));
     }
 }
