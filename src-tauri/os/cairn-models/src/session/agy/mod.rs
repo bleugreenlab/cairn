@@ -232,7 +232,12 @@ impl SessionEvents {
         Self::AgyStream {
             stdout,
             stderr,
-            mapper: AgyEventMapper::new(start, vec!["cairn".to_string()], None, ledger),
+            mapper: Box::new(AgyEventMapper::new(
+                start,
+                vec!["cairn".to_string()],
+                None,
+                ledger,
+            )),
         }
     }
 }
