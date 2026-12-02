@@ -533,47 +533,122 @@ async fn resolve_script_spec(
             .unwrap_or_else(|| format!("Invalid run target URI: {target}"))
     })?;
     let script_path = skills_resources::resolve_skill_script_path(orch, request, &resource).await?;
-    let (program, mut args) = resolve_interpreter(&script_path)?;
-    args.push(script_path.to_string_lossy().to_string());
-    if let Some(payload) = &item.payload {
-        args.extend(payload.args.iter().cloned());
-    }
+    let user_args = item
+        .payload
+        .as_ref()
+        .map(|payload| payload.args.as_slice())
+        .unwrap_or_default();
+    stage_skill_script(&script_path, user_args, item.timeout)
+}
+
+/// The POSIX `sh` program a skill-script item runs. Its stdin is the script's
+/// content; its positional parameters are the script's file name, how many of
+/// the remaining words come before the script path (the interpreter and its
+/// shebang arguments), then those words and the caller's arguments.
+///
+/// The script is written to a private directory under the batch's temp dir
+/// with its own file name, so its extension, `$0`, and `${BASH_SOURCE[0]}`
+/// name a real copy of itself; the directory goes when the script exits. The
+/// script's stdin is `/dev/null`, as it would be for any other batch item.
+const STAGED_SCRIPT_LAUNCHER: &str = r#"name=$1 split=$2
+shift 2
+dir=$(mktemp -d "${TMPDIR:-/tmp}/cairn-skill-script.XXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+script=$dir/$name
+cat >"$script" || exit 1
+chmod 700 "$script" || exit 1
+i=0
+for word do
+  if [ "$i" -eq "$split" ]; then set -- "$@" "$script"; fi
+  set -- "$@" "$word"
+  shift
+  i=$((i + 1))
+done
+if [ "$i" -eq "$split" ]; then set -- "$@" "$script"; fi
+"$@" </dev/null
+"#;
+
+/// Build the spec for one skill script from its file on this host.
+///
+/// The orchestrator resolves the script, but the batch runs on whichever
+/// machine it is placed on, and that machine has no copy of the skill. So the
+/// spec carries the script's content (on stdin, as inline python's does) and
+/// never its path here: [`STAGED_SCRIPT_LAUNCHER`] writes it to a file where
+/// the batch runs and executes that. Only the script itself travels; a script
+/// cannot reach sibling files in its skill directory.
+fn stage_skill_script(
+    script_path: &std::path::Path,
+    user_args: &[String],
+    timeout: Option<u32>,
+) -> Result<RunSpec, String> {
+    let content = std::fs::read_to_string(script_path).map_err(|error| {
+        format!(
+            "Failed to read skill script '{}': {error}",
+            script_path.display()
+        )
+    })?;
+    let name = script_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "Skill script '{}' has no usable file name",
+                script_path.display()
+            )
+        })?;
+    let (interpreter, interpreter_args) = resolve_interpreter(name, &content)?;
+    let mut args = vec![
+        "-c".to_string(),
+        STAGED_SCRIPT_LAUNCHER.to_string(),
+        "cairn-skill-script".to_string(),
+        name.to_string(),
+        (1 + interpreter_args.len()).to_string(),
+        interpreter,
+    ];
+    args.extend(interpreter_args);
+    args.extend(user_args.iter().cloned());
     Ok(RunSpec::Script {
-        program,
+        program: "sh".to_string(),
         args,
-        timeout: item.timeout,
-        stdin: None,
+        timeout,
+        stdin: Some(content),
     })
 }
 
-/// Determine the interpreter for a script: shebang first, then extension.
-/// Returns (program, prefix_args) where the script path is appended by caller.
-fn resolve_interpreter(script_path: &std::path::Path) -> Result<(String, Vec<String>), String> {
-    if let Ok(content) = std::fs::read_to_string(script_path) {
-        if let Some(first) = content.lines().next() {
-            if let Some(rest) = first.strip_prefix("#!") {
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if let Some((&head, tail)) = toks.split_first() {
-                    // `/usr/bin/env python3` -> program is the next token.
-                    if head.ends_with("env") {
-                        if let Some((&prog, env_tail)) = tail.split_first() {
-                            return Ok((
-                                prog.to_string(),
-                                env_tail.iter().map(|s| s.to_string()).collect(),
-                            ));
-                        }
-                    } else {
-                        return Ok((
-                            head.to_string(),
-                            tail.iter().map(|s| s.to_string()).collect(),
-                        ));
-                    }
+/// Determine the interpreter for a script: shebang first, then the extension
+/// of its file `name`. Returns (program, prefix_args); the caller places the
+/// script path after them.
+fn resolve_interpreter(name: &str, content: &str) -> Result<(String, Vec<String>), String> {
+    if let Some(rest) = content
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("#!"))
+    {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if let Some((&head, tail)) = toks.split_first() {
+            // `/usr/bin/env python3` -> program is the next token; `env -S`
+            // only splits the rest into words, which this already does.
+            if head.ends_with("env") {
+                let tail = tail.strip_prefix(&["-S"]).unwrap_or(tail);
+                if let Some((&prog, env_tail)) = tail.split_first() {
+                    return Ok((
+                        prog.to_string(),
+                        env_tail.iter().map(|s| s.to_string()).collect(),
+                    ));
                 }
+            } else {
+                return Ok((
+                    head.to_string(),
+                    tail.iter().map(|s| s.to_string()).collect(),
+                ));
             }
         }
     }
 
-    let ext = script_path
+    let ext = std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("");
@@ -585,9 +660,8 @@ fn resolve_interpreter(script_path: &std::path::Path) -> Result<(String, Vec<Str
         "rb" => "ruby",
         _ => {
             return Err(format!(
-            "Cannot determine interpreter for script '{}': no shebang and unrecognized extension",
-            script_path.display()
-        ))
+                "Cannot determine interpreter for script '{name}': no shebang and unrecognized extension"
+            ))
         }
     };
     Ok((program.to_string(), Vec::new()))
@@ -599,29 +673,115 @@ mod tests {
 
     #[test]
     fn resolve_interpreter_uses_absolute_shebang_with_args() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("s");
-        std::fs::write(&p, "#!/bin/bash -e\necho hi\n").unwrap();
-        let (prog, args) = resolve_interpreter(&p).unwrap();
+        let (prog, args) = resolve_interpreter("s", "#!/bin/bash -e\necho hi\n").unwrap();
         assert_eq!(prog, "/bin/bash");
         assert_eq!(args, vec!["-e".to_string()]);
     }
 
     #[test]
+    fn resolve_interpreter_reads_env_shebangs_with_and_without_split() {
+        for shebang in [
+            "#!/usr/bin/env uv run --script",
+            "#!/usr/bin/env -S uv run --script",
+        ] {
+            let (prog, args) = resolve_interpreter("x.py", &format!("{shebang}\n")).unwrap();
+            assert_eq!(prog, "uv", "{shebang}");
+            assert_eq!(args, vec!["run".to_string(), "--script".to_string()]);
+        }
+    }
+
+    #[test]
     fn resolve_interpreter_extension_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("script.py");
-        std::fs::write(&p, "print(1)\n").unwrap();
-        let (prog, _args) = resolve_interpreter(&p).unwrap();
+        let (prog, _args) = resolve_interpreter("script.py", "print(1)\n").unwrap();
         assert_eq!(prog, "python3");
     }
 
     #[test]
     fn resolve_interpreter_unknown_extension_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("script.xyz");
-        std::fs::write(&p, "data\n").unwrap();
-        assert!(resolve_interpreter(&p).is_err());
+        assert!(resolve_interpreter("script.xyz", "data\n").is_err());
+    }
+
+    /// A skill script resolves on the orchestrator's host but runs wherever the
+    /// batch is placed, which has no copy of the skill. The spec must carry the
+    /// script itself: nothing in it may name the host path, and executing it
+    /// after that path is gone (as on another machine) must run the content
+    /// from a real file of the same name, then clean that file up.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_script_spec_carries_its_content_and_no_host_path() {
+        let host = tempfile::tempdir().unwrap();
+        let script = host.path().join("probe.sh");
+        let content = concat!(
+            "#!/usr/bin/env bash\n",
+            "set -eu\n",
+            "printf 'args=%s|' \"$@\"; echo\n",
+            "printf 'name=%s\\n' \"$(basename \"${BASH_SOURCE[0]}\")\"\n",
+            "cp \"${BASH_SOURCE[0]}\" \"$OUT/copy.sh\"\n",
+            "read -r line || echo stdin=empty\n",
+            "exit 7\n",
+        );
+        std::fs::write(&script, content).unwrap();
+        let user_args = vec!["first".to_string(), "two words".to_string()];
+
+        let (program, args, stdin) = match stage_skill_script(&script, &user_args, None) {
+            Ok(RunSpec::Script {
+                program,
+                args,
+                stdin,
+                ..
+            }) => (program, args, stdin),
+            _ => panic!("expected a Script spec"),
+        };
+        let host_path = host.path().to_string_lossy().to_string();
+        assert!(
+            !std::iter::once(&program)
+                .chain(&args)
+                .any(|word| word.contains(&host_path)),
+            "the spawned command must not name the orchestrator's path: {program} {args:?}"
+        );
+        assert_eq!(stdin.as_deref(), Some(content));
+        drop(host);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(&program)
+            .args(&args)
+            .current_dir(cwd.path())
+            .env("TMPDIR", tmp.path())
+            .env("OUT", out.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            let mut pipe = child.stdin.take().unwrap();
+            pipe.write_all(stdin.unwrap().as_bytes()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "the script's own exit status is the item's: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout,
+            "args=first|args=two words|\nname=probe.sh\nstdin=empty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("copy.sh")).unwrap(),
+            content,
+            "the script can read itself from where it runs"
+        );
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "the staged copy is removed when the script exits"
+        );
     }
 
     fn code_item(code: &str, interpreter: Option<&str>) -> RunItem {

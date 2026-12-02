@@ -2164,6 +2164,13 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
             vec!["cargo test --workspace"]
         ),
     ]));
+    // A `.ts` skill script reaches the executor as a launcher that names its
+    // runtime as an argument.
+    assert!(batch_runs_javascript(&[item(
+        ProcessBatchExecution::Direct,
+        "sh",
+        vec!["-c", "launcher", "cairn-skill-script", "x.ts", "1", "bun"]
+    )]));
     // A program whose name merely CONTAINS a runtime name is not that
     // runtime, so the direct match is exact rather than a substring.
     assert!(!batch_runs_javascript(&[item(

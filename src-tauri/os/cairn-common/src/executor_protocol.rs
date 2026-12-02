@@ -10243,6 +10243,16 @@ pub struct LearnedResourceEstimate {
 /// current runner, built from 1c521424, included), and tungstenite answers one
 /// underneath besides. So an idle, healthy, older runner is never read as
 /// silent.
+///
+/// cairn/7962 does not move the number. A skill-script run item used to carry
+/// the runner's own path to the script, which no other machine has; it now
+/// reaches the executor as an ordinary direct item, `sh -c` running a
+/// launcher with the script's content on `stdin`, fields every executor
+/// already honours. The runner also counts a direct item's arguments, not only
+/// its program, when deciding that a batch runs JavaScript and so carries the
+/// Cairn packages. What a runner gets wrong talking to an older executor:
+/// nothing; the item is shaped like any shell-launched command. No
+/// [`ProcessBatchItem`] field, sentinel or default changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 182;
 
 /// The version `build.rs` derived from the paragraphs above

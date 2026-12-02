@@ -5039,9 +5039,12 @@ pub(super) fn selected_link_dispatch_error(
 /// arrives. A shell item carries its whole command line in `args` instead, so
 /// `bun script.ts` written as a shell command has exactly the same import to
 /// resolve; answering only the inline form would leave the shell form as a
-/// second, worse answer to one question. The scan is deliberately generous --
-/// a command that merely mentions a runtime carries a few unread kilobytes,
-/// while a missed one is the failure this whole mechanism exists to remove.
+/// second, worse answer to one question. A direct program that launches a
+/// runtime names it as one of its arguments instead, which is how a `.ts`
+/// skill script arrives (`sh -c <launcher> … bun`). The scan is deliberately
+/// generous -- a command that merely mentions a runtime carries a few unread
+/// kilobytes, while a missed one is the failure this whole mechanism exists to
+/// remove.
 pub(super) fn batch_runs_javascript(items: &[ProcessBatchItem]) -> bool {
     const RUNTIMES: [&str; 4] = ["bun", "bunx", "node", "npx"];
     items.iter().any(|item| match item.execution {
@@ -5050,7 +5053,9 @@ pub(super) fn batch_runs_javascript(items: &[ProcessBatchItem]) -> bool {
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|word| RUNTIMES.contains(&word))
         }),
-        _ => RUNTIMES.contains(&item.program.as_str()),
+        _ => std::iter::once(&item.program)
+            .chain(&item.args)
+            .any(|word| RUNTIMES.contains(&word.as_str())),
     })
 }
 
