@@ -223,6 +223,44 @@ pub fn census_process_group(process_group_id: u32, out: &mut Census) -> bool {
     true
 }
 
+/// The pids the kernel lists as `ppid`'s children, zombies included, by its
+/// own walk (`PROC_PPID_ONLY`): no child has to be readable to be listed, so
+/// a child whose identity the census could not read is still named here.
+/// `None` when the listing failed or did not fit, never a shorter list.
+pub fn child_pids(ppid: u32) -> Option<Vec<u32>> {
+    // PROC_PPID_ONLY from the macOS SDK's sys/proc_info.h.
+    const PROC_PPID_ONLY: u32 = 6;
+    let pid_size = std::mem::size_of::<i32>();
+    let needed = unsafe { libc::proc_listpids(PROC_PPID_ONLY, ppid, std::ptr::null_mut(), 0) };
+    if needed < 0 {
+        return None;
+    }
+    let mut pids = vec![0_i32; needed.max(0) as usize / pid_size + 64];
+    // libproc returns -1 on failure, else the bytes it filled: zero is no
+    // children.
+    let filled = unsafe {
+        libc::proc_listpids(
+            PROC_PPID_ONLY,
+            ppid,
+            pids.as_mut_ptr().cast(),
+            (pids.len() * pid_size) as i32,
+        )
+    };
+    if filled < 0
+        || filled as usize >= pids.len() * pid_size
+        || !(filled as usize).is_multiple_of(pid_size)
+    {
+        return None;
+    }
+    Some(
+        pids.into_iter()
+            .take(filled as usize / pid_size)
+            .filter(|pid| *pid > 0)
+            .map(|pid| pid as u32)
+            .collect(),
+    )
+}
+
 /// `PROX_FDTYPE_PIPE` from the macOS SDK's sys/proc_info.h.
 const PROX_FDTYPE_PIPE: u32 = 6;
 /// `PROC_PIDPATHINFO_MAXSIZE` from libproc.h.
@@ -396,11 +434,12 @@ struct RusageInfo {
     ri_diskio_bytesread: u64,
     ri_diskio_byteswritten: u64,
     /// The seven `ri_cpu_time_qos_*` counters, `ri_billed_system_time`,
-    /// `ri_serviced_system_time`, `ri_logical_writes`,
-    /// `ri_lifetime_max_phys_footprint`, `ri_instructions`, `ri_cycles`,
-    /// `ri_billed_energy`, `ri_serviced_energy`,
-    /// `ri_interval_max_phys_footprint`.
-    _qos_to_interval_footprint: [u64; 16],
+    /// `ri_serviced_system_time`, `ri_logical_writes`.
+    _qos_to_logical_writes: [u64; 10],
+    ri_lifetime_max_phys_footprint: u64,
+    /// `ri_instructions`, `ri_cycles`, `ri_billed_energy`,
+    /// `ri_serviced_energy`, `ri_interval_max_phys_footprint`.
+    _instructions_to_interval_footprint: [u64; 5],
     /// The last V4 field.
     ri_runnable_time: u64,
     _ri_flags: u64,
@@ -496,6 +535,13 @@ pub fn process_footprint_bytes(pid: u32) -> Option<u64> {
     macos_rusage(pid as i32).map(|usage| usage.info.ri_phys_footprint)
 }
 
+/// The most [`process_footprint_bytes`] has been over the process's life,
+/// `ri_lifetime_max_phys_footprint`: a model server's load transient, which
+/// can exceed the footprint it settles at.
+pub fn process_lifetime_peak_footprint_bytes(pid: u32) -> Option<u64> {
+    macos_rusage(pid as i32).map(|usage| usage.info.ri_lifetime_max_phys_footprint)
+}
+
 pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     macos_task_info(pid as i32).map(|task| task.pti_resident_size)
 }
@@ -518,6 +564,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_runnable_time), 288);
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_user_ptime), 304);
         assert_eq!(std::mem::offset_of!(RusageInfo, ri_phys_footprint), 72);
+        assert_eq!(
+            std::mem::offset_of!(RusageInfo, ri_lifetime_max_phys_footprint),
+            std::mem::offset_of!(libc::rusage_info_v4, ri_lifetime_max_phys_footprint)
+        );
         // Everything through the runnable time is exactly libc's V4.
         assert_eq!(
             std::mem::offset_of!(RusageInfo, _ri_flags),
@@ -564,9 +614,24 @@ mod tests {
     }
 
     #[test]
+    fn a_parents_children_are_listed_by_the_kernel() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let listed = child_pids(std::process::id()).expect("own children");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(listed.contains(&child.id()), "{listed:?}");
+        assert_eq!(child_pids(child.id()), Some(Vec::new()));
+    }
+
+    #[test]
     fn own_footprint_is_read_and_bounded_by_rss_scale() {
         let pid = std::process::id();
         let footprint = process_footprint_bytes(pid).expect("own footprint");
+        let peak = process_lifetime_peak_footprint_bytes(pid).expect("own peak");
+        assert!(peak >= footprint, "{peak} < {footprint}");
         let rss = process_rss_bytes(pid).expect("own rss");
         assert!(footprint > 0);
         // Footprint counts compressed pages RSS does not, so it can exceed

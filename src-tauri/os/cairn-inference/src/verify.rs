@@ -7,7 +7,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::InferenceProfile;
+use crate::profile::{Engine, InferenceProfile, Native};
 
 /// How far a verification got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,10 +147,20 @@ pub fn kv_limit_from_failure(reason: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-const CONTEXT_FLAGS: &[&str] = &["--max-model-len", "-c", "--ctx-size"];
+/// The flags that set an engine's context: vLLM's, then llama.cpp's two.
+pub(crate) const CONTEXT_FLAGS: &[&str] = &["--max-model-len", "-c", "--ctx-size"];
 
-/// The context a profile's engine is told to hold.
+/// The context a profile's engine is told to hold: a native engine's
+/// [`Native::context`](crate::profile::Native::context) when it sets one,
+/// else the value of a context flag in its args.
 pub fn context_of(profile: &InferenceProfile) -> Option<u64> {
+    if let Engine::Native(Native {
+        context: Some(context),
+        ..
+    }) = &profile.engine
+    {
+        return Some(*context);
+    }
     let args = profile.engine.args();
     args.iter().enumerate().find_map(|(i, arg)| {
         if CONTEXT_FLAGS.contains(&arg.as_str()) {
@@ -173,6 +183,14 @@ pub fn clamp_context(profile: &InferenceProfile, tokens: u64) -> Option<Inferenc
         return None;
     }
     let mut revised = profile.clone();
+    if let Engine::Native(Native {
+        context: Some(context),
+        ..
+    }) = &mut revised.engine
+    {
+        *context = clamped;
+        return Some(revised);
+    }
     let args = revised.engine.args_mut()?;
     let from = current.to_string();
     let to = clamped.to_string();
@@ -228,7 +246,8 @@ pub fn embed_batch() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::{
-        Container, Engine, HostOptions, ModelRef, ProfileOrigin, Requirements, Server,
+        Artifact, Container, HostOptions, ModelRef, Packaging, ProfileOrigin, Requirements, Server,
+        OMLX_PROGRAM,
     };
     use std::collections::BTreeMap;
 
@@ -330,6 +349,37 @@ mod tests {
         assert_eq!(context_of(&clamped), Some(19_456));
 
         assert_eq!(clamp_context(&profile(vec!["serve"]), 1_000), None);
+    }
+
+    #[test]
+    fn a_native_context_setting_is_the_context_and_clamps_in_place() {
+        let mut native = profile(vec![]);
+        native.engine = Engine::Native(Native {
+            server: Server::Omlx,
+            artifact: Artifact {
+                url: "https://example.com/omlx-0.8.4-py3-none-any.whl".into(),
+                version: "0.8.4".into(),
+                sha256: "0".repeat(64),
+                packaging: Packaging::Wheel {
+                    python: "3.12".into(),
+                    resolved_before: "2026-11-23".into(),
+                },
+            },
+            program: OMLX_PROGRAM.into(),
+            args: vec!["serve".into()],
+            env: BTreeMap::new(),
+            context: None,
+        });
+        assert_eq!(context_of(&native), None);
+        assert_eq!(clamp_context(&native, 1_000), None);
+        let Engine::Native(engine) = &mut native.engine else {
+            unreachable!()
+        };
+        engine.context = Some(131_072);
+        assert_eq!(context_of(&native), Some(131_072));
+        let clamped = clamp_context(&native, 100_000).unwrap();
+        assert_eq!(context_of(&clamped), Some(99_328));
+        assert_eq!(clamp_context(&native, 200_000), None, "it already fits");
     }
 
     #[test]

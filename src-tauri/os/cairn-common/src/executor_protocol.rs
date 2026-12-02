@@ -7077,6 +7077,16 @@ pub struct LearnedResourceEstimate {
 /// No admission, placement, or load-context input reads it, so mixed versions
 /// cannot disagree about capacity.
 ///
+/// cairn/7923 adds [`HostHealth::inference_engines`] (and the same field on
+/// [`MachineSample`]) without a bump, on the same argument: optional and
+/// defaulted on decode into structs that refuse no unknown fields. An older
+/// executor leaves it a `NotSampled` gap, which the runner reads as no
+/// attributed engine memory: an Apple machine's model residents then go
+/// unmeasured, so admission keeps their full stated or predicted reservation
+/// and engine-gone detection says nothing. That is the conservative reading,
+/// not a disagreement about capacity a version would have to fence. An older
+/// runner ignores the field.
+///
 /// Version 149 (cairn/5057) changes what a claim does with a slot it finds
 /// locked, and adds the report that makes the new outcome visible. A claim now
 /// scans only the slot's private Git directory for locks, where a 148 executor
@@ -19611,6 +19621,103 @@ pub struct HostHealth {
     /// executor too old to sample it, which the runner reads as not measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe_health: Option<crate::pipe_health::PipeHealth>,
+    /// The memory each native inference engine this machine runs holds,
+    /// attributed to it through the pid file its start script wrote. Read on
+    /// its own cadence, like [`Self::gpus`]. Defaulted, and so a `NotSampled`
+    /// gap rather than "no engines", from an executor too old to report it;
+    /// `UnsupportedPlatform` where no per-process measure includes the
+    /// engine's device memory (everywhere but macOS).
+    #[serde(default)]
+    pub inference_engines: Measurement<Vec<EngineMemoryReading>>,
+}
+
+/// The memory one native inference engine holds, attributed to it rather than
+/// read from a machine-wide counter.
+///
+/// The engine is named by the pid file its start script wrote: the pid `$!`
+/// gave (the server itself, since the renderer execs it) and that process's
+/// start time as `ps -o lstart=` printed it. A pid file whose start time does
+/// not match the live process is a reused pid, never the engine. The members
+/// are the engine and every descendant still fenced to it by start time, so
+/// workers count and the launcher's exit (which reparents the engine) loses
+/// nothing.
+///
+/// On macOS a process's physical footprint includes the Metal buffers its GPU
+/// work wires (MLX's weights show there as `IOAccelerator` memory), so the sum
+/// over the members is everything the engine holds. No GPU counter is added to
+/// it: that would count the same bytes twice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineMemoryReading {
+    /// The pid file's stem, which is the deployment's rank-0 container name
+    /// (`cairn-<deployment>-r0`).
+    pub name: String,
+    /// The pid the file names. `None` when its first line is not a pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pid: Option<u32>,
+    /// The start time the file records, whitespace squeezed. `None` when the
+    /// start script's `ps` was refused and it recorded none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_start: Option<String>,
+    /// How many processes the engine was found to be.
+    pub members: u32,
+    /// The members' summed footprint, present exactly when `state` is
+    /// [`EngineMemoryState::Complete`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// The engine process's own lifetime peak footprint: its load transient,
+    /// carried as evidence and never as what it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_bytes: Option<u64>,
+    pub source: EngineMemorySource,
+    pub state: EngineMemoryState,
+}
+
+impl EngineMemoryReading {
+    /// What the engine holds, when every member was read.
+    pub fn complete_bytes(&self) -> Option<u64> {
+        match self.state {
+            EngineMemoryState::Complete => self.bytes,
+            _ => None,
+        }
+    }
+}
+
+/// What an [`EngineMemoryReading`]'s bytes are the sum of.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineMemorySource {
+    /// Darwin's `ri_phys_footprint`, from `proc_pid_rusage`, over the engine's
+    /// process tree.
+    DarwinPhysFootprintTree,
+}
+
+/// How far an engine's reading can be trusted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EngineMemoryState {
+    /// The engine was identified and every member read.
+    Complete,
+    /// The engine was identified but `unreadable` of its members (or a
+    /// process that may be one) could not be read. `lower_bound_bytes` is
+    /// what the readable ones hold, for display only: a partial sum is never
+    /// what the engine holds.
+    Partial {
+        unreadable: u32,
+        lower_bound_bytes: u64,
+    },
+    /// No process has the pid: the engine has exited.
+    Gone,
+    /// The pid is a different process now than the one the file recorded.
+    PidReused,
+    /// The process at the pid cannot be told from a later one that reused
+    /// it: the file records no start time (the start script's `ps` was
+    /// refused), or the census could not read that process.
+    Unidentified,
 }
 
 /// One RDMA port as the kernel's `infiniband` class describes it, with the
@@ -19722,6 +19829,10 @@ pub struct MachineSample {
     /// decides on it and it must not wait on pool state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe_health: Option<crate::pipe_health::PipeHealth>,
+    /// As [`HostHealth::inference_engines`]. Rides the sample because model
+    /// placement and the inference controller decide on it.
+    #[serde(default)]
+    pub inference_engines: Measurement<Vec<EngineMemoryReading>>,
 }
 
 impl MachineSample {
@@ -19743,6 +19854,7 @@ impl MachineSample {
             disk_write_arms: report.host.disk_write_arms.clone(),
             live_usage: Measurement::default(),
             pipe_health: report.host.pipe_health.clone(),
+            inference_engines: report.host.inference_engines.clone(),
         }
     }
 }
@@ -19990,6 +20102,7 @@ impl ExecutorSubstrateReport {
         adopted |= newer(&mut host.io_pressure, &sample.io_pressure);
         adopted |= newer(&mut host.memory_pressure, &sample.memory_pressure);
         adopted |= newer(&mut host.gpus, &sample.gpus);
+        adopted |= newer(&mut host.inference_engines, &sample.inference_engines);
         // By the latest attempt's stamp, so a failed refresh still moves the
         // evidence forward (its named failure is news) without ever re-stamping
         // the last successful reading.
@@ -20182,8 +20295,9 @@ pub enum UnifiedAllocationSource {
     /// the only GPU-side figure it has.
     NvmlComputeProcesses,
     /// The Apple GPU driver's `In use system memory` performance statistic,
-    /// across every process. Its `Alloc system memory` is the driver's pool
-    /// reservation rather than use, and is deliberately not this.
+    /// across every process. It excludes MLX's Metal buffers, so it is never
+    /// what a model on the machine holds: that is the model's engine reading
+    /// ([`HostHealth::inference_engines`]).
     AppleDriverInUse,
     /// `amdgpu`'s `mem_info_gtt_used`: system memory mapped into the GPU's
     /// address space now, across every process. The firmware carve-out is not
@@ -31580,6 +31694,19 @@ mod tests {
             tokio_worker_count: Some(4),
             tokio_alive_tasks: Some(12),
             tokio_global_queue_depth: Some(0),
+            inference_engines: Measurement::measured(
+                6,
+                vec![EngineMemoryReading {
+                    name: "cairn-inkling-r0".into(),
+                    root_pid: Some(28_993),
+                    root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+                    members: 1,
+                    bytes: Some(17_003_132_344),
+                    peak_bytes: Some(25_555_000_000),
+                    source: EngineMemorySource::DarwinPhysFootprintTree,
+                    state: EngineMemoryState::Complete,
+                }],
+            ),
             io_pressure: Measurement::measured(
                 5,
                 IoPressure {
@@ -34385,6 +34512,83 @@ mod tests {
         assert_eq!(host.cpu_admission.state, StallInstrumentState::Accepting);
         assert_eq!(host.memory_admission, StallInstrumentHealth::default());
         assert_eq!(host.sampler_blind_instrument(5), None);
+    }
+
+    #[test]
+    fn engine_memory_round_trips_and_is_not_sampled_from_an_older_executor() {
+        let engines = Measurement::measured(
+            7,
+            vec![
+                EngineMemoryReading {
+                    name: "cairn-verify-inkling-r0".into(),
+                    root_pid: Some(28993),
+                    root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+                    members: 1,
+                    bytes: Some(17_003_132_344),
+                    peak_bytes: Some(25_555_000_000),
+                    source: EngineMemorySource::DarwinPhysFootprintTree,
+                    state: EngineMemoryState::Complete,
+                },
+                EngineMemoryReading {
+                    name: "cairn-other-r0".into(),
+                    root_pid: Some(5),
+                    root_start: None,
+                    members: 2,
+                    bytes: None,
+                    peak_bytes: None,
+                    source: EngineMemorySource::DarwinPhysFootprintTree,
+                    state: EngineMemoryState::Partial {
+                        unreadable: 1,
+                        lower_bound_bytes: 9,
+                    },
+                },
+            ],
+        );
+        let host = HostHealth {
+            inference_engines: engines.clone(),
+            ..HostHealth::default()
+        };
+        let value = serde_json::to_value(&host).unwrap();
+        let first = &value["inferenceEngines"]["reading"]["value"][0];
+        assert_eq!(first["state"]["kind"], "complete");
+        assert_eq!(first["source"], "darwinPhysFootprintTree");
+        assert_eq!(
+            value["inferenceEngines"]["reading"]["value"][1]["state"]["lowerBoundBytes"],
+            9
+        );
+        let decoded: HostHealth = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.inference_engines, engines);
+        assert_eq!(
+            decoded.inference_engines.value().unwrap()[0].complete_bytes(),
+            Some(17_003_132_344)
+        );
+        assert_eq!(
+            decoded.inference_engines.value().unwrap()[1].complete_bytes(),
+            None
+        );
+
+        let mut older = value;
+        assert!(older
+            .as_object_mut()
+            .unwrap()
+            .remove("inferenceEngines")
+            .is_some());
+        let host: HostHealth = serde_json::from_value(older).unwrap();
+        assert_eq!(
+            host.inference_engines.gap(),
+            Some(MeasurementGap::NotSampled)
+        );
+        let mut sample = serde_json::to_value(MachineSample::default()).unwrap();
+        assert!(sample
+            .as_object_mut()
+            .unwrap()
+            .remove("inferenceEngines")
+            .is_some());
+        let sample: MachineSample = serde_json::from_value(sample).unwrap();
+        assert_eq!(
+            sample.inference_engines.gap(),
+            Some(MeasurementGap::NotSampled)
+        );
     }
 
     #[test]

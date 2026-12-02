@@ -348,8 +348,10 @@ pub const LOADED_SHARE: (u64, u64) = (1, 2);
 /// its engine to count as gone.
 pub const GONE_SHARE: (u64, u64) = (1, 10);
 
-/// One gang machine's GPU memory against what the deployment settles at there.
-/// `None` is unmeasured, which never counts either way.
+/// The memory one gang machine holds for the deployment against what it
+/// settles at there: its engine's own memory where that is read, else what
+/// the machine's GPUs hold. `None` is unmeasured, which never counts either
+/// way; an engine whose process is gone holds 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Allocation {
     pub held_bytes: Option<u64>,
@@ -389,7 +391,7 @@ impl AllocationWatch {
             if let Some(peak) = self.peaks.get(machine) {
                 if held < share(footprint, GONE_SHARE) {
                     return Some(format!(
-                        "its engine is gone: {machine}'s GPU memory fell to {} after reaching {} (its footprint is {})",
+                        "its engine is gone: the memory it held on {machine} fell to {} after reaching {} (its footprint is {})",
                         gib(held),
                         gib(*peak),
                         gib(footprint)

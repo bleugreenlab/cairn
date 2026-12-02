@@ -66,7 +66,10 @@ use super::inference::{
     load_inventory, prepare_inventory_write, save_rows_in, write_inventory, Authoring, Removals,
     RowChange, INVENTORY,
 };
-use super::inference_control::{load_history, load_states, rendered_head, SETTLE_MS};
+use super::inference_control::{
+    load_history, load_states, rendered_head, requires_attributed_footprint, FootprintSource,
+    SETTLE_MS,
+};
 use super::inference_generate::promotion::{self, Admission, Binding, Gate};
 use super::inference_keys::{self, Keyed as _};
 use crate::fleet::models::{self, store::load_pins, PinTarget};
@@ -220,7 +223,15 @@ pub struct VerificationRow {
     pub reason: Option<String>,
     pub load_ms: Option<i64>,
     pub footprint: Option<BTreeMap<String, u64>>,
+    /// What `footprint` was read from, as its load recorded it
+    /// ([`FootprintSource`]); `None` before sources were recorded.
+    pub footprint_source: Option<String>,
+    /// The context the profile configures, confirmed enforced; the endpoint's
+    /// own maximum when the profile configures none.
     pub context_tokens: Option<i64>,
+    /// The longest context the endpoint reported (`/v1/models`
+    /// `max_model_len`), whatever the profile configures.
+    pub endpoint_max_tokens: Option<i64>,
     pub kv_tokens: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub decode_tps: Option<f64>,
@@ -239,6 +250,21 @@ pub struct VerificationRow {
 }
 
 impl VerificationRow {
+    /// Its footprint, when that is evidence of `profile`'s need: on an Apple
+    /// profile only one read from its engine
+    /// ([`requires_attributed_footprint`]). Another is a legacy machine-wide
+    /// reading the controller has since superseded.
+    pub fn footprint_evidence(
+        &self,
+        profile: Option<&InferenceProfile>,
+    ) -> Option<&BTreeMap<String, u64>> {
+        let attributed =
+            self.footprint_source.as_deref() == Some(FootprintSource::EngineTree.as_str());
+        self.footprint
+            .as_ref()
+            .filter(|_| attributed || !profile.is_some_and(requires_attributed_footprint))
+    }
+
     /// Whether its profile has changed since it ran.
     pub fn stale(&self, inventory: &Inventory) -> bool {
         inventory
@@ -252,7 +278,7 @@ const COLUMNS: &str =
     "id, profile_id, profile_digest, pool_id, deployment_id, machines_json, requested_by,
     started_at, finished_at, outcome, stage, reason, load_ms, footprint_json, context_tokens,
     kv_tokens, ttft_ms, decode_tps, prefill_tps, embed_tps, engine_version, generation_id, run_id,
-    created_deployment";
+    created_deployment, footprint_source, endpoint_max_tokens";
 
 fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::storage::DbError> {
     Ok(VerificationRow {
@@ -282,6 +308,8 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
         generation_id: row.opt_text(21)?,
         run_id: row.opt_i64(22)?,
         created_deployment: row.i64(23)? != 0,
+        footprint_source: row.opt_text(24)?,
+        endpoint_max_tokens: row.opt_i64(25)?,
     })
 }
 
@@ -335,12 +363,42 @@ async fn finish(
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
+/// The context a verification records for `profile`, whose endpoint reported
+/// `endpoint_max`, and why the verification fails when the profile's own is
+/// not what is served. The configured context is the context; the endpoint's
+/// maximum stands in only for a profile that configures none, and never
+/// overwrites one. A context Cairn enforces through the server's settings
+/// rather than a flag ([`cairn_inference::Native::context`]) must be what the
+/// endpoint reports: another maximum means the profile's budget is not held.
+/// An endpoint that reports no maximum says nothing either way.
+fn served_context(
+    profile: &InferenceProfile,
+    endpoint_max: Option<u64>,
+) -> (Option<u64>, Option<String>) {
+    let configured = verify::context_of(profile);
+    let context = configured.or(endpoint_max);
+    let cairn_inference::Engine::Native(cairn_inference::Native {
+        context: Some(set), ..
+    }) = &profile.engine
+    else {
+        return (context, None);
+    };
+    let unenforced = endpoint_max.filter(|reported| reported != set).map(|reported| {
+        format!(
+            "its configured context of {set} tokens is not enforced: the endpoint reports a maximum of {reported}"
+        )
+    });
+    (context, unenforced)
+}
+
 /// What was measured, written as it is learned.
 #[derive(Debug, Default)]
 struct Measured {
     load_ms: Option<u64>,
     footprint: Option<BTreeMap<String, u64>>,
+    footprint_source: Option<FootprintSource>,
     context: Option<u64>,
+    endpoint_max: Option<u64>,
     kv: Option<u64>,
     version: Option<String>,
     speeds: Speeds,
@@ -350,7 +408,7 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
     db.execute(
         "UPDATE inference_verifications SET load_ms = ?2, footprint_json = ?3, context_tokens = ?4,
                 kv_tokens = ?5, ttft_ms = ?6, decode_tps = ?7, prefill_tps = ?8, embed_tps = ?9,
-                engine_version = ?10
+                engine_version = ?10, footprint_source = ?11, endpoint_max_tokens = ?12
           WHERE id = ?1",
         params![
             id,
@@ -364,7 +422,9 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
             m.speeds.decode_tps,
             m.speeds.prefill_tps,
             m.speeds.embed_tps,
-            m.version.clone()
+            m.version.clone(),
+            m.footprint_source.map(FootprintSource::as_str),
+            m.endpoint_max.map(|v| v as i64)
         ],
     )
     .await
@@ -1149,6 +1209,7 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
         ..Measured::default()
     };
 
+    let attributed_only = requires_attributed_footprint(&profile);
     let footprint_by = since + SETTLE_MS + 60_000;
     loop {
         let load = load_history(db)
@@ -1162,7 +1223,11 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             });
         if let Some(load) = &load {
             measured.load_ms = load.load_ms;
-            measured.footprint = load.footprint.clone();
+            measured.footprint = load.footprint_evidence(attributed_only).cloned();
+            measured.footprint_source = measured
+                .footprint
+                .as_ref()
+                .and(load.footprint_source.or(Some(FootprintSource::GpuReading)));
         }
         if measured.footprint.is_some() || act.now_ms() >= footprint_by {
             break;
@@ -1172,9 +1237,11 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
 
     let api_base = deployment.api_base(&address);
     if let Some(models) = act.get(format!("{api_base}/models"), key.clone()).await {
-        measured.context = cairn_inference::served::max_model_len(&models, &profile.served_name)
-            .or(measured.context);
+        measured.endpoint_max =
+            cairn_inference::served::max_model_len(&models, &profile.served_name);
     }
+    let (context, unenforced) = served_context(&profile, measured.endpoint_max);
+    measured.context = context;
     if let Some(metrics) = act.get(deployment.metrics_url(&address), key.clone()).await {
         measured.kv = cairn_inference::metrics::kv_cache_tokens(&metrics);
     }
@@ -1188,6 +1255,9 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             .map(str::to_string)
     });
     record(db, &plan.id, &measured).await?;
+    if let Some(why) = unenforced {
+        return Err(why);
+    }
 
     set_stage(db, &plan.id, Stage::Benchmark).await?;
     let embeds = profile
@@ -2019,6 +2089,54 @@ machines:
         fn replay_settlements(&self) -> Pending<'_, ()> {
             Box::pin(async {})
         }
+    }
+
+    #[test]
+    fn the_configured_context_is_recorded_and_an_unenforced_one_fails() {
+        let omlx = |context: Option<u64>| {
+            InferenceProfile {
+            engine: cairn_inference::Engine::Native(cairn_inference::Native {
+                server: Server::Omlx,
+                artifact: cairn_inference::Artifact {
+                    url: "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl".into(),
+                    version: "0.8.4".into(),
+                    sha256: "0".repeat(64),
+                    packaging: cairn_inference::Packaging::Wheel {
+                        python: "3.12".into(),
+                        resolved_before: "2026-11-23".into(),
+                    },
+                },
+                program: "omlx".into(),
+                args: vec!["serve".into()],
+                env: BTreeMap::new(),
+                context,
+            }),
+            ..crate::orchestrator::inference_control::tests::profile("inkling", 1)
+        }
+        };
+        // The live case: budgeted at 131072, the endpoint serving its
+        // native million. The configured value is recorded, never
+        // overwritten, and the verification fails.
+        let (context, unenforced) = served_context(&omlx(Some(131_072)), Some(1_048_576));
+        assert_eq!(context, Some(131_072));
+        assert_eq!(
+            unenforced.as_deref(),
+            Some("its configured context of 131072 tokens is not enforced: the endpoint reports a maximum of 1048576")
+        );
+        assert_eq!(
+            served_context(&omlx(Some(131_072)), Some(131_072)),
+            (Some(131_072), None)
+        );
+        assert_eq!(
+            served_context(&omlx(Some(131_072)), None),
+            (Some(131_072), None),
+            "an endpoint that reports nothing says nothing"
+        );
+        assert_eq!(
+            served_context(&omlx(None), Some(1_048_576)),
+            (Some(1_048_576), None),
+            "unconfigured: the endpoint's maximum is what is served"
+        );
     }
 
     async fn seeded(name: &str) -> LocalDb {

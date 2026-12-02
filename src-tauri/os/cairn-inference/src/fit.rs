@@ -624,6 +624,7 @@ pub fn starting_profile(
                 program: words.next().unwrap_or_default(),
                 args: words.collect(),
                 env: BTreeMap::new(),
+                context: None,
             })
         }
         None => container_engine(template, command, k, mount_to),

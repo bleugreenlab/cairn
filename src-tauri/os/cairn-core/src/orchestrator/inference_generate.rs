@@ -737,12 +737,14 @@ pub(crate) async fn insert_generation_in(
 /// operator approves this before a generated draft is verified, since
 /// verifying runs it on the fleet. A container's surface is unchanged by the
 /// native one's arrival, so approvals and promotions recorded against it
-/// still hold.
+/// still hold. A native surface carries `context` only when the profile sets
+/// one, so a profile that sets none keeps the surface, and the approvals,
+/// it had before the field existed; setting one is a new surface to approve.
 pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
     let container = match &profile.engine {
         Engine::Container(container) => container,
         Engine::Native(native) => {
-            return Some(serde_json::json!({
+            let mut surface = serde_json::json!({
                 "schema": 2,
                 "engine": "native",
                 "weights": profile.model.weights,
@@ -753,7 +755,11 @@ pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
                 "program": native.program,
                 "args": native.args,
                 "env": native.env,
-            }))
+            });
+            if let Some(context) = native.context {
+                surface["context"] = serde_json::json!(context);
+            }
+            return Some(surface);
         }
         Engine::Command { .. } => return None,
     };
@@ -1273,6 +1279,60 @@ mod tests {
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A native profile that sets no context approves exactly the surface it
+    /// did before the field existed; setting one changes what is approved.
+    #[test]
+    fn a_native_surface_names_context_only_when_the_profile_sets_one() {
+        let mut profile: InferenceProfile = serde_json::from_value(serde_json::json!({
+            "id": "inkling-2-mini-4bit-omlx-metal-x1",
+            "model": {
+                "name": "thinkingmachines/Inkling-2-Mini",
+                "weights": [{"repo": "mlx-community/Inkling-2-Mini-4bit", "revision": "r", "path": "model.safetensors", "sha256": SHA}],
+            },
+            "servedName": "Inkling-2-Mini",
+            "engine": {
+                "kind": "native",
+                "server": "omlx",
+                "artifact": {
+                    "url": "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl",
+                    "version": "0.8.4",
+                    "sha256": SHA,
+                    "packaging": {"kind": "wheel", "python": "3.12", "resolvedBefore": "2026-11-23"},
+                },
+                "program": "omlx",
+                "args": ["serve", "--port", "{port}"],
+            },
+            "requirements": {"machines": 1, "accelerator": {"family": "apple", "runtime": "metal"}},
+        }))
+        .unwrap();
+        let Engine::Native(native) = &profile.engine else {
+            unreachable!()
+        };
+        // The surface exactly as it was written before `context` existed.
+        let before = serde_json::json!({
+            "schema": 2,
+            "engine": "native",
+            "weights": profile.model.weights,
+            "configFiles": profile.model.config_files,
+            "server": native.server,
+            "accelerator": profile.requirements.accelerator,
+            "artifact": native.artifact,
+            "program": native.program,
+            "args": native.args,
+            "env": native.env,
+        });
+        let unset = runnable_surface(&profile).unwrap();
+        assert_eq!(unset, before);
+        assert_eq!(surface_digest(&unset), surface_digest(&before));
+        let Engine::Native(native) = &mut profile.engine else {
+            unreachable!()
+        };
+        native.context = Some(131_072);
+        let set = runnable_surface(&profile).unwrap();
+        assert_eq!(set["context"], 131_072);
+        assert_ne!(surface_digest(&set), surface_digest(&before));
+    }
 
     async fn registered(db: &LocalDb) {
         let mut hub = FakeHub::fixtures();

@@ -18,8 +18,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cairn_common::executor_protocol::{model_gpus, ExecutorHealthSnapshot, GpuMemory, GpuVendor};
-use cairn_common::wire_vocabulary::MeasurementReading;
+use cairn_common::executor_protocol::{
+    model_gpus, EngineMemoryReading, ExecutorHealthSnapshot, GpuMemory, GpuVendor,
+};
+use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_inference::control::Phase;
 use cairn_inference::metrics::EngineSummary;
 use cairn_inference::served::{self, EngineMeasure};
@@ -305,8 +307,11 @@ pub(crate) struct MachineFacts {
     pub family: Option<AcceleratorFamily>,
     /// Total and free bytes of the memory a model lives in.
     pub memory: Option<(u64, u64)>,
-    /// What the machine's GPUs hold now.
+    /// What the machine's GPUs hold now; never Apple's driver counter
+    /// ([`crate::fleet::models::room::gpu_allocated_bytes`]).
     pub gpu_allocated_bytes: Option<u64>,
+    /// The memory each native engine on it holds, attributed to it.
+    pub engines: Measurement<Vec<EngineMemoryReading>>,
 }
 
 impl MachineFacts {
@@ -325,29 +330,18 @@ impl MachineFacts {
             GpuVendor::Amd => AcceleratorFamily::Amd,
         });
         let mut discrete: Option<(u64, u64)> = None;
-        let mut allocated: Option<u64> = None;
         for device in devices {
-            match &device.memory {
-                MeasurementReading::Measured {
-                    value:
-                        GpuMemory::Discrete {
-                            used_bytes,
-                            total_bytes,
-                        },
-                } => {
-                    let (used, total) = discrete.get_or_insert((0, 0));
-                    *used += used_bytes;
-                    *total += total_bytes;
-                    *allocated.get_or_insert(0) += used_bytes;
-                }
-                MeasurementReading::Measured {
-                    value:
-                        GpuMemory::Unified {
-                            gpu_allocated_bytes: MeasurementReading::Measured { value },
-                            ..
-                        },
-                } => *allocated.get_or_insert(0) += value,
-                _ => {}
+            if let MeasurementReading::Measured {
+                value:
+                    GpuMemory::Discrete {
+                        used_bytes,
+                        total_bytes,
+                    },
+            } = &device.memory
+            {
+                let (used, total) = discrete.get_or_insert((0, 0));
+                *used += used_bytes;
+                *total += total_bytes;
             }
         }
         let memory = match discrete {
@@ -363,7 +357,8 @@ impl MachineFacts {
             gpu,
             family,
             memory,
-            gpu_allocated_bytes: allocated,
+            gpu_allocated_bytes: crate::fleet::models::room::gpu_allocated_bytes(&snapshot.host),
+            engines: snapshot.host.inference_engines.clone(),
         }
     }
 }
@@ -445,9 +440,17 @@ impl Sources<'_> {
         inference_control::reference_load(self.loads.get(deployment)?)?.load_ms
     }
 
-    /// The newest measured footprint, per machine.
+    /// The newest measured footprint, per machine, among those that are
+    /// evidence of its profile's need
+    /// ([`inference_control::requires_attributed_footprint`]).
     fn footprint(&self, deployment: &DeploymentId) -> BTreeMap<String, u64> {
-        inference_control::last_footprint(self.loads.get(deployment))
+        let attributed_only = self
+            .inventory
+            .deployments
+            .get(deployment)
+            .and_then(|deployment| self.inventory.profiles.get(&deployment.profile))
+            .is_some_and(inference_control::requires_attributed_footprint);
+        inference_control::last_footprint(self.loads.get(deployment), attributed_only)
     }
 
     /// The deployments placement may place on `pool`, and those resident there.
@@ -613,10 +616,21 @@ impl Sources<'_> {
                         .any(|m| m.as_str() == name)
                 })
                 .collect();
+            // What the holders' own engines hold, when every one was read;
+            // else what the GPUs hold; else their recorded footprints.
+            let attributed: Option<u64> = holders
+                .iter()
+                .map(|id| {
+                    match crate::fleet::models::room::deployment_held(&facts.engines, id.as_str()) {
+                        crate::fleet::models::room::Attributed::Held(bytes) => Some(bytes),
+                        _ => None,
+                    }
+                })
+                .sum();
             let model = if holders.is_empty() {
                 0
             } else {
-                facts.gpu_allocated_bytes.unwrap_or_else(|| {
+                attributed.or(facts.gpu_allocated_bytes).unwrap_or_else(|| {
                     holders
                         .iter()
                         .filter_map(|id| self.footprint(id).get(name).copied())
@@ -1013,8 +1027,7 @@ impl Sources<'_> {
                     pool: row.pool.clone(),
                     fits: true,
                     memory_bytes: row
-                        .footprint
-                        .as_ref()
+                        .footprint_evidence(Some(profile))
                         .filter(|_| passed)
                         .map(|footprint| footprint.values().sum()),
                     load_ms: row
@@ -1852,6 +1865,7 @@ deployments:
             family: Some(AcceleratorFamily::Nvidia),
             memory: Some((122 * GIB, 20 * GIB)),
             gpu_allocated_bytes: allocated,
+            engines: Measurement::default(),
         }
     }
 
@@ -1865,6 +1879,7 @@ deployments:
             load_ms: Some(ms),
             reason: None,
             footprint: Some(footprint.iter().map(|(m, b)| (m.to_string(), *b)).collect()),
+            footprint_source: Some(inference_control::FootprintSource::GpuReading),
             cold: false,
         }
     }
@@ -2038,6 +2053,7 @@ deployments:
                 family: Some(AcceleratorFamily::Nvidia),
                 memory: Some((24 * GIB, 20 * GIB)),
                 gpu_allocated_bytes: Some(4 * GIB),
+                engines: Measurement::default(),
             },
         );
         let overview = world.overview();
@@ -2258,7 +2274,9 @@ deployments:
             reason: (outcome == "failed").then(|| "out of memory".to_string()),
             load_ms: Some(300_000),
             footprint: Some(BTreeMap::from([("fedora".to_string(), 9 * GIB)])),
+            footprint_source: None,
             context_tokens: None,
+            endpoint_max_tokens: None,
             kv_tokens: None,
             ttft_ms: None,
             decode_tps: None,

@@ -802,7 +802,7 @@ fn native_word(value: &str) -> String {
 /// server released 424 GiB within seconds). Exit itself is quick: a process
 /// holding 2, 4 and 8 GiB of wired MLX arrays exited 0.06, 0.07 and 0.08 s
 /// after TERM on an M4 Pro. What takes long is the server's own graceful
-/// shutdown, which oMLX 0.8.3 (through uvicorn, with no shutdown timeout)
+/// shutdown, which oMLX 0.8.4 (through uvicorn, with no shutdown timeout)
 /// holds open until its in-flight requests finish. Cairn cuts its own calls
 /// off before it sends the stop (`inference_control`'s stop order), so what
 /// can still hold it is a client outside Cairn. So the grace is as long
@@ -971,7 +971,12 @@ fn native_start_script(
     }
     let mut setup = String::new();
     if native.server == Server::Omlx {
-        omlx_setup(&mut setup, &profile.served_name, &fill("{snapshot}")?);
+        omlx_setup(
+            &mut setup,
+            &profile.served_name,
+            &fill("{snapshot}")?,
+            native.context,
+        );
         // Without --no-hf-cache oMLX also offers, and loads on request,
         // every model in the machine's Hugging Face cache.
         command.extend(
@@ -1023,12 +1028,18 @@ const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.l
 /// until the load has finished, so the executor, which polls health while
 /// start runs, cannot see the server healthy before its model is in memory,
 /// as it would one loaded through `POST /v1/models/{id}/load` after the
-/// server answers. The settings file is the pinned release's (`version` 3 is
-/// oMLX 0.8.3's), so a profile pinning another release is verified before
-/// it is trusted, like any change.
-fn omlx_setup(out: &mut String, served: &str, snapshot: &str) {
+/// server answers. A profile's [`Native::context`] is the model's
+/// `max_context_window` there: oMLX has no context flag, and that per-model
+/// setting is the limit it enforces on every prompt and reports as its
+/// `/v1/models` `max_model_len`. The settings file is the pinned release's
+/// (`version` 3 is oMLX 0.8.4's), so a profile pinning another release is
+/// verified before it is trusted, like any change.
+fn omlx_setup(out: &mut String, served: &str, snapshot: &str, context: Option<u64>) {
+    let context = context
+        .map(|tokens| format!(r#","max_context_window":{tokens}"#))
+        .unwrap_or_default();
     let settings = format!(
-        r#"{{"version":3,"models":{{"{served}":{{"is_pinned":true,"is_default":true}}}}}}"#
+        r#"{{"version":3,"models":{{"{served}":{{"is_pinned":true,"is_default":true{context}}}}}}}"#
     );
     let _ = writeln!(
         out,
@@ -1753,6 +1764,7 @@ mod tests {
             .map(String::from)
             .to_vec(),
             env: BTreeMap::new(),
+            context: None,
         });
         profile
     }
@@ -1794,6 +1806,7 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
+            context: None,
         });
         profile
     }
@@ -1911,8 +1924,8 @@ mod tests {
         profile.engine = Engine::Native(Native {
             server: Server::Omlx,
             artifact: Artifact {
-                url: "https://github.com/jundot/omlx/releases/download/v0.8.3/omlx-0.8.3-cp312-cp312-macosx_15_0_universal2.whl".into(),
-                version: "0.8.3".into(),
+                url: "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl".into(),
+                version: "0.8.4".into(),
                 sha256: SHA.into(),
                 packaging: Packaging::Wheel {
                     python: "3.12".into(),
@@ -1924,6 +1937,7 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
+            context: None,
         });
         profile
     }
@@ -1940,7 +1954,7 @@ mod tests {
         let start = &rendered.start;
         #[cfg(unix)]
         parses(&[start, rendered.stop.as_deref().unwrap()]);
-        assert!(start.contains("curl -fsSL --retry 3 -o \"$art\"/'omlx-0.8.3-cp312-cp312-macosx_15_0_universal2.whl' 'https://github.com/jundot/omlx/releases/download/v0.8.3/omlx-0.8.3-cp312-cp312-macosx_15_0_universal2.whl'"));
+        assert!(start.contains("curl -fsSL --retry 3 -o \"$art\"/'omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl' 'https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl'"));
         assert!(start.contains("\"$uv\" venv -q --python '3.12' \"$art/env\""));
         assert!(
             start.contains("ln -s \"$hf\"'/hub/models--mlx-community--DeepSeek-V4.1-Flash-1017-oQ2e-mtp/snapshots/6821d6ad3681a4b137b066b76094fa82ebd0a380' \"$models\"/'DeepSeek-V4.1-Flash-1017'"),
@@ -1962,6 +1976,39 @@ mod tests {
             "a health answer with nothing loaded is a failed load"
         );
         assert!(start.find("ln -s").unwrap() < start.find("nohup env").unwrap());
+        // The server is exec'd, never wrapped, so `$!` is the engine itself,
+        // and its start time is recorded beside it: the executor attributes
+        // memory to the process this pid file names.
+        assert!(
+            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" >\"$run/$name.pid\""),
+            "{start}"
+        );
+        assert!(start.contains("nohup env -i "), "nohup and env both exec");
+        assert!(start.contains(
+            "launched_at() { LC_ALL=C ps -p \"$1\" -o lstart= 2>/dev/null | tr -s ' ' || true; }"
+        ));
+    }
+
+    /// oMLX 0.8.4 takes no context flag (`omlx serve`'s parser has none).
+    /// Its per-model `max_context_window` in the model settings (settings
+    /// `version` 3, `omlx/model_settings.py`) is the context: oMLX rejects a
+    /// longer prompt with a 400 (`omlx/server.py`, `validate_context_length`)
+    /// and reports it as `/v1/models` `max_model_len`.
+    #[test]
+    fn an_omlx_context_is_its_models_max_context_window() {
+        let mut profile = omlx_chat();
+        let Engine::Native(native) = &mut profile.engine else {
+            unreachable!()
+        };
+        native.context = Some(131_072);
+        let start = render(&profile, &omlx_deployment(), &studio())
+            .unwrap()
+            .start;
+        assert!(
+            start.contains(r#"'{"version":3,"models":{"DeepSeek-V4.1-Flash-1017":{"is_pinned":true,"is_default":true,"max_context_window":131072}}}' >"$base/model_settings.json""#),
+            "{start}"
+        );
+        assert!(!start.contains("131072'"), "no flag carries it: {start}");
     }
 
     #[test]

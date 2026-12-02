@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use cairn_common::executor_protocol::{
     DeploymentApiKey, DeploymentOperation, DeploymentPhaseReport, DeploymentScript,
-    ExecutorHealthSnapshot,
+    EngineMemoryReading, ExecutorHealthSnapshot,
 };
-use cairn_common::wire_vocabulary::MeasurementReading;
+use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
 use cairn_inference::control::{
     self, Allocation, AllocationWatch, LoadOutcome, Observation, Phase, Report, Request,
@@ -35,7 +35,8 @@ use cairn_inference::control::{
 use cairn_inference::fit::predict_need;
 use cairn_inference::render::render;
 use cairn_inference::{
-    unknown_address, Address, Addresses, Deployment, DeploymentId, Inventory, MachineName, Network,
+    unknown_address, AcceleratorFamily, Address, Addresses, Deployment, DeploymentId,
+    InferenceProfile, Inventory, MachineName, Network,
 };
 
 use super::inference::load_inventory;
@@ -44,7 +45,7 @@ use super::inference_keys;
 use super::inference_route;
 use super::Orchestrator;
 use crate::fleet::inference::Preemption;
-use crate::fleet::models::room::{gpu_allocated_bytes, RunningBatch};
+use crate::fleet::models::room::{deployment_held, gpu_allocated_bytes, Attributed, RunningBatch};
 use crate::fleet::{DeploymentReportReceived, Fleet};
 use crate::storage::{LocalDb, RowExt};
 
@@ -68,12 +69,16 @@ fn new_command_id(kind: &str) -> String {
 }
 
 /// One attached machine's readings, as the controller uses them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineReading {
     /// Memory the machine's GPUs hold: the GPU-attributed share on a
     /// unified-memory machine, VRAM used on discrete cards. `None` when no
-    /// GPU memory was measured.
+    /// GPU memory was measured, and always on Apple silicon, whose driver
+    /// counter is not a model's memory ([`gpu_allocated_bytes`]).
     pub gpu_allocated_bytes: Option<u64>,
+    /// The memory each native engine on the machine holds, attributed to it
+    /// ([`Self::held`]).
+    pub engines: Measurement<Vec<EngineMemoryReading>>,
     /// Memory a deployment could take: free VRAM on discrete cards, otherwise
     /// the host's available memory.
     pub free_bytes: Option<u64>,
@@ -113,9 +118,29 @@ impl MachineReading {
         };
         Self {
             gpu_allocated_bytes: gpu_allocated_bytes(&snapshot.host),
+            engines: snapshot.host.inference_engines.clone(),
             free_is_host_memory: discrete_free.is_none(),
             free_bytes: discrete_free.or(host_free),
             total_bytes: discrete_total.or(host_total),
+        }
+    }
+
+    /// What `deployment`'s own engine holds here.
+    pub fn held(&self, deployment: &DeploymentId) -> Attributed {
+        deployment_held(&self.engines, deployment.as_str())
+    }
+
+    /// What `deployment` holds here, as its footprint and its engine's
+    /// survival are judged: its engine's attributed memory where one was read
+    /// (none, once the engine is gone), else what the GPUs hold, which is
+    /// unmeasured on Apple silicon.
+    pub fn deployment_bytes(&self, deployment: &DeploymentId) -> Option<(u64, FootprintSource)> {
+        match self.held(deployment) {
+            Attributed::Held(bytes) => Some((bytes, FootprintSource::EngineTree)),
+            Attributed::Gone => Some((0, FootprintSource::EngineTree)),
+            Attributed::Unmeasured => self
+                .gpu_allocated_bytes
+                .map(|bytes| (bytes, FootprintSource::GpuReading)),
         }
     }
 }
@@ -199,11 +224,60 @@ pub struct LoadRow {
     pub healthy: bool,
     pub load_ms: Option<u64>,
     pub reason: Option<String>,
-    /// GPU-allocated bytes per machine once the load had settled.
+    /// What the deployment held per machine once the load had settled.
     pub footprint: Option<BTreeMap<String, u64>>,
+    /// What `footprint` was read from. `None` on a row recorded before the
+    /// source was, which was always the GPU reading.
+    pub footprint_source: Option<FootprintSource>,
     /// The start downloaded what it serves before serving it, as its head saw
     /// in the start's output, so this load is not what a reload costs.
     pub cold: bool,
+}
+
+/// What a recorded footprint was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootprintSource {
+    /// The deployment's own engine processes ([`MachineReading::held`]).
+    EngineTree,
+    /// What the machine's GPUs held ([`MachineReading::gpu_allocated_bytes`]).
+    GpuReading,
+}
+
+impl FootprintSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EngineTree => "engine_tree",
+            Self::GpuReading => "gpu_reading",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::EngineTree, Self::GpuReading]
+            .into_iter()
+            .find(|source| source.as_str() == value)
+    }
+}
+
+/// Whether only a footprint read from the deployment's own engine is evidence
+/// of what `profile` needs: an Apple profile, whose machine's GPU reading is
+/// a machine-wide driver counter that excludes MLX's memory. A footprint
+/// recorded from that counter (every Apple row recorded before engines were
+/// read) is not what the model holds, and is ignored, never corrected.
+pub fn requires_attributed_footprint(profile: &InferenceProfile) -> bool {
+    profile
+        .requirements
+        .accelerator
+        .is_some_and(|accelerator| accelerator.family == AcceleratorFamily::Apple)
+}
+
+impl LoadRow {
+    /// Its footprint, when that is evidence of the need
+    /// ([`requires_attributed_footprint`]).
+    pub fn footprint_evidence(&self, attributed_only: bool) -> Option<&BTreeMap<String, u64>> {
+        self.footprint.as_ref().filter(|_| {
+            !attributed_only || self.footprint_source == Some(FootprintSource::EngineTree)
+        })
+    }
 }
 
 /// The load a deployment's reload is judged by, from its loads newest first:
@@ -256,7 +330,7 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
     let rows = db
         .query_all(
             "SELECT deployment_id, profile_id, requested_at, sent_at, finished_at, outcome, load_ms,
-                    reason, footprint_json, cold
+                    reason, footprint_json, cold, footprint_source
                FROM inference_deployment_loads ORDER BY deployment_id, id DESC",
             (),
             |row| {
@@ -274,6 +348,10 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
                             .opt_text(8)?
                             .and_then(|json| serde_json::from_str(&json).ok()),
                         cold: row.i64(9)? != 0,
+                        footprint_source: row
+                            .opt_text(10)?
+                            .as_deref()
+                            .and_then(FootprintSource::parse),
                     },
                 ))
             },
@@ -287,12 +365,16 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
     Ok(history)
 }
 
-/// The footprint the newest measured load recorded, per machine.
-pub fn last_footprint(loads: Option<&Vec<LoadRow>>) -> BTreeMap<String, u64> {
+/// The footprint the newest measured load recorded, per machine, counting
+/// only footprints that are evidence ([`LoadRow::footprint_evidence`]).
+pub fn last_footprint(
+    loads: Option<&Vec<LoadRow>>,
+    attributed_only: bool,
+) -> BTreeMap<String, u64> {
     loads
         .into_iter()
         .flatten()
-        .find_map(|load| load.footprint.clone())
+        .find_map(|load| load.footprint_evidence(attributed_only).cloned())
         .unwrap_or_default()
 }
 
@@ -341,7 +423,8 @@ pub fn need_of(
     loads: Option<&Vec<LoadRow>>,
     total_of: impl Fn(&str) -> Option<u64>,
 ) -> Result<Need, String> {
-    let measured = last_footprint(loads);
+    let profile = inventory.profiles.get(&deployment.profile);
+    let measured = last_footprint(loads, profile.is_some_and(requires_attributed_footprint));
     if !measured.is_empty()
         && deployment
             .machines
@@ -353,9 +436,7 @@ pub fn need_of(
             basis: NeedBasis::Measured,
         });
     }
-    let profile = inventory
-        .profiles
-        .get(&deployment.profile)
+    let profile = profile
         .ok_or_else(|| format!("its profile {} is not in the inventory", deployment.profile))?;
     let machines = deployment.machines.iter().map(MachineName::as_str);
     if let Some(stated) = control::stated_need(profile) {
@@ -533,19 +614,32 @@ async fn record_cold(db: &LocalDb, id: &DeploymentId, command_id: &str) -> Resul
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Record the settled footprint on the load that made this healthy phase.
+/// Record the settled footprint, and what it was read from, on the load that
+/// made this healthy phase. A footprint already there stays, unless only an
+/// attributed one is evidence (`attributed_only`) and the one there is not:
+/// that one is replaced, which is how a deployment measured before engines
+/// were read is measured again, on its own load row.
 async fn record_footprint(
     db: &LocalDb,
     id: &DeploymentId,
     finished_at: i64,
     footprint: &BTreeMap<String, u64>,
+    source: FootprintSource,
+    attributed_only: bool,
 ) -> Result<(), String> {
     let json = serde_json::to_string(footprint).expect("footprints serialize");
     db.execute(
-        "UPDATE inference_deployment_loads SET footprint_json = ?3
+        "UPDATE inference_deployment_loads SET footprint_json = ?3, footprint_source = ?4
           WHERE deployment_id = ?1 AND finished_at = ?2 AND outcome = 'healthy'
-            AND footprint_json IS NULL",
-        params![id.as_str(), finished_at, json],
+            AND (footprint_json IS NULL
+                 OR (?5 = 1 AND (footprint_source IS NULL OR footprint_source <> 'engine_tree')))",
+        params![
+            id.as_str(),
+            finished_at,
+            json,
+            source.as_str(),
+            i64::from(attributed_only)
+        ],
     )
     .await
     .map(|_| ())
@@ -1034,8 +1128,10 @@ fn probe(
     }
 }
 
-/// Each gang machine's GPU memory against the deployment's footprint there:
-/// its need ([`need_of`]), measured, stated or predicted.
+/// Each gang machine's memory held for the deployment against its footprint
+/// there: its need ([`need_of`]), measured, stated or predicted. What it holds
+/// is its own engine's memory where that is read, else the GPUs' reading
+/// ([`MachineReading::deployment_bytes`]).
 fn allocations_of(
     inventory: &Inventory,
     deployment: &Deployment,
@@ -1056,12 +1152,40 @@ fn allocations_of(
                 Allocation {
                     held_bytes: readings
                         .get(machine.as_str())
-                        .and_then(|reading| reading.gpu_allocated_bytes),
+                        .and_then(|reading| reading.deployment_bytes(&deployment.id))
+                        .map(|(bytes, _)| bytes),
                     footprint_bytes: need.get(machine.as_str()).copied(),
                 },
             )
         })
         .collect()
+}
+
+/// What `deployment` holds on every one of its machines, to record as its
+/// footprint: `None` unless each machine has a reading that is evidence. Its
+/// engine's own memory wherever that was read whole; a gone engine holds
+/// nothing worth recording.
+fn settled_footprint(
+    deployment: &Deployment,
+    readings: &BTreeMap<String, MachineReading>,
+    attributed_only: bool,
+) -> Option<(BTreeMap<String, u64>, FootprintSource)> {
+    let mut source = FootprintSource::EngineTree;
+    let mut footprint = BTreeMap::new();
+    for machine in &deployment.machines {
+        let reading = readings.get(machine.as_str())?;
+        let (bytes, from) = match reading.held(&deployment.id) {
+            Attributed::Held(bytes) => (bytes, FootprintSource::EngineTree),
+            Attributed::Gone => return None,
+            Attributed::Unmeasured if attributed_only => return None,
+            Attributed::Unmeasured => (reading.gpu_allocated_bytes?, FootprintSource::GpuReading),
+        };
+        if from == FootprintSource::GpuReading {
+            source = FootprintSource::GpuReading;
+        }
+        footprint.insert(machine.as_str().to_string(), bytes);
+    }
+    Some((footprint, source))
 }
 
 /// One pass over every deployment Cairn controls.
@@ -1152,6 +1276,13 @@ pub(crate) async fn tick(
                 let Phase::Healthy { since_ms, .. } = &row.phase else {
                     continue;
                 };
+                let attributed_only = inventory
+                    .profiles
+                    .get(&deployment.profile)
+                    .is_some_and(requires_attributed_footprint);
+                // Unrecorded too when what is recorded is not evidence, so a
+                // deployment measured from the wrong reading is measured
+                // again, healthy as it stands.
                 let unrecorded =
                     history
                         .get(id)
@@ -1159,19 +1290,14 @@ pub(crate) async fn tick(
                         .is_some_and(|load| {
                             load.healthy
                                 && load.finished_at == *since_ms
-                                && load.footprint.is_none()
+                                && load.footprint_evidence(attributed_only).is_none()
                         });
                 if unrecorded && now_ms - since_ms >= SETTLE_MS {
-                    let footprint: Option<BTreeMap<String, u64>> = deployment
-                        .machines
-                        .iter()
-                        .map(|machine| {
-                            let bytes = readings.get(machine.as_str())?.gpu_allocated_bytes?;
-                            Some((machine.as_str().to_string(), bytes))
-                        })
-                        .collect();
-                    if let Some(footprint) = footprint {
-                        record_footprint(db, id, *since_ms, &footprint).await?;
+                    if let Some((footprint, source)) =
+                        settled_footprint(deployment, &readings, attributed_only)
+                    {
+                        record_footprint(db, id, *since_ms, &footprint, source, attributed_only)
+                            .await?;
                     }
                 }
             }
@@ -1492,6 +1618,7 @@ pub(crate) mod tests {
                 name.into(),
                 MachineReading {
                     gpu_allocated_bytes: Some(allocated_gib << 30),
+                    engines: Measurement::default(),
                     free_bytes: Some(free_gib << 30),
                     free_is_host_memory: true,
                     total_bytes: Some(SPARK_TOTAL_GIB << 30),
@@ -1500,6 +1627,14 @@ pub(crate) mod tests {
         }
         pub(crate) fn detach(&self, name: &str) {
             self.readings.lock().unwrap().remove(name);
+        }
+        /// Make an attached machine read as Apple silicon does: no GPU
+        /// figure a model is measured by, and these engines' own readings.
+        pub(crate) fn apple(&self, name: &str, engines: Vec<EngineMemoryReading>) {
+            let mut readings = self.readings.lock().unwrap();
+            let reading = readings.get_mut(name).expect("attached first");
+            reading.gpu_allocated_bytes = None;
+            reading.engines = Measurement::measured(1, engines);
         }
         pub(crate) fn run(
             &self,
@@ -1873,6 +2008,234 @@ pub(crate) mod tests {
         start_id
     }
 
+    const STUDIO: &str = "bginf-studio";
+    /// What the driver counter read when the live Inkling load settled.
+    const LEGACY: u64 = 291_127_296;
+    /// What that engine's own process tree held.
+    const ENGINE: u64 = 17_003_132_344;
+
+    /// An Apple profile stating its need as the live Inkling one does: 34 GB
+    /// of unified memory on one Mac.
+    fn apple(id: &str) -> InferenceProfile {
+        InferenceProfile {
+            requirements: Requirements {
+                machines: 1,
+                accelerator: Some(cairn_inference::Accelerator {
+                    family: AcceleratorFamily::Apple,
+                    runtime: cairn_inference::AcceleratorRuntime::Metal,
+                }),
+                interconnect: None,
+                memory: Some(cairn_inference::MemoryPerMachine::Unified {
+                    system: cairn_inference::SystemRamBytes(34_000_000_000),
+                }),
+            },
+            ..profile(id, 1)
+        }
+    }
+
+    fn engine(
+        deployment: &str,
+        state: cairn_common::executor_protocol::EngineMemoryState,
+        bytes: Option<u64>,
+    ) -> EngineMemoryReading {
+        EngineMemoryReading {
+            name: cairn_inference::render::container_name(deployment, 0),
+            root_pid: Some(28_993),
+            root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+            members: 1,
+            bytes,
+            peak_bytes: None,
+            source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
+            state,
+        }
+    }
+
+    fn settled(bytes: u64, source: Option<FootprintSource>) -> LoadRow {
+        LoadRow {
+            profile: QWEN.into(),
+            requested_at: 0,
+            sent_at: None,
+            finished_at: 1,
+            healthy: true,
+            load_ms: Some(1),
+            reason: None,
+            footprint: Some(BTreeMap::from([(STUDIO.to_string(), bytes)])),
+            footprint_source: source,
+            cold: false,
+        }
+    }
+
+    #[test]
+    fn an_apple_driver_counter_footprint_never_becomes_a_reservation() {
+        let mut inventory = Inventory::default();
+        inventory.insert_profile(apple(QWEN));
+        let on_studio = deployment(QWEN, &[STUDIO]);
+        let need = |inventory: &Inventory, loads: Vec<LoadRow>| {
+            need_of(inventory, &on_studio, Some(&loads), |_| None).unwrap()
+        };
+        for legacy in [None, Some(FootprintSource::GpuReading)] {
+            let need = need(&inventory, vec![settled(LEGACY, legacy)]);
+            assert_eq!(need.basis, NeedBasis::Stated, "{legacy:?}");
+            assert_eq!(need.per_machine[STUDIO], 34_000_000_000);
+        }
+        let attributed = need(
+            &inventory,
+            vec![
+                settled(ENGINE, Some(FootprintSource::EngineTree)),
+                settled(LEGACY, None),
+            ],
+        );
+        assert_eq!(attributed.basis, NeedBasis::Measured);
+        assert_eq!(attributed.per_machine[STUDIO], ENGINE);
+
+        // Off Apple a GPU reading is the evidence it always was.
+        let mut elsewhere = Inventory::default();
+        elsewhere.insert_profile(profile(QWEN, 1));
+        let gpu = need(&elsewhere, vec![settled(LEGACY, None)]);
+        assert_eq!(gpu.basis, NeedBasis::Measured);
+    }
+
+    #[test]
+    fn an_apple_engine_is_lost_only_by_its_own_reading() {
+        use cairn_common::executor_protocol::EngineMemoryState;
+        let mut inventory = Inventory::default();
+        inventory.insert_profile(apple(QWEN));
+        let on_studio = deployment(QWEN, &[STUDIO]);
+        let history = BTreeMap::new();
+        let reading = |state: EngineMemoryState, bytes: Option<u64>, counter: Option<u64>| {
+            BTreeMap::from([(
+                STUDIO.to_string(),
+                MachineReading {
+                    gpu_allocated_bytes: counter,
+                    engines: Measurement::measured(1, vec![engine(QWEN, state, bytes)]),
+                    ..MachineReading::default()
+                },
+            )])
+        };
+        let mut watch = AllocationWatch::default();
+        let mut observe = |readings: BTreeMap<String, MachineReading>| {
+            watch.observe(&allocations_of(&inventory, &on_studio, &readings, &history))
+        };
+        // Loaded past half its stated 34 GB: counted.
+        assert_eq!(
+            observe(reading(EngineMemoryState::Complete, Some(ENGINE), None)),
+            None
+        );
+        // A tiny machine figure beside a whole engine reading is not a loss.
+        assert_eq!(
+            observe(reading(
+                EngineMemoryState::Complete,
+                Some(ENGINE),
+                Some(20_201_472)
+            )),
+            None
+        );
+        // A partial or unidentified reading never counts either way.
+        assert_eq!(
+            observe(reading(
+                EngineMemoryState::Partial {
+                    unreadable: 1,
+                    lower_bound_bytes: 1 << 20,
+                },
+                None,
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            observe(reading(EngineMemoryState::Unidentified, None, None)),
+            None
+        );
+        let lost = observe(reading(EngineMemoryState::Gone, None, None))
+            .expect("its counted engine is gone");
+        assert!(
+            lost.contains("the memory it held on bginf-studio fell to 0.0 GiB"),
+            "{lost}"
+        );
+    }
+
+    /// The live Inkling case: healthy, its load row holding the driver
+    /// counter's 0.3 GiB. Nothing rewrites that row until the engine is read;
+    /// then the same row is measured again, under the same deployment.
+    #[tokio::test]
+    async fn a_healthy_apple_deployment_is_measured_again_from_its_own_engine() {
+        use cairn_common::executor_protocol::EngineMemoryState;
+        let db = sparks_db("inference-control-apple-remeasure").await;
+        db.execute(
+            "UPDATE inference_profiles SET body_json = ?2 WHERE id = ?1",
+            params![QWEN, serde_json::to_string(&apple(QWEN)).unwrap()],
+        )
+        .await
+        .unwrap();
+        let healthy = Phase::Healthy {
+            since_ms: 1_000,
+            load_ms: Some(900),
+        };
+        db.execute(
+            "INSERT INTO inference_deployment_state (deployment_id, phase_json, command_id, updated_at)
+             VALUES (?1, ?2, NULL, 1000)",
+            params![QWEN, serde_json::to_string(&healthy).unwrap()],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO inference_deployment_loads
+               (deployment_id, profile_id, requested_at, finished_at, outcome, load_ms, footprint_json)
+             VALUES (?1, ?1, 0, 1000, 'healthy', 900, ?2)",
+            params![QWEN, format!("{{\"{SP1}\":{LEGACY}}}")],
+        )
+        .await
+        .unwrap();
+        let heads = FakeHeads::default();
+        heads.attach(SP1, 100, 0);
+        heads.apple(SP1, Vec::new());
+        let mut probes = Probes::default();
+        let footprint = || async {
+            let loads = load_history(&db).await.unwrap()[&DeploymentId::from(QWEN)].clone();
+            (
+                loads[0].footprint.clone().unwrap()[SP1],
+                loads[0].footprint_source,
+            )
+        };
+
+        // No engine reading yet: the legacy row stays, and is not evidence.
+        tick(&db, &heads, &mut probes, 1_000 + SETTLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(footprint().await, (LEGACY, None));
+        let inventory = load_inventory(&db).await.unwrap();
+        let qwen = &inventory.deployments[&DeploymentId::from(QWEN)];
+        let loads = load_history(&db).await.unwrap();
+        let need = need_of(&inventory, qwen, loads.get(&qwen.id), |_| None).unwrap();
+        assert_eq!(need.basis, NeedBasis::Stated);
+
+        heads.apple(
+            SP1,
+            vec![engine(QWEN, EngineMemoryState::Complete, Some(ENGINE))],
+        );
+        tick(&db, &heads, &mut probes, 6_000 + SETTLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(
+            footprint().await,
+            (ENGINE, Some(FootprintSource::EngineTree))
+        );
+        let loads = load_history(&db).await.unwrap();
+        let need = need_of(&inventory, qwen, loads.get(&qwen.id), |_| None).unwrap();
+        assert_eq!(need.basis, NeedBasis::Measured);
+        assert_eq!(need.per_machine[SP1], ENGINE);
+
+        // Measured now, it is not measured again.
+        heads.apple(
+            SP1,
+            vec![engine(QWEN, EngineMemoryState::Complete, Some(ENGINE + 1))],
+        );
+        tick(&db, &heads, &mut probes, 11_000 + SETTLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(footprint().await.0, ENGINE);
+    }
+
     async fn insert_footprint(db: &LocalDb, gib: u64) {
         db.execute(
             "INSERT INTO inference_deployment_loads
@@ -2138,7 +2501,7 @@ pub(crate) mod tests {
         assert_eq!(at_ms, 15_000);
         assert_eq!(
             reason,
-            "its engine is gone: bginf-sp1's GPU memory fell to 0.0 GiB after reaching 82.0 GiB (its footprint is 100.0 GiB)"
+            "its engine is gone: the memory it held on bginf-sp1 fell to 0.0 GiB after reaching 82.0 GiB (its footprint is 100.0 GiB)"
         );
         let loads = &load_history(&db).await.unwrap()[&DeploymentId::from(DSV4F)];
         assert_eq!(
@@ -2176,7 +2539,7 @@ pub(crate) mod tests {
             panic!("the healthy model failed");
         };
         assert!(
-            reason.contains("bginf-sp2's GPU memory fell to 1.0 GiB"),
+            reason.contains("the memory it held on bginf-sp2 fell to 1.0 GiB"),
             "{reason}"
         );
     }

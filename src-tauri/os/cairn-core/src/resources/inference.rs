@@ -577,7 +577,7 @@ fn need_line(
     }
     match &need.basis {
         NeedBasis::Measured => format!(
-            "- measured footprint (GPU-allocated once settled): {each}; {RESERVES}\n"
+            "- measured footprint (what it held once settled): {each}; {RESERVES}\n"
         ),
         NeedBasis::Stated => format!(
             "- memory need, as its profile states (`requirements.memory`): {each}; {RESERVES}, and its first load's measured footprint replaces it\n"
@@ -597,6 +597,28 @@ fn cold_note(load: &LoadRow) -> &'static str {
     }
 }
 
+/// A load's settled footprint, and what it was read from.
+fn load_footprint(view: &InferenceView, load: &LoadRow) -> String {
+    let Some(footprint) = &load.footprint else {
+        return "not recorded yet".to_string();
+    };
+    let attributed_only = view
+        .inventory
+        .profiles
+        .get(&cairn_inference::InferenceProfileId::from(
+            load.profile.as_str(),
+        ))
+        .is_some_and(inference_control::requires_attributed_footprint);
+    let line = footprint_line(footprint);
+    if load.footprint_evidence(attributed_only).is_none() {
+        return format!("{line} (legacy machine-wide reading, superseded)");
+    }
+    match load.footprint_source {
+        Some(inference_control::FootprintSource::EngineTree) => format!("{line}, its engine's own"),
+        _ => line,
+    }
+}
+
 fn load_line(view: &InferenceView, load: &LoadRow) -> String {
     let waited = load
         .sent_at
@@ -613,9 +635,7 @@ fn load_line(view: &InferenceView, load: &LoadRow) -> String {
             at(view, load.finished_at),
             duration(ms),
             cold_note(load),
-            load.footprint
-                .as_ref()
-                .map_or("not recorded yet".to_string(), footprint_line),
+            load_footprint(view, load),
             load.reason
                 .as_deref()
                 .map(|late| format!("; its start script then ended badly: {late}"))
@@ -660,10 +680,20 @@ fn machine_line(
         None => "no model resident".to_string(),
     };
     let memory = match view.deployment_control.readings.get(machine.as_str()) {
-        None => "no GPU reading (not attached)".to_string(),
-        Some(reading) => match reading.gpu_allocated_bytes {
-            Some(bytes) => format!("GPU-allocated now {}", gib(bytes)),
-            None => "GPU memory unmeasured".to_string(),
+        None => "no memory reading (not attached)".to_string(),
+        Some(reading) => match reading.held(&deployment.id) {
+            crate::fleet::models::room::Attributed::Held(bytes) => {
+                format!("its engine holds {} now", gib(bytes))
+            }
+            crate::fleet::models::room::Attributed::Gone => {
+                "its engine's recorded process is gone".to_string()
+            }
+            crate::fleet::models::room::Attributed::Unmeasured => {
+                match reading.gpu_allocated_bytes {
+                    Some(bytes) => format!("GPU-allocated now {}", gib(bytes)),
+                    None => "its memory is unmeasured".to_string(),
+                }
+            }
         },
     };
     format!(
@@ -955,6 +985,26 @@ pub(crate) fn render_requests(view: &InferenceView, params: &[QueryParam]) -> St
     out
 }
 
+/// A verification's served context and its endpoint's maximum, each named for
+/// what it is. A row from before the two were kept apart has only `context`,
+/// which may have been either.
+fn context_facts(row: &VerificationRow, profile: Option<&InferenceProfile>) -> Vec<String> {
+    let configured = profile.and_then(cairn_inference::verify::context_of);
+    let mut facts = Vec::new();
+    match (row.context_tokens, row.endpoint_max_tokens) {
+        (Some(context), None) => facts.push(format!("context {context}")),
+        (Some(context), Some(_)) if configured.is_none() => facts.push(format!(
+            "served context {context} (the endpoint's maximum; the profile configures none)"
+        )),
+        (Some(context), Some(_)) => facts.push(format!("served context {context}")),
+        (None, _) => {}
+    }
+    if let Some(endpoint) = row.endpoint_max_tokens {
+        facts.push(format!("endpoint maximum {endpoint}"));
+    }
+    facts
+}
+
 /// One verification in one line: what it reached and what it measured.
 fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     let mut parts = vec![format!(
@@ -970,18 +1020,27 @@ fn verification_line(view: &InferenceView, row: &VerificationRow) -> String {
     if let Some(ms) = row.load_ms {
         parts.push(format!("loaded in {}", duration(ms.max(0) as u64)));
     }
+    let profile = view
+        .inventory
+        .profiles
+        .get(&cairn_inference::InferenceProfileId::from(
+            row.profile.as_str(),
+        ));
     if let Some(footprint) = &row.footprint {
         let per: Vec<String> = footprint
             .iter()
             .map(|(machine, bytes)| format!("{machine} {}", gib(*bytes)))
             .collect();
-        parts.push(format!("memory {}", per.join(", ")));
+        let superseded = if row.footprint_evidence(profile).is_none() {
+            " (legacy machine-wide reading, superseded)"
+        } else {
+            ""
+        };
+        parts.push(format!("memory {}{superseded}", per.join(", ")));
     }
-    if let Some(context) = row.context_tokens {
-        parts.push(format!("context {context}"));
-    }
+    parts.extend(context_facts(row, profile));
     if let Some(kv) = row.kv_tokens {
-        parts.push(format!("KV cache {kv} tokens"));
+        parts.push(format!("KV capacity {kv} tokens"));
     }
     if let Some(ttft) = row.ttft_ms {
         parts.push(format!("TTFT {ttft} ms"));

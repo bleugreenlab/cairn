@@ -985,6 +985,7 @@ fn load(secs: u64, cold: bool) -> LoadRow {
         load_ms: Some(secs * 1_000),
         reason: None,
         footprint: None,
+        footprint_source: None,
         cold,
     }
 }

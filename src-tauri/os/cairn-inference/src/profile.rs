@@ -356,6 +356,15 @@ pub struct Native {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The longest prompt, in tokens, the server is configured to accept,
+    /// for a server whose context is not set by a flag: oMLX's per-model
+    /// `max_context_window`, which the renderer writes into its model
+    /// settings. A server that takes a context flag states it in `args`
+    /// instead, so each profile has one source for it. Absent from a profile
+    /// that does not set it, so such a profile's canonical form, and the
+    /// digests taken of it, are what they were before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
 }
 
 /// A downloadable build of a serving program, pinned by its content hash.
@@ -533,8 +542,29 @@ impl Native {
             {
                 Some("an omlx server's --model-dir, --base-path and --hf-cache are Cairn's: it serves the pinned snapshot alone, by the served name, from a base path of the deployment's own")
             }
-            _ => None,
+            _ => self.context_problem(),
         }
+    }
+
+    /// What is wrong with [`Self::context`]: a setting only a server with no
+    /// context flag takes, and never beside one in `args`.
+    fn context_problem(&self) -> Option<&'static str> {
+        let context = self.context?;
+        if context == 0 {
+            return Some("context is a positive number of tokens");
+        }
+        if self.server != Server::Omlx {
+            return Some("only an omlx server takes context, through its model settings; any other server's context is its flag in args");
+        }
+        let flagged = self.args.iter().any(|arg| {
+            crate::verify::CONTEXT_FLAGS.iter().any(|flag| {
+                arg == flag
+                    || arg
+                        .strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        });
+        flagged.then_some("context is set both by context and by a flag in args; keep one")
     }
 }
 
@@ -1392,6 +1422,7 @@ mod tests {
             program: "llama-b12283/llama-server".into(),
             args: vec!["-m".into(), "{weights}".into(), "--port".into(), "{port}".into()],
             env: BTreeMap::new(),
+            context: None,
         }
     }
 
@@ -1410,6 +1441,7 @@ mod tests {
             program: MLX_PROGRAM.into(),
             args: vec!["--model".into(), "{snapshot}".into()],
             env: BTreeMap::new(),
+            context: None,
         }
     }
 
@@ -1417,8 +1449,8 @@ mod tests {
         Native {
             server: Server::Omlx,
             artifact: Artifact {
-                url: "https://github.com/jundot/omlx/releases/download/v0.8.3/omlx-0.8.3-cp312-cp312-macosx_15_0_universal2.whl".into(),
-                version: "0.8.3".into(),
+                url: "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl".into(),
+                version: "0.8.4".into(),
                 sha256: SHA.into(),
                 packaging: Packaging::Wheel {
                     python: "3.12".into(),
@@ -1430,7 +1462,61 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             env: BTreeMap::new(),
+            context: None,
         }
+    }
+
+    #[test]
+    fn only_an_omlx_engine_takes_context_and_never_beside_a_flag() {
+        let said = |native: Native| -> Vec<String> {
+            let mut profile = profile(Engine::Native(native), vec![weight(SHA)]);
+            profile.served_name = "Inkling-2-Mini".into();
+            profile.problems().iter().map(ToString::to_string).collect()
+        };
+        let with = |mut native: Native, context: u64| {
+            native.context = Some(context);
+            native
+        };
+        assert_eq!(said(with(omlx(), 131_072)), Vec::<String>::new());
+        let refused = |native: Native, why: &str| {
+            let problems = said(native);
+            assert!(
+                problems.iter().any(|problem| problem.contains(why)),
+                "{problems:?}"
+            );
+        };
+        refused(with(omlx(), 0), "positive number of tokens");
+        refused(with(mlx(), 131_072), "only an omlx server takes context");
+        refused(
+            with(llama_metal(), 131_072),
+            "only an omlx server takes context",
+        );
+        let mut flagged = with(omlx(), 131_072);
+        flagged
+            .args
+            .extend(["--max-model-len".into(), "8192".into()]);
+        refused(flagged, "keep one");
+        let mut flagged = with(omlx(), 131_072);
+        flagged.args.push("--ctx-size=8192".into());
+        refused(flagged, "keep one");
+    }
+
+    #[test]
+    fn a_profile_that_sets_no_context_serializes_as_before_the_field() {
+        let profile = profile(Engine::Native(omlx()), vec![weight(SHA)]);
+        let json = serde_json::to_string(&profile).unwrap();
+        assert!(!json.contains("\"context\""), "{json}");
+        let mut set = profile.clone();
+        let Engine::Native(native) = &mut set.engine else {
+            unreachable!()
+        };
+        native.context = Some(131_072);
+        let json = serde_json::to_string(&set).unwrap();
+        assert!(json.contains("\"context\":131072"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<InferenceProfile>(&json).unwrap(),
+            set
+        );
     }
 
     #[test]
@@ -1445,7 +1531,7 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(wheel_runs_on(
-            "omlx-0.8.3-cp311.cp312-cp312-macosx_15_0_universal2.whl",
+            "omlx-0.8.4-cp311.cp312-cp312-macosx_15_0_universal2.whl",
             "3.12"
         ));
         assert!(wheel_runs_on("mlx_lm-0.32.2-py3-none-any.whl", "3.13"));

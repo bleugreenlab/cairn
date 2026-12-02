@@ -1909,7 +1909,7 @@ pub(super) fn model_room_rejection(
     if pinned_here || entry.model_residents.is_empty() {
         return None;
     }
-    let gpu_allocated = models::room::gpu_allocated_bytes(&entry.health.host);
+    let gpu_allocated = models::room::model_held_bytes(&entry.health.host, &entry.model_residents);
     let Some(demand) = demand
         .filter(|demand| demand.source != ResourceReservationSource::Unmeasured)
         .map(|demand| demand.memory_bytes)

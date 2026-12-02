@@ -19,9 +19,10 @@
 use std::collections::BTreeMap;
 
 use cairn_common::executor_protocol::{
-    model_gpus, GpuMemory, HostHealth, MachineModelResident, PlacementRejectionReason,
+    model_gpus, EngineMemoryReading, EngineMemoryState, GpuMemory, HostHealth,
+    MachineModelResident, PlacementRejectionReason, UnifiedAllocationSource,
 };
-use cairn_common::wire_vocabulary::MeasurementReading;
+use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_inference::control::gib;
 
 /// How long a reserving start lets the restartable batch work already on its
@@ -36,10 +37,18 @@ pub const DRAIN_BOUND_SECS: u64 = 300;
 /// memory was measured. Only the GPUs a model runs on count
 /// ([`model_gpus`]), so an integrated GPU's system memory is never added to a
 /// card's VRAM.
+///
+/// Always `None` on Apple silicon ([`apple_driver_gpu`]): its driver's counter
+/// does not count MLX's Metal buffers, so it reads a fraction of a gigabyte
+/// under a model of sixteen. A model there is measured by its own engine
+/// ([`deployment_held`]), never by this.
 pub fn gpu_allocated_bytes(host: &HostHealth) -> Option<u64> {
     let MeasurementReading::Measured { value: devices } = &host.gpus.reading else {
         return None;
     };
+    if apple_driver_gpu(host) {
+        return None;
+    }
     let mut allocated: Option<u64> = devices.is_empty().then_some(0);
     for device in model_gpus(devices) {
         match &device.memory {
@@ -59,6 +68,83 @@ pub fn gpu_allocated_bytes(host: &HostHealth) -> Option<u64> {
     allocated
 }
 
+/// Whether a model on this machine runs on a GPU whose allocation reading is
+/// Apple's machine-wide driver counter.
+pub fn apple_driver_gpu(host: &HostHealth) -> bool {
+    let MeasurementReading::Measured { value: devices } = &host.gpus.reading else {
+        return false;
+    };
+    model_gpus(devices).iter().any(|device| {
+        matches!(
+            &device.memory,
+            MeasurementReading::Measured {
+                value: GpuMemory::Unified {
+                    source: UnifiedAllocationSource::AppleDriverInUse,
+                    ..
+                }
+            }
+        )
+    })
+}
+
+/// What one deployment's engine holds on a machine, attributed to it by its
+/// pid file ([`EngineMemoryReading`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attributed {
+    /// Every process of the engine was read.
+    Held(u64),
+    /// The engine has exited, or its pid now names another process.
+    Gone,
+    /// No reading says what it holds: the machine reports no engine memory,
+    /// the engine has no pid file, the file cannot identify it, or part of
+    /// its tree went unread. Never counted either way.
+    Unmeasured,
+}
+
+/// What `deployment`'s engine holds, from a machine's engine readings. The
+/// one way any consumer turns those readings into a deployment's memory.
+pub fn deployment_held(
+    engines: &Measurement<Vec<EngineMemoryReading>>,
+    deployment: &str,
+) -> Attributed {
+    let Some(engines) = engines.value() else {
+        return Attributed::Unmeasured;
+    };
+    let name = cairn_inference::render::container_name(deployment, 0);
+    let Some(engine) = engines.iter().find(|engine| engine.name == name) else {
+        return Attributed::Unmeasured;
+    };
+    match engine.state {
+        EngineMemoryState::Complete => engine
+            .complete_bytes()
+            .map_or(Attributed::Unmeasured, Attributed::Held),
+        EngineMemoryState::Gone | EngineMemoryState::PidReused => Attributed::Gone,
+        EngineMemoryState::Partial { .. } | EngineMemoryState::Unidentified => {
+            Attributed::Unmeasured
+        }
+    }
+}
+
+/// What the models on a machine hold, as [`resident_room`] takes it. On
+/// Apple silicon that is the sum of the unified residents' attributed engine
+/// memory, and `None` unless every one of them was read whole; elsewhere,
+/// what the GPUs hold ([`gpu_allocated_bytes`]).
+pub fn model_held_bytes(host: &HostHealth, residents: &[MachineModelResident]) -> Option<u64> {
+    if !apple_driver_gpu(host) {
+        return gpu_allocated_bytes(host);
+    }
+    residents
+        .iter()
+        .filter(|resident| resident.unified)
+        .map(
+            |resident| match deployment_held(&host.inference_engines, &resident.deployment) {
+                Attributed::Held(bytes) => Some(bytes),
+                Attributed::Gone | Attributed::Unmeasured => None,
+            },
+        )
+        .sum()
+}
+
 /// What the unified-memory residents on one machine take from batch work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResidentRoom {
@@ -73,7 +159,8 @@ pub struct ResidentRoom {
     pub held_bytes: u64,
 }
 
-/// The room `residents` take on a machine whose GPUs hold `gpu_allocated`.
+/// The room `residents` take on a machine whose models hold `gpu_allocated`
+/// ([`model_held_bytes`]).
 pub fn resident_room(
     residents: &[MachineModelResident],
     gpu_allocated: Option<u64>,
@@ -548,6 +635,130 @@ mod tests {
             Some(18 * GIB)
         );
         assert_eq!(gpu_allocated_bytes(&host(vec![integrated])), Some(GIB));
+    }
+
+    /// An Apple machine whose driver counter reads 20 MB under a 15.8 GiB
+    /// MLX model, with the engines' own readings beside it.
+    fn apple_host(engines: Vec<EngineMemoryReading>) -> HostHealth {
+        use cairn_common::executor_protocol::{GpuDevice, GpuVendor, UnifiedPool};
+        HostHealth {
+            gpus: Measurement::measured(
+                T0 as u64,
+                vec![GpuDevice {
+                    index: 0,
+                    vendor: GpuVendor::Apple,
+                    model: "Apple M3 Ultra".into(),
+                    uuid: None,
+                    cores: Some(80),
+                    memory: MeasurementReading::Measured {
+                        value: GpuMemory::Unified {
+                            gpu_allocated_bytes: MeasurementReading::Measured { value: 20_201_472 },
+                            source: UnifiedAllocationSource::AppleDriverInUse,
+                            pool: MeasurementReading::Measured {
+                                value: UnifiedPool::HostMemory,
+                            },
+                            apertures: None,
+                            wired_limit_bytes: None,
+                        },
+                    },
+                    utilization_millis: MeasurementReading::Measured { value: 0 },
+                }],
+            ),
+            inference_engines: Measurement::measured(T0 as u64, engines),
+            ..HostHealth::default()
+        }
+    }
+
+    fn engine(
+        deployment: &str,
+        state: EngineMemoryState,
+        bytes: Option<u64>,
+    ) -> EngineMemoryReading {
+        EngineMemoryReading {
+            name: cairn_inference::render::container_name(deployment, 0),
+            root_pid: Some(28_993),
+            root_start: Some("Tue Dec 1 10:44:27 2026".into()),
+            members: 1,
+            bytes,
+            peak_bytes: None,
+            source: cairn_common::executor_protocol::EngineMemorySource::DarwinPhysFootprintTree,
+            state,
+        }
+    }
+
+    const INKLING: &str = "verify-inkling-2-mini-4bit-omlx-metal-x1-bginf-studio";
+    const HELD: u64 = 17_003_132_344;
+
+    #[test]
+    fn apples_driver_counter_is_never_a_models_memory_and_its_engines_are() {
+        let host = apple_host(vec![
+            engine(INKLING, EngineMemoryState::Complete, Some(HELD)),
+            engine("gone", EngineMemoryState::Gone, None),
+            engine("reused", EngineMemoryState::PidReused, None),
+            engine(
+                "partial",
+                EngineMemoryState::Partial {
+                    unreadable: 1,
+                    lower_bound_bytes: GIB,
+                },
+                None,
+            ),
+            engine("unidentified", EngineMemoryState::Unidentified, None),
+        ]);
+        assert!(apple_driver_gpu(&host));
+        assert_eq!(gpu_allocated_bytes(&host), None, "20 MB is not a model");
+        let held = |deployment| deployment_held(&host.inference_engines, deployment);
+        assert_eq!(held(INKLING), Attributed::Held(HELD));
+        assert_eq!(held("gone"), Attributed::Gone);
+        assert_eq!(held("reused"), Attributed::Gone);
+        assert_eq!(held("partial"), Attributed::Unmeasured);
+        assert_eq!(held("unidentified"), Attributed::Unmeasured);
+        assert_eq!(held("never-started"), Attributed::Unmeasured);
+        let older = HostHealth {
+            inference_engines: Measurement::default(),
+            ..host
+        };
+        assert_eq!(
+            deployment_held(&older.inference_engines, INKLING),
+            Attributed::Unmeasured,
+            "an executor too old to read engines measures nothing"
+        );
+    }
+
+    #[test]
+    fn apple_room_comes_from_attributed_engines_and_is_conservative_without_them() {
+        let resident = |deployment: &str, phase: &str, held_gib: u64| MachineModelResident {
+            deployment: deployment.into(),
+            ..resident(phase, Some(held_gib), true)
+        };
+        // Inkling healthy at its stated 34 GB (as GiB here), another model
+        // loading toward 40 GiB and 30 GiB of the way there.
+        let residents = vec![
+            resident(INKLING, "healthy", 32),
+            resident("loading", "starting", 40),
+        ];
+        let attributed = apple_host(vec![
+            engine(INKLING, EngineMemoryState::Complete, Some(32 * GIB)),
+            engine("loading", EngineMemoryState::Complete, Some(30 * GIB)),
+        ]);
+        let held = model_held_bytes(&attributed, &residents);
+        assert_eq!(held, Some(62 * GIB));
+        assert_eq!(
+            resident_room(&residents, held).unmet_bytes,
+            10 * GIB,
+            "the loading model's progress is credited from its own engine"
+        );
+        // One engine unread: nothing is credited, and the loading model's
+        // whole footprint stays held back, never the 20 MB counter's view.
+        let unread = apple_host(vec![engine(
+            INKLING,
+            EngineMemoryState::Complete,
+            Some(32 * GIB),
+        )]);
+        let held = model_held_bytes(&unread, &residents);
+        assert_eq!(held, None);
+        assert_eq!(resident_room(&residents, held).unmet_bytes, 40 * GIB);
+        assert!(resident_misfit(30 * GIB, 8 * GIB, &residents, held).is_some());
     }
 
     fn resident(phase: &str, held_gib: Option<u64>, unified: bool) -> MachineModelResident {
