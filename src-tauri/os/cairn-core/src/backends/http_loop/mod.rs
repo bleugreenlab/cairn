@@ -191,9 +191,9 @@ impl SessionControl for HttpTurnControl {
     fn interrupt(
         &mut self,
         _cause: cairn_models::interface::session::InterruptCause,
-    ) -> Result<(), String> {
+    ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
         self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        Ok(cairn_models::interface::session::InterruptDisposition::SessionStays)
     }
 
     fn set_model(&mut self, _model: &str) -> Result<(), String> {

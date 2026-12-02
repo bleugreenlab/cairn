@@ -399,9 +399,10 @@ impl SessionControl for ClaudeControl {
     fn interrupt(
         &mut self,
         _cause: crate::interface::session::InterruptCause,
-    ) -> Result<(), String> {
+    ) -> Result<crate::interface::session::InterruptDisposition, String> {
         let request_id = uuid::Uuid::new_v4().to_string();
         claude_stream::send_interrupt_request(&mut self.stdin, &request_id)
+            .map(|()| crate::interface::session::InterruptDisposition::SessionStays)
     }
 
     fn set_model(&mut self, model: &str) -> Result<(), String> {

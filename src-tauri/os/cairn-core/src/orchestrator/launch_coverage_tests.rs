@@ -212,9 +212,9 @@ impl SessionControl for ScriptedCodexTurn {
     fn interrupt(
         &mut self,
         _cause: cairn_models::interface::session::InterruptCause,
-    ) -> Result<(), String> {
+    ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
         self.recorder.record("codex:interrupt");
-        Ok(())
+        Ok(cairn_models::interface::session::InterruptDisposition::SessionStays)
     }
     fn set_model(&mut self, _model: &str) -> Result<(), String> {
         Ok(())
@@ -282,9 +282,9 @@ impl SessionControl for RecordingControl {
     fn interrupt(
         &mut self,
         _cause: cairn_models::interface::session::InterruptCause,
-    ) -> Result<(), String> {
+    ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
         self.recorder.record(format!("{}:interrupt", self.provider));
-        Ok(())
+        Ok(cairn_models::interface::session::InterruptDisposition::SessionStays)
     }
     fn set_model(&mut self, _model: &str) -> Result<(), String> {
         Ok(())

@@ -358,9 +358,9 @@ mod tests {
         fn interrupt(
             &mut self,
             _cause: crate::interface::session::InterruptCause,
-        ) -> Result<(), String> {
+        ) -> Result<crate::interface::session::InterruptDisposition, String> {
             self.0.interrupted.store(true, Ordering::SeqCst);
-            Ok(())
+            Ok(crate::interface::session::InterruptDisposition::SessionStays)
         }
         fn set_model(&mut self, _: &str) -> Result<(), String> {
             Ok(())

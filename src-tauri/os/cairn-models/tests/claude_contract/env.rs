@@ -809,7 +809,7 @@ impl SessionControl for Closed {
     fn interrupt(
         &mut self,
         _cause: cairn_models::interface::session::InterruptCause,
-    ) -> Result<(), String> {
+    ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
         Err("closed".to_string())
     }
     fn set_model(&mut self, _: &str) -> Result<(), String> {

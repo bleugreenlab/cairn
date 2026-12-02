@@ -234,6 +234,21 @@ pub struct SessionSpec {
 pub enum ProviderSpec {
     Claude(ClaudeSpec),
     Codex(CodexSpec),
+    Agy(AgySpec),
+}
+
+/// An Antigravity (`agy`) session: see `crate::session::agy`. The session's
+/// `cwd` is its residence, where the rules file and MCP config are written, so
+/// it must be Cairn's own scratch directory and never a checkout.
+#[derive(Debug, Clone)]
+pub struct AgySpec {
+    /// The whole assembled instructions, written as the residence's always-on
+    /// rules file.
+    pub instructions: String,
+    /// The conversation's cumulative usage counters when its last turn
+    /// settled, recorded by the caller. Read only on resume; `None` there
+    /// means no record, and the first resumed turn's usage is then unknown.
+    pub usage_baseline: Option<crate::wire::agy_stream::AgyUsage>,
 }
 
 pub struct CodexSpec {
@@ -444,6 +459,17 @@ pub trait SessionHost: Send + Sync {
     /// hardened config and model catalog) and answer its path, for
     /// `CODEX_HOME`.
     fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError>;
+    /// The path of the operator's own Antigravity CLI on this host, checked
+    /// to be the version Cairn was verified against. Unlike a [`Cli`], agy is
+    /// never installed, downloaded, or updated by Cairn, and it is signed in
+    /// only on the operator's own machine, so a host that is not that machine
+    /// keeps this refusal.
+    fn resolve_agy(&self) -> Result<String, SessionError> {
+        Err(SessionError::CliNotFound(format!(
+            "Antigravity runs only on the operator's own machine, where they installed and signed in to agy; {} is not that host",
+            self.name()
+        )))
+    }
 }
 
 /// Whether preparing the Codex home refreshes its model catalog first.
@@ -485,6 +511,14 @@ pub enum SessionEvents {
         /// The provider turn in flight, shared with the thread's control.
         current_turn: Arc<Mutex<Option<String>>>,
     },
+    /// Antigravity's headless stream-json on stdout, its stderr, and the
+    /// mapper that reads it, which shares the session's turn ledger with its
+    /// control.
+    AgyStream {
+        stdout: Box<dyn BufRead + Send>,
+        stderr: Option<Box<dyn BufRead + Send>>,
+        mapper: crate::session::agy::AgyEventMapper,
+    },
 }
 
 impl fmt::Debug for SessionEvents {
@@ -492,6 +526,7 @@ impl fmt::Debug for SessionEvents {
         match self {
             Self::ClaudeStream { .. } => f.write_str("ClaudeStream"),
             Self::CodexAppServer { .. } => f.write_str("CodexAppServer"),
+            Self::AgyStream { .. } => f.write_str("AgyStream"),
         }
     }
 }
@@ -601,6 +636,20 @@ impl InterruptCause {
     }
 }
 
+/// What an interrupt leaves of the session's process, said by the provider
+/// when it is asked. The request is not its acknowledgement: the turn's own
+/// terminal event (or the process's exit) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptDisposition {
+    /// The turn stops and the process stays, ready for the next message
+    /// (Claude's control request, Codex's `turn/interrupt`, an HTTP loop).
+    SessionStays,
+    /// The turn stops and the process exits after reporting it. Continuing the
+    /// conversation takes a new process resumed by its id (Antigravity, whose
+    /// only interrupt is SIGINT).
+    ProcessExits,
+}
+
 /// The only writer to a live session.
 pub trait SessionControl: Send + Any {
     /// The conversation's first turn. It is its own operation because each
@@ -610,8 +659,9 @@ pub trait SessionControl: Send + Any {
     fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String>;
     /// A later message.
     fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String>;
-    /// Stop the current turn, because of `cause`; the session stays open.
-    fn interrupt(&mut self, cause: InterruptCause) -> Result<(), String>;
+    /// Stop the current turn, because of `cause`, and say what that leaves
+    /// of the process.
+    fn interrupt(&mut self, cause: InterruptCause) -> Result<InterruptDisposition, String>;
     fn set_model(&mut self, model: &str) -> Result<(), String>;
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String>;
     /// Hand the live process a renewed credential (`generation` of it), so it

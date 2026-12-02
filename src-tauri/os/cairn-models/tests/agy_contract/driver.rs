@@ -16,8 +16,6 @@ use cairn_models::wire::agy_stream::{
     TurnOutcome, TurnTracker,
 };
 
-const PIN: &str = include_str!("../../agy-pin.json");
-
 /// The non-secret run identity a Cairn server entry needs, forwarded by name
 /// from the Cairn run the suite was started in.
 const RUN_SERVER_ENV: [&str; 3] = [
@@ -48,11 +46,7 @@ fn required(name: &str) -> Result<String, String> {
 }
 
 pub fn pinned_version() -> String {
-    let pin: serde_json::Value = serde_json::from_str(PIN).expect("agy-pin.json is JSON");
-    pin["version"]
-        .as_str()
-        .expect("agy-pin.json names a version")
-        .to_string()
+    cairn_models::session::agy::pin::pinned_version().to_string()
 }
 
 /// A Cairn run's identity, for the cases that call Cairn's real tools.

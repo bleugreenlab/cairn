@@ -97,8 +97,8 @@ mod tests {
         fn interrupt(
             &mut self,
             _cause: cairn_models::interface::session::InterruptCause,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<cairn_models::interface::session::InterruptDisposition, String> {
+            Ok(cairn_models::interface::session::InterruptDisposition::SessionStays)
         }
         fn set_model(&mut self, _model: &str) -> Result<(), String> {
             Ok(())

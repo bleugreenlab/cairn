@@ -465,8 +465,8 @@ mod tests {
         fn interrupt(
             &mut self,
             _cause: crate::interface::session::InterruptCause,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<crate::interface::session::InterruptDisposition, String> {
+            Ok(crate::interface::session::InterruptDisposition::SessionStays)
         }
         fn set_model(&mut self, _model: &str) -> Result<(), String> {
             Ok(())

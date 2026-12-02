@@ -106,6 +106,24 @@ impl SessionHost for LocalSessionHost {
         home::write_codex_config(&self.codex_home).map_err(SessionError::Setup)
     }
 
+    /// The operator's own `agy`, found the way their login shell would find
+    /// it and checked against the pin. Never [`ManagedTools`]: Cairn does not
+    /// install, download, or update agy.
+    #[cfg(not(windows))]
+    fn resolve_agy(&self) -> Result<String, SessionError> {
+        use cairn_common::toolchain_path::{resolve_spawn_program, user_path};
+        let path = resolve_spawn_program("agy", user_path()).ok_or_else(|| {
+            SessionError::CliNotFound(
+                "Antigravity's CLI (agy) is not installed on this machine. Install it and sign in by running agy yourself; Cairn never installs it."
+                    .to_string(),
+            )
+        })?;
+        let reported = crate::session::agy::pin::installed_version(&path)?;
+        let path = path.to_string_lossy().into_owned();
+        crate::session::agy::pin::check_reported_version(&path, &reported)?;
+        Ok(path)
+    }
+
     fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
         let dir = Path::new(dir);
         std::fs::create_dir_all(dir)

@@ -208,6 +208,7 @@ impl TranscriptBuilder {
             | SessionEvent::RateLimit { .. }
             | SessionEvent::CredentialRejected
             | SessionEvent::CredentialAcknowledged { .. }
+            | SessionEvent::ContextEstimate { .. }
             | SessionEvent::ThinkingDelta { .. } => {}
         }
     }

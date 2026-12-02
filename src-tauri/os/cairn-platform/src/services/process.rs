@@ -146,6 +146,16 @@ pub trait ChildProcess: Send {
 
     /// Kill the process.
     fn kill(&mut self) -> std::io::Result<()>;
+
+    /// Ask the process itself (not its group) to stop what it is doing, the
+    /// way Ctrl-C would: SIGINT on Unix. For a CLI whose only interrupt is the
+    /// signal. A process that cannot be signalled says so.
+    fn interrupt(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this process cannot be interrupted",
+        ))
+    }
 }
 
 /// RAII guard that SIGKILLs an inline command's process group if it is dropped
@@ -386,6 +396,17 @@ impl ChildProcess for RealChildProcess {
             }
         }
         self.child.kill()
+    }
+
+    /// SIGINT to the process alone. A child already reaped is not signalled:
+    /// its pid may since belong to another process.
+    #[cfg(unix)]
+    fn interrupt(&mut self) -> std::io::Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).map_err(std::io::Error::from)
     }
 }
 

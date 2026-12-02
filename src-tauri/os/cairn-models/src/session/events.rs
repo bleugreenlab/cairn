@@ -113,6 +113,13 @@ pub enum SessionEvent {
     CredentialAcknowledged {
         generation: u64,
     },
+    /// The tokens the model handled on its last finished call (Antigravity:
+    /// input plus cache reads plus output of the latest `agent_response`). An
+    /// estimate of what the model last saw, not the context's occupancy, and
+    /// with no window to be a fraction of: the provider reports none.
+    ContextEstimate {
+        last_model_call_tokens: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +558,24 @@ enum Source {
         notifications: Receiver<Value>,
         mapper: codex::EventMapper,
     },
+    Agy {
+        lines: Receiver<String>,
+        stderr: StderrTail,
+        mapper: crate::session::agy::AgyEventMapper,
+    },
+}
+
+/// Every line of `stdout`, on its own thread.
+fn line_channel(stdout: Box<dyn BufRead + Send>) -> Receiver<String> {
+    let (tx, rx) = unbounded();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 /// Reads a live session's events as [`SessionEvent`]s.
@@ -601,6 +626,15 @@ impl EventReader {
                 })?,
                 mapper: codex::EventMapper::new(),
             },
+            SessionEvents::AgyStream {
+                stdout,
+                stderr,
+                mapper,
+            } => Source::Agy {
+                lines: line_channel(stdout),
+                stderr: StderrTail::spawn(stderr),
+                mapper,
+            },
         };
         Ok(Self {
             source,
@@ -613,7 +647,16 @@ impl EventReader {
     pub fn codex_client(&self) -> Option<&Arc<AppServerClient>> {
         match &self.source {
             Source::Codex { client, .. } => Some(client),
-            Source::Claude { .. } => None,
+            Source::Claude { .. } | Source::Agy { .. } => None,
+        }
+    }
+
+    /// An Antigravity session's mapper, for the usage baseline to record
+    /// after a turn settles.
+    pub fn agy_mapper(&self) -> Option<&crate::session::agy::AgyEventMapper> {
+        match &self.source {
+            Source::Agy { mapper, .. } => Some(mapper),
+            _ => None,
         }
     }
 
@@ -621,7 +664,7 @@ impl EventReader {
     /// CLI).
     pub fn stderr_suffix(&self) -> String {
         match &self.source {
-            Source::Claude { stderr, .. } => stderr.suffix(),
+            Source::Claude { stderr, .. } | Source::Agy { stderr, .. } => stderr.suffix(),
             Source::Codex { .. } => String::new(),
         }
     }
@@ -673,6 +716,38 @@ impl EventReader {
                     Err(RecvTimeoutError::Timeout) => return ReadEnd::Timeout,
                     Err(RecvTimeoutError::Disconnected) => return ReadEnd::Closed,
                 },
+                // End of stream is a turn's end too: each message still owed a
+                // result is reported failed (or interrupted) once, and the
+                // next read finds the stream closed.
+                Source::Agy {
+                    lines,
+                    stderr,
+                    mapper,
+                } => {
+                    let mut mapped = match lines.recv_timeout(remaining) {
+                        Ok(line) => mapper.map_line(&line),
+                        Err(RecvTimeoutError::Timeout) => return ReadEnd::Timeout,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            let owed = mapper.end_of_stream();
+                            if owed.is_empty() {
+                                return ReadEnd::Closed;
+                            }
+                            std::thread::sleep(STDERR_SETTLE);
+                            owed
+                        }
+                    };
+                    for event in &mut mapped {
+                        if let SessionEvent::TurnComplete {
+                            status: TurnStatus::Failed,
+                            error: Some(error),
+                            ..
+                        } = event
+                        {
+                            error.push_str(&stderr.suffix());
+                        }
+                    }
+                    mapped
+                }
             };
             self.pending.extend(mapped);
         }

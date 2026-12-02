@@ -230,7 +230,7 @@ pub(crate) fn send_interrupt(
         )? {
             return Ok(());
         }
-        control.interrupt(cause)
+        control.interrupt(cause).map(drop)
     })
 }
 
@@ -243,9 +243,11 @@ pub(crate) fn send_interrupt_before_kill(
     exit_reason: &str,
 ) -> Result<(), String> {
     with_session_control(process_state, run_id, |control, _claim| {
-        control.interrupt(InterruptCause::Teardown {
-            exit_reason: exit_reason.to_string(),
-        })
+        control
+            .interrupt(InterruptCause::Teardown {
+                exit_reason: exit_reason.to_string(),
+            })
+            .map(drop)
     })
 }
 

@@ -335,8 +335,12 @@ impl SessionControl for CodexControl {
         self.send_turn(input.content)
     }
 
-    fn interrupt(&mut self, cause: InterruptCause) -> Result<(), String> {
+    fn interrupt(
+        &mut self,
+        cause: InterruptCause,
+    ) -> Result<crate::interface::session::InterruptDisposition, String> {
         CodexControl::interrupt(self, cause)
+            .map(|()| crate::interface::session::InterruptDisposition::SessionStays)
     }
 
     fn set_model(&mut self, _model: &str) -> Result<(), String> {
