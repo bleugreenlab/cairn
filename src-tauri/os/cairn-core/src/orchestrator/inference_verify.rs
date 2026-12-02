@@ -601,7 +601,7 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
                 conn.execute(
                     "UPDATE inference_runs SET verification_id = ?2, updated_at = ?3
                       WHERE id = ?1 AND outcome IS NULL",
-                    params![run.clone(), claim.id.clone(), claim.started_at],
+                    params![run, claim.id.clone(), claim.started_at],
                 )
                 .await?;
             }
@@ -1316,7 +1316,7 @@ pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String>
     let pins = load_pins(db).await?;
     // A pass stored before the crash is settled first (settling repeats
     // nothing), so a promotion it earned decides its handover below.
-    for (_, stored) in &pins {
+    for stored in pins.values() {
         let Some(id) = stored.pin.holder.strip_prefix("verify:") else {
             continue;
         };

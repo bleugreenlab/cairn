@@ -595,7 +595,7 @@ requirements:
         let db = &orch.db.local;
         let mut inventory = Inventory::from_yaml("models:\n  - {name: org/Model}\n").unwrap();
         inventory.insert_profile(profile(", size: 1073741824", ""));
-        write_inventory(&db, &Authoring::Replace(inventory.to_yaml()))
+        write_inventory(db, &Authoring::Replace(inventory.to_yaml()))
             .await
             .unwrap();
         let generation = GenerationRow {
@@ -625,7 +625,7 @@ requirements:
             started_at: 0,
             finished_at: None,
         };
-        insert_generation(&db, &generation).await.unwrap();
+        insert_generation(db, &generation).await.unwrap();
         db.write(|conn| {
             Box::pin(
                 async move { record_rationale_in(conn, "g", 1, Some("the agent's line"), 1).await },
@@ -633,8 +633,8 @@ requirements:
         })
         .await
         .unwrap();
-        assert_eq!(stored(&db, &generation).await, None);
-        let first = snapshot(&orch, &generation, &load_inventory(&db).await.unwrap())
+        assert_eq!(stored(db, &generation).await, None);
+        let first = snapshot(&orch, &generation, &load_inventory(db).await.unwrap())
             .await
             .unwrap()
             .unwrap();
@@ -644,14 +644,14 @@ requirements:
         // revision 1 still shows what it showed.
         let mut inventory = Inventory::from_yaml("models:\n  - {name: org/Model}\n").unwrap();
         inventory.insert_profile(profile(", size: 5", ""));
-        write_inventory(&db, &Authoring::Replace(inventory.to_yaml()))
+        write_inventory(db, &Authoring::Replace(inventory.to_yaml()))
             .await
             .unwrap();
-        let again = snapshot(&orch, &generation, &load_inventory(&db).await.unwrap())
+        let again = snapshot(&orch, &generation, &load_inventory(db).await.unwrap())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(again, first);
-        assert_eq!(stored(&db, &generation).await, Some(first));
+        assert_eq!(stored(db, &generation).await, Some(first));
     }
 }

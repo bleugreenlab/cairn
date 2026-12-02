@@ -272,6 +272,10 @@ impl RetiredLevel {
 /// spacing over the seeded bands, which is the spacing seeded workspaces had.
 const SEED_LEVEL_MINS: &[(&str, f64)] = &[("xl", 0.75), ("lg", 0.5), ("md", 0.25), ("sm", 0.0)];
 
+/// Ladder entries whose retired numeric `level` could not yet be placed in a
+/// band, kept with that level for [`ModelsOverlay::resolve_retired_levels`].
+type RetiredLevels = Vec<(ModelSelection, f64)>;
+
 /// Pools and ladder entries as read, with the retired numeric shape
 /// converted: band pools that carried `band: {min}` are ordered by it,
 /// highest first, and become `band: true` (a seeded id gains its name); a
@@ -289,7 +293,7 @@ fn read_models(
     pools: Vec<PoolFile>,
     ladder: Vec<RungFile>,
     defer: bool,
-) -> Result<(Vec<Pool>, Vec<Rung>, Vec<(ModelSelection, f64)>), String> {
+) -> Result<(Vec<Pool>, Vec<Rung>, RetiredLevels), String> {
     let mut retired: Vec<(f64, PoolFile)> = Vec::new();
     let mut rest: Vec<PoolFile> = Vec::new();
     for mut pool in pools {
@@ -336,7 +340,7 @@ fn read_models(
         };
     }
     let band_at = |level: f64| band_in(&mins, level);
-    let mut deferred: Vec<(ModelSelection, f64)> = Vec::new();
+    let mut deferred: RetiredLevels = Vec::new();
     let ladder = ladder
         .into_iter()
         .map(|rung| {
@@ -877,7 +881,7 @@ pub struct ModelsOverlay {
     /// mins of its own; their entries are in `ladder` with no band until
     /// [`Self::resolve_retired_levels`] places them. Never written.
     #[serde(skip)]
-    pub retired_levels: Vec<(ModelSelection, f64)>,
+    pub retired_levels: RetiredLevels,
 }
 
 #[derive(Deserialize)]

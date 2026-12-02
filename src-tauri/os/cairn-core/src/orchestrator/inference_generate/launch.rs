@@ -1305,7 +1305,7 @@ mod tests {
             let db = &db;
             async move {
                 db.query_one(
-                    &format!(
+                    format!(
                         "INSERT INTO inference_runs (model, pool_id, requested_by, outcome, created_at, updated_at)
                          VALUES ('org/M', 'bbs', 'operator', {outcome}, 1, 1) RETURNING id"
                     ),
