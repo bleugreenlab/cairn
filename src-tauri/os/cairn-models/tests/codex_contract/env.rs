@@ -24,6 +24,7 @@ use cairn_models::interface::session::{
     LaunchedSession, NativeGoal, ProviderSpec, Secret, SecretEnv, ServerLaunch, SessionError,
     SessionEvents, SessionHost, SessionProvider, SessionSpec, SessionStart,
 };
+use cairn_models::managed::agy::AGY;
 use cairn_models::managed::claude::CLAUDE;
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::{ManagedTool, ManagedTools, RefusingSource};
@@ -779,6 +780,13 @@ impl ContractEnv {
                     claude: Arc::new(ManagedTool::new(
                         &CLAUDE,
                         self.dir.path().join("no-claude"),
+                        self.dir.path().join("bin"),
+                        Arc::new(RefusingSource),
+                        Arc::new(RefusingSource),
+                    )),
+                    agy: Arc::new(ManagedTool::new(
+                        &AGY,
+                        self.dir.path().join("no-agy"),
                         self.dir.path().join("bin"),
                         Arc::new(RefusingSource),
                         Arc::new(RefusingSource),

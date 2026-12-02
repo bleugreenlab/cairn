@@ -1633,6 +1633,9 @@ fi"#,
                     &cairn_models::managed::codex::CODEX,
                 )),
                 claude: std::sync::Arc::new(claude),
+                agy: std::sync::Arc::new(cairn_models::managed::ManagedTool::for_host(
+                    &cairn_models::managed::agy::AGY,
+                )),
             },
         );
         let discover = || crate::backends::claude::discover_catalog_blocking(&orch);
@@ -1775,6 +1778,7 @@ done"#,
                 claude: Arc::new(ManagedTool::for_host(
                     &cairn_models::managed::claude::CLAUDE,
                 )),
+                agy: Arc::new(ManagedTool::for_host(&cairn_models::managed::agy::AGY)),
             },
         );
         orch.update_settings(crate::models::UpdateSettings {

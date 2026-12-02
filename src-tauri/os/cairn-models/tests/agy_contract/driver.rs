@@ -1,5 +1,5 @@
-//! Drives the operator's installed `agy` with Cairn's own launch pieces and
-//! reads it with Cairn's own wire reader.
+//! Drives the managed, pinned `agy` with Cairn's own launch pieces and reads
+//! it with Cairn's own wire reader.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,7 +9,10 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cairn_models::managed::agy::AGY;
+use cairn_models::managed::{ManagedTool, RefusingSource};
 use cairn_models::session::agy::launch::{self, AgyStart};
+use cairn_models::session::agy::AGY_LAUNCH_ENV;
 use cairn_models::session::mcp::{McpServer, McpServers};
 use cairn_models::wire::agy_stream::{
     parse_event, AgyEvent, Init, NativeDenial, Observation, StepState, StepType, StepUpdate,
@@ -45,8 +48,79 @@ fn required(name: &str) -> Result<String, String> {
         })
 }
 
+/// Where `bun run agy:contract` staged the pinned archive.
+const ROOT_ENV: &str = "CAIRN_AGY_CONTRACT_ROOT";
+
 pub fn pinned_version() -> String {
-    cairn_models::session::agy::pin::pinned_version().to_string()
+    AGY.embedded().version
+}
+
+/// The managed agy, installed from the archive `bun run agy:contract`
+/// staged (digest-checked against the pin, as a host's install is) into a
+/// root shared by every case, and never downloaded. Its entrypoint.
+fn managed_agy() -> Result<PathBuf, String> {
+    let root = PathBuf::from(required(ROOT_ENV)?);
+    let target = (AGY.host_target)().ok_or("Google publishes no Antigravity CLI for this host")?;
+    let staged = root
+        .join("downloads")
+        .join((AGY.download_file_name)(target, &pinned_version()));
+    if !staged.is_file() {
+        return Err(format!(
+            "{} is missing: `bun run agy:contract` stages it",
+            staged.display()
+        ));
+    }
+    let tool_root = root.join("managed").join("tools").join("agy");
+    let managed = ManagedTool::new(
+        &AGY,
+        &tool_root,
+        root.join("managed").join("bin"),
+        Arc::new(RefusingSource),
+        Arc::new(RefusingSource),
+    );
+    // nextest runs each case in its own process; one installs, the rest
+    // find it installed.
+    with_install_lock(&root, || {
+        if managed.installed().is_none() {
+            let downloads = tool_root.join("downloads");
+            std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
+            let download = downloads.join(staged.file_name().ok_or("unnamed archive")?);
+            if !download.exists() {
+                std::fs::copy(&staged, &download).map_err(|error| error.to_string())?;
+            }
+        }
+        managed
+            .ensure()
+            .map(|resolved| resolved.path)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn with_install_lock<T>(
+    dir: &Path,
+    install: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let lock = dir.join("install.lock");
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() > deadline {
+                    return Err(format!("{} was held for ten minutes", lock.display()));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(format!("cannot take {}: {error}", lock.display())),
+        }
+    }
+    let installed = install();
+    let _ = std::fs::remove_file(&lock);
+    installed
 }
 
 /// A Cairn run's identity, for the cases that call Cairn's real tools.
@@ -101,7 +175,7 @@ impl Contract {
             _ => None,
         };
         Ok(Self {
-            binary: PathBuf::from(required("CAIRN_AGY_CONTRACT_BIN")?),
+            binary: managed_agy()?,
             home: required("CAIRN_AGY_CONTRACT_HOME")?,
             model: required("CAIRN_AGY_CONTRACT_MODEL")?,
             run,
@@ -112,6 +186,7 @@ impl Contract {
         let output = Command::new(&self.binary)
             .arg("--version")
             .env("HOME", &self.home)
+            .envs(AGY_LAUNCH_ENV.iter().copied())
             .output()
             .map_err(|error| format!("{} --version did not run: {error}", self.binary.display()))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -179,6 +254,7 @@ impl Contract {
             .args(launch::build_agy_args(&model, &start, settings))
             .current_dir(residence.path())
             .env("HOME", &self.home)
+            .envs(AGY_LAUNCH_ENV.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -25,6 +25,15 @@ pub enum Artifact {
     /// `file(target)` and made executable, and the engine writes
     /// [`RELEASE_MARKER`] beside it.
     Executable { file: fn(&str) -> &'static str },
+    /// A `.tar.gz` holding one executable, `member`, and no manifest. The
+    /// archive is unpacked whole, `member` is renamed `file(target)` (the name
+    /// the publisher's own installer gives it) and made executable, and the
+    /// engine writes [`RELEASE_MARKER`] beside it. The binary's bytes are the
+    /// publisher's, unchanged.
+    TarGzExecutable {
+        member: &'static str,
+        file: fn(&str) -> &'static str,
+    },
 }
 
 /// The names a refusal speaks in.

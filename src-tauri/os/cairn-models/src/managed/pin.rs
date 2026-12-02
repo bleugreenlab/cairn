@@ -124,12 +124,12 @@ pub fn is_well_formed_version(version: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{claude::CLAUDE, codex::CODEX};
+    use super::super::{agy::AGY, claude::CLAUDE, codex::CODEX};
     use super::*;
 
     #[test]
     fn every_embedded_pin_speaks_its_integration_and_covers_every_target() {
-        for spec in [&CODEX, &CLAUDE] {
+        for spec in [&CODEX, &CLAUDE, &AGY] {
             let pin = spec.embedded();
             assert_eq!(pin.integration, spec.integration, "{}", spec.name);
             for target in spec.supported_targets {
@@ -153,7 +153,7 @@ mod tests {
         pin.tag = Some(format!("rust-v{}", pin.version));
         assert!(pin.validate(&CODEX).unwrap_err().contains("malformed"));
 
-        for spec in [&CODEX, &CLAUDE] {
+        for spec in [&CODEX, &CLAUDE, &AGY] {
             let mut pin = spec.embedded();
             pin.integration += 1;
             assert!(pin.validate(spec).unwrap_err().contains("integration"));
@@ -169,7 +169,7 @@ mod tests {
     /// the tool supports, never a subset.
     #[test]
     fn a_pin_missing_a_target_is_refused() {
-        for spec in [&CODEX, &CLAUDE] {
+        for spec in [&CODEX, &CLAUDE, &AGY] {
             let mut pin = spec.embedded();
             let dropped = spec.supported_targets[spec.supported_targets.len() - 1];
             pin.packages.remove(dropped);
@@ -181,16 +181,18 @@ mod tests {
     }
 
     #[test]
-    fn codex_requires_its_tag_and_claude_takes_none() {
+    fn codex_requires_its_tag_and_claude_and_agy_take_none() {
         let mut pin = CODEX.embedded();
         pin.tag = None;
         assert!(pin.validate(&CODEX).unwrap_err().contains("tag"));
 
-        let pin = CLAUDE.embedded();
-        assert_eq!(pin.tag, None);
-        let mut tagged = pin.clone();
-        tagged.tag = Some(format!("v{}", pin.version));
-        assert!(tagged.validate(&CLAUDE).unwrap_err().contains("tag"));
+        for spec in [&CLAUDE, &AGY] {
+            let pin = spec.embedded();
+            assert_eq!(pin.tag, None);
+            let mut tagged = pin.clone();
+            tagged.tag = Some(pin.version.clone());
+            assert!(tagged.validate(spec).unwrap_err().contains("tag"));
+        }
     }
 
     #[test]

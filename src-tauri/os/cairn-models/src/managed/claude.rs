@@ -142,7 +142,7 @@ fn linux_target(arm64: bool, musl: bool) -> &'static str {
     }
 }
 
-fn host_is_musl() -> bool {
+pub(super) fn host_is_musl() -> bool {
     static MUSL: OnceLock<bool> = OnceLock::new();
     *MUSL.get_or_init(|| {
         libc_is_musl(&|path| path.exists(), &|| {

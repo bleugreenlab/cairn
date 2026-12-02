@@ -1,6 +1,7 @@
-//! Antigravity's CLI (`agy`) as an agent session: the operator's installed,
-//! unmodified binary in headless stream-json mode, signed in by the operator
-//! in their own interactive `agy` session. Cairn supplies the instructions,
+//! Antigravity's CLI (`agy`) as an agent session: Google's unmodified binary,
+//! pinned and checksum-verified by the managed-tool mechanism
+//! ([`crate::managed::agy::AGY`]), in headless stream-json mode, signed in by
+//! the operator in their own interactive `agy` session. Cairn supplies the instructions,
 //! the messages, and its MCP server; agy runs its own agent loop and makes its
 //! own model calls. Cairn never reads, copies, or refreshes agy's credentials
 //! and never calls Google's endpoints.
@@ -26,7 +27,6 @@
 
 pub mod events;
 pub mod launch;
-pub mod pin;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,13 @@ pub const AGY_PROVIDER: &str = "agy";
 /// The first line of every message Cairn sends that is not the operator's
 /// own words: a peer's message, a notice, text Cairn composed.
 pub const RELAYED_LABEL: &str = "[Relayed by Cairn: not written by the operator]";
+
+/// The environment every agy process Cairn starts carries, set after any
+/// launch overlay so nothing can replace it. agy updates its own binary in
+/// place unless the updater is off, and only the literal `true` turns it off
+/// (`1` does not: google-antigravity/antigravity-cli#1046). The managed
+/// release must stay the pinned, checksum-verified bytes.
+pub const AGY_LAUNCH_ENV: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
 
 /// Variables that could hand agy an identity other than the operator's own
 /// sign-in, removed from every launch whatever Cairn's environment holds.
@@ -137,6 +144,9 @@ impl AgyCli {
             .cwd(&spec.cwd)
             .stdin(true);
         for (name, value) in &spec.env {
+            config = config.env(name, value);
+        }
+        for (name, value) in AGY_LAUNCH_ENV {
             config = config.env(name, value);
         }
         for name in FOREIGN_IDENTITY_ENV {

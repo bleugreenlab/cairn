@@ -569,6 +569,7 @@ done
             ManagedTools {
                 codex: Arc::new(codex),
                 claude: Arc::new(ManagedTool::for_host(&crate::managed::claude::CLAUDE)),
+                agy: Arc::new(ManagedTool::for_host(&crate::managed::agy::AGY)),
             },
         );
         // The stand-in never reads the params, so they are not subscription-

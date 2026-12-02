@@ -243,6 +243,15 @@ impl Orchestrator {
                 }
             });
         }
+        let agy = self.models_runtime().managed.agy.clone();
+        cairn_common::task::spawn(async move {
+            let mut interval = tokio::time::interval(UPDATE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                follow_installed_agy(agy.clone()).await;
+            }
+        });
     }
 
     /// Retry `cli`'s install, forgetting a refusal that stands for the
@@ -337,6 +346,30 @@ impl Orchestrator {
                 self.spawn_model_catalog_refresh();
             }
         }
+    }
+}
+
+/// Keep an installed agy on its published pin. Unlike Codex and Claude it is
+/// never installed here: only on the operator's machine does a session ask for
+/// it ([`SessionHost::resolve_agy`]), and that first session installs it. A
+/// process already running keeps the release it started on, which pruning
+/// keeps; the next launch resolves the new one.
+async fn follow_installed_agy(agy: Arc<cairn_models::managed::ManagedTool>) {
+    let outcome = tokio::task::spawn_blocking(move || {
+        agy.installed()
+            .is_some()
+            .then(|| agy.update_if_idle())
+            .flatten()
+    })
+    .await;
+    match outcome {
+        Ok(Some(Ok(UpdateOutcome::Installed { resolved, previous }))) => log::info!(
+            "managed agy: now on {} (was {})",
+            resolved.version,
+            previous.as_deref().unwrap_or("not installed")
+        ),
+        Ok(_) => {}
+        Err(error) => log::warn!("managed agy: the update task failed: {error}"),
     }
 }
 

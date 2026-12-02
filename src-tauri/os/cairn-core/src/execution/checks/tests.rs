@@ -2596,6 +2596,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "codex-contract"
             | "claude-pin"
             | "claude-contract"
+            | "agy-pin"
             | "uri-wasm"
             | "macos-tests"
             | "windows-tests"

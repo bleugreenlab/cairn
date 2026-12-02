@@ -610,6 +610,38 @@ fn a_launch_is_the_measured_argv_in_its_residence_with_no_foreign_identity() {
         .any(|pair| pair[0] == "--conversation" && pair[1] == MULTI_TURN_CONVERSATION));
 }
 
+/// Every launch, new or resumed, turns agy's self-updater off with the one
+/// value it honours: the literal `true` (`1` leaves the updater running,
+/// google-antigravity/antigravity-cli#1046). A launch overlay cannot replace
+/// it.
+#[test]
+fn every_launch_disables_the_self_updater_with_the_literal_true() {
+    let mut overlaid = spec(new_start());
+    overlaid
+        .env
+        .insert("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "1".to_string());
+    let resume = spec(SessionStart::Resume {
+        session_id: "cairn-session".to_string(),
+        backend_id: MULTI_TURN_CONVERSATION.to_string(),
+    });
+    for spec in [spec(new_start()), resume, overlaid] {
+        let launch = AgyCli::plan("/opt/agy", &spec).unwrap();
+        assert_eq!(
+            launch
+                .config
+                .env
+                .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!launch
+            .config
+            .env_remove
+            .iter()
+            .any(|name| name == "AGY_CLI_DISABLE_AUTO_UPDATE"));
+    }
+}
+
 #[test]
 fn launches_agy_cannot_honour_are_refused() {
     let refused = |mutate: &dyn Fn(&mut SessionSpec)| {
@@ -687,7 +719,7 @@ fn an_opened_session_is_written_and_read_end_to_end() {
             "local"
         }
         fn resolve_cli(&self, _: crate::interface::session::Cli) -> Result<String, SessionError> {
-            unreachable!("agy is never a managed CLI")
+            unreachable!("agy is resolved by resolve_agy, never as a Cli")
         }
         fn resolve_agy(&self) -> Result<String, SessionError> {
             Ok("agy".to_string())

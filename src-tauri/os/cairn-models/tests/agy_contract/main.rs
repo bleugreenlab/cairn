@@ -1,8 +1,9 @@
 //! The `agy-contract` suite: Cairn's Antigravity launch and wire reader
-//! against the REAL operator-installed agy, signed in by the operator.
+//! against the REAL pinned agy, installed through `ManagedTool` from the
+//! archive Google publishes, signed in by the operator.
 //!
 //! Built only with `--features agy-contract`, and run by
-//! `bun run agy:contract`, which checks the installed version against
+//! `bun run agy:contract`, which stages the digest-checked archive for
 //! `agy-pin.json` and forwards what the cases need. Without its prerequisites
 //! every case FAILS rather than skipping, and a case whose model declined to
 //! attempt what it was asked to attempt fails as inconclusive: neither is

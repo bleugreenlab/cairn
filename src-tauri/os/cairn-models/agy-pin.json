@@ -1,7 +1,14 @@
 {
   "integration": 1,
   "version": "1.5.21",
-  "tested": "2026-12-01",
-  "testedOn": "local executor, Darwin arm64",
-  "reason": "The Antigravity CLI version the headless stream-json wire, the seven-deny launch, and the agy_stream fixtures were measured against (cairn/7967). An operator-installed binary: Cairn never downloads, installs, updates, or shims agy, so this pin is the version the agy-contract suite requires the installed binary to report, not a package to fetch."
+  "reason": "The Antigravity CLI version the headless stream-json wire, the seven-deny launch, and the agy_stream fixtures were measured against (cairn/7967), on Darwin arm64. Digests and sizes are Google's own, from the GitHub release's asset digests. A bump merges only by review, after agy-contract passes on the operator's signed-in Mac.",
+  "skip": [],
+  "packages": {
+    "mac_arm64": { "sha256": "e16448a245531879074e2959eb03b181defa25f5b8e70dfb5b2d7a0e9fac1342", "size": 86567445 },
+    "mac_x64": { "sha256": "ca6cfe6b56f4a151da33772b29df55b17c634df5a417463f78aaac9c29bf2be1", "size": 92204054 },
+    "linux_arm64": { "sha256": "e12d1b26e0da0010b0fe1a83f5934e3a335be287cd909128f81d91ecb0473400", "size": 95026676 },
+    "linux_x64": { "sha256": "45c992ac7a08475fe895a4fc7cbb865f62d8454027f2f5174a5902c4621b426b", "size": 104333765 },
+    "linux_arm64_musl": { "sha256": "88749d8ccaf2069778f54ff97c16eb7902bbdc72a3471c1981df3b8ff0bd55fb", "size": 90702498 },
+    "linux_x64_musl": { "sha256": "7ce8bde3c713f93e323a1bba3c484e6a7a9e23d6e47f4852c414b868c8065bba", "size": 96627894 }
+  }
 }

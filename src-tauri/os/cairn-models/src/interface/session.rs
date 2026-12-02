@@ -459,11 +459,10 @@ pub trait SessionHost: Send + Sync {
     /// hardened config and model catalog) and answer its path, for
     /// `CODEX_HOME`.
     fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError>;
-    /// The path of the operator's own Antigravity CLI on this host, checked
-    /// to be the version Cairn was verified against. Unlike a [`Cli`], agy is
-    /// never installed, downloaded, or updated by Cairn, and it is signed in
-    /// only on the operator's own machine, so a host that is not that machine
-    /// keeps this refusal.
+    /// The path of the Antigravity CLI on this host: the managed, pinned
+    /// release ([`crate::managed::agy::AGY`]), installed on first use. Never
+    /// an `agy` found on the `PATH`. agy is signed in only on the operator's
+    /// own machine, so a host that is not that machine keeps this refusal.
     fn resolve_agy(&self) -> Result<String, SessionError> {
         Err(SessionError::CliNotFound(format!(
             "Antigravity runs only on the operator's own machine, where they installed and signed in to agy; {} is not that host",

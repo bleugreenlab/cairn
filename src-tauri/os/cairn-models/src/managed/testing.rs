@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use super::agy::AGY;
 use super::claude::CLAUDE;
 use super::codex::CODEX;
 use super::{
@@ -19,6 +20,19 @@ pub fn package_for(spec: &'static ToolSpec, version: &str, script: &str) -> Vec<
     let body = format!("#!/bin/sh\n{script}\n");
     match spec.artifact {
         Artifact::Executable { .. } => body.into_bytes(),
+        Artifact::TarGzExecutable { member, .. } => {
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            builder
+                .append_data(&mut header, member, body.as_bytes())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap()
+        }
         Artifact::TarGzTree { manifest } => {
             let target = (spec.host_target)().unwrap_or(spec.supported_targets[0]);
             let entrypoint = format!("bin/{}", spec.name);
@@ -89,6 +103,7 @@ pub fn tools_with_claude(dir: &Path, script: &str) -> ManagedTools {
     ManagedTools {
         codex: Arc::new(ManagedTool::for_host(&CODEX)),
         claude: Arc::new(installed_release(&CLAUDE, dir, script)),
+        agy: Arc::new(ManagedTool::for_host(&AGY)),
     }
 }
 
@@ -98,6 +113,7 @@ pub fn tools_planted(dir: &Path, claude: &str, codex: &str) -> ManagedTools {
     ManagedTools {
         codex: Arc::new(installed_release(&CODEX, &dir.join("codex"), codex)),
         claude: Arc::new(installed_release(&CLAUDE, &dir.join("claude"), claude)),
+        agy: Arc::new(ManagedTool::for_host(&AGY)),
     }
 }
 
@@ -113,7 +129,9 @@ pub fn installed_release(spec: &'static ToolSpec, dir: &Path, script: &str) -> M
     let release = root.join(format!("{version}-{target}"));
     let (manifest, entrypoint) = match spec.artifact {
         Artifact::TarGzTree { manifest } => (manifest, format!("bin/{}", spec.name)),
-        Artifact::Executable { file } => (RELEASE_MARKER, file(target).to_string()),
+        Artifact::Executable { file } | Artifact::TarGzExecutable { file, .. } => {
+            (RELEASE_MARKER, file(target).to_string())
+        }
     };
     let path = release.join(&entrypoint);
     std::fs::create_dir_all(path.parent().expect("inside the release")).unwrap();

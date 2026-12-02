@@ -8,7 +8,7 @@ use cairn_platform::services::process::{ChildProcess, ProcessSpawner, SpawnConfi
 
 use crate::interface::session::{Cli, CodexModels, SessionError, SessionHost};
 use crate::interface::LOCAL_HOST;
-use crate::managed::{InstallProgress, ManagedTools};
+use crate::managed::{InstallProgress, ManagedTool, ManagedTools};
 use crate::session::codex::{home, models};
 
 /// The [`SessionHost`] for sessions whose processes run on this machine:
@@ -62,19 +62,7 @@ impl SessionHost for LocalSessionHost {
         on_wait: &mut dyn FnMut(InstallProgress),
         still_wanted: &dyn Fn() -> bool,
     ) -> Result<String, SessionError> {
-        self.managed
-            .get(cli)
-            .ensure_with(on_wait, still_wanted)
-            .map(|resolved| resolved.path.to_string_lossy().into_owned())
-            .map_err(|error| {
-                // An abandoned wait is not a failed install: nothing for the
-                // transcript to report as one.
-                if error.is_cancelled() {
-                    SessionError::Setup(error.to_string())
-                } else {
-                    SessionError::CliInstallFailed(error.to_string())
-                }
-            })
+        resolve_managed(self.managed.get(cli), on_wait, still_wanted)
     }
 
     /// Every Claude process and Codex app-server, per run or pooled, starts
@@ -106,22 +94,12 @@ impl SessionHost for LocalSessionHost {
         home::write_codex_config(&self.codex_home).map_err(SessionError::Setup)
     }
 
-    /// The operator's own `agy`, found the way their login shell would find
-    /// it and checked against the pin. Never [`ManagedTools`]: Cairn does not
-    /// install, download, or update agy.
+    /// The managed `agy`, installed from its pin on first use (the launch
+    /// waits on the install). Never an `agy` on the `PATH`, and never the
+    /// operator's own install.
     #[cfg(not(windows))]
     fn resolve_agy(&self) -> Result<String, SessionError> {
-        use cairn_common::toolchain_path::{resolve_spawn_program, user_path};
-        let path = resolve_spawn_program("agy", user_path()).ok_or_else(|| {
-            SessionError::CliNotFound(
-                "Antigravity's CLI (agy) is not installed on this machine. Install it and sign in by running agy yourself; Cairn never installs it."
-                    .to_string(),
-            )
-        })?;
-        let reported = crate::session::agy::pin::installed_version(&path)?;
-        let path = path.to_string_lossy().into_owned();
-        crate::session::agy::pin::check_reported_version(&path, &reported)?;
-        Ok(path)
+        resolve_managed(&self.managed.agy, &mut |_| {}, &|| true)
     }
 
     fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
@@ -134,6 +112,25 @@ impl SessionHost for LocalSessionHost {
         log::debug!("Placed {:?} ({} bytes)", path, contents.len());
         Ok(path.to_string_lossy().into_owned())
     }
+}
+
+/// `tool`'s active release, installed now if nothing is.
+fn resolve_managed(
+    tool: &Arc<ManagedTool>,
+    on_wait: &mut dyn FnMut(InstallProgress),
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<String, SessionError> {
+    tool.ensure_with(on_wait, still_wanted)
+        .map(|resolved| resolved.path.to_string_lossy().into_owned())
+        .map_err(|error| {
+            // An abandoned wait is not a failed install: nothing for the
+            // transcript to report as one.
+            if error.is_cancelled() {
+                SessionError::Setup(error.to_string())
+            } else {
+                SessionError::CliInstallFailed(error.to_string())
+            }
+        })
 }
 
 #[cfg(test)]

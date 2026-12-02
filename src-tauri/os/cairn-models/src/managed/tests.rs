@@ -1,7 +1,9 @@
 //! The engine, once per artifact kind: every test that installs runs against
-//! both the Codex spec (an unpacked archive) and the Claude spec (a bare
-//! executable), with packages served from memory.
+//! the Codex spec (an unpacked archive), the Claude spec (a bare executable)
+//! and the Antigravity spec (an archive of one executable), with packages
+//! served from memory.
 
+use super::agy::{AGY, AGY_TARGETS};
 use super::claude::{CLAUDE, CLAUDE_TARGETS};
 use super::codex::{CODEX, CODEX_TARGETS};
 use super::*;
@@ -9,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Condvar;
 
-const SPECS: [&ToolSpec; 2] = [&CODEX, &CLAUDE];
+const SPECS: [&ToolSpec; 3] = [&CODEX, &CLAUDE, &AGY];
 
 const RETRY_TEXT: &str = "It tries again when its pin changes, when you choose Check again in onboarding, and at every restart.";
 
@@ -53,10 +55,10 @@ async fn a_download_from_a_current_thread_runtime_joins_directly() {
 }
 
 fn target(spec: &ToolSpec) -> &'static str {
-    (spec.host_target)().unwrap_or(if spec.name == "codex" {
-        CODEX_TARGETS[3]
-    } else {
-        CLAUDE_TARGETS[2]
+    (spec.host_target)().unwrap_or(match spec.name {
+        "codex" => CODEX_TARGETS[3],
+        "agy" => AGY_TARGETS[3],
+        _ => CLAUDE_TARGETS[2],
     })
 }
 
@@ -75,8 +77,13 @@ fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
 }
 
 /// A package for `spec` whose CLI answers `--version` as `reports` would:
-/// an OpenAI-shaped archive for Codex, a bare script for Claude.
+/// an OpenAI-shaped archive for Codex, a bare script for Claude, and a
+/// Google-shaped archive holding only `antigravity` for agy.
 fn package(spec: &ToolSpec, version: &str, reports: &str) -> Vec<u8> {
+    if spec.name == "agy" {
+        let script = format!("#!/bin/sh\necho '{reports}'\n");
+        return tar_gz(&[("antigravity", script.as_bytes(), 0o755)]);
+    }
     if spec.name == "codex" {
         let manifest = serde_json::json!({
             "layoutVersion": 1,
@@ -569,6 +576,10 @@ fn an_unsupported_platform_is_refused() {
             &CLAUDE,
             "Cairn runs its own pinned Claude Code CLI, and Anthropic publishes no Claude Code package for this platform",
         ),
+        (
+            &AGY,
+            "Cairn runs its own pinned Antigravity CLI, and Google publishes no Antigravity package for this platform",
+        ),
     ] {
         let fixture = Fixture::new(spec);
         let managed = fixture.managed(&spec.embedded()).with_target(None);
@@ -827,6 +838,61 @@ fn an_executable_release_is_the_binary_and_its_marker() {
             "sha256": sha256(&binary),
         })
     );
+}
+
+/// An archive of one executable is unpacked, its member placed under the
+/// name the publisher's installer gives it with its bytes unchanged, and
+/// named by the marker the engine writes beside it, which records the
+/// archive's digest.
+#[cfg(unix)]
+#[test]
+fn an_archived_executable_is_placed_byte_for_byte_under_its_installed_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(&AGY);
+    let script = b"#!/bin/sh\necho '9.1.0'\n";
+    let archive = tar_gz(&[("antigravity", script, 0o700)]);
+    let pin = fixture.pin_for("9.1.0", &archive);
+    fixture.serve(&pin, archive.clone());
+    let resolved = fixture.managed(&pin).ensure().unwrap();
+    let release = fixture.release("9.1.0");
+    assert_eq!(resolved.path, release.join("agy"));
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), script);
+    assert!(!release.join("antigravity").exists());
+    let mode = std::fs::metadata(&resolved.path)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(release.join(RELEASE_MARKER)).unwrap()).unwrap();
+    assert_eq!(
+        marker,
+        serde_json::json!({
+            "version": "9.1.0",
+            "target": target(&AGY),
+            "entrypoint": "agy",
+            "sha256": sha256(&archive),
+        })
+    );
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+}
+
+/// An archive without the executable the spec names installs nothing.
+#[test]
+fn an_archive_without_its_executable_is_refused() {
+    let fixture = Fixture::new(&AGY);
+    let archive = tar_gz(&[("README.md", b"not a cli", 0o644)]);
+    let pin = fixture.pin_for("9.1.0", &archive);
+    fixture.serve(&pin, archive);
+    let error = fixture.managed(&pin).ensure().unwrap_err();
+    let InstallFailure::Extract { reason, .. } = &error.failure else {
+        panic!("{error}");
+    };
+    assert!(
+        reason.contains("no executable named antigravity"),
+        "{reason}"
+    );
+    assert!(!fixture.release("9.1.0").exists());
 }
 
 /// A release missing its marker, naming another version, or missing its
@@ -1092,7 +1158,7 @@ fn a_manual_drop_after_a_refusal_installs_without_a_download() {
         let tampered = fixture.package("9.1.0", "6.6.6");
         let size = good.len().max(tampered.len()) as u64;
         let mut padded = good.clone();
-        if spec.name != "codex" {
+        if matches!(spec.artifact, Artifact::Executable { .. }) {
             // A shell script tolerates trailing blank lines; pad both to the
             // pinned size so the drop is the size the pin names.
             padded.resize(size as usize, b'\n');

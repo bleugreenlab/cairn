@@ -37,6 +37,7 @@ use cairn_models::interface::session::{
     ProviderSpec, SessionControl, SessionError, SessionEvents, SessionHost, SessionInput,
     SessionProvider, SessionSpec, SessionStart,
 };
+use cairn_models::managed::agy::AGY;
 use cairn_models::managed::claude::CLAUDE;
 use cairn_models::managed::codex::CODEX;
 use cairn_models::managed::{ManagedTool, ManagedTools, RefusingSource};
@@ -985,6 +986,13 @@ impl ContractEnv {
                         Arc::new(RefusingSource),
                     )),
                     claude: self.managed.clone(),
+                    agy: Arc::new(ManagedTool::new(
+                        &AGY,
+                        self.dir.path().join("no-agy"),
+                        self.dir.path().join("bin"),
+                        Arc::new(RefusingSource),
+                        Arc::new(RefusingSource),
+                    )),
                 },
             ),
             broken: self

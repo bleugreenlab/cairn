@@ -2,13 +2,14 @@
 //! into `<cairn_home>/tools/<name>`, verifies, and resolves by absolute path.
 //! A CLI on the user's `PATH` is never consulted. One engine,
 //! [`ManagedTool`], serves every tool; a [`ToolSpec`] names only what
-//! differs ([`codex::CODEX`], [`claude::CLAUDE`]).
+//! differs ([`codex::CODEX`], [`claude::CLAUDE`], [`agy::AGY`]).
 //!
 //! Layout under a tool's root:
 //!
 //! - `<version>-<target>/`: one release. A [`spec::Artifact::TarGzTree`]
 //!   package is unpacked as its publisher lays it out; an
-//!   [`spec::Artifact::Executable`] is the binary plus [`RELEASE_MARKER`].
+//!   [`spec::Artifact::Executable`] or [`spec::Artifact::TarGzExecutable`] is
+//!   the binary plus [`RELEASE_MARKER`].
 //! - `current.json`: which release is active. It is replaced by a rename, so a
 //!   reader sees the old release or the new one, never neither.
 //! - `pin.json`: the last published pin that validated, and its ETag.
@@ -23,6 +24,7 @@
 //! not fetched again until the pin changes, onboarding asks again, a file
 //! appears at the manual-install path, or the process restarts.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod follow;
@@ -1304,6 +1306,14 @@ impl ManagedTool {
                 Artifact::Executable { file } => {
                     place_executable(archive, &staging, file(target), version, target, sha256)?
                 }
+                Artifact::TarGzExecutable { member, file } => {
+                    unpack_archive(archive, &staging)?;
+                    let unpacked = staging.join(member);
+                    if !std::fs::symlink_metadata(&unpacked).is_ok_and(|meta| meta.is_file()) {
+                        return Err(format!("the archive holds no executable named {member}"));
+                    }
+                    place_executable(&unpacked, &staging, file(target), version, target, sha256)?
+                }
             }
             if complete_release(self.spec, &staging, version, target).is_none() {
                 return Err(format!(
@@ -1384,6 +1394,10 @@ impl ManagedTool {
 pub struct ManagedTools {
     pub codex: Arc<ManagedTool>,
     pub claude: Arc<ManagedTool>,
+    /// Antigravity's CLI. Not a [`Cli`]: it is resolved only through
+    /// [`crate::interface::session::SessionHost::resolve_agy`], installed by
+    /// the first session that asks for it, and followed once installed.
+    pub agy: Arc<ManagedTool>,
 }
 
 impl ManagedTools {
@@ -1392,6 +1406,7 @@ impl ManagedTools {
         Self {
             codex: Arc::new(ManagedTool::for_host(&codex::CODEX)),
             claude: Arc::new(ManagedTool::for_host(&claude::CLAUDE)),
+            agy: Arc::new(ManagedTool::for_host(&agy::AGY)),
         }
     }
 
@@ -1411,6 +1426,7 @@ impl ManagedTools {
         for (_, tool) in self.all() {
             tool.shutdown();
         }
+        self.agy.shutdown();
     }
 }
 
@@ -1429,7 +1445,7 @@ fn drop_stamp(route: &ManualRoute) -> Option<SystemTime> {
 fn complete_release(spec: &ToolSpec, dir: &Path, version: &str, target: &str) -> Option<PathBuf> {
     let manifest = match spec.artifact {
         Artifact::TarGzTree { manifest } => manifest,
-        Artifact::Executable { .. } => RELEASE_MARKER,
+        Artifact::Executable { .. } | Artifact::TarGzExecutable { .. } => RELEASE_MARKER,
     };
     let manifest: PackageManifest =
         serde_json::from_slice(&std::fs::read(dir.join(manifest)).ok()?).ok()?;
@@ -1444,8 +1460,9 @@ fn complete_release(spec: &ToolSpec, dir: &Path, version: &str, target: &str) ->
     path.is_file().then_some(path)
 }
 
-/// Move the digest-checked executable into `staging` as `file`, make it
-/// executable, and write the [`RELEASE_MARKER`] naming it.
+/// Move the digest-checked executable (the download itself, or the member
+/// unpacked from it) into `staging` as `file`, make it executable, and write
+/// the [`RELEASE_MARKER`] naming it. `sha256` is the download's.
 fn place_executable(
     archive: &Path,
     staging: &Path,
