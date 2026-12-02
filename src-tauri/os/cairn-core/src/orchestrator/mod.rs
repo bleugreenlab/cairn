@@ -144,8 +144,8 @@ pub struct OrchestratorBuilder {
     browser_nav_events: broadcast::Sender<crate::browsers::BrowserNavEvent>,
     trigger_events: broadcast::Sender<TriggerEvent>,
     attention_changed: broadcast::Sender<AttentionEvent>,
-    session_allowed_tools: Arc<Mutex<HashSet<String>>>,
-    session_allowed_crossings: Arc<Mutex<HashSet<String>>>,
+    containment_grants:
+        Arc<crate::mcp::handlers::permission::containment_grants::ContainmentGrants>,
     credential_store: Option<CredentialStore>,
     subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     models_runtime: Option<models::ModelRuntime>,
@@ -257,8 +257,7 @@ impl OrchestratorBuilder {
         let browser_nav_events = broadcast::channel(64).0;
         let trigger_events = broadcast::channel(256).0;
         let attention_changed = broadcast::channel(64).0;
-        let session_allowed_tools = Arc::new(Mutex::new(HashSet::new()));
-        let session_allowed_crossings = Arc::new(Mutex::new(HashSet::new()));
+        let containment_grants = Arc::default();
         let credential_store = None;
         // Wrap the host's emitter once, here, so that every notification the
         // runtime produces — through `Notifier`, through `services.emitter`, from
@@ -368,8 +367,7 @@ impl OrchestratorBuilder {
             browser_nav_events,
             trigger_events,
             attention_changed,
-            session_allowed_tools,
-            session_allowed_crossings,
+            containment_grants,
             credential_store,
             subscriptions: Arc::new(cairn_models::subscription::Unsubscribed),
             models_runtime: None,
@@ -774,8 +772,7 @@ impl OrchestratorBuilder {
             fact_log: crate::routes::FactLogHandle::default(),
             trigger_events: self.trigger_events,
             attention_changed: self.attention_changed,
-            session_allowed_tools: self.session_allowed_tools,
-            session_allowed_crossings: self.session_allowed_crossings,
+            containment_grants: self.containment_grants,
             claude_feeds: cairn_models::claude::feeds::ClaudeCredentialFeeds::new(
                 credential_store.clone(),
             ),
@@ -1549,18 +1546,12 @@ pub struct Orchestrator {
     /// window emits once with the freshest content).
     pub attention_changed: broadcast::Sender<AttentionEvent>,
 
-    /// Tools auto-allowed via "Allow for Session" permission responses.
-    /// Checked in the Codex permission flow before prompting the user.
-    pub(crate) session_allowed_tools: Arc<Mutex<HashSet<String>>>,
-
-    /// Worktree-fence crossings auto-allowed via an `allow` + `scope: session`
-    /// permission answer. Keyed by the crossing's canonical descriptor (the
-    /// `descriptor` field of a [`crate::mcp::handlers::fence::Crossing`]).
-    /// Session-scoped tools cannot be reused here because a fenced verb's tool
-    /// name is always `read`/`write`/`run`; the descriptor (path or command)
-    /// is what distinguishes one crossing from another. Checked in
-    /// `raise_fence` before suspending.
-    pub session_allowed_crossings: Arc<Mutex<HashSet<String>>>,
+    /// Fence crossings and tools an `allow` + `scope: session` answer let one
+    /// agent session reuse, and the call a `once` answer is re-dispatching.
+    /// Each grant answers its own session or call only; see
+    /// [`crate::mcp::handlers::permission::containment_grants`].
+    pub containment_grants:
+        Arc<crate::mcp::handlers::permission::containment_grants::ContainmentGrants>,
 
     /// Multi-account identity store. None = anonymous/legacy mode.
     /// Populated from local identity store (desktop) or JWT claims (server).
@@ -4244,6 +4235,10 @@ impl Orchestrator {
                 // Likewise a child whose one restart resume did not take: some of
                 // those refusals leave no row to fire from.
                 crate::orchestrator::lifecycle::sweep_unresumed_children(&orch).await;
+                // A session's containment grants end with it, whichever writer
+                // closed it.
+                crate::mcp::handlers::permission::containment_grants::prune_ended_sessions(&orch)
+                    .await;
                 let orch = orch.clone();
                 // Off the async worker: the eviction lookup and kills block on
                 // DB round-trips, so keep the runtime responsive.

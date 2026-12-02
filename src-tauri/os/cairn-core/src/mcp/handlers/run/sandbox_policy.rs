@@ -256,12 +256,16 @@ pub(crate) async fn resolve_run_confinement(
         return RunConfinement::CredentialFloor;
     }
 
-    let granted: Vec<String> = orch
-        .session_allowed_crossings
-        .lock()
-        .ok()
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
+    // The run's own session's grants: another agent's are not this spawn's.
+    let granted: Vec<String> = match run_id {
+        Some(run_id) => {
+            crate::mcp::handlers::permission::containment_grants::session_for_run(orch, run_id)
+                .await
+                .map(|session_id| orch.containment_grants.session_crossings(&session_id))
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
 
     let deny_read = orch.sandbox_deny_read();
 

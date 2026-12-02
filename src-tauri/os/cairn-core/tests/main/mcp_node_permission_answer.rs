@@ -3,7 +3,7 @@ use crate::common;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::common::{orchestrator, resource_orchestrator_fixture};
+use crate::common::orchestrator;
 use cairn_core::internal::mcp::handlers::fence::{raise_fence, Crossing, FenceDecision};
 use cairn_core::internal::mcp::handlers::write::handle_write;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
@@ -336,11 +336,7 @@ async fn node_permission_patch_self_deny_is_refused() {
     .await;
     assert_pending_without_resolution(&db, "perm-row-1").await;
     assert!(
-        !orch
-            .session_allowed_crossings
-            .lock()
-            .unwrap()
-            .contains("/etc/hosts"),
+        orch.containment_grants.is_empty(),
         "deny must not record a grant"
     );
 }
@@ -355,10 +351,9 @@ async fn task_permission_patch_allow_resolves_the_tasks_request() {
     let db = Arc::new(db);
     insert_task_permission_fixture(&db).await;
     let orch = orchestrator(&temp, db.clone());
-    orch.session_allowed_crossings
-        .lock()
-        .unwrap()
-        .insert("/etc/hosts".to_string());
+    // The answering builder's own session holds the crossing it delegates.
+    orch.containment_grants
+        .grant_crossing("session-1", "/etc/hosts");
 
     handle_write(
         &orch,
@@ -392,10 +387,8 @@ async fn thread_task_permission_patch_resolves_the_tasks_request() {
         let db = Arc::new(db);
         insert_thread_task_permission_fixture(&db).await;
         let orch = orchestrator(&temp, db.clone());
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert("/etc/hosts".to_string());
+        orch.containment_grants
+            .grant_crossing("thread-session-1", "/etc/hosts");
 
         handle_write(
             &orch,
@@ -466,13 +459,17 @@ async fn case_colliding_project_keys_make_permission_identity_ambiguous() {
 
 #[tokio::test]
 async fn raise_fence_honors_policy_and_session_grant() {
-    let (_temp, db, orch) = resource_orchestrator_fixture().await;
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_permission_fixture(&db).await;
+    let orch = orchestrator(&temp, db.clone());
+    let filed = permission_request_count(&db).await;
 
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: "/wt".to_string(),
-        run_id: Some("run-x".to_string()),
+        run_id: Some("run-1".to_string()),
         tool: "read".to_string(),
         payload: json!({"path": "file:/outside"}),
         tool_use_id: Some("toolu-x".to_string()),
@@ -483,7 +480,7 @@ async fn raise_fence_honors_policy_and_session_grant() {
     assert!(matches!(
         raise_fence(
             &orch,
-            "run-x",
+            "run-1",
             Fence::Allow,
             &request,
             Crossing::read_denied(Path::new("/outside"))
@@ -494,7 +491,7 @@ async fn raise_fence_honors_policy_and_session_grant() {
     assert!(matches!(
         raise_fence(
             &orch,
-            "run-x",
+            "run-1",
             Fence::Deny,
             &request,
             Crossing::read_denied(Path::new("/outside"))
@@ -503,16 +500,16 @@ async fn raise_fence_honors_policy_and_session_grant() {
         FenceDecision::Deny(_)
     ));
 
-    // A session grant for the descriptor short-circuits Ask to Allow with no
-    // permission_requests row inserted (no suspend).
-    orch.session_allowed_crossings
-        .lock()
-        .unwrap()
-        .insert(Crossing::read_denied(Path::new("/outside")).descriptor);
+    // A grant the run's own session holds for the descriptor short-circuits
+    // Ask to Allow with no permission_requests row inserted (no suspend).
+    orch.containment_grants.grant_crossing(
+        "session-1",
+        &Crossing::read_denied(Path::new("/outside")).descriptor,
+    );
     assert!(matches!(
         raise_fence(
             &orch,
-            "run-x",
+            "run-1",
             Fence::Ask,
             &request,
             Crossing::read_denied(Path::new("/outside"))
@@ -522,7 +519,7 @@ async fn raise_fence_honors_policy_and_session_grant() {
     ));
     assert_eq!(
         permission_request_count(&db).await,
-        0,
+        filed,
         "a granted crossing must not insert a permission request"
     );
 }
@@ -884,10 +881,8 @@ async fn unrelated_thread_cannot_answer_even_with_forged_parent_payload_then_par
     let orch = orchestrator(&temp, db.clone());
     let target = "cairn://p/tpa/1/1/builder/task/write-scripts/permissions/perm-1";
     // Even an already-held crossing grant cannot make an unrelated agent an ancestor.
-    orch.session_allowed_crossings
-        .lock()
-        .unwrap()
-        .insert("/etc/hosts".to_string());
+    orch.containment_grants
+        .grant_crossing("other-session", "/etc/hosts");
     for decision in ["deny", "allow"] {
         handle_write(
             &orch,
@@ -972,10 +967,8 @@ async fn ancestor_cannot_allow_a_crossing_outside_its_effective_grants() {
     insert_task_permission_fixture(&db).await;
     let orch = orchestrator(&temp, db.clone());
     // A different descriptor is not authority for /etc/hosts.
-    orch.session_allowed_crossings
-        .lock()
-        .unwrap()
-        .insert("/etc/resolv.conf".to_string());
+    orch.containment_grants
+        .grant_crossing("session-1", "/etc/resolv.conf");
     handle_write(
         &orch,
         &change_request(permission_patch(
@@ -985,11 +978,14 @@ async fn ancestor_cannot_allow_a_crossing_outside_its_effective_grants() {
     )
     .await;
     assert_pending_without_resolution(&db, "perm-row-task").await;
-    assert!(!orch
-        .session_allowed_crossings
-        .lock()
-        .unwrap()
-        .contains("/etc/hosts"));
+    for session in ["session-1", "session-task"] {
+        assert!(
+            !orch
+                .containment_grants
+                .session_holds_crossing(session, "/etc/hosts"),
+            "{session}"
+        );
+    }
 }
 
 /// Issue→issue and issue→thread edges confer answering authority as they
@@ -1077,10 +1073,10 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
         let orch = orchestrator(&temp, db.clone());
         // Both former ancestors already hold the crossing grant. Their refusal
         // must therefore be about the active lineage, not missing effect grants.
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert("/etc/hosts".to_string());
+        for session in ["parent-session", "other-session"] {
+            orch.containment_grants
+                .grant_crossing(session, "/etc/hosts");
+        }
         // Positive controls: before the edge changes, the parent and
         // grandparent answer, so the refusals below are the move's doing.
         for (run_id, home, segment, row) in [
@@ -1298,11 +1294,13 @@ async fn seed_adopters(db: &LocalDb) {
     ").await;
 }
 
+/// Both adopters' sessions hold the crossing, so an adopter's refusal is about
+/// its lineage, never a missing effect grant.
 fn grant_hosts(orch: &cairn_core::internal::orchestrator::Orchestrator) {
-    orch.session_allowed_crossings
-        .lock()
-        .unwrap()
-        .insert("/etc/hosts".to_string());
+    for session in ["adopter-session", "other-session"] {
+        orch.containment_grants
+            .grant_crossing(session, "/etc/hosts");
+    }
 }
 
 async fn patch_parent(

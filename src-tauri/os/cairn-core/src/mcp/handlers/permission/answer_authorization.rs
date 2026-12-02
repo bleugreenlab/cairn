@@ -244,10 +244,15 @@ async fn owns_effect(
     match fence_policy_for_run(orch, run_id).await? {
         Fence::Allow => Ok(true),
         Fence::Deny => Ok(false),
-        Fence::Ask => Ok(detail.session_key().is_some_and(|key| {
-            orch.session_allowed_crossings
-                .lock()
-                .is_ok_and(|allowed| allowed.contains(key))
-        })),
+        // The answering run's own session's grant, not any session's.
+        Fence::Ask => Ok(match detail.session_key() {
+            Some(key) => super::containment_grants::session_for_run(orch, run_id)
+                .await
+                .is_some_and(|session_id| {
+                    orch.containment_grants
+                        .session_holds_crossing(&session_id, key)
+                }),
+            None => false,
+        }),
     }
 }

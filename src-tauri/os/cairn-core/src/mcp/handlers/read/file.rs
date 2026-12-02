@@ -1437,21 +1437,26 @@ pub(crate) async fn produce_file_segment_with(
         {
             use crate::mcp::handlers::fence;
             match fence::resolve_run_fence(orch, request).await {
-                fence::RunFenceResolution::Resolved(_, fence_mode)
-                    if fence_ask == super::FenceAsk::Decline
-                        && fence::decide_without_asking(
+                fence::RunFenceResolution::Resolved(run_id, fence_mode) => {
+                    if fence_ask == super::FenceAsk::Decline {
+                        let grantee = crate::mcp::handlers::permission::containment_grants::Grantee::for_call(
+                            orch, &run_id, request,
+                        )
+                        .await;
+                        if fence::decide_without_asking(
                             orch,
                             fence_mode,
                             &fence::Crossing::read_denied(&full),
+                            &grantee,
                         )
-                        .is_none() =>
-                {
-                    return Produced::Declined(format!(
-                        "reading {} would need a fence permission",
-                        full.display()
-                    ));
-                }
-                fence::RunFenceResolution::Resolved(run_id, fence_mode) => {
+                        .is_none()
+                        {
+                            return Produced::Declined(format!(
+                                "reading {} would need a fence permission",
+                                full.display()
+                            ));
+                        }
+                    }
                     match fence::raise_fence(
                         orch,
                         &run_id,

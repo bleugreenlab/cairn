@@ -9,6 +9,7 @@
 //! [`resolve_permission_request`].
 
 pub(crate) mod answer_authorization;
+pub mod containment_grants;
 
 use crate::agent_process::process::GoalPauseOwner;
 use crate::backends::{stdin, AgentPermissions};
@@ -1940,7 +1941,8 @@ struct CrossingDetail {
     /// The verb to re-dispatch: "read" | "write" | "run" (legacy "change"
     /// still accepted for crossings suspended before the verb rename).
     verb: String,
-    /// Canonical key inserted into `session_allowed_crossings` for a session grant.
+    /// Canonical key a session grant is recorded under in the requesting run's
+    /// session ([`containment_grants::ContainmentGrants`]).
     descriptor: String,
     /// Human-readable crossing summary (used in the deny message).
     summary: String,
@@ -2712,26 +2714,29 @@ async fn resolve_permission_request_impl(
 
     // Containment session bookkeeping (only on allow + session). Authority
     // requests are excluded on purpose: their reuse is the journaled grant, not
-    // an in-process path or tool-name set.
+    // a containment grant. The grant is held for the requesting run's session
+    // and answers no other.
     if authority.is_none()
         && matches!(decision, PermissionDecision::Allow)
         && matches!(scope, PermissionScope::Session)
     {
-        match crossing.as_ref() {
-            Some(detail) => {
-                if let (Some(key), Ok(mut allowed)) =
-                    (detail.session_key(), orch.session_allowed_crossings.lock())
-                {
-                    allowed.insert(key.to_string());
-                }
-            }
-            None => {
-                if let Some(tool_name) = permission_request_granted_tool_name(&record) {
-                    if let Ok(mut allowed) = orch.session_allowed_tools.lock() {
-                        allowed.insert(tool_name);
+        match resume.session_id.as_deref() {
+            Some(session_id) => match crossing.as_ref() {
+                Some(detail) => {
+                    if let Some(key) = detail.session_key() {
+                        orch.containment_grants.grant_crossing(session_id, key);
                     }
                 }
-            }
+                None => {
+                    if let Some(tool_name) = permission_request_granted_tool_name(&record) {
+                        orch.containment_grants.grant_tool(session_id, &tool_name);
+                    }
+                }
+            },
+            None => log::warn!(
+                "permission {request_id}: allowed for the session, but run {} has no session to hold the grant, so it answers this request only",
+                resume.run_id
+            ),
         }
     }
 
@@ -3139,24 +3144,19 @@ async fn resume_suspended_permission(
         Some(detail) => match decision {
             PermissionDecision::Deny => (denial_text(&detail.summary, response_json), true),
             PermissionDecision::Allow => {
-                // A `once` grant is not persisted; insert the descriptor
-                // transiently so the re-dispatched verb passes the fence exactly
-                // for this re-execution, then remove it. A `session` grant is
-                // already persisted by the caller.
-                let transient = matches!(scope, PermissionScope::Once)
-                    .then(|| detail.session_key())
-                    .flatten();
-                if let (Some(key), Ok(mut allowed)) =
-                    (transient, orch.session_allowed_crossings.lock())
-                {
-                    allowed.insert(key.to_string());
-                }
+                // A `once` grant answers the stored call alone, and only while
+                // it is re-dispatched. A `session` grant was already recorded
+                // for this run's session by the caller.
+                let approved_call = matches!(scope, PermissionScope::Once)
+                    .then(|| {
+                        detail
+                            .session_key()
+                            .zip(containment_grants::CallId::of(&detail.request))
+                    })
+                    .flatten()
+                    .map(|(key, call)| orch.containment_grants.admit_once(call, key));
                 let result = re_dispatch_verb(orch, detail).await;
-                if let (Some(key), Ok(mut allowed)) =
-                    (transient, orch.session_allowed_crossings.lock())
-                {
-                    allowed.remove(key);
-                }
+                drop(approved_call);
                 // If the re-dispatched verb tripped ANOTHER ungranted crossing
                 // it durably re-suspended the run on a fresh pending request.
                 // That request's own answer drives the next resume — do not
@@ -3939,6 +3939,26 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn seed_allow_all_permission(orch: &Orchestrator) {
+        seed_permission_lineage(orch).await;
+        orch.db
+            .local
+            .execute_script(
+                "
+                INSERT INTO permission_requests(
+                    id, run_id, tool_use_id, tool_name, tool_input, status, created_at, job_id, uri_segment
+                ) VALUES (
+                    'perm-request-1','run-1','tool-1','mcp__cairn__read','{}','pending',1,'job-1','perm-1'
+                );
+                "
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The issue, execution, parent and child jobs and runs that
+    /// [`seed_allow_all_permission`] files its prompt under, with no prompt filed.
+    pub(crate) async fn seed_permission_lineage(orch: &Orchestrator) {
         let snapshot = serde_json::json!({
             "recipe": {
                 "id": "recipe-1",
@@ -4012,11 +4032,6 @@ pub(crate) mod tests {
                 );
                 INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
                  VALUES ('run-1','issue-1','project-1','job-1','running',1,1);
-                INSERT INTO permission_requests(
-                    id, run_id, tool_use_id, tool_name, tool_input, status, created_at, job_id, uri_segment
-                ) VALUES (
-                    'perm-request-1','run-1','tool-1','mcp__cairn__read','{{}}','pending',1,'job-1','perm-1'
-                );
                 "
             ))
             .await
@@ -4125,6 +4140,7 @@ pub(crate) mod tests {
     async fn persisted_resource_permission_claim_is_executed_once_by_direct_retry() {
         let orch = test_orchestrator().await;
         seed_allow_all_permission(&orch).await;
+        seed_two_sessions(&orch).await;
         let crossing = || {
             super::super::fence::Crossing::shell_path(
                 std::path::Path::new("/tmp/outside.txt"),
@@ -4184,10 +4200,8 @@ pub(crate) mod tests {
         );
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
         assert!(
-            orch.session_allowed_crossings
-                .lock()
-                .unwrap()
-                .contains(&session_key),
+            orch.containment_grants
+                .session_holds_crossing("session-a", &session_key),
             "a retry that executes a persisted session winner must install its session grant"
         );
         assert_eq!(
@@ -4389,7 +4403,7 @@ pub(crate) mod tests {
                 "a refused escape records nothing and stays answerable"
             );
             assert!(
-                orch.session_allowed_crossings.lock().unwrap().is_empty(),
+                orch.containment_grants.is_empty(),
                 "a refused escape must not leave a session grant behind"
             );
         }
@@ -4548,12 +4562,10 @@ pub(crate) mod tests {
         .await
         .expect_err("ancestry alone must not create an effective path grant");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
-        assert!(orch.session_allowed_crossings.lock().unwrap().is_empty());
+        assert!(orch.containment_grants.is_empty());
 
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert("unrelated-crossing".to_string());
+        orch.containment_grants
+            .grant_crossing("session-parent", "unrelated-crossing");
         resolve_permission_request(
             &orch,
             "perm-request-1",
@@ -4563,10 +4575,8 @@ pub(crate) mod tests {
         .expect_err("a different session crossing does not confer this effect");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("pending"));
 
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert(detail.session_key().unwrap().to_string());
+        orch.containment_grants
+            .grant_crossing("session-parent", detail.session_key().unwrap());
         resolve_permission_request(
             &orch,
             "perm-request-1",
@@ -4575,6 +4585,166 @@ pub(crate) mod tests {
         .await
         .expect("an ancestor may delegate its existing exact crossing grant");
         assert_eq!(perm_status(&orch).await.as_deref(), Some("allowed"));
+    }
+
+    /// Put the fixture's requesting run in a session of its own (`session-a`),
+    /// beside the parent's run in `session-parent`, so two agents' sessions
+    /// share one orchestrator.
+    pub(crate) async fn seed_two_sessions(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute_script(
+                "
+                INSERT INTO sessions(id, job_id, backend, status, created_at, updated_at)
+                 VALUES ('session-a','job-1','claude','active',1,1);
+                UPDATE runs SET session_id = 'session-a' WHERE id = 'run-1';
+                "
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Whether `run_id` gets `crossing` from the fence without anyone being
+    /// asked. A crossing nothing grants files a prompt and waits on it, which
+    /// the bound cuts short.
+    async fn fence_answers_without_asking(
+        orch: &Orchestrator,
+        run_id: &str,
+        tool_use_id: &str,
+        crossing: super::super::fence::Crossing,
+    ) -> bool {
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/wt".to_string(),
+            run_id: Some(run_id.to_string()),
+            tool: "write".to_string(),
+            tool_use_id: Some(tool_use_id.to_string()),
+            payload: serde_json::json!({}),
+            origin: None,
+        };
+        matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                super::super::fence::raise_fence(orch, run_id, Fence::Ask, &request, crossing),
+            )
+            .await,
+            Ok(super::super::fence::FenceDecision::Allow)
+        )
+    }
+
+    /// An operator's "allow for this session" answers the session it was given
+    /// to. Another agent's session raising the same crossing is still asked.
+    #[tokio::test]
+    async fn a_session_crossing_grant_answers_only_its_own_session() {
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        seed_two_sessions(&orch).await;
+        let crossing =
+            || super::super::fence::Crossing::write_outside(std::path::Path::new("/outside/a"));
+        store_crossing(&orch, crossing()).await;
+
+        resolve_permission_request(
+            &orch,
+            "perm-request-1",
+            PermissionAnswer::from_operator(PermissionDecision::Allow, desktop_approval())
+                .with_containment_scope(PermissionScope::Session),
+        )
+        .await
+        .expect("the operator allows the crossing for session A");
+
+        assert!(
+            fence_answers_without_asking(&orch, "run-1", "tool-2", crossing()).await,
+            "session A reuses its own grant"
+        );
+        assert!(
+            !fence_answers_without_asking(&orch, "run-parent", "tool-3", crossing()).await,
+            "session B must not be answered by session A's grant"
+        );
+    }
+
+    /// A `once` approval answers the one call it was given for, while that call
+    /// is re-dispatched: not another call of the same session, not another
+    /// session's call, and nothing once it is released.
+    #[tokio::test]
+    async fn a_once_crossing_grant_answers_only_its_call_while_held() {
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        seed_two_sessions(&orch).await;
+        let crossing =
+            || super::super::fence::Crossing::write_outside(std::path::Path::new("/outside/a"));
+        let approved = McpCallbackRequest {
+            run_id: Some("run-1".to_string()),
+            tool_use_id: Some("tool-1".to_string()),
+            ..Default::default()
+        };
+
+        let held = orch.containment_grants.admit_once(
+            super::containment_grants::CallId::of(&approved).unwrap(),
+            &crossing().descriptor,
+        );
+        assert!(
+            fence_answers_without_asking(&orch, "run-1", "tool-1", crossing()).await,
+            "the approved call is answered"
+        );
+        assert!(
+            !fence_answers_without_asking(&orch, "run-1", "tool-2", crossing()).await,
+            "another call of the same session is asked"
+        );
+        assert!(
+            !fence_answers_without_asking(&orch, "run-parent", "tool-1", crossing()).await,
+            "another session's call is asked, even under the same tool use id"
+        );
+
+        drop(held);
+        assert!(
+            !fence_answers_without_asking(&orch, "run-1", "tool-1", crossing()).await,
+            "a released approval answers nothing"
+        );
+        assert!(orch.containment_grants.is_empty());
+    }
+
+    /// A session's grants end with it, and the sweep that ends them leaves an
+    /// open session's alone.
+    #[tokio::test]
+    async fn a_sessions_grants_are_gone_after_it_ends() {
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        seed_two_sessions(&orch).await;
+        let crossing =
+            || super::super::fence::Crossing::write_outside(std::path::Path::new("/outside/a"));
+        let grants = &orch.containment_grants;
+        grants.grant_crossing("session-a", &crossing().descriptor);
+        grants.grant_tool("session-a", "mcp__deploy__ship");
+        grants.grant_crossing("session-parent", "/outside/b");
+
+        super::containment_grants::prune_ended_sessions(&orch).await;
+        assert!(
+            fence_answers_without_asking(&orch, "run-1", "tool-2", crossing()).await,
+            "an open session keeps its grants"
+        );
+
+        orch.db
+            .local
+            .execute(
+                "UPDATE sessions SET status = 'closed' WHERE id = 'session-a'",
+                (),
+            )
+            .await
+            .unwrap();
+        super::containment_grants::prune_ended_sessions(&orch).await;
+
+        assert!(!grants.session_holds_crossing("session-a", &crossing().descriptor));
+        assert!(!grants.session_holds_tool("session-a", "mcp__deploy__ship"));
+        assert!(
+            !fence_answers_without_asking(&orch, "run-1", "tool-3", crossing()).await,
+            "an ended session's grant answers nothing"
+        );
+        assert!(
+            grants.session_holds_crossing("session-parent", "/outside/b"),
+            "another session's grants outlive it"
+        );
     }
 
     #[tokio::test]
@@ -4639,14 +4809,7 @@ pub(crate) mod tests {
                     Some("pending"),
                     "{case}"
                 );
-                assert!(
-                    orch.session_allowed_tools.lock().unwrap().is_empty(),
-                    "{case}"
-                );
-                assert!(
-                    orch.session_allowed_crossings.lock().unwrap().is_empty(),
-                    "{case}"
-                );
+                assert!(orch.containment_grants.is_empty(), "{case}");
                 assert!(
                     crate::channels::ledger::resolution_for_action(
                         &orch.db.local,
@@ -4677,10 +4840,8 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
-            orch.session_allowed_tools
-                .lock()
-                .unwrap()
-                .insert("mcp__cairn__read".to_string());
+            orch.containment_grants
+                .grant_tool("session-parent", "mcp__cairn__read");
 
             let refusal = resolve_permission_request(
                 &orch,
@@ -4754,7 +4915,7 @@ pub(crate) mod tests {
                     "{case}"
                 );
                 assert!(
-                    orch.session_allowed_crossings.lock().unwrap().is_empty(),
+                    orch.containment_grants.is_empty(),
                     "{case}: a refused answer leaves no grant"
                 );
 
@@ -4822,7 +4983,7 @@ pub(crate) mod tests {
                 "{case}"
             );
             assert!(
-                orch.session_allowed_crossings.lock().unwrap().is_empty(),
+                orch.containment_grants.is_empty(),
                 "{case}: a refused answer leaves no grant"
             );
 

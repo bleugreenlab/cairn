@@ -62,7 +62,19 @@ fn codex_mcp_elicitation_preflight_response(
         return Ok(None);
     };
 
-    if codex_mcp_tool_is_allowed(orch, &tool_name) {
+    let session_id = run_backend_db(CODEX_BACKEND_NAME, {
+        let db = run_db.clone();
+        let run_id = run_id.to_string();
+        async move {
+            Ok::<_, String>(
+                crate::mcp::handlers::permission::containment_grants::session_on(&db, &run_id)
+                    .await,
+            )
+        }
+    })
+    .ok()
+    .flatten();
+    if codex_mcp_tool_is_allowed(orch, session_id.as_deref(), &tool_name) {
         log::info!(
             "Auto-accepting Codex MCP elicitation for already-allowed tool {}",
             tool_name
@@ -77,13 +89,17 @@ fn codex_mcp_elicitation_preflight_response(
 }
 
 /// Every agent holds exactly the three Cairn verbs; a tool the operator
-/// allowed for the session ("Allow for Session") is approved too.
-fn codex_mcp_tool_is_allowed(orch: &Orchestrator, tool_name: &str) -> bool {
+/// allowed for this run's session ("Allow for Session") is approved too.
+fn codex_mcp_tool_is_allowed(
+    orch: &Orchestrator,
+    session_id: Option<&str>,
+    tool_name: &str,
+) -> bool {
     CORE_VERBS.contains(&tool_name)
-        || orch
-            .session_allowed_tools
-            .lock()
-            .is_ok_and(|allowed| allowed.contains(tool_name))
+        || session_id.is_some_and(|session_id| {
+            orch.containment_grants
+                .session_holds_tool(session_id, tool_name)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,5 +378,59 @@ fn request_codex_permission(
                 return Err("Permission response channel closed".to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::handlers::permission::containment_grants::session_for_run;
+    use crate::mcp::handlers::permission::tests::{
+        desktop_approval, seed_allow_all_permission, seed_two_sessions, test_orchestrator,
+    };
+    use crate::mcp::handlers::permission::{
+        resolve_permission_request, PermissionAnswer, PermissionDecision, PermissionScope,
+    };
+
+    /// A tool the operator allowed for one session is auto-accepted for that
+    /// session's runs only.
+    #[tokio::test]
+    async fn a_tool_allowed_for_one_session_is_not_allowed_for_another() {
+        let orch = test_orchestrator().await;
+        seed_allow_all_permission(&orch).await;
+        seed_two_sessions(&orch).await;
+        let tool = "mcp__deploy__ship";
+        orch.db
+            .local
+            .execute(
+                "UPDATE permission_requests SET tool_name = ?1 WHERE id = 'perm-request-1'",
+                (tool.to_string(),),
+            )
+            .await
+            .unwrap();
+
+        resolve_permission_request(
+            &orch,
+            "perm-request-1",
+            PermissionAnswer::from_operator(PermissionDecision::Allow, desktop_approval())
+                .with_containment_scope(PermissionScope::Session),
+        )
+        .await
+        .expect("the operator allows the tool for session A");
+
+        let session_a = session_for_run(&orch, "run-1").await;
+        let session_b = session_for_run(&orch, "run-parent").await;
+        assert!(
+            codex_mcp_tool_is_allowed(&orch, session_a.as_deref(), tool),
+            "session A reuses its own grant"
+        );
+        assert!(
+            !codex_mcp_tool_is_allowed(&orch, session_b.as_deref(), tool),
+            "session B must not be answered by session A's grant"
+        );
+        assert!(
+            !codex_mcp_tool_is_allowed(&orch, None, tool),
+            "a run with no session holds nothing"
+        );
     }
 }

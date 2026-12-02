@@ -263,7 +263,7 @@ async fn a_relayed_read_of_a_key_only_the_executor_denies_cannot_be_self_approve
     .await
     .expect_err("an agent may not give itself a read of the denylist");
     assert_eq!(permission(&orch).await.1, "pending");
-    assert!(orch.session_allowed_crossings.lock().unwrap().is_empty());
+    assert!(orch.containment_grants.is_empty());
     task.abort();
 }
 
@@ -870,7 +870,7 @@ async fn an_answer_racing_withdrawal_is_caught_at_the_record_and_grants_nothing(
     outcome.expect("a late answer is told, not refused");
 
     assert!(
-        orch.session_allowed_crossings.lock().unwrap().is_empty(),
+        orch.containment_grants.is_empty(),
         "a session allow that lost to withdrawal must not grant reuse"
     );
     let surface = orch

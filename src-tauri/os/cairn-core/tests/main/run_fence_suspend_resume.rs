@@ -669,10 +669,9 @@ async fn answer_late(
             .await
             .unwrap()
             .unwrap();
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert(format!("/host/secret-{tool_use_id}"));
+        // The answering parent's own session holds the crossing it delegates.
+        orch.containment_grants
+            .grant_crossing("session-parent", &format!("/host/secret-{tool_use_id}"));
     }
     resolve_permission_request(
         orch,

@@ -33,6 +33,7 @@ use crate::models::Fence;
 use crate::orchestrator::Orchestrator;
 use crate::services::sandbox::{NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN};
 
+use super::permission::containment_grants::Grantee;
 use super::permission::{await_permission_decision, fence_policy_for_run, Handoff, PermissionWait};
 
 mod command_refusal;
@@ -533,7 +534,12 @@ pub(crate) async fn raise_fence_with_handoff(
     crossing: Crossing,
     handoff: Handoff,
 ) -> FenceDecision {
-    if let Some(decision) = decide_without_asking(orch, fence, &crossing) {
+    // Only an `ask` fence consults grants, so only it pays for the session read.
+    let grantee = match fence {
+        Fence::Ask => Grantee::for_call(orch, run_id, request).await,
+        Fence::Allow | Fence::Deny => Grantee::default(),
+    };
+    if let Some(decision) = decide_without_asking(orch, fence, &crossing, &grantee) {
         return decision;
     }
 
@@ -585,13 +591,15 @@ pub(crate) async fn raise_fence_with_handoff(
 }
 
 /// The decision a crossing gets without asking anyone: refused, allowed by the
-/// fence policy, or allowed by a session grant. `None` means only a prompt can
-/// answer it, and nothing has been recorded yet, so a caller that must never
-/// ask (a `run` item served as a read) can decline the crossing here instead.
+/// fence policy, or allowed by a grant `grantee` holds. `None` means only a
+/// prompt can answer it, and nothing has been recorded yet, so a caller that
+/// must never ask (a `run` item served as a read) can decline the crossing here
+/// instead.
 pub(crate) fn decide_without_asking(
     orch: &Orchestrator,
     fence: Fence,
     crossing: &Crossing,
+    grantee: &Grantee,
 ) -> Option<FenceDecision> {
     // A crossing that names a protected host path is refused outright, ahead of
     // the fence policy and ahead of the session-grant short circuit.
@@ -650,15 +658,13 @@ pub(crate) fn decide_without_asking(
                     None => reason.clone(),
                 }));
             }
-            // A grant answers only its own descriptor. A read is not answered
-            // by a write grant on its path: an agent may give itself the write,
-            // and a read of the sensitive denylist is an operator's to allow.
-            if let Ok(allowed) = orch.session_allowed_crossings.lock() {
-                if allowed.contains(&crossing.descriptor) {
-                    return Some(FenceDecision::Allow);
-                }
-            }
-            None
+            // A grant answers only its own descriptor, for its own session or
+            // the one call a `once` approval named. A read is not answered by a
+            // write grant on its path: an agent may give itself the write, and
+            // a read of the sensitive denylist is an operator's to allow.
+            orch.containment_grants
+                .answers_crossing(grantee, &crossing.descriptor)
+                .then_some(FenceDecision::Allow)
         }
     }
 }
@@ -797,10 +803,9 @@ mod tests {
     #[tokio::test]
     async fn a_denied_item_with_no_bounded_rerun_is_refused_and_asks_nobody() {
         let orch = super::super::permission::tests::test_orchestrator().await;
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert("/outside/a".to_string());
+        run_1_in_session_a(&orch).await;
+        orch.containment_grants
+            .grant_crossing("session-a", "/outside/a");
         let refused = CrossingRerun::Refused {
             reason: "no bounded grant here".to_string(),
         };
@@ -851,16 +856,17 @@ mod tests {
         assert_eq!(descriptor_grant("git status --short"), None);
 
         let orch = super::super::permission::tests::test_orchestrator().await;
+        let grantee = Grantee::session(Some("session-a".to_string()));
         let answered = |crossing: Crossing| {
             matches!(
-                decide_without_asking(&orch, Fence::Ask, &crossing),
+                decide_without_asking(&orch, Fence::Ask, &crossing, &grantee),
                 Some(FenceDecision::Allow)
             )
         };
         let grant = |descriptor: String| {
-            let mut allowed = orch.session_allowed_crossings.lock().unwrap();
-            allowed.clear();
-            allowed.insert(descriptor);
+            orch.containment_grants.end_session("session-a");
+            orch.containment_grants
+                .grant_crossing("session-a", &descriptor);
         };
 
         grant(read().descriptor);
@@ -881,6 +887,13 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    /// `run-1` in `session-a` with no prompt filed, so a grant given to that
+    /// session reaches the fence for `run-1`.
+    async fn run_1_in_session_a(orch: &Orchestrator) {
+        super::super::permission::tests::seed_permission_lineage(orch).await;
+        super::super::permission::tests::seed_two_sessions(orch).await;
     }
 
     fn run_request() -> McpCallbackRequest {
@@ -1043,10 +1056,9 @@ mod tests {
 
         let orch = super::super::permission::tests::test_orchestrator().await;
         // A grant cannot open the root either: the refusal precedes the check.
-        orch.session_allowed_crossings
-            .lock()
-            .unwrap()
-            .insert(sibling.display().to_string());
+        run_1_in_session_a(&orch).await;
+        orch.containment_grants
+            .grant_crossing("session-a", &sibling.display().to_string());
         for (surface, crossing, expected) in &crossings {
             for fence in [Fence::Ask, Fence::Deny] {
                 match raise_fence(&orch, "run-1", fence, &run_request(), crossing()).await {
