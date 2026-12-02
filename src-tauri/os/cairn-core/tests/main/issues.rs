@@ -78,7 +78,9 @@ async fn create_list_and_get_issues_use_project_numbering() {
 
     crud::get(&db, &first.id).await.unwrap().unwrap();
 
-    crud::list(&db, &project_id).await.unwrap();
+    crud::list_page(&db, &project_id, &crud::IssueListQuery::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

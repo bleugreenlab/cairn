@@ -1094,6 +1094,8 @@ mod tests {
             migrated_from_number: None,
             created_at: 1,
             updated_at: 1,
+            last_child_activity_at: None,
+            active_child_count: 0,
         };
         use crate::models::ThreadStatus::{Active, Closed};
         let options = chartered_options(

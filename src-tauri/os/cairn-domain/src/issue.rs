@@ -190,6 +190,11 @@ impl std::str::FromStr for IssueAttention {
 }
 
 impl IssueStatus {
+    /// Finished issues are archived from the working set, unlike failed or complete.
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Merged | Self::Closed)
+    }
+
     /// A terminal status is a stable end-state: no further automated progress
     /// will happen without an external action. `watch` returns on these so an
     /// external driver stops waiting instead of long-polling forever on a done

@@ -95,6 +95,8 @@ mod tests {
             migrated_from_number: None,
             created_at: 1000,
             updated_at: 2000,
+            last_child_activity_at: None,
+            active_child_count: 0,
         }
     }
 

@@ -8,7 +8,12 @@ use cairn_db::turso::params;
 use cairn_uri::thread_name::validate_thread_name;
 
 const COLUMNS: &str = "id, project_id, name, jurisdiction, status, attention,
-    definition, migrated_from_number, created_at, updated_at";
+    definition, migrated_from_number, created_at, updated_at,
+    (SELECT MAX(i.updated_at) FROM issues i
+     WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL),
+    (SELECT COUNT(*) FROM issues i
+     WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL
+       AND i.status IN ('active', 'waiting'))";
 
 fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
     Ok(Thread {
@@ -22,6 +27,8 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
         migrated_from_number: row.opt_i64(7)?,
         created_at: row.i64(8)?,
         updated_at: row.i64(9)?,
+        last_child_activity_at: row.opt_i64(10)?,
+        active_child_count: row.i64(11)?,
     })
 }
 
@@ -554,6 +561,30 @@ mod tests {
         ))
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_aggregates_include_finished_children_and_exclude_dismissed_children() {
+        let db = db("thread-child-aggregates.db").await;
+        seed_project(&db, "project-a").await;
+        let thread = create(&db, input("project-a", "topic")).await.unwrap();
+        db.execute_script(format!(
+            "INSERT INTO issues(id, project_id, number, title, parent_thread_id, status, dismissed_at, closed_at, created_at, updated_at)
+             VALUES ('finished', 'project-a', 1, 'Old finished child', '{0}', 'closed', NULL, 200, 1, 200),
+                    ('active', 'project-a', 2, 'Active child', '{0}', 'active', NULL, NULL, 1, 20),
+                    ('waiting', 'project-a', 3, 'Waiting child', '{0}', 'waiting', NULL, NULL, 1, 30),
+                    ('dismissed', 'project-a', 4, 'Dismissed child', '{0}', 'active', 40, NULL, 1, 300);",
+            thread.id
+        )).await.unwrap();
+        let rows = list(&db, "project-a").await.unwrap();
+        assert_eq!(rows[0].last_child_activity_at, Some(200));
+        assert_eq!(rows[0].active_child_count, 2);
+        let detail = get(&db, &thread.id).await.unwrap().unwrap();
+        assert_eq!(
+            detail.last_child_activity_at,
+            rows[0].last_child_activity_at
+        );
+        assert_eq!(detail.active_child_count, rows[0].active_child_count);
     }
 
     fn input(project_id: &str, name: &str) -> CreateThread {

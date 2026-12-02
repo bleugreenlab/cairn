@@ -2567,24 +2567,22 @@ mod tests {
         }
     }
 
-    /// The same three sidebar projections priced against a real database.
+    /// Before/after issue wire encoding and SQL plans against an admitted clone.
     ///
     /// Never point `CAIRN_MEASURE_DB` at a live file or an unmonitored clone.
-    /// Production clones require the wrapper in docs/database.md "Taking a
-    /// census". This probe is not yet admitted: add a reviewed exact-test route
-    /// to `validateConsumer` in scripts/db-census-window.ts that supplies this
-    /// environment variable, and prebuild the test binary before capture.
-    /// Until then the command below is only for synthetic data or an explicitly
-    /// approved operator-run app-quit copy:
+    /// Production clones require the reviewed issue-projection route of
+    /// scripts/db-census-window.ts, documented in docs/database.md. Prebuild the
+    /// exact test binary before capture; the wrapper supplies CAIRN_MEASURE_DB.
+    /// A direct invocation is only for synthetic data or an explicitly approved
+    /// operator-run app-quit copy:
     ///
     /// ```text
     /// CAIRN_MEASURE_DB=$TMPDIR/clone/cairn.db \
     ///   cargo test -p cairn-core --features test-utils --lib projection_cost_on_a_database_clone -- --ignored --nocapture
     /// ```
     ///
-    /// It splits `list_issues` into the parts that run per call (the issue
-    /// SELECT, labels, the gate census) and prices the serialized payload, which
-    /// is what decides whether a snapshot should hold rows or encoded JSON.
+    /// Prices the previous full-list wire shape and the head, older-200 and
+    /// ids-100 pages with resolved authors, plus SQL timings and query plans.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "measurement against an external database; set CAIRN_MEASURE_DB"]
     async fn projection_cost_on_a_database_clone() {
@@ -2602,94 +2600,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let average = |started: std::time::Instant, n: u32| started.elapsed() / n;
         for (project_id, key, issue_count) in projects {
             if issue_count == 0 {
                 continue;
             }
-            // One untimed pass so every figure below is a warm-page-cache read.
-            let issues = crate::issues::crud::list(&db, &project_id).await.unwrap();
-            let ids: Vec<String> = issues.iter().map(|issue| issue.id.clone()).collect();
-
-            let started = std::time::Instant::now();
-            for _ in 0..3 {
-                crate::issues::crud::list(&db, &project_id).await.unwrap();
-            }
-            let whole = average(started, 3);
-
-            let started = std::time::Instant::now();
-            for _ in 0..3 {
-                let project = project_id.clone();
-                db.query_all(
-                    "SELECT * FROM issues WHERE project_id = ?1 ORDER BY number DESC",
-                    params![project.as_str()],
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            }
-            let select = average(started, 3);
-
-            let started = std::time::Instant::now();
-            for _ in 0..3 {
-                let ids = ids.clone();
-                db.read(|conn| {
-                    let ids = ids.clone();
-                    Box::pin(async move {
-                        crate::labels::attach::list_labels_for_issues(conn, &ids).await
-                    })
-                })
-                .await
-                .unwrap();
-            }
-            let labels = average(started, 3);
-
-            let started = std::time::Instant::now();
-            for _ in 0..3 {
-                let ids = ids.clone();
-                db.read(|conn| {
-                    let ids = ids.clone();
-                    Box::pin(async move {
-                        crate::execution::gates::census::gated_executions_for_issues_conn(
-                            conn, &ids,
-                        )
-                        .await
-                    })
-                })
-                .await
-                .unwrap();
-            }
-            let gates = average(started, 3);
-
-            let mut displayed = issues.clone();
-            let started = std::time::Instant::now();
-            crate::identity::display::resolve_author_displays(&db, &mut displayed).await;
-            let authors = started.elapsed();
-
-            let started = std::time::Instant::now();
-            let encoded = serde_json::to_vec(&displayed).unwrap();
-            let encode = started.elapsed();
-            let description_bytes: usize = issues.iter().map(|issue| issue.description.len()).sum();
-
-            let started = std::time::Instant::now();
-            let thread = super::thread_status_indicators(&db, &db, &project_id)
-                .await
-                .unwrap();
-            let thread_census = started.elapsed();
-            let started = std::time::Instant::now();
-            let issue_rollup = issue_status_indicators(&db, &project_id).await.unwrap();
-            let issue_census = started.elapsed();
-
-            println!(
-                "[{key} {project_id}] {issue_count} issues: list_issues {whole:?} \
-                 (select {select:?}, labels {labels:?}, gates {gates:?}), authors {authors:?}, \
-                 encode {encode:?}, payload {} bytes ({description_bytes} in descriptions); \
-                 thread census {thread_census:?} ({} threads), issue census {issue_census:?} \
-                 ({} rows)",
-                encoded.len(),
-                thread.len(),
-                issue_rollup.len(),
-            );
+            println!("project={key} id={project_id} issues={issue_count}");
+            crate::issues::crud::measure_list_pages(&db, &project_id).await;
         }
     }
 }

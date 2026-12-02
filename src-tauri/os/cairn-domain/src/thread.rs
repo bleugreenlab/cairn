@@ -68,6 +68,11 @@ pub struct Thread {
     pub migrated_from_number: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Newest non-dismissed child update, independent of issue-list windows.
+    #[serde(default)]
+    pub last_child_activity_at: Option<i64>,
+    #[serde(default)]
+    pub active_child_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

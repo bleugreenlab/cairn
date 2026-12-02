@@ -282,26 +282,6 @@ async fn hydrate_issue_relations_with_observer(
     Ok(())
 }
 
-/// [`hydrate_issue_relations`] for every issue of one project: the labels and
-/// the census rows (the project's stored gate standings) are each one
-/// project-scoped statement whatever the project's size, rather than a probe
-/// over its issue ids.
-async fn hydrate_project_issues(
-    conn: &crate::storage::TrackedConnection,
-    project_id: &str,
-    issues: &mut [Issue],
-) -> DbResult<()> {
-    if issues.is_empty() {
-        return Ok(());
-    }
-    let labels = attach::list_labels_for_project_issues(conn, project_id).await?;
-    let gated =
-        crate::execution::gates::census::gated_executions_for_project_conn(conn, project_id)
-            .await?;
-    attach_relations(issues, labels, gated);
-    Ok(())
-}
-
 fn attach_relations(
     issues: &mut [Issue],
     mut labels: std::collections::HashMap<String, Vec<Label>>,
@@ -650,34 +630,151 @@ pub async fn get_by_number(
     .map_err(CairnError::from)
 }
 
-/// Every issue of one project, newest first, without descriptions (each reads
-/// as empty; an issue's own read carries it). Three statements plus one per
-/// [`cairn_db::sql::IN_LIST_CHUNK`] gated executions: the issue rows, their
-/// labels, and the project's stored gate standings with those executions'
-/// gates. Nothing is derived here, so there is nothing to cache in front of it.
-pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Issue>, CairnError> {
+/// Finished issues leave the unbounded working set; failed and complete do not.
+const FINISHED_STATUSES: &str = "('merged', 'closed')";
+const FINISHED_AT: &str = "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0))";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueListCursor {
+    pub finished_at: i64,
+    pub number: i32,
+}
+
+impl std::str::FromStr for IssueListCursor {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || "older must be a finished-at:number cursor".to_string();
+        let (at, number) = value.split_once(':').ok_or_else(invalid)?;
+        if at.is_empty()
+            || number.is_empty()
+            || !at.bytes().all(|b| b.is_ascii_digit())
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let finished_at = at.parse::<i64>().map_err(|_| invalid())?;
+        let number = number.parse::<i32>().map_err(|_| invalid())?;
+        if number < 1 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            finished_at,
+            number,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IssueListQuery {
+    Head {
+        limit: usize,
+    },
+    Older {
+        cursor: IssueListCursor,
+        limit: usize,
+    },
+    Ids(Vec<String>),
+}
+
+impl Default for IssueListQuery {
+    fn default() -> Self {
+        Self::Head { limit: 100 }
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct FinishedTotals {
+    pub merged: i64,
+    pub closed: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueListPage<T> {
+    pub issues: Vec<T>,
+    pub older_cursor: Option<String>,
+    pub finished_totals: FinishedTotals,
+}
+
+/// Read a bounded finished window plus all unfinished, non-dismissed issues.
+/// Descriptions are omitted and only returned ids have their relations hydrated.
+pub async fn list_page(
+    db: &LocalDb,
+    project_id: &str,
+    query: &IssueListQuery,
+) -> Result<IssueListPage<Issue>, CairnError> {
     let project_id = project_id.to_string();
+    let query = query.clone();
     db.read(|conn| {
         let project_id = project_id.clone();
+        let query = query.clone();
         Box::pin(async move {
-            let sql = format!(
-                "SELECT {LIST_COLUMNS}
-                 FROM issues
-                 WHERE project_id = ?1
-                 ORDER BY number DESC"
-            );
-            let mut rows = conn.query(&sql, params![project_id.as_str()]).await?;
-            let mut issues = Vec::new();
-            while let Some(row) = rows.next().await? {
-                issues.push(issue_from_row(&row)?);
+            let mut totals = FinishedTotals::default();
+            let mut counts = conn.query(
+                &format!("SELECT status, COUNT(*) FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL GROUP BY status"),
+                params![project_id.as_str()],
+            ).await?;
+            while let Some(row) = counts.next().await? {
+                match row.text(0)?.as_str() {
+                    "merged" => totals.merged = row.i64(1)?,
+                    "closed" => totals.closed = row.i64(1)?,
+                    _ => {}
+                }
             }
-            drop(rows);
-            hydrate_project_issues(conn, &project_id, &mut issues).await?;
-            Ok(issues)
+            drop(counts);
+            let mut issues = Vec::new();
+            let mut older_cursor = None;
+            if let IssueListQuery::Ids(ids) = &query {
+                let ids_json = serde_json::to_string(ids).map_err(|e| db_internal(e.to_string()))?;
+                let mut rows = conn.query(
+                    &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND id IN (SELECT value FROM json_each(?2)) ORDER BY number DESC"),
+                    params![project_id.as_str(), ids_json],
+                ).await?;
+                while let Some(row) = rows.next().await? {
+                    issues.push(issue_from_row(&row)?);
+                }
+            } else {
+                if matches!(query, IssueListQuery::Head { .. }) {
+                    let mut rows = conn.query(
+                        &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status NOT IN {FINISHED_STATUSES} AND dismissed_at IS NULL ORDER BY number DESC"),
+                        params![project_id.as_str()],
+                    ).await?;
+                    while let Some(row) = rows.next().await? {
+                        issues.push(issue_from_row(&row)?);
+                    }
+                }
+                let (limit, cursor) = match &query {
+                    IssueListQuery::Head { limit } => (*limit, None),
+                    IssueListQuery::Older { cursor, limit } => (*limit, Some(cursor)),
+                    IssueListQuery::Ids(_) => unreachable!(),
+                };
+                let limit = limit.clamp(1, 500);
+                let predicate = cursor.map(|_| format!(" AND ({FINISHED_AT} < ?3 OR ({FINISHED_AT} = ?3 AND number < ?4))")).unwrap_or_default();
+                let sql = format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL{predicate} ORDER BY {FINISHED_AT} DESC, number DESC LIMIT ?2");
+                let mut rows = if let Some(cursor) = cursor {
+                    conn.query(&sql, params![project_id.as_str(), (limit + 1) as i64, cursor.finished_at, cursor.number]).await?
+                } else {
+                    conn.query(&sql, params![project_id.as_str(), (limit + 1) as i64]).await?
+                };
+                let mut finished = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    finished.push(issue_from_row(&row)?);
+                }
+                if finished.len() > limit {
+                    finished.truncate(limit);
+                    let last = finished.last().expect("nonempty finished page");
+                    debug_assert!(last.status.is_finished());
+                    older_cursor = Some(format!("{}:{}", last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)), last.number));
+                }
+                issues.extend(finished);
+            }
+            for chunk in issues.chunks_mut(cairn_db::sql::IN_LIST_CHUNK) {
+                hydrate_issue_relations(conn, chunk).await?;
+            }
+            Ok(IssueListPage { issues, older_cursor, finished_totals: totals })
         })
-    })
-    .await
-    .map_err(CairnError::from)
+    }).await.map_err(CairnError::from)
 }
 
 /// One issue as the list carries it on the wire: every field of [`Issue`]
@@ -770,17 +867,132 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
 /// on the project's `issues`, `issue_labels`, `labels` and `execution_gates`
 /// frames and on the `issue_list` announcement a stored gate standing or
 /// issue status change makes on commit.
-pub async fn list_for_wire(
+pub async fn list_page_for_wire(
     dbs: &crate::db::DbState,
     project_id: &str,
+    query: &IssueListQuery,
 ) -> Result<Arc<serde_json::value::RawValue>, CairnError> {
     let db = crate::projects::crud::owning_db(dbs, project_id).await?;
-    let mut issues = list(&db, project_id).await?;
-    crate::identity::display::resolve_author_displays(&dbs.local, &mut issues).await;
-    let rows: Vec<IssueListRow<'_>> = issues.iter().map(IssueListRow::from).collect();
-    serde_json::value::to_raw_value(&rows)
+    let mut page = list_page(&db, project_id, query).await?;
+    crate::identity::display::resolve_author_displays(&dbs.local, &mut page.issues).await;
+    let wire = IssueListPage {
+        issues: page.issues.iter().map(IssueListRow::from).collect(),
+        older_cursor: page.older_cursor,
+        finished_totals: page.finished_totals,
+    };
+    serde_json::value::to_raw_value(&wire)
         .map(Arc::from)
         .map_err(|error| CairnError::Internal(format!("failed to encode the issue list: {error}")))
+}
+
+/// Price the old full read and the current page reader on the same admitted clone.
+/// Kept test-only so production callers cannot request an unbounded history.
+#[cfg(test)]
+pub(crate) async fn measure_list_pages(db: &LocalDb, project_id: &str) {
+    use std::time::Instant;
+    let project = project_id.to_string();
+    let before = db.read(|conn| {
+        let project = project.clone();
+        Box::pin(async move {
+            let mut rows = conn.query(
+                &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 ORDER BY number DESC"),
+                params![project.as_str()],
+            ).await?;
+            let mut issues = Vec::new();
+            while let Some(row) = rows.next().await? {
+                issues.push(issue_from_row(&row)?);
+            }
+            drop(rows);
+            let labels = attach::list_labels_for_project_issues(conn, &project).await?;
+            let gates = crate::execution::gates::census::gated_executions_for_project_conn(conn, &project).await?;
+            attach_relations(&mut issues, labels, gates);
+            Ok(issues)
+        })
+    }).await.unwrap();
+    let mut displayed = before.clone();
+    crate::identity::display::resolve_author_displays(db, &mut displayed).await;
+    let mut encode_us = 0;
+    let mut length = 0;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let rows = displayed.iter().map(IssueListRow::from).collect::<Vec<_>>();
+        let bytes = serde_json::value::to_raw_value(&rows).unwrap();
+        encode_us += start.elapsed().as_micros();
+        length = bytes.get().len();
+    }
+    println!(
+        "before rows={} bytes={length} mean_encode_us={}",
+        before.len(),
+        encode_us / 5
+    );
+
+    let head = list_page(db, project_id, &IssueListQuery::default())
+        .await
+        .unwrap();
+    let mut queries = vec![("head", IssueListQuery::default())];
+    let older_cursor = head
+        .older_cursor
+        .as_deref()
+        .and_then(|value| value.parse::<IssueListCursor>().ok());
+    if let Some(cursor) = head.older_cursor {
+        queries.push((
+            "older200",
+            IssueListQuery::Older {
+                cursor: cursor.parse().unwrap(),
+                limit: 200,
+            },
+        ));
+    }
+    queries.push((
+        "ids100",
+        IssueListQuery::Ids(before.iter().take(100).map(|i| i.id.clone()).collect()),
+    ));
+    for (name, query) in queries {
+        let mut read_us = 0;
+        let mut total_us = 0;
+        let mut encode_us = 0;
+        let mut count = 0;
+        let mut length = 0;
+        for _ in 0..5 {
+            let total_start = Instant::now();
+            let start = Instant::now();
+            let mut page = list_page(db, project_id, &query).await.unwrap();
+            read_us += start.elapsed().as_micros();
+            crate::identity::display::resolve_author_displays(db, &mut page.issues).await;
+            let start = Instant::now();
+            let wire = IssueListPage {
+                issues: page.issues.iter().map(IssueListRow::from).collect(),
+                older_cursor: page.older_cursor,
+                finished_totals: page.finished_totals,
+            };
+            let bytes = serde_json::value::to_raw_value(&wire).unwrap();
+            encode_us += start.elapsed().as_micros();
+            total_us += total_start.elapsed().as_micros();
+            count = wire.issues.len();
+            length = bytes.get().len();
+        }
+        println!(
+            "{name} rows={count} bytes={length} mean_read_us={} mean_encode_us={} mean_total_us={}",
+            read_us / 5,
+            encode_us / 5,
+            total_us / 5
+        );
+    }
+    for (name, sql) in [
+        ("before", format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 ORDER BY number DESC")),
+        ("unfinished", format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status NOT IN {FINISHED_STATUSES} AND dismissed_at IS NULL ORDER BY number DESC")),
+        ("finished", format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL ORDER BY {FINISHED_AT} DESC, number DESC LIMIT 101")),
+        ("older", { let (at, number) = older_cursor.as_ref().map(|c| (c.finished_at, c.number)).unwrap_or((0, 0)); format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL AND ({FINISHED_AT} < {at} OR ({FINISHED_AT} = {at} AND number < {number})) ORDER BY {FINISHED_AT} DESC, number DESC LIMIT 201") }),
+    ] {
+        let plan = db.query_all(format!("EXPLAIN QUERY PLAN {sql}"), params![project_id], |row| row.text(3)).await.unwrap();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            db.query_all(&sql, params![project_id], |row| row.text(0)).await.unwrap();
+            times.push(start.elapsed().as_micros());
+        }
+        println!("{name} SELECT mean_us={} EXPLAIN: {}", times.iter().sum::<u128>() / 5, plan.join("; "));
+    }
 }
 
 pub async fn update(
@@ -1256,6 +1468,219 @@ mod tests {
         VerificationStatus, VerificationStrength,
     };
 
+    async fn window_db() -> LocalDb {
+        let db = crate::storage::migrated_test_db("issue-window.db").await;
+        let mut sql = String::from("INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p', 'default', 'P', 'P', '/tmp/p', 1, 1);");
+        for (n, status) in [
+            "backlog", "queued", "parked", "active", "waiting", "complete", "failed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            sql.push_str(&format!("INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at) VALUES('u{n}', 'p', {}, 'unfinished', '{status}', 'backlog', 'none', 1, 1);", n + 1));
+        }
+        for n in 10..20 {
+            let status = if n % 2 == 0 { "merged" } else { "closed" };
+            sql.push_str(&format!("INSERT INTO issues(id, project_id, number, title, status, progress, attention, merged_at, closed_at, created_at, updated_at) VALUES('f{n}', 'p', {n}, 'finished', '{status}', 'backlog', 'none', {}, {}, 1, 1);", n / 2, n / 3));
+        }
+        sql.push_str("INSERT INTO issues(id, project_id, number, title, status, progress, attention, dismissed_at, created_at, updated_at) VALUES('dismissed', 'p', 30, 'dismissed', 'backlog', 'backlog', 'none', 1, 1, 1), ('dismissed-finished', 'p', 31, 'dismissed finished', 'closed', 'complete', 'none', 1, 1, 1);
+            INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('q', 'default', 'Q', 'Q', '/tmp/q', 1, 1);
+            INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at) VALUES('foreign', 'q', 1, 'other project', 'closed', 'complete', 'none', 1, 1);");
+        db.execute_script(&sql).await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn finished_window_walk_and_id_lookup() {
+        let db = window_db().await;
+        let mut page = list_page(&db, "p", &IssueListQuery::Head { limit: 3 })
+            .await
+            .unwrap();
+        assert_eq!(page.finished_totals.merged, 5);
+        assert_eq!(page.finished_totals.closed, 5);
+        assert_eq!(page.issues.len(), 10);
+        assert_eq!(
+            page.issues
+                .iter()
+                .filter(|i| !i.status.is_finished())
+                .count(),
+            7
+        );
+        assert_eq!(
+            page.issues
+                .iter()
+                .filter(|i| i.status.is_finished())
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            [19, 18, 17]
+        );
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            for issue in page.issues {
+                assert!(seen.insert(issue.id));
+            }
+            let Some(cursor) = page.older_cursor else {
+                break;
+            };
+            page = list_page(
+                &db,
+                "p",
+                &IssueListQuery::Older {
+                    cursor: cursor.parse().unwrap(),
+                    limit: 3,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(page.issues.iter().all(|i| i.status.is_finished()));
+        }
+        assert_eq!(seen.len(), 17);
+        assert!(!seen.contains("dismissed"));
+        let page = list_page(
+            &db,
+            "p",
+            &IssueListQuery::Ids(vec![
+                "dismissed".into(),
+                "dismissed-finished".into(),
+                "f10".into(),
+                "u6".into(),
+                "foreign".into(),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.issues.len(), 4);
+        assert!(page.issues.iter().any(|i| i.id == "dismissed"));
+        assert!(page.issues.iter().any(|i| i.id == "dismissed-finished"));
+        assert!(!page.issues.iter().any(|i| i.id == "foreign"));
+        assert!(page.older_cursor.is_none());
+        assert!(list_page(&db, "p", &IssueListQuery::Ids(vec![]))
+            .await
+            .unwrap()
+            .issues
+            .is_empty());
+        let wire = IssueListPage {
+            issues: page.issues.iter().map(IssueListRow::from).collect(),
+            older_cursor: page.older_cursor,
+            finished_totals: page.finished_totals,
+        };
+        let json = serde_json::to_value(wire).unwrap();
+        assert_eq!(json["finishedTotals"]["merged"], 5);
+        assert!(json["olderCursor"].is_null());
+        assert!(json["issues"][0].get("description").is_none());
+    }
+
+    #[tokio::test]
+    async fn same_second_finish_can_join_an_older_page_and_fresh_walk_is_unique() {
+        let db = window_db().await;
+        let head = list_page(&db, "p", &IssueListQuery::Head { limit: 3 })
+            .await
+            .unwrap();
+        let cursor: IssueListCursor = head.older_cursor.unwrap().parse().unwrap();
+        db.execute(
+            "UPDATE issues SET status = 'closed', closed_at = ?1 WHERE id = 'u0'",
+            params![cursor.finished_at],
+        )
+        .await
+        .unwrap();
+        let mut cursor = Some(cursor);
+        let mut joined = 0;
+        while let Some(older) = cursor {
+            let page = list_page(
+                &db,
+                "p",
+                &IssueListQuery::Older {
+                    cursor: older,
+                    limit: 3,
+                },
+            )
+            .await
+            .unwrap();
+            joined += page.issues.iter().filter(|i| i.id == "u0").count();
+            cursor = page.older_cursor.map(|value| value.parse().unwrap());
+        }
+        assert_eq!(joined, 1);
+        let mut page = list_page(&db, "p", &IssueListQuery::Head { limit: 3 })
+            .await
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            for issue in page.issues {
+                assert!(seen.insert(issue.id));
+            }
+            let Some(cursor) = page.older_cursor else {
+                break;
+            };
+            page = list_page(
+                &db,
+                "p",
+                &IssueListQuery::Older {
+                    cursor: cursor.parse().unwrap(),
+                    limit: 3,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(seen.len(), 17);
+    }
+
+    #[tokio::test]
+    async fn finished_walk_survives_reopens_and_new_finishes() {
+        let db = window_db().await;
+        let page = list_page(&db, "p", &IssueListQuery::Head { limit: 3 })
+            .await
+            .unwrap();
+        let mut seen = page
+            .issues
+            .iter()
+            .filter(|i| i.status.is_finished())
+            .map(|i| i.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        db.execute_script(
+            "UPDATE issues SET status = 'active' WHERE id IN ('f10','f19');
+            UPDATE issues SET status = 'closed', closed_at = 100 WHERE id = 'u0';",
+        )
+        .await
+        .unwrap();
+        let mut cursor = page.older_cursor;
+        while let Some(older) = cursor {
+            let page = list_page(
+                &db,
+                "p",
+                &IssueListQuery::Older {
+                    cursor: older.parse().unwrap(),
+                    limit: 3,
+                },
+            )
+            .await
+            .unwrap();
+            for issue in page.issues {
+                assert_ne!(issue.id, "f10");
+                assert_ne!(issue.id, "u0");
+                assert!(seen.insert(issue.id));
+            }
+            cursor = page.older_cursor;
+        }
+        assert_eq!(seen.len(), 9);
+        for n in 11..20 {
+            assert!(seen.contains(&format!("f{n}")));
+        }
+        let fresh = list_page(&db, "p", &IssueListQuery::Head { limit: 3 })
+            .await
+            .unwrap();
+        for id in ["f10", "f19"] {
+            assert!(fresh
+                .issues
+                .iter()
+                .any(|i| i.id == id && !i.status.is_finished()));
+        }
+        assert!(fresh
+            .issues
+            .iter()
+            .any(|i| i.id == "u0" && i.status.is_finished()));
+    }
+
     #[tokio::test]
     async fn repeated_resolution_preserves_its_timestamp_and_evidence() {
         let db = crate::storage::migrated_test_db("resolution-retry.db").await;
@@ -1557,13 +1982,16 @@ mod tests {
     async fn list_and_list_children_preserve_relation_semantics_and_ordering() {
         let db = seeded_relation_db().await;
 
-        let issues = list(&db, "p-one").await.unwrap();
+        let issues = list_page(&db, "p-one", &IssueListQuery::default())
+            .await
+            .unwrap()
+            .issues;
         assert_eq!(
             issues
                 .iter()
                 .map(|issue| issue.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["parent", "i-three", "i-two", "i-one"]
+            vec!["parent", "i-one", "i-three", "i-two"]
         );
 
         let issue_one = issues.iter().find(|issue| issue.id == "i-one").unwrap();
@@ -1717,7 +2145,10 @@ mod tests {
         .await
         .unwrap();
 
-        let issues = list(&db, "p-one").await.unwrap();
+        let issues = list_page(&db, "p-one", &IssueListQuery::default())
+            .await
+            .unwrap()
+            .issues;
         let child = issues.iter().find(|issue| issue.id == "child").unwrap();
         let loose = issues.iter().find(|issue| issue.id == "loose").unwrap();
         assert_eq!(child.parent_thread_id.as_deref(), Some("t-one"));
@@ -1767,11 +2198,9 @@ mod tests {
         assert!(two.held_executions.is_empty());
     }
 
-    /// The list read derives nothing: whatever the project's size it runs
-    /// the issue rows, their labels, the stored gate standings and those
-    /// executions' gates. The census it replaced ran a census statement per
-    /// 500 issue ids, and a gate statement for each of those that found a
-    /// gated row, on top of the first two.
+    /// The head reads totals and the two status groups, then only the returned
+    /// ids' stored relations in bounded chunks. Gate reads occur only for
+    /// chunks containing gated executions.
     #[tokio::test]
     async fn a_list_read_runs_only_its_stored_reads() {
         use crate::execution::gates::census::{oracle, test_support::hold_execution};
@@ -1795,10 +2224,17 @@ mod tests {
         hold_execution(&db, "e900").await;
 
         let before = db.read_statement_count();
-        let issues = list(&db, "p").await.unwrap();
+        let issues = list_page(&db, "p", &IssueListQuery::default())
+            .await
+            .unwrap()
+            .issues;
         let after = db.read_statement_count();
         assert_eq!(issues.len(), 1_200);
-        assert_eq!(after - before, 4, "issues, labels, standings, gates");
+        assert_eq!(
+            after - before,
+            11,
+            "totals, unfinished, finished; three chunks of labels and standings, two gate reads"
+        );
         let held: Vec<&str> = issues
             .iter()
             .filter(|issue| !issue.held_executions.is_empty())

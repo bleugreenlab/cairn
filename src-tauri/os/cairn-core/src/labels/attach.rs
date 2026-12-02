@@ -136,6 +136,7 @@ pub(crate) async fn list_labels_for_issues(
 /// `idx_issues_project_id`, each one's attachments by `issue_labels`' primary
 /// key, each label by its own. A whole project's id list through `json_each`
 /// costs several times this.
+#[cfg(test)]
 const PROJECT_ISSUE_LABELS_SQL: &str = "SELECT il.issue_id,
         l.id, l.workspace_id, l.name, l.color, l.created_at, l.updated_at
    FROM issues i
@@ -145,6 +146,7 @@ const PROJECT_ISSUE_LABELS_SQL: &str = "SELECT il.issue_id,
   ORDER BY il.issue_id ASC, LOWER(l.name) ASC";
 
 /// [`list_labels_for_issues`] for every issue of one project.
+#[cfg(test)]
 pub(crate) async fn list_labels_for_project_issues(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,

@@ -1103,8 +1103,16 @@ async fn sidebar_reads_at_production_row_counts() {
         Orchestrator::builder(state, Arc::new(TestServicesBuilder::new().build()), root).build();
     let dbs = orch.db.clone();
 
-    let issues = crate::issues::crud::list(&db, "p").await.unwrap();
-    assert_eq!(issues.len(), CAIRN.issues, "the issue list is every issue");
+    let issues =
+        crate::issues::crud::list_page(&db, "p", &crate::issues::crud::IssueListQuery::default())
+            .await
+            .unwrap()
+            .issues;
+    assert_eq!(
+        issues.len(),
+        CAIRN.live + CAIRN.backlog + 100,
+        "unfinished plus the recent finished window"
+    );
     assert!(
         issues.iter().any(|issue| !issue.held_executions.is_empty()),
         "the gate census reaches the held executions"
@@ -1138,15 +1146,19 @@ async fn sidebar_reads_at_production_row_counts() {
         format!("{all} entries"),
     ));
     let (timing, encoded) = measure(|| async {
-        crate::issues::crud::list_for_wire(&dbs, "p")
-            .await
-            .unwrap()
-            .get()
-            .len()
+        crate::issues::crud::list_page_for_wire(
+            &dbs,
+            "p",
+            &crate::issues::crud::IssueListQuery::default(),
+        )
+        .await
+        .unwrap()
+        .get()
+        .len()
     })
     .await;
     table.push((
-        "issue list (list_for_wire)",
+        "issue head (list_page_for_wire)",
         timing,
         format!("{} issues, {} KB JSON", issues.len(), encoded / 1_000),
     ));
