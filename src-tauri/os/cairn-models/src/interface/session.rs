@@ -517,7 +517,7 @@ pub enum SessionEvents {
     AgyStream {
         stdout: Box<dyn BufRead + Send>,
         stderr: Option<Box<dyn BufRead + Send>>,
-        mapper: crate::session::agy::AgyEventMapper,
+        mapper: Box<crate::session::agy::AgyEventMapper>,
     },
 }
 

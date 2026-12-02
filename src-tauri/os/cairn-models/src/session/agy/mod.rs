@@ -200,7 +200,7 @@ impl SessionProvider for AgyCli {
             events: SessionEvents::AgyStream {
                 stdout,
                 stderr,
-                mapper,
+                mapper: Box::new(mapper),
             },
             process,
             facts: SessionFacts {

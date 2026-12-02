@@ -561,7 +561,7 @@ enum Source {
     Agy {
         lines: Receiver<String>,
         stderr: StderrTail,
-        mapper: crate::session::agy::AgyEventMapper,
+        mapper: Box<crate::session::agy::AgyEventMapper>,
     },
 }
 
@@ -655,7 +655,7 @@ impl EventReader {
     /// after a turn settles.
     pub fn agy_mapper(&self) -> Option<&crate::session::agy::AgyEventMapper> {
         match &self.source {
-            Source::Agy { mapper, .. } => Some(mapper),
+            Source::Agy { mapper, .. } => Some(mapper.as_ref()),
             _ => None,
         }
     }
