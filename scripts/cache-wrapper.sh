@@ -346,6 +346,18 @@ if command -v sccache >/dev/null 2>&1; then
   # — sccache may auto-start its own server here, which is safe because nothing
   # confines it and nothing supervises the port it uses.
   stabilize_daemon_tempdir
+  # Start the server here, with its standard fds detached, rather than letting
+  # the compile below auto-start it. run_sccache filters stderr through a
+  # process substitution, and a server started by that compile inherits the
+  # substitution's write end and holds it for life: the filter never sees
+  # end-of-file, so cargo, reading rustc's stderr through it, stalls until the
+  # server idles out (600 s by default). The status is ignored on purpose: a
+  # start that lost a race to a concurrent compile exits 2 with a server
+  # running, and a genuine failure leaves run_sccache's 2/254 fallback to
+  # compile directly.
+  if ! sccache_daemon_reachable "${SCCACHE_SERVER_PORT:-4226}"; then
+    sccache --start-server </dev/null >/dev/null 2>&1 || :
+  fi
   run_sccache "$@"
 fi
 
