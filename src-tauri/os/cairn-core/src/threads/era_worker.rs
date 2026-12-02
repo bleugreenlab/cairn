@@ -122,7 +122,12 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     let outcome = crate::responses::invoke_definition(
         orch,
         &definition(),
-        &json!({"source": source, "children": child_context}),
+        &json!({
+            "source": source,
+            "children": child_context,
+            "started_at": span_time(era.started_at),
+            "ended_at": span_time(era.ended_at),
+        }),
         RESPONSE_ID,
         ResponseCaller::Internal {
             label: format!("thread era {}#{}", job.job_id, job.seq),
@@ -234,6 +239,14 @@ pub(crate) async fn record_generated_summary(
     Ok(changed == 1)
 }
 
+/// An era bound (epoch seconds) as a UTC timestamp the model can read.
+fn span_time(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0).map_or_else(
+        || seconds.to_string(),
+        |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
 async fn project_key_for_job(db: &crate::storage::LocalDb, job_id: &str) -> Option<String> {
     db.query_opt(
         "SELECT p.key FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
@@ -254,9 +267,11 @@ fn definition() -> ResponseDefinition {
         variables: vec![
             ResponseVariable { name: "source".into(), description: None, required: true, default: None, values: vec![] },
             ResponseVariable { name: "children".into(), description: None, required: false, default: Some(json!("None")), values: vec![] },
+            ResponseVariable { name: "started_at".into(), description: None, required: true, default: None, values: vec![] },
+            ResponseVariable { name: "ended_at".into(), description: None, required: true, default: None, values: vec![] },
         ],
         output: OutputContract::Named("text".into()), timeout: Duration::from_secs(90), examples: vec![],
-        template: "Write one short paragraph (maximum 1,200 characters) summarizing this folded thread era. State what it was about, what settled, and which child issues resolved. Preserve every cairn:// issue URI mentioned. Do not add a heading or bullets.\n\nResolved children:\n{{children}}\n\nTranscript:\n{{source}}".into(),
+        template: "Write one short paragraph (maximum 1,200 characters) recording the history of one span of a thread's conversation, from {{started_at}} to {{ended_at}}. Write in the past tense, as a historian of that span: what was discussed, what was decided and why (where the transcript gives the reason), and which child issues were filed or resolved within the span. Report only what happened inside the span. Do not describe the current or pending state of anything (no 'remains active', 'awaiting merge', 'still open'), and do not say what comes next; when the transcript speaks of status, report it as what was said at the time. Name each issue by its cairn:// URI. Do not add a heading or bullets.\n\nChildren resolved within this span:\n{{children}}\n\nTranscript of the span:\n{{source}}".into(),
     }
 }
 

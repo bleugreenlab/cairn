@@ -364,10 +364,25 @@ pub(crate) async fn compose_thread_seed_with_policy(
         |index| weights.of(index),
     ) {
         let end_index = end - 1;
+        let start_at = blocks[live_start]
+            .events
+            .first()
+            .map_or(now, |event| event.created_at);
+        let end_at = blocks[end_index]
+            .events
+            .last()
+            .map_or(now, |event| event.created_at);
+        // An era is history: it is credited only with resolutions that happened
+        // by its end. A child resolved later stays unconsumed for the era that
+        // contains its resolution. There is deliberately no lower bound: a mark
+        // landing between the previous era's last event and this era's first
+        // (the resolution that prompts the next turn) belongs here, and nothing
+        // earlier could have claimed it. Both sides are epoch seconds.
         let era_children: Vec<ChildMark> = marks
             .iter()
             .filter(|mark| {
-                (live_start..end).any(|index| mentions.names(index, &mark.child_issue_uri))
+                mark.marked_at <= end_at
+                    && (live_start..end).any(|index| mentions.names(index, &mark.child_issue_uri))
             })
             .cloned()
             .collect();
@@ -380,16 +395,8 @@ pub(crate) async fn compose_thread_seed_with_policy(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let start_at = blocks[live_start]
-            .events
-            .first()
-            .map_or(now, |event| event.created_at);
-        let end_at = blocks[end_index]
-            .events
-            .last()
-            .map_or(now, |event| event.created_at);
         let summary = format!(
-            "Turns {}–{} ({} to {}) covered {}; the source remains addressable in this era's chat range.",
+            "Turns {}–{} ({} to {}) saw {} within the span; the source remains addressable in this era's chat range.",
             live_start + 1,
             end_index + 1,
             start_at,
@@ -3817,7 +3824,8 @@ mod tests {
                 child_issue_uri: DONE_CHILD.to_string(),
                 child_title: "Running panel for the executor fleet".to_string(),
                 final_status: "merged".to_string(),
-                marked_at: 500,
+                // Between turn 3, where the child is worked, and turn 4.
+                marked_at: 35,
             },
         )
         .await
@@ -3854,6 +3862,21 @@ mod tests {
     async fn a_composed_seed_uses_eras_and_a_token_budget_without_rendering_chapters() {
         let db = thread_fixture("thread-seed-compose.db").await;
         mark_done_child(&db).await;
+        // A child the era mentions but whose resolution lands after the era's
+        // last event: crediting it would put a later fact into this history.
+        compaction::mark_child_terminal(
+            &db,
+            THREAD_JOB,
+            &ChildMark {
+                child_issue_id: "i-open".to_string(),
+                child_issue_uri: OPEN_CHILD.to_string(),
+                child_title: "Lease renewal backoff".to_string(),
+                final_status: "merged".to_string(),
+                marked_at: NOW,
+            },
+        )
+        .await
+        .unwrap();
         write_intent(
             &db.thread_id,
             "Getting the fleet onto lease-based residency.",
@@ -3884,10 +3907,19 @@ mod tests {
         assert!(seed.content.contains("OPEN_CHILD_TURN_FOUR"));
         assert_eq!(seed.recency_start_block, 11);
         assert_eq!(seed.minted_eras.len(), 1);
-        assert!(seed.minted_eras[0]
+        let era = &seed.minted_eras[0];
+        assert!(
+            era.ended_at < NOW,
+            "the era must end before the late resolution"
+        );
+        let credited: Vec<&str> = era
             .children
             .iter()
-            .any(|child| child.child_issue_id == "i-done"));
+            .map(|child| child.child_issue_id.as_str())
+            .collect();
+        assert_eq!(credited, vec!["i-done"]);
+        assert!(!era.summary.contains(OPEN_CHILD));
+        // Not consuming the late mark is what keeps it for a later era.
         assert_eq!(seed.consumed_child_issue_ids, vec!["i-done".to_string()]);
     }
 
