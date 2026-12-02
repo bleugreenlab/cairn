@@ -1,0 +1,446 @@
+//! Drives the operator's installed `agy` with Cairn's own launch pieces and
+//! reads it with Cairn's own wire reader.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cairn_models::session::agy::launch::{self, AgyStart};
+use cairn_models::session::mcp::{McpServer, McpServers};
+use cairn_models::wire::agy_stream::{
+    parse_event, AgyEvent, Init, NativeDenial, Observation, StepState, StepType, StepUpdate,
+    TurnOutcome, TurnTracker,
+};
+
+const PIN: &str = include_str!("../../agy-pin.json");
+
+/// The non-secret run identity a Cairn server entry needs, forwarded by name
+/// from the Cairn run the suite was started in.
+const RUN_SERVER_ENV: [&str; 3] = [
+    "CAIRN_CALLBACK_SOCKET",
+    "CAIRN_CALLBACK_URL",
+    "CAIRN_HOME_URI",
+];
+const RUN_LAUNCH_ENV: [&str; 1] = ["CAIRN_RUN_ID"];
+
+pub type Outcome = Result<(), String>;
+
+/// The MCP servers a contract residence may attach.
+const SERVERS: &[&str] = &["cairn"];
+
+fn servers() -> Vec<String> {
+    SERVERS.iter().map(|name| name.to_string()).collect()
+}
+
+fn required(name: &str) -> Result<String, String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "prerequisite missing: {name} is not set. Run the suite with `bun run agy:contract` on the operator's signed-in Mac; a run without its prerequisites proves nothing and fails."
+            )
+        })
+}
+
+pub fn pinned_version() -> String {
+    let pin: serde_json::Value = serde_json::from_str(PIN).expect("agy-pin.json is JSON");
+    pin["version"]
+        .as_str()
+        .expect("agy-pin.json names a version")
+        .to_string()
+}
+
+/// A Cairn run's identity, for the cases that call Cairn's real tools.
+pub struct CairnRun {
+    binary: String,
+    server_env: BTreeMap<String, String>,
+    launch_env: BTreeMap<String, String>,
+}
+
+pub struct Contract {
+    binary: PathBuf,
+    home: String,
+    pub model: String,
+    run: Option<CairnRun>,
+}
+
+impl Contract {
+    pub fn new() -> Result<Self, String> {
+        if std::env::var("CAIRN_AGY_CONTRACT").as_deref() != Ok("1") {
+            return Err(required("CAIRN_AGY_CONTRACT").err().unwrap_or_else(|| {
+                "prerequisite missing: CAIRN_AGY_CONTRACT must be 1".to_string()
+            }));
+        }
+        let run = match std::env::var("CAIRN_AGY_CONTRACT_RUN_ENV") {
+            Ok(json) if !json.is_empty() => {
+                let env: BTreeMap<String, String> =
+                    serde_json::from_str(&json).map_err(|error| {
+                        format!("CAIRN_AGY_CONTRACT_RUN_ENV is not a JSON map: {error}")
+                    })?;
+                let pick = |names: &[&str]| -> Option<BTreeMap<String, String>> {
+                    names
+                        .iter()
+                        .map(|name| {
+                            env.get(*name)
+                                .map(|value| (name.to_string(), value.clone()))
+                        })
+                        .collect()
+                };
+                match (
+                    pick(&RUN_SERVER_ENV),
+                    pick(&RUN_LAUNCH_ENV),
+                    std::env::var("CAIRN_AGY_CONTRACT_CAIRN_BIN").ok(),
+                ) {
+                    (Some(server_env), Some(launch_env), Some(binary)) => Some(CairnRun {
+                        binary,
+                        server_env,
+                        launch_env,
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(Self {
+            binary: PathBuf::from(required("CAIRN_AGY_CONTRACT_BIN")?),
+            home: required("CAIRN_AGY_CONTRACT_HOME")?,
+            model: required("CAIRN_AGY_CONTRACT_MODEL")?,
+            run,
+        })
+    }
+
+    pub fn installed_version(&self) -> Result<String, String> {
+        let output = Command::new(&self.binary)
+            .arg("--version")
+            .env("HOME", &self.home)
+            .output()
+            .map_err(|error| format!("{} --version did not run: {error}", self.binary.display()))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn cairn_run(&self) -> Result<&CairnRun, String> {
+        self.run.as_ref().ok_or_else(|| {
+            "prerequisite missing: this case calls Cairn's real tools and needs the identity of the Cairn run it was started in (CAIRN_AGY_CONTRACT_RUN_ENV and CAIRN_AGY_CONTRACT_CAIRN_BIN, which `bun run agy:contract` forwards from a Cairn run)".to_string()
+        })
+    }
+
+    /// A fresh residence with the rules file and the MCP config, Cairn's
+    /// server attached when `with_cairn`.
+    pub fn residence(&self, instructions: &str, with_cairn: bool) -> Result<Residence, String> {
+        let (servers, launch_env) = if with_cairn {
+            let run = self.cairn_run()?;
+            (
+                McpServers::new(vec![McpServer::cairn_stdio(
+                    run.binary.clone(),
+                    run.server_env.clone(),
+                )])?,
+                run.launch_env.clone(),
+            )
+        } else {
+            (McpServers::new(Vec::new())?, BTreeMap::new())
+        };
+        let dir = tempfile::Builder::new()
+            .prefix("agy-contract-")
+            .tempdir()
+            .map_err(|error| format!("residence: {error}"))?;
+        let residence = Residence {
+            dir,
+            servers,
+            launch_env,
+            instructions: instructions.to_string(),
+        };
+        residence.place()?;
+        Ok(residence)
+    }
+
+    /// Start a process the way a session does: the selected model, the
+    /// residence's own permission settings, new or resumed.
+    pub fn spawn(&self, residence: &Residence, start: AgyStart) -> Result<Agy, String> {
+        self.spawn_with_settings(
+            residence,
+            start,
+            &launch::permission_settings(&residence.servers),
+        )
+    }
+
+    pub fn spawn_with_settings(
+        &self,
+        residence: &Residence,
+        start: AgyStart,
+        settings: &str,
+    ) -> Result<Agy, String> {
+        // Every launch rewrites the owned files whole, as a session does.
+        residence.place()?;
+        let model = launch::selected_model(Some(&self.model)).map_err(|error| error.to_string())?;
+        let conversation = match &start {
+            AgyStart::Resume { conversation_id } => Some(conversation_id.clone()),
+            AgyStart::New => None,
+        };
+        let mut child = Command::new(&self.binary)
+            .args(launch::build_agy_args(&model, &start, settings))
+            .current_dir(residence.path())
+            .env("HOME", &self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("agy did not start: {error}"))?;
+        let (sender, lines) = channel();
+        let stdout = child.stdout.take().expect("piped stdout");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let sink = stderr.clone();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            sink.lock().unwrap().push_str(&text);
+        });
+        Ok(Agy {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            stderr,
+            init: None,
+            conversation,
+            last: None,
+        })
+    }
+}
+
+pub struct Residence {
+    dir: tempfile::TempDir,
+    servers: McpServers,
+    launch_env: BTreeMap<String, String>,
+    instructions: String,
+}
+
+impl Residence {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn place(&self) -> Result<(), String> {
+        let files = launch::residence_files(
+            &self.path().to_string_lossy(),
+            &self.instructions,
+            &self.servers,
+            &self.launch_env,
+        )
+        .map_err(|error| error.to_string())?;
+        for file in files {
+            std::fs::create_dir_all(&file.dir).map_err(|error| error.to_string())?;
+            std::fs::write(Path::new(&file.dir).join(&file.name), &file.contents)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// One judged turn and everything it printed.
+pub struct Turn {
+    pub events: Vec<AgyEvent>,
+    pub outcome: TurnOutcome,
+}
+
+impl Turn {
+    pub fn steps(&self) -> impl Iterator<Item = &StepUpdate> {
+        self.events.iter().filter_map(|event| match event {
+            AgyEvent::StepUpdate(step) => Some(step),
+            _ => None,
+        })
+    }
+
+    /// Finished tool steps named `name` (an MCP call by `mcp__server__tool`).
+    pub fn finished_tool(&self, name: &str) -> Option<&StepUpdate> {
+        let servers = servers();
+        self.steps().find(|step| {
+            step.step_type == StepType::Tool
+                && step.state == StepState::Done
+                && step.transcript_tool_name(&servers).as_deref() == Some(name)
+        })
+    }
+
+    pub fn user_inputs(&self) -> usize {
+        self.steps()
+            .filter(|step| step.step_type == StepType::UserInput)
+            .count()
+    }
+
+    pub fn response(&self) -> Result<&str, String> {
+        match &self.outcome {
+            TurnOutcome::Completed { response, .. } => Ok(response),
+            other => Err(format!("the turn did not complete: {other:?}")),
+        }
+    }
+
+    pub fn native_denials(&self) -> &[NativeDenial] {
+        match &self.outcome {
+            TurnOutcome::Completed { native_denials, .. } => native_denials,
+            _ => &[],
+        }
+    }
+
+    /// Each tool step as `name state` plus its error text, for a failure
+    /// message that says what the tool itself answered.
+    pub fn tools_used(&self) -> Vec<String> {
+        self.steps()
+            .filter(|step| step.step_type == StepType::Tool)
+            .map(|step| {
+                let name = step.transcript_tool_name(&servers()).unwrap_or_default();
+                let error = step
+                    .tool_info
+                    .as_ref()
+                    .and_then(|info| info.error.as_ref())
+                    .map(|error| format!(": {}", error.message))
+                    .unwrap_or_default();
+                format!("{name} {:?}{error}", step.state)
+            })
+            .collect()
+    }
+}
+
+pub struct Agy {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: Arc<Mutex<String>>,
+    pub init: Option<Init>,
+    pub conversation: Option<String>,
+    last: Option<TurnTracker>,
+}
+
+impl Agy {
+    pub fn send(&mut self, text: &str) -> Outcome {
+        let line = cairn_models::wire::agy_stream::user_message(text).map_err(|e| e.to_string())?;
+        let stdin = self.stdin.as_mut().ok_or("stdin is closed")?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("writing to agy failed: {error}"))
+    }
+
+    /// The next event, `None` at end of stream; an error past `deadline`.
+    pub fn next(&mut self, deadline: Instant) -> Result<Option<AgyEvent>, String> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => {
+                let event = parse_event(&line)?;
+                if let AgyEvent::Init(init) = &event {
+                    self.conversation
+                        .get_or_insert_with(|| init.conversation_id.clone());
+                    self.init = Some(init.clone());
+                }
+                Ok(Some(event))
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => Err(format!(
+                "agy printed nothing for the rest of the case's deadline; stderr: {}",
+                self.stderr()
+            )),
+        }
+    }
+
+    /// The next turn's tracker: carried from the last settled one, so a stale
+    /// result left in the pipe cannot settle it.
+    pub fn tracker(&self) -> TurnTracker {
+        match (&self.last, &self.conversation) {
+            (Some(last), _) => last.next_turn(),
+            (None, Some(id)) => TurnTracker::in_conversation(id.clone(), SERVERS),
+            (None, None) => TurnTracker::new(SERVERS),
+        }
+    }
+
+    /// Read events into `tracker` until it settles. `each` sees every event
+    /// first and may act on the process.
+    pub fn settle(
+        &mut self,
+        tracker: &mut TurnTracker,
+        timeout: Duration,
+        mut each: impl FnMut(&mut Self, &AgyEvent) -> Outcome,
+    ) -> Result<Turn, String> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            let Some(event) = self.next(deadline)? else {
+                let outcome = tracker.end_of_stream().expect("unsettled");
+                return Ok(Turn { events, outcome });
+            };
+            each(self, &event)?;
+            let observation = tracker.observe(&event);
+            events.push(event);
+            match observation {
+                Observation::Settled(outcome) => {
+                    self.last = Some(tracker.clone());
+                    return Ok(Turn { events, outcome });
+                }
+                Observation::Foreign { conversation_id } => {
+                    return Err(format!("an event named conversation {conversation_id}"))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn turn(&mut self, text: &str, timeout: Duration) -> Result<Turn, String> {
+        self.send(text)?;
+        let mut tracker = self.tracker();
+        self.settle(&mut tracker, timeout, |_, _| Ok(()))
+    }
+
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: signalling our own child by its pid.
+        unsafe {
+            libc::kill(self.child.id() as i32, signal);
+        }
+    }
+
+    /// Close stdin and wait for the process to exit.
+    pub fn finish(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
+        self.stdin.take();
+        self.wait(timeout)
+    }
+
+    pub fn wait(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                return Err("agy did not exit in time".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn kill(&mut self) -> Result<ExitStatus, String> {
+        self.signal(libc::SIGKILL);
+        self.wait(Duration::from_secs(10))
+    }
+
+    pub fn stderr(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Agy {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}

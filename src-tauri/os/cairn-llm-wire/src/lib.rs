@@ -1,7 +1,8 @@
 //! Cairn's model wires: the three HTTP protocol families (Anthropic Messages,
 //! OpenAI-compatible chat, OpenAI Responses) with their generation assembly and
-//! replay, and the two CLI stream wires (Claude stream-json and the Codex
-//! app-server's JSON-RPC notifications), the two decision wires (OpenAI's
+//! replay, and the three CLI stream wires (Claude stream-json, the Codex
+//! app-server's JSON-RPC notifications, and Antigravity's headless
+//! stream-json), the two decision wires (OpenAI's
 //! Decisions and System One), plus the embedding wires (OpenAI's
 //! `embeddings` and Cairn's gateway `/embed`).
 //!
@@ -13,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod agy_stream;
 pub mod anthropic_messages;
 pub mod claude_stream;
 pub mod codex_app_server;

@@ -1,0 +1,7 @@
+{
+  "integration": 1,
+  "version": "1.5.21",
+  "tested": "2026-12-01",
+  "testedOn": "local executor, Darwin arm64",
+  "reason": "The Antigravity CLI version the headless stream-json wire, the seven-deny launch, and the agy_stream fixtures were measured against (cairn/7967). An operator-installed binary: Cairn never downloads, installs, updates, or shims agy, so this pin is the version the agy-contract suite requires the installed binary to report, not a package to fetch."
+}

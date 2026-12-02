@@ -57,6 +57,15 @@ codex-contract = []
 # The real-binary Claude Code contract suite (tests/claude_contract), enabled
 # only by `bun run claude:contract`.
 claude-contract = []
+# The real-binary Antigravity contract suite (tests/agy_contract), enabled only
+# by `bun run agy:contract` on a machine where the operator installed and
+# signed in to agy. Every case spends real model quota.
+agy-contract = []
+
+[[test]]
+name = "agy_contract"
+path = "tests/agy_contract/main.rs"
+required-features = ["agy-contract"]
 
 [[test]]
 name = "codex_contract"

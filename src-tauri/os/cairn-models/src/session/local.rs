@@ -136,4 +136,22 @@ mod tests {
         host.spawn(SpawnConfig::new("claude")).unwrap();
         assert_eq!(recorder.spawned()[0].priority, SpawnPriority::Agent);
     }
+
+    /// A session CLI writes its own home (Claude's `~/.claude`, agy's
+    /// `~/.gemini/antigravity-cli`, where agy persists the conversations
+    /// `--conversation` resumes). The batch fence refuses those writes, so a
+    /// session process must never be spawned fenced: measured, agy under the
+    /// fence keeps no conversation and every resume answers `not found`.
+    #[test]
+    fn session_processes_are_never_spawned_fenced() {
+        let recorder = RecordingProcessSpawner::new();
+        let home = tempfile::tempdir().unwrap();
+        let host = LocalSessionHost::new(
+            Arc::new(recorder.clone()),
+            home.path(),
+            ManagedTools::for_host(),
+        );
+        host.spawn(SpawnConfig::new("agy")).unwrap();
+        assert!(!recorder.spawned()[0].confinement.is_fenced());
+    }
 }

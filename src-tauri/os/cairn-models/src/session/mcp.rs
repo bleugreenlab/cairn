@@ -3,7 +3,10 @@
 //!
 //! A session is given exactly the servers in its [`McpServers`] and nothing
 //! else: Claude through `--strict-mcp-config`, Codex through a clean
-//! `CODEX_HOME` the host prepares. Each [`McpServer`] is named, and reached
+//! `CODEX_HOME` the host prepares. Antigravity is the exception: it reads its
+//! servers from a file in its working directory and has no strict mode, so
+//! servers the operator configured globally for it still load (see
+//! [`McpServers::agy_mcp_config`]). Each [`McpServer`] is named, and reached
 //! over one of two transports:
 //!
 //! - [`McpTransport::Stdio`]: the CLI launches a command and speaks MCP over
@@ -236,6 +239,64 @@ impl McpServers {
             .expect("an MCP server entry always serializes")
     }
 
+    /// The `.agents/mcp_config.json` Antigravity reads from its working
+    /// directory: one `mcpServers` key per server, each with Cairn's long
+    /// tool timeout. Antigravity takes no MCP configuration on its command
+    /// line (`--settings` refuses `mcpServers` as an unknown setting), so this
+    /// is a file, and a file is on disk: nothing in it may be secret.
+    ///
+    /// A stdio server's `env` is rendered with each `inherit_env` variable
+    /// resolved from `launch_env`, the session's non-secret environment, as
+    /// measured (whether the CLI would pass its own environment through was
+    /// not). A variable the launch environment does not hold is refused
+    /// rather than left out, so a server whose credential travels in the
+    /// environment (the Windows bearer) cannot be attached this way. An HTTP
+    /// server is refused: only stdio attachment was measured.
+    ///
+    /// `timeoutSeconds` replaces Antigravity's 180-second per-call and
+    /// 300-second connect defaults, which would abandon a `write` that blocks
+    /// on a sub-agent or a question while the host keeps working.
+    pub fn agy_mcp_config(&self, launch_env: &BTreeMap<String, String>) -> Result<String, String> {
+        let mut servers = serde_json::Map::new();
+        for server in &self.0 {
+            let McpTransport::Stdio {
+                command,
+                args,
+                env,
+                inherit_env,
+            } = &server.transport
+            else {
+                return Err(format!(
+                    "MCP server {:?} is reached over HTTP; Antigravity sessions attach stdio servers only",
+                    server.name
+                ));
+            };
+            let mut rendered = env.clone();
+            for name in inherit_env {
+                let value = launch_env.get(name).ok_or_else(|| {
+                    format!(
+                        "MCP server {:?} inherits {name} from the environment, which Antigravity's on-disk MCP config cannot carry",
+                        server.name
+                    )
+                })?;
+                rendered.insert(name.clone(), value.clone());
+            }
+            servers.insert(
+                server.name.clone(),
+                serde_json::json!({
+                    "command": command,
+                    "args": args,
+                    "env": rendered,
+                    "timeoutSeconds": AGENT_MCP_TOOL_TIMEOUT.as_secs(),
+                }),
+            );
+        }
+        Ok(
+            serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": servers }))
+                .expect("an MCP server entry always serializes"),
+        )
+    }
+
     /// One `-c` value per server, defining it for one Codex process.
     ///
     /// Passed as `codex app-server -c <value>` rather than written into
@@ -442,6 +503,50 @@ mod tests {
         );
         let deck = codex_entry(&servers, "deck");
         assert!(deck.get("bearer_token_env_var").is_none());
+    }
+
+    #[test]
+    fn agy_config_carries_the_run_identity_and_the_long_timeout() {
+        let launch_env = BTreeMap::from([
+            ("CAIRN_RUN_ID".to_string(), "run-7".to_string()),
+            (
+                "CAIRN_MCP_SECRET".to_string(),
+                "never-asked-for".to_string(),
+            ),
+        ]);
+        let rendered = stdio().agy_mcp_config(&launch_env);
+        #[cfg(windows)]
+        {
+            // The Windows bearer is a secret and inherited by name; a file
+            // cannot carry it, so attachment is refused rather than rendered.
+            assert!(rendered.is_err());
+            return;
+        }
+        #[allow(unreachable_code)]
+        let config: serde_json::Value = serde_json::from_str(&rendered.unwrap()).unwrap();
+        let cairn = &config["mcpServers"]["cairn"];
+        assert_eq!(cairn["args"], serde_json::json!(["mcp"]));
+        assert_eq!(cairn["env"]["CAIRN_RUN_ID"], "run-7");
+        assert_eq!(
+            cairn["env"]["CAIRN_HOME_URI"],
+            "cairn://p/CAIRN/1/1/builder"
+        );
+        assert!(cairn["env"].get("CAIRN_MCP_SECRET").is_none());
+        assert_eq!(cairn["timeoutSeconds"], 604_800);
+    }
+
+    #[test]
+    fn agy_config_refuses_what_a_file_cannot_carry() {
+        assert!(stdio().agy_mcp_config(&BTreeMap::new()).is_err());
+        assert!(http().agy_mcp_config(&BTreeMap::new()).is_err());
+        let none = McpServers::new(Vec::new()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &none.agy_mcp_config(&BTreeMap::new()).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"mcpServers": {}})
+        );
     }
 
     #[test]
