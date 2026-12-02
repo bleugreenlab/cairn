@@ -233,11 +233,18 @@ fn provider_response(
     }
 }
 
+/// What Regular asks for: a page first. Some sites route on `Accept` alone
+/// (crates.io serves its page for `text/html` and answers `*/*` as an API call,
+/// a bodiless 404), so the default `*/*` is not enough.
+const REGULAR_ACCEPT: &str =
+    "text/html,application/xhtml+xml,text/markdown;q=0.9,text/plain;q=0.8,*/*;q=0.5";
+
 /// The built-in plain-HTTP fetch: an async reqwest GET with content-type-aware
-/// conversion.
+/// conversion. The shared client supplies Cairn's User-Agent.
 async fn regular_fetch(target: &str) -> Result<String, String> {
     let resp = cairn_tls::client()
         .get(target)
+        .header(reqwest::header::ACCEPT, REGULAR_ACCEPT)
         .send()
         .await
         .map_err(|e| format!("Failed to fetch `{target}`: {e}"))?;

@@ -102,7 +102,6 @@ pub async fn complete_manifest_flow(code: &str) -> Result<ManifestResponse, Stri
             "https://api.github.com/app-manifests/{code}/conversions"
         ))
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "Cairn")
         .send()
         .await
         .map_err(|e| format!("Failed to complete manifest flow: {e}"))?;

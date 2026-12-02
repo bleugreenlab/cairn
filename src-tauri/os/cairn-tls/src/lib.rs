@@ -18,7 +18,7 @@
 //!   `RequestBuilder::timeout` per request). Use it unless a setting only a
 //!   builder has (redirect policy, connect timeout, user agent) is needed.
 //! - [`client_builder`] and [`blocking_client_builder`]: a reqwest builder that
-//!   already carries the shared config. A client built from one should itself
+//!   already carries the shared config and [`USER_AGENT`]. A client built from one should itself
 //!   be kept, not rebuilt per call: a build still reads the system proxy
 //!   configuration and, for a blocking client, starts a thread.
 //! - [`websocket_config`]: the config for tungstenite's `Connector::Rustls`.
@@ -37,6 +37,17 @@ use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, RootCertStore};
 use tokio::sync::Notify;
+
+/// The User-Agent every client built here sends unless its caller sets its
+/// own. reqwest sends none by default, and sites such as crates.io and
+/// Wikipedia refuse a request without one; Wikipedia's policy asks for an
+/// identifying agent with a contact URL, so this names Cairn rather than
+/// impersonating a browser.
+pub const USER_AGENT: &str = concat!(
+    "Cairn/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://cairn.computer)"
+);
 
 /// The thread [`preload`] loads the store on, so a process sample names it.
 pub const LOADER_THREAD: &str = "cairn-tls-roots";
@@ -203,20 +214,26 @@ pub fn websocket_config() -> Arc<ClientConfig> {
     Arc::clone(&trust_for(Location::caller()).websocket)
 }
 
-/// An async reqwest builder that carries [`http_config`].
+/// An async reqwest builder that carries [`http_config`] and [`USER_AGENT`];
+/// a later `.user_agent(..)` replaces the agent.
 #[track_caller]
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls(http_config())
+    reqwest::Client::builder()
+        .use_preconfigured_tls(http_config())
+        .user_agent(USER_AGENT)
 }
 
-/// A blocking reqwest builder that carries [`http_config`].
+/// A blocking reqwest builder that carries [`http_config`] and [`USER_AGENT`];
+/// a later `.user_agent(..)` replaces the agent.
 #[track_caller]
 pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().use_preconfigured_tls(http_config())
+    reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(http_config())
+        .user_agent(USER_AGENT)
 }
 
 /// The process's shared async client: reqwest's defaults on [`http_config`],
-/// with no client-level timeout. A `Client` is a handle onto one connection
+/// sending [`USER_AGENT`], with no client-level timeout. A `Client` is a handle onto one connection
 /// pool; clone it freely.
 ///
 /// # Panics
@@ -228,6 +245,7 @@ pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .use_preconfigured_tls(trust_for(caller).http.clone())
+            .user_agent(USER_AGENT)
             .build()
             .expect("reqwest builds a client on the shared TLS config")
     })
