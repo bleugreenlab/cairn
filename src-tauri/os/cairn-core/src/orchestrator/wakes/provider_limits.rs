@@ -139,16 +139,20 @@ impl ProviderLimitHold {
             return None;
         }
         // A switch to another account has no shared instant to spread.
-        if self.boundary_source == "account_switch" {
-            return self.retry_not_before;
-        }
-        let Some(at) = self.retry_not_before else {
-            return self.updated_at.checked_add(SUPPLY_RECHECK_SECS);
+        let due = if self.boundary_source == "account_switch" {
+            self.retry_not_before?
+        } else if let Some(at) = self.retry_not_before {
+            let hash = self.id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+            at.checked_add((hash % 121) as i64)?
+        } else {
+            self.updated_at.checked_add(SUPPLY_RECHECK_SECS)?
         };
-        let hash = self.id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
-        at.checked_add((hash % 121) as i64)
+        Some(
+            self.launch_backoff_until()
+                .map_or(due, |backoff| due.max(backoff)),
+        )
     }
 
     pub fn due_at(&self, now: i64) -> Option<i64> {
@@ -2353,6 +2357,26 @@ mod tests {
             boundary_account_id: None,
             subject: None,
             resume_json: None,
+        }
+    }
+
+    #[test]
+    fn a_launch_backoff_is_not_immediately_due() {
+        for source in ["result_text", "account_switch", "recheck"] {
+            let mut hold = hold();
+            hold.boundary_source = source.into();
+            hold.launch_attempts = 1;
+            hold.launch_failures_json = r#"[{"at":1100,"retryable":true}]"#.into();
+            if source == "recheck" {
+                hold.retry_not_before = None;
+                hold.updated_at = 1;
+            }
+            let backoff = hold.launch_backoff_until().unwrap();
+            assert!(
+                hold.next_due_at().unwrap() >= backoff,
+                "the timer must not wake while resolve refuses launch backoff"
+            );
+            assert_eq!(hold.due_at(backoff - 1), None);
         }
     }
 

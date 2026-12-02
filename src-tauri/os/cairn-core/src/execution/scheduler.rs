@@ -36,6 +36,7 @@ use crate::storage::{LocalDb, RowExt};
 /// times, so recipe create/edit/delete lands within a minute without a poke
 /// channel back into core.
 const MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(60);
+const NO_PROGRESS_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A schedule-triggered recipe resolved to everything the loop needs to fire it.
 struct ScheduledRecipe {
@@ -491,7 +492,7 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         // the debounce would otherwise compute its next occurrence from now
         // and lose this one. Its hold snapshot is stale, and the supply pass
         // has already asked every hold, so holds sit that firing out.
-        let fire_error = fire_due(
+        let retry_delay = fire_due(
             &orch,
             &next_fires,
             &wake_schedules,
@@ -503,11 +504,11 @@ async fn run_scheduler_loop(orch: Orchestrator) {
             Utc::now(),
         )
         .await;
-        if fire_error {
-            // A failed fire writes no execution row, so its dedupe lookup still
-            // returns the same due time; cool down a full interval so a
-            // persistently failing recipe cannot hot-loop.
-            tokio::time::sleep(MAX_SLEEP).await;
+        if !retry_delay.is_zero() {
+            // A due fire can succeed without consuming its occurrence (for
+            // example, a thread with no run yet). Yield before reloading even
+            // when it did not fail, or the next due time can remain "now".
+            tokio::time::sleep(retry_delay).await;
         }
     }
 }
@@ -525,15 +526,15 @@ fn sort_oldest_first(holds: &mut [crate::orchestrator::wakes::ProviderLimitHold]
 }
 
 /// Fire every recipe, wake schedule and provider hold due at `wake`. Returns
-/// whether any of them failed.
+/// the minimum delay before trying again after an error or a no-op.
 async fn fire_due(
     orch: &Orchestrator,
     next_fires: &[(ScheduledRecipe, DateTime<Utc>)],
     wake_schedules: &[crate::orchestrator::wakes::WakeSchedule],
     provider_holds: &[crate::orchestrator::wakes::ProviderLimitHold],
     wake: DateTime<Utc>,
-) -> bool {
-    let mut fire_error = false;
+) -> std::time::Duration {
+    let mut retry_delay = std::time::Duration::ZERO;
     for recipe in due_at(next_fires, wake) {
         log::info!(
             "Firing scheduled recipe '{}' for project {}",
@@ -542,33 +543,39 @@ async fn fire_due(
         );
         if let Err(error) = fire_scheduled_recipe(orch, recipe).await {
             log::error!("Failed to fire scheduled recipe '{}': {}", recipe.id, error);
-            fire_error = true;
+            retry_delay = MAX_SLEEP;
         }
     }
     for schedule in wake_schedules {
         if schedule.due_at(wake.timestamp()).is_none() {
             continue;
         }
-        if let Err(error) =
-            crate::orchestrator::wakes::fire_wake_schedule(orch, schedule, wake.timestamp()).await
+        match crate::orchestrator::wakes::fire_wake_schedule(orch, schedule, wake.timestamp()).await
         {
-            log::error!("Failed to fire wake schedule '{}': {}", schedule.id, error);
-            fire_error = true;
+            Ok(true) => {}
+            Ok(false) => retry_delay = retry_delay.max(NO_PROGRESS_RETRY),
+            Err(error) => {
+                log::error!("Failed to fire wake schedule '{}': {}", schedule.id, error);
+                retry_delay = MAX_SLEEP;
+            }
         }
     }
     for hold in provider_holds {
         if hold.due_at(wake.timestamp()).is_none() {
             continue;
         }
-        if let Err(error) =
-            crate::orchestrator::wakes::resolve_provider_limit_hold(orch, hold, wake.timestamp())
-                .await
+        match crate::orchestrator::wakes::resolve_provider_limit_hold(orch, hold, wake.timestamp())
+            .await
         {
-            log::error!("Failed to resolve provider hold '{}': {error}", hold.id);
-            fire_error = true;
+            Ok(true) => {}
+            Ok(false) => retry_delay = retry_delay.max(NO_PROGRESS_RETRY),
+            Err(error) => {
+                log::error!("Failed to resolve provider hold '{}': {error}", hold.id);
+                retry_delay = MAX_SLEEP;
+            }
         }
     }
-    fire_error
+    retry_delay
 }
 
 /// Create a fresh issue for one scheduled fire and start the recipe as that
@@ -945,6 +952,57 @@ edges:
         assert!(
             due_at(&batch, fire - Duration::seconds(1)).is_empty(),
             "nothing fires before its instant"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_due_schedule_without_a_run_cannot_spin() {
+        let db = crate::storage::migrated_test_db("scheduler-no-run.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','PROJ','/tmp',1,1);
+             INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
+               VALUES('thread','p','general','active','none',1,1);",
+        )
+        .await
+        .unwrap();
+        let orch = orchestrator_with_config(db, tempfile::tempdir().unwrap().keep());
+        let schedule = crate::orchestrator::wakes::create_wake_schedule(
+            &orch.db.local,
+            "thread",
+            300_000,
+            "check later",
+            "agent",
+        )
+        .await
+        .unwrap();
+        let now = DateTime::from_timestamp(schedule.anchor_at, 0).unwrap();
+        for _ in 0..2 {
+            let schedules = crate::orchestrator::wakes::load_active_wake_schedules(&orch.db.local)
+                .await
+                .unwrap();
+            assert!(schedules[0].due_at(now.timestamp()).is_some());
+            let retry_delay = fire_due(&orch, &[], &schedules, &[], now).await;
+            assert_eq!(retry_delay, NO_PROGRESS_RETRY);
+            assert!(
+                !crate::orchestrator::wakes::fire_wake_schedule(
+                    &orch,
+                    &schedules[0],
+                    now.timestamp(),
+                )
+                .await
+                .unwrap(),
+                "the due occurrence is still waiting for its first run"
+            );
+        }
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT COUNT(*) FROM runs", ())
+                .await
+                .unwrap(),
+            Some(0)
         );
     }
 

@@ -4175,6 +4175,9 @@ impl Orchestrator {
                 });
             }
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+            // After a slow pass, reset the cadence instead of replaying
+            // every missed tick in a burst.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate first tick: at startup the pool is empty, and a
             // spawn's own admission check covers pressure between sweeps.
             interval.tick().await;

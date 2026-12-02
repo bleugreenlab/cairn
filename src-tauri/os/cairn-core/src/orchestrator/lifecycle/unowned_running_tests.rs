@@ -395,6 +395,27 @@ async fn child_unowned_pushes(db: &LocalDb) -> Vec<(String, String, String)> {
     .unwrap()
 }
 
+/// Turn `t1`'s operator failure entry: whether it is open, when it resolved,
+/// what it still owes, and the cause the sweep named.
+async fn failure_entry(db: &LocalDb) -> Option<(i64, Option<i64>, Option<i64>, Option<String>)> {
+    db.query_all(
+        "SELECT cause_open, resolved_at, owed_until, json_extract(detail_json, '$.cause')
+           FROM operator_notifications WHERE kind = 'agent_failed' AND source_id = 't1'",
+        (),
+        |row| {
+            Ok((
+                row.i64(0)?,
+                row.opt_i64(1)?,
+                row.opt_i64(2)?,
+                row.opt_text(3)?,
+            ))
+        },
+    )
+    .await
+    .unwrap()
+    .pop()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_it_moves() {
     let db = migrated().await;
@@ -421,10 +442,34 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
         )]
     );
 
-    // Every later tick sees the same episode and wakes nobody.
+    // Every later tick sees the same episode, wakes nobody, and leaves the
+    // operator's failure entry it already opened as it was.
+    let entry = failure_entry(&db).await;
+    assert_eq!(
+        entry,
+        Some((1, None, None, Some("liveness_unknown".to_string()))),
+        "the first report opens the entry with its cause"
+    );
+    // A snapshot alone would miss an UPDATE that writes the same values.
+    db.execute_script(
+        "CREATE TABLE report_updates(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+         INSERT INTO report_updates VALUES(1, 0);
+         CREATE TRIGGER count_report_updates AFTER UPDATE ON operator_notifications
+         WHEN OLD.kind = 'agent_failed' AND OLD.source_id = 't1'
+         BEGIN UPDATE report_updates SET n = n + 1 WHERE id = 1; END;",
+    )
+    .await
+    .unwrap();
     for _ in 0..2 {
         assert!(run_sweep(&orch).await.reported.is_empty());
     }
+    assert_eq!(
+        db.query_opt_i64("SELECT n FROM report_updates", ())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(failure_entry(&db).await, entry);
     assert_eq!(child_unowned_pushes(&db).await.len(), 1);
 
     // The child moves on: no undelivered fact for it survives the next sweep
