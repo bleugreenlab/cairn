@@ -7271,6 +7271,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/7969 does not move the number. Lint-only refactors on both sides of
+/// the link: the runner's writer queue boxes the `ExecutorMessage` it holds
+/// before encoding it, and the executor passes its heartbeat interval and
+/// silence watchdog to a session as one value. Neither is serialized; every
+/// frame, field, cadence and give-up is unchanged, so a runner talking to an
+/// older executor gets nothing wrong.
+///
 /// cairn/7930 does not move the number. An executor answers a warm managed-
 /// object preparation from the closures it already proved in this process,
 /// keeps its in-flight cache leases in memory only, and records pack last use

@@ -142,6 +142,30 @@ fn for_clients(url: &str, hostname: impl FnOnce() -> Option<String>) -> String {
     }
 }
 
+/// Where the served API's listener stands; `off` when nothing started one.
+pub fn listener_status() -> String {
+    LISTENER_STATUS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .unwrap_or_else(|| "off (no servedApi.bind or --served-api-listen)".to_string())
+}
+
+/// The provider key whose offers are local: Cairn's own inference
+/// deployments, which any live key may use.
+pub const LOCAL_PROVIDER: &str = cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
+
+/// The one remote provider outside clients may be granted.
+pub const REMOTE_PROVIDER: &str = crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
+
+/// Whether requests for `provider`'s models are served to outside clients:
+/// Cairn's own deployments, and OpenRouter, the remote provider a client can
+/// be granted (`cairn://models/clients`). Another provider is added here only
+/// together with a way to grant it.
+pub fn relays_to(provider: &str) -> bool {
+    provider == LOCAL_PROVIDER || provider == REMOTE_PROVIDER
+}
+
 #[cfg(test)]
 mod address_tests {
     use super::*;
@@ -169,28 +193,4 @@ mod address_tests {
         set_listener_status("off (no servedApi.bind or --served-api-listen)");
         assert_eq!(served_api_address(), None);
     }
-}
-
-/// Where the served API's listener stands; `off` when nothing started one.
-pub fn listener_status() -> String {
-    LISTENER_STATUS
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-        .unwrap_or_else(|| "off (no servedApi.bind or --served-api-listen)".to_string())
-}
-
-/// The provider key whose offers are local: Cairn's own inference
-/// deployments, which any live key may use.
-pub const LOCAL_PROVIDER: &str = cairn_models::types::catalog::INFERENCE_BACKEND_KEY;
-
-/// The one remote provider outside clients may be granted.
-pub const REMOTE_PROVIDER: &str = crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
-
-/// Whether requests for `provider`'s models are served to outside clients:
-/// Cairn's own deployments, and OpenRouter, the remote provider a client can
-/// be granted (`cairn://models/clients`). Another provider is added here only
-/// together with a way to grant it.
-pub fn relays_to(provider: &str) -> bool {
-    provider == LOCAL_PROVIDER || provider == REMOTE_PROVIDER
 }

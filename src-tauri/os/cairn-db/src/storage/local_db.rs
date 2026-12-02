@@ -3922,10 +3922,7 @@ async fn run_read_tx<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+    use std::sync::{atomic::Ordering, Arc};
 
     use tempfile::tempdir;
 

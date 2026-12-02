@@ -730,6 +730,7 @@ impl<V: Clone> GenerationCache<V> {
 
     /// The current correctness generation for a key. Advancing it is the only
     /// thing that makes a published value stale.
+    #[cfg(test)]
     pub(crate) fn generation(&self, key: &str) -> u64 {
         self.state
             .lock()
