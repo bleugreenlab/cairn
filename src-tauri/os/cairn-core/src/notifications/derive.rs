@@ -26,7 +26,8 @@ const SUMMARY_CHARS: usize = 160;
 /// statement that has a job aliased `j` and [`PLACE_JOINS`] in its FROM.
 pub(super) const PLACE_COLUMNS: &str =
     "j.id, j.node_name, j.uri_segment, parent.uri_segment, e.seq,
-    i.number, i.status, i.updated_at, th.name";
+    i.number, i.status, i.updated_at, th.name,
+    (parent.parent_job_id IS NOT NULL AND COALESCE(parent.agent_config_id, '') <> 'workflow')";
 pub(super) const PLACE_JOINS: &str = "LEFT JOIN jobs parent ON parent.id = j.parent_job_id
     LEFT JOIN executions e ON e.id = j.execution_id
     LEFT JOIN issues i ON i.id = j.issue_id
@@ -48,6 +49,12 @@ pub(super) struct JobPlace {
     #[cfg(test)]
     issue_updated_at: Option<i64>,
     thread_name: Option<String>,
+    /// The job's parent is itself a task, so the joined columns name only one
+    /// of the generations its address carries.
+    nested: bool,
+    /// The job's canonical home, resolved from its whole ancestry for a
+    /// nested job by [`resolve_nested_places`].
+    home: Option<String>,
 }
 
 impl JobPlace {
@@ -64,6 +71,8 @@ impl JobPlace {
             #[cfg(test)]
             issue_updated_at: row.opt_i64(at + 7)?,
             thread_name: row.opt_text(at + 8)?,
+            nested: row.opt_i64(at + 9)?.unwrap_or(0) != 0,
+            home: None,
         })
     }
 
@@ -83,6 +92,9 @@ impl JobPlace {
     }
 
     pub(super) fn uri(&self, project_key: &str) -> String {
+        if let Some(home) = &self.home {
+            return home.clone();
+        }
         if let Some((number, seq, segment)) = self.node_address() {
             return uri::build_job_base_uri(
                 project_key,
@@ -103,6 +115,9 @@ impl JobPlace {
 
     /// The address of the job's named artifact, or the job's own address.
     fn artifact_uri(&self, project_key: &str, output_name: Option<&str>) -> String {
+        if let (Some(home), Some(name)) = (&self.home, output_name) {
+            return format!("{home}/{name}");
+        }
         match (self.node_address(), output_name) {
             (Some((number, seq, segment)), Some(name)) => match self.parent_segment.as_deref() {
                 Some(parent) => uri::build_task_artifact_uri_named(
@@ -779,11 +794,29 @@ pub(super) async fn stored(
             );
         }
     }
+    resolve_nested_places(db, rows.iter_mut().map(|row| &mut row.place)).await;
     let vocabulary = crate::execution::gates::authoring::gate_vocabulary();
     Ok(rows
         .into_iter()
         .filter_map(|row| render(project, row, now, &vocabulary))
         .collect())
+}
+
+/// Give each place whose job is a task of a task its canonical home.
+///
+/// The place's joined columns carry one parent generation, which is the whole
+/// address of a node or a direct task; a deeper task's address carries every
+/// generation down from its node, so it is taken from the one job-to-home
+/// resolution instead. Delegation is rarely nested, so this is usually a no-op.
+async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'a mut JobPlace>) {
+    for place in places.filter(|place| place.nested) {
+        if let Some(job_id) = place.job_id.as_deref() {
+            place.home = crate::jobs::queries::home_uri_for_job(db, job_id)
+                .await
+                .ok()
+                .flatten();
+        }
+    }
 }
 
 /// What the registered hold sources report for the project.

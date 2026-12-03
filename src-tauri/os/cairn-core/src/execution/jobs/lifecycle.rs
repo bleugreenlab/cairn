@@ -711,6 +711,7 @@ fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             number,
             exec_seq,
             node_id,
+            task_name: None,
         }
         | CairnResource::NodeCalls {
             project,
@@ -852,6 +853,13 @@ fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             exec_seq,
             node_id,
             task_name,
+        }
+        | CairnResource::NodeTasks {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name: Some(task_name),
         } => Some(PushJobCoordinate::Task {
             project,
             number,
@@ -922,24 +930,32 @@ async fn push_job_coordinate_exists(
                     node,
                     task,
                 } => {
-                    let mut rows = conn
-                        .query(
-                            "SELECT EXISTS(
-                           SELECT 1 FROM jobs j
-                           JOIN jobs parent ON parent.id = j.parent_job_id
-                           JOIN projects p ON p.id = j.project_id
-                           JOIN issues i ON i.id = j.issue_id
-                           JOIN executions e ON e.id = j.execution_id
-                           WHERE p.key = ?1 AND i.number = ?2 AND e.seq = ?3
-                             AND parent.uri_segment = ?4 AND j.uri_segment = ?5
-                             AND j.agent_config_id != 'workflow'
-                         )",
-                            params![project, number as i64, exec_seq as i64, node, task],
-                        )
-                        .await?;
-                    rows.next()
-                        .await?
-                        .is_some_and(|row| row.i64(0).unwrap_or(0) != 0)
+                    let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                        conn,
+                        &project,
+                        number,
+                        exec_seq,
+                        &node,
+                        Some(&task),
+                    )
+                    .await?;
+                    match job_id {
+                        None => false,
+                        Some(job_id) => {
+                            let mut rows = conn
+                                .query(
+                                    "SELECT EXISTS(
+                                       SELECT 1 FROM jobs
+                                       WHERE id = ?1 AND agent_config_id != 'workflow'
+                                     )",
+                                    params![job_id],
+                                )
+                                .await?;
+                            rows.next()
+                                .await?
+                                .is_some_and(|row| row.i64(0).unwrap_or(0) != 0)
+                        }
+                    }
                 }
             };
             Ok(exists)

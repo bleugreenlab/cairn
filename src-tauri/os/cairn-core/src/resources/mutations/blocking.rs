@@ -15,7 +15,7 @@ use crate::models::question::QuestionAnswer;
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use cairn_common::protocol::CallbackResponse;
-use cairn_uri::{build_node_uri, parse_uri, CairnResource};
+use cairn_uri::{parse_uri, CairnResource};
 use serde::{Deserialize, Serialize};
 
 /// A blocking append routed to a node's tasks/questions collection.
@@ -580,24 +580,23 @@ async fn question_memo(
     }))
 }
 
-/// Node-tasks URI coordinates: `(project_key, number, exec_seq, node_id)`.
-type NodeTasksCoords = (String, i32, i32, String);
+/// Tasks-collection URI coordinates:
+/// `(project_key, number, exec_seq, node_id, task_path)`. `task_path` is `Some`
+/// when the collection is a sub-agent task's own, which delegates the way its
+/// node does.
+type NodeTasksCoords = (String, i32, i32, String, Option<String>);
 
-/// Extract the node coordinates from a tasks-collection append target.
-/// Returns `None` if the target is not a `NodeTasks` URI.
+/// Extract the owning job's coordinates from a tasks-collection append target.
+/// Returns `None` if the target is not a tasks collection.
 fn node_tasks_coords(target: &str) -> Option<NodeTasksCoords> {
-    match parse_uri(target) {
-        Some(CairnResource::NodeTasks {
+    match cairn_uri::delegate_thread_descendant(parse_uri(target)?).ok()? {
+        CairnResource::NodeTasks {
             project,
             number,
             exec_seq,
             node_id,
-        }) => Some((project, number, exec_seq, node_id)),
-        Some(CairnResource::Thread {
-            project,
-            name,
-            path,
-        }) if path == ["tasks"] => Some((project, 0, 0, name)),
+            task_name,
+        } => Some((project, number, exec_seq, node_id, task_name)),
         _ => None,
     }
 }
@@ -727,11 +726,9 @@ async fn run_tasks_group(
             "A tasks append cannot mix self-targeted and cross-node targets in one call",
         ),
         TaskRoute::SelfNode => run_self_task_spawn(orch, request, &tasks, indices).await,
-        TaskRoute::CrossNode => {
-            run_cross_node_task_spawn(orch, &tasks, &routing.target_job_ids, &coords)
-                .await
-                .into()
-        }
+        TaskRoute::CrossNode => run_cross_node_task_spawn(orch, &tasks, &routing.target_job_ids)
+            .await
+            .into(),
     }
 }
 
@@ -850,9 +847,14 @@ async fn resolve_task_routing(
         .await
         .map_err(|e| format!("Failed to resolve caller node for task spawn: {e}"))?;
     let mut target_job_ids: Vec<String> = Vec::with_capacity(coords.len());
-    for (project, number, exec_seq, node_id) in coords {
+    for (project, number, exec_seq, node_id, task_name) in coords {
         let job_id = crate::resources::resolve_node_or_task_job_id(
-            db, project, *number, *exec_seq, node_id, None,
+            db,
+            project,
+            *number,
+            *exec_seq,
+            node_id,
+            task_name.as_deref(),
         )
         .await?;
         target_job_ids.push(job_id);
@@ -937,7 +939,6 @@ async fn run_cross_node_task_spawn(
     orch: &Orchestrator,
     tasks: &[TaskPayload],
     target_job_ids: &[String],
-    coords: &[NodeTasksCoords],
 ) -> String {
     // Reject up front so a caller who attached a schema learns their contract
     // cannot be honored here, instead of receiving a silent freeform result.
@@ -949,7 +950,6 @@ async fn run_cross_node_task_spawn(
     let mut ignored_fork = false;
     for (idx, task) in tasks.iter().enumerate() {
         let target_job_id = &target_job_ids[idx];
-        let (project, number, exec_seq, node_id) = &coords[idx];
         // Cross-node always starts a fresh session; forking another node's
         // session is not meaningful for a rescue.
         if matches!(task.session, Some(TaskSessionMode::Fork)) {
@@ -964,9 +964,11 @@ async fn run_cross_node_task_spawn(
         };
         match crate::execution::jobs::create_child_task(orch, input) {
             Ok(result) => {
-                let uri =
-                    cross_node_task_uri(orch, project, *number, *exec_seq, node_id, &result.job_id)
-                        .await;
+                let uri = crate::jobs::queries::home_uri_for_job(&orch.db.local, &result.job_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| result.job_id.clone());
                 lines.push(format!("- {} ({})", uri, task.description));
             }
             // Surface clear errors (e.g. target node has no branch coordinate) rather than
@@ -990,35 +992,6 @@ async fn run_cross_node_task_spawn(
         );
     }
     result
-}
-
-/// Build the canonical task URI (`.../{node}/task/{segment}`) for a freshly
-/// created cross-node child job, from the target node coordinates and the
-/// child's allocated `uri_segment`.
-async fn cross_node_task_uri(
-    orch: &Orchestrator,
-    project: &str,
-    number: i32,
-    exec_seq: i32,
-    node_id: &str,
-    job_id: &str,
-) -> String {
-    let node_uri = build_node_uri(project, number, exec_seq, node_id);
-    let segment = job_uri_segment(orch, job_id)
-        .await
-        .unwrap_or_else(|| job_id.to_string());
-    format!("{}/task/{}", node_uri, segment)
-}
-
-/// Read a job's allocated `uri_segment`, if any.
-async fn job_uri_segment(orch: &Orchestrator, job_id: &str) -> Option<String> {
-    let job_id = job_id.to_string();
-    orch.db
-        .local
-        .query_opt_text("SELECT uri_segment FROM jobs WHERE id = ?1", (job_id,))
-        .await
-        .ok()
-        .flatten()
 }
 
 /// Pure: given recent assistant-event `data` blobs (newest first), return the id
@@ -2243,7 +2216,18 @@ mod blocking_group_tests {
         // Query strings on the target do not break extraction.
         assert_eq!(
             node_tasks_coords("cairn://p/cairn/42/2/planner/tasks?limit=5"),
-            Some(("cairn".to_string(), 42, 2, "planner".to_string()))
+            Some(("cairn".to_string(), 42, 2, "planner".to_string(), None))
+        );
+        // A task's own collection names the task path that owns it.
+        assert_eq!(
+            node_tasks_coords("cairn://p/cairn/42/2/planner/task/probe/task/deep/tasks"),
+            Some((
+                "cairn".to_string(),
+                42,
+                2,
+                "planner".to_string(),
+                Some("probe/task/deep".to_string())
+            ))
         );
         // Non-tasks targets yield no coordinates.
         assert_eq!(
@@ -2365,6 +2349,37 @@ mod blocking_group_tests {
             .unwrap();
         assert_eq!(renamed_route.target_job_ids, vec!["job-thread".to_string()]);
         assert_eq!(renamed_route.route, TaskRoute::SelfNode);
+
+        // A sub-agent task's `cairn:~/tasks` is its own collection. Appended by
+        // the task's run it resolves to the TASK's job and routes self, so the
+        // grandchild spawns under the task through the canonical pipeline; a
+        // nested task resolves by its whole task path.
+        for sql in [
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('job-probe', 'exec-1', 'issue-1', 'proj-1', 'job-builder', 'probe', 'running', 1, 1, 'probe')",
+            "INSERT INTO runs(id, job_id, issue_id, created_at, updated_at) VALUES ('run-probe', 'job-probe', 'issue-1', 1, 1)",
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, node_name, status, created_at, updated_at, uri_segment) VALUES ('job-deep', 'exec-1', 'issue-1', 'proj-1', 'job-probe', 'deep', 'running', 1, 1, 'deep')",
+            "INSERT INTO runs(id, job_id, issue_id, created_at, updated_at) VALUES ('run-deep', 'job-deep', 'issue-1', 1, 1)",
+        ] {
+            exec(&db, sql).await;
+        }
+        let probe = node_tasks_coords("cairn://p/mcp/1/1/builder/task/probe/tasks").unwrap();
+        let task_route = resolve_task_routing(&db, "run-probe", std::slice::from_ref(&probe))
+            .await
+            .unwrap();
+        assert_eq!(task_route.target_job_ids, vec!["job-probe".to_string()]);
+        assert_eq!(task_route.route, TaskRoute::SelfNode);
+        let deep =
+            node_tasks_coords("cairn://p/mcp/1/1/builder/task/probe/task/deep/tasks").unwrap();
+        let deep_route = resolve_task_routing(&db, "run-deep", std::slice::from_ref(&deep))
+            .await
+            .unwrap();
+        assert_eq!(deep_route.target_job_ids, vec!["job-deep".to_string()]);
+        assert_eq!(deep_route.route, TaskRoute::SelfNode);
+        // The same deep collection addressed by its parent task is cross-node.
+        let parent_into_child = resolve_task_routing(&db, "run-probe", std::slice::from_ref(&deep))
+            .await
+            .unwrap();
+        assert_eq!(parent_into_child.route, TaskRoute::CrossNode);
     }
 
     #[test]

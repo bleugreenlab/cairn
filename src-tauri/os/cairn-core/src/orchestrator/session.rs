@@ -1880,6 +1880,7 @@ async fn find_peer_agents(
         return Ok(peers);
     };
 
+    let mut listed = Vec::new();
     while let Some(row) = rows.next().await? {
         let job_id = row.text(0)?;
         if current_job_id.as_deref() == Some(job_id.as_str()) {
@@ -1900,11 +1901,26 @@ async fn find_peer_agents(
             &uri_segment,
             parent_uri_segment.as_deref(),
         );
-        peers.push(PeerAgent {
-            node_name,
-            status,
-            uri,
-        });
+        listed.push((
+            job_id,
+            parent_uri_segment.is_some(),
+            PeerAgent {
+                node_name,
+                status,
+                uri,
+            },
+        ));
+    }
+    drop(rows);
+    for (job_id, is_task, mut peer) in listed {
+        // A task of a task carries every generation in its address, which
+        // the one job-to-home resolution assembles.
+        if is_task {
+            if let Some(home) = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await? {
+                peer.uri = home;
+            }
+        }
+        peers.push(peer);
     }
     Ok(peers)
 }

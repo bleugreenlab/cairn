@@ -647,7 +647,12 @@ impl CairnResource {
                 number,
                 exec_seq,
                 node_id,
-            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "tasks"),
+                task_name,
+            } => self.job(
+                ctx,
+                Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
+                Some("tasks".to_string()),
+            ),
             Self::NodeCalls {
                 project,
                 number,

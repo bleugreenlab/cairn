@@ -153,6 +153,19 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
     }
 
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    // A task nested under a thread's task folds into one task path, as it does
+    // under a node (`TASK_PATH_SEPARATOR`).
+    let nested_task = match segments.as_slice() {
+        ["task", _, "task", _, ..] => crate::types::fold_task_path(&segments, 1),
+        _ => None,
+    };
+    let segments: Vec<&str> = match &nested_task {
+        Some((task_path, rest)) => ["task", task_path.as_str()]
+            .into_iter()
+            .chain(segments[*rest..].iter().copied())
+            .collect(),
+        None => segments,
+    };
     let delegated = match segments.as_slice() {
         // The thread itself, which is not a node-family resource.
         [] => {
@@ -248,7 +261,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         // A session's feed IS the thread's: the cursor keys on the thread row,
         // so it is the same reading position across every session.
         ["feed"] => at_thread!(HomeFeed, task_name: None),
-        ["tasks"] => at_thread!(NodeTasks),
+        ["tasks"] => at_thread!(NodeTasks, task_name: None),
         // A session's `checks` is the session job's, as a node's is its job's:
         // the check requests it filed, and the door it files them through. A
         // request names its own revision, so it needs no branch from its filer;
@@ -303,6 +316,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ),
         ["task", task, "feed"] => at_thread!(
             HomeFeed,
+            task_name: Some((*task).to_string()),
+        ),
+        ["task", task, "tasks"] => at_thread!(
+            NodeTasks,
             task_name: Some((*task).to_string()),
         ),
         ["task", task, "messages"] => at_thread!(TaskMessages, task_name: (*task).to_string()),

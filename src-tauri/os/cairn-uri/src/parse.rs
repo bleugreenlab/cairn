@@ -2,7 +2,7 @@
 
 use super::build::{canonical_project, decode_path_segment};
 use super::types::{
-    is_reserved_node_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
+    fold_task_path, is_reserved_node_segment, AttachmentRef, AttachmentScopeRef, CairnResource,
     DEFAULT_BROWSER_SLUG, PROJECT_SCOPE,
 };
 use crate::thread_name::validate_thread_name;
@@ -115,6 +115,26 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     if parts.iter().any(|part| part.is_empty()) {
         return None;
     }
+    // A task nested under a task folds its whole chain into one task path
+    // (`TASK_PATH_SEPARATOR`), so every task-level arm below reads it as it
+    // reads a direct child.
+    let nested_task = match parts.as_slice() {
+        [PROJECT_SCOPE, _, number, exec_seq, _, "task", _, "task", _, ..]
+            if parse_positive_i32(number).is_some() && parse_positive_i32(exec_seq).is_some() =>
+        {
+            fold_task_path(&parts, 6)
+        }
+        _ => None,
+    };
+    let parts: Vec<&str> = match &nested_task {
+        Some((task_path, rest)) => parts[..6]
+            .iter()
+            .copied()
+            .chain([task_path.as_str()])
+            .chain(parts[*rest..].iter().copied())
+            .collect(),
+        None => parts,
+    };
 
     match parts.as_slice() {
         ["db"] => Some(CairnResource::Db),
@@ -969,6 +989,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
+                task_name: None,
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls"] => {
@@ -1081,6 +1102,15 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "feed"] => {
             Some(CairnResource::HomeFeed {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: Some((*task_name).to_string()),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "tasks"] => {
+            Some(CairnResource::NodeTasks {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,

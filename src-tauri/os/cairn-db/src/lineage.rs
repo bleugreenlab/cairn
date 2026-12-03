@@ -122,7 +122,8 @@ pub async fn home_uri_for_job_conn(
                 "SELECT p.key, i.number, COALESCE(e.seq, 1), j.uri_segment,
                         parent.uri_segment, j.agent_config_id, t.name,
                         (j.thread_id IS NOT NULL AND {session}) AS is_thread_session,
-                        j.service_thread_id, st.name AS service_thread_name
+                        j.service_thread_id, st.name AS service_thread_name,
+                        j.parent_job_id
                  FROM jobs j
                  LEFT JOIN issues i ON i.id = j.issue_id
                  LEFT JOIN jobs parent ON j.parent_job_id = parent.id
@@ -165,23 +166,108 @@ pub async fn home_uri_for_job_conn(
     // Resolving a task here is what gives it a home URI at all: without one the
     // run cannot start, and every task spawned from a thread died at
     // `session_start_failed` before its agent spoke.
-    if let Some(name) = row.opt_text(6)? {
-        let is_session = row.opt_i64(7)?.unwrap_or_default() != 0;
-        return Ok(match (is_session, segment) {
-            (true, _) => Some(cairn_uri::build_thread_uri(&key, &name)),
-            (false, Some(segment)) => Some(cairn_uri::build_thread_task_uri(&key, &name, &segment)),
-            (false, None) => None,
+    let thread_name = row.opt_text(6)?;
+    let is_session = row.opt_i64(7)?.unwrap_or_default() != 0;
+    let issue_number = row.opt_i64(1)?;
+    let seq = row.i64(2)? as i32;
+    let is_workflow = row.opt_text(5)?.as_deref() == Some("workflow");
+    let parent_job_id = row.opt_text(10)?;
+    drop(rows);
+    let Some(segment) = segment else {
+        return Ok(match (thread_name, is_session) {
+            (Some(name), true) => Some(cairn_uri::build_thread_uri(&key, &name)),
+            _ => None,
         });
+    };
+    // A task's address hangs beneath its address root (the node or thread
+    // session that owns the tree), carrying every task generation between them
+    // as its task path. A workflow is addressed as a node of its own.
+    let ancestry = match parent_job_id.filter(|_| !is_workflow && !is_session) {
+        Some(parent) => match task_ancestry_conn(conn, &parent).await? {
+            Some(ancestry) => Some(ancestry),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let task_path = match &ancestry {
+        Some(ancestry) => ancestry
+            .generations
+            .iter()
+            .fold(segment.clone(), |path, parent| {
+                cairn_uri::join_task_path(parent, &path)
+            }),
+        None => segment.clone(),
+    };
+    if let Some(name) = thread_name {
+        return Ok(Some(if is_session {
+            cairn_uri::build_thread_uri(&key, &name)
+        } else {
+            cairn_uri::build_thread_task_uri(&key, &name, &task_path)
+        }));
     }
-    let Some(number) = row.opt_i64(1)? else {
+    let Some(number) = issue_number else {
         return Ok(None);
     };
-    let number = number as i32;
-    let seq = row.i64(2)? as i32;
-    let parent_segment = row.opt_text(4)?;
-    let is_workflow = row.opt_text(5)?.as_deref() == Some("workflow");
-    let parent_segment = (!is_workflow).then_some(parent_segment).flatten();
-    Ok(segment.map(|seg| {
-        cairn_uri::build_job_base_uri(&key, number, seq, &seg, parent_segment.as_deref())
-    }))
+    let root_segment = ancestry.map(|ancestry| ancestry.root_segment);
+    Ok(Some(cairn_uri::build_job_base_uri(
+        &key,
+        number as i32,
+        seq,
+        &task_path,
+        root_segment.as_deref(),
+    )))
+}
+
+/// The jobs between a task and the root its address hangs from.
+struct TaskAncestry {
+    /// The address root's own segment: the node, or `thread` for a session.
+    root_segment: String,
+    /// Each task generation strictly between the root and the job, nearest
+    /// the job first.
+    generations: Vec<String>,
+}
+
+/// How many task generations an address walk follows before it calls the
+/// lineage broken. Far deeper than any delegation goes; it exists so a
+/// corrupt `parent_job_id` cycle ends in `None` instead of a hang.
+const MAX_TASK_DEPTH: usize = 64;
+
+/// Walk up from `parent_job_id` to the job's address root: the first ancestor
+/// with no parent, or a workflow (which is addressed as a node). `None` when
+/// any job on the way has no segment yet or the walk never ends.
+async fn task_ancestry_conn(
+    conn: &crate::storage::TrackedConnection,
+    parent_job_id: &str,
+) -> Result<Option<TaskAncestry>, DbError> {
+    let mut generations = Vec::new();
+    let mut current = parent_job_id.to_string();
+    for _ in 0..MAX_TASK_DEPTH {
+        let mut rows = conn
+            .query(
+                "SELECT parent_job_id, uri_segment, agent_config_id FROM jobs WHERE id = ?1",
+                params![current.as_str()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let parent = row.opt_text(0)?;
+        let Some(segment) = row.opt_text(1)? else {
+            return Ok(None);
+        };
+        let is_workflow = row.opt_text(2)?.as_deref() == Some("workflow");
+        match parent {
+            Some(parent) if !is_workflow => {
+                generations.push(segment);
+                current = parent;
+            }
+            _ => {
+                return Ok(Some(TaskAncestry {
+                    root_segment: segment,
+                    generations,
+                }))
+            }
+        }
+    }
+    Ok(None)
 }

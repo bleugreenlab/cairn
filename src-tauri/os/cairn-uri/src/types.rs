@@ -60,6 +60,45 @@ pub fn is_reserved_node_segment(segment: &str) -> bool {
     RESERVED_NODE_SEGMENTS.contains(&segment)
 }
 
+/// What joins the generations of a task path.
+///
+/// A sub-agent task may delegate a task of its own, and that grandchild is
+/// addressed beneath its parent exactly as any task is beneath its owner:
+/// `…/{node}/task/{child}/task/{grandchild}`. A task's segment is unique only
+/// among its siblings, so a nested task cannot be addressed flat under the
+/// node. Every task-scoped variant therefore carries the whole chain in its
+/// `task_name` as a TASK PATH — `child/task/grandchild` — so each builder that
+/// renders `…/task/{task_name}` emits the nested address with no case of its
+/// own, and the parser folds the chain back into one value. A direct child's
+/// task path is just its segment.
+pub const TASK_PATH_SEPARATOR: &str = "/task/";
+
+/// The generations of a task path, outermost first: `a/task/b` yields `a`, `b`.
+pub fn task_path_segments(task_path: &str) -> impl Iterator<Item = &str> {
+    task_path.split(TASK_PATH_SEPARATOR)
+}
+
+/// The task path of `child` delegated by the task at `parent`.
+pub fn join_task_path(parent: &str, child: &str) -> String {
+    format!("{parent}{TASK_PATH_SEPARATOR}{child}")
+}
+
+/// Fold a nested task chain into one task path.
+///
+/// `segments[first]` is the first generation's segment, just after a `task`
+/// keyword. While the next two segments are `task, <name>`, the chain goes one
+/// generation deeper. Returns the folded path and the index of the first
+/// segment after it, or `None` when there is no second generation (a direct
+/// child needs no folding). A trailing lone `task` is not a generation: it is
+/// left for the caller's grammar to refuse.
+pub(crate) fn fold_task_path(segments: &[&str], first: usize) -> Option<(String, usize)> {
+    let mut last = first;
+    while last + 2 < segments.len() && segments[last + 1] == "task" {
+        last += 2;
+    }
+    (last > first).then(|| (segments[first..=last].join("/"), last + 1))
+}
+
 /// One question's coordinates, borrowed from a `NodeQuestion` or a
 /// `TaskQuestion` (see [`CairnResource::as_question`]). `task_name` is `Some`
 /// when a sub-agent task beneath `node_id` asked it.
@@ -548,12 +587,18 @@ pub enum CairnResource {
         node_id: String,
         task_name: Option<String>,
     },
-    /// Delegated sub-agent tasks owned by a node job (collection).
+    /// Delegated sub-agent tasks owned by a job (collection).
+    ///
+    /// Addressed exactly as [`Self::JobTodos`] is: `task_name: None` is a node's
+    /// (or thread session's) own collection, `Some(path)` a sub-agent task's,
+    /// because a task may delegate too and the tasks it spawns nest beneath it
+    /// (see [`TASK_PATH_SEPARATOR`]).
     NodeTasks {
         project: String,
         number: i32,
         exec_seq: i32,
         node_id: String,
+        task_name: Option<String>,
     },
     /// Ephemeral agent calls owned by a node job (collection, CAIRN-2481).
     NodeCalls {

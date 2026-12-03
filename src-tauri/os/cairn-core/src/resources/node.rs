@@ -1459,67 +1459,48 @@ struct TaskListItem {
     has_artifact: bool,
 }
 
+/// The tasks a job delegated: a node's (`task_name: None`) or a sub-agent
+/// task's own, whose children are addressed beneath its task path.
 pub(super) async fn read_node_tasks(
     db: &LocalDb,
     project_key: &str,
     number: i32,
     exec_seq: i32,
     node_name: &str,
+    task_name: Option<&str>,
     live_resolvers: &HashSet<String>,
 ) -> String {
-    let read = read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
-        Box::pin(async move {
-            let mut listed: Vec<(String, TaskListItem)> = Vec::new();
-            if let Ok(mut rows) = conn
-                .query(
-                    "
-                    SELECT id, uri_segment, agent_config_id, task_description, status
-                    FROM jobs
-                    WHERE parent_job_id = ?1
-                    ORDER BY task_index ASC, created_at ASC
-                    ",
-                    (job.id.as_str(),),
-                )
-                .await
-            {
-                while let Ok(Some(row)) = rows.next().await {
-                    let (Ok(task_id), Ok(segment), Ok(agent), Ok(description), Ok(status)) = (
-                        row.text(0),
-                        row.opt_text(1),
-                        row.opt_text(2),
-                        row.opt_text(3),
-                        row.text(4),
-                    ) else {
-                        continue;
-                    };
-                    let segment = segment.unwrap_or_else(|| "task".to_string());
-                    listed.push((
-                        task_id.clone(),
-                        TaskListItem {
-                            job_id: task_id,
-                            segment,
-                            agent,
-                            description,
-                            status,
-                            has_artifact: false,
-                        },
-                    ));
-                }
-            }
-            let mut tasks = Vec::with_capacity(listed.len());
-            for (task_id, mut task) in listed {
-                task.has_artifact = has_artifact_for_job(conn, &task_id).await;
-                tasks.push(task);
-            }
-            tasks
+    let read = match task_name {
+        None => read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
+            list_delegated_tasks(conn, &job.id)
         })
-    });
-    let tasks = match read.await {
-        Ok((_, tasks)) => tasks,
+        .await
+        .map(|(_, tasks)| tasks),
+        Some(task_name) => read_task_rows(
+            db,
+            project_key,
+            number,
+            exec_seq,
+            node_name,
+            task_name,
+            |conn, _, task| list_delegated_tasks(conn, &task.id),
+        )
+        .await
+        .map(|(_, _, tasks)| tasks),
+    };
+    let tasks = match read {
+        Ok(tasks) => tasks,
         Err(error) => return error,
     };
+    let child_path = |segment: &str| match task_name {
+        Some(owner) => cairn_uri::join_task_path(owner, segment),
+        None => segment.to_string(),
+    };
 
-    let mut output = format!("# Tasks — {}\n\n", node_name);
+    let mut output = match task_name {
+        Some(owner) => format!("# Tasks — {node_name} / {owner}\n\n"),
+        None => format!("# Tasks — {}\n\n", node_name),
+    };
     if tasks.is_empty() {
         output.push_str("No delegated tasks yet.\n\n");
     } else {
@@ -1547,7 +1528,8 @@ pub(super) async fn read_node_tasks(
                 .filter(|value| !value.is_empty())
                 .or_else(|| agent.clone())
                 .unwrap_or_default();
-            let chat_uri = build_task_chat_uri(project_key, number, exec_seq, node_name, segment);
+            let path = child_path(segment);
+            let chat_uri = build_task_chat_uri(project_key, number, exec_seq, node_name, &path);
             let mut detail = format!(
                 "- [{}]({}) [{}]{} — chat: {}",
                 segment,
@@ -1563,7 +1545,7 @@ pub(super) async fn read_node_tasks(
             if *has_artifact {
                 detail.push_str(&format!(
                     " · artifact: {}",
-                    build_task_artifact_uri(project_key, number, exec_seq, node_name, segment),
+                    build_task_artifact_uri(project_key, number, exec_seq, node_name, &path),
                 ));
             } else if status == "failed" || status == "cancelled" {
                 detail.push_str(&format!(" — {status}, no verdict"));
@@ -1577,6 +1559,58 @@ pub(super) async fn read_node_tasks(
         output.push('\n');
     }
     output
+}
+
+/// The delegated children of `owner_job_id`, in spawn order.
+fn list_delegated_tasks<'a>(
+    conn: &'a TrackedConnection,
+    owner_job_id: &'a str,
+) -> BoxFuture<'a, Vec<TaskListItem>> {
+    Box::pin(async move {
+        let mut listed: Vec<(String, TaskListItem)> = Vec::new();
+        if let Ok(mut rows) = conn
+            .query(
+                "
+                    SELECT id, uri_segment, agent_config_id, task_description, status
+                    FROM jobs
+                    WHERE parent_job_id = ?1
+                    ORDER BY task_index ASC, created_at ASC
+                    ",
+                (owner_job_id,),
+            )
+            .await
+        {
+            while let Ok(Some(row)) = rows.next().await {
+                let (Ok(task_id), Ok(segment), Ok(agent), Ok(description), Ok(status)) = (
+                    row.text(0),
+                    row.opt_text(1),
+                    row.opt_text(2),
+                    row.opt_text(3),
+                    row.text(4),
+                ) else {
+                    continue;
+                };
+                let segment = segment.unwrap_or_else(|| "task".to_string());
+                listed.push((
+                    task_id.clone(),
+                    TaskListItem {
+                        job_id: task_id,
+                        segment,
+                        agent,
+                        description,
+                        status,
+                        has_artifact: false,
+                    },
+                ));
+            }
+        }
+        let mut tasks = Vec::with_capacity(listed.len());
+        for (task_id, mut task) in listed {
+            task.has_artifact = has_artifact_for_job(conn, &task_id).await;
+            tasks.push(task);
+        }
+        tasks
+    })
 }
 
 /// Summarize a stored questions JSON array into a single human-readable line.

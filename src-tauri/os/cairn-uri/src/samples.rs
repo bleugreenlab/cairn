@@ -76,7 +76,12 @@ macro_rules! resource_samples {
 /// one per word, so a reader that learns the grammar from samples (the
 /// refusal) knows every word at that place and not only the sample's. A pack
 /// item's `<kind>` segment is one of the [`crate::LibraryKind`] plurals.
+///
+/// A node's own tasks collection and a nested task (a task path two
+/// generations deep, see [`crate::TASK_PATH_SEPARATOR`]) are further shapes
+/// of variants the table samples once.
 pub fn vocabulary_instances() -> Vec<CairnResource> {
+    let nested = format!("{}/task/probe", task());
     crate::LibraryKind::ALL
         .into_iter()
         .map(|item_kind| CairnResource::PackItem {
@@ -84,6 +89,29 @@ pub fn vocabulary_instances() -> Vec<CairnResource> {
             item_kind,
             name: "build".to_string(),
         })
+        .chain([
+            CairnResource::NodeTasks {
+                project: project(),
+                number: 42,
+                exec_seq: 2,
+                node_id: node(),
+                task_name: None,
+            },
+            CairnResource::Task {
+                project: project(),
+                number: 42,
+                exec_seq: 2,
+                node_id: node(),
+                task_name: nested.clone(),
+            },
+            CairnResource::NodeTasks {
+                project: project(),
+                number: 42,
+                exec_seq: 2,
+                node_id: node(),
+                task_name: Some(nested),
+            },
+        ])
         .collect()
 }
 
@@ -219,7 +247,13 @@ resource_samples! {
     NodeRebase { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeMessages { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeProgress { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
-    NodeTasks { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
+    NodeTasks {
+        project: project(),
+        number: 42,
+        exec_seq: 2,
+        node_id: node(),
+        task_name: Some(task()),
+    } => Parser,
     NodeCalls { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeWakes { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeChecks { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,

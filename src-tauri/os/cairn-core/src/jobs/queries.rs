@@ -5,7 +5,6 @@ pub(crate) use cairn_db::lineage::home_uri_for_job_conn;
 
 use std::collections::HashMap;
 
-use crate::config::slugify_resource_segment;
 use crate::db_records::{db_job_from_row, DbJob, JOB_COLUMNS};
 use crate::error::CairnError;
 use crate::models::{ExecutionSnapshot, Job, RecipeNode, RecipeSnapshot, Turn};
@@ -204,13 +203,20 @@ pub(crate) async fn job_id_for_node_coordinate_conn(
     node_id: &str,
     task_name: Option<&str>,
 ) -> Result<Option<String>, DbError> {
+    // A task path names its first generation beneath the root, then each
+    // later generation beneath the one before (`cairn_uri::TASK_PATH_SEPARATOR`).
+    let mut generations = task_name.map(cairn_uri::task_path_segments);
+    let task_name = generations.as_mut().and_then(Iterator::next);
+    let later: Vec<&str> = generations.into_iter().flatten().collect();
     if let cairn_uri::NodeAddress::Thread { name } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_id)
     {
         return match task_name {
             None => crate::threads::session_job_id_by_name_conn(conn, project_key, name).await,
             Some(task) => {
-                crate::threads::task_job_id_by_name_conn(conn, project_key, name, task).await
+                let first =
+                    crate::threads::task_job_id_by_name_conn(conn, project_key, name, task).await?;
+                descend_task_path(conn, first, &later).await
             }
         };
     }
@@ -258,7 +264,32 @@ pub(crate) async fn job_id_for_node_coordinate_conn(
             .await?
         }
     };
-    rows.next().await?.map(|row| row.text(0)).transpose()
+    let first = rows.next().await?.map(|row| row.text(0)).transpose()?;
+    drop(rows);
+    descend_task_path(conn, first, &later).await
+}
+
+/// Follow a task path's later generations down from the job its first names:
+/// each is the child of the one before with that segment, the scope a task's
+/// segment is unique in.
+async fn descend_task_path(
+    conn: &cairn_db::storage::TrackedConnection,
+    mut job_id: Option<String>,
+    later: &[&str],
+) -> Result<Option<String>, DbError> {
+    for segment in later {
+        let Some(parent) = job_id else {
+            return Ok(None);
+        };
+        let mut rows = conn
+            .query(
+                "SELECT id FROM jobs WHERE parent_job_id = ?1 AND uri_segment = ?2 LIMIT 1",
+                params![parent.as_str(), *segment],
+            )
+            .await?;
+        job_id = rows.next().await?.map(|row| row.text(0)).transpose()?;
+    }
+    Ok(job_id)
 }
 
 /// [`job_id_for_node_coordinate_conn`] against a routed database.
@@ -288,82 +319,6 @@ pub(crate) async fn job_id_for_node_coordinate(
         })
     })
     .await
-}
-
-/// Resolve the canonical URI segment of a job's parent, if any. Returns
-/// `None` for top-level node jobs (which have `parent_job_id IS NULL`).
-///
-/// Pair this with `node_uri_segment_for_job` and `build_job_base_uri` to
-/// produce the canonical job URI from any caller that has a `job_id`. This
-/// is the parent-segment input the URI builder needs to nest a sub-task as
-/// `.../{seq}/{parent}/task/{segment}` instead of misreporting it as a
-/// top-level node URI.
-pub(crate) async fn parent_uri_segment_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
-    let job_id = job_id.to_string();
-    db.query_opt(
-        "SELECT parent.uri_segment
-         FROM jobs j
-         LEFT JOIN jobs parent ON j.parent_job_id = parent.id
-         WHERE j.id = ?1",
-        params![job_id.as_str()],
-        |row| row.opt_text(0),
-    )
-    .await
-    .ok()
-    .flatten()
-    .flatten()
-}
-
-pub(crate) async fn node_uri_segment_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
-    let job_id = job_id.to_string();
-    let (stored_segment, recipe_node_id, node_name, agent_config_id, snapshot) = db
-        .query_opt(
-            "SELECT j.uri_segment, j.recipe_node_id, j.node_name, j.agent_config_id, e.snapshot
-             FROM jobs j
-             LEFT JOIN executions e ON j.execution_id = e.id
-             WHERE j.id = ?1",
-            params![job_id.as_str()],
-            |row| {
-                Ok((
-                    row.opt_text(0)?,
-                    row.opt_text(1)?,
-                    row.opt_text(2)?,
-                    row.opt_text(3)?,
-                    row.opt_text(4)?,
-                ))
-            },
-        )
-        .await
-        .ok()??;
-
-    if stored_segment
-        .as_deref()
-        .is_some_and(|segment| !segment.is_empty())
-    {
-        return stored_segment;
-    }
-
-    let resolved_name =
-        node_name.or_else(|| match (snapshot.as_deref(), recipe_node_id.as_deref()) {
-            (Some(snapshot), Some(node_id)) => node_name_from_snapshot(snapshot, node_id),
-            _ => None,
-        });
-
-    if let Some(name) = resolved_name.as_deref() {
-        let segment = slugify_resource_segment(name);
-        if !segment.is_empty() {
-            return Some(segment);
-        }
-    }
-
-    if let Some(node_id) = recipe_node_id.as_deref().filter(|value| !value.is_empty()) {
-        return Some(node_id.to_string());
-    }
-
-    agent_config_id
-        .as_deref()
-        .map(slugify_resource_segment)
-        .filter(|segment| !segment.is_empty())
 }
 
 /// The tabs a job's view offers, and the one it opens on.
@@ -1599,11 +1554,6 @@ pub async fn issue_status_indicators(
     })
     .await
     .map_err(CairnError::from)
-}
-
-fn node_name_from_snapshot(snapshot_json: &str, node_id: &str) -> Option<String> {
-    let snapshot: ExecutionSnapshot = serde_json::from_str(snapshot_json).ok()?;
-    find_node_in_snapshot(&snapshot, node_id).map(|node| node.name.clone())
 }
 
 /// Whether `node_id`'s only context edge feeds an action node.

@@ -698,8 +698,20 @@ pub fn build_home_feed_uri(
     }
 }
 
-fn build_node_tasks_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
-    build_node_subresource_uri(project, number, exec_seq, node_id, "tasks")
+/// The tasks collection of the job a node/task coordinate names.
+pub fn build_job_tasks_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: Option<&str>,
+) -> String {
+    match task_name {
+        Some(task_name) => {
+            build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "tasks")
+        }
+        None => build_node_subresource_uri(project, number, exec_seq, node_id, "tasks"),
+    }
 }
 
 fn build_node_calls_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
@@ -1622,7 +1634,8 @@ impl CairnResource {
                 number,
                 exec_seq,
                 node_id,
-            } => build_node_tasks_uri(project, *number, *exec_seq, node_id),
+                task_name,
+            } => build_job_tasks_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
             Self::NodeCalls {
                 project,
                 number,

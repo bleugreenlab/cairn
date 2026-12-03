@@ -2575,6 +2575,126 @@ pub(super) mod unstarted_child_tests {
         }]
     }
 
+    /// A sub-agent task delegates through the same pipeline its node does. The
+    /// grandchild is the TASK's child, starts on the branch the task works on,
+    /// and is addressed beneath the task by task path — the address the task is
+    /// handed, the grandchild's own `cairn:~`, and what resolves back to it.
+    #[tokio::test]
+    async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
+        let (orch, executor) = parent_fixture("nested-delegation.db").await;
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE jobs SET branch='agent/prj-7-builder' WHERE id='j-parent';
+                 INSERT INTO jobs(id,execution_id,project_id,issue_id,parent_job_id,status,uri_segment,
+                                  node_name,agent_config_id,branch,created_at,updated_at)
+                   VALUES('j-task','e','p','i','j-parent','running','bound-final','bound-final',
+                          'Explore','agent/prj-7-builder',2,2);
+                 INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+                   VALUES('session-task','j-task','codex','task-thread','open',1,2,2);
+                 INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,updated_at)
+                   VALUES('run-task','j-task','i','p','session-task','live','resume',2,2);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+                   VALUES('TT1','session-task','run-task','j-task',1,'running','initial',2,2,2);
+                 UPDATE jobs SET current_session_id='session-task', current_turn_id='TT1'
+                  WHERE id='j-task';",
+            )
+            .await
+            .unwrap();
+
+        let outcome = spawn_task_packets_within(
+            &orch,
+            SpawnTaskPacketsInput {
+                run_id: Some("run-task"),
+                cwd: "/tmp",
+                payloads: &[explore_payload("budgeted reminder")],
+                parent_tool_use_id: Some("tool-write"),
+                background: true,
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        let [task] = outcome.spawned.as_slice() else {
+            panic!("one grandchild: {:?}", outcome.spawned);
+        };
+        let nested = "cairn://p/prj/7/1/builder/task/bound-final/task/budgeted-reminder";
+        assert_eq!(task.task_uri.as_deref(), Some(nested));
+        assert_eq!(
+            text(
+                &orch,
+                &format!(
+                    "SELECT parent_job_id || ' ' || branch FROM jobs WHERE id = '{}'",
+                    task.job_id
+                )
+            )
+            .await
+            .as_deref(),
+            Some("j-task agent/prj-7-builder"),
+            "the grandchild is the task's child, on the task's branch"
+        );
+        assert_eq!(
+            count(
+                &orch,
+                "SELECT COUNT(*) FROM jobs WHERE parent_job_id = 'j-parent'"
+            )
+            .await,
+            1,
+            "the node gained no child of its own"
+        );
+        assert_eq!(*executor.started.lock().unwrap(), vec![task.job_id.clone()]);
+        assert_eq!(
+            crate::jobs::queries::home_uri_for_job(&orch.db.local, &task.job_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(nested)
+        );
+        assert_eq!(
+            crate::jobs::queries::job_id_for_node_coordinate(
+                &orch.db.local,
+                "prj",
+                7,
+                1,
+                "builder",
+                Some("bound-final/task/budgeted-reminder"),
+            )
+            .await
+            .unwrap(),
+            Some(task.job_id.clone())
+        );
+
+        // From the task's own run, `cairn:~/tasks` is the task's collection (the
+        // address once refused as malformed), and reading it lists the child.
+        let request = crate::mcp::types::McpCallbackRequest {
+            answer_bound_ms: None,
+            cwd: String::new(),
+            run_id: Some("run-task".to_string()),
+            tool: "read".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            thread_id: None,
+            origin: None,
+        };
+        let collection = crate::resources::resolve_home_relative_resource_uri(
+            &orch.db,
+            &request,
+            "cairn:~/tasks",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collection,
+            "cairn://p/prj/7/1/builder/task/bound-final/tasks"
+        );
+        let listing = crate::resources::read_cairn_resource(&orch, &request, &collection).await;
+        assert!(
+            listing.contains(&format!("{nested}/chat")),
+            "the task's collection lists its child at the nested address: {listing}"
+        );
+    }
+
     /// A cascading `AdvanceDag` in the effect loop that claims a child and then
     /// fails does not strand it: the loop's error carries the claim and the host
     /// hands it to the runner.

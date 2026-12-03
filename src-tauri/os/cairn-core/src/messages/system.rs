@@ -107,12 +107,10 @@ async fn lookup_job_context_async(
     db.read(|conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            // Join the parent job so we can build the canonical URI for a
-            // sub-task: `.../{seq}/{parent}/task/{segment}` instead of the
-            // top-level `.../{seq}/{segment}`. Without this, lifecycle
-            // messages ("X finished successfully") advertised wrong URIs for
-            // any job with a parent, and downstream agents that tried to DM
-            // those URIs failed to resolve a recipient.
+            // The URI is the job's canonical home, never one rebuilt from its
+            // own segment: lifecycle messages ("X finished successfully") that
+            // advertised a sub-task at a top-level address sent downstream
+            // agents DMing a recipient that did not resolve.
             let mut rows = conn
                 .query(
                     "SELECT j.uri_segment, j.node_name, p.key, i.number, e.seq,
@@ -133,35 +131,24 @@ async fn lookup_job_context_async(
                 return Ok(None);
             };
 
-            let uri_segment = row.opt_text(0)?;
             let node_name = row.opt_text(1)?.unwrap_or_else(|| "unknown".to_string());
             let project_key = row.text(2)?;
             let issue_number = row.opt_i64(3)?.map(|number| number as i32);
-            let exec_seq = row.opt_i64(4)?.unwrap_or(1) as i32;
-            let parent_uri_segment = row.opt_text(5)?;
             let thread_name = row.opt_text(6)?;
             let thread_id = row.opt_text(7)?;
+            drop(rows);
+            // The one job-to-home resolution, so a sub-task at any depth is
+            // advertised at the address that reaches it.
+            let home = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
             let (channel_type, channel_id, uri) = if let Some(issue_number) = issue_number {
-                let uri = uri_segment.as_deref().map(|segment| {
-                    cairn_uri::build_job_base_uri(
-                        &project_key,
-                        issue_number,
-                        exec_seq,
-                        segment,
-                        parent_uri_segment.as_deref(),
-                    )
-                });
                 (
                     ChannelType::Issue,
                     format!("{project_key}/{issue_number}"),
-                    uri,
+                    home,
                 )
             } else if let (Some(thread_name), Some(thread_id)) = (thread_name, thread_id) {
-                let root = cairn_uri::build_thread_uri(&project_key, &thread_name);
-                let uri = match (parent_uri_segment.as_deref(), uri_segment.as_deref()) {
-                    (Some(_), Some(segment)) => Some(format!("{root}/task/{segment}")),
-                    _ => Some(root),
-                };
+                let uri =
+                    home.or_else(|| Some(cairn_uri::build_thread_uri(&project_key, &thread_name)));
                 (ChannelType::Thread, thread_id, uri)
             } else {
                 return Ok(None);

@@ -361,6 +361,20 @@ async fn find_recipient_job(
             // no runs row yet, but is already an addressable node or task.
             let mut candidates = match &task_name {
                 Some(task) => {
+                    // A task path resolves one generation at a time, so a task
+                    // nested under a task is as reachable as a direct child.
+                    let Some(task_job_id) = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                        conn,
+                        &lookup_key,
+                        issue_number,
+                        exec_seq,
+                        &node_name,
+                        Some(task),
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
                     conn.query(
                         "
                         SELECT j.id, r.id, j.status, p.uri_segment,
@@ -368,17 +382,11 @@ async fn find_recipient_job(
                         FROM jobs j
                         JOIN jobs p ON j.parent_job_id = p.id
                         LEFT JOIN runs r ON r.job_id = j.id
-                        WHERE j.issue_id = ?1 AND j.execution_id = ?2
-                          AND j.uri_segment = ?3 AND p.uri_segment = ?4
+                        WHERE j.id = ?1 AND j.execution_id = ?2
                         ORDER BY r.created_at DESC
                         LIMIT 1
                         ",
-                        params![
-                            issue_id.as_str(),
-                            execution_id.as_str(),
-                            task.as_str(),
-                            node_name.as_str()
-                        ],
+                        params![task_job_id.as_str(), execution_id.as_str()],
                     )
                     .await?
                 }

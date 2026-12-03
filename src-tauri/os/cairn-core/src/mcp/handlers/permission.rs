@@ -1082,45 +1082,28 @@ async fn emit_permission_attention(
         ctx.issue_number,
         ctx.job_name.as_deref(),
     ) {
-        let segment = crate::jobs::queries::node_uri_segment_for_job(&orch.db.local, &ctx.job_id)
-            .await
-            .unwrap_or_else(|| node.to_string());
         // Point the fact at the answerable permission segment
         // (`.../permissions/perm-N`) when we know it, so a handler (coordinator,
         // user, or programmatic driver) can go straight to the decision patch
-        // with no enumeration read of the collection. A sub-agent task job nests
-        // its permission under the parent node
-        // (`.../{parent}/task/{task}/permissions/perm-N`) so the URI resolves; a
-        // top-level node uses the flat node segment (issue #143). Fall back to
-        // the node/task base URI only when no segment was assigned (no owning
-        // job).
-        let parent_segment =
-            crate::jobs::queries::parent_uri_segment_for_job(&orch.db.local, &ctx.job_id).await;
+        // with no enumeration read of the collection. It hangs beneath the
+        // asking job's own home, so a sub-agent task's (at any depth) resolves
+        // under its task path (issue #143). Fall back to the node URI only when
+        // the job has no home yet.
+        let home = crate::jobs::queries::home_uri_for_job(&orch.db.local, &ctx.job_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                cairn_uri::build_node_uri(
+                    &ctx.project_key,
+                    issue_number,
+                    ctx.exec_seq.unwrap_or(1),
+                    node,
+                )
+            });
         let detail_uri = match perm_segment {
-            Some(perm) => match parent_segment.as_deref() {
-                Some(parent) => cairn_uri::build_task_permission_uri(
-                    &ctx.project_key,
-                    issue_number,
-                    ctx.exec_seq.unwrap_or(1),
-                    parent,
-                    &segment,
-                    perm,
-                ),
-                None => cairn_uri::build_node_permission_uri(
-                    &ctx.project_key,
-                    issue_number,
-                    ctx.exec_seq.unwrap_or(1),
-                    &segment,
-                    perm,
-                ),
-            },
-            None => cairn_uri::build_job_base_uri(
-                &ctx.project_key,
-                issue_number,
-                ctx.exec_seq.unwrap_or(1),
-                &segment,
-                parent_segment.as_deref(),
-            ),
+            Some(perm) => format!("{home}/permissions/{perm}"),
+            None => home,
         };
         if let Ok(issue_ctx) =
             crate::orchestrator::attention::read_issue_for_attention(&orch.db.local, issue_id).await

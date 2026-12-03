@@ -3536,6 +3536,7 @@ async fn render_resource_body(
             number,
             exec_seq,
             node_id,
+            task_name,
         } => {
             if let Some(error) = reject_query_params("node tasks", &params) {
                 error
@@ -3546,6 +3547,7 @@ async fn render_resource_body(
                     number,
                     exec_seq,
                     &node_id,
+                    task_name.as_deref(),
                     &crate::mcp::handlers::durable_suspend::live_resolvers(orch),
                 )
                 .await

@@ -884,6 +884,85 @@ fn a_task_question_nests_under_its_parent_node() {
     assert_eq!(node.as_question().and_then(|q| q.task_name), None);
 }
 
+/// A task delegates as a node does: its own `tasks` collection is addressed
+/// beneath it, and the task it spawns nests beneath it by task path, so every
+/// task-level resource of a grandchild parses and builds back to itself. The
+/// collection is the address the delegation bug report saw refused as
+/// malformed.
+#[test]
+fn a_task_delegates_and_its_task_nests_beneath_it() {
+    let task_tasks = "cairn://p/cairn/8050/1/builder/task/bound-final/tasks";
+    let collection = CairnResource::NodeTasks {
+        project: "cairn".to_string(),
+        number: 8050,
+        exec_seq: 1,
+        node_id: "builder".to_string(),
+        task_name: Some("bound-final".to_string()),
+    };
+    assert_eq!(classify_uri(task_tasks), Ok(collection.clone()));
+    assert_eq!(collection.to_uri(), task_tasks);
+
+    let task = |path: &str| CairnResource::Task {
+        project: "cairn".to_string(),
+        number: 42,
+        exec_seq: 2,
+        node_id: "builder".to_string(),
+        task_name: path.to_string(),
+    };
+    let grandchild = "cairn://p/cairn/42/2/builder/task/review/task/probe";
+    assert_eq!(parse_uri(grandchild), Some(task("review/task/probe")));
+    assert_eq!(task("review/task/probe").to_uri(), grandchild);
+    // Three generations fold the same way, and a task literally named `task`
+    // is still one generation.
+    assert_eq!(
+        parse_uri("cairn://p/cairn/42/2/builder/task/a/task/task/task/c"),
+        Some(task("a/task/task/task/c"))
+    );
+    assert_eq!(
+        parse_uri("cairn://p/cairn/42/2/builder/task/task"),
+        Some(task("task"))
+    );
+    // A trailing lone `task` is no generation, and stays refused.
+    assert_eq!(
+        parse_uri("cairn://p/cairn/42/2/builder/task/review/task"),
+        None
+    );
+
+    for (suffix, kind) in [
+        ("chat", ResourceKind::TaskChat),
+        ("messages", ResourceKind::TaskMessages),
+        ("todos", ResourceKind::JobTodos),
+        ("tasks", ResourceKind::NodeTasks),
+        ("questions/q-1", ResourceKind::TaskQuestion),
+        ("permissions/perm-1", ResourceKind::TaskPermission),
+        ("terminal/build", ResourceKind::TaskTerminal),
+        ("return", ResourceKind::TaskArtifact),
+    ] {
+        let uri = format!("{grandchild}/{suffix}");
+        let parsed = parse_uri(&uri).unwrap_or_else(|| panic!("{uri} should parse"));
+        assert_eq!(parsed.kind(), kind, "{uri}");
+        assert_eq!(parsed.to_uri(), uri);
+    }
+
+    // Under a thread, the resolver folds the chain the same way.
+    let thread = parse_uri("cairn://p/cairn/design-review/task/review/task/probe/tasks")
+        .map(|resource| delegate_thread_descendant(resource).unwrap());
+    assert_eq!(
+        thread,
+        Some(CairnResource::NodeTasks {
+            project: "cairn".to_string(),
+            number: 0,
+            exec_seq: 0,
+            node_id: "design-review".to_string(),
+            task_name: Some("review/task/probe".to_string()),
+        })
+    );
+    assert_eq!(
+        thread.unwrap().to_uri(),
+        "cairn://p/cairn/design-review/task/review/task/probe/tasks"
+    );
+}
+
 #[test]
 fn parses_and_roundtrips_node_tasks_and_questions() {
     let cases = [
@@ -894,6 +973,7 @@ fn parses_and_roundtrips_node_tasks_and_questions() {
                 number: 42,
                 exec_seq: 2,
                 node_id: "builder".to_string(),
+                task_name: None,
             },
         ),
         (

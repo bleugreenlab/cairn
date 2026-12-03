@@ -209,8 +209,10 @@ fn resolve_home_suffix(home_uri: &str, suffix: &str) -> String {
         .iter()
         .any(|name| suffix == *name || suffix.starts_with(&format!("{name}?")));
     if branch_scoped {
-        if let Some((node_uri, task_name)) = home_uri.rsplit_once("/task/") {
-            if !task_name.is_empty() && !task_name.contains('/') {
+        // The first `/task/` is where the owning node ends, however deep the
+        // task path beneath it runs.
+        if let Some((node_uri, task_path)) = home_uri.split_once(cairn_uri::TASK_PATH_SEPARATOR) {
+            if !task_path.is_empty() {
                 return format!("{node_uri}/{suffix}");
             }
         }
@@ -994,9 +996,15 @@ pub(super) async fn find_task_job(
 ) -> Result<(ResourceJob, ResourceJob), String> {
     // The parent resolves first so a thread with no session reports that rather
     // than reporting a missing task; from there a task is a child job by segment
-    // whichever kind of parent owns it.
+    // whichever kind of parent owns it, one generation of its task path at a
+    // time. The parent returned is the owning node, whatever the depth.
     let parent_job = find_node_job(conn, project_key, number, exec_seq, node_name).await?;
-    let task_job = find_task_by_name(conn, &parent_job.id, task_name).await?;
+    let mut generations = cairn_uri::task_path_segments(task_name);
+    let first = generations.next().unwrap_or(task_name);
+    let mut task_job = find_task_by_name(conn, &parent_job.id, first).await?;
+    for segment in generations {
+        task_job = find_task_by_name(conn, &task_job.id, segment).await?;
+    }
     Ok((parent_job, task_job))
 }
 

@@ -1378,28 +1378,21 @@ async fn job_by_node_uri(
             let task_name = task_name.clone();
             Box::pin(async move {
                 let mut rows = if let Some(task_name) = task_name {
+                    // A task path resolves one generation at a time, however
+                    // deep the task sits beneath its node.
+                    let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                        conn,
+                        &project,
+                        number,
+                        exec_seq,
+                        &node_id,
+                        Some(&task_name),
+                    )
+                    .await?
+                    .unwrap_or_default();
                     conn.query(
-                        "SELECT child.branch, p.id, child.id
-                         FROM jobs parent
-                         JOIN jobs child ON child.parent_job_id = parent.id
-                         JOIN issues i ON parent.issue_id = i.id
-                         JOIN projects p ON i.project_id = p.id
-                         JOIN executions e ON parent.execution_id = e.id
-                         WHERE p.key = ?1
-                           AND i.number = ?2
-                           AND e.seq = ?3
-                           AND parent.parent_job_id IS NULL
-                           AND parent.uri_segment = ?4
-                           AND child.uri_segment = ?5
-                         ORDER BY child.created_at DESC
-                         LIMIT 1",
-                        params![
-                            project.as_str(),
-                            number,
-                            exec_seq,
-                            node_id.as_str(),
-                            task_name.as_str()
-                        ],
+                        "SELECT branch, project_id, id FROM jobs WHERE id = ?1",
+                        params![job_id.as_str()],
                     )
                     .await?
                 } else {
