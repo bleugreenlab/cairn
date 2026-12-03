@@ -147,6 +147,218 @@ pub(crate) fn current_delivery() -> Option<std::sync::Arc<Delivery>> {
     DELIVERY.try_with(std::sync::Arc::clone).ok()
 }
 
+/// The least of a write's report kept beside its reminders: its failure line,
+/// the head of the report, and the `continue:` to the rest.
+const WRITE_STRUCTURE_BYTES: usize = 2048;
+
+/// One model-facing call's final delivery: the declared limit its final text
+/// is held to ([`crate::backends::tool_result_delivery_bytes_for_run`]) and
+/// the reminders claimed for it. The final text is ordered mandatory
+/// structure, then reminders, then water-filled content: a composer claims the
+/// reminders once, just before it composes, naming the structure its result
+/// cannot do without, and composes under what they leave
+/// ([`claimed_final_framing`]). A call whose handler composed nothing claims
+/// them after it, beside the content it returned.
+pub(crate) struct FinalDelivery {
+    limit: usize,
+    request: crate::mcp::types::McpCallbackRequest,
+    reminders: tokio::sync::Mutex<Option<Vec<String>>>,
+    framing: std::sync::atomic::AtomicUsize,
+}
+
+tokio::task_local! {
+    static FINAL_DELIVERY: std::sync::Arc<FinalDelivery>;
+}
+
+impl FinalDelivery {
+    fn new(limit: usize, request: crate::mcp::types::McpCallbackRequest) -> Self {
+        Self {
+            limit,
+            request,
+            reminders: tokio::sync::Mutex::new(None),
+            framing: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Claim this call's reminders, once: those waiting at this tool boundary
+    /// in delivery order while they fit beside `structure_bytes`, then the poll
+    /// nudges the same way. Returns the bytes they add to the final text.
+    async fn claim(
+        &self,
+        orch: &crate::orchestrator::Orchestrator,
+        structure_bytes: usize,
+    ) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut slot = self.reminders.lock().await;
+        if slot.is_none() {
+            let mut budget = ReminderBudget {
+                available: self.limit.saturating_sub(structure_bytes),
+                limit: self.limit,
+                // Only a reminder that cannot fit the limit even alone goes by
+                // reference; one this call's structure crowds out waits for a
+                // lighter boundary or the turn end.
+                inline_ceiling: self.limit,
+            };
+            let mut reminders = Vec::new();
+            augment_with_queued_dms(orch, &self.request, &mut reminders, &mut budget).await;
+            let mut nudges = Vec::new();
+            augment_with_poll_nudge(orch, &self.request, &mut nudges).await;
+            for nudge in nudges {
+                let bytes = cairn_common::delivery::framed_reminder_bytes(&nudge);
+                if bytes > budget.available {
+                    break;
+                }
+                budget.available -= bytes;
+                reminders.push(nudge);
+            }
+            self.framing.store(
+                cairn_common::delivery::reminder_framing_bytes(&reminders),
+                Ordering::Release,
+            );
+            *slot = Some(reminders);
+        }
+        self.framing.load(Ordering::Acquire)
+    }
+
+    async fn take_reminders(&self) -> Vec<String> {
+        self.reminders.lock().await.take().unwrap_or_default()
+    }
+}
+
+/// Claim the reminders of the model-facing call this task serves, reserving
+/// `structure_bytes` for what its result cannot do without, and return the
+/// bytes they add to its final text. Idempotent: a later call returns the
+/// first claim's framing. Outside a model-facing call there is nothing to
+/// claim and this returns 0.
+pub(crate) async fn claim_final_reminders(
+    orch: &crate::orchestrator::Orchestrator,
+    structure_bytes: usize,
+) -> usize {
+    let Ok(slot) = FINAL_DELIVERY.try_with(std::sync::Arc::clone) else {
+        return 0;
+    };
+    slot.claim(orch, structure_bytes).await
+}
+
+/// The bytes the reminders already claimed for this task's call add to its
+/// final text: what a composer keeps under the declared limit for them.
+pub(crate) fn claimed_final_framing() -> usize {
+    FINAL_DELIVERY
+        .try_with(|slot| slot.framing.load(std::sync::atomic::Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// The text a transport edge renders from `content` for `tool`, before
+/// reminders: a read or run envelope's text and images, a write's report led
+/// by its failure line, anything else as it is.
+fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::ImageBlock>) {
+    match tool {
+        "read_batch" => {
+            if let Ok(envelope) =
+                serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(content)
+            {
+                return (envelope.text, envelope.images);
+            }
+        }
+        "run" => {
+            if let Ok(envelope) =
+                serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(content)
+            {
+                return (envelope.text, envelope.images);
+            }
+        }
+        tool if crate::mcp::handlers::write::is_change_tool_name(tool) => {
+            return (
+                cairn_common::delivery::change_result_text(content).text,
+                Vec::new(),
+            );
+        }
+        _ => {}
+    }
+    (content.to_string(), Vec::new())
+}
+
+/// The structure a call's result keeps when no composer claimed its reminders:
+/// a write's report can be cut to [`WRITE_STRUCTURE_BYTES`], anything else is
+/// already composed and keeps all of itself.
+fn final_structure_bytes(tool: &str, content: &str) -> usize {
+    let (text, images) = result_text(tool, content);
+    let bytes = cairn_common::delivery::delivered_text_bytes(&text, &images);
+    if crate::mcp::handlers::write::is_change_tool_name(tool) {
+        bytes.min(WRITE_STRUCTURE_BYTES)
+    } else {
+        bytes
+    }
+}
+
+/// `output` with its final text, measured after sanitization as the transport
+/// edge renders it, held to `limit`. Reminders are never cut: the content
+/// yields. A write's report keeps what fits and continues at its recorded
+/// transcript event. A run batch can arrive here past the limit through the
+/// notes it adds after composing, and is elided tail-biased, its images kept.
+/// A read cannot: it composes under exactly what its reminders leave, and the
+/// final crossing's exact scrub never lengthens text (a registered secret is
+/// longer than its replacement), so a read is never sliced here, where a cut
+/// would drop its frames and `continue:` footers.
+async fn hold_to_limit(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
+    limit: usize,
+    output: ObservedSafe<DispatchOutput>,
+) -> ObservedSafe<DispatchOutput> {
+    let (text, images) = result_text(&request.tool, &output.content);
+    let bytes = cairn_common::delivery::final_text_bytes(&text, &images, &output.reminders);
+    if bytes <= limit {
+        return output;
+    }
+    let framing = cairn_common::delivery::reminder_framing_bytes(&output.reminders);
+    let mut inner = output.into_inner();
+    // Each image split may cost one joining newline.
+    let room = limit.saturating_sub(framing).saturating_sub(images.len());
+    inner.content = if crate::mcp::handlers::write::is_change_tool_name(&request.tool) {
+        crate::mcp::handlers::write::fit_report_to_delivery(orch, request, inner.content, room)
+            .await
+    } else if request.tool == "read_batch" {
+        log::error!(
+            "a composed read's final text was {bytes} bytes against its {limit}-byte limit"
+        );
+        inner.content
+    } else {
+        log::warn!(
+            "final text of a `{}` result was {bytes} bytes against a {limit}-byte limit after composition; eliding it",
+            request.tool
+        );
+        elide_result_text(&request.tool, inner.content, room)
+    };
+    ObservedSafe::observe(inner, Crossing::FinalResponse)
+}
+
+/// `content`'s rendered text elided tail-biased to `budget`, inside its
+/// envelope when it has one so its images and structured fields survive.
+fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
+    fn elide(
+        text: String,
+        images: Vec<cairn_common::read::ImageBlock>,
+        budget: usize,
+    ) -> (String, Vec<cairn_common::read::ImageBlock>) {
+        let mut anchored = cairn_common::read::AnchoredText::new(text, images);
+        anchored.elide_tail_biased(budget);
+        anchored.into_parts()
+    }
+    match tool {
+        "run" => {
+            if let Ok(mut envelope) =
+                serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content)
+            {
+                (envelope.text, envelope.images) = elide(envelope.text, envelope.images, budget);
+                return serde_json::to_string(&envelope).unwrap_or(envelope.text);
+            }
+        }
+        _ => {}
+    }
+    cairn_common::read::elide_tail_biased(&content, budget)
+}
+
 /// [`Delivery::begin_effect`] on the current delivery. With none scoped there
 /// is no transport that could abandon the call, so the effect may proceed.
 pub(crate) fn begin_delivery_effect() -> bool {
@@ -229,6 +441,29 @@ pub(crate) const NO_ATTACHED_UI_PID: &str = "No desktop UI is attached";
 ///
 /// [`MODEL_FACING_ORIGIN`]: cairn_common::protocol::MODEL_FACING_ORIGIN
 pub async fn dispatch_tool(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &crate::mcp::types::McpCallbackRequest,
+    read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
+) -> ObservedSafe<DispatchOutput> {
+    let output = serve_tool(orch, request, read_cursors).await;
+    if output.refusal.is_none() || !request.is_model_facing() {
+        return output;
+    }
+    // A refusal answers before any handler ran and claims no reminders: its
+    // sentence is the whole result, held to the limit like any other.
+    let limit =
+        crate::backends::tool_result_delivery_bytes_for_run(orch, request.run_id.as_deref());
+    if output.content.len() <= limit {
+        return output;
+    }
+    let mut inner = output.into_inner();
+    inner.content = cairn_common::read::elide_tail_biased(&inner.content, limit);
+    ObservedSafe::observe(inner, Crossing::FinalResponse)
+}
+
+/// [`dispatch_tool`] up to its final crossing: every fence, the handler, and
+/// the reminders, with a handler's result held to its client's limit.
+async fn serve_tool(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
@@ -339,10 +574,43 @@ pub async fn dispatch_tool(
         }
     };
 
-    let content = execute_tool(orch, &checked, read_cursors).await;
-    let mut reminders = Vec::new();
-    augment_with_queued_dms(orch, request, &mut reminders).await;
-    augment_with_poll_nudge(orch, request, &mut reminders).await;
+    // A run-less write whose receipt could not fit its client is refused
+    // before any effect (no transcript could hold the rest).
+    let runless_limit =
+        crate::backends::tool_result_delivery_bytes_for_run(orch, request.run_id.as_deref());
+    if let Some(refusal) = crate::mcp::handlers::write::runless_preflight(request, runless_limit) {
+        return ObservedSafe::observe(
+            DispatchOutput::refused(
+                refusal,
+                cairn_common::protocol::RefusalClass::InvalidRequest,
+            ),
+            Crossing::FinalResponse,
+        );
+    }
+
+    // Only a model-facing call is handed reminders, and only its final text is
+    // held to a client's declared limit. A program's call under the same run
+    // claims nothing and earns no nudge; what it reads is parsed by code.
+    let final_delivery = request.is_model_facing().then(|| {
+        std::sync::Arc::new(FinalDelivery::new(
+            crate::backends::tool_result_delivery_bytes_for_run(orch, request.run_id.as_deref()),
+            request.clone(),
+        ))
+    });
+    let (content, reminders) = match &final_delivery {
+        Some(slot) => {
+            let content = FINAL_DELIVERY
+                .scope(
+                    std::sync::Arc::clone(slot),
+                    execute_tool(orch, &checked, read_cursors),
+                )
+                .await;
+            slot.claim(orch, final_structure_bytes(&request.tool, &content))
+                .await;
+            (content, slot.take_reminders().await)
+        }
+        None => (execute_tool(orch, &checked, read_cursors).await, Vec::new()),
+    };
 
     // Final-response crossing. One construction point for every branch above, so
     // a new return path cannot forget it: the signature will not allow a bare
@@ -358,7 +626,10 @@ pub async fn dispatch_tool(
     for report in output.reports(request.run_id.as_deref(), Some(&request.tool)) {
         report.log();
     }
-    output
+    match &final_delivery {
+        Some(slot) => hold_to_limit(orch, request, slot.limit, output).await,
+        None => output,
+    }
 }
 
 /// Override a pooled Codex call's `run_id` from its `thread_id` (CAIRN-2549).
@@ -1328,14 +1599,139 @@ fn build_terminal_poll_nudge(reference: &str, count: u32) -> String {
     )
 }
 
+/// The framed reminder bytes one tool result may still claim at its boundary.
+///
+/// Reminders are claimed in delivery order while each fits `available`; the
+/// first that does not, and every one after it, stays unclaimed for a later
+/// boundary or the turn end. An item whose framed size exceeds
+/// `inline_ceiling` could never fit any boundary of this run, so it is claimed
+/// and delivered as a reference to its durable original, naming `limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReminderBudget {
+    /// Framed bytes still claimable; each claim subtracts its framed size.
+    pub available: usize,
+    /// The declared delivery limit, named in a reference.
+    pub limit: usize,
+    /// The framed size above which an item is delivered by reference.
+    pub inline_ceiling: usize,
+}
+
+/// How a reminder that fits its budget is claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReminderFit {
+    /// Whole, as rendered.
+    Inline,
+    /// As a reference to its durable original, which no boundary of this run
+    /// could carry whole.
+    Reference,
+}
+
+impl ReminderBudget {
+    pub const UNBOUNDED: Self = Self {
+        available: usize::MAX,
+        limit: usize::MAX,
+        inline_ceiling: usize::MAX,
+    };
+
+    /// How `body` can be claimed from what remains, or `None` when it must
+    /// wait. An oversized body is claimable only by reference: `reference_bound`
+    /// is the longest address its original could be recorded at, and without
+    /// one it has no durable home to point to.
+    pub(crate) fn fit(&self, body: &str, reference_bound: Option<&str>) -> Option<ReminderFit> {
+        if !self.is_oversized(body) {
+            return (cairn_common::delivery::framed_reminder_bytes(body) <= self.available)
+                .then_some(ReminderFit::Inline);
+        }
+        let reference = self.reference(body, reference_bound?);
+        (cairn_common::delivery::framed_reminder_bytes(&reference) <= self.available)
+            .then_some(ReminderFit::Reference)
+    }
+
+    /// Whether `body` is larger than any boundary of this run could carry.
+    pub(crate) fn is_oversized(&self, body: &str) -> bool {
+        cairn_common::delivery::framed_reminder_bytes(body) > self.inline_ceiling
+    }
+
+    /// The reminder delivered in place of oversized `body`, recorded whole at
+    /// `uri`.
+    fn reference(&self, body: &str, uri: &str) -> String {
+        cairn_common::delivery::oversized_reminder_reference(body.len(), self.limit, uri)
+    }
+
+    /// Subtract a claimed reminder's framed size.
+    pub(crate) fn spend(&mut self, body: &str) {
+        self.available = self
+            .available
+            .saturating_sub(cairn_common::delivery::framed_reminder_bytes(body));
+    }
+}
+
+/// Where this run's transcript events are addressed, `{home}/chat/{run_seq}/`,
+/// looked up once and only when an oversized reminder needs a reference.
+struct EventHome<'a> {
+    orch: &'a crate::orchestrator::Orchestrator,
+    run_id: &'a str,
+    prefix: Option<Option<String>>,
+}
+
+impl EventHome<'_> {
+    async fn prefix(&mut self) -> Option<&str> {
+        if self.prefix.is_none() {
+            let uri = crate::mcp::handlers::write::build_current_event_uri(
+                &self.orch.db.local,
+                self.run_id,
+                0,
+            )
+            .await;
+            self.prefix = Some(uri.and_then(|uri| uri.strip_suffix('0').map(str::to_string)));
+        }
+        self.prefix.as_ref().and_then(|prefix| prefix.as_deref())
+    }
+
+    /// For an oversized `body`, the longest address an event of this run could
+    /// have, which sizes its reference before the event exists.
+    async fn reference_bound(&mut self, budget: &ReminderBudget, body: &str) -> Option<String> {
+        if !budget.is_oversized(body) {
+            return None;
+        }
+        let prefix = self.prefix().await?;
+        Some(format!("{prefix}{}", i32::MAX))
+    }
+
+    fn at(&self, sequence: i32) -> Option<String> {
+        let prefix = self.prefix.as_ref()?.as_deref()?;
+        Some(format!("{prefix}{sequence}"))
+    }
+}
+
+/// The reminder for an item claimed with `fit` whose delivery was recorded as
+/// `event`, spent from `budget`. `None` when it goes by reference and there is
+/// no recorded event to point to.
+fn claimed_reminder(
+    budget: &mut ReminderBudget,
+    home: &EventHome<'_>,
+    fit: ReminderFit,
+    body: String,
+    event: Option<&crate::messages::transcript::RecordedEvent>,
+) -> Option<String> {
+    let reminder = match fit {
+        ReminderFit::Inline => body,
+        ReminderFit::Reference => budget.reference(&body, &home.at(event?.sequence)?),
+    };
+    budget.spend(&reminder);
+    Some(reminder)
+}
+
 /// Deliver what waits for this agent into a tool result: the user's `steer`
 /// follow-ups, child side-channel notices, and live attention pushes, one
-/// reminder body per item. Each pushed entry is the inner reminder text; the
-/// CLI wraps it in the `<system-reminder>` envelope.
+/// reminder body per item, claimed only while they fit `budget`. Each pushed
+/// entry is the inner reminder text; the CLI wraps it in the
+/// `<system-reminder>` envelope.
 async fn augment_with_queued_dms(
     orch: &crate::orchestrator::Orchestrator,
     request: &crate::mcp::types::McpCallbackRequest,
     reminders: &mut Vec<String>,
+    budget: &mut ReminderBudget,
 ) {
     // Claiming stamps an item delivered, and only a model-facing call hands its
     // reminders to a model. A program's call under the same run (the SDK,
@@ -1352,10 +1748,13 @@ async fn augment_with_queued_dms(
     else {
         return;
     };
-    if let Some(line) =
-        crate::orchestrator::lifecycle::displace_at_tool_boundary(orch, run_id, &job_id).await
+    use crate::orchestrator::lifecycle::Displacement;
+    match crate::orchestrator::lifecycle::displace_at_tool_boundary(orch, run_id, &job_id, budget)
+        .await
     {
-        reminders.push(line.to_string());
+        Displacement::None => {}
+        Displacement::Line(line) => reminders.push(line.to_string()),
+        Displacement::Deferred => return,
     }
     // A process that takes input only between turns would get nothing claimed
     // here until its turn ended; leave it all pending for the turn-end claim.
@@ -1365,7 +1764,7 @@ async fn augment_with_queued_dms(
     if !tool_boundary_has_pending(orch, &job_id).await {
         return;
     }
-    reminders.extend(deliver_at_tool_boundary(orch, run_id, &job_id));
+    reminders.extend(deliver_at_tool_boundary(orch, run_id, &job_id, budget));
 }
 
 /// Whether anything waits for `job_id` at a tool boundary. Usually nothing
@@ -1402,12 +1801,14 @@ async fn tool_boundary_has_pending(orch: &crate::orchestrator::Orchestrator, job
 ///   nothing.
 ///
 /// Neither fence drops anything: a deferred item is delivered at a later
-/// boundary or turn end. The lock is a std mutex, so the guarded work runs to
+/// boundary or turn end. Nor does `budget`: what does not fit stays pending
+/// the same way. The lock is a std mutex, so the guarded work runs to
 /// completion on a database runtime rather than across an `.await`.
 pub fn deliver_at_tool_boundary(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
     job_id: &str,
+    budget: &mut ReminderBudget,
 ) -> Vec<String> {
     let lock = orch.job_launch_lock(job_id);
     let _launch = match lock.try_lock() {
@@ -1419,7 +1820,7 @@ pub fn deliver_at_tool_boundary(
         if !run_has_running_turn(orch, run_id).await? {
             return Ok(Vec::new());
         }
-        Ok(drain_tool_boundary(orch, run_id, job_id).await)
+        Ok(drain_tool_boundary(orch, run_id, job_id, budget).await)
     })
     .unwrap_or_else(|error| {
         log::warn!("Tool-boundary delivery for run {run_id} was skipped: {error}");
@@ -1445,126 +1846,263 @@ async fn run_has_running_turn(
     .map_err(|error| error.to_string())
 }
 
-/// Claim, record, and render everything pending at this boundary. Atomically
-/// claims and stamps each item so the Claude hook path can't double-deliver.
+/// Claim, record, and render what is pending at this boundary, in delivery
+/// order (the user's follow-ups, then side-channel notices, then attention
+/// pushes) and only as far as each fits `budget`. The first item that does not
+/// fit, and everything after it, stays pending with no stamp and no transcript
+/// event. Each item is peeked and rendered, then claimed by id, atomically, so
+/// the Claude hook path can't double-deliver it; an item another claim took
+/// first is skipped.
 async fn drain_tool_boundary(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
     job_id: &str,
+    budget: &mut ReminderBudget,
 ) -> Vec<String> {
     let short_job = &job_id[..job_id.len().min(8)];
-    let side_channel_notices =
-        crate::messages::side_channel::claim_pending_side_channel_for_job_async(
-            &orch.db.local,
-            job_id,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            log::warn!("Failed to claim pending side-channel notices for job {short_job}: {e}");
-            Vec::new()
-        });
-
+    let db = &orch.db.local;
     // CAIRN-1309: the user's `steer` follow-ups are delivered at the tool
     // boundary, mid-turn. `queue` rows are intentionally left pending for the
     // turn-end/resume sweep in `continue_job_impl`.
-    let queued_steer =
-        crate::messages::queued::claim_tool_boundary_for_job_async(&orch.db.local, job_id)
+    let steers = crate::messages::queued::peek_tool_boundary_for_job_async(db, job_id)
+        .await
+        .unwrap_or_else(|e| {
+            log::warn!("Failed to read steer queued messages for job {short_job}: {e}");
+            Vec::new()
+        });
+    let notices =
+        crate::messages::side_channel::peek_pending_side_channel_for_job_async(db, job_id)
             .await
             .unwrap_or_else(|e| {
-                log::warn!("Failed to claim steer queued messages for job {short_job}: {e}");
+                log::warn!("Failed to read pending side-channel notices for job {short_job}: {e}");
                 Vec::new()
             });
-
-    // Drain every live push for this busy agent at the event boundary, regardless
+    // Every live push for this busy agent rides the event boundary, regardless
     // of wake level. The running job is the recipient. Wake level governs whether
     // an *idle* agent is roused, not whether an active one sees a push: `passive`
     // pushes never *woke* this agent (it is already running), but they ride along
     // at the next tool-call return just like rousing pushes. Lazy-resolved so a
     // push whose referent already resolved is skipped.
     let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
-        &orch.db.local,
+        db,
         job_id,
         crate::orchestrator::attention_push::Boundary::Event,
     )
     .await
     .unwrap_or_else(|e| {
-        log::warn!("Failed to drain attention pushes for job {short_job}: {e}");
+        log::warn!("Failed to read attention pushes for job {short_job}: {e}");
         Vec::new()
     });
 
     let mut reminders = Vec::new();
-    if side_channel_notices.is_empty() && queued_steer.is_empty() && pushes.is_empty() {
+    if steers.is_empty() && notices.is_empty() && pushes.is_empty() {
         return reminders;
     }
 
-    // Record the same `system:message` transcript events the Claude hook
-    // writes when it claims pending messages, so cross-agent communication shows
-    // up in the transcript view whichever boundary delivered the message.
+    // Each claimed item records the same transcript event the Claude hook
+    // writes when it claims, so cross-agent communication shows up in the
+    // transcript view whichever boundary delivered it. The CLI wraps each
+    // reminder body in a `<system-reminder>` envelope.
     let session_id =
         crate::messages::transcript::run_session_for_event(&orch.db.local, run_id).await;
-    if !side_channel_notices.is_empty() {
-        crate::messages::transcript::insert_side_channel_events(
+    let mut home = EventHome {
+        orch,
+        run_id,
+        prefix: None,
+    };
+    let mut steered = false;
+    'claims: {
+        for msg in &steers {
+            let body = msg.render();
+            let bound = home.reference_bound(budget, &body).await;
+            let Some(fit) = budget.fit(&body, bound.as_deref()) else {
+                break 'claims;
+            };
+            match crate::messages::queued::claim_tool_boundary_by_id_async(db, msg).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    log::warn!("Failed to claim steer {} for job {short_job}: {e}", msg.id);
+                    break 'claims;
+                }
+            }
+            steered = true;
+            let event = crate::messages::transcript::insert_queued_user_event(
+                orch,
+                run_id,
+                session_id.as_deref(),
+                msg,
+                fit == ReminderFit::Reference,
+            )
+            .await;
+            let Some(reminder) = claimed_reminder(budget, &home, fit, body, event.as_ref()) else {
+                // Unrecorded, a reference would point at nothing: hand it back.
+                if let Err(e) = crate::messages::queued::restore_claimed_async(
+                    db,
+                    std::slice::from_ref(&msg.id),
+                )
+                .await
+                {
+                    log::warn!("Failed to return steer {} to pending: {e}", msg.id);
+                }
+                break 'claims;
+            };
+            reminders.push(reminder);
+        }
+
+        for notice in &notices {
+            let body = notice.render();
+            let bound = home.reference_bound(budget, &body).await;
+            let Some(fit) = budget.fit(&body, bound.as_deref()) else {
+                break 'claims;
+            };
+            match crate::messages::side_channel::claim_pending_side_channel_by_id_async(db, notice)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to claim notice {} for job {short_job}: {e}",
+                        notice.id
+                    );
+                    break 'claims;
+                }
+            }
+            let event = crate::messages::transcript::insert_side_channel_event(
+                orch,
+                run_id,
+                session_id.as_deref(),
+                notice,
+                fit == ReminderFit::Reference,
+            )
+            .await;
+            let Some(reminder) = claimed_reminder(budget, &home, fit, body, event.as_ref()) else {
+                if let Err(e) = crate::orchestrator::wakes::unclaim_live_side_channel_by_id_async(
+                    db, &notice.id,
+                )
+                .await
+                {
+                    log::warn!("Failed to return notice {} to pending: {e}", notice.id);
+                }
+                break 'claims;
+            };
+            reminders.push(reminder);
+        }
+
+        claim_pushes(
             orch,
             run_id,
+            job_id,
             session_id.as_deref(),
-            &side_channel_notices,
+            &pushes,
+            budget,
+            &mut home,
+            &mut reminders,
         )
         .await;
     }
-    if !queued_steer.is_empty() {
-        crate::messages::transcript::insert_queued_user_events(
-            orch,
-            run_id,
-            session_id.as_deref(),
-            &queued_steer,
-        )
-        .await;
+
+    if steered {
         let _ = orch.services.emitter.emit(
             "db-change",
             serde_json::json!({"table": "queued_messages", "action": "update"}),
         );
     }
+    reminders
+}
 
-    // Order within the queued-DM block: user follow-ups (steer), then directed
-    // messages, then child side-channel notices. The CLI wraps each body in a
-    // `<system-reminder>` envelope, reproducing the legacy text byte-for-byte.
-    for msg in &queued_steer {
-        reminders.push(msg.render());
-    }
-    for notice in &side_channel_notices {
-        reminders.push(notice.render());
+/// Claim the leading `pushes` that fit `budget` under one carrying event that
+/// holds only them, stamped delivered by it atomically (CAIRN-1881).
+///
+/// CAIRN-1891: the reminder carries the push's referent content resolved inline
+/// (the PR summary/diff, plan, question, or permission) so the agent acts
+/// without a round-trip read, and the carrying event keeps that same resolved
+/// text beside the lean card for the detail modal, which is also what a
+/// by-reference reminder points at. Each push is resolved once, in order, and
+/// only until one does not fit.
+#[allow(clippy::too_many_arguments)]
+async fn claim_pushes(
+    orch: &crate::orchestrator::Orchestrator,
+    run_id: &str,
+    job_id: &str,
+    session_id: Option<&str>,
+    pushes: &[crate::orchestrator::attention_push::Push],
+    budget: &mut ReminderBudget,
+    home: &mut EventHome<'_>,
+    reminders: &mut Vec<String>,
+) {
+    use crate::messages::transcript::PushCarry;
+    let mut trial = *budget;
+    let mut claim = Vec::new();
+    for push in pushes {
+        let resolved =
+            crate::orchestrator::attention_delivery::render_push_resolved(orch, push).await;
+        let bound = home.reference_bound(&trial, &resolved).await;
+        let Some(fit) = trial.fit(&resolved, bound.as_deref()) else {
+            break;
+        };
+        let cost = match (fit, bound.as_deref()) {
+            (ReminderFit::Reference, Some(bound)) => trial.reference(&resolved, bound),
+            _ => resolved.clone(),
+        };
+        trial.spend(&cost);
+        claim.push((push.clone(), resolved, fit));
     }
 
-    // CAIRN-1881: persist a single carrying event for the drained pushes and
-    // stamp each delivered by it (atomic with the event INSERT), then render each
-    // into the reminders the CLI wraps in a `<system-reminder>` block.
-    // CAIRN-1891: the agent-facing reminder carries the push's referent content
-    // resolved inline (the PR summary/diff, plan, question, or permission) so it
-    // acts without a round-trip read; the persisted carrying event keeps the lean
-    // URI summary.
-    if !pushes.is_empty() {
-        // Resolve each push once: the same rendered content feeds both the
-        // persisted carrying event (for the detail modal) and the agent reminder.
-        let mut resolved_parts = Vec::with_capacity(pushes.len());
-        for push in &pushes {
-            resolved_parts.push(
-                crate::orchestrator::attention_delivery::render_push_resolved(orch, push).await,
-            );
-        }
-        let resolved = resolved_parts.join("\n\n");
-        crate::messages::transcript::insert_attention_push_events(
+    while !claim.is_empty() {
+        let carried: Vec<_> = claim.iter().map(|(push, _, _)| push.clone()).collect();
+        let resolved = claim
+            .iter()
+            .map(|(_, resolved, _)| resolved.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let by_reference: Vec<String> = claim
+            .iter()
+            .filter(|(_, _, fit)| *fit == ReminderFit::Reference)
+            .map(|(push, _, _)| push.id.clone())
+            .collect();
+        match crate::messages::transcript::insert_attention_push_events(
             orch,
             run_id,
-            session_id.as_deref(),
-            &pushes,
+            session_id,
+            &carried,
             &resolved,
+            &by_reference,
         )
-        .await;
-        for part in resolved_parts {
-            reminders.push(part);
+        .await
+        {
+            PushCarry::Carried(event) => {
+                for (_, resolved, fit) in claim {
+                    if let Some(reminder) =
+                        claimed_reminder(budget, home, fit, resolved, Some(&event))
+                    {
+                        reminders.push(reminder);
+                    }
+                }
+                return;
+            }
+            // Another delivery stamped one of them first and nothing was
+            // written: carry the ones still pending.
+            PushCarry::Lost => {
+                let Ok(still) = crate::orchestrator::attention_push::pending_deliverable_live(
+                    &orch.db.local,
+                    job_id,
+                    crate::orchestrator::attention_push::Boundary::Event,
+                )
+                .await
+                else {
+                    return;
+                };
+                let before = claim.len();
+                claim.retain(|(push, _, _)| still.iter().any(|live| live.id == push.id));
+                if claim.len() == before {
+                    return;
+                }
+            }
+            PushCarry::Failed => return,
         }
     }
-    reminders
 }
 
 #[cfg(test)]

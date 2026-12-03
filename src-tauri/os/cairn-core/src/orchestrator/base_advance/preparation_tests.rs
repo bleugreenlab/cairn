@@ -1093,6 +1093,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         None,
         &pushes,
         "the conflict wake",
+        &[],
     )
     .await;
     let event = h.db.query_opt_text(
@@ -1135,6 +1136,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         None,
         &pushes,
         "retried conflict wake",
+        &[],
     )
     .await;
     assert_eq!(
@@ -1333,6 +1335,7 @@ async fn conflict_episode_finished_producer_and_closed_session_refusal() {
         Some("owner-session"),
         &pushes,
         &all[0].1,
+        &[],
     )
     .await;
     assert_eq!(episode_state(&h).await, "delivered");
@@ -1479,7 +1482,12 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
     .await
     .unwrap();
     crate::messages::transcript::insert_attention_push_events(
-        &orch, RUN, None, &pushes, "conflict",
+        &orch,
+        RUN,
+        None,
+        &pushes,
+        "conflict",
+        &[],
     )
     .await;
     assert_eq!(notices().len(), 2, "consumption updates a mounted PR");

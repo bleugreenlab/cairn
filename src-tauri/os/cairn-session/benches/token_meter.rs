@@ -17,10 +17,16 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use cairn_common::delivery::CLAUDE_TOOL_RESULT_DELIVERY_BYTES;
 use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
 use cairn_common::token_meter::{Cut, TokenMeter};
 use cairn_db::storage::render::{assemble, render_segment_bounded, ReadBudget};
 use cairn_session::token_meters::{CLAUDE_TOKEN_METER, O200K_TOKEN_METER};
+
+/// The reads below compose as a Claude session's do, under its declared limit.
+const CONTEXT: ReadBudget = ReadBudget::Context {
+    byte_ceiling: CLAUDE_TOOL_RESULT_DELIVERY_BYTES,
+};
 
 struct Toks(cairn_toks::Tokenizer);
 
@@ -199,7 +205,7 @@ fn main() {
                 Box::new(move |meter| {
                     black_box(assemble(
                         vec![segment("file:big.rs", &text)],
-                        ReadBudget::Context,
+                        CONTEXT,
                         meter,
                     ));
                 })
@@ -207,7 +213,11 @@ fn main() {
             ("1 MB file".into(), {
                 let text = body("code", 1 << 20);
                 Box::new(move |meter| {
-                    black_box(render_segment_bounded(segment("file:big.rs", &text), meter));
+                    black_box(render_segment_bounded(
+                        segment("file:big.rs", &text),
+                        meter,
+                        CLAUDE_TOOL_RESULT_DELIVERY_BYTES,
+                    ));
                 })
             }),
             ("256 KB file".into(), {
@@ -216,6 +226,7 @@ fn main() {
                     black_box(render_segment_bounded(
                         segment("file:notes.md", &text),
                         meter,
+                        CLAUDE_TOOL_RESULT_DELIVERY_BYTES,
                     ));
                 })
             }),
@@ -230,7 +241,7 @@ fn main() {
                         .enumerate()
                         .map(|(i, text)| segment(&format!("file:part{i}.txt"), text))
                         .collect();
-                    black_box(assemble(segments, ReadBudget::Context, meter));
+                    black_box(assemble(segments, CONTEXT, meter));
                 })
             }),
         ];

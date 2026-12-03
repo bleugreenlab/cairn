@@ -13,7 +13,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::agent_process::process::RunHandle;
-use cairn_core::internal::dispatch::deliver_at_tool_boundary;
+use cairn_core::internal::dispatch::{deliver_at_tool_boundary, ReminderBudget};
 use cairn_core::internal::execution::operator_compact::{
     compact_job, test_hooks, ColdCompact, CompactResult, OperatorCompactOutcome,
 };
@@ -762,19 +762,37 @@ async fn cold_compact_reseeds_when_its_teardown_record_fails() {
     );
 }
 
-/// A tool boundary delivers only into a running turn of its own run, and
-/// never while the job's launch lock is held: a held lock means a launch (or a
-/// Compact) will deliver instead, and a settled turn means the run is gone.
+/// A tool boundary delivers only into a running turn of its own run, never
+/// while the job's launch lock is held, and only as many reminders, in order,
+/// as fit its budget. A held lock means a launch (or a Compact) will deliver
+/// instead, and a settled turn means the run is gone. The first reminder that
+/// does not fit stays pending, unstamped and unrecorded, for a later boundary;
+/// one no boundary of the run could carry goes as a reference to its recorded
+/// event, which reads it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_and_the_running_turn() {
+async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_and_the_budget() {
     let (_temp, orch) = common::test_orchestrator().await;
     let db = orch.db.local.clone();
     seed_running_job(&db).await;
     enqueue_steer(&db, "qm-steer", "look at the parser").await;
+    enqueue_steer(&db, "qm-second", "then the lexer").await;
+    let recorded = |needle: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one(
+                "SELECT COUNT(*) FROM events WHERE run_id = 'run-1' AND data LIKE ?1",
+                params![format!("%{needle}%")],
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+        }
+    };
 
     let lock = orch.job_launch_lock("job-1");
     let held = lock.lock().unwrap();
-    let during_launch = deliver_at_tool_boundary(&orch, "run-1", "job-1");
+    let mut unbounded = ReminderBudget::UNBOUNDED;
+    let during_launch = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded);
     drop(held);
     assert!(
         during_launch.is_empty(),
@@ -785,14 +803,55 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_and_the_running_tur
         "the deferred steer is still pending"
     );
 
-    let delivered = deliver_at_tool_boundary(&orch, "run-1", "job-1");
-    assert!(
-        delivered
-            .iter()
-            .any(|reminder| reminder.contains("look at the parser")),
-        "a running turn with the lock free receives the steer: {delivered:?}"
+    let first = "The user sent a follow-up message:\nlook at the parser";
+    let mut budget = ReminderBudget {
+        available: cairn_common::delivery::framed_reminder_bytes(first),
+        limit: 10_000,
+        inline_ceiling: 10_000,
+    };
+    let delivered = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut budget);
+    assert_eq!(
+        delivered,
+        [first],
+        "a running turn with the lock free receives the steer that fits"
     );
+    assert_eq!(budget.available, 0, "the claim spent its framed bytes");
     assert!(!pending(&db, "qm-steer").await);
+    assert_eq!(recorded("look at the parser").await, 1);
+    assert!(
+        pending(&db, "qm-second").await,
+        "the steer that did not fit is left pending and unstamped"
+    );
+    assert_eq!(
+        recorded("then the lexer").await,
+        0,
+        "and no transcript event claims it was delivered"
+    );
+
+    let huge = "x".repeat(800);
+    enqueue_steer(&db, "qm-huge", &huge).await;
+    let mut budget = ReminderBudget {
+        available: 10_000,
+        limit: 500,
+        inline_ceiling: 500,
+    };
+    let delivered = deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut budget);
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
+    assert_eq!(
+        delivered[0],
+        "The user sent a follow-up message:\nthen the lexer"
+    );
+    assert!(!delivered[1].contains(&huge), "never sliced or inlined");
+    let uri = delivered[1]
+        .split_once("continue: ")
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .expect("an oversized steer goes as a reference");
+    assert!(!pending(&db, "qm-huge").await);
+    let original = common::read_resource(&orch, uri).await;
+    assert!(
+        original.contains(&huge),
+        "{uri} reads the original whole: {original}"
+    );
 
     db.execute(
         "UPDATE turns SET state = 'cancelled' WHERE id = 'turn-1'",
@@ -802,7 +861,7 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_and_the_running_tur
     .unwrap();
     enqueue_steer(&db, "qm-late", "too late for this run").await;
     assert!(
-        deliver_at_tool_boundary(&orch, "run-1", "job-1").is_empty(),
+        deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded).is_empty(),
         "a run with no running turn claims nothing"
     );
     assert!(pending(&db, "qm-late").await);
@@ -828,7 +887,13 @@ async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
                 "INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
                  VALUES ('qm-during', 'job-1', 'raised during the teardown', 'steer', 5)",
             );
-            *observed.lock().unwrap() = Some(deliver_at_tool_boundary(orch, "run-1", "job-1"));
+            let mut unbounded = ReminderBudget::UNBOUNDED;
+            *observed.lock().unwrap() = Some(deliver_at_tool_boundary(
+                orch,
+                "run-1",
+                "job-1",
+                &mut unbounded,
+            ));
         }
     })));
 
@@ -858,8 +923,9 @@ async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
     );
 
     enqueue_steer(&db, "qm-after", "raised after the Compact").await;
+    let mut unbounded = ReminderBudget::UNBOUNDED;
     assert!(
-        deliver_at_tool_boundary(&orch, "run-1", "job-1").is_empty(),
+        deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut unbounded).is_empty(),
         "a tool call that outlived the Compact claims nothing"
     );
     assert!(pending(&db, "qm-after").await, "it waits for the successor");

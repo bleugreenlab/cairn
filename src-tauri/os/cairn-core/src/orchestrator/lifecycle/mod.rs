@@ -75,7 +75,6 @@ pub use review_push::{
 };
 #[cfg(test)]
 pub(crate) use stop::cancel_open_input_and_live_turns_for_job;
-pub(crate) use stop::displace_at_tool_boundary;
 pub use stop::displace_execution;
 pub(crate) use stop::finish_resolution_response;
 #[cfg(test)]
@@ -83,6 +82,7 @@ pub(crate) use stop::park_owned_turn;
 #[cfg(test)]
 pub(crate) use stop::park_queue_boundary;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
+pub(crate) use stop::{displace_at_tool_boundary, Displacement};
 pub(crate) use stop::{
     find_descendant_job_ids, kill_session_with_reason_launch_locked, settle_live_turn,
     TurnSettlement, OPERATOR_COMPACT_EXIT_REASON, PROVIDER_SILENCE_RECOVERY_EXIT_REASON,

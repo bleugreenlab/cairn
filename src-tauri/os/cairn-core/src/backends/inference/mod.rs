@@ -367,6 +367,10 @@ impl AgentBackend for InferenceBackend {
         INFERENCE_BACKEND_KEY
     }
 
+    fn tool_result_delivery_bytes(&self, context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::http_loop_delivery_bytes(context_window_tokens)
+    }
+
     fn is_available(&self) -> Result<(), String> {
         Ok(())
     }

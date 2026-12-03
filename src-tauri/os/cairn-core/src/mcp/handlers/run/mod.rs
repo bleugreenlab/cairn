@@ -37,7 +37,6 @@ pub(crate) use machine_route::{
     machine_os, serves as machine_service_serves,
     takes_named_call as machine_service_takes_named_call,
 };
-pub(crate) use output::MAX_RUN_RESULT_BYTES;
 pub(crate) use process::{record_cache_checkpoint, MAX_BUFFER_SIZE};
 pub(crate) use redact::redact_command;
 pub(crate) use sandbox_policy::{is_declared_check, resolve_run_confinement, RunCheckout};
@@ -6384,7 +6383,7 @@ use cairn_common::read::run_failure_summary as failure_summary;
 use hygiene::check_cd_commands;
 use output::{
     collect_run_data, compose_run_output, failure_envelope, item_statuses, run_budget_for,
-    run_envelope, run_envelope_with_data, run_input_refusal, RunOutputBudget,
+    run_envelope, run_envelope_with_data, run_input_refusal, run_structure_bytes, RunOutputBudget,
 };
 use process::run_one;
 pub(crate) use process::READ_ONLY_CHECKOUT_DENIAL;
@@ -7405,7 +7404,8 @@ async fn prepare_and_run_batch(
         .await
         {
             read_equivalent::BatchRoute::Served(outcomes) => {
-                let composed = compose_run_output(&outcomes, run_budget_for(request));
+                crate::dispatch::claim_final_reminders(orch, run_structure_bytes(&outcomes)).await;
+                let composed = compose_run_output(&outcomes, run_budget_for(orch, request));
                 let items = item_statuses(&outcomes, resolved.len());
                 let mut output = composed.output();
                 if let Some(summary) = failure_summary(&items) {
@@ -12731,8 +12731,13 @@ pub(crate) fn compose_adopted_result(
         Ok(items) => {
             let (outcomes, _) = pace::time_batch(items, None, metadata.duration_ms, None);
             // No caller's request survives to this text: it opens a notice, so
-            // it composes for the model context the notice lands in.
-            let body = compose_run_output(&outcomes, RunOutputBudget::Context).output();
+            // it composes for the model context the notice lands in, under the
+            // smallest declared delivery limit since its reader's backend is
+            // not known here.
+            let budget = RunOutputBudget::Context {
+                byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+            };
+            let body = compose_run_output(&outcomes, budget).output();
             (outcomes, body)
         }
         Err(error) => (
@@ -13025,7 +13030,8 @@ async fn settle_run_batch(
             outcome.put_anchored(body);
         }
     }
-    let composed = compose_run_output(&outcomes, run_budget_for(&s.request));
+    crate::dispatch::claim_final_reminders(orch, run_structure_bytes(&outcomes)).await;
+    let composed = compose_run_output(&outcomes, run_budget_for(orch, &s.request));
     let mut result = composed.output();
     let over_ceiling = composed.over_ceiling;
     // A citation the cap elided, or one an omitted or refused item carried,
@@ -14800,7 +14806,7 @@ mod decide_door_tests {
         let envelope: cairn_common::read::RunBatchEnvelope =
             serde_json::from_str(&envelope).unwrap();
         assert!(
-            envelope.text.len() > 45_000,
+            envelope.text.len() > cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
             "the reply is past the cap: {}",
             envelope.text.len()
         );
@@ -15234,7 +15240,9 @@ pub(crate) mod host_batch_tests {
                 serde_json::from_str(&envelope).unwrap();
             assert_eq!(envelope.over_ceiling, None);
             if model_facing {
-                assert!(envelope.text.len() <= 45_000);
+                assert!(
+                    envelope.text.len() <= cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
+                );
             } else {
                 let parsed: serde_json::Value = serde_json::from_str(&envelope.text)
                     .unwrap_or_else(|error| panic!("{error}: {}", &envelope.text[..200]));
@@ -15779,7 +15787,9 @@ pub(crate) mod host_batch_tests {
         });
 
         for budget in [
-            RunOutputBudget::Context,
+            RunOutputBudget::Context {
+                byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+            },
             RunOutputBudget::Whole {
                 byte_ceiling: 1 << 20,
                 batch_wire_ceiling: 12 << 20,

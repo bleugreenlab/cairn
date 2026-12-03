@@ -486,6 +486,345 @@ fn attach_held_notes(report: String, notes: Vec<String>) -> String {
     }
 }
 
+/// A write's report held to `room`, the final-text bytes its client delivers
+/// beside this call's reminders, as the client will see it (led by its failure
+/// line, [`cairn_common::delivery::change_result_text`]). A report that fits is
+/// returned as it is. One that does not keeps what fits and ends on a
+/// `continue:` to the write's own transcript event, whose read renders the
+/// report recorded whole in the replay ledger. Reading it applies nothing, and
+/// a redelivery of the call is answered from that same record, so a cut
+/// report never invites the write to run again.
+pub async fn fit_report_to_delivery(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    report: String,
+    room: usize,
+) -> String {
+    let fits = cairn_common::delivery::change_result_text(&report)
+        .text
+        .len()
+        <= room;
+    if fits {
+        return report;
+    }
+    if request.run_id.is_none() {
+        // No transcript or ledger to continue in: the compact receipt, which
+        // [`runless_preflight`] admitted only when it fits, is the whole answer.
+        return compact_runless_report(&report);
+    }
+    let footer = match recorded_report_address(orch, request, &report).await {
+        Ok(uri) => format!(
+            "\n\n[change report cut to fit this client's tool-result limit — continue: {uri}]"
+        ),
+        // Recording failed outright (the database refused the write), so there
+        // is no record to point at; the report says so rather than pretend.
+        Err(error) => {
+            log::error!("a cut write report could not be recorded: {error}");
+            format!(
+                "\n\n[change report cut to fit this client's tool-result limit; recording the rest failed ({error}). This write is not applied again by reading or retrying this result.]"
+            )
+        }
+    };
+    cut_report(&report, room, &footer)
+}
+
+/// Where the whole of this call's report can be read, once it is durably
+/// recorded. A call matched to its provider invocation continues at that
+/// invocation's transcript event, which renders the report recorded under the
+/// call in the replay ledger (the first record wins, as for any delivery). A
+/// call with no matched invocation records the report as its own transcript
+/// event and continues there.
+async fn recorded_report_address(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    report: &str,
+) -> Result<String, String> {
+    let db = &orch.db.local;
+    if let Some(call) = replay::invoking_write_call(orch, request).await {
+        if replay::recorded_report(db, &call).await.is_none() {
+            replay::record_report(db, &call, report).await;
+        }
+        // The ledger answers only when it holds this whole result: a report
+        // the call extended after recording (check summaries, republished
+        // commits, adjustments) is recorded whole below instead.
+        let recorded = replay::recorded_write_report(db, call.run_id(), call.tool_use_id())
+            .await
+            .is_some_and(|recorded| recorded == report);
+        let sequence = match recorded {
+            true => preview::tool_use_event_sequence(db, call.run_id(), call.tool_use_id()).await,
+            false => None,
+        };
+        if let Some(sequence) = sequence {
+            if let Some(uri) = event_uri(db, call.run_id(), sequence).await {
+                return Ok(uri);
+            }
+        }
+    }
+    let run_id = request
+        .run_id
+        .as_deref()
+        .ok_or_else(|| "the call names no run to record it under".to_string())?;
+    crate::messages::transcript::record_full_result(
+        orch,
+        run_id,
+        &format!("Full report of a write whose result was cut to fit its client's tool-result limit:\n{report}"),
+        serde_json::json!({ "cut_result_tool": request.tool }),
+    )
+    .await
+}
+
+/// The readable address of event `sequence` in `run_id`'s transcript.
+pub(crate) async fn event_uri(
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    sequence: i32,
+) -> Option<String> {
+    preview::build_current_event_uri(db, run_id, sequence).await
+}
+
+/// Drop the last entry of the list at `key`; false when it is empty or absent.
+fn pop_last(map: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    map.get_mut(key)
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(Vec::pop)
+        .is_some()
+}
+
+/// Bytes a run-less receipt keeps of one failure's error.
+const RUNLESS_ERROR_BYTES: usize = 160;
+/// Bytes a run-less receipt allows a created record's address beyond its
+/// target (a `/` and an id).
+const RUNLESS_URI_ID_BYTES: usize = 21;
+/// A run-less receipt's own frame: its braces, counts, commit status, and
+/// closing note.
+const RUNLESS_RECEIPT_FRAME: usize = 512;
+
+/// A model-facing write with no run has no transcript or ledger in which to
+/// continue a cut report, so its report must fit its client in compact form:
+/// every item's outcome line and target, with summaries and echoes elided
+/// ([`compact_runless_report`]). A batch whose compact receipt could exceed
+/// `limit` is refused before any effect, naming the largest prefix that fits.
+/// A request with a run is never refused here: its report continues at its
+/// transcript.
+pub(crate) fn runless_preflight(request: &McpCallbackRequest, limit: usize) -> Option<String> {
+    if request.run_id.is_some() || !request.is_model_facing() || !is_change_tool_name(&request.tool)
+    {
+        return None;
+    }
+    let changes = request.payload.get("changes")?.as_array()?;
+    let field = |item: &serde_json::Value, key: &str| {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    // A rename or a unified patch reports one entry per file it touches, so
+    // one such change has no receipt bound to check.
+    if let Some((index, item)) = changes
+        .iter()
+        .enumerate()
+        .find(|(_, item)| RUNLESS_FANOUT_MODES.contains(&field(item, "mode").as_str()))
+    {
+        return Some(format!(
+            "Nothing applied: change [{index}] ({} {}) reports one entry per file it touches, so its receipt has no bound under this client's {limit}-byte tool-result limit, and a call with no run has no transcript to continue a cut receipt in.",
+            field(item, "target"),
+            field(item, "mode"),
+        ));
+    }
+    let mut total = RUNLESS_RECEIPT_FRAME;
+    let mut fitting = 0;
+    for (index, item) in changes.iter().enumerate() {
+        total += runless_receipt_bound(index, &field(item, "target"), &field(item, "mode"));
+        if total <= limit {
+            fitting = index + 1;
+        }
+    }
+    (total > limit).then(|| match fitting {
+        0 => format!(
+            "Nothing applied: change [0] ({}) alone could exceed this client's {limit}-byte tool-result limit in a receipt, and a call with no run has no transcript to continue a cut receipt in; its target is too long to write without a run.",
+            changes.first().map(|item| field(item, "target")).unwrap_or_default()
+        ),
+        fitting => format!(
+            "Nothing applied: a receipt for these {} changes could exceed this client's {limit}-byte tool-result limit, and a call with no run has no transcript to continue a cut receipt in. Split it into batches of at most {fitting} changes.",
+            changes.len(),
+        ),
+    })
+}
+
+/// Modes whose single change reports an entry per file it touches. `revert`
+/// is not among them: it must be a batch's sole change and reports one entry
+/// targeting `file:`. Nor is `apply`, which refuses a call with no run before
+/// any effect.
+const RUNLESS_FANOUT_MODES: [&str; 2] = ["rename", "unified_patch"];
+
+/// The longest mode name a report can carry for a change that passed
+/// [`runless_preflight`]: a request's mode synonym is reported under its
+/// canonical name, which can be longer.
+const RUNLESS_LONGEST_MODE: &str = "replace";
+
+/// The most one item adds to a compact run-less receipt: its entry applied
+/// with a created address, or failed with its error, and its share of the
+/// failure line, each as serialized.
+fn runless_receipt_bound(index: usize, target: &str, mode: &str) -> usize {
+    let mode = if mode.len() < RUNLESS_LONGEST_MODE.len() {
+        RUNLESS_LONGEST_MODE
+    } else {
+        mode
+    };
+    let uri = format!("{target}/{}", "9".repeat(RUNLESS_URI_ID_BYTES));
+    let applied = serde_json::json!({"index": index, "target": target, "mode": mode, "uri": uri});
+    // A quote escapes to two bytes, the most any kept byte can cost.
+    let error = "\"".repeat(RUNLESS_ERROR_BYTES);
+    let failed =
+        serde_json::json!({"index": index, "target": target, "mode": mode, "error": error});
+    let line = format!("[{index}] {target} {mode}: {error}; ").len();
+    (applied.to_string().len() + 1).max(failed.to_string().len() + 1 + line)
+}
+
+/// A run-less report in the compact form [`runless_preflight`] bounds: each
+/// applied item's index, target, mode, and the address it created; each
+/// failure's index, target, mode, and the head of its error; the commit's
+/// status. Nothing an item did is left out, only how it was described.
+fn compact_runless_report(report: &str) -> String {
+    use serde_json::Value;
+    let head = report.split_once("\n\n").map_or(report, |(head, _)| head);
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(head) else {
+        return report.to_string();
+    };
+    let entry = |item: &Value, keep: &str| {
+        let mut compact = serde_json::Map::new();
+        for key in ["index", "target", "mode"] {
+            if let Some(value) = item.get(key) {
+                compact.insert(key.into(), value.clone());
+            }
+        }
+        let target_len = item
+            .get("target")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        let text = item.get(keep).and_then(Value::as_str).unwrap_or_default();
+        if keep == "summary" {
+            let uri = text
+                .split_whitespace()
+                .find(|word| word.starts_with("cairn://"))
+                .map(|word| word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()));
+            if let Some(uri) = uri.filter(|uri| uri.len() <= target_len + RUNLESS_URI_ID_BYTES) {
+                compact.insert("uri".into(), uri.into());
+            }
+        } else {
+            let clean: String = text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let mut end = clean.len().min(RUNLESS_ERROR_BYTES);
+            while !clean.is_char_boundary(end) {
+                end -= 1;
+            }
+            compact.insert("error".into(), clean[..end].into());
+        }
+        Value::Object(compact)
+    };
+    let list = |key: &str, keep: &str| {
+        map.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| entry(item, keep))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let mut compact = serde_json::Map::new();
+    compact.insert("applied".into(), list("applied", "summary").into());
+    let failures = list("failures", "error");
+    if !failures.is_empty() {
+        compact.insert("failures".into(), failures.into());
+    }
+    if let Some(status) = map.get("commit").and_then(|commit| commit.get("status")) {
+        compact.insert("commit".into(), serde_json::json!({ "status": status }));
+    }
+    format!(
+        "{}\n\n[change report compacted to fit this client's tool-result limit: every change's outcome and target is listed; summaries are elided]",
+        Value::Object(compact)
+    )
+}
+
+/// `report` cut to `room` with `footer` last. A change report keeps its
+/// failures ahead of its applied items, sheds structured echoes first and then
+/// items from the end of each list, and states the full counts under
+/// `truncated` so the failure line still names them. Anything else is cut at a
+/// line.
+fn cut_report(report: &str, room: usize, footer: &str) -> String {
+    use serde_json::Value;
+    let fits = |text: &str| cairn_common::delivery::change_result_text(text).text.len() <= room;
+    let head = report.split_once("\n\n").map_or(report, |(head, _)| head);
+    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(head) {
+        let count = |map: &serde_json::Map<String, Value>, key: &str| {
+            map.get(key).and_then(Value::as_array).map_or(0, Vec::len)
+        };
+        let full = serde_json::json!({
+            "applied": count(&map, "applied"),
+            "failures": count(&map, "failures"),
+        });
+        map.insert("truncated".into(), full);
+        if let Some(Value::Array(applied)) = map.get_mut("applied") {
+            for item in applied.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("data");
+            }
+        }
+        map.remove("target_hashes");
+        let mut shed = [
+            "blocking",
+            "adjustments",
+            "held_publications",
+            "advance_pending",
+        ]
+        .into_iter();
+        loop {
+            let text = format!("{}{footer}", Value::Object(map.clone()));
+            if fits(&text) {
+                return text;
+            }
+            // Applied items go first, then the optional echoes, and failures
+            // only after both: they are what the reader most needs.
+            if pop_last(&mut map, "applied") {
+                continue;
+            }
+            if let Some(key) = shed.find(|key| map.contains_key(*key)) {
+                map.remove(key);
+                continue;
+            }
+            if pop_last(&mut map, "failures") {
+                continue;
+            }
+            // Last, the commit keeps only its status and sha: its message (a
+            // long conflict or hook error) is in the full report.
+            match map.get_mut("commit").and_then(Value::as_object_mut) {
+                Some(commit) if commit.contains_key("message") => {
+                    commit.remove("message");
+                    commit.remove("pr_number");
+                }
+                _ => break,
+            }
+        }
+    }
+    // Reached only for a report that is not a change report (a refusal or a
+    // preparation failure, which carry no structured failure to keep). The
+    // footer always lands; the structure reserved for a write keeps it within
+    // room.
+    let budget = room.saturating_sub(footer.len()).min(report.len());
+    let mut end = budget;
+    while !report.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = report[..end]
+        .rfind('\n')
+        .filter(|&newline| newline > 0)
+        .unwrap_or(end);
+    format!("{}{footer}", &report[..end])
+}
+
 /// A parking point an integration test can put right after an optimistic
 /// write's unlocked replay-ledger lookup, to make a second delivery of the
 /// same call seal in exactly that window.

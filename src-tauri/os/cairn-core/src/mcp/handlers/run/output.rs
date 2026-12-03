@@ -4,6 +4,7 @@
 use super::types::ItemOutcome;
 use crate::mcp::handlers::read::view;
 use crate::mcp::types::McpCallbackRequest;
+use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{relay_wire_len, RELAY_RESPONSE_BYTE_BUDGET};
 use cairn_common::read::{
     AnchoredText, ImageBlock, OverCeiling, OverCeilingItem, RunBatchEnvelope, RunItemEnd,
@@ -19,22 +20,20 @@ use cairn_common::read::{
 const WHOLE_RUN_BATCH_WIRE_BYTES: usize = 12 << 20;
 const _: () = assert!(WHOLE_RUN_BATCH_WIRE_BYTES < RELAY_RESPONSE_BYTE_BUDGET);
 
-/// Max bytes the capped items of a batch composed for a model's context
-/// ([`RunOutputBudget::Context`]) share: command output is read end-first, and
-/// this keeps it below the size at which an agent CLI moves a tool result out
-/// of the conversation. An item carried whole ([`ItemOutcome::whole`], a model
-/// door's reply) is outside it, so a batch holding one can compose past it; the
-/// agent-facing edges pass the text through untouched either way. A batch
-/// composed for code never applies it.
-pub(crate) const MAX_RUN_RESULT_BYTES: usize = 45_000;
-
 /// How much of each item a composed batch result may carry, chosen by whoever
 /// the result is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunOutputBudget {
     /// The result lands in a model's context: the capped items share
-    /// [`MAX_RUN_RESULT_BYTES`], each tail-biased within its share.
-    Context,
+    /// `byte_ceiling`, the calling backend's declared client delivery limit
+    /// ([`crate::backends::tool_result_delivery_bytes_for_run`]) less the
+    /// reminders claimed for the call, each tail-biased within its share, so
+    /// the result stays below the size at which that client stops delivering
+    /// it whole. An item carried whole ([`ItemOutcome::whole`], a served read
+    /// or a model door's reply) is never cut here, but its size is charged
+    /// against the ceiling first; the dispatch boundary holds the finished
+    /// text, notes included, to the limit.
+    Context { byte_ceiling: usize },
     /// The result lands in code that parses it: every item is carried whole,
     /// and one whose output is past `byte_ceiling`, or that would carry the
     /// batch's wire cost past `batch_wire_ceiling`, is refused by type
@@ -45,19 +44,25 @@ pub(super) enum RunOutputBudget {
     },
 }
 
-/// The budget a `run` batch's output composes under. The 45k cap exists to
-/// keep a batch result from flooding a model's context, so only a call a
-/// model-facing edge stamped (the MCP tools, the HTTP-loop backend) composes
-/// under it. Every other caller hands the text to code that parses it: an
+/// The budget a `run` batch's output composes under. The context budget exists
+/// to keep a batch result within what the calling run's client delivers whole,
+/// so only a call a model-facing edge stamped (the MCP tools, the HTTP-loop
+/// backend) composes under it. Every other caller hands the text to code that parses it: an
 /// `@cairn/sdk` script, a service's `ctx.cairn`, a `@cairn/harness` workflow,
 /// a custom shell action. Those receive every item whole, up to
 /// [`view::WHOLE_READ_BYTE_CEILING`] per item and [`WHOLE_RUN_BATCH_WIRE_BYTES`]
 /// for the batch. An agent that runs one of them
 /// inside its own `run` still sees only what that outer batch's cap lets
 /// through, so the guard sits where text enters a model's context.
-pub(super) fn run_budget_for(request: &McpCallbackRequest) -> RunOutputBudget {
+pub(super) fn run_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) -> RunOutputBudget {
     if request.is_model_facing() {
-        RunOutputBudget::Context
+        RunOutputBudget::Context {
+            byte_ceiling: crate::backends::tool_result_delivery_bytes_for_run(
+                orch,
+                request.run_id.as_deref(),
+            )
+            .saturating_sub(crate::dispatch::claimed_final_framing()),
+        }
     } else {
         RunOutputBudget::Whole {
             byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
@@ -90,6 +95,24 @@ impl ComposedRun {
     pub(super) fn output(&self) -> AnchoredText {
         AnchoredText::new(self.text.clone(), self.images.clone())
     }
+}
+
+/// The least a model-facing batch result must carry beside its reminders: room
+/// for the item headers and notes a batch names itself with, and for one
+/// usable item body.
+const RUN_STRUCTURE_BYTES: usize = 1024;
+
+/// What a batch result of `outcomes` reserves ahead of the reminders claimed
+/// for its call: its own frame, and every item carried whole (a served read, a
+/// model door's reply), which is never cut. Reminders that would crowd those
+/// out wait for a later boundary rather than cost the reply its middle.
+pub(super) fn run_structure_bytes(outcomes: &[ItemOutcome]) -> usize {
+    RUN_STRUCTURE_BYTES
+        + outcomes
+            .iter()
+            .filter(|outcome| outcome.whole)
+            .map(|outcome| format!("=== {} ===\n", outcome.header).len() + 1 + outcome.body.len())
+            .sum::<usize>()
 }
 
 /// Smallest per-item body budget worth showing. Below this an item is omitted
@@ -266,7 +289,9 @@ pub(super) fn collect_run_data(outcomes: &mut [ItemOutcome]) -> Option<Vec<serde
 /// it did before images had places.
 pub(super) fn compose_run_output(outcomes: &[ItemOutcome], budget: RunOutputBudget) -> ComposedRun {
     match budget {
-        RunOutputBudget::Context => ComposedRun::new(compose_for_context(outcomes), None),
+        RunOutputBudget::Context { byte_ceiling } => {
+            ComposedRun::new(compose_for_context(outcomes, byte_ceiling), None)
+        }
         RunOutputBudget::Whole {
             byte_ceiling,
             batch_wire_ceiling,
@@ -352,20 +377,21 @@ fn compose_whole(
     ComposedRun::new(output, over_ceiling)
 }
 
-/// [`RunOutputBudget::Context`]: `MAX_RUN_RESULT_BYTES` is divided fairly
+/// [`RunOutputBudget::Context`]: `byte_ceiling` is divided fairly
 /// across the capped items (water-filling) and each one's body is tail-capped
 /// within its share, so every item surfaces meaningful output. Whole-item
 /// omission, with a named note, remains only as a last resort for pathological
 /// item counts where the per-item share falls below a usable floor.
 ///
 /// An item carried whole ([`ItemOutcome::whole`]) is never capped, shared, or
-/// omitted: it renders its full body and takes nothing from the other items'
-/// budget. Without one, the composed result stays under `MAX_RUN_RESULT_BYTES`.
+/// omitted: it renders its full body, and its size comes out of the budget the
+/// capped items share. The composed result stays under `byte_ceiling` unless
+/// the whole items alone exceed it.
 /// Images sit outside that budget: capping moves them but never drops them,
 /// and an omitted item's images still arrive, where the item would have been.
-fn compose_for_context(outcomes: &[ItemOutcome]) -> AnchoredText {
+fn compose_for_context(outcomes: &[ItemOutcome], byte_ceiling: usize) -> AnchoredText {
     if outcomes.len() == 1 {
-        return render_item_body(&outcomes[0], MAX_RUN_RESULT_BYTES);
+        return render_item_body(&outcomes[0], byte_ceiling);
     }
 
     let headers: Vec<String> = outcomes
@@ -388,10 +414,16 @@ fn compose_for_context(outcomes: &[ItemOutcome]) -> AnchoredText {
         })
         .collect();
 
-    let total_budget = MAX_RUN_RESULT_BYTES.saturating_sub(OMISSION_NOTE_RESERVE);
     let capped: Vec<usize> = (0..outcomes.len())
         .filter(|&i| !outcomes[i].whole)
         .collect();
+    let whole_cost: usize = (0..outcomes.len())
+        .filter(|&i| outcomes[i].whole)
+        .map(|i| natural[i])
+        .sum();
+    let total_budget = byte_ceiling
+        .saturating_sub(OMISSION_NOTE_RESERVE)
+        .saturating_sub(whole_cost);
     let shares = water_fill_budgets(
         &capped.iter().map(|&i| natural[i]).collect::<Vec<_>>(),
         total_budget,
@@ -435,7 +467,7 @@ fn compose_for_context(outcomes: &[ItemOutcome]) -> AnchoredText {
             "--- {} of {} items omitted (batch {}K char cap); re-run each scoped (grep/tail the command) or open a terminal resource: {} ---",
             omitted.len(),
             outcomes.len(),
-            MAX_RUN_RESULT_BYTES / 1000,
+            byte_ceiling / 1000,
             omitted.join(", "),
         ));
     }
@@ -810,9 +842,16 @@ fn parse_line_count(value: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The Claude backend's declared limit, the one most model-facing batches
+    /// compose under.
+    const CEILING: usize = cairn_common::delivery::CLAUDE_TOOL_RESULT_DELIVERY_BYTES;
+    const CONTEXT: RunOutputBudget = RunOutputBudget::Context {
+        byte_ceiling: CEILING,
+    };
+
     /// The batch as a model-facing caller receives it.
     fn context(outcomes: &[ItemOutcome]) -> String {
-        let composed = compose_run_output(outcomes, RunOutputBudget::Context);
+        let composed = compose_run_output(outcomes, CONTEXT);
         assert_eq!(composed.over_ceiling, None);
         composed.text
     }
@@ -870,7 +909,7 @@ mod tests {
             with_images("look2", "tree2", vec![ImageBlock::inline("image/png", "b")]),
         ];
         for budget in [
-            RunOutputBudget::Context,
+            CONTEXT,
             RunOutputBudget::Whole {
                 byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
                 batch_wire_ceiling: WHOLE_RUN_BATCH_WIRE_BYTES,
@@ -946,7 +985,7 @@ mod tests {
         ];
         for outcomes in &batches {
             for budget in [
-                RunOutputBudget::Context,
+                CONTEXT,
                 RunOutputBudget::Whole {
                     byte_ceiling: 1_024,
                     batch_wire_ceiling: 1 << 20,
@@ -985,7 +1024,7 @@ mod tests {
                 ),
                 outcome("echo after", "after", true),
             ],
-            RunOutputBudget::Context,
+            CONTEXT,
         );
         let a = image_at(&composed, "a").unwrap();
         assert_eq!(&composed.text[..a], "=== cairn://mcp/stub/look ===\n");
@@ -1010,7 +1049,7 @@ mod tests {
         assert!(text.contains("=== git diff ==="));
         assert!(text.contains("TAIL-OF-DIFF"));
         // Nothing is omitted, and the result stays within the cap.
-        assert!(text.len() <= MAX_RUN_RESULT_BYTES);
+        assert!(text.len() <= CEILING);
     }
 
     // A 3-item batch where item 1 floods the output still shows items 2 and 3.
@@ -1025,21 +1064,18 @@ mod tests {
         let text = context(&outcomes);
         assert!(text.contains("=== item-two ===\nSECOND-OUTPUT"));
         assert!(text.contains("=== item-three ===\nTHIRD-OUTPUT"));
-        assert!(text.len() <= MAX_RUN_RESULT_BYTES);
+        assert!(text.len() <= CEILING);
     }
 
     // Single-item path is tail-biased: a body that exceeds the cap keeps a head
     // and the byte-exact tail, with an elision marker between.
     #[test]
     fn compose_single_tail_biased_keeps_head_and_tail() {
-        let body = format!(
-            "HEAD-SENTINEL\n{}\nTAIL-SENTINEL",
-            "m".repeat(MAX_RUN_RESULT_BYTES * 2)
-        );
+        let body = format!("HEAD-SENTINEL\n{}\nTAIL-SENTINEL", "m".repeat(CEILING * 2));
         let text = context(&[outcome("big", &body, true)]);
         assert!(text.starts_with("HEAD-SENTINEL"));
         assert!(text.ends_with("TAIL-SENTINEL"));
-        assert!(text.len() <= MAX_RUN_RESULT_BYTES);
+        assert!(text.len() <= CEILING);
     }
 
     fn whole(header: &str, body: &str) -> ItemOutcome {
@@ -1054,15 +1090,15 @@ mod tests {
     #[test]
     fn compose_single_whole_item_is_never_capped() {
         let body = format!("[{}]", vec!["0.0123456789"; 20_000].join(","));
-        assert!(body.len() > MAX_RUN_RESULT_BYTES * 4);
+        assert!(body.len() > CEILING * 4);
         assert_eq!(context(&[whole("embed", &body)]), body);
     }
 
-    // Beside capped items, a whole item renders in full and takes nothing from
-    // their shared budget, so they cap exactly as they would without it.
+    // Beside capped items, a whole item renders in full and its size comes out
+    // of their shared budget, so the batch still lands under the ceiling.
     #[test]
     fn compose_multi_whole_item_renders_in_full_outside_the_shared_budget() {
-        let reply = "7".repeat(MAX_RUN_RESULT_BYTES * 2);
+        let reply = "7".repeat(CEILING / 2);
         let flood = format!("HEAD\n{}\nTAIL", "f".repeat(100_000));
         let alone = context(&[outcome("flood", &flood, true), outcome("b", "B", true)]);
         let text = context(&[
@@ -1071,8 +1107,10 @@ mod tests {
             outcome("b", "B", true),
         ]);
         assert!(text.contains(&format!("=== cairn://models/embed ===\n{reply}\n")));
+        assert!(text.len() <= CEILING, "{} > {CEILING}", text.len());
         let without_reply = text.replace(&format!("=== cairn://models/embed ===\n{reply}\n"), "");
-        assert_eq!(without_reply, alone);
+        assert!(without_reply.len() <= alone.len());
+        assert!(without_reply.contains("TAIL") && without_reply.contains("=== b ===\nB"));
     }
 
     // Pathological item counts fall back to whole-item omission, with advice to
@@ -1084,7 +1122,7 @@ mod tests {
             .map(|i| outcome(&format!("cmd-{i}"), &big, true))
             .collect();
         let text = context(&outcomes);
-        assert!(text.len() <= MAX_RUN_RESULT_BYTES);
+        assert!(text.len() <= CEILING);
     }
 
     // Water-filling: small items keep their full size; the large item absorbs the
@@ -1092,15 +1130,15 @@ mod tests {
     #[test]
     fn water_fill_donates_surplus_to_large_item() {
         let natural = vec![100, 100, 100_000];
-        let alloc = water_fill_budgets(&natural, 45_000);
+        let alloc = water_fill_budgets(&natural, CEILING);
         assert_eq!(alloc[0], 100, "small item keeps full size");
         assert_eq!(alloc[1], 100, "small item keeps full size");
         assert!(
-            alloc[2] >= 44_000,
+            alloc[2] >= CEILING - 1_000,
             "large item absorbs the surplus: {}",
             alloc[2]
         );
-        assert!(alloc.iter().sum::<usize>() <= 45_000);
+        assert!(alloc.iter().sum::<usize>() <= CEILING);
     }
 
     fn for_code(outcomes: &[ItemOutcome]) -> ComposedRun {
@@ -1132,7 +1170,7 @@ mod tests {
             .chain([outcome("empty", "", true)])
             .collect();
         let composed = for_code(&outcomes);
-        assert!(composed.text.len() > MAX_RUN_RESULT_BYTES);
+        assert!(composed.text.len() > CEILING);
         for i in 0..8 {
             assert!(composed.text.contains(&format!("=== c{i} ===\n{flood}")));
         }

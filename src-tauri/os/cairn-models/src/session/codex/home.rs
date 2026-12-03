@@ -209,8 +209,7 @@ enabled = false
 enabled = false
 "#,
         model_catalog_toml = model_catalog_toml,
-        tool_output_token_limit =
-            cairn_common::callback_contract::AGENT_TOOL_RESULT_CHAR_CEILING / 4,
+        tool_output_token_limit = cairn_common::delivery::CODEX_TOOL_OUTPUT_TOKEN_LIMIT,
     )
 }
 
@@ -475,7 +474,7 @@ mod tests {
         let parsed: toml::Table = toml::from_str(&config).expect("config is TOML");
         assert_eq!(
             parsed["tool_output_token_limit"].as_integer(),
-            Some((cairn_common::callback_contract::AGENT_TOOL_RESULT_CHAR_CEILING / 4) as i64),
+            Some(cairn_common::delivery::CODEX_TOOL_OUTPUT_TOKEN_LIMIT as i64),
             "{config}"
         );
         assert_eq!(parsed["model_catalog_json"].as_str(), Some("/c.json"));

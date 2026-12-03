@@ -1354,7 +1354,18 @@ pub async fn handle_read_file(orch: &Orchestrator, request: &McpCallbackRequest)
                 .as_deref()
                 .map(|run_id| crate::token_meters::meter_for_process(&orch.process_state, run_id))
                 .unwrap_or(&crate::token_meters::CLAUDE_TOKEN_METER);
-            crate::mcp::handlers::read::view::render_segment_bounded(segment, meter).text
+            let structure = crate::mcp::handlers::read::view::context_structure_bytes(
+                std::slice::from_ref(&segment),
+                meter,
+            );
+            let framing = crate::dispatch::claim_final_reminders(orch, structure).await;
+            let byte_ceiling = crate::backends::tool_result_delivery_bytes_for_run(
+                orch,
+                request.run_id.as_deref(),
+            )
+            .saturating_sub(framing);
+            crate::mcp::handlers::read::view::render_segment_bounded(segment, meter, byte_ceiling)
+                .text
         }
         Produced::Suspended(message) | Produced::Declined(message) => message,
     }

@@ -126,7 +126,9 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
 async fn dispatch_tool_augments_result_with_queued_direct_messages() {
     // A direct message to a busy recipient becomes an undelivered `direct:` push;
     // the recipient's next tool boundary drains it as a reminder, exactly once
-    // (CAIRN-1900 replaced the raw-message pull with the push queue).
+    // (CAIRN-1900 replaced the raw-message pull with the push queue). It rides a
+    // read that fills its client's budget: the read yields, the reminder is
+    // delivered whole, and the final text stays at or under the limit.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
 
@@ -145,7 +147,8 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
     .await
     .expect("external user DM should be accepted");
 
-    let request = model_request("bogus_tool", Some("run-1"));
+    let mut request = model_request("read_batch", Some("run-1"));
+    request.payload["paths"] = serde_json::json!(["cairn://help"]);
     let cursors = Mutex::new(HashMap::new());
     let result = dispatch_tool(&orch, &request, &cursors).await;
 
@@ -154,13 +157,33 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
         "augmentation must keep reminders out of handler content: {}",
         result.content
     );
+    let envelope: cairn_common::read::ReadBatchEnvelope =
+        serde_json::from_str(&result.content).expect("a read answers with its envelope");
     assert!(
-        result
-            .reminders
-            .iter()
-            .any(|r| r.contains("hello mid-turn")),
-        "dispatch should surface the queued direct as a reminder: {:?}",
-        result.reminders
+        envelope.text.contains("continue: cairn://help"),
+        "the read fills its budget and is cut: {}",
+        envelope.text
+    );
+    let reminder = result
+        .reminders
+        .iter()
+        .find(|r| r.contains("hello mid-turn"))
+        .unwrap_or_else(|| panic!("the queued direct rides the read: {:?}", result.reminders));
+    assert!(
+        !reminder.contains("delivered by reference"),
+        "a reminder that fits is delivered whole: {reminder}"
+    );
+    // run-1 has no live session, so it is held to the smallest declared limit.
+    let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+    let final_bytes = cairn_common::delivery::final_text_bytes(
+        &envelope.text,
+        &envelope.images,
+        &result.reminders,
+    );
+    assert!(final_bytes <= limit, "{final_bytes} > {limit}");
+    assert!(
+        final_bytes + 512 > limit,
+        "the read water-fills what the reminder leaves: {final_bytes}"
     );
 
     // The push is stamped delivered by its carrying event — a second dispatch

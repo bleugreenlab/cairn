@@ -98,19 +98,34 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
 /// What a turn stopped by a park reads as the last line of its tool result.
 pub(crate) const PARKED_LINE: &str = "Parked";
 
+/// What a tool boundary's displacement check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Displacement {
+    /// No queue hold stops the turn here.
+    None,
+    /// The turn stops after this result, which ends on this line.
+    Line(&'static str),
+    /// A hold would stop the turn, but its line does not fit what this result
+    /// may still carry. The hold stays armed for a boundary it fits, and every
+    /// reminder behind the line waits with it.
+    Deferred,
+}
+
 /// A model-facing tool return is the displacement boundary. Persisted holds
 /// are the intent; no in-memory notification is needed to survive a restart.
 /// Let the response reach the provider transcript before interrupting it.
 /// When this boundary stops the turn, the one line its result ends on:
 /// [`PARKED_LINE`] when its execution is parked, `Queued` when it was
-/// displaced below the running line.
+/// displaced below the running line. The line is the first reminder this
+/// result claims from `budget`, and the turn is stopped only once it is.
 pub(crate) async fn displace_at_tool_boundary(
     orch: &Orchestrator,
     run_id: &str,
     job_id: &str,
-) -> Option<&'static str> {
+    budget: &mut crate::dispatch::ReminderBudget,
+) -> Displacement {
     let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
-        return None;
+        return Displacement::None;
     };
     let Ok(Some(execution_id)) = db
         .query_opt_text(
@@ -121,7 +136,7 @@ pub(crate) async fn displace_at_tool_boundary(
         )
         .await
     else {
-        return None;
+        return Displacement::None;
     };
     let parked = orch
         .db
@@ -132,6 +147,15 @@ pub(crate) async fn displace_at_tool_boundary(
         )
         .await
         .is_ok_and(|row| row.is_some());
+    let line = if parked {
+        PARKED_LINE
+    } else {
+        crate::orchestrator::wakes::QUEUED
+    };
+    if budget.fit(line, None).is_none() {
+        return Displacement::Deferred;
+    }
+    budget.spend(line);
     let orch = orch.clone();
     let run_id = run_id.to_string();
     let job_id = job_id.to_string();
@@ -164,11 +188,7 @@ pub(crate) async fn displace_at_tool_boundary(
             }
         }
     });
-    Some(if parked {
-        PARKED_LINE
-    } else {
-        crate::orchestrator::wakes::QUEUED
-    })
+    Displacement::Line(line)
 }
 
 pub(crate) fn park_queue_boundary(

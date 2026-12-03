@@ -985,8 +985,8 @@ fn window_grep_lines(
 /// prettier wrap at 80-120 columns, so even a long string literal rarely nears
 /// 400), which keeps an ordinary code grep byte-identical; minified JSON, a
 /// one-line HTML or markdown table row, or a log line carrying a payload runs
-/// to tens of thousands. At 400 a read's ~45k-character budget still holds
-/// about a hundred rows, where one uncapped line could consume all of it.
+/// to tens of thousands. At 400 a read can carry many matching rows within its
+/// client's delivery limit, where one uncapped line could consume all of it.
 const LONG_LINE_CAP: usize = 400;
 /// Characters kept on each side of an occurrence in a windowed line: enough for
 /// a JSON key and its value or the sentence around a word, and two of them plus

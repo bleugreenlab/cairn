@@ -366,6 +366,10 @@ impl AgentBackend for OpenCodeBackend {
         OPENCODE_BACKEND_NAME
     }
 
+    fn tool_result_delivery_bytes(&self, context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::http_loop_delivery_bytes(context_window_tokens)
+    }
+
     fn response_completion_availability(
         &self,
         orch: &Orchestrator,

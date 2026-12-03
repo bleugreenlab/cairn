@@ -333,6 +333,10 @@ impl WriteCall {
         &self.id
     }
 
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     /// Register the current delivery under this call, for a call its delivery
     /// did not name and that was found in the transcript instead.
     pub(super) fn register_found(&self, orch: &Orchestrator) -> WriteRegistration {
@@ -636,6 +640,22 @@ async fn await_settled_report(
 
 pub(super) async fn recorded_report(db: &LocalDb, call: &WriteCall) -> Option<String> {
     recorded_report_checked(db, call).await.unwrap_or_default()
+}
+
+/// The settled report recorded for one write call, for a reader: none while
+/// the call is still pending or when nothing was recorded.
+pub(crate) async fn recorded_write_report(
+    db: &LocalDb,
+    run_id: &str,
+    tool_use_id: &str,
+) -> Option<String> {
+    let call = WriteCall {
+        run_id: run_id.to_string(),
+        id: tool_use_id.to_string(),
+    };
+    recorded_report(db, &call)
+        .await
+        .filter(|report| !is_pending(report))
 }
 
 pub(super) async fn recorded_report_checked(

@@ -19,21 +19,44 @@ use cairn_db::turso::params;
 use cairn_session::agent_process::stream::TranscriptJson;
 use std::sync::Arc;
 
+/// A transcript event a delivery recorded. Its `sequence` addresses it as
+/// `{home}/chat/{run_seq}/{sequence}`, which reads the event whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedEvent {
+    pub(crate) id: String,
+    pub(crate) sequence: i32,
+}
+
+/// What became of the carrying event for a set of claimed attention pushes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PushCarry {
+    /// The event landed and every push is stamped delivered by it.
+    Carried(RecordedEvent),
+    /// Another delivery stamped at least one of the pushes first, so nothing
+    /// was written and the rest stay pending.
+    Lost,
+    /// The write failed (logged) and every push stays pending.
+    Failed,
+}
+
 /// Persist a single carrying event for drained attention pushes and stamp each
 /// push delivered by it, atomically (CAIRN-1881). Used by the busy-agent
 /// event-boundary drain in `dispatch`: the pushes are just another source
 /// feeding the same transcript-event + reminder sink as directs and side-channel
-/// notices. Best-effort: an insert failure is logged and leaves the pushes
-/// pending to redeliver, matching the surrounding augmentation behaviour.
+/// notices. `resolved` is the whole text each push renders to, joined, so the
+/// event reads every original even when `by_reference` names pushes whose
+/// reminder only pointed here. Best-effort: an insert failure is logged and
+/// leaves the pushes pending to redeliver.
 pub(crate) async fn insert_attention_push_events(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
     pushes: &[crate::orchestrator::attention_push::Push],
     resolved: &str,
-) {
+    by_reference: &[String],
+) -> PushCarry {
     if pushes.is_empty() {
-        return;
+        return PushCarry::Failed;
     }
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
@@ -67,11 +90,18 @@ pub(crate) async fn insert_attention_push_events(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: Some(serde_json::json!({ "attention_push_ids": push_ids })),
+        raw: Some(if by_reference.is_empty() {
+            serde_json::json!({ "attention_push_ids": push_ids })
+        } else {
+            serde_json::json!({
+                "attention_push_ids": push_ids,
+                "delivered_by_reference": by_reference,
+            })
+        }),
     };
     let data = transcript_event.observed().to_event_json();
 
-    if let Err(error) = insert_system_event(
+    match insert_system_event(
         &db,
         &orch.services.emitter,
         &event_id,
@@ -84,9 +114,28 @@ pub(crate) async fn insert_attention_push_events(
     )
     .await
     {
-        log::warn!("Failed to insert attention push event: {}", error);
-    } else {
-        crate::orchestrator::conflict_wake::consumed(orch, &db, &push_ids, &event_id).await;
+        Ok(Some(sequence)) => {
+            crate::orchestrator::conflict_wake::consumed(orch, &db, &push_ids, &event_id).await;
+            PushCarry::Carried(RecordedEvent {
+                id: event_id,
+                sequence,
+            })
+        }
+        Ok(None) => PushCarry::Lost,
+        Err(error) => {
+            log::warn!("Failed to insert attention push event: {}", error);
+            PushCarry::Failed
+        }
+    }
+}
+
+/// Mark a delivery receipt as having gone by reference to its own event.
+fn mark_by_reference(raw: &mut Option<serde_json::Value>) {
+    match raw {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert("delivered_by_reference".into(), true.into());
+        }
+        _ => *raw = Some(serde_json::json!({ "delivered_by_reference": true })),
     }
 }
 
@@ -358,6 +407,66 @@ fn quiet_event(
     }
 }
 
+/// Record `content` whole as a `system:message` transcript event of `run_id`
+/// and return the address that reads it back: where a result too large for its
+/// client continues when it has no other durable home.
+pub(crate) async fn record_full_result(
+    orch: &Orchestrator,
+    run_id: &str,
+    content: &str,
+    raw: serde_json::Value,
+) -> Result<String, String> {
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let session_id = run_session_for_event(&orch.db.local, run_id).await;
+    let event = TranscriptEvent {
+        event_type: "system:message".to_string(),
+        session_id: session_id.clone(),
+        parent_tool_use_id: None,
+        content: Some(content.to_string()),
+        thinking: None,
+        tool_name: None,
+        tool_input: None,
+        tool_uses: None,
+        tool_use_id: None,
+        tool_result: None,
+        is_error: false,
+        thinking_ms: None,
+        queued_message_id: None,
+        raw: Some(raw),
+    };
+    let data = event.observed().to_event_json();
+    let event_id = ids::mint_child(run_id);
+    insert_system_event(
+        &db,
+        &orch.services.emitter,
+        &event_id,
+        run_id,
+        session_id.as_deref(),
+        "system:message",
+        &data,
+        chrono::Utc::now().timestamp() as i32,
+        &[],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let sequence = db
+        .query_one(
+            "SELECT sequence FROM events WHERE id = ?1",
+            params![event_id.as_str()],
+            |row| {
+                use crate::storage::RowExt;
+                row.i64(0)
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::mcp::handlers::write::event_uri(&orch.db.local, run_id, sequence as i32)
+        .await
+        .ok_or_else(|| "the recorded event has no address".to_string())
+}
+
 /// Insert a general quiet system message with structured metadata.
 pub(crate) fn insert_system_message_sync(
     orch: &Orchestrator,
@@ -407,53 +516,56 @@ pub(crate) fn insert_system_message_sync(
     Ok(())
 }
 
-/// Insert a `user` transcript event per delivered queued user message, so the
-/// follow-ups the user queued show up as normal "You" blocks once delivered.
-/// Used by the tool-boundary `steer` delivery path in `dispatch`.
-pub(crate) async fn insert_queued_user_events(
+/// Insert the transcript event for one delivered queued message: a `user` event
+/// for the user's own follow-up, so it shows as a normal "You" block, and a
+/// `system:message` for anything else. Used by the tool-boundary `steer`
+/// delivery path in `dispatch`. `by_reference` records that the reminder
+/// pointed at this event instead of carrying the message. `None` when the
+/// insert failed (logged).
+pub(crate) async fn insert_queued_user_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
-    messages: &[QueuedMessage],
-) {
+    msg: &QueuedMessage,
+    by_reference: bool,
+) -> Option<RecordedEvent> {
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
+    let event_id = ids::mint_child(run_id);
+    let mut transcript_event =
+        crate::execution::jobs::queued_transcript_event(session_id.unwrap_or_default(), msg);
+    if by_reference {
+        mark_by_reference(&mut transcript_event.raw);
+    }
+    let data = transcript_event.observed().to_event_json();
 
-    for msg in messages {
-        let event_id = ids::mint_child(run_id);
-        let transcript_event =
-            crate::execution::jobs::queued_transcript_event(session_id.unwrap_or_default(), msg);
-        let data = transcript_event.observed().to_event_json();
-
-        let result = if msg.is_operator_message() {
-            insert_user_event(
-                &db,
-                &orch.services.emitter,
-                &event_id,
-                run_id,
-                session_id,
-                &data,
-                now,
-            )
-            .await
-        } else {
-            insert_system_event(
-                &db,
-                &orch.services.emitter,
-                &event_id,
-                run_id,
-                session_id,
-                "system:message",
-                &data,
-                now,
-                &[],
-            )
-            .await
-        };
-        if let Err(error) = result {
+    let event_type = if msg.is_operator_message() {
+        "user"
+    } else {
+        "system:message"
+    };
+    match insert_system_event(
+        &db,
+        &orch.services.emitter,
+        &event_id,
+        run_id,
+        session_id,
+        event_type,
+        &data,
+        now,
+        &[],
+    )
+    .await
+    {
+        Ok(sequence) => sequence.map(|sequence| RecordedEvent {
+            id: event_id,
+            sequence,
+        }),
+        Err(error) => {
             log::warn!("Failed to insert queued event: {error}");
+            None
         }
     }
 }
@@ -467,59 +579,68 @@ pub(crate) fn render_side_channel_prompt_block(notices: &[SideChannelNotice]) ->
         .join("\n\n")
 }
 
-/// Insert a `system:message` event per delivered child side-channel notice.
-pub(crate) async fn insert_side_channel_events(
+/// Insert the `system:message` event for one delivered side-channel notice.
+/// `by_reference` records that the reminder pointed at this event instead of
+/// carrying the notice. `None` when the insert failed (logged).
+pub(crate) async fn insert_side_channel_event(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
-    notices: &[SideChannelNotice],
-) {
+    notice: &SideChannelNotice,
+    by_reference: bool,
+) -> Option<RecordedEvent> {
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
+    let event_id = ids::mint_child(run_id);
+    let mut raw = Some(serde_json::json!({
+        "side_channel_notice_id": notice.id,
+        "child_uri": notice.child_uri,
+        "content": notice.content,
+        "channel_type": notice.channel_type(),
+    }));
+    if by_reference {
+        mark_by_reference(&mut raw);
+    }
+    let transcript_event = TranscriptEvent {
+        event_type: "system:message".to_string(),
+        session_id: session_id.map(|s| s.to_string()),
+        parent_tool_use_id: None,
+        content: Some(notice.render()),
+        thinking: None,
+        tool_name: None,
+        tool_input: None,
+        tool_uses: None,
+        tool_use_id: None,
+        tool_result: None,
+        is_error: false,
+        thinking_ms: None,
+        queued_message_id: None,
+        raw,
+    };
+    let data = transcript_event.observed().to_event_json();
 
-    for notice in notices {
-        let event_id = ids::mint_child(run_id);
-        let summary = notice.render();
-        let transcript_event = TranscriptEvent {
-            event_type: "system:message".to_string(),
-            session_id: session_id.map(|s| s.to_string()),
-            parent_tool_use_id: None,
-            content: Some(summary.clone()),
-            thinking: None,
-            tool_name: None,
-            tool_input: None,
-            tool_uses: None,
-            tool_use_id: None,
-            tool_result: None,
-            is_error: false,
-            thinking_ms: None,
-            queued_message_id: None,
-            raw: Some(serde_json::json!({
-                "side_channel_notice_id": notice.id,
-                "child_uri": notice.child_uri,
-                "content": notice.content,
-                "channel_type": notice.channel_type(),
-            })),
-        };
-        let data = transcript_event.observed().to_event_json();
-
-        if let Err(error) = insert_system_event(
-            &db,
-            &orch.services.emitter,
-            &event_id,
-            run_id,
-            session_id,
-            "system:message",
-            &data,
-            now,
-            &[],
-        )
-        .await
-        {
+    match insert_system_event(
+        &db,
+        &orch.services.emitter,
+        &event_id,
+        run_id,
+        session_id,
+        "system:message",
+        &data,
+        now,
+        &[],
+    )
+    .await
+    {
+        Ok(sequence) => sequence.map(|sequence| RecordedEvent {
+            id: event_id,
+            sequence,
+        }),
+        Err(error) => {
             log::warn!("Failed to insert side-channel event: {}", error);
-            continue;
+            None
         }
     }
 }
@@ -638,30 +759,10 @@ fn insert_system_event_sync(
     Ok(())
 }
 
-/// Insert a `user`-typed event (used for delivered queued user messages).
-async fn insert_user_event(
-    db: &Arc<LocalDb>,
-    emitter: &Arc<dyn crate::services::EventEmitter>,
-    event_id: &str,
-    run_id: &str,
-    session_id: Option<&str>,
-    data: &str,
-    now: i32,
-) -> DbResult<()> {
-    insert_system_event(
-        db,
-        emitter,
-        event_id,
-        run_id,
-        session_id,
-        "user",
-        data,
-        now,
-        &[],
-    )
-    .await
-}
-
+/// Insert one event and return its sequence in the run. When it carries
+/// `push_ids`, each is stamped delivered by it in the same transaction, and
+/// `Ok(None)` means one of them was already delivered or retired by someone
+/// else, so nothing was written.
 #[allow(clippy::too_many_arguments)]
 async fn insert_system_event(
     db: &Arc<LocalDb>,
@@ -673,7 +774,7 @@ async fn insert_system_event(
     data: &str,
     now: i32,
     push_ids: &[String],
-) -> DbResult<()> {
+) -> DbResult<Option<i32>> {
     let db_for_emit = db.clone();
     let run_id_for_emit = run_id.to_string();
     let session_id_for_emit = session_id.map(str::to_string);
@@ -689,20 +790,49 @@ async fn insert_system_event(
     );
     let push_ids = push_ids.to_vec();
 
-    db.write(|conn| {
-        let event = event.clone();
-        let push_ids = push_ids.clone();
-        Box::pin(async move {
-            insert_event_conn(conn, &event).await?;
-            // CAIRN-1881: when this event carries attention pushes, stamp each
-            // delivered by it inside the same transaction as the INSERT. Roll
-            // back together → the push redelivers.
-            crate::orchestrator::attention_push::stamp_delivered_conn(conn, &push_ids, &event.id)
+    let sequence = db
+        .write(|conn| {
+            let event = event.clone();
+            let push_ids = push_ids.clone();
+            Box::pin(async move {
+                for id in &push_ids {
+                    let mut spent = conn
+                        .query(
+                            "SELECT 1 FROM attention_pushes
+                             WHERE id = ?1
+                               AND (delivered_event_id IS NOT NULL OR retired_at IS NOT NULL)",
+                            params![id.as_str()],
+                        )
+                        .await?;
+                    if spent.next().await?.is_some() {
+                        return Ok(None);
+                    }
+                }
+                insert_event_conn(conn, &event).await?;
+                // CAIRN-1881: when this event carries attention pushes, stamp each
+                // delivered by it inside the same transaction as the INSERT. Roll
+                // back together → the push redelivers.
+                crate::orchestrator::attention_push::stamp_delivered_conn(
+                    conn, &push_ids, &event.id,
+                )
                 .await?;
-            Ok(())
+                let mut rows = conn
+                    .query(
+                        "SELECT sequence FROM events WHERE id = ?1",
+                        params![event.id.as_str()],
+                    )
+                    .await?;
+                let sequence = match rows.next().await? {
+                    Some(row) => crate::storage::RowExt::i64(&row, 0)?,
+                    None => 0,
+                };
+                Ok(Some(sequence as i32))
+            })
         })
-    })
-    .await?;
+        .await?;
+    let Some(sequence) = sequence else {
+        return Ok(None);
+    };
 
     // Emit the scoped `events` db-change AFTER the write transaction commits
     // (never inside it). The live chat transcript's incremental delta cache is
@@ -718,7 +848,7 @@ async fn insert_system_event(
             "insert",
         ),
     );
-    Ok(())
+    Ok(Some(sequence))
 }
 
 /// Look up `(session_id, run_id)` for the calling run. Useful for the dispatch
@@ -849,7 +979,7 @@ mod tests {
             kind: crate::messages::queued::QueuedMessageKind::Operator,
             resolution: None,
         };
-        insert_queued_user_events(&orch, "run-1", Some("session-1"), &[msg]).await;
+        insert_queued_user_event(&orch, "run-1", Some("session-1"), &msg, false).await;
 
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);
@@ -891,7 +1021,7 @@ mod tests {
             created_at: 1,
             delivered_at: None,
         };
-        insert_side_channel_events(&orch, "run-1", Some("session-1"), &[notice]).await;
+        insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false).await;
 
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);
@@ -913,8 +1043,15 @@ mod tests {
             created_at: 1,
             delivered_event_id: None,
         };
-        insert_attention_push_events(&orch, "run-1", Some("session-1"), &[push], "resolved body")
-            .await;
+        insert_attention_push_events(
+            &orch,
+            "run-1",
+            Some("session-1"),
+            &[push],
+            "resolved body",
+            &[],
+        )
+        .await;
 
         let changes = events_changes(&events);
         assert_eq!(changes.len(), 1);

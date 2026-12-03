@@ -1014,7 +1014,7 @@ pub(super) async fn try_serve_batch(
     };
 
     let options = ReadOptions {
-        budget: served_read_budget(request, resolved, targets.len()),
+        budget: served_read_budget(orch, request, resolved, targets.len()),
         include_bodies: true,
         fence_ask: FenceAsk::Decline,
     };
@@ -1126,17 +1126,26 @@ pub(super) async fn try_serve_batch(
 }
 
 /// The budget a served batch's read composes under: the one `read` itself
-/// would use for this caller ([`read::read_budget_for`]), with a model-facing
-/// read's context budget framed for the run result's own text. A code caller
-/// reads every target whole, as its `read` would.
+/// would use for this caller ([`read::read_budget_for`]), already framed for
+/// the call's claimed reminders, with the run result's own text added to that
+/// frame. A code caller reads every target whole, as its `read` would.
 fn served_read_budget(
+    orch: &Orchestrator,
     request: &McpCallbackRequest,
     resolved: &[(String, Result<RunSpec, String>)],
     targets: usize,
 ) -> view::ReadBudget {
-    match read::read_budget_for(request) {
-        view::ReadBudget::Context => view::ReadBudget::FramedContext {
+    match read::read_budget_for(orch, request) {
+        view::ReadBudget::Context { byte_ceiling } => view::ReadBudget::FramedContext {
+            byte_ceiling,
             frame_bytes: framing_bytes(resolved, targets),
+        },
+        view::ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes,
+        } => view::ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes: frame_bytes + framing_bytes(resolved, targets),
         },
         budget => budget,
     }

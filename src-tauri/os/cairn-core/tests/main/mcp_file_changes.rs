@@ -2747,6 +2747,11 @@ async fn a_mixed_write_stopped_between_items_commits_nothing() {
 /// cairn/5877: a mixed write whose file edit fails while its appends succeed
 /// commits nothing, but its appends took effect. Its settled report is the
 /// answer: a redelivery replays it and appends nothing again.
+///
+/// Delivered to a model whose client limit the report exceeds, the result is
+/// held to that limit, keeps its failure line and error status, and ends on a
+/// `continue:` to the call's transcript event rather than anything that would
+/// run the write again.
 #[tokio::test]
 async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appends() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
@@ -2759,17 +2764,51 @@ async fn a_mixed_write_whose_file_edit_failed_replays_without_rerunning_its_appe
         "mode": "patch",
         "payload": {"old_string": "no such anchor", "new_string": "never"}
     });
+    // Enough further appends that the report outgrows the smallest declared
+    // limit, the one a run with no live session is held to.
+    let changes = payload["changes"].as_array_mut().unwrap();
+    changes.extend((0..120).map(|n| {
+        json!({
+            "target": "cairn://p/chg/messages",
+            "mode": "append",
+            "payload": {"content": format!("pad-{n}")}
+        })
+    }));
     let request = guarded_request(&repo, "tool-mixed-file-failed", &payload).await;
     let head = repo.branch_head();
 
-    let delivered = parse_report(&handle_write(&repo.orch, &request).await);
-    assert_eq!(indices(&delivered, "applied"), vec![1, 2, 3], "{delivered}");
-    assert_eq!(indices(&delivered, "failures"), vec![0], "{delivered}");
+    let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+    let report = handle_write(&repo.orch, &request).await;
+    assert!(report.len() > limit, "the report outgrows the limit");
+    // What the dispatch boundary does to a report past its client's limit.
+    let fitted = cairn_core::internal::mcp::handlers::write::fit_report_to_delivery(
+        &repo.orch, &request, report, limit,
+    )
+    .await;
+    let shown = cairn_common::delivery::change_result_text(&fitted);
+    assert!(shown.is_error, "{}", shown.text);
+    assert!(
+        shown
+            .text
+            .starts_with("1 of 124 changes failed: [0] file:absent.txt patch"),
+        "{}",
+        shown.text
+    );
+    assert!(shown.text.len() <= limit, "{} bytes", shown.text.len());
+    let footer = shown.text.rsplit("continue: ").next().unwrap();
+    assert!(
+        footer.starts_with("cairn://") && footer.contains("/chat/") && footer.ends_with(']'),
+        "{}",
+        shown.text
+    );
     assert_eq!(item_counts(&repo).await, vec![1, 1, 1]);
-
     let replayed = replay_within(&repo, &request).await;
     assert!(replayed.get("replayed").is_some(), "{replayed}");
-    assert_eq!(indices(&replayed, "applied"), vec![1, 2, 3], "{replayed}");
+    assert_eq!(
+        indices(&replayed, "applied"),
+        (1..=123).collect::<Vec<u64>>(),
+        "every append replays as applied, none runs again: {replayed}"
+    );
     assert_eq!(indices(&replayed, "failures"), vec![0], "{replayed}");
     assert_eq!(
         item_counts(&repo).await,

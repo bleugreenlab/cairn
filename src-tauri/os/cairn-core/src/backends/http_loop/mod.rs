@@ -375,6 +375,13 @@ fn run_http_turn<A: WireAdapter>(
     let wire_model = adapter.wire_model(&model);
     let conversation = adapter.build_conversation(orch, &config, &session_id, &system_prompt)?;
     let context_window = adapter.context_window(orch, &model);
+    // The window this turn is fitted to, which for a served route can be
+    // smaller than the catalog's; a read in this session is sized by it
+    // (`backends::tool_result_delivery_bytes_for_run`).
+    if let Some(window) = context_window {
+        orch.process_state
+            .set_reported_context_window(&config.run_id, window);
+    }
     let family = adapter.family(&connection)?;
     let generation_config = (&config).into();
     let complete = orch.models_runtime().complete.clone();

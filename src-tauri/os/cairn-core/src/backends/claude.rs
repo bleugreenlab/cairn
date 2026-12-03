@@ -1394,6 +1394,10 @@ impl AgentBackend for ClaudeBackend {
         "Claude"
     }
 
+    fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::CLAUDE_TOOL_RESULT_DELIVERY_BYTES
+    }
+
     /// Cairn installs Claude Code itself, so it is available wherever
     /// Anthropic publishes a build for the host.
     fn is_available(&self) -> Result<(), String> {

@@ -133,7 +133,7 @@ async fn a_browser_read_of_a_page_past_the_agent_budget_is_one_whole_document() 
     assert!(!envelope.segments[0].truncated);
     let body = &envelope.bodies.unwrap()[0];
     assert!(
-        body.len() > crate::storage::render::CLIENT_TOOL_RESULT_BYTE_CEILING,
+        body.len() > cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
         "the page must exceed the agent budget to test anything: {} bytes",
         body.len()
     );

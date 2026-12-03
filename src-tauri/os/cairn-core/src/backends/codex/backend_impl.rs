@@ -184,6 +184,10 @@ impl AgentBackend for CodexBackend {
         "Codex"
     }
 
+    fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::CODEX_TOOL_RESULT_DELIVERY_BYTES
+    }
+
     /// Cairn installs Codex itself, so it is available wherever OpenAI
     /// publishes a package for the host.
     fn is_available(&self) -> Result<(), String> {

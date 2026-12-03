@@ -1,7 +1,6 @@
 //! Tool-result formatting: char-capping, augmentation-reminder assembly, and
 //! change-report failure rendering, plus the shared `CallbackOutcome`.
 use rmcp::model::{CallToolResult, ContentBlock};
-use serde::Deserialize;
 
 #[derive(Debug, Clone, Default)]
 pub struct CallbackOutcome {
@@ -141,33 +140,17 @@ pub fn run_transport_verdict(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ChangeReportSummary {
-    #[serde(default)]
-    failures: Vec<ChangeFailureSummary>,
-    #[serde(default)]
-    applied: Vec<serde_json::Value>,
-    #[serde(default)]
-    commit: Option<ChangeCommitSummary>,
-}
+/// The largest text this server composes itself: an MCP `resources/read` body,
+/// which bypasses the read composer, and a transport failure. This process
+/// cannot tell which backend's client it serves, so it holds to the smallest
+/// limit any backend declares, its own footer included. A tool result the host
+/// answered is already held to the calling run's own limit, reminders
+/// included, and passes through unchanged.
+const MAX_RESULT_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 
-#[derive(Debug, Deserialize)]
-struct ChangeFailureSummary {
-    index: usize,
-    target: String,
-    mode: String,
-    error: String,
-}
+/// Bytes kept under [`MAX_RESULT_BYTES`] for [`cap_text_result`]'s footer.
+const CAP_FOOTER_RESERVE: usize = 160;
 
-#[derive(Debug, Deserialize)]
-struct ChangeCommitSummary {
-    status: String,
-}
-
-/// Max chars in a tool result (~20k tokens, safely under Claude Code's 25k token limit)
-const MAX_RESULT_CHARS: usize = 45_000;
-
-/// If text exceeds MAX_RESULT_CHARS, truncate at a line boundary and append continuation info.
 /// Redact common secret patterns from a command string for safe logging.
 pub fn redact_command(command: &str) -> String {
     use std::sync::LazyLock;
@@ -197,13 +180,15 @@ pub fn redact_command(command: &str) -> String {
     result
 }
 
+/// If text exceeds [`MAX_RESULT_BYTES`], truncate at a line boundary and append
+/// continuation info.
 pub fn cap_text_result(text: &str, offset: usize) -> String {
-    if text.len() <= MAX_RESULT_CHARS {
+    if text.len() <= MAX_RESULT_BYTES {
         return text.to_string();
     }
 
     // Find a safe byte position on a char boundary (avoids panic on multi-byte UTF-8)
-    let mut safe_end = MAX_RESULT_CHARS;
+    let mut safe_end = MAX_RESULT_BYTES - CAP_FOOTER_RESERVE;
     while safe_end > 0 && !text.is_char_boundary(safe_end) {
         safe_end -= 1;
     }
@@ -217,7 +202,7 @@ pub fn cap_text_result(text: &str, offset: usize) -> String {
     let next_offset = offset + lines_shown;
 
     format!(
-        "{}\n\n--- truncated (lines {}-{} of {}, {} of {} chars) ---\nCall again with offset={} to continue.",
+        "{}\n\n--- truncated (lines {}-{} of {}, {} of {} bytes) ---\nCall again with offset={} to continue.",
         truncated,
         offset + 1,
         offset + lines_shown,
@@ -257,13 +242,8 @@ pub fn tool_result_blocks(
         .collect()
 }
 
-pub fn assemble_reminders(mut content: String, reminders: &[String]) -> String {
-    for body in reminders {
-        content.push_str("\n\n<system-reminder>\n");
-        content.push_str(body);
-        content.push_str("\n</system-reminder>");
-    }
-    content
+pub fn assemble_reminders(content: String, reminders: &[String]) -> String {
+    cairn_common::delivery::assemble_reminders(content, reminders)
 }
 
 fn sanitize_callback_url(callback_url: &str) -> String {
@@ -326,44 +306,6 @@ pub fn run_transport_error_result(
     CallToolResult::error(vec![ContentBlock::text(cap_text_result(&message, 0))])
 }
 
-fn change_report_failure_reason(raw: &str) -> Option<String> {
-    let report: ChangeReportSummary = serde_json::from_str(raw)
-        .or_else(|_| {
-            let first_chunk = raw.trim_start().split_once("\n\n").map(|(head, _)| head);
-            first_chunk
-                .ok_or_else(|| serde_json::Error::io(std::io::ErrorKind::InvalidData.into()))
-                .and_then(serde_json::from_str)
-        })
-        .ok()?;
-    if !report.failures.is_empty() {
-        let total = report.applied.len() + report.failures.len();
-        let failures = report
-            .failures
-            .iter()
-            .map(|failure| {
-                format!(
-                    "[{}] {} {}: {}",
-                    failure.index, failure.target, failure.mode, failure.error
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Some(format!(
-            "{} of {} changes failed: {}",
-            report.failures.len(),
-            total,
-            failures
-        ));
-    }
-
-    let commit_status = report.commit?.status;
-    if commit_status.eq_ignore_ascii_case("failed") {
-        return Some("change commit failed".to_string());
-    }
-
-    None
-}
-
 /// Truncate to at most `max` characters on a char boundary. Response/error
 /// bodies are arbitrary bytes; slicing by byte offset (`&s[..n]`) panics when a
 /// multi-byte char straddles the cut, so clamp by chars instead.
@@ -398,8 +340,9 @@ pub fn refused_callback_result(
     outcome: CallbackOutcome,
     class: cairn_common::protocol::RefusalClass,
 ) -> CallToolResult {
+    // The host held the sentence to the calling run's limit.
     let body = assemble_reminders(outcome.result, &outcome.reminders);
-    let mut result = CallToolResult::error(vec![ContentBlock::text(cap_text_result(&body, 0))]);
+    let mut result = CallToolResult::error(vec![ContentBlock::text(body)]);
     let mut meta = serde_json::Map::new();
     meta.insert(REFUSAL_META_KEY.into(), class.word().into());
     result.meta = Some(rmcp::model::MetaObject(meta));
@@ -424,16 +367,19 @@ pub fn change_callback_result(
         return refused_callback_result(outcome, class);
     }
 
-    // Parse the change report from the clean handler content first, then
-    // assemble augmentation reminders into the model-visible text.
-    let failure = change_report_failure_reason(&outcome.result);
-    let body = assemble_reminders(outcome.result, &outcome.reminders);
-    match failure {
-        Some(reason) => {
-            let text = format!("{}\n\n{}", reason, body);
-            CallToolResult::error(vec![ContentBlock::text(cap_text_result(&text, 0))])
-        }
-        None => CallToolResult::success(vec![ContentBlock::text(cap_text_result(&body, 0))]),
+    // The report renders exactly as the host measured it when it held this
+    // result to the calling run's limit: led by its failure line, then the
+    // reminders. Never re-cut here: a footer inviting another call would
+    // invite the write to run again.
+    let report = cairn_common::delivery::change_result_text(&outcome.result);
+    let body = vec![ContentBlock::text(assemble_reminders(
+        report.text,
+        &outcome.reminders,
+    ))];
+    if report.is_error {
+        CallToolResult::error(body)
+    } else {
+        CallToolResult::success(body)
     }
 }
 
@@ -482,12 +428,12 @@ mod tests {
 
     #[test]
     fn test_cap_text_result_truncates_at_line_boundary() {
-        // Build text that exceeds MAX_RESULT_CHARS
+        // Build text that exceeds MAX_RESULT_BYTES
         let line = "x".repeat(100);
         let lines: Vec<&str> =
-            std::iter::repeat_n(line.as_str(), MAX_RESULT_CHARS / 100 + 100).collect();
+            std::iter::repeat_n(line.as_str(), MAX_RESULT_BYTES / 100 + 100).collect();
         let text = lines.join("\n");
-        assert!(text.len() > MAX_RESULT_CHARS);
+        assert!(text.len() > MAX_RESULT_BYTES);
 
         let result = cap_text_result(&text, 0);
 
@@ -506,7 +452,7 @@ mod tests {
     fn test_cap_text_result_with_nonzero_offset() {
         let line = "x".repeat(100);
         let lines: Vec<&str> =
-            std::iter::repeat_n(line.as_str(), MAX_RESULT_CHARS / 100 + 100).collect();
+            std::iter::repeat_n(line.as_str(), MAX_RESULT_BYTES / 100 + 100).collect();
         let text = lines.join("\n");
 
         let result = cap_text_result(&text, 50);
@@ -518,24 +464,25 @@ mod tests {
     #[test]
     fn test_cap_text_result_no_newlines() {
         // A single long line with no newlines should still truncate
-        let text = "x".repeat(MAX_RESULT_CHARS + 1000);
+        let text = "x".repeat(MAX_RESULT_BYTES + 1000);
         let result = cap_text_result(&text, 0);
         assert!(result.contains("--- truncated"));
-        // Should truncate at MAX_RESULT_CHARS since no newline found
-        assert!(result.starts_with(&"x".repeat(MAX_RESULT_CHARS)));
+        // With no newline it cuts where its footer still fits under the limit.
+        let kept = MAX_RESULT_BYTES - CAP_FOOTER_RESERVE;
+        assert!(result.starts_with(&"x".repeat(kept)));
+        assert!(!result.starts_with(&"x".repeat(kept + 1)));
+        assert!(result.len() <= MAX_RESULT_BYTES, "{}", result.len());
     }
 
     #[test]
     fn test_cap_text_result_multibyte_utf8_boundary() {
-        // Build text where MAX_RESULT_CHARS falls inside a multi-byte char.
+        // Build text where the cut point falls inside a multi-byte char.
         // U+00E9 (é) is 2 bytes in UTF-8 (0xC3 0xA9).
-        // Fill with ASCII up to one byte before the limit, then a 2-byte char
-        // so the limit lands on the second byte of the é.
-        let prefix = "a".repeat(MAX_RESULT_CHARS - 1);
-        // é adds 2 bytes → total = MAX_RESULT_CHARS + 1 bytes, triggers truncation
-        // and MAX_RESULT_CHARS falls on byte index inside the é
+        // Fill with ASCII up to one byte before the cut, then a 2-byte char
+        // so the cut lands on the second byte of the é.
+        let prefix = "a".repeat(MAX_RESULT_BYTES - CAP_FOOTER_RESERVE - 1);
         let text = format!("{}é{}", prefix, "b".repeat(2000));
-        assert!(text.len() > MAX_RESULT_CHARS);
+        assert!(text.len() > MAX_RESULT_BYTES);
 
         // Before the fix this would panic with "byte index is not a char boundary"
         let result = cap_text_result(&text, 0);
@@ -550,11 +497,11 @@ mod tests {
         // Each line: 99 ASCII chars + é (2 bytes) + newline = 102 bytes per line
         let line = format!("{}é", "z".repeat(99));
         assert_eq!(line.len(), 101); // 99 + 2 bytes for é
-        let num_lines = MAX_RESULT_CHARS / 101 + 100;
+        let num_lines = MAX_RESULT_BYTES / 101 + 100;
         let text = std::iter::repeat_n(line.as_str(), num_lines)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.len() > MAX_RESULT_CHARS);
+        assert!(text.len() > MAX_RESULT_BYTES);
 
         let result = cap_text_result(&text, 0);
         assert!(result.contains("--- truncated"));

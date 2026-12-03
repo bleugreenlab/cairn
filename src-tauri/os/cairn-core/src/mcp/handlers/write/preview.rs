@@ -289,6 +289,50 @@ async fn load_tool_result_for_event(
         .map_err(|e| e.to_string())
 }
 
+/// The sequence of the assistant event in `run_id` that carries the tool use
+/// `tool_use_id`: the transcript event a write call answers.
+pub(super) async fn tool_use_event_sequence(
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    tool_use_id: &str,
+) -> Option<i32> {
+    let (run_id, tool_use_id) = (run_id.to_string(), tool_use_id.to_string());
+    db.read(|conn| {
+        let (run_id, tool_use_id) = (run_id.clone(), tool_use_id.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT sequence, data FROM events
+                     WHERE run_id = ?1 AND event_type = 'assistant' AND data LIKE ?2
+                     ORDER BY sequence DESC",
+                    params![run_id.as_str(), format!("%{tool_use_id}%")],
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                let sequence = row.i64(0)? as i32;
+                let Ok(data) = serde_json::from_str::<serde_json::Value>(&row.text(1)?) else {
+                    continue;
+                };
+                let carries = data
+                    .get("toolUses")
+                    .and_then(|tools| tools.as_array())
+                    .is_some_and(|tools| {
+                        tools
+                            .iter()
+                            .any(|tool| tool_id(tool) == Some(tool_use_id.as_str()))
+                    });
+                if carries {
+                    return Ok(Some(sequence));
+                }
+            }
+            Ok(None)
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) async fn build_current_event_uri(
     db: &crate::storage::LocalDb,
     run_id: &str,

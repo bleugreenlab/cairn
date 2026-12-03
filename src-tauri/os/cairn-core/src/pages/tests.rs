@@ -1015,7 +1015,7 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
     assert_eq!(segment.kind, cairn_common::read::SegmentKind::Resource);
     assert!(!segment.truncated);
     assert!(!segment.char_continuation);
-    assert!(envelope.text.len() > crate::storage::render::CLIENT_TOOL_RESULT_BYTE_CEILING);
+    assert!(envelope.text.len() > cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES);
     assert!(envelope.bodies.unwrap()[0].contains(&description));
 }
 

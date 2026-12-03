@@ -1,0 +1,297 @@
+//! How large a tool result each session backend delivers to its model whole,
+//! in bytes: the final-text limit for model-facing `read`, `write`, and `run`
+//! results, including reminder and header framing.
+//!
+//! The limit is a fact about what sits between Cairn and the model, not a
+//! context-saving number. Past a client's limit the client stops delivering
+//! the result as text (the Claude Agent SDK saves it to a file and shows a
+//! preview; Codex cuts it to its truncation policy), so Cairn composes below
+//! it and a cut result still ends on Cairn's own `continue:` footer. Only
+//! Cairn's own HTTP loop, with no client in between, bounds a result by a
+//! share of the model's context window instead.
+//!
+//! Each value carries its provenance: measured, configured by Cairn, or
+//! unmeasured. Session backends report theirs through
+//! `AgentBackend::tool_result_delivery_bytes` in `cairn-core`, built from these
+//! constants. Text whose receiving backend cannot be resolved (a model-facing
+//! request with no live run, an MCP door with no backend in sight) composes
+//! under [`SMALLEST_DECLARED_DELIVERY_BYTES`], which no client overshoots.
+
+/// Claude (Agent SDK / Claude Code): the size at which a tool result without an
+/// `anthropic/maxResultSizeChars` annotation is still delivered inline rather
+/// than replaced by a persisted-output preview.
+///
+/// Measured with the Claude Agent SDK on 2026-08-22: 16.4 KB passed through and
+/// 49.8 KB was persisted (with further failures at 50.8 and 51.7 KB). 45,000
+/// bytes preserves margin below that empirical bracket and for JSON escaping in
+/// the surrounding MCP payload. This is deliberately a byte count, not a Unicode
+/// scalar count: the downstream boundary is serialized bytes.
+pub const CLAUDE_TOOL_RESULT_DELIVERY_BYTES: usize = 45_000;
+
+/// Codex: configured by Cairn and read from the pinned source (`rust-v0.173.0`),
+/// not measured. Codex cuts each tool output it records for the model to its
+/// model's truncation policy (10,000 tokens by default):
+/// `core/src/context_manager/history.rs` truncates every function and custom
+/// tool output, MCP results included, to the turn's policy, and
+/// `models-manager/src/model_info.rs` replaces that policy with the config's
+/// `tool_output_token_limit`, which Cairn's generated `config.toml` sets to
+/// [`CODEX_TOOL_OUTPUT_TOKEN_LIMIT`]. A token-mode policy is itself a byte
+/// budget at [`CODEX_BYTES_PER_TOKEN`] (`utils/string/src/truncate.rs`,
+/// `plan_token_truncation`), so Codex delivers that many tokens times four
+/// bytes whole. The smaller cap in `core/src/mcp_tool_call.rs` bounds only the
+/// completion event, not what the model sees.
+pub const CODEX_TOOL_RESULT_DELIVERY_BYTES: usize =
+    CODEX_TOOL_OUTPUT_TOKEN_LIMIT * CODEX_BYTES_PER_TOKEN;
+
+/// The most text, in characters, Cairn has every agent CLI carry inline from
+/// one `run` result: Claude's per-tool `anthropic/maxResultSizeChars` and
+/// Codex's `tool_output_token_limit`. Cairn's own composer, not the client,
+/// decides what a run result shows. It keeps command output well under this,
+/// and a model door's reply is data that must arrive whole. Without it Claude
+/// moves any result past about 50,000 characters to a file the agent cannot
+/// open, and Codex cuts every tool output to 10,000 tokens. 500,000 is the most
+/// Claude accepts for the annotation, so a reply longer than this still leaves
+/// an agent's conversation, and nothing on Cairn's side can lift that.
+pub const AGENT_TOOL_RESULT_CHAR_CEILING: usize = 500_000;
+
+/// The `tool_output_token_limit` Cairn writes into Codex's generated
+/// `config.toml`: enough tokens that Codex carries
+/// [`AGENT_TOOL_RESULT_CHAR_CEILING`] whole rather than cutting it to its
+/// default 10,000.
+pub const CODEX_TOOL_OUTPUT_TOKEN_LIMIT: usize =
+    AGENT_TOOL_RESULT_CHAR_CEILING / CODEX_BYTES_PER_TOKEN;
+
+/// The bytes Codex counts a token as when it truncates: `APPROX_BYTES_PER_TOKEN`
+/// in `utils/string/src/truncate.rs` at the pinned tag.
+const CODEX_BYTES_PER_TOKEN: usize = 4;
+
+/// agy (Antigravity's CLI): measured on the pinned client on 2026-12-02
+/// (cairn/8048). Exactly 10,240 bytes of decoded UTF-8 tool text stays inline;
+/// the next byte spills to a file the model cannot open. Reserve 240 bytes
+/// for agy's own framing. This bounds the final text, reminders included.
+pub const AGY_TOOL_RESULT_DELIVERY_BYTES: usize = 10_000;
+
+/// Cairn's own HTTP agent loop (OpenRouter, OpenCode Go, Ollama, Actual, the
+/// inference fleet, custom providers) hands a tool result to the model API
+/// itself, with no client to spill or cut it, so the model's context window is
+/// the only bound: [`http_loop_delivery_bytes`]. This is the most it ever
+/// declares, for a window of 400,000 tokens or more: about 25,000 tokens of
+/// code or prose, generous next to Claude's limit without one read becoming a
+/// large share of even the largest windows.
+pub const HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES: usize = 100_000;
+
+/// The smallest limit any backend declares: what a model-facing result composes
+/// under when the backend that will receive it cannot be resolved, and what
+/// the HTTP loop uses for a model whose window Cairn does not know.
+pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(
+    min(
+        CLAUDE_TOOL_RESULT_DELIVERY_BYTES,
+        CODEX_TOOL_RESULT_DELIVERY_BYTES,
+    ),
+    min(
+        AGY_TOOL_RESULT_DELIVERY_BYTES,
+        HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES,
+    ),
+);
+
+/// The HTTP loop's limit for a model with `context_window_tokens`:
+/// [`HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES`], held to a quarter of the window's
+/// token count in bytes so a small local model's reads shrink with it. Every
+/// token of a byte-level tokenizer covers at least one byte, so such a result is
+/// at most a quarter of the window whatever it holds; ordinary code and prose,
+/// at about four bytes a token, take a sixteenth. A model whose window Cairn
+/// does not know gets [`SMALLEST_DECLARED_DELIVERY_BYTES`].
+pub fn http_loop_delivery_bytes(context_window_tokens: Option<i64>) -> usize {
+    match context_window_tokens.and_then(|tokens| usize::try_from(tokens).ok()) {
+        Some(tokens) if tokens > 0 => HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES.min(tokens / 4),
+        _ => SMALLEST_DECLARED_DELIVERY_BYTES,
+    }
+}
+
+// The final text: what a model-facing tool result delivers, measured where the
+// limit applies. The host composes under these numbers and the transport edges
+// (the MCP server, the HTTP loop) render with these same functions, so the
+// bytes reserved are the bytes appended.
+
+/// What opens each `<system-reminder>` appended to a tool result.
+pub const REMINDER_OPEN: &str = "\n\n<system-reminder>\n";
+/// What closes each `<system-reminder>` appended to a tool result.
+pub const REMINDER_CLOSE: &str = "\n</system-reminder>";
+
+/// The bytes one reminder adds to the final text, its envelope included.
+pub fn framed_reminder_bytes(body: &str) -> usize {
+    REMINDER_OPEN.len() + body.len() + REMINDER_CLOSE.len()
+}
+
+/// The bytes `reminders` add to the final text.
+pub fn reminder_framing_bytes(reminders: &[String]) -> usize {
+    reminders
+        .iter()
+        .map(|body| framed_reminder_bytes(body))
+        .sum()
+}
+
+/// `content` with each reminder appended in its envelope, in delivery order:
+/// the one assembly of a tool result's model-visible text.
+pub fn assemble_reminders(mut content: String, reminders: &[String]) -> String {
+    for body in reminders {
+        content.push_str(REMINDER_OPEN);
+        content.push_str(body);
+        content.push_str(REMINDER_CLOSE);
+    }
+    content
+}
+
+/// The text bytes a result of `text` with `images` placed in it delivers once
+/// split into content blocks ([`crate::read::AnchoredText::blocks`]) and
+/// joined back with one newline between text blocks, as clients that keep the
+/// parts as text do. Usually `text.len()`; a split with no newline beside it
+/// costs one more.
+pub fn delivered_text_bytes(text: &str, images: &[crate::read::ImageBlock]) -> usize {
+    let anchored = crate::read::AnchoredText::new(text, images.to_vec());
+    let mut bytes = 0;
+    let mut parts = 0usize;
+    for block in anchored.blocks() {
+        if let crate::read::OrderedBlock::Text(part) = block {
+            bytes += part.len();
+            parts += 1;
+        }
+    }
+    bytes + parts.saturating_sub(1)
+}
+
+/// The final text bytes of a result: `text` with `reminders` appended and
+/// `images` placed, as [`delivered_text_bytes`] counts them. This is the
+/// number a declared delivery limit bounds.
+pub fn final_text_bytes(
+    text: &str,
+    images: &[crate::read::ImageBlock],
+    reminders: &[String],
+) -> usize {
+    if images.is_empty() {
+        return text.len() + reminder_framing_bytes(reminders);
+    }
+    delivered_text_bytes(&assemble_reminders(text.to_string(), reminders), images)
+}
+
+/// The reminder delivered in place of one too large for any result under
+/// `limit` to carry beside its content: what it is, how large, and where it is
+/// recorded whole. It is never a slice of the original.
+pub fn oversized_reminder_reference(bytes: usize, limit: usize, uri: &str) -> String {
+    format!(
+        "[cairn: a {bytes}-byte notice was delivered by reference because it alone is larger than this client's {limit}-byte tool-result limit allows beside a result. It is recorded whole — continue: {uri}]"
+    )
+}
+
+/// A write's final text before reminders, and whether it is a tool error: its
+/// change report, led by one line naming its failures when any item failed or
+/// its commit did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeResultText {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// [`ChangeResultText`] for the report a write returned. A report cut to fit
+/// its client carries a `truncated` object with the full counts, so the failure
+/// line still states them.
+pub fn change_result_text(report: &str) -> ChangeResultText {
+    match change_report_failure_line(report) {
+        Some(line) => ChangeResultText {
+            text: format!("{line}\n\n{report}"),
+            is_error: true,
+        },
+        None => ChangeResultText {
+            text: report.to_string(),
+            is_error: false,
+        },
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ChangeReportSummary {
+    #[serde(default)]
+    failures: Vec<ChangeFailureSummary>,
+    #[serde(default)]
+    applied: Vec<serde_json::Value>,
+    #[serde(default)]
+    commit: Option<ChangeCommitSummary>,
+    #[serde(default)]
+    truncated: Option<ChangeTruncation>,
+}
+
+#[derive(serde::Deserialize)]
+struct ChangeFailureSummary {
+    index: usize,
+    target: String,
+    mode: String,
+    error: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ChangeCommitSummary {
+    status: String,
+}
+
+/// The full counts of a report whose lists were cut to fit its client.
+#[derive(serde::Deserialize)]
+struct ChangeTruncation {
+    applied: usize,
+    failures: usize,
+}
+
+/// A report is its JSON object, optionally followed by a blank line and more
+/// text (a blocking result, a `continue:` footer); the object alone decides.
+fn change_report_failure_line(raw: &str) -> Option<String> {
+    let report: ChangeReportSummary = serde_json::from_str(raw)
+        .or_else(|_| {
+            let first_chunk = raw.trim_start().split_once("\n\n").map(|(head, _)| head);
+            first_chunk
+                .ok_or_else(|| serde_json::Error::io(std::io::ErrorKind::InvalidData.into()))
+                .and_then(serde_json::from_str)
+        })
+        .ok()?;
+    let (applied, failed) = match &report.truncated {
+        Some(full) => (full.applied, full.failures),
+        None => (report.applied.len(), report.failures.len()),
+    };
+    if failed > 0 && report.failures.is_empty() {
+        return Some(format!(
+            "{failed} of {} changes failed (listed in the full report)",
+            applied + failed
+        ));
+    }
+    if failed > 0 {
+        let mut listed = report
+            .failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "[{}] {} {}: {}",
+                    failure.index, failure.target, failure.mode, failure.error
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let unlisted = failed.saturating_sub(report.failures.len());
+        if unlisted > 0 {
+            listed.push_str(&format!("; and {unlisted} more in the full report"));
+        }
+        return Some(format!(
+            "{failed} of {} changes failed: {listed}",
+            applied + failed
+        ));
+    }
+    let commit_status = report.commit?.status;
+    commit_status
+        .eq_ignore_ascii_case("failed")
+        .then(|| "change commit failed".to_string())
+}
+
+const fn min(a: usize, b: usize) -> usize {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}

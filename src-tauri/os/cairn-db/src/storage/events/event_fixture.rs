@@ -312,7 +312,9 @@ pub fn render_targets(targets: &[(&str, &[u8])]) -> String {
         .collect();
     crate::storage::render::assemble(
         segments,
-        crate::storage::render::ReadBudget::Context,
+        crate::storage::render::ReadBudget::Context {
+            byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+        },
         &crate::storage::render::ByteMeter,
     )
     .text
@@ -368,7 +370,9 @@ pub fn mixed_render_targets(sections: &[MixedSection]) -> String {
         .collect();
     crate::storage::render::assemble(
         segments,
-        crate::storage::render::ReadBudget::Context,
+        crate::storage::render::ReadBudget::Context {
+            byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+        },
         &crate::storage::render::ByteMeter,
     )
     .text

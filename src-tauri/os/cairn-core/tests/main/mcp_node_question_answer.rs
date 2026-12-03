@@ -491,6 +491,26 @@ async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(temp.path().join("large.txt"), content).unwrap();
+    // A read is bounded by its run's delivery limit; a Claude run's carries the
+    // whole ~30 KB file, so only an implicit line cap could cut it.
+    let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
+        Arc::new(std::sync::Mutex::new(None)),
+        Arc::new(std::sync::Mutex::new(None)),
+        Some("sess-large".to_string()),
+        None,
+    );
+    handle.facts = Some(cairn_models::interface::session::SessionFacts {
+        provider: "claude".to_string(),
+        backend_session_id: None,
+        account_id: None,
+        host: cairn_models::interface::LOCAL_HOST.to_string(),
+        model: Some("opus".to_string()),
+    });
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("run-large".to_string(), handle);
 
     let output = handle_read_file(
         &orch,
@@ -498,7 +518,7 @@ async fn file_read_returns_structured_text_without_implicit_2000_line_cap() {
             answer_bound_ms: None,
             thread_id: None,
             cwd: temp.path().display().to_string(),
-            run_id: None,
+            run_id: Some("run-large".to_string()),
             tool: "read".to_string(),
             payload: json!({"path": "file:large.txt"}),
             tool_use_id: None,

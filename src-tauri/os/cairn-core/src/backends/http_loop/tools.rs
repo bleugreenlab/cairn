@@ -221,14 +221,5 @@ pub(super) fn collapse_envelope_text(content: String) -> String {
 /// stored `tool_result` transcript event and the adapter's conversation tool
 /// message render through this so the two stay byte-identical.
 pub(in crate::backends) fn render_tool_result(output: DispatchOutput) -> String {
-    if output.reminders.is_empty() {
-        return output.content;
-    }
-    let mut rendered = output.content;
-    for reminder in output.reminders {
-        rendered.push_str("\n\n<system-reminder>\n");
-        rendered.push_str(&reminder);
-        rendered.push_str("\n</system-reminder>");
-    }
-    rendered
+    cairn_common::delivery::assemble_reminders(output.content, &output.reminders)
 }

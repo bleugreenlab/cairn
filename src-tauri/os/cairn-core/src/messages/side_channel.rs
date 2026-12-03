@@ -394,6 +394,20 @@ pub(crate) async fn claim_pending_side_channel_for_job_async(
         .map(|rows| rows.into_iter().map(notice_from_wake).collect())
 }
 
+/// Claim one notice a tool boundary peeked, if it is still pending. `false`
+/// when another claim took it first.
+pub(crate) async fn claim_pending_side_channel_by_id_async(
+    db: &LocalDb,
+    notice: &SideChannelNotice,
+) -> Result<bool, String> {
+    crate::orchestrator::wakes::claim_pending_live_side_channel_by_id_async(
+        db,
+        &notice.parent_job_id,
+        &notice.id,
+    )
+    .await
+}
+
 pub(crate) async fn stamp_delivered_by_id_async(db: &LocalDb, id: &str) -> Result<(), String> {
     let id = id.to_string();
     let now = chrono::Utc::now().timestamp();

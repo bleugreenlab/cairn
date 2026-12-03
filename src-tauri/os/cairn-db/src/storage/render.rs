@@ -105,24 +105,11 @@ pub(crate) fn archived_file_renderer() -> Option<&'static dyn ArchivedFileRender
     ARCHIVED_FILE_RENDERER.get().copied()
 }
 
-/// Single backend token budget for one whole `read` batch.
-pub const READ_BATCH_TOKEN_BUDGET: u32 = 20_000;
-
-/// Maximum rendered bytes in a `read` envelope before the client gets a chance
-/// to replace it with a persisted-output preview.
-///
-/// Measured with the Claude Agent SDK on 2026-08-22: 16.4 KB passed through and
-/// 49.8 KB was persisted (with further failures at 50.8 and 51.7 KB). 45,000
-/// bytes preserves margin below that empirical bracket and for JSON escaping in
-/// the surrounding MCP payload. This is deliberately a byte count, not a Unicode
-/// scalar count: the downstream boundary is serialized bytes.
-pub const CLIENT_TOOL_RESULT_BYTE_CEILING: usize = 45_000;
-
-const AFFORDANCE_ELISION: &str =
-    "[cairn: affordance metadata omitted to keep this read below the 45,000-byte client ceiling]";
-const HISTORY_ELISION: &str =
-    "[cairn: issue history omitted to keep this read below the 45,000-byte client ceiling]";
-const METADATA_ELISION: &str = "[cairn: affordance metadata and issue history omitted to keep this read below the 45,000-byte client ceiling]";
+fn metadata_elision(kind: &str, ceiling: usize) -> String {
+    format!(
+        "[cairn: {kind} omitted to keep this read below the {ceiling}-byte client delivery limit]"
+    )
+}
 
 fn bounded_uri_label(uri: &str) -> String {
     const MAX_URI_BYTES: usize = 512;
@@ -137,17 +124,19 @@ fn bounded_uri_label(uri: &str) -> String {
 /// read is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadBudget {
-    /// The read lands in a model's context window: one
-    /// [`READ_BATCH_TOKEN_BUDGET`] shared fairly across the batch's targets,
-    /// under [`CLIENT_TOOL_RESULT_BYTE_CEILING`], with a continue footer for
-    /// whatever did not fit.
-    Context,
+    /// The calling backend's declared client delivery limit, shared fairly
+    /// across targets, with a continue footer for whatever did not fit.
+    /// Tokens guide water-filling, not a separate context-saving cap.
+    Context { byte_ceiling: usize },
     /// [`Self::Context`] for a caller that frames the composed segments with
     /// up to `frame_bytes` of its own text: a `run` item served as a read,
     /// whose result carries item headers and labels the read did not. The
     /// composed text keeps that much under the client byte ceiling, so the
     /// framed result still lands below it.
-    FramedContext { frame_bytes: usize },
+    FramedContext {
+        byte_ceiling: usize,
+        frame_bytes: usize,
+    },
     /// The read lands in code that parses it, with no context window to
     /// protect and no agent to follow a footer. Every target renders whole; a
     /// target whose section would exceed `byte_ceiling` bytes is refused in
@@ -814,7 +803,7 @@ fn cut_body<'t>(
         0
     };
     // Keep at least one text character so the continue URI strictly advances.
-    let min_end = safe_char_boundary(first_line, (prefix_len + 1).min(first_line.len()));
+    let min_end = ceil_char_boundary(first_line, (prefix_len + 1).min(first_line.len()));
     let mut end = safe_char_boundary(first_line, meter.body_cut(first_line, budget).byte_offset);
     if end < min_end {
         end = min_end;
@@ -1155,18 +1144,28 @@ fn render_record_segment<'t>(
     RenderedSegment { text, meta, images }
 }
 
-/// Render a standalone segment under both the live token budget and the client
-/// byte ceiling. This is the single-target counterpart to [`assemble`].
-pub fn render_segment_bounded(seg: ReadSegment, meter: &dyn TokenMeter) -> RenderedSegment {
+/// Render a standalone segment under the calling backend's client delivery
+/// limit. This is the single-target counterpart to [`assemble`].
+pub fn render_segment_bounded(
+    seg: ReadSegment,
+    meter: &dyn TokenMeter,
+    byte_ceiling: usize,
+) -> RenderedSegment {
     let meter = Metering::new(meter);
     let history = seg.history.as_deref().filter(|history| !history.is_empty());
-    if let Some(rendered) = render_segment_fitting(&seg, history, &meter, None) {
+    if let Some(rendered) = render_segment_fitting(&seg, history, &meter, None, byte_ceiling) {
         return rendered;
     }
     // With no history to shed, a second pass would render the first one's
     // sections plus a marker, which cannot fit where they did not.
     if history.is_some() {
-        if let Some(rendered) = render_segment_fitting(&seg, None, &meter, Some(HISTORY_ELISION)) {
+        if let Some(rendered) = render_segment_fitting(
+            &seg,
+            None,
+            &meter,
+            Some(&metadata_elision("issue history", byte_ceiling)),
+            byte_ceiling,
+        ) {
             return rendered;
         }
     }
@@ -1174,7 +1173,7 @@ pub fn render_segment_bounded(seg: ReadSegment, meter: &dyn TokenMeter) -> Rende
     let uri = bounded_uri_label(&seg.meta.uri);
     let mut overflow = render_with(&seg, None, 0, &meter);
     overflow.text = format!(
-        "Read target {uri} cannot fit below the 45,000-byte client ceiling because its required header exceeds the ceiling."
+        "Read target {uri} cannot fit below the {byte_ceiling}-byte client delivery limit because its required header exceeds the ceiling."
     );
     overflow.images.clear();
     overflow.meta.truncated = true;
@@ -1182,27 +1181,59 @@ pub fn render_segment_bounded(seg: ReadSegment, meter: &dyn TokenMeter) -> Rende
     overflow
 }
 
+/// The least a context read of `segments` can carry: every target's frame and
+/// `continue:` footer around one unit of its body, so a continuation always
+/// moves forward, with the history and affordances a tight read sheds already
+/// shed. Measured from this composer's own rendering, as a client joins its
+/// text around images. What a model-facing read reserves ahead of the
+/// reminders claimed beside it.
+pub fn context_structure_bytes(segments: &[ReadSegment], meter: &dyn TokenMeter) -> usize {
+    let meter = Metering::new(meter);
+    let share = FairShare::new(segments, Carried::NEITHER, &meter, ReadComposition::Current);
+    let least = share
+        .reserved
+        .saturating_add(u32::try_from(segments.len()).unwrap_or(u32::MAX));
+    let envelope = compose_at_budget(segments, Carried::NEITHER, &share, false, &meter, least);
+    // Shedding metadata leaves a marker in its place; reserve the longest.
+    let sheds = segments.iter().any(|segment| {
+        segment.affordance.is_some()
+            || segment
+                .history
+                .as_deref()
+                .is_some_and(|history| !history.is_empty())
+    });
+    let marker = if sheds {
+        "\n\n".len() + metadata_elision("affordance metadata and issue history", usize::MAX).len()
+    } else {
+        0
+    };
+    cairn_common::delivery::delivered_text_bytes(&envelope.text, &envelope.images) + marker
+}
+
 fn render_segment_fitting<'t>(
     seg: &'t ReadSegment,
     history: Option<&str>,
     meter: &Metering<'t, '_>,
     marker: Option<&str>,
+    ceiling: usize,
 ) -> Option<RenderedSegment> {
     let finish = |mut rendered: RenderedSegment| {
         if let Some(marker) = marker {
             rendered.text.push_str("\n\n");
             rendered.text.push_str(marker);
         }
-        (rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING).then_some(rendered)
+        (cairn_common::delivery::delivered_text_bytes(&rendered.text, &rendered.images) <= ceiling)
+            .then_some(rendered)
     };
 
-    let first = render_with(seg, history, READ_BATCH_TOKEN_BUDGET, meter);
+    let full_budget = estimate_len(seg, history, meter, ReadComposition::Current);
+    let first = render_with(seg, history, full_budget, meter);
     if let Some(first) = finish(first) {
         return Some(first);
     }
 
     let mut low = 0;
-    let mut high = READ_BATCH_TOKEN_BUDGET - 1;
+    let mut high = full_budget.saturating_sub(1);
     let mut best = None;
     while low <= high {
         let budget = low + (high - low) / 2;
@@ -1372,7 +1403,8 @@ pub fn assemble_legacy_chars(
     meter: &dyn TokenMeter,
     composition: ReadComposition,
 ) -> ReadBatchEnvelope {
-    assemble_at_budget(segments, false, meter, 45_000, composition)
+    // Historical character-budget envelopes must reconstruct byte-for-byte.
+    assemble_at_budget(segments, false, meter, 45 * 1000, composition)
 }
 
 fn assemble_inner(
@@ -1385,10 +1417,11 @@ fn assemble_inner(
         ReadBudget::Whole { byte_ceiling } => {
             return assemble_whole(&segments, include_bodies, byte_ceiling)
         }
-        ReadBudget::Context => CLIENT_TOOL_RESULT_BYTE_CEILING,
-        ReadBudget::FramedContext { frame_bytes } => {
-            CLIENT_TOOL_RESULT_BYTE_CEILING.saturating_sub(frame_bytes)
-        }
+        ReadBudget::Context { byte_ceiling } => byte_ceiling,
+        ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes,
+        } => byte_ceiling.saturating_sub(frame_bytes),
     };
     let meter = Metering::new(meter);
     if let Some(envelope) = assemble_fitting(
@@ -1411,7 +1444,7 @@ fn assemble_inner(
             Carried::WITHOUT_AFFORDANCES,
             include_bodies,
             &meter,
-            Some(AFFORDANCE_ELISION),
+            Some(&metadata_elision("affordance metadata", ceiling)),
             ceiling,
         ) {
             return envelope;
@@ -1428,7 +1461,10 @@ fn assemble_inner(
             Carried::NEITHER,
             include_bodies,
             &meter,
-            Some(METADATA_ELISION),
+            Some(&metadata_elision(
+                "affordance metadata and issue history",
+                ceiling,
+            )),
             ceiling,
         ) {
             return envelope;
@@ -1445,15 +1481,15 @@ fn assemble_inner(
             )
         });
     let refusal = match largest_header {
-        Some((uri, bytes)) if bytes > CLIENT_TOOL_RESULT_BYTE_CEILING => format!(
-            "Read target {} cannot fit below the 45,000-byte client ceiling because its required header exceeds the ceiling.",
+        Some((uri, bytes)) if bytes > ceiling => format!(
+            "Read target {} cannot fit below the {ceiling}-byte client delivery limit because its required header exceeds the ceiling.",
             bounded_uri_label(uri)
         ),
         Some((_, _)) => format!(
-            "Read batch of {} targets cannot fit below the 45,000-byte client ceiling because the required headers for its targets exceed the ceiling on their own. Split the request into fewer targets.",
+            "Read batch of {} targets cannot fit below the {ceiling}-byte client delivery limit because the required headers for its targets exceed the ceiling on their own. Split the request into fewer targets.",
             segments.len()
         ),
-        None => "Empty read batch cannot be rendered below the 45,000-byte client ceiling.".to_string(),
+        None => format!("Empty read batch cannot be rendered below the {ceiling}-byte client delivery limit."),
     };
     let share = FairShare::new(
         &segments,
@@ -1498,13 +1534,19 @@ fn assemble_fitting<'t>(
             envelope.text.push_str("\n\n");
             envelope.text.push_str(marker);
         }
-        (envelope.text.len() <= ceiling).then_some(envelope)
+        (cairn_common::delivery::delivered_text_bytes(&envelope.text, &envelope.images) <= ceiling)
+            .then_some(envelope)
     };
     let share = FairShare::new(segments, carried, meter, ReadComposition::Current);
     let at_budget =
         |budget| compose_at_budget(segments, carried, &share, include_bodies, meter, budget);
 
-    if let Some(first) = finish(at_budget(READ_BATCH_TOKEN_BUDGET)) {
+    let full_budget = share
+        .lengths
+        .iter()
+        .copied()
+        .fold(share.reserved, u32::saturating_add);
+    if let Some(first) = finish(at_budget(full_budget)) {
         return Some(first);
     }
 
@@ -1512,7 +1554,7 @@ fn assemble_fitting<'t>(
     // finished text. That keeps fair-share representation of every target and
     // lets the canonical renderer regenerate truthful headers and continuations.
     let mut low = 0;
-    let mut high = READ_BATCH_TOKEN_BUDGET - 1;
+    let mut high = full_budget.saturating_sub(1);
     let mut best = None;
     while low <= high {
         let budget = low + (high - low) / 2;
@@ -1567,9 +1609,9 @@ fn compose_at_budget<'t>(
     )
 }
 
-/// Compose a batch with every target whole: no token budget and no client
-/// byte ceiling, which both exist for a model's context. A target whose section
-/// exceeds `byte_ceiling` becomes an error segment naming its size and the
+/// Compose a batch with every target whole: no client delivery limit, since
+/// this response is parsed by code rather than delivered through an agent client.
+/// A target whose section exceeds `byte_ceiling` becomes an error segment naming its size and the
 /// ceiling, so the reader gets a refusal it can act on instead of a body cut
 /// partway through.
 fn assemble_whole(
@@ -1689,6 +1731,10 @@ mod tests {
     use cairn_common::token_meter::Cut;
 
     static BYTE_METER: ByteMeter = ByteMeter;
+    const TEST_DELIVERY_BYTES: usize = 40_000;
+    const CONTEXT: ReadBudget = ReadBudget::Context {
+        byte_ceiling: TEST_DELIVERY_BYTES,
+    };
 
     fn render_segment(seg: ReadSegment, budget: usize) -> RenderedSegment {
         super::render_segment(seg, budget.try_into().unwrap(), &BYTE_METER)
@@ -1815,7 +1861,7 @@ mod tests {
                 file_seg("file:a.rs", "     1\tfn main() {}", 1, 0),
                 image_seg("file:last.png", Some(STORED_IMAGE)),
             ],
-            ReadBudget::Context,
+            CONTEXT,
             &BYTE_METER,
         );
         assert_eq!(envelope.images.len(), 2);
@@ -1841,7 +1887,7 @@ mod tests {
     fn a_single_image_read_composes_exactly_as_before() {
         let envelope = assemble(
             vec![image_seg("file:plots/fig.png", Some(STORED_IMAGE))],
-            ReadBudget::Context,
+            CONTEXT,
             &BYTE_METER,
         );
         assert_eq!(envelope.images[0].at, None);
@@ -2044,7 +2090,10 @@ mod tests {
     #[test]
     fn single_huge_line_uses_char_offset_and_advances() {
         // One numbered line far larger than the budget: the dead-end case.
-        let line = format!("{:>6}\t{}", 1, "y".repeat(5_000));
+        let line = format!("{:>6}\t🦀{}", 1, "y".repeat(5_000));
+        let minimum = render_segment(file_seg("file:huge.rs", &line, 1, 0), 0);
+        assert!(minimum.text.contains("\t🦀\n"));
+        assert!(minimum.text.contains("char_offset=1"));
         let r = render_segment(file_seg("file:huge.rs", &line, 1, 0), 500);
         assert!(r.text.len() <= 500);
         assert!(r.meta.char_continuation);
@@ -2665,13 +2714,13 @@ mod tests {
             spec: None,
         });
 
-        let envelope = assemble(vec![segment], ReadBudget::Context, &BYTE_METER);
+        let envelope = assemble(vec![segment], CONTEXT, &BYTE_METER);
 
         assert!(envelope.text.contains("continue: file:large?offset="));
         assert!(envelope
             .text
             .ends_with("## File affordance\nUse `offset` to continue."));
-        assert!(BYTE_METER.count(&envelope.text) <= READ_BATCH_TOKEN_BUDGET);
+        assert!(BYTE_METER.count(&envelope.text) <= TEST_DELIVERY_BYTES as u32);
     }
 
     #[test]
@@ -2697,15 +2746,14 @@ mod tests {
             segments.clone(),
             false,
             &DensityMeter,
-            READ_BATCH_TOKEN_BUDGET,
+            TEST_DELIVERY_BYTES as u32,
             ReadComposition::Current,
         );
-        let naive =
-            &uncapped.text[..safe_char_boundary(&uncapped.text, CLIENT_TOOL_RESULT_BYTE_CEILING)];
+        let naive = &uncapped.text[..safe_char_boundary(&uncapped.text, TEST_DELIVERY_BYTES)];
         assert!(!naive.contains("=== file:large-2.txt"));
 
-        let envelope = assemble(segments, ReadBudget::Context, &DensityMeter);
-        assert!(envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+        let envelope = assemble(segments, CONTEXT, &DensityMeter);
+        assert!(envelope.text.len() <= TEST_DELIVERY_BYTES);
         for index in 0..3 {
             let header = format!("=== file:large-{index}.txt");
             assert_eq!(envelope.text.matches(&header).count(), 1, "{header}");
@@ -2731,12 +2779,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let envelope = assemble(segments, ReadBudget::Context, &BYTE_METER);
+        let envelope = assemble(segments, CONTEXT, &BYTE_METER);
 
-        assert!(envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+        assert!(envelope.text.len() <= TEST_DELIVERY_BYTES);
         assert_eq!(envelope.segments.len(), 20);
         assert!(envelope.affordances.is_empty());
-        assert!(envelope.text.contains(AFFORDANCE_ELISION));
+        assert!(envelope.text.contains(&metadata_elision(
+            "affordance metadata",
+            TEST_DELIVERY_BYTES
+        )));
         for index in 0..20 {
             assert!(envelope
                 .text
@@ -2747,25 +2798,27 @@ mod tests {
     #[test]
     fn irreducible_standalone_history_is_omitted_in_band() {
         let mut segment = file_seg("file:large", "", 1, 0);
-        segment.history = Some("x".repeat(CLIENT_TOOL_RESULT_BYTE_CEILING + 1));
+        segment.history = Some("x".repeat(TEST_DELIVERY_BYTES + 1));
 
-        let rendered = render_segment_bounded(segment, &BYTE_METER);
+        let rendered = render_segment_bounded(segment, &BYTE_METER, TEST_DELIVERY_BYTES);
 
-        assert!(rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+        assert!(rendered.text.len() <= TEST_DELIVERY_BYTES);
         assert!(rendered.text.contains("=== file:large"));
-        assert!(rendered.text.contains(HISTORY_ELISION));
+        assert!(rendered
+            .text
+            .contains(&metadata_elision("issue history", TEST_DELIVERY_BYTES)));
         assert!(!rendered.text.contains(&"x".repeat(100)));
         assert_eq!(rendered.meta.uri, "file:large");
     }
 
     #[test]
     fn oversized_standalone_uri_returns_a_bounded_targeted_refusal() {
-        let uri = format!("file:{}", "x".repeat(CLIENT_TOOL_RESULT_BYTE_CEILING + 1));
+        let uri = format!("file:{}", "x".repeat(TEST_DELIVERY_BYTES + 1));
         let segment = file_seg(&uri, "content", 1, 0);
 
-        let rendered = render_segment_bounded(segment, &BYTE_METER);
+        let rendered = render_segment_bounded(segment, &BYTE_METER, TEST_DELIVERY_BYTES);
 
-        assert!(rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+        assert!(rendered.text.len() <= TEST_DELIVERY_BYTES);
         assert_eq!(rendered.meta.uri, uri);
         assert!(rendered.meta.truncated);
     }
@@ -2783,7 +2836,7 @@ mod tests {
             file_seg("file:big.rs", &long, 4_000, 0),
             error_segment("file:missing.rs", "Entered path does not exist"),
         ];
-        let envelope = assemble_with_bodies(segments, ReadBudget::Context, &BYTE_METER);
+        let envelope = assemble_with_bodies(segments, CONTEXT, &BYTE_METER);
         let bodies = envelope.bodies.as_ref().unwrap();
         for (meta, body) in envelope.segments.iter().zip(bodies) {
             let frame = format!("=== {} ===", segment_label(meta));
@@ -2809,14 +2862,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let segment = || file_seg("file:big.rs", &body, 20_000, 0);
-        // The byte meter makes the token budget a 20,000-byte one, so the
-        // reservation has to reach below it for the ceiling to be what binds.
         let frame_bytes = 30_000;
-        let ceiling = CLIENT_TOOL_RESULT_BYTE_CEILING - frame_bytes;
-        let unframed = assemble(vec![segment()], ReadBudget::Context, &BYTE_METER);
+        let ceiling = TEST_DELIVERY_BYTES - frame_bytes;
+        let unframed = assemble(vec![segment()], CONTEXT, &BYTE_METER);
         let framed = assemble(
             vec![segment()],
-            ReadBudget::FramedContext { frame_bytes },
+            ReadBudget::FramedContext {
+                byte_ceiling: TEST_DELIVERY_BYTES,
+                frame_bytes,
+            },
             &BYTE_METER,
         );
         assert!(unframed.text.len() > ceiling);
@@ -2838,9 +2892,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let envelope = assemble_with_bodies(segments, ReadBudget::Context, &BYTE_METER);
+        let envelope = assemble_with_bodies(segments, CONTEXT, &BYTE_METER);
 
-        assert!(envelope.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+        assert!(envelope.text.len() <= TEST_DELIVERY_BYTES);
         assert_eq!(envelope.segments.len(), 1_000);
         let bodies = envelope.bodies.as_ref().unwrap();
         assert_eq!(bodies.len(), envelope.segments.len());
@@ -2874,10 +2928,10 @@ mod tests {
     #[test]
     fn a_whole_read_carries_a_body_the_context_budget_would_cut() {
         let (segment, json) = large_json_segment("cairn://p/X/vcs/log?format=json");
-        assert!(json.len() > 3 * CLIENT_TOOL_RESULT_BYTE_CEILING);
+        assert!(json.len() > 3 * TEST_DELIVERY_BYTES);
 
         // Read for a model, the same body is cut mid-document.
-        let context = assemble_with_bodies(vec![segment.clone()], ReadBudget::Context, &BYTE_METER);
+        let context = assemble_with_bodies(vec![segment.clone()], CONTEXT, &BYTE_METER);
         assert!(context.segments[0].truncated);
         assert!(serde_json::from_str::<serde_json::Value>(
             context.bodies.as_ref().unwrap()[0].as_str()
@@ -2968,13 +3022,15 @@ mod tests {
         let body = numbered_lines(20_000, 60);
         let meter = Recording::new(&DensityMeter);
 
-        let rendered = render_segment_bounded(file_seg("file:big.rs", &body, 20_000, 0), &meter);
-
-        // The byte-ceiling search ran: the context budget alone renders past it.
-        assert!(
-            DensityMeter.count(&body[..CLIENT_TOOL_RESULT_BYTE_CEILING]) < READ_BATCH_TOKEN_BUDGET
+        let rendered = render_segment_bounded(
+            file_seg("file:big.rs", &body, 20_000, 0),
+            &meter,
+            TEST_DELIVERY_BYTES,
         );
-        assert!(rendered.text.len() <= CLIENT_TOOL_RESULT_BYTE_CEILING);
+
+        // Token density guides the search but the declared byte limit binds.
+        assert!(DensityMeter.count(&body[..TEST_DELIVERY_BYTES]) < TEST_DELIVERY_BYTES as u32);
+        assert!(rendered.text.len() <= TEST_DELIVERY_BYTES);
         assert!(rendered.text.contains("continue: file:big.rs?offset="));
     }
 

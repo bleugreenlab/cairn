@@ -445,6 +445,50 @@ pub trait AgentBackend: Send + Sync {
             max_concurrency: None,
         }
     }
+
+    /// The largest tool result, in bytes, this backend delivers whole to a
+    /// session whose model runs with `context_window_tokens` (when known): what
+    /// a model-facing `read` or `run` result in that session composes under.
+    /// Each value and its provenance lives in [`cairn_common::delivery`]. Only
+    /// a backend with no client between Cairn and the model (the HTTP loop)
+    /// sizes it by the window. A backend that runs no agent session keeps the
+    /// default, the smallest any backend declares.
+    fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
+    }
+}
+
+/// The delivery limit a model-facing result for `run_id` composes under: its
+/// live session's backend's [`AgentBackend::tool_result_delivery_bytes`] for
+/// the window the session runs with, the one its backend reported when it has
+/// (the HTTP loop's turn records the window it resolved, which for a served
+/// route can be smaller than the catalog's), else the catalog's for its model.
+/// A request with no run, a run with no live session, or a session whose
+/// provider no backend recognizes gets the smallest declared limit, which no
+/// client overshoots.
+pub(crate) fn tool_result_delivery_bytes_for_run(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+) -> usize {
+    let session = run_id.and_then(|run_id| {
+        let processes = orch.process_state.processes.lock().ok()?;
+        let process = processes.get(run_id)?;
+        let facts = process.facts.as_ref()?;
+        Some((
+            facts.provider.clone(),
+            facts.model.clone().or_else(|| process.model.clone()),
+        ))
+    });
+    let Some((provider, model)) = session else {
+        return cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+    };
+    let Some(backend) = known_backend(&provider) else {
+        return cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
+    };
+    let reported = run_id.and_then(|run_id| orch.process_state.reported_model_and_window(run_id).1);
+    let window =
+        reported.or_else(|| orch.context_window_for_context_tokens(&provider, model.as_deref()));
+    backend.tool_result_delivery_bytes(window)
 }
 
 /// Whether the live process of `run_id` takes input only between turns
@@ -464,28 +508,30 @@ pub(crate) fn run_takes_input_only_between_turns(
 }
 
 /// Create an AgentBackend for the given backend name.
-/// Returns ClaudeBackend for None or "claude", CodexBackend for "codex".
+/// Returns ClaudeBackend for None, "claude", or a name no backend recognizes.
 pub(crate) fn backend_for_name(name: Option<&str>) -> Box<dyn AgentBackend> {
-    match name {
-        Some("codex") => Box::new(codex::CodexBackend),
-        Some(agy::AGY_BACKEND_KEY) => Box::new(agy::AgyBackend),
-        Some("openrouter") => Box::new(openrouter::OpenRouterBackend),
-        Some(opencode::OPENCODE_BACKEND_KEY) => Box::new(opencode::OpenCodeBackend),
-        Some(typesafe::TYPESAFE_BACKEND_KEY) => Box::new(typesafe::TypeSafeBackend),
-        Some("ollama") => Box::new(ollama::OllamaBackend),
-        Some(actual::ACTUAL_BACKEND_KEY) => Box::new(actual::ActualBackend),
-        Some(inference::INFERENCE_BACKEND_KEY) => Box::new(inference::InferenceBackend),
+    name.and_then(known_backend)
+        .unwrap_or_else(|| Box::new(claude::ClaudeBackend))
+}
+
+/// The backend a provider key names, or `None` when no backend recognizes it.
+fn known_backend(name: &str) -> Option<Box<dyn AgentBackend>> {
+    Some(match name {
+        CLAUDE_FAMILY_BACKEND => Box::new(claude::ClaudeBackend),
+        "codex" => Box::new(codex::CodexBackend),
+        agy::AGY_BACKEND_KEY => Box::new(agy::AgyBackend),
+        "openrouter" => Box::new(openrouter::OpenRouterBackend),
+        opencode::OPENCODE_BACKEND_KEY => Box::new(opencode::OpenCodeBackend),
+        typesafe::TYPESAFE_BACKEND_KEY => Box::new(typesafe::TypeSafeBackend),
+        "ollama" => Box::new(ollama::OllamaBackend),
+        actual::ACTUAL_BACKEND_KEY => Box::new(actual::ActualBackend),
+        inference::INFERENCE_BACKEND_KEY => Box::new(inference::InferenceBackend),
         // A custom provider's key names the account that defines it. Resolving
         // the account itself needs a workspace, which this has none of, so the
         // backend carries the id and looks the rest up when it is handed an
         // orchestrator.
-        Some(key) if catalog::custom_account_id(key).is_some() => {
-            Box::new(custom::CustomBackend::new(
-                catalog::custom_account_id(key).expect("guarded by the match"),
-            ))
-        }
-        _ => Box::new(claude::ClaudeBackend),
-    }
+        key => Box::new(custom::CustomBackend::new(catalog::custom_account_id(key)?)),
+    })
 }
 
 /// The provider [`backend_for_model`]'s `None` stands for.

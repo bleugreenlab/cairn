@@ -126,6 +126,58 @@ pub async fn claim_pending_live_side_channel_for_job_async(
     .map_err(|error| format!("Failed to claim pending side-channel wake messages: {error}"))
 }
 
+/// Claim one pending live side-channel notice of `job_id` by id, stamping it
+/// delivered. `false` when another claim took it first or it aged past the
+/// delivery horizon.
+pub async fn claim_pending_live_side_channel_by_id_async(
+    db: &LocalDb,
+    job_id: &str,
+    id: &str,
+) -> Result<bool, String> {
+    let (job_id, id) = (job_id.to_string(), id.to_string());
+    let now = chrono::Utc::now().timestamp();
+    let cutoff = now - NOTICE_DELIVERY_HORIZON_SECS;
+    db.write(|conn| {
+        let (job_id, id) = (job_id.clone(), id.clone());
+        Box::pin(async move {
+            let claimed = conn
+                .execute(
+                    "UPDATE suppressed_wakes
+                     SET delivered_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND job_id = ?3 AND delivered_at IS NULL
+                       AND subscription_id IS NULL AND content IS NOT NULL
+                       AND fact_kind = 'message'
+                       AND created_at > ?4",
+                    params![now, id.as_str(), job_id.as_str(), cutoff],
+                )
+                .await?;
+            Ok(claimed == 1)
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to claim side-channel wake message: {error}"))
+}
+
+/// Return one claimed side-channel notice to pending, for a claim whose
+/// delivery could not be recorded.
+pub async fn unclaim_live_side_channel_by_id_async(db: &LocalDb, id: &str) -> Result<(), String> {
+    let id = id.to_string();
+    db.write(|conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE suppressed_wakes SET delivered_at = NULL
+                 WHERE id = ?1 AND subscription_id IS NULL AND fact_kind = 'message'",
+                params![id.as_str()],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to unclaim side-channel wake message: {error}"))
+}
+
 async fn select_pending_live_side_channel(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,

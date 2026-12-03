@@ -16,9 +16,9 @@
 //! A row is pending while `delivered_at` is NULL. Idle and active sends use the
 //! same durable row; only a claim records delivery.
 //!
-//! Two claim paths consume a pending row:
-//! the tool-boundary claim ([`claim_steer_for_job_async`], from `dispatch`)
-//! takes only `steer` rows; the turn-end/resume claim
+//! Two boundaries consume pending rows:
+//! the tool boundary peeks and claims deliverable rows by id
+//! ([`claim_tool_boundary_by_id_async`]) only while they fit; the turn-end/resume claim
 //! ([`claim_all_for_job`], from `continue_job_impl`) takes everything still
 //! pending. A `steer` that never reaches a tool boundary is therefore never
 //! stranded — the resume claim sweeps it up.
@@ -539,16 +539,6 @@ pub async fn claim_steer_for_job_async(
     claim_for_job_inner(db, job_id, ClaimFilter::ToolBoundary).await
 }
 
-/// Atomically claim pending rows that should be delivered at a tool boundary:
-/// passive rides along, steer lands promptly, and interrupt leftovers degrade to
-/// steer if their backend interrupt raced a natural tool/turn boundary.
-pub(crate) async fn claim_tool_boundary_for_job_async(
-    db: &LocalDb,
-    job_id: &str,
-) -> Result<Vec<QueuedMessage>, String> {
-    claim_for_job_inner(db, job_id, ClaimFilter::ToolBoundary).await
-}
-
 /// Atomically claim ALL pending messages for a job (turn-end / resume path),
 /// regardless of delivery tag. This is what sweeps up a `steer` row that never
 /// reached a tool boundary, plus every `queue` row.
@@ -563,14 +553,56 @@ pub(crate) async fn peek_tool_boundary_pending_async(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<bool, String> {
+    peek_tool_boundary_for_job_async(db, job_id)
+        .await
+        .map(|pending| !pending.is_empty())
+}
+
+/// The rows a tool boundary would claim for `job_id`, in delivery order,
+/// without claiming them.
+pub(crate) async fn peek_tool_boundary_for_job_async(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Vec<QueuedMessage>, String> {
     db.query_all(
         ClaimFilter::ToolBoundary.select_sql(),
         params![job_id.to_string()],
         message_from_row,
     )
     .await
-    .map(|pending| !pending.is_empty())
     .map_err(|error| format!("Failed to inspect queued messages: {error}"))
+}
+
+/// Claim one row a tool boundary peeked, stamping it delivered, only if it is
+/// still exactly what was peeked: pending, tool-boundary deliverable, and with
+/// the same content (an edit since the peek changes what would be delivered).
+/// `false` when another claim took it first or it changed; the row is then
+/// left as it is.
+pub(crate) async fn claim_tool_boundary_by_id_async(
+    db: &LocalDb,
+    message: &QueuedMessage,
+) -> Result<bool, String> {
+    let id = message.id.clone();
+    let job_id = message.job_id.clone();
+    let content = message.content.clone();
+    let now = chrono::Utc::now().timestamp();
+    db.write(|conn| {
+        let (id, job_id, content) = (id.clone(), job_id.clone(), content.clone());
+        Box::pin(async move {
+            let claimed = conn
+                .execute(
+                    "UPDATE queued_messages SET delivered_at = ?1
+                     WHERE id = ?2 AND job_id = ?3 AND content = ?4
+                       AND delivered_at IS NULL
+                       AND delivery IN ('passive', 'steer', 'interrupt')",
+                    params![now, id.as_str(), job_id.as_str(), content.as_str()],
+                )
+                .await?;
+            Ok(claimed == 1)
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to claim queued message: {error}"))
 }
 
 pub(crate) async fn claim_all_for_job_async(
@@ -587,7 +619,7 @@ pub(crate) fn restore_claimed(db: &LocalDb, ids: &[String]) -> Result<(), String
     run_db_blocking(move || async move { restore_claimed_async(db, &ids).await })
 }
 
-async fn restore_claimed_async(db: &LocalDb, ids: &[String]) -> Result<(), String> {
+pub(crate) async fn restore_claimed_async(db: &LocalDb, ids: &[String]) -> Result<(), String> {
     let ids = ids.to_vec();
     db.write(|conn| {
         let ids = ids.clone();
@@ -783,9 +815,7 @@ mod tests {
         )
         .is_err());
 
-        let messages = claim_tool_boundary_for_job_async(&db, "job-a")
-            .await
-            .unwrap();
+        let messages = claim_steer_for_job_async(&db, "job-a").await.unwrap();
         assert_eq!(messages.len(), 1);
         let message = &messages[0];
         assert_eq!(message.kind, QueuedMessageKind::QuestionAnswer);
@@ -805,9 +835,7 @@ mod tests {
         let db = migrated_db().await;
         let writes_before = db.write_transaction_count();
 
-        let claimed = claim_tool_boundary_for_job_async(&db, "job-a")
-            .await
-            .unwrap();
+        let claimed = claim_steer_for_job_async(&db, "job-a").await.unwrap();
 
         assert!(claimed.is_empty());
         assert_eq!(db.write_transaction_count(), writes_before);
@@ -894,9 +922,7 @@ mod tests {
             .await
             .unwrap();
 
-        let claimed = claim_tool_boundary_for_job_async(&db, "job-a")
-            .await
-            .unwrap();
+        let claimed = claim_steer_for_job_async(&db, "job-a").await.unwrap();
         assert_eq!(claimed.len(), 3, "tool boundary skips only queue rows");
         assert_eq!(claimed[0].id, passive.id);
         assert_eq!(claimed[1].id, steer.id);

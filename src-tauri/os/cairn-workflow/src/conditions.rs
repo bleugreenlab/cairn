@@ -264,21 +264,16 @@ async fn evaluate_decision_node(
     }
 }
 
-/// The text a decision node's model is asked about. It lands in a model's
-/// prompt, so every string in the gathered context is held to the ceiling an
-/// agent's tool result is held to, cut with the elision a model sees on any
-/// capped `run` output. Upstream text the engine keeps whole for code (a custom
-/// shell action's stdout, an artifact's body) thus reaches the model no larger
-/// than an agent's own `run` would show it, while the context a condition's
-/// expression reads, and every record it came from, stay whole. Each string is
-/// cut before serializing, so the cut falls on the text's own lines rather than
-/// inside the one JSON line that quotes it.
+/// Bounds each gathered string sent to a decision model's input. This is an
+/// input bound, unrelated to an agent client's tool-result delivery limit.
+/// The expression's context and the stored source records remain whole.
+const DECISION_INPUT_BYTE_LIMIT: usize = 45_000;
+
+/// Bound strings before serialization so cuts fall on the original text's
+/// lines rather than inside the JSON line that quotes it.
 fn decision_input(context: &serde_json::Value) -> String {
     let mut bounded = context.clone();
-    bound_strings(
-        &mut bounded,
-        crate::storage::render::CLIENT_TOOL_RESULT_BYTE_CEILING,
-    );
+    bound_strings(&mut bounded, DECISION_INPUT_BYTE_LIMIT);
     crate::condition::serialize_context_for_ai(&bounded)
 }
 

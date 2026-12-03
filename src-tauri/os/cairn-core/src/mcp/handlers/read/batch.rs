@@ -37,21 +37,31 @@ pub(crate) async fn handle_read_batch(
     request: &McpCallbackRequest,
     read_cursors: &ReadCursorState,
 ) -> String {
-    read_batch(orch, request, read_cursors, read_budget_for(request)).await
+    read_batch(orch, request, read_cursors, read_budget_for(orch, request)).await
 }
 
-/// The budget a `read_batch` callback composes under. The read budget exists to
-/// keep a read from flooding a model's context, so only a call a model-facing
-/// edge stamped (the MCP tools, the HTTP-loop backend) reads under it. Every
-/// other caller hands the body to code that parses it: the standalone `cairn`
-/// CLI, an `@cairn/sdk` script or a service's `ctx.cairn`, the database
+/// The budget a `read_batch` callback composes under. The read budget is the
+/// calling run's client delivery limit
+/// ([`crate::backends::tool_result_delivery_bytes_for_run`]); [`compose_read`]
+/// frames it for the reminders it claims beside the composed segments, so the
+/// final text, reminders included, stays under it. Only a call a model-facing
+/// edge stamped (the MCP tools, the HTTP-loop backend) reads under it. Every other caller hands the body to code that parses it: the standalone
+/// `cairn` CLI, an `@cairn/sdk` script or a service's `ctx.cairn`, the database
 /// browser. Those read every target whole, refused in place past
 /// [`view::WHOLE_READ_BYTE_CEILING`] rather than cut. An agent that runs one of
 /// them inside a `run` batch still sees only what the batch result's own output
 /// cap lets through.
-pub(crate) fn read_budget_for(request: &McpCallbackRequest) -> view::ReadBudget {
+pub(crate) fn read_budget_for(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> view::ReadBudget {
     if request.is_model_facing() {
-        view::ReadBudget::Context
+        view::ReadBudget::Context {
+            byte_ceiling: crate::backends::tool_result_delivery_bytes_for_run(
+                orch,
+                request.run_id.as_deref(),
+            ),
+        }
     } else {
         view::ReadBudget::Whole {
             byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
@@ -208,10 +218,34 @@ pub(crate) async fn compose_read(
         .as_deref()
         .map(|run_id| crate::token_meters::meter_for_process(&orch.process_state, run_id))
         .unwrap_or(&crate::token_meters::CLAUDE_TOKEN_METER);
+    // The final text is ordered mandatory structure, then reminders, then
+    // water-filled content: with every segment produced, the call's reminders
+    // are claimed beside what these segments cannot carry less than, and the
+    // segments compose under what both leave.
+    let context = match options.budget {
+        view::ReadBudget::Context { byte_ceiling } => Some((byte_ceiling, 0)),
+        view::ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes,
+        } => Some((byte_ceiling, frame_bytes)),
+        view::ReadBudget::Whole { .. } => None,
+    };
+    let budget = match context {
+        None => options.budget,
+        Some((byte_ceiling, frame_bytes)) => {
+            let structure = view::context_structure_bytes(&segments, meter);
+            let framing =
+                crate::dispatch::claim_final_reminders(orch, structure + frame_bytes).await;
+            view::ReadBudget::FramedContext {
+                byte_ceiling,
+                frame_bytes: frame_bytes + framing,
+            }
+        }
+    };
     Composed::Envelope(if options.include_bodies {
-        view::assemble_with_bodies(segments, options.budget, meter)
+        view::assemble_with_bodies(segments, budget, meter)
     } else {
-        view::assemble(segments, options.budget, meter)
+        view::assemble(segments, budget, meter)
     })
 }
 
@@ -973,7 +1007,9 @@ mod tests {
         b.affordance = Some(affordance.clone());
         let envelope = view::assemble(
             vec![a, b],
-            view::ReadBudget::Context,
+            view::ReadBudget::Context {
+                byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+            },
             &crate::token_meters::O200K_TOKEN_METER,
         );
         // The identical affordance appears exactly once, at the very end.
@@ -1103,40 +1139,131 @@ mod tests {
         assert!(plain.bodies.is_none());
     }
 
-    /// The read budget bounds a model's context and nothing else. Only a call a
-    /// model-facing edge stamped is cut to it; the same read from code (the
-    /// CLI's `cli` stamp, or an `@cairn/sdk` script, a service, or the database
-    /// browser, which stamp nothing) carries the target whole.
+    /// The read budget is the calling session's client delivery limit. A
+    /// model-facing read in a Claude session is cut to Claude's declared limit;
+    /// the same read in an HTTP-loop session on a large-window model, whose
+    /// declared limit is larger, carries more of the target; both cut reads end
+    /// on a `continue:` footer that resumes exactly where the shown text stops.
+    /// The same read from code (the CLI's `cli` stamp, or an `@cairn/sdk`
+    /// script, a service, or the database browser, which stamp nothing)
+    /// carries the target whole.
     #[tokio::test]
-    async fn only_a_model_facing_read_is_cut_to_the_read_budget() {
+    async fn only_a_model_facing_read_is_cut_to_its_backends_delivery_limit() {
+        use cairn_common::delivery::{
+            CLAUDE_TOOL_RESULT_DELIVERY_BYTES, HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES,
+        };
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+        use cairn_models::interface::session::SessionFacts;
+        use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
+
         let orch = seeded_orch().await;
+        let mut wide = claude_models().remove(0);
+        wide.id = "wide/model".to_string();
+        wide.model = "wide/model".to_string();
+        wide.context_window = Some(1_000_000);
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: "openrouter".to_string(),
+            models: vec![wide],
+            options: Vec::new(),
+            refreshed_at: Some(1),
+            error: None,
+        });
+        for (run_id, provider, model) in [
+            ("run-claude", "claude", "opus"),
+            ("run-http-loop", "openrouter", "wide/model"),
+        ] {
+            let mut handle =
+                crate::agent_process::process::RunHandle::test_handle(Some(run_id), Some("job"));
+            handle.facts = Some(SessionFacts {
+                provider: provider.to_string(),
+                backend_session_id: None,
+                account_id: None,
+                host: cairn_models::interface::LOCAL_HOST.to_string(),
+                model: Some(model.to_string()),
+            });
+            orch.process_state
+                .processes
+                .lock()
+                .unwrap()
+                .register(run_id.to_string(), handle);
+        }
+        assert!(HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES > CLAUDE_TOOL_RESULT_DELIVERY_BYTES);
+
         let worktree = tempfile::tempdir().unwrap();
-        let huge = format!("single huge line: {}", "x".repeat(100_000));
+        // One 300 KB line of numbered words, so any 64 bytes of it say where
+        // in the target they come from.
+        let huge: String = (0..30_000).map(|i| format!("{i:09} ")).collect();
         std::fs::write(worktree.path().join("huge.rs"), &huge).unwrap();
         let cursors = Mutex::new(HashMap::new());
-
-        for origin in [Some(MODEL_FACING_ORIGIN), Some("cli"), None] {
+        let read = |origin: Option<&str>, run_id: Option<&str>| {
             let mut payload =
                 serde_json::json!({"paths": ["file:huge.rs"], "include_bodies": true});
             if let Some(origin) = origin {
                 stamp_callback_origin(&mut payload, origin);
             }
-            let request = McpCallbackRequest {
+            McpCallbackRequest {
                 cwd: worktree.path().display().to_string(),
+                run_id: run_id.map(str::to_string),
                 tool: "read_batch".to_string(),
                 payload,
                 ..Default::default()
-            };
-            let model = origin == Some(MODEL_FACING_ORIGIN);
+            }
+        };
+
+        // How far into the target a cut read's footer resumes, checked to be
+        // exactly where the shown text stops.
+        let mut resumes = Vec::new();
+        for (run_id, limit) in [
+            ("run-claude", CLAUDE_TOOL_RESULT_DELIVERY_BYTES),
+            ("run-http-loop", HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES),
+        ] {
+            let request = read(Some(MODEL_FACING_ORIGIN), Some(run_id));
             let raw = handle_read_batch(&orch, &request, &cursors).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
-            assert_eq!(envelope.segments[0].truncated, model, "{origin:?}");
+            assert!(envelope.segments[0].truncated, "{run_id}");
+            assert!(
+                envelope.text.len() <= limit,
+                "{run_id}: {}",
+                envelope.text.len()
+            );
             let body = &envelope.bodies.as_ref().unwrap()[0];
-            assert_eq!(body.contains(&huge), !model, "{origin:?}");
-            if model {
-                assert!(envelope.text.len() <= view::CLIENT_TOOL_RESULT_BYTE_CEILING);
-            }
+            let footer = body
+                .find("continue: file:huge.rs?")
+                .unwrap_or_else(|| panic!("{run_id}: no continue footer"));
+            let offset: usize = body[footer..]
+                .split("char_offset=")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{run_id}: no char_offset in the footer"))
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap();
+            assert!(offset > 0 && offset < huge.len(), "{run_id}: {offset}");
+            let shown_end = &huge[offset.saturating_sub(64)..offset];
+            assert!(
+                body[..footer].contains(shown_end),
+                "{run_id}: the footer resumes where the shown text stops"
+            );
+            assert!(
+                !body[..footer].contains(&huge[offset..offset + 64]),
+                "{run_id}"
+            );
+            resumes.push(offset);
+        }
+        assert!(
+            resumes[1] > resumes[0],
+            "the HTTP-loop session reads further into the target: {resumes:?}"
+        );
+
+        for origin in [Some("cli"), None] {
+            let raw = handle_read_batch(&orch, &read(origin, None), &cursors).await;
+            let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
+            assert!(!envelope.segments[0].truncated, "{origin:?}");
+            assert!(
+                envelope.bodies.as_ref().unwrap()[0].contains(&huge),
+                "{origin:?}"
+            );
         }
     }
 
@@ -2021,7 +2148,9 @@ omega-24')",
             origin: None,
         };
         let options = ReadOptions {
-            budget: view::ReadBudget::Context,
+            budget: view::ReadBudget::Context {
+                byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
+            },
             include_bodies: true,
             fence_ask: FenceAsk::Ask,
         };

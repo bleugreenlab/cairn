@@ -159,9 +159,12 @@ fn observe(outcome: &CellOutcome) -> Observed {
     }
 }
 
-/// The last `MAX_RUN_RESULT_BYTES` of the output, as a run result carries it.
+/// The last [`SMALLEST_DECLARED_DELIVERY_BYTES`] of the output, as a run result
+/// whose reader's backend is unknown carries it.
+///
+/// [`SMALLEST_DECLARED_DELIVERY_BYTES`]: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
 fn output_tail(output: &str) -> String {
-    let cap = crate::mcp::handlers::run::MAX_RUN_RESULT_BYTES;
+    let cap = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
     if output.len() <= cap {
         return output.to_string();
     }
@@ -1213,7 +1216,7 @@ mod tests {
 
     #[test]
     fn the_output_keeps_its_tail_within_the_run_result_cap() {
-        let cap = crate::mcp::handlers::run::MAX_RUN_RESULT_BYTES;
+        let cap = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
         let long = format!("{}é{}END", "x".repeat(cap), "y".repeat(10));
         let tail = output_tail(&long);
         assert!(tail.ends_with("END"));

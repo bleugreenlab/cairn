@@ -399,13 +399,56 @@ pub(super) async fn render_single_event(
         Some(tool_use_id) => resolve_tool_name(&mut reader, run_id, &tool_use_id).await,
         None => None,
     };
-    format_single_event(
+    let mut rendered = format_single_event(
         &event.event_type,
         &event.data,
         extras.change_preview_status,
         extras.change_applied_at,
         resolved_tool_name.as_deref(),
-    )
+    );
+    if event.event_type == "assistant" {
+        append_recorded_write_reports(db, run_id, &event.data, &mut rendered).await;
+    }
+    rendered
+}
+
+/// The report each `write` call in an assistant event recorded in the write
+/// replay ledger, after the call itself: the whole report even when the result
+/// its client delivered was cut to fit, which is where that result's
+/// `continue:` leads.
+async fn append_recorded_write_reports(
+    db: &crate::storage::LocalDb,
+    run_id: &str,
+    data: &str,
+    rendered: &mut String,
+) {
+    let Ok(event_data) = serde_json::from_str::<serde_json::Value>(data) else {
+        return;
+    };
+    let Some(tool_uses) = event_data
+        .get("toolUses")
+        .and_then(|tools| tools.as_array())
+    else {
+        return;
+    };
+    for tool in tool_uses {
+        let is_write = tool
+            .get("name")
+            .and_then(|name| name.as_str())
+            .is_some_and(crate::mcp::handlers::write::is_change_tool_name);
+        let id = tool
+            .get("id")
+            .or_else(|| tool.get("toolUseId"))
+            .and_then(|id| id.as_str());
+        let (true, Some(id)) = (is_write, id) else {
+            continue;
+        };
+        if let Some(report) =
+            crate::mcp::handlers::write::replay::recorded_write_report(db, run_id, id).await
+        {
+            rendered.push_str(&format!("**Recorded result ({id}):**\n{report}\n\n"));
+        }
+    }
 }
 
 /// The tool-use id of a tool result whose body does not name its tool, which is
@@ -570,6 +613,24 @@ fn format_single_event(
                 }
                 output.push_str("\n\n");
             }
+        }
+        // A delivered notice addressed by its own event, often by a reminder
+        // that pointed here instead of carrying it, reads as its original text
+        // whole: the message as delivered or, for an attention briefing whose
+        // content is its card, the resolved text the agent received.
+        "system:message"
+            if event_data
+                .get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|content| !content.is_empty()) =>
+        {
+            let content = event_data["content"].as_str().unwrap_or_default();
+            let resolved = serde_json::from_str::<serde_json::Value>(content)
+                .ok()
+                .and_then(|card| card.get("resolved")?.as_str().map(str::to_owned));
+            output.push_str("**System:** ");
+            output.push_str(resolved.as_deref().unwrap_or(content));
+            output.push_str("\n\n");
         }
         _ => {
             // Return raw JSON for other event types

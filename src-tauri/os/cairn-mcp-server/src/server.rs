@@ -22,18 +22,17 @@ use rmcp::{
     service::{MaybeSendFuture, RequestContext},
     tool, tool_router, RoleServer, ServerHandler,
 };
-use serde::Deserialize;
 use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 
 use cairn_common::protocol::{stamp_callback_origin, CallbackRequest, MODEL_FACING_ORIGIN};
 use cairn_common::read::{ReadBatchEnvelope, RunBatchEnvelope};
 use cairn_common::uri_refusal::{refusal_data, refusal_message};
-use cairn_uri::{classify_uri, CairnResource};
+use cairn_uri::classify_uri;
 
 use crate::heartbeat::{with_heartbeat, HEARTBEAT_INTERVAL};
 use crate::output::{
-    assemble_reminders, cap_text_result, change_callback_result, redact_command,
-    run_transport_error_result, tool_result_blocks, CallbackOutcome,
+    assemble_reminders, change_callback_result, redact_command, run_transport_error_result,
+    tool_result_blocks, CallbackOutcome,
 };
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
@@ -41,12 +40,12 @@ use crate::sink::{CallbackSink, RequestCaller};
 /// The `run` tool's `_meta`: the client carries its results inline up to
 /// [`AGENT_TOOL_RESULT_CHAR_CEILING`] rather than moving a long one to a file.
 ///
-/// [`AGENT_TOOL_RESULT_CHAR_CEILING`]: cairn_common::callback_contract::AGENT_TOOL_RESULT_CHAR_CEILING
+/// [`AGENT_TOOL_RESULT_CHAR_CEILING`]: cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
 fn run_tool_meta() -> rmcp::model::MetaObject {
     let mut meta = serde_json::Map::new();
     meta.insert(
         "anthropic/maxResultSizeChars".into(),
-        cairn_common::callback_contract::AGENT_TOOL_RESULT_CHAR_CEILING.into(),
+        cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING.into(),
     );
     rmcp::model::MetaObject(meta)
 }
@@ -235,7 +234,7 @@ Per-target scoping rides in each URI's query string — append `?key=value&...`:
 - Structural code: `ast=PATTERN` runs an ast-grep pattern (real code with `$VAR`/`$$$` metavariables, e.g. `ast=console.log($$$)`) over any file/dir target; `outline` (bare flag) renders a signature skeleton. Symbol navigation lives on `cairn:~/symbols/{name}?op=definition|references|callers|implementations` (`in=GLOB` scopes it).
 - Resources: `offset`/`limit` page rendered lines, and each collection takes its own keys (e.g. `/issues?status=active&limit=20`, `/messages?since=EPOCH`, project search `cairn://p/PROJECT?search=QUERY`); the affordance block lists them. Raw transcripts (`/chat/raw?format=json`) return JSONL, one event per line.
 
-Partial failures never abort: a failed target stays in place under an `[error]` header. A multi-target read shares a single ~45k-char budget, water-filled so small targets render whole; every truncated or windowed segment ends with a valid `continue:` footer — follow it rather than re-reading."#
+Partial failures never abort: a failed target stays in place under an `[error]` header. A read's budget is the largest result your client delivers to the model whole, so nothing spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read."#
     )]
     pub(crate) async fn read(
         &self,
@@ -675,77 +674,42 @@ impl ServerHandler for CairnMcpServer {
         let thread_id = server.thread_id(&context.meta);
         tracing::info!("read_resource called: uri={}", uri);
 
-        // Determine which callback to use based on URI scheme
-        let tool_name = if uri.starts_with("cairn://") {
-            // Parse cairn:// URI to determine resource type
-            match classify_uri(uri) {
-                Ok(resource) => {
-                    match resource {
-                        // Terminal resources use read_resource
-                        CairnResource::NodeTerminal { .. }
-                        | CairnResource::ProjectTerminal { .. } => "read_resource",
-                        // All other resources use read_issue_resource
-                        _ => "read_issue_resource",
-                    }
-                }
-                Err(refusal) => {
-                    return Err(rmcp::ErrorData::invalid_request(
-                        refusal_message(uri, &refusal),
-                        Some(refusal_data(&refusal)),
-                    ));
-                }
-            }
-        } else {
+        if !uri.starts_with("cairn://") {
             return Err(rmcp::ErrorData::invalid_request(
                 format!("Unknown resource scheme: {}", uri),
                 None,
             ));
-        };
+        }
+        if let Err(refusal) = classify_uri(uri) {
+            return Err(rmcp::ErrorData::invalid_request(
+                refusal_message(uri, &refusal),
+                Some(refusal_data(&refusal)),
+            ));
+        }
 
-        // Call Tauri callback. An MCP resource read is the client's, for its model.
-        let mut payload = serde_json::json!({ "uri": uri });
+        // Resource reads use the same composer as the read tool. The host
+        // reserves reminders against the receiving backend's limit; re-capping
+        // here would cut notices whose delivery has already been recorded.
+        let mut payload = serde_json::json!({ "paths": [uri] });
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         let callback_request = CallbackRequest {
             answer_bound_ms: None,
             cwd: server.cwd.to_string(),
             run_id: server.run_id.as_ref().map(|r| r.to_string()),
-            tool: tool_name.to_string(),
+            tool: "read_batch".to_string(),
             payload,
             tool_use_id: None,
             thread_id,
             origin: server.origin(),
         };
-
         let response = server.callback(&callback_request).await;
-        // For terminal resources, parse the structured response
-        if tool_name == "read_resource" {
-            match serde_json::from_str::<TerminalReadResult>(&response.result) {
-                Ok(terminal_result) => {
-                    let rendered = assemble_reminders(terminal_result.output, &response.reminders);
-                    let contents = vec![ResourceContents::text(cap_text_result(&rendered, 0), uri)];
-                    return Ok(ReadResourceResult::new(contents).into());
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to parse terminal read result: {} - response: {}",
-                        e,
-                        response.result
-                    );
-                }
-            }
-        }
-
-        // For issue resources (or fallback), return the backend result directly.
-        let rendered = assemble_reminders(response.result, &response.reminders);
-        let contents = vec![ResourceContents::text(cap_text_result(&rendered, 0), uri)];
+        let content = serde_json::from_str::<ReadBatchEnvelope>(&response.result)
+            .map(|envelope| envelope.text)
+            .unwrap_or(response.result);
+        let rendered = assemble_reminders(content, &response.reminders);
+        let contents = vec![ResourceContents::text(rendered, uri)];
         Ok(ReadResourceResult::new(contents).into())
     }
-}
-
-/// Terminal read result returned from Tauri
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct TerminalReadResult {
-    output: String,
 }
 
 #[cfg(test)]
@@ -769,7 +733,25 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_declines_negotiated_lifecycle_and_classic_init_lists_core_tools() {
-        let mcp = test_server();
+        let body = "r".repeat(12_000);
+        let reminders = vec!["Keep this claimed reminder intact.".to_string()];
+        let expected = assemble_reminders(body.clone(), &reminders);
+        let sink = RecordingSink::answering(CallbackOutcome {
+            result: serde_json::json!({
+                "text": body, "images": [], "segments": []
+            })
+            .to_string(),
+            reminders,
+            transport_ok: true,
+            ..Default::default()
+        });
+        let mcp = CairnMcpServer::new(
+            sink.clone(),
+            Caller::Fixed {
+                run_id: Some("run-1".to_string()),
+                cwd: "/test/path".to_string(),
+            },
+        );
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let _ = mcp
@@ -807,6 +789,21 @@ mod tests {
         names.sort();
         assert_eq!(names, ["read", "run", "write"]);
 
+        let uri = "cairn://p/cairn/1";
+        let resource = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await
+            .expect("resource read through the host composer");
+        let resource = serde_json::to_value(resource).unwrap();
+        let text = resource["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(text, expected);
+        assert!(text.len() > cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES);
+        let requests = sink.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].tool, "read_batch");
+        assert_eq!(requests[0].payload["paths"][0], uri);
+        assert!(requests[0].is_model_facing());
+
         client.cancel().await.expect("classic client should cancel");
         server.await.expect("server task");
     }
@@ -823,7 +820,7 @@ mod tests {
                 "run" => assert_eq!(
                     declared,
                     Some(&serde_json::json!(
-                        cairn_common::callback_contract::AGENT_TOOL_RESULT_CHAR_CEILING
+                        cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
                     ))
                 ),
                 _ => assert_eq!(declared, None, "{}", tool.name),

@@ -65,6 +65,10 @@ impl AgentBackend for AgyBackend {
         AGY_BACKEND_NAME
     }
 
+    fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES
+    }
+
     /// Whether agy is installed, at the pinned version, is the session host's
     /// to answer at launch; there is no build of it for Windows.
     fn is_available(&self) -> Result<(), String> {

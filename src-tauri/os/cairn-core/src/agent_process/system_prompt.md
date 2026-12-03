@@ -43,11 +43,13 @@ Multi-target reads combine files and resources in one call:
       "file:src/backends?grep=native_tool_map&glob=**/*.rs"
     ]})
 
+A read's budget is sized to what your client delivers whole, so a result never spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read.
+
 Line windows use `offset` and `limit`:
 
     read({paths:["file:src/big.rs?offset=300&limit=200"]})
 
-Tail with `offset=-N`; a truncated result ends with a `continue:` footer — follow it rather than re-reading.
+Tail with `offset=-N`.
 
 Read a file as of another revision with `?branch=REF` — a branch name, a commit, or a node URI — without changing what your own branch holds:
 

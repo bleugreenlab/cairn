@@ -151,6 +151,10 @@ impl AgentBackend for OpenRouterBackend {
         OPENROUTER_BACKEND_NAME
     }
 
+    fn tool_result_delivery_bytes(&self, context_window_tokens: Option<i64>) -> usize {
+        cairn_common::delivery::http_loop_delivery_bytes(context_window_tokens)
+    }
+
     /// The client's body goes as it was sent: Cairn's own provider-routing
     /// object is for Cairn's requests, and a client that wants routing says so
     /// in its body.
