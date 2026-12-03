@@ -88,7 +88,7 @@ pub(crate) const PROJECT_THREADS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new(
                 "model",
                 KeyType::Any,
-                "the model the thread starts on: {backend, model} (e.g. {backend:\"agy\", model:\"gemini-4-neon-high\"}), or a bare name whose provider the name itself implies; default: the Thread agent's selection",
+                "the model the thread starts on: {backend, model} (e.g. {backend:\"agy\", model:\"gemini-4-neon\"}), or a bare name whose provider the name itself implies; default: the Thread agent's selection",
             ),
         ],
         label: "create thread",

@@ -214,7 +214,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     apply(&orch, &edit(serde_json::json!("opus")))
         .await
         .unwrap();
-    assert!(apply(&orch, &edit(serde_json::json!("gemini-4-neon-high")))
+    assert!(apply(&orch, &edit(serde_json::json!("gemini-4-neon")))
         .await
         .is_err());
     assert_eq!(
@@ -229,7 +229,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     );
     apply(
         &orch,
-        &edit(serde_json::json!({"backend":"agy", "model":"gemini-4-neon-high"})),
+        &edit(serde_json::json!({"backend":"agy", "model":"gemini-4-neon"})),
     )
     .await
     .unwrap();
