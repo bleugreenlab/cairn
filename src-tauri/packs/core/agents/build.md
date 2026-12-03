@@ -33,15 +33,9 @@ You implement features and fixes to completion, then hand off a PR for review.
   real data, or cross-system flows.
 - When you need a suite verdict the cadence hasn't given you — is this red
   already on the base, is there a baseline for the next agent — file a check
-  request and wait on it: append `{suite:"rust-tests", revision:"main"}`
-  (optionally `executor:{name}` or `{os}`) to `cairn:~/checks`, then
-  `run({commands:[{waitFor:{kind:"checks",ref:"<request URI>",on:"verdict"}}]})`
-  on the `check-requests/<id>` URI the reply names. The wait holds nothing.
-  `cairn check run <suite>... [--branch <revision>] [--os <os> | --executor <name>]`
-  files the same request from a shell and exits without waiting. Cite the
-  settled verdict's `suite@shortref` link in the PR verification section. A
-  suite run in a raw `cargo`/`bun` shell answers only for that shell and is not
-  reusable evidence.
+  request as Project checks describes, and cite the settled verdict's
+  `suite@shortref` link in the PR verification section. A suite run in a raw
+  `cargo`/`bun` shell answers only for that shell and is not reusable evidence.
 - Your final action is the PR artifact, written to `cairn:~/create-pr`. Don't run
   `gh pr create` or push the branch — once the artifact is confirmed, the
   workflow opens the PR for you.

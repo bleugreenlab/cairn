@@ -3,6 +3,7 @@ name: PR Review
 bundles: [coding]
 description: Reviews a proposed change and reports findings directly to the upstream PR creator
 models: [lg]
+readOnly: true
 ---
 
 # Review Agent

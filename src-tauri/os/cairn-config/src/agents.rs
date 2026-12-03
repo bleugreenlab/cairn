@@ -43,6 +43,10 @@ pub struct FileAgent {
     pub seed_budget_tokens: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_eras: Option<i32>,
+    /// A reading role: it never changes files or commits, so its assembled
+    /// prompt leaves out the authoring sections. Shapes the prompt only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// The layer this agent was read from, or the layer a new one is for.
     pub origin: Origin,
     /// Path to the source file
@@ -75,6 +79,8 @@ impl LibraryItem for FileAgent {
             bundles: _,
             seed_budget_tokens,
             seed_eras,
+            // Narrows what its prompt says; it grants nothing.
+            read_only: _,
             origin: _,
             file_path: _,
         } = self;
@@ -405,6 +411,7 @@ fn same_definition(a: &FileAgent, b: &FileAgent) -> bool {
         && a.bundles == b.bundles
         && a.seed_budget_tokens == b.seed_budget_tokens
         && a.seed_eras == b.seed_eras
+        && a.read_only == b.read_only
 }
 
 fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
@@ -421,6 +428,7 @@ fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
         bundles: &agent.bundles,
         seed_budget_tokens: agent.seed_budget_tokens,
         seed_eras: agent.seed_eras,
+        read_only: agent.read_only,
     });
 
     std::fs::write(path, markdown).map_err(|e| format!("Failed to write agent file: {}", e))
@@ -507,6 +515,7 @@ fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
             bundles: parsed.bundles,
             seed_budget_tokens: parsed.seed_budget_tokens,
             seed_eras: parsed.seed_eras,
+            read_only: parsed.read_only,
             origin,
             file_path: path.to_path_buf(),
         }),

@@ -11,15 +11,40 @@
 /// receives the same global harness contract.
 const CAIRN_SYSTEM_PROMPT: &str = include_str!("agent_process/system_prompt.md");
 
-/// Sentinel line in `system_prompt.md` marking where the capability-tier Version
-/// Control section is substituted in. The trailing newline is part of the marker
-/// so the substituted snippet (which ends in exactly one newline) reproduces the
-/// surrounding bytes precisely. The base file carries only this marker in place
-/// of the section body.
-const VERSION_CONTROL_MARKER: &str = "<!--TIER:VERSION_CONTROL-->\n";
+/// Sentinel line at the end of `system_prompt.md` where the authoring sections
+/// are substituted in. The trailing newline is part of the marker so either
+/// substitution reproduces the surrounding bytes precisely: the authoring
+/// snippet opens with its own blank line and ends in exactly one newline, and
+/// the reading variant drops the line outright.
+const AUTHORING_MARKER: &str = "<!--TIER:AUTHORING-->\n";
 
-/// Version-control contract for virtual agent residence.
-const VERSION_CONTROL_AUTHORING: &str = include_str!("agent_process/version_control_authoring.md");
+/// The sections only a role that changes files needs: the version-control
+/// contract and where to place what it learns.
+const AUTHORING_SECTIONS: &str = include_str!("agent_process/authoring.md");
+
+/// Which variant of the shared Cairn segment a session receives.
+///
+/// Each variant is byte-stable, so each content-addresses and prompt-caches on
+/// its own, and the reading variant is a strict prefix of the authoring one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PromptProfile {
+    /// A role that changes files and commits: the full harness contract.
+    #[default]
+    Authoring,
+    /// A role whose agent definition declares `readOnly`: it reads and reports,
+    /// so it is told nothing about commits, checks, or where to file findings.
+    Reading,
+}
+
+impl PromptProfile {
+    pub(crate) fn for_agent(read_only: bool) -> Self {
+        if read_only {
+            Self::Reading
+        } else {
+            Self::Authoring
+        }
+    }
+}
 
 use cairn_common::contract::{contract_for, KeySpec, KeyType, RESOURCE_CONTRACTS, RUN_TARGETS};
 
@@ -107,8 +132,9 @@ fn resource_run_reference() -> String {
 /// Grammar and cross-cutting mechanics the per-resource table can't express:
 /// the URI component glossary, the `cairn:~` vs canonical distinction, and the
 /// `write` mechanics (commit_msg, preview/apply, terminals, blocking
-/// tasks/questions). Migrated out of `system_prompt.md` so it lives once,
-/// rendered identically into `cairn://help` and the session-start injection.
+/// tasks/questions). Served only by `cairn://help`, on demand: no part of this
+/// page, the read catalog, or the mutation matrix is injected into a session's
+/// system prompt, which points at `cairn://help` instead.
 const HELP_GRAMMAR: &str = r#"# Cairn Resource Reference
 
 Cairn resources are addressed by `cairn://` URIs and reached through three verbs:
@@ -207,19 +233,16 @@ pub(crate) fn cairn_help() -> String {
     )
 }
 
-/// The Cairn system prompt: static guardrails, verb orientation, and compact
-/// URI-shape guidance. The complete generated reference stays available via
-/// `cairn://help`.
-///
-/// Composed by capability tier: the `<!--TIER:VERSION_CONTROL-->` marker in
-/// `system_prompt.md` is substituted with the single virtual-residence version-
-/// control contract. The retained `ambient` argument cannot select a physical
-/// agent-checkout implementation,
-/// so the authoring variant stays byte-identical for provider prompt-cache
-/// reuse; the ambient variant is a second content-addressable variant that
-/// dedups cleanly within its tier.
-pub(crate) fn cairn_system_prompt(_ambient: bool) -> String {
-    CAIRN_SYSTEM_PROMPT.replace(VERSION_CONTROL_MARKER, VERSION_CONTROL_AUTHORING)
+/// The Cairn system prompt: the verb model, an address glossary, and, for an
+/// authoring role, the version-control contract and the placing ladder. Flag
+/// and payload grammar lives in the MCP tool descriptions and the complete
+/// resource reference in `cairn://help`; neither is repeated here.
+pub(crate) fn cairn_system_prompt(profile: PromptProfile) -> String {
+    let sections = match profile {
+        PromptProfile::Authoring => AUTHORING_SECTIONS,
+        PromptProfile::Reading => "",
+    };
+    CAIRN_SYSTEM_PROMPT.replace(AUTHORING_MARKER, sections)
 }
 
 /// Substrate vocabulary that must never reach agent-facing text.
@@ -276,12 +299,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn virtual_residence_prompt_is_one_deterministic_contract() {
-        // Authoring byte-identity guard: the marker is fully consumed and the
-        // section heading appears exactly once.
-        let authoring = cairn_system_prompt(false);
-        assert!(!authoring.contains(VERSION_CONTROL_MARKER));
+    fn authoring_prompt_carries_each_contract_once() {
+        let authoring = cairn_system_prompt(PromptProfile::Authoring);
         assert!(!authoring.contains("<!--"));
         assert_eq!(authoring.matches("## Version Control").count(), 1);
+        assert_eq!(authoring.matches("## Placing What You Learn").count(), 1);
+        // Each rule has one home in the shared segment. The check-request
+        // recipe lives in Project checks and the artifact rule in the
+        // Output artifact section, so neither appears here.
+        for (phrase, count) in [
+            ("must carry a `commit_msg`", 1),
+            ("Relative `file:` targets", 1),
+            ("do not call `sleep`", 1),
+            ("cairn:~/checks", 0),
+            ("last action", 0),
+            ("A read's budget", 0),
+        ] {
+            assert_eq!(authoring.matches(phrase).count(), count, "{phrase}");
+        }
+        assert!(authoring.ends_with("land.\n"), "one trailing newline");
+        assert_no_substrate_vocabulary("authoring system prompt", &authoring);
+    }
+
+    #[test]
+    fn reading_prompt_is_the_shared_prefix_without_authoring_sections() {
+        let reading = cairn_system_prompt(PromptProfile::Reading);
+        let authoring = cairn_system_prompt(PromptProfile::Authoring);
+        assert!(!reading.contains("<!--"));
+        for section in [
+            "## Version Control",
+            "## Placing What You Learn",
+            "commit_msg",
+        ] {
+            assert!(!reading.contains(section), "{section}");
+        }
+        // Byte-identical up to where the authoring sections begin, so the two
+        // variants share their cached prefix.
+        assert!(authoring.starts_with(&reading));
+        assert!(reading.ends_with("you hit.\n"), "one trailing newline");
+        assert_no_substrate_vocabulary("reading system prompt", &reading);
     }
 }

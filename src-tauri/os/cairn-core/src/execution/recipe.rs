@@ -2229,6 +2229,7 @@ mod tests {
             file_path: std::path::PathBuf::new(),
             seed_budget_tokens: None,
             seed_eras: None,
+            read_only: false,
         }
     }
 

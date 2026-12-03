@@ -1085,6 +1085,11 @@ struct SessionDbContext {
     recipe_node_id: Option<String>,
     goal_objective: Option<String>,
     clear_native_goal: bool,
+    /// The run's job was delegated by another job (`cairn:~/tasks`). Its
+    /// parent owns cross-thread routing, so it is not handed the thread list.
+    delegated_task: bool,
+    /// Active project threads, for the Project Threads section. Empty for a
+    /// delegated task.
     available_threads: Vec<(String, Option<String>)>,
 }
 
@@ -1124,7 +1129,8 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                                          AND jobs.parent_job_id IS NULL
                                          AND jobs.uri_segment = 'thread'
                                     THEN 1 ELSE 0
-                                END AS clear_native_goal
+                                END AS clear_native_goal,
+                                jobs.parent_job_id
                          FROM runs
                          LEFT JOIN issues ON runs.issue_id = issues.id
                          LEFT JOIN projects ON COALESCE(runs.project_id, issues.project_id) = projects.id
@@ -1146,6 +1152,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                 let job_id = row.opt_text(5)?;
                 let recipe_node_id = row.opt_text(6)?;
                 let base_goal_objective = row.opt_text(7)?;
+                let delegated_task = row.opt_text(9)?.is_some();
                 let goal_objective = match (base_goal_objective, job_id.as_deref()) {
                     (Some(base), Some(job_id)) => {
                         let todos = crate::todos::get_todos_for_job_conn(conn, job_id).await?;
@@ -1167,7 +1174,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                 };
 
                 let mut available_threads = Vec::new();
-                if let Some(project_id) = project_id.as_deref() {
+                if let Some(project_id) = project_id.as_deref().filter(|_| !delegated_task) {
                     let mut thread_rows = conn
                         .query(
                             // The injected Project Threads block names the threads
@@ -1195,6 +1202,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                     recipe_node_id,
                     goal_objective,
                     clear_native_goal,
+                    delegated_task,
                     available_threads,
                 })
             })
@@ -1474,7 +1482,6 @@ fn build_orientation_block(
     scratch_dir: Option<&str>,
     model: Option<&str>,
     placement_default: Option<&str>,
-    _ambient: bool,
 ) -> String {
     let mut out = String::from("## Orientation\n\nFor this run:\n\n");
     out.push_str("- Working directory: the checkout your commands, terminals, and REPLs share\n");
@@ -1505,7 +1512,7 @@ fn build_orientation_block(
     // batch with an `executor` selector can land on yet another one. Any single
     // platform named here would go stale, so the line points at the answer.
     out.push_str(
-        "- Platform: not fixed by this prompt \u{2014} each batch runs on whichever executor serves it, which may differ from the orchestrator's machine and from one batch to the next; `uname -sm` inside a batch (or that executor's entry in `cairn://executors`) is the authoritative answer, so check it before relying on OS-specific commands\n",
+        "- Platform: not fixed \u{2014} each batch runs on whichever executor serves it, so check `uname -sm` in a batch (or `cairn://executors`) before relying on OS-specific commands\n",
     );
     if let Some(model) = model {
         out.push_str(&format!("- Model: `{}`\n", model));
@@ -1521,14 +1528,12 @@ fn build_orientation_block(
         // its work, and kept until the node closes. This line is the contract
         // an agent works to, so it names the ceiling's default and the setting
         // that moves it, what never travels, and that a host path is a fact
-        // about one machine.
+        // about one machine. Sync cadence and refusal detail ride each run
+        // result, where they are observed.
         out.push_str(
-            "- Scratch: `$TMPDIR` \u{2014} this node's scratch and the one place for data you produce. It is shared with your sub-agent tasks (a task's scratch is its parent's), brought current on whichever machine a batch, terminal, or REPL lands on, written back when each batch ends and, from a live terminal or REPL, every two minutes and when it exits (the run result reports bytes and seconds), and kept until this issue resolves (or this thread closes). It is working space, not a record: a write-back can be delayed or refused and the scratch ends with its node, so a task's results belong in what it returns. Up to the project's ceiling travels (512 MiB unless `.cairn/config.yaml` sets `scratch.ceilingMiB`); a write-back past it is refused by name and leaves your files where they are on that machine until you shrink the scratch. `node_modules`, `.venv`, `target` and nested git repositories inside it do not travel. Nothing else under Cairn's scratch root (`scratch/` in the Cairn home) is writable, and data larger than the ceiling is a build-root or external-volume question for the operator. A path outside the repository and `$TMPDIR` is a fact about one host that no other machine sees\n",
+            "- Scratch: `$TMPDIR` \u{2014} this node's working space for data you produce, shared with its sub-agent tasks, synced to whichever machine runs a batch, terminal, or REPL, and kept until this issue resolves (or this thread closes). It is not a record, so a task's results belong in what it returns. Up to 512 MiB travels unless `.cairn/config.yaml` sets `scratch.ceilingMiB`, never `node_modules`, `.venv`, `target` or nested git repositories, and any other host path is a fact about one machine\n",
         );
     }
-    out.push_str(
-        "\nRelative `file:` targets address the project root. Repository commands \u{2014} a build, a test suite, `git log` \u{2014} execute through `run`.",
-    );
     out
 }
 
@@ -1574,9 +1579,7 @@ fn build_project_checks_section(
     {
         out.push_str(
             "- `when: main` checks never run on your branch: they run on the default branch \
-             after merges, and a check request answers one on demand: append \
-             `{suite, revision}` to `cairn:~/checks`, then `run` waitFor on the request URI it \
-             returns.\n",
+             after merges, and a check request (below) answers one on demand.\n",
         );
     }
     out.push_str(
@@ -2581,8 +2584,10 @@ pub fn start_agent_session(
     );
 
     // Compose and shadow once, then apply the same selected agent set to both
-    // MCP initialization and the Available Agents prompt roster.
-    let selected_file_agents = {
+    // MCP initialization and the Available Agents prompt roster. The session's
+    // own agent is looked up before selection narrows the set: a role the
+    // project does not list for delegation still declares what it is.
+    let (selected_file_agents, prompt_profile) = {
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
         let mut by_id = std::collections::BTreeMap::new();
@@ -2596,11 +2601,18 @@ pub fn start_agent_session(
                 by_id.entry(agent.id.clone()).or_insert(agent);
             }
         }
+        let read_only = agent_config
+            .and_then(|config| by_id.get(&config.id))
+            .is_some_and(|agent| agent.read_only);
         by_id.retain(|id, agent| {
             contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
         });
-        by_id.into_values().collect::<Vec<_>>()
+        (
+            by_id.into_values().collect::<Vec<_>>(),
+            crate::system_prompt::PromptProfile::for_agent(read_only),
+        )
     };
+    let authoring = prompt_profile == crate::system_prompt::PromptProfile::Authoring;
 
     let mut event = crate::resume_timing::ResumeTimingEvent::new("contextual_packages_ready")
         .elapsed(contextual_ready);
@@ -2650,11 +2662,6 @@ pub fn start_agent_session(
 
     // Use provided agent config (agents are now always explicitly passed)
     let agent_config = agent_config.cloned();
-
-    // Agent sessions are never ambient. Every job, call, task, workflow, and
-    // resume lives in scratch and addresses the repository through its authenticated
-    // logical coordinate. Explicit user/live-checkout operations use separate APIs.
-    let ambient = false;
 
     // Resolve tools, model, prompt, permissions, and select backend.
     // All operations that need agent_config + DB access are grouped here.
@@ -2858,6 +2865,7 @@ pub fn start_agent_session(
                 }
             }
 
+            // Empty for a delegated task (see `SessionDbContext::delegated_task`).
             if !available_threads_for_prompt.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
@@ -2902,7 +2910,9 @@ pub fn start_agent_session(
                 let proj_config =
                     crate::config::project_settings::load_project_settings_read_only(project_path);
 
-                if let Some(ref checks) = proj_config.checks {
+                // A reading role never commits, so the check cadence and the
+                // project's shortcut terminals are not its concern.
+                if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
                     if let Some(section) = build_project_checks_section(checks) {
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -2913,7 +2923,9 @@ pub fn start_agent_session(
 
                 // Available Terminals: the project's named terminal shortcuts.
                 // Absent when none are configured.
-                if let Some(ref terminal_commands) = proj_config.terminal_commands {
+                if let Some(terminal_commands) =
+                    proj_config.terminal_commands.as_ref().filter(|_| authoring)
+                {
                     if let Some(section) = build_available_terminals_section(terminal_commands) {
                         if !content.is_empty() {
                             content.push_str("\n\n");
@@ -3019,7 +3031,6 @@ pub fn start_agent_session(
                 scratch_dir.as_deref(),
                 resolved_model.as_ref().map(|m| m.as_str()),
                 placement_default.as_deref(),
-                ambient,
             ));
 
             // The dynamic tail = everything appended from `dynamic_start` (the
@@ -3196,7 +3207,7 @@ pub fn start_agent_session(
         identity: resolved_identity,
         account_id: resolved_account_id,
         output_schema: native_output_schema,
-        ambient,
+        prompt_profile,
         // Only the calls path passes `constrain_output_natively = true`, so this
         // flags a node-less ephemeral call (CAIRN-2549). Codex pools these.
         is_ephemeral_call: constrain_output_natively,
@@ -3252,7 +3263,7 @@ mod tests {
         ) -> Result<(), String> {
             if let Some(prompts) = &self.prompts {
                 let segments = assemble_prompt_segments(
-                    &crate::system_prompt::cairn_system_prompt(config.ambient),
+                    &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
                     Some("Locally authored workspace instructions."),
                     Some("Locally authored project instructions."),
                     config.system_prompt_content.as_deref(),
@@ -3395,7 +3406,6 @@ mod tests {
             Some("/home/tester/.cairn/scratch/cairn.1288.1.builder"),
             Some("claude-opus-4"),
             None,
-            false,
         );
         // The resolved model is surfaced as part of the per-run dynamic tail.
         assert!(block.contains("Model: `claude-opus-4`"));
@@ -3422,7 +3432,6 @@ mod tests {
             Some("/tmp/job-residence"),
             Some("claude-opus-4"),
             None,
-            true,
         );
         // The project's checkout is named and fenced; the CLI's own directory is
         // not named at all, so it can never be mistaken for the repository.
@@ -3458,7 +3467,6 @@ mod tests {
             None,
             None,
             Some(&line),
-            false,
         );
         let base = block.find("- Base branch:").expect("base branch line");
         let default = block
@@ -3505,20 +3513,10 @@ mod tests {
 
     #[test]
     fn orientation_block_omits_missing_optionals() {
-        let block = build_orientation_block(
-            "cairn://p/p/1/1/node",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-        );
+        let block =
+            build_orientation_block("cairn://p/p/1/1/node", None, None, None, None, None, None);
         assert!(block.contains("Working directory:"));
         assert!(!block.contains("Project:"));
-        // The trailing guidance mentions repository commands; only the labelled
-        // `Repository:` line is optional.
         assert!(!block.contains("Repository: "));
         assert!(!block.contains("Base branch:"));
         assert!(!block.contains("Model:"));
@@ -4727,6 +4725,140 @@ mod tests {
         let context = session_db_context(&orch, "thread-run").unwrap();
         assert_eq!(context.goal_objective, None);
         assert!(context.clear_native_goal);
+    }
+
+    /// Which sections a session receives follows from two facts, never from
+    /// an agent's name: whether its job was delegated (a task leaves thread
+    /// routing to its parent) and whether its agent declares `readOnly` (a
+    /// reading role is told nothing about commits, checks, or terminals).
+    /// Drives real session start with the shipped agent definitions.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration() {
+        let db = Arc::new(migrated_db().await);
+        let fixture = crate::test_support::seed_thread_session(&db).await;
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
+        std::fs::write(
+            project.path().join(".cairn/config.yaml"),
+            "terminalCommands:\n- name: Dev\n  command: bun dev\nchecks:\n  rust-tests:\n    command: cargo test\n    policy: advisory\n    when: review\n",
+        )
+        .unwrap();
+        db.execute_script(format!(
+            "UPDATE projects SET repo_path='{repo}' WHERE id='{project}';
+             INSERT INTO jobs (id, parent_job_id, execution_id, issue_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
+               VALUES ('explore-task-job','{builder}','thread-child-execution','thread-child-issue','{project}','Explore','explore','running',1,1,'explore');
+             INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at) VALUES
+               ('s-thread','{thread}','claude','open',1,1,1),
+               ('s-task','{task}','claude','open',1,1,1),
+               ('s-builder','{builder}','claude','open',1,1,1),
+               ('s-explore','explore-task-job','claude','open',1,1,1);
+             INSERT INTO runs(id, project_id, job_id, issue_id, session_id, status, created_at, updated_at) VALUES
+               ('r-thread','{project}','{thread}',NULL,'s-thread','running',1,1),
+               ('r-task','{project}','{task}',NULL,'s-task','running',1,1),
+               ('r-builder','{project}','{builder}','thread-child-issue','s-builder','running',1,1),
+               ('r-explore','{project}','explore-task-job','thread-child-issue','s-explore','running',1,1);",
+            repo = project.path().display(),
+            project = fixture.project_id,
+            thread = fixture.session_job_id,
+            task = fixture.task_job_id,
+            builder = fixture.child_issue_job_id,
+        ))
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db.clone());
+        orch.add_account(
+            crate::credentials::ApiProvider::Anthropic,
+            "Prompt fixture".to_string(),
+            crate::credentials::ProviderAuth::ClaudeProfile { oauth: None },
+            None,
+        )
+        .unwrap();
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/agents");
+        let agents_dir = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        for id in ["explore", "build", "thread"] {
+            std::fs::copy(
+                shipped.join(format!("{id}.md")),
+                agents_dir.join(format!("{id}.md")),
+            )
+            .unwrap();
+        }
+
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt_for = |run_id: &str, session_id: &str, agent_id: &str| {
+            let agent = cairn_config::agents::get_agent(
+                &LibraryRoots::workspace(&orch.config_dir),
+                agent_id,
+            )
+            .unwrap()
+            .unwrap()
+            .agent_config(fixture.project_id);
+            TEST_SESSION_BACKEND.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
+                    identity: Arc::new(std::sync::Mutex::new(None)),
+                    prompts: Some(prompts.clone()),
+                }));
+            });
+            start_agent_session(
+                &orch,
+                run_id,
+                "hello",
+                SessionStart::New {
+                    session_id: session_id.to_string(),
+                },
+                Some(Model::new("opus")),
+                None,
+                Some(&agent),
+                None,
+                false,
+                false,
+                None,
+                None,
+                cairn_models::interface::session::InputAuthor::Operator,
+            )
+            .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
+            prompts.lock().unwrap().pop().unwrap()
+        };
+        let thread = prompt_for("r-thread", "s-thread", "thread");
+        let builder = prompt_for("r-builder", "s-builder", "build");
+        let build_task = prompt_for("r-task", "s-task", "build");
+        let explore = prompt_for("r-explore", "s-explore", "explore");
+
+        let has = |prompt: &str, section: &str| prompt.contains(&format!("\n## {section}\n"));
+        for (label, prompt, threads, authoring) in [
+            ("thread", &thread, true, true),
+            ("builder", &builder, true, true),
+            ("build task", &build_task, false, true),
+            ("explore task", &explore, false, false),
+        ] {
+            assert_eq!(has(prompt, "Project Threads"), threads, "{label}");
+            for section in [
+                "Project checks",
+                "Available Terminals",
+                "Version Control",
+                "Placing What You Learn",
+            ] {
+                assert_eq!(has(prompt, section), authoring, "{label}: {section}");
+            }
+            assert_eq!(prompt.contains("commit_msg"), authoring, "{label}");
+            for section in ["Verb Model", "Addresses", "Available Agents", "Orientation"] {
+                assert!(has(prompt, section), "{label}: {section}");
+            }
+        }
+        // A thread's own routing list names its project's threads.
+        assert!(thread.contains("cairn://p/thread-project/design"));
+        assert!(
+            explore.len() + 1_500 < build_task.len(),
+            "the reading prompt is materially smaller: {} vs {}",
+            explore.len(),
+            build_task.len()
+        );
+        let temp = std::env::temp_dir();
+        let mut prose = explore.clone();
+        for root in [temp.canonicalize().unwrap_or_else(|_| temp.clone()), temp] {
+            prose = prose.replace(&*root.to_string_lossy(), "<temp>");
+        }
+        crate::system_prompt::assert_no_substrate_vocabulary("explore prompt", &prose);
     }
 
     /// The injected **Project Threads** block names the threads an agent may

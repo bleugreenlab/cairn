@@ -384,7 +384,7 @@ fn config_with(
         identity: None,
         account_id: None,
         output_schema,
-        ambient: false,
+        prompt_profile: Default::default(),
         is_ephemeral_call: false,
     }
 }

@@ -184,7 +184,7 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
         identity: None,
         account_id: None,
         output_schema: None,
-        ambient: false,
+        prompt_profile: Default::default(),
         is_ephemeral_call: false,
     }
 }

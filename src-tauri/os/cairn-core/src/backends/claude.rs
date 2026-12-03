@@ -1488,7 +1488,7 @@ impl AgentBackend for ClaudeBackend {
         // instruction layer reaches Claude exactly once — through the assembled
         // `project` segment, not also through CC auto-discovery.
         let prompt_segments = assemble_prompt_segments(
-            &crate::system_prompt::cairn_system_prompt(config.ambient),
+            &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
             workspace_instructions.as_deref(),
             project_instructions.as_deref(),
             config.system_prompt_content.as_deref(),

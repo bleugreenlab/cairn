@@ -57,6 +57,10 @@ pub struct AgentFrontmatter {
     seed_budget_tokens: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed_eras: Option<i32>,
+    /// The role reads and reports: it never changes files, commits, or runs
+    /// project checks. Its assembled prompt leaves out the authoring sections.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 
 /// Parsed agent with inference metadata
@@ -76,6 +80,7 @@ pub struct ParsedAgent {
     pub bundles: Vec<String>,
     pub seed_budget_tokens: Option<i32>,
     pub seed_eras: Option<i32>,
+    pub read_only: bool,
 }
 
 /// Generate a slug from a name (for ID generation)
@@ -163,6 +168,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         bundles: frontmatter.bundles,
         seed_budget_tokens: frontmatter.seed_budget_tokens,
         seed_eras: frontmatter.seed_eras,
+        read_only: frontmatter.read_only,
     })
 }
 
@@ -182,6 +188,7 @@ pub struct AgentExportData<'a> {
     pub bundles: &'a [String],
     pub seed_budget_tokens: Option<i32>,
     pub seed_eras: Option<i32>,
+    pub read_only: bool,
 }
 
 /// Convert agent to Claude Code-compatible markdown format for export
@@ -199,6 +206,7 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         bundles,
         seed_budget_tokens,
         seed_eras,
+        read_only,
     } = data;
 
     let mut frontmatter = format!("---\nname: {}\ndescription: {}\n", name, description);
@@ -216,6 +224,9 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
     }
     if let Some(value) = seed_eras {
         frontmatter.push_str(&format!("seedEras: {value}\n"));
+    }
+    if read_only {
+        frontmatter.push_str("readOnly: true\n");
     }
 
     // Only emit an `icon:` line when set, so agents without an icon round-trip
@@ -286,7 +297,26 @@ mod tests {
             bundles: &[],
             seed_budget_tokens: None,
             seed_eras: None,
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn read_only_roundtrips_and_is_omitted_when_false() {
+        let parsed =
+            parse_agent_markdown("---\nname: Scout\ndescription: d\nreadOnly: true\n---\n\np")
+                .unwrap();
+        assert!(parsed.read_only);
+        let markdown = agent_to_markdown(AgentExportData {
+            read_only: true,
+            ..export("Scout", "p")
+        });
+        assert!(markdown.contains("readOnly: true\n"), "{markdown}");
+        assert!(parse_agent_markdown(&markdown).unwrap().read_only);
+
+        let plain = agent_to_markdown(export("Plain", "p"));
+        assert!(!plain.contains("readOnly"), "{plain}");
+        assert!(!parse_agent_markdown(&plain).unwrap().read_only);
     }
 
     #[test]

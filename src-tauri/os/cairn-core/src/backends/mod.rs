@@ -208,10 +208,10 @@ pub struct SessionConfig {
     /// `--json-schema`, OpenRouter `response_format`, Codex per-turn
     /// `outputSchema`). `None` for ordinary agent sessions, which are unchanged.
     pub(crate) output_schema: Option<serde_json::Value>,
-    /// Ambient (no-worktree) run: selects the ambient tier variant of the shared
-    /// CAIRN system-prompt segment (`cairn_system_prompt(ambient)`) rather than
-    /// the authoring one. Set from `is_ambient_run` at session assembly.
-    pub(crate) ambient: bool,
+    /// Which variant of the shared Cairn system-prompt segment this session
+    /// receives (`cairn_system_prompt(prompt_profile)`): the reading variant for
+    /// an agent that declares `readOnly`, the authoring one otherwise.
+    pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
     /// True only for a node-less EPHEMERAL CALL (CAIRN-2549). The calls path is
     /// the single source of truth: `start_agent_session` derives this from
     /// `constrain_output_natively`, which ONLY the calls path passes `true`.

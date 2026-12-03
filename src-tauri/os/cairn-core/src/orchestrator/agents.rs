@@ -157,6 +157,7 @@ impl ConfigResource for AgentResource {
             file_path: PathBuf::new(),
             seed_budget_tokens: None,
             seed_eras: None,
+            read_only: false,
         }
     }
 
@@ -207,6 +208,7 @@ impl ConfigResource for AgentResource {
             // No editor exposes these; an update keeps what the file authored.
             seed_budget_tokens: existing.seed_budget_tokens,
             seed_eras: existing.seed_eras,
+            read_only: existing.read_only,
         }
     }
 
@@ -252,6 +254,7 @@ impl ConfigResource for AgentResource {
             file_path: PathBuf::new(),
             seed_budget_tokens: None,
             seed_eras: None,
+            read_only: source.read_only,
         }
     }
 

@@ -969,7 +969,7 @@ pub(crate) fn config(
         identity: Some(identity()),
         account_id: None,
         output_schema: None,
-        ambient: false,
+        prompt_profile: Default::default(),
         is_ephemeral_call: ephemeral,
     }
 }

@@ -404,7 +404,7 @@ impl AgentBackend for CodexBackend {
         // developerInstructions = agent + orientation. Sent and persisted bytes
         // are then equal by construction.
         let prompt_segments = assemble_prompt_segments(
-            &crate::system_prompt::cairn_system_prompt(config.ambient),
+            &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
             workspace_instructions.as_deref(),
             project_instructions.as_deref(),
             config.system_prompt_content.as_deref(),
@@ -1002,7 +1002,7 @@ fn start_pooled_call(config: SessionConfig, orch: &Orchestrator) -> Result<(), S
         std::path::Path::new(&config.working_dir),
     );
     let prompt_segments = assemble_prompt_segments(
-        &crate::system_prompt::cairn_system_prompt(config.ambient),
+        &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
         workspace_instructions.as_deref(),
         project_instructions.as_deref(),
         config.system_prompt_content.as_deref(),
