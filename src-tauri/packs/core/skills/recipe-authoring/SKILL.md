@@ -1,7 +1,7 @@
 ---
 name: recipe-authoring
 bundles: [core]
-description: Use this skill when writing or changing a recipe, the YAML workflow an execution runs (trigger, agent nodes, artifact or PR node, edges), or when the shape of the shipped `build` or `planbuild` recipe does not fit the work. It covers where recipes live, the YAML shape, ending on a report instead of a pull request so work that must never merge cannot open one, pinning a node's models, and starting an issue on a named recipe with `execution:{recipe}`. Also use it when you find yourself writing "do not open a PR" or "this branch never merges" into an issue, filing experiments or investigations, or needing a different terminal artifact, review step or model per step.
+description: Use when writing or changing a recipe, when `build` or `planbuild` doesn't fit, or for work that ends in a report instead of a PR (experiments, investigations).
 ---
 
 # Recipe authoring
