@@ -1,0 +1,18 @@
+[package]
+name = "cairn-web"
+version.workspace = true
+edition = "2021"
+description = "Cairn's page-to-markdown pipeline: the plain HTTP fetch, content-type gating, PDF text, main-content extraction and HTML to markdown"
+license = "BUSL-1.1"
+
+# Pure pipeline: no Tauri, no orchestrator, no configuration or credentials.
+# Which provider answers a read is cairn-core's question; this crate is what
+# the built-in fetch, the shared browser's read and a rendered fetch share.
+[dependencies]
+cairn-tls = { path = "../cairn-tls" }
+# A Rust port of Mozilla Readability: picks a page's main content before
+# conversion. Its `dom_query` re-export is the DOM the extraction edits.
+dom_smoothie = "0.20"
+htmd = "0.5"
+pdf-extract = "0.12"
+reqwest = { version = "0.12", default-features = false }

@@ -586,6 +586,27 @@ fn strip_query_keys(target: &str, keys: &[&str]) -> String {
     }
 }
 
+/// A web target's bare `?full` flag: the reader's, never the site's. It is
+/// peeled off the URL before the fetch, and only in its bare form, so a site's
+/// own `full=...` parameter still reaches the site.
+fn take_full_flag(target: &str) -> (String, bool) {
+    let flagged = split_target_query(target).is_ok_and(|split| {
+        split
+            .params
+            .iter()
+            .any(|param| param.key == "full" && param.value.is_empty())
+    });
+    if flagged {
+        (strip_query_keys(target, &["full"]), true)
+    } else {
+        (target.to_string(), false)
+    }
+}
+
+/// The affordance a web read carries: web targets are no `cairn://` resource
+/// kind, so their read flags are listed here rather than in a contract.
+const WEB_AFFORDANCE: &str = "## Web page\n\n### filters\n- `full` (no value) — the whole page; an HTML page otherwise reads as its main content (navigation, sidebars and footers dropped) under its title and URL\n- `grep=REGEX` (universal) · `offset`/`limit` — line window";
+
 /// A web/PDF segment: fetch markdown through the active web-fetch or PDF
 /// provider, then either grep the markdown (universal grep over the
 /// materialized body) or window it client-side, wrapped as a `Grep`/`Web`
@@ -605,17 +626,24 @@ async fn produce_web_segment(
     };
 
     let (clean, offset, limit) = split_line_scope(target, true);
-    // Peel grep-family params off the URL so they never reach the provider.
+    // Peel grep-family params and read flags off the URL so they never reach
+    // the provider.
     let clean = strip_query_keys(&clean, GREP_STRIP_KEYS);
+    let (clean, full) = take_full_flag(&clean);
     let web_request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: request.cwd.clone(),
         run_id: request.run_id.clone(),
         tool: "read_web".to_string(),
-        payload: serde_json::json!({ "target": clean }),
+        payload: serde_json::json!({ "target": clean, "full": full }),
         tool_use_id: request.tool_use_id.clone(),
         origin: None,
+    };
+    let affordance = cairn_common::read::Affordance {
+        kind: SegmentKind::Web,
+        block: WEB_AFFORDANCE.to_string(),
+        spec: None,
     };
     match crate::mcp::handlers::web::read_web_markdown(orch, &web_request).await {
         Ok(markdown) => {
@@ -628,7 +656,10 @@ async fn produce_web_segment(
                     };
                 let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match);
                 window.write_meta(&mut meta, false);
-                return ReadSegment::text(window.body, meta);
+                return ReadSegment {
+                    affordance: Some(affordance),
+                    ..ReadSegment::text(window.body, meta)
+                };
             }
             let window = view::window_text_lines(&markdown, offset, limit);
             let mut meta = SegmentMeta::new(target, SegmentKind::Web, NaturalUnit::Line);
@@ -636,7 +667,10 @@ async fn produce_web_segment(
             meta.shown_units = window.shown;
             meta.offset = window.offset;
             meta.limit = limit;
-            ReadSegment::text(window.body, meta)
+            ReadSegment {
+                affordance: Some(affordance),
+                ..ReadSegment::text(window.body, meta)
+            }
         }
         Err(message) => error_segment(target, message),
     }
@@ -1279,6 +1313,67 @@ mod tests {
             tempfile::tempdir().unwrap().keep(),
         )
         .build()
+    }
+
+    /// `?full` is the reader's flag and never reaches the site. Without it an
+    /// HTML page reads as its main content under its title and URL, a header
+    /// line names the cut, and the read lists the flag in its affordance;
+    /// with it, the whole page and no cut line.
+    #[tokio::test]
+    async fn web_reads_take_full_as_a_read_flag_and_default_to_main_content() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let paragraph = "Ownership is a set of rules that govern how a program manages \
+                         memory, checked by the compiler before the program runs. ";
+        let page = format!(
+            "<html><head><title>Ownership</title></head><body>\
+             <nav class=\"sidebar\"><a href=\"/pricing\">Pricing sentinel</a></nav>\
+             <article><h1>Ownership</h1><p>{}</p><p>{}</p></article></body></html>",
+            paragraph.repeat(4),
+            paragraph.repeat(4)
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = cairn_common::task::spawn(async move {
+            let mut request_lines = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let read = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                request_lines.push(request.lines().next().unwrap_or_default().to_string());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    page.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(page.as_bytes()).await.unwrap();
+            }
+            request_lines
+        });
+
+        let orch = seeded_orch().await;
+        let url = format!("http://{address}/book?ch=4");
+        let main = read_batch_text(&orch, serde_json::json!([url])).await;
+        let full = read_batch_text(&orch, serde_json::json!([format!("{url}&full")])).await;
+
+        assert_eq!(
+            server.await.unwrap(),
+            ["GET /book?ch=4 HTTP/1.1", "GET /book?ch=4 HTTP/1.1"]
+        );
+        assert!(
+            main.contains(&format!("# Ownership\n\nURL: {url}\nMain content (kept ~")),
+            "{main}"
+        );
+        assert!(
+            main.contains("% of page text); add ?full for the whole page."),
+            "{main}"
+        );
+        assert!(!full.contains("Main content (kept"), "{full}");
+        assert!(main.contains("memory, checked by the compiler"), "{main}");
+        assert!(!main.contains("Pricing sentinel"), "{main}");
+        assert!(main.contains("`full` (no value)"), "{main}");
+        assert!(full.contains("Pricing sentinel"), "{full}");
     }
 
     async fn exec(orch: &Orchestrator, sql: &'static str) {

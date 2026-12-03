@@ -36,6 +36,7 @@ members = [
   "os/cairn-uri",
   "os/cairn-uri-wasm",
   "os/cairn-vcs",
+  "os/cairn-web",
   "os/cairn-workflow",
 ]
 resolver = "2"

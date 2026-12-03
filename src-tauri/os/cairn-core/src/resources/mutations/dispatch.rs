@@ -996,6 +996,7 @@ pub(crate) async fn dispatch_resource_change_under_store(
             orch,
             &resource,
             crate::browsers::BridgeFormat::Markdown,
+            cairn_web::Mode::Full,
         )
         .await;
         format!("{summary}\n\n{page}")

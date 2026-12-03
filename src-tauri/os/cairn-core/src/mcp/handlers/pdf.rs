@@ -10,7 +10,7 @@
 //! - A **remote** `.pdf` URL routes here from [`super::web`], and the active
 //!   `pdf` slot's provider ([`crate::web_providers`]) decides how it becomes
 //!   text. **Local** (the zero-config default) downloads the bytes and
-//!   extracts them in-process; a pack's `providers/pdf.yaml` MCP binding
+//!   extracts them in-process through [`cairn_web`]; a pack's `providers/pdf.yaml` MCP binding
 //!   instead hands the URL to a tool on the pack's MCP server.
 
 use std::borrow::Cow;
@@ -44,12 +44,8 @@ pub(crate) fn file_text_bytes<'a>(path: &Path, bytes: &'a [u8]) -> Result<Cow<'a
     if !is_pdf_path(path) {
         return Ok(Cow::Borrowed(bytes));
     }
-    extract_text(bytes).map(|text| Cow::Owned(text.into_bytes()))
-}
-
-/// Extract the text of PDF bytes already in hand (a file read, an attachment).
-pub(crate) fn extract_text(bytes: &[u8]) -> Result<String, String> {
-    pdf_extract::extract_text_from_mem(bytes)
+    cairn_web::pdf_text(bytes)
+        .map(|text| Cow::Owned(text.into_bytes()))
         .map_err(|error| format!("Failed to extract text from PDF: {error}"))
 }
 
@@ -61,7 +57,7 @@ pub(crate) async fn read_pdf_url_markdown(
     url: &str,
 ) -> Result<String, String> {
     match web_providers::resolve(&orch.config_dir, Slot::Pdf) {
-        Resolved::Unconfigured => download_and_extract(url).await,
+        Resolved::Unconfigured => cairn_web::fetch_pdf_text(url).await,
         Resolved::NotInstalled { name } => Ok(format!(
             "The PDF provider `{name}` is selected but not installed. Install it from \
              {LIBRARY_LOCATION}, or select Local there."
@@ -110,27 +106,6 @@ async fn pack_pdf(
             binding.server
         )),
     }
-}
-
-/// Pure-Rust extraction of a remote PDF: download the bytes and pull out the text.
-async fn download_and_extract(url: &str) -> Result<String, String> {
-    let resp = cairn_tls::client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download `{url}`: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Download of `{url}` failed: HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read `{url}`: {e}"))?;
-    pdf_extract::extract_text_from_mem(&bytes)
-        .map_err(|e| format!("Failed to extract text from `{url}`: {e}"))
 }
 
 /// A minimal, well-formed one-page PDF whose page shows `text` in Helvetica.
@@ -195,41 +170,5 @@ mod tests {
         assert!(matches!(plain, Cow::Borrowed(b"plain")));
 
         file_text_bytes(Path::new("fake.pdf"), b"not a pdf").unwrap_err();
-    }
-
-    /// A small, well-formed PDF whose only object is `depth` nested arrays. The
-    /// xref offsets are exact so the parser reaches the object body rather than
-    /// bailing on a broken cross-reference table.
-    fn deeply_nested_array_pdf(depth: usize) -> Vec<u8> {
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let object_offset = pdf.len();
-        pdf.extend_from_slice(b"1 0 obj\n");
-        pdf.extend(std::iter::repeat_n(b'[', depth));
-        pdf.extend(std::iter::repeat_n(b']', depth));
-        pdf.extend_from_slice(b"\nendobj\n");
-        let xref_offset = pdf.len();
-        pdf.extend_from_slice(
-            format!(
-                "xref\n0 2\n0000000000 65535 f \n{object_offset:010} 00000 n \n\
-                 trailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-        pdf
-    }
-
-    /// GHSA-6fj4-rcr3-r7rr / RUSTSEC-2026-0187: lopdf <= 0.41 recursed without
-    /// bound on nested arrays, so a ~40 KB input like this one overflowed the
-    /// stack and aborted the whole process (uncatchable by `catch_unwind`).
-    /// Extraction runs in the orchestrator process, so reaching the assertion at
-    /// all — with either verdict — is the property under test.
-    #[test]
-    fn deeply_nested_pdf_returns_instead_of_overflowing_the_stack() {
-        let bytes = deeply_nested_array_pdf(20_000);
-        // A PDF with no page tree may be rejected or read as empty; either is
-        // fine, but it must not yield text.
-        if let Ok(text) = pdf_extract::extract_text_from_mem(&bytes) {
-            assert!(text.trim().is_empty(), "unexpected text: {text:?}");
-        }
     }
 }

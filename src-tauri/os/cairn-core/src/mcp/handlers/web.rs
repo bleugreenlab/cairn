@@ -23,6 +23,10 @@ use serde::Deserialize;
 struct ReadWebPayload {
     /// An `http(s)://…` URL.
     target: String,
+    /// The whole page rather than its main content: the read's bare `?full`
+    /// flag, peeled off the URL before it reaches here.
+    #[serde(default)]
+    full: bool,
 }
 
 /// Handle a `read_web` callback. Thin String entry kept for the legacy dispatch
@@ -53,7 +57,12 @@ pub(crate) async fn read_web_markdown(
     if super::pdf::is_pdf_url(target) {
         super::pdf::read_pdf_url_markdown(orch, target).await
     } else {
-        super::fetch_web::read_fetch_markdown(orch, target).await
+        let mode = if payload.full {
+            cairn_web::Mode::Full
+        } else {
+            cairn_web::Mode::Main
+        };
+        super::fetch_web::read_fetch_markdown(orch, target, mode).await
     }
 }
 

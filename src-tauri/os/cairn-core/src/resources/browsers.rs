@@ -226,12 +226,13 @@ async fn find_task_job_id(
 }
 
 /// How a browser read should be rendered. The default is live page content
-/// (markdown/text via the content-script bridge); `?screenshot` switches to a
-/// host-native image capture; `?console`/`?network` return the page's captured
-/// runtime buffers.
+/// (markdown/text via the content-script bridge), the whole page unless
+/// `?main` asks for its main content; `?screenshot` switches to a host-native
+/// image capture; `?console`/`?network` return the page's captured runtime
+/// buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrowserReadMode {
-    Content(BridgeFormat),
+    Content(BridgeFormat, cairn_web::Mode),
     Screenshot,
     Console { limit: Option<u32> },
     Network { limit: Option<u32> },
@@ -239,9 +240,15 @@ pub(crate) enum BrowserReadMode {
 }
 
 /// Parse the query parameters a browser read accepts: `?format=markdown|text`
-/// (default markdown) for live content, `?screenshot` for a native image
-/// capture, or `?console`/`?network` for the page's captured runtime buffers.
-/// The content/screenshot/console/network facets are mutually exclusive.
+/// (default markdown) for live content, optionally narrowed to the page's main
+/// content by the bare `?main` flag (markdown only: `innerText` carries no DOM
+/// to extract from), `?screenshot` for a native image capture, or
+/// `?console`/`?network` for the page's captured runtime buffers. The
+/// content/screenshot/console/network facets are mutually exclusive.
+///
+/// Content defaults to the whole page because agents read the browser to test
+/// running apps, and extraction would strip the navigation and controls under
+/// test.
 ///
 /// `?offset` and `?limit` are the universal read line-window: the read view
 /// layer consumes them centrally (`read.rs`) to window any text body and to
@@ -255,9 +262,11 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
     let mut console = false;
     let mut network = false;
     let mut interactive = false;
+    let mut main = false;
     let mut limit: Option<u32> = None;
     for param in params {
         match param.key.as_str() {
+            "main" => main = true,
             "screenshot" => screenshot = true,
             "console" => console = true,
             "network" => network = true,
@@ -286,7 +295,7 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
             }
             other => {
                 return Err(format!(
-                    "Unsupported query parameter '{other}' on browser resources; only ?format=markdown|text, ?screenshot, ?console, ?network, ?interactive, ?offset, and ?limit (a line window for content; a buffer cap for ?console/?network/?interactive) are accepted"
+                    "Unsupported query parameter '{other}' on browser resources; only ?format=markdown|text, ?main, ?screenshot, ?console, ?network, ?interactive, ?offset, and ?limit (a line window for content; a buffer cap for ?console/?network/?interactive) are accepted"
                 ))
             }
         }
@@ -307,10 +316,20 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
         Ok(BrowserReadMode::Interactive { limit })
     } else if screenshot {
         Ok(BrowserReadMode::Screenshot)
+    } else if main && format == BridgeFormat::Text {
+        Err(
+            "?main extracts from the page's markdown; drop ?format=text, or read ?format=text without ?main"
+                .to_string(),
+        )
     } else {
         // For content/screenshot `limit` is a view line-window consumed
         // centrally; the content producer ignores it here.
-        Ok(BrowserReadMode::Content(format))
+        let mode = if main {
+            cairn_web::Mode::Main
+        } else {
+            cairn_web::Mode::Full
+        };
+        Ok(BrowserReadMode::Content(format, mode))
     }
 }
 
@@ -896,11 +915,13 @@ async fn read_bridge_with_readiness(
 
 /// Render a browser resource read: the live url/title/status from the row plus,
 /// when a webview is live, an extraction of the current page content (markdown
-/// from `outerHTML` via the shared htmd converter, or raw `innerText` for text).
+/// from `outerHTML` through [`cairn_web`], whole or main content per `mode`, or
+/// raw `innerText` for text).
 pub(crate) async fn render_browser(
     orch: &Orchestrator,
     resource: &CairnResource,
     format: BridgeFormat,
+    mode: cairn_web::Mode,
 ) -> String {
     let routed_db = match resource.project_key() {
         Some(key) => orch.db.for_project(key).await,
@@ -956,8 +977,10 @@ pub(crate) async fn render_browser(
     };
     if response.ok {
         let content = response.content.unwrap_or_default();
+        // The header above already names the page's URL and title, so only
+        // the converted body is kept.
         let body = if response.format.as_deref() == Some("html") {
-            crate::mcp::handlers::fetch_web::convert_body("text/html", content)
+            cairn_web::html_to_markdown(&content, browser.url.as_deref(), mode).markdown
         } else {
             content
         };
@@ -1684,7 +1707,13 @@ mod tests {
             project: "brw".to_string(),
             slug: "main".to_string(),
         };
-        let rendered = render_browser(&orch, &resource, BridgeFormat::Markdown).await;
+        let rendered = render_browser(
+            &orch,
+            &resource,
+            BridgeFormat::Markdown,
+            cairn_web::Mode::Full,
+        )
+        .await;
         assert!(rendered.contains("URL: https://example.com"));
     }
 
@@ -1695,7 +1724,13 @@ mod tests {
             project: "brw".to_string(),
             slug: "fresh".to_string(),
         };
-        render_browser(&orch, &resource, BridgeFormat::Markdown).await;
+        render_browser(
+            &orch,
+            &resource,
+            BridgeFormat::Markdown,
+            cairn_web::Mode::Full,
+        )
+        .await;
         // Zero-ceremony: the read auto-creates a blank row instead of erroring.
         let found = find_browser_by_scope_and_slug(
             &orch.db.local,
@@ -1811,8 +1846,26 @@ mod tests {
         }];
         assert_eq!(
             parse_browser_read_mode(&offset).unwrap(),
-            BrowserReadMode::Content(BridgeFormat::Markdown)
+            BrowserReadMode::Content(BridgeFormat::Markdown, cairn_web::Mode::Full)
         );
+        // Content is the whole page unless the bare `?main` flag narrows it,
+        // which only markdown can honour.
+        let main = vec![QueryParam {
+            key: "main".to_string(),
+            value: String::new(),
+        }];
+        assert_eq!(
+            parse_browser_read_mode(&main).unwrap(),
+            BrowserReadMode::Content(BridgeFormat::Markdown, cairn_web::Mode::Main)
+        );
+        let main_text = [
+            main[0].clone(),
+            QueryParam {
+                key: "format".to_string(),
+                value: "text".to_string(),
+            },
+        ];
+        assert!(parse_browser_read_mode(&main_text).is_err());
         // A genuinely-unknown parameter is still rejected.
         let other = vec![QueryParam {
             key: "bogus".to_string(),
@@ -1843,7 +1896,7 @@ mod tests {
         }];
         assert_eq!(
             parse_browser_read_mode(&content_limit).unwrap(),
-            BrowserReadMode::Content(BridgeFormat::Markdown)
+            BrowserReadMode::Content(BridgeFormat::Markdown, cairn_web::Mode::Full)
         );
         // a non-numeric limit is still rejected on a content read.
         let bad_content_limit = vec![QueryParam {

@@ -14,7 +14,9 @@
 //! installed, no key, not authorized, needs setup, MCP server not connected)
 //! is `Ok` guidance naming the Library.
 //!
-//! PDF targets are handled by [`super::pdf`], not here.
+//! The pipeline itself (the Regular fetch, content-type gating, main-content
+//! extraction, HTML to markdown) is [`cairn_web`]; this module only chooses
+//! who answers. PDF targets are handled by [`super::pdf`], not here.
 
 use cairn_packs::provider::http::{self, HttpAdapter, Inputs, MarkdownFailure, ResponseMapping};
 use cairn_packs::provider::{Adapter, CredentialKind, Slot};
@@ -24,18 +26,21 @@ use crate::web_providers::choices::{self, Gap};
 use crate::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
 
 /// Convert an `http(s)://` target to markdown via the active fetch provider.
+/// `mode` reaches every path that converts HTML itself; a provider that
+/// returns its own markdown decides its own extraction.
 pub(crate) async fn read_fetch_markdown(
     orch: &Orchestrator,
     target: &str,
+    mode: cairn_web::Mode,
 ) -> Result<String, String> {
     match web_providers::resolve(&orch.config_dir, Slot::WebFetch) {
-        Resolved::Unconfigured => regular_fetch(target).await,
+        Resolved::Unconfigured => cairn_web::fetch_markdown(target, mode).await,
         Resolved::NotInstalled { name } => Ok(not_installed_message(&name)),
         Resolved::Invalid { name, error } => Err(format!(
             "The web-fetch provider `{name}` is installed, but its declaration does not \
              load: {error}. Update or reinstall it from {LIBRARY_LOCATION}."
         )),
-        Resolved::Provider(mut active) => pack_fetch(orch, &mut active, target).await,
+        Resolved::Provider(mut active) => pack_fetch(orch, &mut active, target, mode).await,
     }
 }
 
@@ -79,6 +84,7 @@ async fn pack_fetch(
     orch: &Orchestrator,
     active: &mut web_providers::Active,
     target: &str,
+    mode: cairn_web::Mode,
 ) -> Result<String, String> {
     let label = active.provider.provider.label.clone();
     match choices::fill_required(&orch.config_dir, active).await {
@@ -94,7 +100,7 @@ async fn pack_fetch(
     let provider = &active.provider;
     let label = label.as_str();
     match &provider.provider.adapter {
-        Adapter::Http(adapter) => http_fetch(active, adapter, target).await,
+        Adapter::Http(adapter) => http_fetch(active, adapter, target, mode).await,
         Adapter::Mcp(binding) => {
             let inputs = Inputs {
                 query: None,
@@ -116,6 +122,7 @@ async fn http_fetch(
     active: &web_providers::Active,
     adapter: &HttpAdapter,
     target: &str,
+    mode: cairn_web::Mode,
 ) -> Result<String, String> {
     let provider = &active.provider;
     let label = provider.provider.label.as_str();
@@ -159,6 +166,7 @@ async fn http_fetch(
             content_type: &content_type,
             body: &body,
         },
+        mode,
     )
 }
 
@@ -186,6 +194,7 @@ fn provider_response(
     mapping: &ResponseMapping,
     target: &str,
     response: &Response<'_>,
+    mode: cairn_web::Mode,
 ) -> Result<String, String> {
     let text = String::from_utf8_lossy(response.body);
     if !(200..300).contains(&response.status) {
@@ -211,7 +220,7 @@ fn provider_response(
     }
     match mapping {
         ResponseMapping::MarkdownBody => {
-            body_to_markdown(response.content_type, response.body, target)
+            cairn_web::body_to_markdown(response.content_type, response.body, target, mode)
         }
         ResponseMapping::MarkdownJson(mapping) => {
             http::map_markdown(mapping, &text).map_err(|failure| match failure {
@@ -230,125 +239,6 @@ fn provider_response(
         ResponseMapping::Search(_) => Err(format!(
             "The {label} web-fetch provider maps search results, not markdown"
         )),
-    }
-}
-
-/// What Regular asks for: a page first. Some sites route on `Accept` alone
-/// (crates.io serves its page for `text/html` and answers `*/*` as an API call,
-/// a bodiless 404), so the default `*/*` is not enough.
-const REGULAR_ACCEPT: &str =
-    "text/html,application/xhtml+xml,text/markdown;q=0.9,text/plain;q=0.8,*/*;q=0.5";
-
-/// The built-in plain-HTTP fetch: an async reqwest GET with content-type-aware
-/// conversion. The shared client supplies Cairn's User-Agent.
-async fn regular_fetch(target: &str) -> Result<String, String> {
-    let resp = cairn_tls::client()
-        .get(target)
-        .header(reqwest::header::ACCEPT, REGULAR_ACCEPT)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch `{target}`: {e}"))?;
-    read_markdown_response(resp, target).await
-}
-
-/// Read a reqwest response into markdown: non-2xx becomes a guidance error,
-/// and the body is decided by its content type rather than assumed textual.
-async fn read_markdown_response(resp: reqwest::Response, what: &str) -> Result<String, String> {
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read response from `{what}`: {e}"))?;
-    if !status.is_success() {
-        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        let tail = if snippet.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", snippet.trim())
-        };
-        return Err(format!(
-            "Fetch of `{what}` failed: HTTP {}{tail}",
-            status.as_u16()
-        ));
-    }
-    body_to_markdown(&content_type, &bytes, what)
-}
-
-/// Turn a fetched body into markdown, refusing anything that is not text.
-///
-/// A tool result is conversation: whatever this returns is persisted into the
-/// agent's transcript and replayed on every later turn. Decoded binary was
-/// observed corrupting a stored conversation outright — a PDF fetched here (a
-/// PDF URL whose path carries no `.pdf` suffix routes to web fetch, not to the
-/// PDF service) was passed through as bytes and broke the harness's transcript
-/// across thirteen lines, destroying a tool result. So a PDF is extracted like
-/// any other PDF, and a body that is not text at all becomes guidance instead of
-/// noise.
-fn body_to_markdown(content_type: &str, bytes: &[u8], what: &str) -> Result<String, String> {
-    let kind = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-
-    if kind == "application/pdf" || kind == "application/x-pdf" {
-        return pdf_extract::extract_text_from_mem(bytes)
-            .map_err(|e| format!("Failed to extract text from the PDF at `{what}`: {e}"));
-    }
-    if !kind.is_empty() && !is_textual_type(&kind) {
-        return Err(format!(
-            "`{what}` returned {kind} ({} bytes), which is not text. Fetch a textual representation, or download it with `run` and read the file.",
-            bytes.len()
-        ));
-    }
-    // An absent or lying content type is common, so the bytes get the final say.
-    let body = std::str::from_utf8(bytes).map_err(|_| {
-        format!(
-            "`{what}` returned {} bytes that are not valid UTF-8 text. Fetch a textual representation, or download it with `run` and read the file.",
-            bytes.len()
-        )
-    })?;
-    if body.contains('\0') {
-        return Err(format!(
-            "`{what}` returned binary content ({} bytes). Fetch a textual representation, or download it with `run` and read the file.",
-            bytes.len()
-        ));
-    }
-    Ok(convert_body(&kind, body.to_string()))
-}
-
-/// Whether a content type carries text an agent can read. Everything outside
-/// this set is refused rather than decoded.
-fn is_textual_type(kind: &str) -> bool {
-    kind.starts_with("text/")
-        || [
-            "json",
-            "xml",
-            "html",
-            "javascript",
-            "ecmascript",
-            "markdown",
-            "yaml",
-            "csv",
-            "x-www-form-urlencoded",
-        ]
-        .iter()
-        .any(|textual| kind.contains(textual))
-}
-
-/// Convert an HTML body to markdown; pass non-HTML bodies through unchanged.
-pub(crate) fn convert_body(content_type: &str, body: String) -> String {
-    if content_type.to_lowercase().contains("html") {
-        htmd::convert(&body).unwrap_or(body)
-    } else {
-        body
     }
 }
 
@@ -405,6 +295,7 @@ mod tests {
                     content_type: case["contentType"].as_str().unwrap_or("application/json"),
                     body: case["body"].as_str().unwrap().as_bytes(),
                 },
+                cairn_web::Mode::Main,
             );
             match (case.get("ok").and_then(Value::as_str), got) {
                 (Some(ok), Ok(text)) => assert_eq!(text, ok, "{pack}: {}", case["body"]),
@@ -417,26 +308,5 @@ mod tests {
                 (want, got) => panic!("{pack}: wanted {want:?}, got {got:?}"),
             }
         }
-    }
-
-    #[test]
-    fn binary_bodies_are_refused_rather_than_decoded_into_the_conversation() {
-        body_to_markdown("image/png", b"\x89PNG\r\n\x1a\n", "https://x/y").unwrap_err();
-
-        // No content type at all: the bytes decide.
-        body_to_markdown("", b"\xff\xfe\x00\x01", "https://x/y").unwrap_err();
-
-        // Decodable but NUL-bearing: still binary, still refused.
-        body_to_markdown("text/plain", b"head\0tail", "https://x/y").unwrap_err();
-    }
-
-    #[test]
-    fn textual_bodies_still_convert_and_pass_through() {
-        let html = body_to_markdown("text/html; charset=utf-8", b"<h1>Hello</h1>", "u").unwrap();
-        assert_eq!(html.trim(), "# Hello");
-        let json = body_to_markdown("application/json", b"{\"a\":1}", "u").unwrap();
-        assert_eq!(json, "{\"a\":1}");
-        let unknown = body_to_markdown("", b"plain words", "u").unwrap();
-        assert_eq!(unknown, "plain words");
     }
 }

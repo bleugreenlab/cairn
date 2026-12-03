@@ -817,6 +817,10 @@ pub(crate) const BROWSER_READ_PROJECTIONS: &[ProjectionSpec] = &[
         values: "markdown (default) | text — live page content",
     },
     ProjectionSpec {
+        key: "main",
+        values: "(no value) — only the page's main content (Readability), dropping navigation, sidebars and footers; content is the whole page by default",
+    },
+    ProjectionSpec {
         key: "screenshot",
         values: "(no value) — a PNG screenshot of the rendered page, returned as an image",
     },

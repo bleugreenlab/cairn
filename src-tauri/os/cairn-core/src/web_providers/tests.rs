@@ -915,9 +915,13 @@ async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
     assert!(!error.contains("wf-Hx20Qa"), "{error}");
 
     let orch = orchestrator(&config).await;
-    crate::mcp::handlers::fetch_web::read_fetch_markdown(&orch, "https://example.com/")
-        .await
-        .unwrap_err();
+    crate::mcp::handlers::fetch_web::read_fetch_markdown(
+        &orch,
+        "https://example.com/",
+        cairn_web::Mode::Main,
+    )
+    .await
+    .unwrap_err();
 }
 
 /// A copy of the shipped Cloudflare pack under its own id, so the keychain
