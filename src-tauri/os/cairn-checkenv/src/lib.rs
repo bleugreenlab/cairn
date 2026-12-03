@@ -499,6 +499,24 @@ pub fn expected_toolchain_identity_in(dir: &Path) -> String {
     identity
 }
 
+/// A scoped checkout expectation for planner tests, independent of the tools
+/// installed on the executor. The pin must be unique to the fixture.
+#[cfg(feature = "test-utils")]
+pub fn fixture_expected_toolchain(dir: &Path, identity: String) -> impl Drop {
+    struct Fixture(Option<String>);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            EXPECTED.lock().unwrap().retain(|(pin, _)| *pin != self.0);
+        }
+    }
+    let pin = rust_toolchain_pin(dir);
+    assert!(pin.is_some(), "a fixture must declare its own pin");
+    let mut held = EXPECTED.lock().unwrap();
+    assert!(!held.iter().any(|(key, _)| *key == pin));
+    held.push((pin.clone(), identity));
+    Fixture(pin)
+}
+
 /// The `rust-toolchain` file rustup would apply in `dir`: the nearest one in
 /// `dir` or an ancestor, named and with its contents, since either decides
 /// which compiler resolves. `None` when no ancestor holds one.

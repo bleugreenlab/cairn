@@ -393,3 +393,118 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
     assert_eq!(shipped(&transport), shipped(&own_wave.transport));
     let _ = moved_to;
 }
+
+/// A bare coordinate store has no checkout toolchain pin. It must not make a
+/// write wave accept a verdict that the node projection refuses under that pin.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses_the_parent() {
+    use crate::execution::cache::OwnedHeadVerdictKeys;
+    use crate::execution::checks_status::complete_input_projection_tests::Fixture;
+    use crate::execution::checks_status::{
+        lane_existence, LaneExistence, NodeCheckState, WaveCadence,
+    };
+
+    let Some(bin) = jj_bin() else { return };
+    let mut f = Fixture::new("migrations").await;
+    let repo = f.root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_project(&repo);
+    // A unique pin scopes the synthetic runtime expectation below, without
+    // changing PATH or depending on the executor's installed toolchains.
+    let pin = format!(
+        "[toolchain]\npath = {:?}\n",
+        f.root.path().join("fixture-toolchain")
+    );
+    let base = commit(
+        &repo,
+        &[
+            (".cairn/config.yaml", MIGRATIONS_CONFIG),
+            ("rust-toolchain.toml", &pin),
+        ],
+        "contract and checkout pin",
+    );
+    git(&repo, &["checkout", "-qb", "agent/feature"]);
+    let a = commit(
+        &repo,
+        &[(
+            &migration("NEXT_branch.sql"),
+            "-- lineage: shared\nCREATE TABLE a(id);\n",
+        )],
+        "A adds a migration",
+    );
+    let b = commit(
+        &repo,
+        &[("README.md", "unrelated\n")],
+        "B changes only documentation",
+    );
+    let jj = crate::jj::environment(&bin, f.root.path());
+    let store = coordinate(&jj, f.root.path(), &repo);
+    // A newly initialized jj workspace may materialize the checkout's pin.
+    // The resident logical store in this specimen has no checkout pin.
+    let store_pin = store.join("rust-toolchain.toml");
+    if store_pin.exists() {
+        std::fs::remove_file(store_pin).unwrap();
+    }
+    f.checks = checks_contract_at_commit(&repo, &b)
+        .unwrap()
+        .contract
+        .checks;
+    f.checks.retain(|name, _| name == "migrations");
+    let planning = |head: &str| {
+        let mut planning = wave_planning(&jj, &store, &repo, &f.db, &base, head);
+        planning.project_id = "project-a".into();
+        planning.job_id = "job-a".into();
+        planning
+    };
+    let old_tools = cairn_checkenv::expected_toolchain_identity_in(&store);
+    let pinned_tools = format!(
+        "rustc=fixture-pinned;bun=fixture-{}",
+        f.root.path().display()
+    );
+    let _expectation = cairn_checkenv::fixture_expected_toolchain(&repo, pinned_tools);
+    let at_a = plan_write_wave(planning(&a)).unwrap().unwrap();
+    let a_key = key_of(&at_a.keyed, "migrations").to_string();
+    f.tools = old_tools;
+    let coordinate = |head: &str, tree: &str| OwnedHeadVerdictKeys {
+        tree_hash: tree.into(),
+        input_hashes: HashMap::from([("migrations".into(), a_key.clone())]),
+        job_id: "job-a".into(),
+        commit_sha: head.into(),
+        expected_toolchain: String::new(),
+    };
+    let mut original = coordinate(&a, &at_a.tree_hash);
+    original.expected_toolchain = f.tools.clone();
+    // Existing evidence from the parent's old write wave, under the unpinned host.
+    f.observe(&original, true, "parent-pass");
+
+    f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+    assert_ne!(
+        f.tools, original.expected_toolchain,
+        "the fixture distinguishes checkout from store"
+    );
+    let at_b = plan_write_wave(planning(&b)).unwrap().unwrap();
+    let (plan, input) = at_b
+        .keyed
+        .iter()
+        .find(|(plan, _)| plan.name == "migrations")
+        .unwrap();
+    assert_eq!(
+        input, &a_key,
+        "the unrelated write preserves the complete input hash"
+    );
+    let mut current = coordinate(&b, &at_b.tree_hash);
+    current.expected_toolchain = f.tools.clone();
+    // The same predicate that filters write requests decides whether to execute.
+    // A genuine miss is completed here with a synthetic passing runner result.
+    if reusable_verdict_for_plan(f.db.clone(), "project-a", plan, input, &[]).is_none() {
+        f.observe(&current, true, "current-pass");
+    }
+    let snapshot = f.snapshot(Some(&current), false);
+    let lane = &snapshot.statuses[0];
+    assert_eq!(lane.state, NodeCheckState::Passed, "{lane:?}");
+    assert_eq!(
+        lane_existence(lane, WaveCadence::default()),
+        Some(LaneExistence::Complete)
+    );
+}

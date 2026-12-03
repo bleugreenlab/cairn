@@ -4373,7 +4373,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod complete_input_projection_tests {
+pub(crate) mod complete_input_projection_tests {
     use super::*;
     use crate::db::DbState;
     use crate::execution::cache::{
@@ -4391,17 +4391,17 @@ mod complete_input_projection_tests {
     const TOOLS: &str = "rustc=fixture;bun=fixture";
     const ADDED: &str = "src-tauri/turso_migrations/0292_branch.sql";
 
-    pub(super) struct Fixture {
-        pub(super) root: tempfile::TempDir,
-        pub(super) orch: Orchestrator,
-        pub(super) db: Arc<LocalDb>,
-        pub(super) checks: HashMap<String, CheckCommand>,
-        pub(super) tools: String,
-        pub(super) name: String,
+    pub(crate) struct Fixture {
+        pub(crate) root: tempfile::TempDir,
+        pub(crate) orch: Orchestrator,
+        pub(crate) db: Arc<LocalDb>,
+        pub(crate) checks: HashMap<String, CheckCommand>,
+        pub(crate) tools: String,
+        pub(crate) name: String,
     }
 
     impl Fixture {
-        pub(super) async fn new(name: &str) -> Self {
+        pub(crate) async fn new(name: &str) -> Self {
             let root = tempfile::tempdir().unwrap();
             let db = Arc::new(
                 LocalDb::open_migrated_for_test(root.path().join("checks.db"))
@@ -4472,7 +4472,7 @@ mod complete_input_projection_tests {
             )
         }
 
-        pub(super) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
+        pub(crate) fn observe(&self, head: &OwnedHeadVerdictKeys, passed: bool, id: &str) {
             let input = &head.input_hashes[&self.name];
             record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
                 manual_handle: None,
@@ -4532,7 +4532,11 @@ mod complete_input_projection_tests {
             }).unwrap();
         }
 
-        fn snapshot(&self, head: Option<&OwnedHeadVerdictKeys>, running: bool) -> ChecksSnapshot {
+        pub(crate) fn snapshot(
+            &self,
+            head: Option<&OwnedHeadVerdictKeys>,
+            running: bool,
+        ) -> ChecksSnapshot {
             let rows = current_verdict_rows(
                 self.db.clone(),
                 "project-a",
@@ -4564,7 +4568,7 @@ mod complete_input_projection_tests {
             }
         }
 
-        pub(super) fn gate(&self, head: &OwnedHeadVerdictKeys) -> GateOutcome {
+        pub(crate) fn gate(&self, head: &OwnedHeadVerdictKeys) -> GateOutcome {
             check_verdict_evidence(
                 self.db.clone(),
                 &CheckVerdictCoordinate {

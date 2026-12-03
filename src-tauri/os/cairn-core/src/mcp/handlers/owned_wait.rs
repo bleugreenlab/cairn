@@ -770,15 +770,18 @@ async fn checks(
             // is gone, so no wave can arm for them, and the restart-protection
             // dwell guards a window that can no longer open.
             Settlement::Settled { .. } if snapshot.retired.is_some() => {
-                return Ok(settled_result(uri, suite, &snapshot, now - created))
+                return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
+                    .await
             }
             Settlement::Settled { verdictless } if verdictless.is_empty() => {
-                return Ok(settled_result(uri, suite, &snapshot, now - created))
+                return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
+                    .await
             }
             Settlement::Settled { .. } => {
                 let since = *verdictless_since.get_or_insert(now);
                 if now - since >= VERDICTLESS_DWELL_MS {
-                    return Ok(settled_result(uri, suite, &snapshot, now - created));
+                    return settled_node_result(orch, job_id, uri, suite, &snapshot, now - created)
+                        .await;
                 }
             }
             Settlement::Moving(_) => verdictless_since = None,
@@ -871,6 +874,79 @@ async fn check_requests(
     }
 }
 
+/// Request absence is durable, head-scoped evidence, not an inference from a
+/// review wave's in-memory request ids (which do not include write requests).
+async fn unrequested_checks(
+    db: &LocalDb,
+    job_id: &str,
+    head: &str,
+    suites: &[String],
+) -> Result<Vec<String>, String> {
+    let requested = db
+        .query_all(
+            "SELECT DISTINCT suite FROM check_requests
+          WHERE commit_sha=?1 AND (subject_job_id=?2 OR requester_job_id=?2)",
+            (head.to_string(), job_id.to_string()),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(suites
+        .iter()
+        .filter(|suite| !requested.contains(suite))
+        .cloned()
+        .collect())
+}
+
+async fn settled_node_result(
+    orch: &Orchestrator,
+    job_id: &str,
+    uri: &str,
+    suite: Option<&str>,
+    snapshot: &ChecksSnapshot,
+    elapsed_ms: i64,
+) -> Result<String, String> {
+    let answer = settled_result(uri, suite, snapshot, elapsed_ms);
+    let Settlement::Settled { verdictless } = &snapshot.settlement else {
+        return Ok(answer);
+    };
+    if verdictless.is_empty() || snapshot.retired.is_some() {
+        return Ok(answer);
+    }
+    // If the coordinate or history is unreadable, keep the neutral account.
+    let missing = async {
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+            .await
+            .ok()?;
+        let coords = crate::execution::checks_turn_end::resolve_job_coords(&db, job_id)
+            .await
+            .ok()??;
+        let store = crate::jj::project_store_dir(
+            &orch.config_dir,
+            std::path::Path::new(&coords.repository_path),
+        );
+        let head = cairn_vcs::resolve_coordinate(&store, &coords.branch)
+            .await
+            .ok()?;
+        let missing = unrequested_checks(&db, job_id, &head, verdictless)
+            .await
+            .ok()?;
+        Some((head, missing))
+    }
+    .await;
+    let Some((head, missing)) = missing.filter(|(_, suites)| !suites.is_empty()) else {
+        return Ok(answer);
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+    value["note"] = serde_json::json!(format!(
+        "Never requested at this head ({head}): {}. {}",
+        missing.join(", "),
+        value["note"].as_str().unwrap_or_default()
+    ));
+    Ok(value.to_string())
+}
+
 /// The settled answer, shaped so an orchestrator can branch on one field and
 /// still read what happened without a follow-up call.
 fn settled_result(
@@ -907,9 +983,9 @@ fn settled_result(
         );
         value["terminalReason"] = serde_json::json!(reason);
         value["note"] = serde_json::json!(format!(
-            "These lanes stopped without producing a verdict for this tree. \
-             Terminal reason: {reason}. Nothing is going to run them; read {uri} \
-             for the node's own account."
+            "No verdict for this tree: {}. Terminal reason: {reason}. \
+             Read {uri} for the node's own account.",
+            verdictless.join(", ")
         ));
     }
     value.to_string()
@@ -1402,6 +1478,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unrequested_lanes_are_scoped_to_durable_head_history_not_review_ids() {
+        let orch = test_orchestrator().await;
+        let db = &orch.db.local;
+        db.execute(
+            "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,
+                requester_job_id,priority,state,commit_sha,accepted_at_ms,state_since_ms,updated_ms,cadence)
+             VALUES('write-attempt','p','migrations','job-1','write','wave','job-1',
+                'write_check','failed','head-b',1,1,1,'write')",
+            (),
+        ).await.unwrap();
+        let suites = vec!["migrations".to_string(), "lockfile".to_string()];
+        // The write attempt has no observation and no in-memory review id.
+        assert_eq!(
+            unrequested_checks(db, "job-1", "head-b", &suites)
+                .await
+                .unwrap(),
+            ["lockfile"]
+        );
+        assert_eq!(
+            unrequested_checks(db, "job-1", "head-c", &suites)
+                .await
+                .unwrap(),
+            suites
+        );
+    }
+
     /// The resume is the whole agent-visible surface of a settled wait, so it
     /// has to carry the branchable answer AND enough of the lanes that reading
     /// the resource is a choice rather than a second required call.
@@ -1462,6 +1565,12 @@ mod tests {
         assert_eq!(value["verdict"], "incomplete");
         assert_eq!(value["elapsedMs"], 1234);
         assert_eq!(value["verdictless"][0], "rust-lint");
+        let note = value["note"].as_str().unwrap();
+        assert!(
+            note.contains("No verdict for this tree: rust-lint."),
+            "{note}"
+        );
+        assert!(!note.contains("stopped"), "{note}");
         assert_eq!(value["terminalReason"], "issue merged before submission");
         let lanes = value["lanes"].as_array().unwrap();
         assert_eq!(lanes.len(), 2);

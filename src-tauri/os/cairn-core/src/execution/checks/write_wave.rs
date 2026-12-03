@@ -313,7 +313,9 @@ pub(super) fn plan_write_wave(
     };
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let inputs = ResolvedInputs::resolve(&checks, &extra_inputs, &snapshot);
-    let plans = applicable_write_checks(&checks, &inputs, &changed, &repository);
+    // VCS reads use the bare coordinate store; planning needs the checkout,
+    // where rustup sees the same pin the projection and review cadence probe.
+    let plans = applicable_write_checks(&checks, &inputs, &changed, &object_repository);
     if plans.is_empty() {
         return None;
     }
@@ -380,8 +382,14 @@ pub(super) fn plan_write_wave(
                     &changed,
                     &blobs,
                 );
-                replan_one_check(&plan.name, check, &inputs, &selected_changed, &repository)
-                    .unwrap_or(plan)
+                replan_one_check(
+                    &plan.name,
+                    check,
+                    &inputs,
+                    &selected_changed,
+                    &object_repository,
+                )
+                .unwrap_or(plan)
             } else {
                 plan
             };
@@ -2635,7 +2643,7 @@ pub(super) fn replan_onto_fix(planning: FixReplanning) -> Result<Replan, String>
         // The fix changed this check's inputs and nothing proves it saw them.
         // Re-plan against the fixed commit so a `{changedFiles}` selector
         // covers the fixed paths too, then run it once.
-        let replanned = replan_one_check(&plan.name, check, &inputs, &changed, &repository)
+        let replanned = replan_one_check(&plan.name, check, &inputs, &changed, &object_repository)
             .unwrap_or_else(|| plan.clone());
         invalidated.push(index);
         rekeyed.push((replanned, key_after));
