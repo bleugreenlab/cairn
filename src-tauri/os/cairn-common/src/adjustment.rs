@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use serde_json::{Map, Value};
+
 /// One change Cairn made to a request before carrying it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adjustment {
@@ -116,6 +118,113 @@ pub fn fold(key: &str) -> String {
     key.chars()
         .filter(|c| *c != '_' && *c != '-')
         .flat_map(char::to_lowercase)
+        .collect()
+}
+
+const QUOTED_KEY: &str = "a key that is wholly one JSON string means the text it quotes";
+
+/// The key `key` means when its whole text is one JSON string literal:
+/// `"index.js"`, quotes included, means `index.js`. Gemini's function calls
+/// deliver a key that is not a bare identifier this way. `None` for any other
+/// key, and for one that quotes nothing.
+pub fn unquoted_key(key: &str) -> Option<String> {
+    if key.len() < 2 || !key.starts_with('"') || !key.ends_with('"') {
+        return None;
+    }
+    serde_json::from_str::<String>(key)
+        .ok()
+        .filter(|meant| !meant.is_empty())
+}
+
+/// Replace every quoted key under `value` with the key it means, at any
+/// depth, and return one adjustment per key replaced. `location` names
+/// `value` in the request (`changes[0]`). A quoted key whose meaning its
+/// object already spells another way is left as written:
+/// [`quoted_key_collisions`] names it so the caller refuses.
+pub fn unquote_keys(value: &mut Value, location: &str) -> Vec<Adjustment> {
+    let mut adjustments = Vec::new();
+    unquote_into(value, location, &mut adjustments);
+    adjustments
+}
+
+fn unquote_into(value: &mut Value, location: &str, adjustments: &mut Vec<Adjustment>) {
+    match value {
+        Value::Object(map) => {
+            if map.keys().any(|key| unquoted_key(key).is_some()) {
+                let colliding = collisions_in(map);
+                // Rebuilt rather than renamed in place so the keys keep their
+                // order whether or not the map preserves insertion order.
+                for (key, child) in std::mem::take(map) {
+                    let key = match unquoted_key(&key) {
+                        Some(meant) if !colliding.iter().any(|(quoted, _)| *quoted == key) => {
+                            adjustments.push(Adjustment::new(
+                                location,
+                                format!("`{key}`"),
+                                format!("`{meant}`"),
+                                QUOTED_KEY,
+                            ));
+                            meant
+                        }
+                        _ => key,
+                    };
+                    map.insert(key, child);
+                }
+            }
+            for (key, child) in map.iter_mut() {
+                unquote_into(child, &format!("{location}.{key}"), adjustments);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                unquote_into(item, &format!("{location}[{index}]"), adjustments);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every quoted key under `value` that names a key its object already holds
+/// under another spelling, each as a refusal naming both spellings: such a
+/// key could mean either entry.
+pub fn quoted_key_collisions(value: &Value, location: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    collisions_into(value, location, &mut found);
+    found
+}
+
+fn collisions_into(value: &Value, location: &str, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (quoted, meant) in collisions_in(map) {
+                found.push(format!(
+                    "`{location}` names one key two ways, `{meant}` and `{quoted}`; a key that is wholly one JSON string means the text it quotes, so keep one spelling"
+                ));
+            }
+            for (key, child) in map {
+                collisions_into(child, &format!("{location}.{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collisions_into(item, &format!("{location}[{index}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The quoted keys of `map` whose meaning another key of `map` also spells,
+/// each with that meaning.
+fn collisions_in(map: &Map<String, Value>) -> Vec<(String, String)> {
+    map.keys()
+        .filter_map(|key| {
+            let meant = unquoted_key(key)?;
+            let taken = map.contains_key(&meant)
+                || map.keys().any(|other| {
+                    other != key && unquoted_key(other).as_deref() == Some(meant.as_str())
+                });
+            taken.then(|| (key.clone(), meant))
+        })
         .collect()
 }
 

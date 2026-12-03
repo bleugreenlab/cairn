@@ -130,6 +130,13 @@ pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), Stri
                 &mut adjustments,
                 &mut findings,
             );
+            // An MCP tool's named arguments are the one free-form map a run
+            // carries, so a quoted key there means the key it quotes.
+            if let Some(args) = payload.get_mut("args_json") {
+                let location = format!("{prefix}payload.args_json");
+                findings.extend(crate::adjustment::quoted_key_collisions(args, &location));
+                adjustments.extend(crate::adjustment::unquote_keys(args, &location));
+            }
         }
     }
 

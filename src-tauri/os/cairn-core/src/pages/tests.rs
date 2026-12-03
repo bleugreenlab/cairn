@@ -171,7 +171,10 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
              "payload": {"line": "word ".repeat(60), "ref": "cairn://p/prj/7"}},
             {"target": "cairn://p/prj/roadmap/db/headlines", "mode": "append",
              "payload": {"line": format!("{}Padded headline", "\n".repeat(300)),
-                         "ref": "cairn://p/prj/7"}}
+                         "ref": "cairn://p/prj/7"}},
+            // A dotted key as a Gemini function call delivers it, quotes and all.
+            {"target": "cairn://p/prj/roadmap/pages/board", "mode": "create",
+             "payload": page(json!({"\"index.js\"": "export default () => null;"}))}
         ]}),
         ..request()
     };
@@ -184,7 +187,20 @@ async fn a_thread_writes_its_record_in_the_words_agents_reach_for() {
         .iter()
         .map(|applied| applied["summary"].as_str().unwrap())
         .collect();
-    assert_eq!(summaries.len(), 4, "{report}");
+    assert_eq!(summaries.len(), 5, "{report}");
+    assert!(
+        summaries[4]
+            .contains("Adjusted: `changes[4].payload.files` `\"index.js\"` \u{2192} `index.js`"),
+        "{}",
+        summaries[4]
+    );
+    let board: Value =
+        serde_json::from_str(&read(&orch, "cairn://p/prj/roadmap/pages/board?format=json").await)
+            .unwrap();
+    assert_eq!(
+        board["files"],
+        json!({"index.js": "export default () => null;"})
+    );
 
     let rows = |table: &'static str| {
         let orch = &orch;

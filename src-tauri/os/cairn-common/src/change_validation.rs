@@ -132,6 +132,10 @@ fn is_journal_collection(target: &str) -> bool {
 /// - A write with file targets and no `commit_msg` gets one derived from its
 ///   targets ([`derived_commit_message`]), keyed to its first file item. A
 ///   preview-shaped call writes nothing and gets none.
+/// - A key anywhere in an item whose whole text is one JSON string literal
+///   (`"\"index.js\""`) becomes the key it quotes
+///   ([`crate::adjustment::unquote_keys`]), unless its object also spells that
+///   key plainly, which validation refuses.
 pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
     let mut adjustments = Vec::new();
     let Some(obj) = payload.as_object_mut() else {
@@ -141,6 +145,11 @@ pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
         return adjustments;
     };
     for (index, item) in items.iter_mut().enumerate() {
+        adjustments.extend(
+            crate::adjustment::unquote_keys(item, &format!("changes[{index}]"))
+                .into_iter()
+                .map(|adjustment| (index, adjustment)),
+        );
         let Some(item) = item.as_object_mut() else {
             continue;
         };
@@ -464,6 +473,15 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
             }
         };
 
+        for message in crate::adjustment::quoted_key_collisions(item, &format!("changes[{index}]"))
+        {
+            errors.push(ChangeValidationError {
+                index: Some(index),
+                field: "key",
+                message,
+            });
+        }
+
         // --- mode ---
         let mode = match item_obj.get("mode") {
             None | Some(Value::Null) => {
@@ -733,6 +751,36 @@ mod tests {
             errors.iter().map(|e| e.index).collect::<Vec<_>>(),
             [Some(3), Some(4)],
             "an unknown mode and a kind that contradicts its payload still refuse: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_quoted_key_is_unquoted_unless_its_object_also_spells_it_plainly() {
+        let mut call = json!({"changes": [
+            {"target": "cairn:~/pages/board", "mode": "create",
+             "payload": {"title": "t", "files": {"\"index.js\"": "a", "lib.js": "b"}}},
+            {"target": "cairn:~/pages/other", "mode": "create",
+             "payload": {"title": "t", "files": {"index.js": "a", "\"index.js\"": "b"}}}
+        ]});
+        let adjusted = normalize_change_value(&mut call);
+        assert_eq!(
+            call["changes"][0]["payload"]["files"],
+            json!({"index.js": "a", "lib.js": "b"})
+        );
+        assert_eq!(adjusted.len(), 1, "{adjusted:?}");
+        assert_eq!(adjusted[0].0, 0);
+        assert_eq!(
+            adjusted[0].1.to_string(),
+            "Adjusted: `changes[0].payload.files` `\"index.js\"` \u{2192} `index.js` (a key that is wholly one JSON string means the text it quotes)."
+        );
+
+        let errors = validate_change_value(&call);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].index, Some(1));
+        assert!(
+            errors[0].message.contains("`index.js` and `\"index.js\"`"),
+            "names both spellings: {}",
+            errors[0].message
         );
     }
 
