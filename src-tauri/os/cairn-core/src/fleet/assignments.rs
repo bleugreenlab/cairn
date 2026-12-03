@@ -91,6 +91,8 @@ pub(super) struct Placing {
     /// The rows of entries the deadline task is about to expire, worked out
     /// while they were still waiting, handed over with the expiry.
     expiring: HashMap<String, Vec<PlacementRejection>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    candidate_capture: Option<Arc<Mutex<Vec<String>>>>,
     /// Test-only: run once inside `figure`, after it has read the connection
     /// table and before it works anything out, so a test can attach a
     /// machine in exactly that window.
@@ -1699,7 +1701,7 @@ impl Fleet {
         let chosen_name = executor_public_name(machine);
         // Every machine passed over, as the account tells it now: a machine
         // whose room also fit was passed over for the one preferred.
-        let mut rejected: Vec<PlacementRejection> = account_rows(
+        let rows = account_rows(
             &connections,
             &unattached,
             &placing,
@@ -1708,18 +1710,28 @@ impl Fleet {
             None,
             now,
         )
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row.executor_id != assignment.executor_id)
-        .filter_map(|row| match row.candidate.status {
-            CheckCandidateStatus::Fits { .. } => {
-                Some(row.rejection(PlacementRejectionReason::OutrankedBy {
-                    executor_name: chosen_name.clone(),
-                }))
-            }
-            _ => row.recorded(now),
-        })
-        .collect();
+        .unwrap_or_default();
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(capture) = &placing.candidate_capture {
+            capture.lock().unwrap().push(format!(
+                "{} / {} -> {chosen_name}: {:#?}",
+                request.request_id,
+                request.attempt_id,
+                rows.iter().map(|row| &row.candidate).collect::<Vec<_>>()
+            ));
+        }
+        let mut rejected: Vec<PlacementRejection> = rows
+            .into_iter()
+            .filter(|row| row.executor_id != assignment.executor_id)
+            .filter_map(|row| match row.candidate.status {
+                CheckCandidateStatus::Fits { .. } => {
+                    Some(row.rejection(PlacementRejectionReason::OutrankedBy {
+                        executor_name: chosen_name.clone(),
+                    }))
+                }
+                _ => row.recorded(now),
+            })
+            .collect();
         let restart = pending.restart.clone();
         let resolved = pending.resolved.get(&assignment.executor_id).cloned();
         let headroom = assignment.authorized.then_some(HeadroomAuthorization {
@@ -2409,6 +2421,17 @@ fn entry_holds(
             (entry_id.to_string(), executor_id, generation, closures)
         })
         .collect()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Fleet {
+    /// Capture candidate statuses at selection time, including room holds that
+    /// have no rejection variant in the persisted placement-decision vocabulary.
+    pub fn capture_placement_candidates_for_test(&self) -> Arc<Mutex<Vec<String>>> {
+        let capture = Arc::new(Mutex::new(Vec::new()));
+        self.lock_placing().candidate_capture = Some(capture.clone());
+        capture
+    }
 }
 
 #[cfg(test)]

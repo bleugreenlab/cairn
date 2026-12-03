@@ -660,8 +660,15 @@ async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() 
     )
     .await;
 
+    // Capture the home acquisition too: the batch's eventual pin can hide
+    // the room hold that originally sent its home elsewhere.
+    let candidates = node.orch().fleet.capture_placement_candidates_for_test();
     let guessed = node.shell("r-1", None, "echo \"tmp=$TMPDIR\"").await;
-    assert!(guessed.starts_with("Ran on **local**"), "{guessed}");
+    assert!(
+        guessed.starts_with("Ran on **local**"),
+        "placement candidates: {:#?}\n\n{guessed}",
+        candidates.lock().unwrap()
+    );
     assert_eq!(
         node.home_acquisition_of("job-1").selector,
         None,

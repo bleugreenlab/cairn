@@ -7276,6 +7276,12 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8098 does not move the number. An opt-in runner test capture retains
+/// placement candidate statuses before they are narrowed to persisted rejection
+/// variants. It is compiled only for tests and test-utils, changes no placement
+/// or admission outcome, and adds no frame or serialized field. A runner talking
+/// to an older executor gets nothing wrong.
+///
 /// cairn/8102 does not move the number. An executor answers a residency
 /// operation with the cell projected as its snapshots already project it: no
 /// resident launch spec, no recorded descendants, each command attempt naming
