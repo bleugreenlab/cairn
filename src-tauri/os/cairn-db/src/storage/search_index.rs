@@ -392,12 +392,15 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// The metadata file's database, opened and migrated on first use.
+    /// The metadata file's database, opened and migrated on first use. A log
+    /// past the fold threshold, left by a process that never folded it, folds
+    /// here, so its rows stop being held in memory from the first use.
     pub async fn metadata_db(&self) -> DbResult<Arc<LocalDb>> {
         self.metadata
             .get_or_try_init(|| async {
                 let db = LocalDb::open_lineage(&self.metadata_path, SEARCH_MIGRATIONS).await?;
                 MigrationRunner::new(SEARCH_MIGRATIONS).run(&db).await?;
+                documents::fold_if_past_threshold(&db).await;
                 Ok::<_, DbError>(Arc::new(db))
             })
             .await
@@ -756,6 +759,7 @@ impl SearchIndex {
         }
         documents::apply_changes(&metadata, changes).await?;
         mark_applied(db, &applied_ids).await?;
+        documents::fold_if_past_threshold(&metadata).await;
         Ok(applied_ids.len())
     }
 
@@ -2485,6 +2489,20 @@ mod tests {
             fixture.db.mark_history_evicted();
             fixture.index.rebuild(&fixture.db).await.unwrap();
             assert_eq!(found(&fixture.index), before);
+            // A rebuild leaves its metadata rows folded into the main file,
+            // not in a log every later open replays into memory.
+            let metadata = fixture.index.metadata_db().await.unwrap();
+            assert_eq!(metadata.logical_log_bytes(), 0);
+            assert_eq!(
+                documents::rows_by_key(
+                    &metadata,
+                    &[source_key(&SearchContentType::Event, &fixture.events.plain)]
+                )
+                .await
+                .unwrap()
+                .len(),
+                1
+            );
 
             archive_for_test(&fixture.db).await;
             assert_eq!(hot_events(&fixture.db).await, 0);

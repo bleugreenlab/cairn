@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use cairn_db::turso::params;
 
-use crate::archival::{fold_if_due, FoldTally};
 use crate::execution::check_parsers::without_plain_passes;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt, FOLD_AT_LOG_BYTES};
+use crate::storage::{
+    fold_if_due, DbError, DbResult, FoldTally, LocalDb, RowExt, FOLD_AT_LOG_BYTES,
+};
 
 /// How much of the walk one call does.
 #[derive(Debug, Clone, Copy)]

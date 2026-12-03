@@ -7,6 +7,7 @@ mod error;
 mod fact_log;
 mod failed_dependencies;
 mod feed;
+mod fold;
 mod local_db;
 mod migration;
 mod migrations;
@@ -63,6 +64,7 @@ pub use fact_log::{
 };
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
 pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
+pub use fold::{fold_if_due, FoldTally};
 pub use local_db::{
     db_set_paths, db_set_size, move_db_set, AdHocRead, Caller, CheckpointReport, DbCall,
     DrainBudget, DrainReport, HolderActivity, HolderKind, LocalDb, MaintenanceRead, OverdueHolder,

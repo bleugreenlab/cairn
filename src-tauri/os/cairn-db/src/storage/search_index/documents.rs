@@ -25,7 +25,7 @@ use turso::Value;
 
 use super::{source_key, SearchDocument};
 use crate::models::SearchContentType;
-use crate::storage::{DbResult, LocalDb, Migration, RowExt};
+use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, Migration, RowExt};
 
 /// The metadata shape the file's rows were written for. Bump it whenever the
 /// index schema or the metadata a document records changes: a file stamped
@@ -46,6 +46,32 @@ pub const SEARCH_MIGRATIONS: &[Migration] = &[Migration::new(
 /// transaction's row versions in memory, so a rebuild never writes millions
 /// of rows in one.
 const REBUILD_CHUNK: usize = 10_000;
+
+/// Logical-log size at which the metadata file folds.
+///
+/// The engine replays every unfolded log record into memory when the file is
+/// opened and keeps those rows resident until a fold, so the log's size is
+/// paid in memory for the life of the process and in replay time at every
+/// boot. Measured on a copy of a production file (656k rows, nothing yet
+/// folded, a 314 MiB log): opening it took 8.7 to 9.1 s and held 1.69 GB, or
+/// about 5 bytes of memory per byte of log; the fold took 11.8 s; afterwards
+/// the same rows opened in 50 ms at 57 MB (cairn/8094). At 8 MiB the log
+/// holds about 45 MB and folds in about a third of a second. The main
+/// database's [`crate::storage::FOLD_AT_LOG_BYTES`] is sized for its writers'
+/// rate and would hold about 350 MB here; this file's writes are a trickle
+/// once its rebuild is done, so a small threshold folds rarely.
+pub(super) const FOLD_AT_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Fold the metadata file's log if it is past [`FOLD_AT_LOG_BYTES`].
+pub(super) async fn fold_if_past_threshold(db: &LocalDb) {
+    fold_if_due(
+        db,
+        FOLD_AT_LOG_BYTES,
+        &mut FoldTally::default(),
+        "search metadata",
+    )
+    .await;
+}
 
 /// Ids per `IN (...)` lookup against the main database.
 const LOOKUP_CHUNK: usize = 500;
@@ -219,6 +245,10 @@ async fn set_schema_version(db: &LocalDb, version: &str) -> DbResult<()> {
 /// Replace every row with `rows`, in bounded transactions. The file reads
 /// `rebuilding` until the last row is in, so a crash part-way leaves a
 /// version [`super::SearchIndex::prepare`] rebuilds from.
+///
+/// The log folds between transactions at [`FOLD_AT_LOG_BYTES`], and once more
+/// at the end whatever its size, so a rebuild leaves its rows in the main file
+/// rather than in a log every later open replays.
 pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> DbResult<()> {
     set_schema_version(db, REBUILDING).await?;
     loop {
@@ -233,6 +263,7 @@ pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> 
         if deleted == 0 {
             break;
         }
+        fold_if_past_threshold(db).await;
     }
     let mut rows = rows.into_iter().peekable();
     while rows.peek().is_some() {
@@ -247,8 +278,12 @@ pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> 
             })
         })
         .await?;
+        fold_if_past_threshold(db).await;
     }
-    set_schema_version(db, SEARCH_SCHEMA_VERSION).await
+    set_schema_version(db, SEARCH_SCHEMA_VERSION).await?;
+    // A threshold of zero: fold now, unless an earlier fold is still running.
+    fold_if_due(db, 0, &mut FoldTally::default(), "search metadata").await;
+    Ok(())
 }
 
 /// The rows for `keys`, at most [`LOOKUP_CHUNK`] * 2 per statement.

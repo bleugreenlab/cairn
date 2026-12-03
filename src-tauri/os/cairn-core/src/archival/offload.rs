@@ -43,11 +43,13 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use super::pacing::{acquire_gate, fold_if_due, FoldTally};
+use super::pacing::acquire_gate;
 use super::progress::{self, Progress};
 use crate::orchestrator::object_plane::{validate_pack_bytes, ValidatedObjectPack};
 use crate::storage::content_store::{content_hash, ContentStore};
-use crate::storage::{decompress, LocalDb, RowExt, CODEC_ZSTD_V1, FOLD_AT_LOG_BYTES};
+use crate::storage::{
+    decompress, fold_if_due, FoldTally, LocalDb, RowExt, CODEC_ZSTD_V1, FOLD_AT_LOG_BYTES,
+};
 
 /// How long after boot the first pass waits, so a backlog's first pass never
 /// lands in the boot convoy.

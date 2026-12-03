@@ -19,9 +19,8 @@
 
 use std::time::Duration;
 
-use crate::archival::{fold_if_due, FoldTally};
 use crate::storage::skill_prompts::{complete_sharing, share_page, sharing_state};
-use crate::storage::{DbResult, LocalDb, FOLD_AT_LOG_BYTES};
+use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, FOLD_AT_LOG_BYTES};
 
 /// Rest after each page in production.
 pub(crate) const PAGE_PAUSE: Duration = Duration::from_millis(50);

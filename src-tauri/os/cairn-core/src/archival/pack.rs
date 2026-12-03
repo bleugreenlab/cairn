@@ -49,9 +49,10 @@ use std::time::{Duration, Instant};
 
 use cairn_db::turso::params;
 
-use super::pacing::{acquire_gate, fold_if_due, FoldTally};
+use super::pacing::acquire_gate;
 use super::progress::{self, Progress};
 use crate::storage::history_pack::thread_range::{self, RangeCandidate};
+use crate::storage::{fold_if_due, FoldTally};
 #[path = "pack_threads.rs"]
 mod threads;
 use crate::storage::content_store::ContentStore;
