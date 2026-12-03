@@ -13,6 +13,7 @@ use cairn_uri::{build_project_recipe_uri, build_recipe_uri};
 
 use crate::config::recipes::{self as config_recipes, FileRecipe};
 use crate::config::slugify;
+use crate::mcp::text_replacement::TextReplacement;
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::RecipeFile;
 use crate::orchestrator::Orchestrator;
@@ -164,13 +165,12 @@ pub(super) async fn apply_recipe_patch(
             .join(format!("{}.yaml", existing.recipe.id))
     };
 
-    let has_text_replacement =
-        payload.get("old_string").is_some() || payload.get("new_string").is_some();
+    let text_replacement = TextReplacement::from_payload(payload)?;
     let has_content = super::payload_str(payload, "content", &[])
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false);
 
-    if has_text_replacement {
+    if let Some(edit) = text_replacement {
         if has_content {
             return Err(
                 "payload.content cannot be combined with old_string/new_string; \
@@ -178,7 +178,9 @@ pub(super) async fn apply_recipe_patch(
                     .to_string(),
             );
         }
-        let updated = apply_recipe_text_replacement(payload, &existing)?;
+        let source = std::fs::read_to_string(&existing.file_path)
+            .map_err(|e| format!("Failed to read recipe source: {e}"))?;
+        let updated = recipe_text_replacement(&source, edit)?;
         if let Some(dir) = write_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create directory: {e}"))?;
         }
@@ -218,45 +220,10 @@ pub(super) async fn apply_recipe_patch(
     ))
 }
 
-/// Apply a targeted text replacement to a recipe's on-disk YAML source and
-/// return the validated result. Reads the existing source verbatim, reuses the
-/// artifact text-replacement primitive (wildcard + literal matching, multi-match
-/// guard), then re-validates the whole document through `parse_and_validate`.
-fn apply_recipe_text_replacement(
-    payload: &serde_json::Value,
-    existing: &FileRecipe,
-) -> Result<String, String> {
-    let old = payload
-        .get("old_string")
-        .and_then(|value| value.as_str())
-        .ok_or("payload.old_string is required for a targeted recipe edit")?;
-    let new = payload
-        .get("new_string")
-        .and_then(|value| value.as_str())
-        .ok_or("payload.new_string is required for a targeted recipe edit")?;
-    let replace_all = payload
-        .get("replace_all")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
-
-    let source = std::fs::read_to_string(&existing.file_path)
-        .map_err(|e| format!("Failed to read recipe source: {e}"))?;
-    recipe_text_replacement(&source, old, new, replace_all)
-}
-
-/// Pure text-replacement + revalidation core, factored out for unit testing.
-fn recipe_text_replacement(
-    source: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> Result<String, String> {
-    let updated = crate::mcp::handlers::comments_artifacts::replace_artifact_text(
-        source,
-        old,
-        new,
-        replace_all,
-    )?;
+/// Apply a targeted text replacement to a recipe's YAML source and re-validate
+/// the whole document, so an edit that yields an invalid recipe is refused.
+fn recipe_text_replacement(source: &str, edit: TextReplacement<'_>) -> Result<String, String> {
+    let updated = edit.apply(source)?;
     // Re-validate through the same loader/validator the full-content path uses.
     parse_and_validate(&updated)?;
     Ok(updated)
@@ -299,15 +266,19 @@ mod tests {
 
     const VALID_SOURCE: &str = "cairnVersion: 1\nname: Build Flow\ndescription: A flow\ntrigger: issue\ncontext: issue\n\nnodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n\nedges: []\n";
 
+    fn edit<'a>(old: &'a str, new: &'a str) -> TextReplacement<'a> {
+        TextReplacement {
+            old,
+            new,
+            replace_all: false,
+        }
+    }
+
     #[test]
     fn text_replacement_edits_one_field_and_round_trips() {
-        let updated = recipe_text_replacement(
-            VALID_SOURCE,
-            "name: Build Flow",
-            "name: Renamed Flow",
-            false,
-        )
-        .expect("valid edit should succeed");
+        let updated =
+            recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: Renamed Flow"))
+                .expect("valid edit should succeed");
         // The targeted field changed.
         assert!(updated.contains("name: Renamed Flow"));
         assert!(!updated.contains("name: Build Flow"));
@@ -321,7 +292,7 @@ mod tests {
         // Turn `name: Build Flow` into an unterminated flow sequence: still a
         // text edit, but the resulting document no longer parses as YAML.
         let result =
-            recipe_text_replacement(VALID_SOURCE, "name: Build Flow", "name: [unclosed", false);
+            recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: [unclosed"));
         assert!(
             result.is_err(),
             "invalid YAML must be rejected, got {result:?}"
@@ -334,9 +305,10 @@ mod tests {
         // trigger node — the loader's validator must reject it.
         let result = recipe_text_replacement(
             VALID_SOURCE,
-            "nodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n",
-            "nodes: []\n",
-            false,
+            edit(
+                "nodes:\n  - id: trigger-1\n    type: trigger\n    name: Trigger\n    position: 0@0\n",
+                "nodes: []\n",
+            ),
         );
         assert!(
             result.is_err(),
@@ -346,7 +318,7 @@ mod tests {
 
     #[test]
     fn text_replacement_missing_anchor_errors() {
-        let result = recipe_text_replacement(VALID_SOURCE, "name: Nonexistent", "name: X", false);
+        let result = recipe_text_replacement(VALID_SOURCE, edit("name: Nonexistent", "name: X"));
         assert!(result.is_err(), "a non-matching old_string must error");
     }
 }

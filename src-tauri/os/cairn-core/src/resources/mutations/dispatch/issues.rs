@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::append_payload;
 use crate::mcp::handlers::{comments_artifacts, issues};
+use crate::mcp::text_replacement::TextReplacement;
 use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::Orchestrator;
 use cairn_uri::CairnResource;
@@ -207,6 +208,7 @@ pub(super) async fn dispatch(
                 }
             }
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let mut text_edit = parse_issue_text_edit(index, item, payload)?;
             // `status` is the resolution the UI's IssueMenu sets. Only the two
             // settable resolutions are accepted here: `backlog` is a derived
             // state, not a value a user sets, so it is rejected like any other.
@@ -253,6 +255,12 @@ pub(super) async fn dispatch(
             };
             if dry_run {
                 let mut details = Vec::new();
+                if let Some(edit) = &text_edit {
+                    issues::check_issue_text_edit(orch, project, *number, edit)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    details.push(format!("{} edited in place", edit.field.key()));
+                }
                 if let Some(status) = status.as_deref() {
                     details.push(format!("status={status}"));
                 }
@@ -279,6 +287,17 @@ pub(super) async fn dispatch(
                     ),
                     None => None,
                 };
+                // Inserted description text is normalized as a whole description
+                // is, so the stored result matches what a full resend would store.
+                if let Some(edit) = text_edit
+                    .as_mut()
+                    .filter(|edit| edit.field == issues::IssueTextField::Description)
+                {
+                    edit.new =
+                        crate::durable_content::normalize_text(orch, request, project, &edit.new)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
+                }
                 let mut reply = issues::update_issue_by_project_number(
                     orch,
                     request,
@@ -290,6 +309,7 @@ pub(super) async fn dispatch(
                         labels,
                         status,
                         parent,
+                        text_edit,
                     },
                 )
                 .await
@@ -379,6 +399,66 @@ fn parse_string_array_field(
         parsed.push(item_value.to_string());
     }
     Ok(Some(parsed))
+}
+
+/// Parse an issue patch's in-place text edit: `{old_string, new_string,
+/// replace_all?, field?}`, where `field` is `description` (the default) or
+/// `title`. It cannot share an item with a whole value for the field it edits,
+/// since the two would disagree about what that field ends up holding; other
+/// keys (`labels`, `status`, the other field) combine freely.
+fn parse_issue_text_edit(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<Option<issues::IssueTextEdit>> {
+    let Some(edit) = TextReplacement::from_payload(payload)
+        .map_err(|error| build_failure(index, item, error))?
+    else {
+        if let Some(key) = ["field", "replace_all"]
+            .into_iter()
+            .find(|key| payload.get(key).is_some())
+        {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "payload.{key} only qualifies an in-place edit; send it with old_string and new_string"
+                ),
+            ));
+        }
+        return Ok(None);
+    };
+    let field = match payload.get("field") {
+        None | Some(serde_json::Value::Null) => issues::IssueTextField::Description,
+        Some(value) => match value.as_str() {
+            Some("description") => issues::IssueTextField::Description,
+            Some("title") => issues::IssueTextField::Title,
+            _ => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.field must be \"description\" (the default) or \"title\": the issue text old_string/new_string edits",
+                ))
+            }
+        },
+    };
+    let key = field.key();
+    if payload.get(key).is_some() {
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.{key} cannot be combined with old_string/new_string editing the {key}; \
+                 send the whole {key} OR one targeted text replacement"
+            ),
+        ));
+    }
+    Ok(Some(issues::IssueTextEdit {
+        field,
+        old: edit.old.to_string(),
+        new: edit.new.to_string(),
+        replace_all: edit.replace_all,
+    }))
 }
 
 /// Resolve a per-issue comment `seq` to its stable comment id, mapping a missing

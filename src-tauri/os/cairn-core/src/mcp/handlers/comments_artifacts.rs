@@ -3,6 +3,7 @@
 //! Handles: add_comment, and artifact writes/patches submitted through the
 //! `write` verb (the replacement for the deleted dynamic `return` tool).
 
+use crate::mcp::text_replacement::TextReplacement;
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::Orchestrator;
@@ -385,7 +386,7 @@ fn compose_artifact_payload(
 ) -> Result<serde_json::Value, String> {
     match (is_patch, latest) {
         (true, Some(base)) => apply_artifact_patch(base.clone(), payload),
-        (true, None) if is_text_replacement_patch(payload) => {
+        (true, None) if TextReplacement::requested(payload) => {
             Err("Artifact text replacement patch requires an existing artifact to edit".to_string())
         }
         // create, or field-merge patch with no prior artifact — the payload stands alone.
@@ -416,7 +417,7 @@ fn enforce_artifact_schema(
     // artifact already carrying stray keys stays editable. Only a patch executes
     // `{old_string, new_string}` as an operation; on a create those are just
     // keys the caller sent, and are held to the vocabulary like any other.
-    let replaced_text = is_patch && is_text_replacement_patch(payload);
+    let replaced_text = is_patch && TextReplacement::requested(payload);
     let submitted_fields = if replaced_text {
         None
     } else {
@@ -1253,8 +1254,8 @@ fn apply_artifact_patch(
     base: serde_json::Value,
     patch: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    if is_text_replacement_patch(patch) {
-        apply_artifact_text_replacement(base, patch)
+    if let Some(edit) = TextReplacement::from_payload(patch)? {
+        apply_artifact_text_replacement(base, patch, edit)
     } else {
         Ok(merge_artifact_payload(base, patch))
     }
@@ -1311,15 +1312,10 @@ fn reject_undeclared_artifact_keys(
     ))
 }
 
-fn is_text_replacement_patch(patch: &serde_json::Value) -> bool {
-    patch
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("old_string") || obj.contains_key("new_string"))
-}
-
 fn apply_artifact_text_replacement(
     base: serde_json::Value,
     patch: &serde_json::Value,
+    edit: TextReplacement<'_>,
 ) -> Result<serde_json::Value, String> {
     let mut base_obj = base.as_object().cloned().ok_or_else(|| {
         "Artifact text replacement patch requires an existing object artifact".to_string()
@@ -1330,18 +1326,6 @@ fn apply_artifact_text_replacement(
 
     reject_mixed_artifact_text_patch_keys(patch_obj)?;
 
-    let old = patch_obj
-        .get("old_string")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| "Artifact text replacement patch requires string old_string".to_string())?;
-    let new = patch_obj
-        .get("new_string")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| "Artifact text replacement patch requires string new_string".to_string())?;
-    let replace_all = patch_obj
-        .get("replace_all")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
     let field = resolve_artifact_text_field(&base_obj, patch_obj)?;
 
     let current = base_obj
@@ -1351,7 +1335,7 @@ fn apply_artifact_text_replacement(
             format!("Artifact text replacement field `{field}` is missing or not a string")
         })?;
 
-    let updated = replace_artifact_text(current, old, new, replace_all)?;
+    let updated = edit.apply(current)?;
     base_obj.insert(field, serde_json::Value::String(updated));
     Ok(serde_json::Value::Object(base_obj))
 }
@@ -1406,42 +1390,6 @@ fn resolve_artifact_text_field(
     }
 
     Err("Artifact text replacement requires `field` or a string `content`/`body` field".to_string())
-}
-
-pub(crate) fn replace_artifact_text(
-    current: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> Result<String, String> {
-    if let Some(anchors) = crate::mcp::wildcard::parse_wildcard(old) {
-        return crate::mcp::wildcard::apply_wildcard_edit(current, &anchors, new)
-            .map(|(result, _)| result)
-            .map_err(|e| format!("Wildcard edit failed: {e}"));
-    }
-
-    let literal_old = crate::mcp::wildcard::unescape_literal(old);
-    if !current.contains(literal_old.as_str()) {
-        return Err(
-            crate::mcp::handlers::write::file_mutations::literal_not_found_diagnostic(
-                &literal_old,
-                new,
-            ),
-        );
-    }
-
-    let matches = current.matches(literal_old.as_str()).count();
-    if matches > 1 && !replace_all {
-        return Err(format!(
-            "old_string matched {matches} times; use replace_all:true or make old_string more specific"
-        ));
-    }
-
-    if replace_all {
-        Ok(current.replace(literal_old.as_str(), new))
-    } else {
-        Ok(current.replacen(literal_old.as_str(), new, 1))
-    }
 }
 
 /// Merge a `patch` payload's keys over the existing artifact object (shallow,

@@ -6,6 +6,7 @@ use cairn_db::turso::params;
 use super::ProjectContext;
 use crate::issues::relations;
 use crate::labels::attach;
+use crate::mcp::text_replacement::TextReplacement;
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{Issue, Label};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -558,6 +559,82 @@ pub(crate) struct IssuePatchFields {
     /// names, validated same-project, and — for an issue parent — checked for
     /// parent-chain cycles inside the update transaction.
     pub(crate) parent: Option<Option<String>>,
+    /// An in-place `{old_string, new_string}` edit of the title or description.
+    /// It is applied inside the update transaction to the text as stored, and
+    /// then written exactly as a whole-field value for that field would be.
+    pub(crate) text_edit: Option<IssueTextEdit>,
+}
+
+/// The issue text an in-place edit applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssueTextField {
+    Title,
+    Description,
+}
+
+impl IssueTextField {
+    /// The payload key that sets this field whole.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Description => "description",
+        }
+    }
+}
+
+/// An owned [`TextReplacement`] aimed at one issue field, so it can travel
+/// into the update transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct IssueTextEdit {
+    pub(crate) field: IssueTextField,
+    pub(crate) old: String,
+    pub(crate) new: String,
+    pub(crate) replace_all: bool,
+}
+
+impl IssueTextEdit {
+    /// The edited field's new text, given the issue's current title and
+    /// description.
+    pub(crate) fn apply_to(&self, title: &str, description: &str) -> Result<String, String> {
+        let current = match self.field {
+            IssueTextField::Title => title,
+            IssueTextField::Description => description,
+        };
+        TextReplacement {
+            old: &self.old,
+            new: &self.new,
+            replace_all: self.replace_all,
+        }
+        .apply(current)
+    }
+}
+
+/// Validate an in-place edit against the issue as it stands, without writing:
+/// the preview of an `{old_string, new_string}` patch refuses what applying it
+/// would.
+pub(crate) async fn check_issue_text_edit(
+    orch: &Orchestrator,
+    project_key: &str,
+    issue_num: i32,
+    edit: &IssueTextEdit,
+) -> Result<(), String> {
+    let db = orch.db.for_project(project_key).await;
+    let issue_id = relations::issue_id_for_project_number(&db, project_key, issue_num)
+        .await
+        .map_err(|e| format!("Failed to resolve issue: {e}"))?
+        .ok_or_else(|| format!("Issue {project_key}/{issue_num} not found"))?;
+    let issue = crate::issues::crud::get(&db, &issue_id)
+        .await
+        .map_err(|e| format!("Failed to load issue: {e}"))?
+        .ok_or_else(|| format!("Issue {project_key}/{issue_num} not found"))?;
+    edit.apply_to(&issue.title, &issue.description).map(drop)
+}
+
+enum IssueRowUpdate {
+    Updated(Issue, Vec<Label>),
+    NotFound,
+    /// The in-place text edit did not apply; nothing was written.
+    Refused(String),
 }
 
 async fn update_issue_row(
@@ -565,25 +642,36 @@ async fn update_issue_row(
     project_id: &str,
     issue_num: i32,
     patch: IssuePatchFields,
-) -> DbResult<Option<(Issue, Vec<Label>)>> {
+) -> DbResult<IssueRowUpdate> {
     let project_id = project_id.to_string();
     db.write(|conn| {
         let project_id = project_id.clone();
-        let title = patch.title.clone();
-        let description = patch.description.clone();
+        let mut title = patch.title.clone();
+        let mut description = patch.description.clone();
         let labels = patch.labels.clone();
         let parent = patch.parent.clone();
+        let text_edit = patch.text_edit.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2",
+                    "SELECT id, title, COALESCE(description, '') FROM issues WHERE project_id = ?1 AND number = ?2",
                     params![project_id.as_str(), issue_num],
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
-                return Ok(None);
+                return Ok(IssueRowUpdate::NotFound);
             };
             let issue_id = row.text(0)?;
+            if let Some(edit) = &text_edit {
+                let edited = match edit.apply_to(&row.text(1)?, &row.text(2)?) {
+                    Ok(edited) => edited,
+                    Err(refusal) => return Ok(IssueRowUpdate::Refused(refusal)),
+                };
+                match edit.field {
+                    IssueTextField::Title => title = Some(edited),
+                    IssueTextField::Description => description = Some(edited),
+                }
+            }
             let now = chrono::Utc::now().timestamp() as i32;
 
             conn.execute(
@@ -675,7 +763,7 @@ async fn update_issue_row(
 
             crate::issues::crud::load_conn(conn, &issue_id)
                 .await
-                .map(|issue| Some((issue, created_labels)))
+                .map(|issue| IssueRowUpdate::Updated(issue, created_labels))
         })
     })
     .await
@@ -693,6 +781,7 @@ pub(crate) async fn update_issue_by_project_number(
         && patch.labels.is_none()
         && patch.status.is_none()
         && patch.parent.is_none()
+        && patch.text_edit.is_none()
     {
         return Err("No fields to update".to_string());
     }
@@ -720,7 +809,11 @@ pub(crate) async fn update_issue_by_project_number(
         (db, ctx)
     };
 
-    let embed_description = patch.description.clone();
+    let description_changed = patch.description.is_some()
+        || patch
+            .text_edit
+            .as_ref()
+            .is_some_and(|edit| edit.field == IssueTextField::Description);
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
 
@@ -747,18 +840,25 @@ pub(crate) async fn update_issue_by_project_number(
         .await
         .map_err(|refusal| refusal.to_string())?;
     }
-    let (issue, created_labels) = update_issue_row(&owning_db, &ctx.project_id, issue_num, patch)
-        .await
-        .map_err(|e| format!("Failed to update issue: {e}"))?
-        .ok_or_else(|| format!("Issue {}/{} not found", ctx.project_key, issue_num))?;
+    let (issue, created_labels) =
+        match update_issue_row(&owning_db, &ctx.project_id, issue_num, patch)
+            .await
+            .map_err(|e| format!("Failed to update issue: {e}"))?
+        {
+            IssueRowUpdate::Updated(issue, created_labels) => (issue, created_labels),
+            IssueRowUpdate::NotFound => {
+                return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
+            }
+            IssueRowUpdate::Refused(refusal) => return Err(refusal),
+        };
 
     // Re-embed only when the description was part of this update; a title-only
     // or dependency-only patch leaves the stored description untouched.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
-    if let Some(description) = embed_description {
+    if description_changed {
         orch.enqueue_resource_embed(
             &issue_uri,
-            crate::embeddings::resources::issue_embed_text(Some(&description)),
+            crate::embeddings::resources::issue_embed_text(Some(&issue.description)),
         );
     }
 
@@ -966,6 +1066,7 @@ mod tests {
                 labels: None,
                 status: None,
                 parent: Some(Some("cairn://p/proj/1".to_string())),
+                text_edit: None,
             },
         )
         .await
@@ -998,6 +1099,7 @@ mod tests {
                 labels: None,
                 status: None,
                 parent: Some(None),
+                text_edit: None,
             },
         )
         .await

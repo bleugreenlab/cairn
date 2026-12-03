@@ -1429,20 +1429,75 @@ async fn patch_invalid_status_is_rejected() {
 }
 
 #[tokio::test]
-async fn patch_title_leaves_status_untouched() {
+async fn patch_title_and_in_place_edits_leave_status_untouched() {
     let orch = seeded_orch().await;
     let (issue_id, number) = seed_issue(&orch).await;
-    let item = change_item(
-        &format!("cairn://p/cairn/{number}"),
-        ChangeMode::Patch,
-        Some(serde_json::json!({"title": "Renamed"})),
-    );
-    apply(&orch, &item).await.unwrap();
-    let issue = issue_crud::get(&orch.db.local, &issue_id)
+    let uri = format!("cairn://p/cairn/{number}");
+    let patch = |payload: serde_json::Value| change_item(&uri, ChangeMode::Patch, Some(payload));
+    let stored = || async {
+        issue_crud::get(&orch.db.local, &issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    apply(&orch, &patch(serde_json::json!({"title": "Renamed"})))
         .await
-        .unwrap()
         .unwrap();
+    let issue = stored().await;
     assert_eq!(issue.title, "Renamed");
+    assert_eq!(issue.status, IssueStatus::Backlog);
+
+    // An in-place title edit combines with a whole value for the other field.
+    apply(
+        &orch,
+        &patch(serde_json::json!({
+            "field": "title", "old_string": "Renamed", "new_string": "Retitled",
+            "description": "one\ntwo\nthree\ntwo",
+        })),
+    )
+    .await
+    .unwrap();
+    // The default field is the description; exactly the matched line changes.
+    apply(
+        &orch,
+        &patch(serde_json::json!({"old_string": "three", "new_string": "3"})),
+    )
+    .await
+    .unwrap();
+    let issue = stored().await;
+    assert_eq!(issue.title, "Retitled");
+    assert_eq!(issue.description, "one\ntwo\n3\ntwo");
+
+    // A miss, an ambiguous match, and a same-field conflict refuse, in preview
+    // and apply alike, and write nothing.
+    for (payload, says) in [
+        (
+            serde_json::json!({"old_string": "absent", "new_string": "x"}),
+            "old_string not found",
+        ),
+        (
+            serde_json::json!({"old_string": "two", "new_string": "2"}),
+            "old_string matched 2 times; use replace_all:true",
+        ),
+        (
+            serde_json::json!({"description": "x", "old_string": "one", "new_string": "1"}),
+            "payload.description cannot be combined with old_string/new_string",
+        ),
+    ] {
+        let item = patch(payload);
+        let refusal = preview(&orch, &item).await.unwrap_err().error;
+        assert!(refusal.contains(says), "preview: {refusal}");
+        let refusal = apply(&orch, &item).await.unwrap_err().error;
+        assert!(refusal.contains(says), "apply: {refusal}");
+    }
+    apply(
+        &orch,
+        &patch(serde_json::json!({"old_string": "two", "new_string": "2", "replace_all": true})),
+    )
+    .await
+    .unwrap();
+    let issue = stored().await;
+    assert_eq!(issue.description, "one\n2\n3\n2");
     assert_eq!(issue.status, IssueStatus::Backlog);
 }
 

@@ -34,9 +34,21 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         KeyType::Str,
                         "canonical issue URI or thread URI to adopt under: an issue parent also confers branch ancestry (future executions branch from / merge to its branch), a thread parent routes attention only and leaves the child on the base branch; null to orphan back to project-level routing and the base branch",
                     ),
+                    KeySpec::new(
+                        "old_string",
+                        KeyType::Str,
+                        "in-place edit: exact text in the description (or `field`) to replace; must match once unless replace_all. Not combinable with a whole value for the same field",
+                    ),
+                    KeySpec::new("new_string", KeyType::Str, "in-place edit: replacement for old_string"),
+                    REPLACE_ALL,
+                    KeySpec::new(
+                        "field",
+                        KeyType::Str,
+                        "in-place edit target: description (default) | title",
+                    ),
                 ],
                 label: "patch issue",
-                example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]})",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]}) | in-place description edit: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{old_string:\"- old bullet\",new_string:\"- new bullet\"}}]})",
             },
             MutationSpec {
                 mode: ChangeMode::Append,

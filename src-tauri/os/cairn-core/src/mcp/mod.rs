@@ -13,6 +13,7 @@ pub mod git;
 pub mod handlers;
 pub mod oauth;
 pub mod run_bearer;
+pub(crate) mod text_replacement;
 pub mod types;
 pub mod untrusted;
 pub mod vcs;
