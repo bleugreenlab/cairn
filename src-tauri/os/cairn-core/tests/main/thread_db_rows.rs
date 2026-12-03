@@ -650,6 +650,117 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
     assert_eq!(total(&fixture, &format!("{commits}?format=json")).await, 2);
 }
 
+/// One table schema renders one affordance block in every thread: two
+/// threads' rows of the same table, read in one batch, print it once, and only
+/// the structured spec names each row's own address.
+#[tokio::test]
+async fn same_table_rows_from_two_threads_print_one_affordance_block() {
+    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+    use cairn_common::read::ReadBatchEnvelope;
+    use cairn_core::internal::dispatch::dispatch_tool;
+    use cairn_core::internal::mcp::types::McpCallbackRequest;
+
+    let fixture = fixture().await;
+    {
+        use cairn_core::internal::agent_process::process::RunHandle;
+        let handle = RunHandle::new(
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            Some(format!("sess-{}", fixture.run)),
+            None,
+        );
+        fixture
+            .orch
+            .process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register(fixture.run.clone(), handle);
+        fixture
+            .orch
+            .process_state
+            .begin_turn(&fixture.run, "turn-1");
+    }
+    let roots = [
+        (root(), fixture.run.as_str()),
+        (
+            format!("cairn://p/{PROJECT}/{INTRUDER}/db"),
+            fixture.intruder_run.as_str(),
+        ),
+    ];
+    for (root, run) in &roots {
+        let changes = json!([
+            {
+                "target": root,
+                "mode": "patch",
+                "payload": { "sql": "CREATE TABLE journal(id INTEGER PRIMARY KEY, body TEXT)" }
+            },
+            {
+                "target": format!("{root}/journal"),
+                "mode": "append",
+                "payload": { "body": "entry" }
+            }
+        ]);
+        common::change_resource_as_run(&fixture.orch, changes, Some(run)).await;
+    }
+    let rows: Vec<String> = roots
+        .iter()
+        .map(|(root, _)| format!("{root}/journal/1"))
+        .collect();
+    let mut payload = json!({ "paths": rows });
+    stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+    let request = McpCallbackRequest {
+        run_id: Some(fixture.run.clone()),
+        tool: "read_batch".to_string(),
+        payload,
+        ..Default::default()
+    };
+    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let content = dispatch_tool(&fixture.orch, &request, &cursors)
+        .await
+        .into_inner()
+        .content;
+    let envelope: ReadBatchEnvelope =
+        serde_json::from_str(&content).unwrap_or_else(|error| panic!("{error}: {content}"));
+
+    assert_eq!(
+        envelope.text.matches("## Thread database row").count(),
+        1,
+        "{}",
+        envelope.text
+    );
+    let [first, second] = envelope.affordances.as_slice() else {
+        panic!("{:?}", envelope.affordances);
+    };
+    assert_eq!(first.block, second.block);
+    assert!(
+        !first.block.contains(THREAD) && !first.block.contains(INTRUDER),
+        "{}",
+        first.block
+    );
+    assert!(
+        first
+            .block
+            .contains("cairn://p/{project}/{name}/db/journal/{pk}"),
+        "{}",
+        first.block
+    );
+    let row_uris = |affordance: &cairn_common::read::Affordance| -> Vec<String> {
+        affordance
+            .spec
+            .as_ref()
+            .unwrap()
+            .actions
+            .iter()
+            .filter_map(|action| action.uri.clone())
+            .filter(|uri| uri.ends_with("/journal/1"))
+            .collect()
+    };
+    assert!(row_uris(first).iter().all(|uri| uri == &rows[0]));
+    assert!(row_uris(second).iter().all(|uri| uri == &rows[1]));
+    assert!(!row_uris(first).is_empty() && !row_uris(second).is_empty());
+}
+
 #[tokio::test]
 async fn the_application_database_reads_rows_and_refuses_every_write() {
     let fixture = fixture().await;

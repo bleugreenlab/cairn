@@ -173,6 +173,7 @@ pub(crate) async fn compose_read(
     // keeping the full reference one cheap read away without re-paying the whole
     // block. Keyed by block-content hash so
     // schema-distinct artifact blocks never collapse into one another.
+    let mut first_shown: Vec<u64> = Vec::new();
     if let Some(run_id) = model_run {
         // Distinct affordance blocks still present. Deciding per distinct hash
         // (not per segment) keeps a kind uniformly full-or-pointer within one
@@ -189,6 +190,11 @@ pub(crate) async fn compose_read(
         }
         if !hashes.is_empty() {
             let already_seen = orch.process_state.mark_affordances_seen(run_id, &hashes);
+            first_shown = hashes
+                .iter()
+                .copied()
+                .filter(|hash| !already_seen.contains(hash))
+                .collect();
             for segment in &mut segments {
                 if let Some(affordance) = &mut segment.affordance {
                     let hash = crate::dispatch::hash_content(&affordance.block);
@@ -242,6 +248,18 @@ pub(crate) async fn compose_read(
             }
         }
     };
+    // Content outranks affordances: a block that went out as its pointer was
+    // not shown, so it leaves the session's seen-set for a roomier read.
+    let shed = shed_affordances_before_content(&mut segments, budget, meter);
+    if let Some(run_id) = model_run {
+        let unshown: Vec<u64> = shed
+            .into_iter()
+            .filter(|hash| first_shown.contains(hash))
+            .collect();
+        if !unshown.is_empty() {
+            orch.process_state.forget_affordances_seen(run_id, &unshown);
+        }
+    }
     let compose = |segments: Vec<ReadSegment>| {
         if options.include_bodies {
             view::assemble_with_bodies(segments, budget, meter)
@@ -284,6 +302,37 @@ pub(crate) async fn compose_read(
 
 /// The most times one read re-reads an uncounted page at a smaller `limit`.
 const UNCOUNTED_REREAD_PASSES: usize = 8;
+
+/// When `segments` would not deliver every target's content whole beside their
+/// full affordance blocks within `budget`, put each block's one-line
+/// `cairn://help?kind=` pointer in its place, so content is cut only if the
+/// batch still does not fit. The pointer reads back as the exact block, so
+/// nothing is withheld. A block with no faithful pointer (a schema-derived
+/// artifact or database block) stays full. Returns the hashes of the full
+/// blocks replaced.
+fn shed_affordances_before_content(
+    segments: &mut [ReadSegment],
+    budget: view::ReadBudget,
+    meter: &dyn cairn_common::token_meter::TokenMeter,
+) -> Vec<u64> {
+    if view::composes_whole(segments, budget, meter) {
+        return Vec::new();
+    }
+    let mut shed = Vec::new();
+    for affordance in segments
+        .iter_mut()
+        .filter_map(|segment| segment.affordance.as_mut())
+    {
+        if let Some(pointer) = crate::resources::pointer_affordance_block(&affordance.block) {
+            let hash = crate::dispatch::hash_content(&affordance.block);
+            if !shed.contains(&hash) {
+                shed.push(hash);
+            }
+            affordance.block = pointer;
+        }
+    }
+    shed
+}
 
 /// What a request that speaks for no run is told when it names a host file, a
 /// web target, or a resource whose read leaves Cairn. Such a read would be served
@@ -1058,6 +1107,79 @@ mod tests {
         assert_eq!(envelope.affordances.len(), 2);
         assert_eq!(envelope.affordances[0], affordance);
         assert_eq!(envelope.affordances[1], affordance);
+    }
+
+    /// Content outranks affordances. Under agy's 10 KB delivery budget, a batch
+    /// whose full blocks would cut a target carries the blocks as their help
+    /// pointers and the target whole. The control composes the same batch
+    /// without the shedding and cuts the target.
+    #[test]
+    fn affordances_go_out_as_pointers_before_content_is_cut() {
+        let budget = view::ReadBudget::Context {
+            byte_ceiling: cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES,
+        };
+        let meter = &crate::token_meters::O200K_TOKEN_METER;
+        let mut segments: Vec<ReadSegment> = [
+            ("cairn://p/X/1", cairn_uri::ResourceKind::Issue),
+            ("cairn://p/X/topic", cairn_uri::ResourceKind::Thread),
+        ]
+        .into_iter()
+        .map(|(uri, kind)| {
+            let mut segment = file_segment(uri, 220);
+            segment.meta.kind = SegmentKind::Resource;
+            segment.affordance = Some(Affordance {
+                kind: SegmentKind::Resource,
+                block: crate::resources::affordance_for_kind(kind),
+                spec: None,
+            });
+            segment
+        })
+        .collect();
+        let blocks: usize = segments
+            .iter()
+            .map(|segment| segment.affordance.as_ref().unwrap().block.len())
+            .sum();
+        let content: usize = segments.iter().map(|segment| segment.body.len()).sum();
+        assert!(
+            content < cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES
+                && content + blocks > cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES,
+            "the content fits alone but not beside the full blocks: {content} + {blocks}"
+        );
+
+        let control = view::assemble(segments.clone(), budget, meter);
+        assert!(
+            control.segments.iter().any(|segment| segment.truncated),
+            "{}",
+            control.text
+        );
+        assert!(control.text.contains("## Issue"), "{}", control.text);
+
+        let shed = shed_affordances_before_content(&mut segments, budget, meter);
+        assert_eq!(shed.len(), 2);
+        let envelope = view::assemble(segments, budget, meter);
+        for segment in &envelope.segments {
+            assert!(!segment.truncated, "{}", envelope.text);
+        }
+        assert!(envelope.text.contains("line 220"), "{}", envelope.text);
+        assert!(!envelope.text.contains("## Issue"), "{}", envelope.text);
+        for slug in ["issue", "thread"] {
+            assert!(
+                envelope
+                    .text
+                    .contains(&format!("\u{2014} ref: cairn://help?kind={slug}")),
+                "{}",
+                envelope.text
+            );
+        }
+
+        // A batch that fits whole keeps its full blocks.
+        let mut small = vec![file_segment("cairn://p/X/2", 2)];
+        small[0].affordance = Some(Affordance {
+            kind: SegmentKind::Resource,
+            block: crate::resources::affordance_for_kind(cairn_uri::ResourceKind::Issue),
+            spec: None,
+        });
+        assert!(shed_affordances_before_content(&mut small, budget, meter).is_empty());
     }
 
     #[tokio::test]

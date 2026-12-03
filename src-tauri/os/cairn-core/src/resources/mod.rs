@@ -74,6 +74,8 @@ pub(crate) mod usage_capacity;
 mod vcs;
 mod workflows;
 
+#[cfg(test)]
+pub(crate) use common::affordance_for_kind;
 pub(crate) use common::node_job_not_found_message;
 pub(crate) use common::resolve_node_owner_id;
 pub(crate) use common::{

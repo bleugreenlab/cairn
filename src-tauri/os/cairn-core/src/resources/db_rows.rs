@@ -20,7 +20,7 @@ use cairn_common::read::{
 use cairn_db::turso::Value;
 use cairn_uri::{
     build_db_row_uri, build_db_table_uri, reserved_table_segment_refusal, CairnResource,
-    RESERVED_TABLE_SEGMENT,
+    ResourceKind, RESERVED_TABLE_SEGMENT,
 };
 
 use super::common::{affordance_spec_for_kind, find_query_value, render_affordance};
@@ -2012,6 +2012,11 @@ fn example_payload<'c>(columns: impl Iterator<Item = &'c Column>) -> String {
 /// It starts from the static contract spec (name, links, filters) and keeps
 /// the related resources' actions the contract advertises after its own,
 /// replacing only this resource's own actions with live ones.
+///
+/// The rendered block names its addresses as templates, never the store's or
+/// row's own: one table schema then renders one block in every thread, and a
+/// read batch's content-hash dedup prints it once. The concrete addresses ride
+/// each action's structured `uri`, and the segment header names the target.
 pub(crate) fn table_affordance(
     shape: &TableShape,
     store: &Store<'_>,
@@ -2019,7 +2024,19 @@ pub(crate) fn table_affordance(
 ) -> AffordanceSpec {
     let kind = current.kind();
     let collection = store.table_uri(&shape.table);
-    let row_template = format!("{collection}/{{pk}}");
+    let (template_root, example_root) = match kind {
+        ResourceKind::ThreadDbTable | ResourceKind::ThreadDbRow => (
+            cairn_common::contract::contract_for(ResourceKind::ThreadDb)
+                .map_or("cairn://p/{project}/{name}/db", |contract| {
+                    contract.uri_template
+                }),
+            "cairn://p/PROJECT/NAME/db",
+        ),
+        _ => (store.root.as_str(), store.root.as_str()),
+    };
+    let collection_template = build_db_table_uri(template_root, &shape.table);
+    let collection_example = build_db_table_uri(example_root, &shape.table);
+    let row_template = format!("{collection_template}/{{pk}}");
     let mut spec =
         affordance_spec_for_kind(kind, Some(current)).unwrap_or_else(|| AffordanceSpec {
             kind: kind.slug(),
@@ -2051,12 +2068,12 @@ pub(crate) fn table_affordance(
     let mut actions = vec![ActionSpec {
         label: format!("read rows (columns below; filter with where= {WHERE_FORMS})"),
         mode: "read".to_string(),
-        uri_template: collection.clone(),
+        uri_template: collection_template.clone(),
         uri: Some(collection.clone()),
         required: Vec::new(),
         optional: columns.clone(),
         example: format!(
-            "read({{paths:[\"{collection}?where={first_filter}=...&format=json\"]}})"
+            "read({{paths:[\"{collection_example}?where={first_filter}=...&format=json\"]}})"
         ),
         guidance: Some(match (pk, store.writable) {
             (Some(_), true) => "; each row's URI is the collection plus its primary key".to_string(),
@@ -2093,7 +2110,7 @@ pub(crate) fn table_affordance(
                 "insert one row, or {{{ROWS_KEY}:[...]}} for up to {APPEND_ROWS_MAX} in one transaction; the reply carries each row's URI"
             ),
             mode: ChangeMode::Append.as_str().to_string(),
-            uri_template: collection.clone(),
+            uri_template: collection_template.clone(),
             uri: Some(collection.clone()),
             required: required
                 .iter()
@@ -2104,7 +2121,7 @@ pub(crate) fn table_affordance(
                 .map(|column| column_key(shape, column))
                 .collect(),
             example: format!(
-                "write({{changes:[{{target:\"{collection}\",mode:\"append\",payload:{}}}]}})",
+                "write({{changes:[{{target:\"{collection_example}\",mode:\"append\",payload:{}}}]}})",
                 example_payload(example_columns.into_iter())
             ),
             guidance: Some(upsert_guidance),
@@ -2119,9 +2136,7 @@ pub(crate) fn table_affordance(
                 CairnResource::ThreadDbRow { pk, .. } => Some(store.row_uri(&shape.table, pk)),
                 _ => None,
             };
-            let target = row_uri
-                .clone()
-                .unwrap_or_else(|| format!("{collection}/PK"));
+            let target = format!("{collection_example}/PK");
             actions.push(ActionSpec {
                 label: "update columns of one row".to_string(),
                 mode: ChangeMode::Patch.as_str().to_string(),
@@ -2195,7 +2210,7 @@ pub(crate) fn table_affordance(
                 guidance: None,
             });
         }
-        let scoped = format!("{collection}?where={first_filter}=...");
+        let scoped = format!("{collection_example}?where={first_filter}=...");
         let filterable: Vec<&Column> = shape
             .columns
             .iter()
@@ -2208,7 +2223,7 @@ pub(crate) fn table_affordance(
             label: "update columns of every row where= matches; the reply carries the count"
                 .to_string(),
             mode: ChangeMode::Patch.as_str().to_string(),
-            uri_template: format!("{collection}?where=COLUMN=VALUE"),
+            uri_template: format!("{collection_template}?where=COLUMN=VALUE"),
             uri: None,
             required: Vec::new(),
             optional: filterable
@@ -2224,7 +2239,7 @@ pub(crate) fn table_affordance(
         actions.push(ActionSpec {
             label: "delete every row where= matches; the reply carries the count".to_string(),
             mode: ChangeMode::Delete.as_str().to_string(),
-            uri_template: format!("{collection}?where=COLUMN=VALUE"),
+            uri_template: format!("{collection_template}?where=COLUMN=VALUE"),
             uri: None,
             required: Vec::new(),
             optional: Vec::new(),

@@ -1840,6 +1840,24 @@ impl AgentProcessState {
         already
     }
 
+    /// Take `hashes` back out of a run's seen-set: a read that marked them went
+    /// out with their pointer in place of the full block, so the next read
+    /// with room shows them whole.
+    pub fn forget_affordances_seen(&self, run_id: &str, hashes: &[u64]) {
+        let Ok(processes) = self.processes.lock() else {
+            return;
+        };
+        let Some(process) = processes.get(run_id) else {
+            return;
+        };
+        let Ok(mut seen) = process.seen_affordances.lock() else {
+            return;
+        };
+        for hash in hashes {
+            seen.remove(hash);
+        }
+    }
+
     /// Bulk-add URIs to a run's consumed-set (used for one-time event seeding).
     pub fn extend_consumed(&self, run_id: &str, uris: impl IntoIterator<Item = String>) {
         if let Ok(processes) = self.processes.lock() {

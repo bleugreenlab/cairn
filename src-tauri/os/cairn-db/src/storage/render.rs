@@ -1498,6 +1498,46 @@ impl FairShare {
             affordances,
         }
     }
+
+    /// The batch budget at which every section gets its whole estimate, so no
+    /// target is cut for the budget's sake.
+    fn full_budget(&self) -> u32 {
+        self.lengths
+            .iter()
+            .copied()
+            .fold(self.reserved, u32::saturating_add)
+    }
+}
+
+/// Whether a context read of `segments` delivers every target's content whole
+/// beside every affordance block, within `budget`. When it would not, a caller
+/// that can shorten its affordance blocks does so before any content is cut:
+/// the blocks are the least load-bearing text in a read. A whole read always
+/// composes whole (it refuses an oversized target rather than cutting it).
+pub fn composes_whole(
+    segments: &[ReadSegment],
+    budget: ReadBudget,
+    meter: &dyn TokenMeter,
+) -> bool {
+    let ceiling = match budget {
+        ReadBudget::Whole { .. } => return true,
+        ReadBudget::Context { byte_ceiling } => byte_ceiling,
+        ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes,
+        } => byte_ceiling.saturating_sub(frame_bytes),
+    };
+    let meter = Metering::new(meter);
+    let share = FairShare::new(segments, Carried::ALL, &meter, ReadComposition::Current);
+    let envelope = compose_at_budget(
+        segments,
+        Carried::ALL,
+        &share,
+        false,
+        &meter,
+        share.full_budget(),
+    );
+    cairn_common::delivery::delivered_text_bytes(&envelope.text, &envelope.images) <= ceiling
 }
 
 /// Compose produced segments into one envelope under a single budget. Affordances
@@ -1672,11 +1712,7 @@ fn assemble_fitting<'t>(
     let at_budget =
         |budget| compose_at_budget(segments, carried, &share, include_bodies, meter, budget);
 
-    let full_budget = share
-        .lengths
-        .iter()
-        .copied()
-        .fold(share.reserved, u32::saturating_add);
+    let full_budget = share.full_budget();
     if let Some(first) = finish(at_budget(full_budget)) {
         return Some(first);
     }

@@ -435,7 +435,7 @@ pub(super) fn affordance_spec_for_kind(
     })
 }
 
-pub(super) fn affordance_for_kind(kind: ResourceKind) -> String {
+pub(crate) fn affordance_for_kind(kind: ResourceKind) -> String {
     affordance_spec_for_kind(kind, None)
         .map(|spec| render_affordance(&spec))
         .unwrap_or_default()
