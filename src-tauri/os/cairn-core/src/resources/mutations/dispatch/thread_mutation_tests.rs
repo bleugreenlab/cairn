@@ -81,26 +81,29 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
 }
 
 #[tokio::test]
-async fn thread_creation_resource_refuses_model_keys_without_persisting() {
+async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
     let (orch, emitter) = seeded_orch_with_emitter().await;
-    for selection in [
-        serde_json::json!({"model": "gpt-5.5"}),
-        serde_json::json!({"model": {"backend": "codex", "model": "gpt-5.5"}}),
-        serde_json::json!({"backend": "codex"}),
+    for (selection, expected) in [
+        (serde_json::json!({"model": "gpt-5.5"}), "gpt-5.5"),
+        (
+            serde_json::json!({"model": {"backend": "codex", "model": "gpt-5.5"}}),
+            "gpt-5.5",
+        ),
+        (
+            serde_json::json!({"model": {"model": "gpt-5.6-sol"}}),
+            "must name the provider",
+        ),
+        (serde_json::json!({"model": 5}), "payload.model must be"),
+        (
+            serde_json::json!({"backend": "codex"}),
+            "Unknown payload key",
+        ),
     ] {
         let mut payload = selection.as_object().unwrap().clone();
         payload.insert("name".into(), serde_json::json!("refused"));
-        let item = ChangeItem {
-            target: "cairn://p/prj/threads".into(),
-            mode: ChangeMode::Append,
-            payload: Some(serde_json::Value::Object(payload)),
-        };
+        let item = thread_creation(serde_json::Value::Object(payload));
         let refusal = apply(&orch, &item).await.unwrap_err();
-        assert!(
-            refusal.error.contains("Unknown payload key"),
-            "{}",
-            refusal.error
-        );
+        assert!(refusal.error.contains(expected), "{}", refusal.error);
         assert!(crate::threads::crud::list(&orch.db.local, "p")
             .await
             .unwrap()
@@ -117,6 +120,119 @@ async fn thread_creation_resource_refuses_model_keys_without_persisting() {
             emitter.events_named("db-change").is_empty(),
             "{:?}",
             emitter.events_named("db-change")
+        );
+    }
+}
+
+fn thread_creation(payload: serde_json::Value) -> ChangeItem {
+    ChangeItem {
+        target: "cairn://p/prj/threads".into(),
+        mode: ChangeMode::Append,
+        payload: Some(payload),
+    }
+}
+
+/// Tenet 1472 at thread creation: an Antigravity model is reached by naming
+/// its provider, and the provider outlives the name-only `jobs.model` because
+/// it is seated in the thread's host snapshot, which every turn resolves from.
+/// A bare Gemini name is refused rather than placed by its spelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_creation_resource_seats_an_antigravity_selection() {
+    let (orch, _emitter) = seeded_orch_with_emitter().await;
+    let mut enabled = orch.enabled_providers();
+    enabled.push(crate::backends::agy::AGY_BACKEND_KEY.to_string());
+    orch.update_settings(crate::models::UpdateSettings {
+        enabled_providers: Some(enabled),
+        ..Default::default()
+    })
+    .unwrap();
+    let agents = orch.config_dir.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("thread.md"),
+        "---\nname: Thread\ndescription: Holds an ongoing topic\nmodels: [lg]\n---\n\nHold the topic.\n",
+    )
+    .unwrap();
+
+    for bare in [
+        serde_json::json!("gemini-4-neon-high"),
+        serde_json::json!({"backend": "claude", "model": "gemini-4-neon-high"}),
+    ] {
+        let refused = apply(
+            &orch,
+            &thread_creation(serde_json::json!({"name": "bare", "model": bare})),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.error.contains("gemini-4-neon-high"),
+            "{}",
+            refused.error
+        );
+    }
+    assert!(
+        crate::threads::crud::list(&orch.db.local, "p")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused bare name allocates nothing"
+    );
+
+    apply(
+        &orch,
+        &thread_creation(serde_json::json!({
+            "name": "neon",
+            "model": {"backend": "agy", "model": "gemini-4-neon-high"},
+        })),
+    )
+    .await
+    .unwrap();
+    let (job_id, job_model, backend): (String, Option<String>, String) = orch
+        .db
+        .local
+        .query_one(
+            format!(
+                "SELECT j.id, j.model, s.backend FROM jobs j
+                 JOIN threads t ON t.id = j.thread_id
+                 JOIN sessions s ON s.id = j.current_session_id
+                 WHERE t.name = 'neon' AND {}",
+                crate::threads::SESSION_JOB_SHAPE
+            ),
+            (),
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job_model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(backend, "agy");
+
+    // What every turn asks: the host snapshot's selection beside `jobs.model`,
+    // before and after the per-turn tracking refresh.
+    for refresh in [false, true] {
+        if refresh {
+            crate::execution::jobs::ensure_job_agent_snapshot(&orch, &job_id)
+                .await
+                .unwrap();
+        }
+        let snapshot = orch
+            .db
+            .local
+            .query_text(
+                "SELECT e.snapshot FROM executions e JOIN jobs j ON j.execution_id = e.id
+                 WHERE j.id = ?1",
+                (job_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .expect("creation seats the thread's host");
+        let snapshot = crate::config::snapshot_migrate::load(&snapshot).unwrap();
+        let agent = &snapshot.agents["thread"];
+        assert_eq!(agent.edited_at, None, "the thread still tracks its agent");
+        assert_eq!(
+            crate::backends::effective_backend_name(agent.selection.as_ref(), job_model.as_deref())
+                .as_deref(),
+            Some("agy"),
+            "refreshed: {refresh}"
         );
     }
 }

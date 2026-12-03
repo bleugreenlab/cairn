@@ -194,6 +194,39 @@ fn a_real_cairn_run_reads_as_a_tool_call_and_result_with_per_call_estimates() {
     assert_eq!(ends[0].0, TurnStatus::Completed);
 }
 
+/// A finished tool step with no `output`, as agy reports a native search (the
+/// recorded run's own finished step with its output removed), says so rather
+/// than recording an empty result.
+#[test]
+fn a_finished_step_without_output_reads_as_not_reported() {
+    let ledger = ledger(1);
+    let mut mapper = new_mapper(&ledger);
+    let stripped: Vec<String> = CAIRN_RUN
+        .lines()
+        .map(|line| {
+            let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(info) = value
+                .pointer_mut("/step_update/tool_info")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                info.remove("output");
+            }
+            value.to_string()
+        })
+        .collect();
+    let events = map_all(&mut mapper, &stripped.join("\n"));
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ToolResult {
+                content, is_error, ..
+            } => Some((content.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [("(result not reported by agy)", false)]);
+}
+
 #[test]
 fn sigint_reads_as_the_interrupt_cairn_asked_for_and_retires_the_process() {
     let ledger = ledger(1);

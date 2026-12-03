@@ -9,6 +9,42 @@ use cairn_uri::thread_name::validate_thread_name;
 use cairn_uri::CairnResource;
 
 use crate::resources::db_rows::{self, PayloadUse, TableShape};
+
+/// A creation payload's `model`: an atomic `{backend, model}` selection, or a
+/// bare model name that carries no provider (an empty backend, which
+/// [`crate::threads::crud::create_with_admission`] reads as none named).
+fn creation_model(value: &serde_json::Value) -> Result<crate::models::ModelSelection, String> {
+    fn non_empty(value: Option<&serde_json::Value>) -> Option<&str> {
+        value
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+    let (backend, model) = match value {
+        serde_json::Value::String(_) => ("", non_empty(Some(value))),
+        serde_json::Value::Object(selection) => {
+            if let Some(key) = selection
+                .keys()
+                .find(|key| !matches!(key.as_str(), "backend" | "model"))
+            {
+                return Err(format!(
+                    "payload.model takes only backend and model, not '{key}'"
+                ));
+            }
+            let backend = non_empty(selection.get("backend")).ok_or(
+                "payload.model.backend must name the provider, e.g. {backend: \"agy\", model: \"gemini-4-neon-high\"}",
+            )?;
+            (backend, non_empty(selection.get("model")))
+        }
+        _ => ("", None),
+    };
+    let model =
+        model.ok_or("payload.model must be a model name or a {backend, model} selection")?;
+    Ok(crate::models::ModelSelection::new(
+        backend,
+        crate::models::Model::new(model),
+    ))
+}
 use crate::threads::crud::by_name as thread_by_name;
 use crate::threads::db_store::{
     apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
@@ -681,6 +717,11 @@ pub(super) async fn dispatch(
                 .get("content")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let model = payload
+                .get("model")
+                .map(creation_model)
+                .transpose()
+                .map_err(|e| build_failure(index, item, e))?;
             if dry_run {
                 format!("Would create thread {project}/{name}")
             } else {
@@ -696,7 +737,7 @@ pub(super) async fn dispatch(
                         jurisdiction,
                         definition: None,
                         migrated_from_number: None,
-                        model: None,
+                        model,
                     },
                 )
                 .await

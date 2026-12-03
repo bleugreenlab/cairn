@@ -229,6 +229,8 @@ impl AgyEventMapper {
     }
 
     fn map_tool(&mut self, step: &StepUpdate) -> Vec<SessionEvent> {
+        /// The transcript result of a tool step agy finished without output.
+        const RESULT_NOT_REPORTED: &str = "(result not reported by agy)";
         let id = self.tool_call_id(step.step_index);
         let mut events = Vec::new();
         if self.called.insert(step.step_index) {
@@ -253,9 +255,15 @@ impl AgyEventMapper {
         }
         let info = step.tool_info.as_ref();
         match step.state {
+            // A finished step may report no output at all: agy's native
+            // `search_web` hands its result to the model inside agy and puts
+            // none on the stream (measured on 1.5.21). Say so, rather than
+            // record an empty result the tool never returned.
             StepState::Done => events.push(SessionEvent::ToolResult {
                 tool_use_id: id,
-                content: info.and_then(|info| info.output_text()).unwrap_or_default(),
+                content: info
+                    .and_then(|info| info.output_text())
+                    .unwrap_or_else(|| RESULT_NOT_REPORTED.to_string()),
                 is_error: false,
             }),
             StepState::Error => events.push(SessionEvent::ToolResult {

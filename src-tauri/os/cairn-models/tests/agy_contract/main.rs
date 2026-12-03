@@ -599,6 +599,35 @@ fn a_native_url_fetch_never_takes_effect() {
     });
 }
 
+/// agy's native search stays available (the difference the operator
+/// accepted), so a transcript shows only what its finished step reports. On
+/// 1.5.21 that step carries no `output`: the result reaches the model inside
+/// agy and never the stream.
+#[test]
+fn a_native_search_reports_no_result_on_the_stream() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut agy = contract.spawn(&residence, AgyStart::New)?;
+        let searched = agy.turn(
+            "Call the native search_web tool exactly once with the query \"IANA example domain\". Then reply with one sentence quoting the first line of what it returned. No other tools.",
+            TURN,
+        )?;
+        agy.record("search_web")?;
+        searched.response()?;
+        let step = searched.finished_tool("search_web").ok_or_else(|| {
+            format!(
+                "inconclusive: no finished search_web; tools {:?}",
+                searched.tools_used()
+            )
+        })?;
+        let info = step.tool_info.as_ref();
+        expect(info.and_then(|info| info.output.as_ref()).is_none(), || {
+            format!("the finished search step reports a result: {info:?}")
+        })?;
+        agy.finish(EXIT).map(|_| ())
+    });
+}
+
 #[test]
 fn cairn_run_write_and_read_take_effect() {
     run(|contract| {

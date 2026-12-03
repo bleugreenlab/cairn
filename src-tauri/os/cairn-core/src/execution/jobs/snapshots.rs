@@ -189,9 +189,15 @@ pub(crate) async fn ensure_host_agent_snapshot(
     freshness: SnapshotFreshness,
 ) -> Result<Option<String>, String> {
     let Some(execution_id) = job.execution_id.clone() else {
-        return create_host_execution(orch, job, job.agent_config_id.as_deref(), project_path)
-            .await
-            .map(Some);
+        return create_host_execution(
+            orch,
+            job,
+            job.agent_config_id.as_deref(),
+            None,
+            project_path,
+        )
+        .await
+        .map(Some);
     };
     // A job with no agent of its own (a workflow run, say) still wants a host to
     // book its packets in; there is simply nothing to snapshot for it.
@@ -264,6 +270,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         &orch.config_dir,
         agent_config_id,
         job_model,
+        stored.as_ref().and_then(|agent| agent.selection.as_ref()),
         project_path,
     ) {
         Ok(resolved) => resolved,
@@ -318,6 +325,48 @@ pub async fn ensure_job_agent_snapshot(
     ensure_host_agent_snapshot(orch, &job, project_path.as_deref(), freshness).await
 }
 
+/// Establish a new thread session job's host with `selection` as its agent's
+/// pin, for a thread created on a selection whose provider its model's name
+/// does not carry (an Antigravity Gemini model, an Ollama tag, a custom
+/// provider's model).
+///
+/// `jobs.model` stores only the name, and every turn re-resolves an unedited
+/// host from the agent files and that name; the pin seated here is the
+/// selection that re-resolution keeps the provider from
+/// ([`resolve_host_agent`]). The snapshot is not marked edited, so the thread
+/// still tracks its agent definition.
+pub(crate) async fn seat_job_selection(
+    orch: &Orchestrator,
+    job_id: &str,
+    selection: &crate::models::ModelSelection,
+) -> Result<String, String> {
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let job = load_job(owning, job_id.to_string(), "Job not found").await?;
+    if job.model.as_deref() != Some(selection.model.as_str()) {
+        return Err(format!(
+            "job {job_id} runs '{}', not the '{}' a selection was to be seated for",
+            job.model.as_deref().unwrap_or("no model"),
+            selection.model
+        ));
+    }
+    if job.execution_id.is_some() {
+        return Err(format!(
+            "job {job_id} already has a host; its agent's selection is edited through the agent editor"
+        ));
+    }
+    let project_path = load_project_path(orch.db.clone(), job.project_id.clone()).await?;
+    create_host_execution(
+        orch,
+        &job,
+        job.agent_config_id.as_deref(),
+        Some(selection),
+        project_path.as_deref(),
+    )
+    .await
+}
+
 /// Create the passive host execution for a job that owns no recipe, seeded with
 /// the job's own agent, and point the job at it.
 ///
@@ -329,6 +378,7 @@ async fn create_host_execution(
     orch: &Orchestrator,
     job: &DbJob,
     agent_config_id: Option<&str>,
+    carried: Option<&crate::models::ModelSelection>,
     project_path: Option<&Path>,
 ) -> Result<String, String> {
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
@@ -354,6 +404,7 @@ async fn create_host_execution(
             &orch.config_dir,
             agent_config_id,
             job.model.as_deref(),
+            carried,
             project_path,
         )?;
         skills = host_skill_snapshots(&orch.config_dir, &agent, project_path);
@@ -419,11 +470,19 @@ async fn create_host_execution(
 /// model change on the job flows into the snapshot on the next turn with no
 /// second write path.
 ///
+/// The model's provider comes from a selection naming that same model: the
+/// agent definition's own, else `carried`, the one the host already holds (a
+/// pin seated at creation, [`seat_job_selection`]). Only with neither is it
+/// inferred from the name, which cannot name a provider such as Antigravity's;
+/// a re-resolution that dropped the carried pin would move the thread onto
+/// the inferred provider on its next turn.
+///
 /// [`FileAgent::snapshot`]: crate::config::agents::FileAgent::snapshot
 fn resolve_host_agent(
     config_dir: &Path,
     agent_config_id: &str,
     job_model: Option<&str>,
+    carried: Option<&crate::models::ModelSelection>,
     project_path: Option<&Path>,
 ) -> Result<AgentSnapshot, String> {
     let file_agent =
@@ -431,10 +490,16 @@ fn resolve_host_agent(
             .map_err(|e| format!("Failed to load agent config '{agent_config_id}': {e}"))?
             .ok_or_else(|| format!("Agent config '{agent_config_id}' not found"))?;
     let mut snapshot = file_agent.snapshot();
-    // The agent's own selection supplies the provider when it names the job's
-    // model (a provider no name reveals, such as Antigravity's).
-    if job_model.is_some() {
-        snapshot.selection = super::node_selection::pinned(job_model, snapshot.selection.as_ref());
+    if let Some(model) = job_model {
+        let names_job_model =
+            |selection: &&crate::models::ModelSelection| selection.model.as_str() == model;
+        let speaker = snapshot
+            .selection
+            .as_ref()
+            .filter(names_job_model)
+            .or(carried.filter(names_job_model))
+            .cloned();
+        snapshot.selection = super::node_selection::pinned(job_model, speaker.as_ref());
     }
     Ok(snapshot)
 }

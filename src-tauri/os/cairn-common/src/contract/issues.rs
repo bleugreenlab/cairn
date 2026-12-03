@@ -82,7 +82,15 @@ pub(crate) const PROJECT_THREADS_CONTRACT: ResourceContract = ResourceContract {
             KeyType::Str,
             "the thread's one identifier: a stable non-numeric name",
         )],
-        optional: &[KeySpec::new("jurisdiction", KeyType::Str, ""), CONTENT],
+        optional: &[
+            KeySpec::new("jurisdiction", KeyType::Str, ""),
+            CONTENT,
+            KeySpec::new(
+                "model",
+                KeyType::Any,
+                "the model the thread starts on: {backend, model} (e.g. {backend:\"agy\", model:\"gemini-4-neon-high\"}), or a bare name whose provider the name itself implies; default: the Thread agent's selection",
+            ),
+        ],
         label: "create thread",
         example: "write({changes:[{target:\"cairn://p/PROJECT/threads\",mode:\"append\",payload:{name:\"topic\"}}]})",
     }],

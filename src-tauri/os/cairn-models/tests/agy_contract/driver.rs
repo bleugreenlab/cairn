@@ -308,6 +308,7 @@ impl Contract {
             child,
             lines,
             stderr,
+            raw: Vec::new(),
             init: None,
             conversation,
             last: None,
@@ -596,6 +597,8 @@ pub struct Agy {
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     stderr: Arc<Mutex<String>>,
+    /// Every stdout line read so far, verbatim, for [`Agy::record`].
+    raw: Vec<String>,
     pub init: Option<Init>,
     pub conversation: Option<String>,
     last: Option<TurnTracker>,
@@ -616,6 +619,7 @@ impl Agy {
         let wait = deadline.saturating_duration_since(Instant::now());
         match self.lines.recv_timeout(wait) {
             Ok(line) => {
+                self.raw.push(line.clone());
                 let event = parse_event(&line)?;
                 if let AgyEvent::Init(init) = &event {
                     self.conversation
@@ -714,7 +718,23 @@ impl Agy {
     pub fn stderr(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+
+    /// Write every stdout line this process printed to `<name>.jsonl` in the
+    /// directory `CAIRN_AGY_CONTRACT_RECORD` names, the raw material of a
+    /// wire fixture. Nothing is written when it is unset.
+    pub fn record(&self, name: &str) -> Outcome {
+        let Some(dir) = std::env::var_os(RECORD_ENV) else {
+            return Ok(());
+        };
+        let path = Path::new(&dir).join(format!("{name}.jsonl"));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, self.raw.join("\n") + "\n"))
+            .map_err(|error| format!("recording {} failed: {error}", path.display()))
+    }
 }
+
+/// Where [`Agy::record`] writes a case's raw stdout, when set.
+const RECORD_ENV: &str = "CAIRN_AGY_CONTRACT_RECORD";
 
 impl Drop for Agy {
     fn drop(&mut self) {

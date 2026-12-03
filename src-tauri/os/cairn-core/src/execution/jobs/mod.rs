@@ -180,7 +180,7 @@ pub(crate) use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
 // Delegation reaches the host-execution invariant here: a job that arrives at
 // delegation with no execution gets one carrying its OWN agent, not an empty
 // agents map.
-pub(crate) use snapshots::{ensure_host_agent_snapshot, SnapshotFreshness};
+pub(crate) use snapshots::{ensure_host_agent_snapshot, seat_job_selection, SnapshotFreshness};
 // The agent-snapshot editor establishes a session job's host through this before
 // the job's first turn, so a thread is configurable before it has ever run.
 pub use snapshots::ensure_job_agent_snapshot;

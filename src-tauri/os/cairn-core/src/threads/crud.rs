@@ -74,25 +74,7 @@ pub async fn update_with_lifecycle(
         .await;
     }
     if let Some(selection) = selection {
-        let thread_id = outcome.thread.id.clone();
-        let session_job_id = db
-            .read(move |conn| {
-                let thread_id = thread_id.clone();
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            &format!(
-                                "SELECT j.id FROM jobs j
-                                 WHERE j.thread_id = ?1 AND {}
-                                 ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
-                                super::SESSION_JOB_SHAPE
-                            ),
-                            params![thread_id],
-                        )
-                        .await?;
-                    rows.next().await?.map(|row| row.text(0)).transpose()
-                })
-            })
+        let session_job_id = session_job_id(db, &outcome.thread.id)
             .await?
             .ok_or_else(|| {
                 CairnError::Internal("thread has no session job after model edit".into())
@@ -118,6 +100,30 @@ pub async fn update_with_lifecycle(
         .map_err(CairnError::Internal)?;
     }
     Ok(outcome)
+}
+
+/// The thread's current session job.
+async fn session_job_id(db: &LocalDb, thread_id: &str) -> Result<Option<String>, CairnError> {
+    let thread_id = thread_id.to_string();
+    Ok(db
+        .read(move |conn| {
+            let thread_id = thread_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT j.id FROM jobs j
+                             WHERE j.thread_id = ?1 AND {}
+                             ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
+                            super::SESSION_JOB_SHAPE
+                        ),
+                        params![thread_id],
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
+        })
+        .await?)
 }
 
 /// A thread model edit as the catalog resolves it
@@ -290,22 +296,79 @@ async fn allocate_placeholder_name(
 }
 
 /// Admit an explicit creation-time model before allocating any thread state.
-/// Host-facing creation uses the same catalog and runtime-representability
-/// checks as edits; trusted imports and fixtures use the persistence primitive.
+/// Host-facing creation resolves it through the same catalog as edits; trusted
+/// imports and fixtures use the persistence primitive.
+///
+/// Unlike an edit, creation can carry a provider the model's name does not
+/// imply: the new session job has no host yet, so the selection is seated as
+/// its agent's pin ([`crate::execution::jobs::seat_job_selection`]), which
+/// every later turn resolves the provider from. Such a selection must name its
+/// provider; one that reached it only because the catalog resolved a bare
+/// name is refused, so a Gemini model is never placed on Antigravity, or
+/// anywhere else, by its spelling (tenet 1472).
 pub async fn create_with_admission(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     mut input: CreateThread,
 ) -> Result<Thread, CairnError> {
+    let mut seat = None;
     if let Some(requested) = input.model.take() {
-        input.model = Some(resolve_model_for_project(
+        let provider = Some(requested.backend.as_str()).filter(|backend| !backend.is_empty());
+        let resolved = crate::execution::provider_change::resolve_model_edit(
             orch,
             Some(&input.project_id),
-            Some(&requested.backend),
+            provider,
             requested.model.as_str(),
-        )?);
+        )
+        .map_err(CairnError::Internal)?;
+        let inferred = crate::backends::resolved_backend_for_model(resolved.model.as_str());
+        if inferred != resolved.backend {
+            if !names_provider(provider, requested.model.as_str(), &resolved.backend) {
+                return Err(CairnError::Internal(format!(
+                    "'{requested}' resolves to {provider}'s '{native}', whose name does not say \
+                     which provider runs it; name the provider with the model, as \
+                     {{backend: \"{provider}\", model: \"{native}\"}}",
+                    requested = requested.model.as_str().trim(),
+                    provider = resolved.backend,
+                    native = resolved.model,
+                )));
+            }
+            seat = Some(resolved.clone());
+        }
+        input.model = Some(resolved);
     }
-    create(db, input).await
+    let thread = create(db, input).await?;
+    if let Some(selection) = seat {
+        let seated = match session_job_id(db, &thread.id).await? {
+            Some(job_id) => {
+                crate::execution::jobs::seat_job_selection(orch, &job_id, &selection).await
+            }
+            None => Err("the created thread has no session job".to_string()),
+        };
+        // A thread whose pin did not land would run its first turn on the
+        // provider its model's name implies, so it is not left behind.
+        if let Err(error) = seated {
+            if let Err(cleanup) = delete(db, orch.services.emitter.as_ref(), &thread.id).await {
+                tracing::error!(thread_id = %thread.id, %cleanup, "failed to remove a thread whose model could not be seated");
+            }
+            return Err(CairnError::Internal(format!(
+                "could not seat {}/{} as the new thread's model: {error}",
+                selection.backend, selection.model
+            )));
+        }
+    }
+    Ok(thread)
+}
+
+/// Whether a creation request named `backend` itself, as its selection's
+/// provider or as a `backend/model` qualifier, rather than leaving the catalog
+/// to find it from a bare name.
+fn names_provider(provider: Option<&str>, requested: &str, backend: &str) -> bool {
+    provider == Some(backend)
+        || requested
+            .trim()
+            .split_once('/')
+            .is_some_and(|(qualifier, _)| qualifier.eq_ignore_ascii_case(backend))
 }
 
 pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnError> {
