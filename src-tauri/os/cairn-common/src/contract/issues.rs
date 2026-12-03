@@ -290,8 +290,8 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
                 ),
                 KeySpec::new(
                     "model",
-                    KeyType::Str,
-                    "model this thread's session runs on; effective next turn",
+                    KeyType::Any,
+                    "model this thread's session runs on: {backend, model} or a bare name whose provider the name implies; crossing providers closes the current session and requires Continue to launch its successor",
                 ),
                 PLACEMENT_DEFAULT_EXECUTOR,
             ],

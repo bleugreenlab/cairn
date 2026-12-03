@@ -1955,7 +1955,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     }
 
     // ---- Reload job with its durable branch coordinate and model --------
-    let job = run_db(load_job(
+    let mut job = run_db(load_job(
         owning_db.clone(),
         job_id.to_string(),
         "Job not found after branch preparation",
@@ -1964,7 +1964,8 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     // ---- Agent config ---------------------------------------------------
     let project_path = Some(PathBuf::from(repo_path.clone()));
 
-    let agent_config = load_agent_config(orch, &job, project_path.as_deref())?;
+    let agent_config =
+        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
     log::info!("[prepare_job] job {job_id}: loaded agent config");
 
     // ---- Create session + run record --------------------------------------
@@ -3345,7 +3346,8 @@ fn continue_job_launch_locked_inner(
         return Err(refusal);
     }
 
-    let current_session_id = job.current_session_id.as_ref().ok_or_else(|| {
+    let session_id_at_launch = job.current_session_id.clone();
+    let current_session_id = session_id_at_launch.as_ref().ok_or_else(|| {
         if job.status == "blocked" {
             "This job has no agent session to resume. A command checkpoint is resolved by confirming it (an override that continues the workflow).".to_string()
         } else {
@@ -3512,7 +3514,8 @@ fn continue_job_launch_locked_inner(
     );
 
     let step_started = std::time::Instant::now();
-    let agent_config = load_agent_config(orch, &job, project_path.as_deref())?;
+    let agent_config =
+        super::config_loading::load_launch_agent_config(orch, &mut job, project_path.as_deref())?;
     emit_resume_step("resume_step_agent_config", step_started, resume_id, job_id);
     crate::scratch::ensure_job_scratch_dir(job_id, None);
 

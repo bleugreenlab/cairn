@@ -260,6 +260,18 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         return Ok(());
     }
 
+    // A launch may have loaded its job before a model edit acquired this lock.
+    // Never refresh away the newer pin using that stale model.
+    let current_model = if freshness == SnapshotFreshness::Tracking {
+        db.query_opt_text(
+            "SELECT model FROM jobs WHERE execution_id = ?1 AND agent_config_id = ?2 AND thread_id IS NOT NULL AND parent_job_id IS NULL LIMIT 1",
+            (execution_id.to_string(), agent_config_id.to_string()),
+        ).await.map_err(|error| db_error("Failed to read tracking host model", error))?
+    } else {
+        None
+    };
+    let job_model = current_model.as_deref().or(job_model);
+
     // Establishing the invariant is loud; keeping it CURRENT is not. A stored
     // snapshot is already a complete answer for the fence walk, so an agent
     // definition that momentarily will not resolve — renamed, mid-edit, a config
@@ -325,10 +337,9 @@ pub async fn ensure_job_agent_snapshot(
     ensure_host_agent_snapshot(orch, &job, project_path.as_deref(), freshness).await
 }
 
-/// Establish a new thread session job's host with `selection` as its agent's
-/// pin, for a thread created on a selection whose provider its model's name
-/// does not carry (an Antigravity Gemini model, an Ollama tag, a custom
-/// provider's model).
+/// Seat a thread session job's explicit selection in its host, creating the
+/// host if needed. Existing agent customizations and tracking status survive.
+/// The job model and existing host pin are written in one transaction.
 ///
 /// `jobs.model` stores only the name, and every turn re-resolves an unedited
 /// host from the agent files and that name; the pin seated here is the
@@ -343,28 +354,86 @@ pub(crate) async fn seat_job_selection(
     let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
-    let job = load_job(owning, job_id.to_string(), "Job not found").await?;
-    if job.model.as_deref() != Some(selection.model.as_str()) {
-        return Err(format!(
-            "job {job_id} runs '{}', not the '{}' a selection was to be seated for",
-            job.model.as_deref().unwrap_or("no model"),
-            selection.model
-        ));
-    }
-    if job.execution_id.is_some() {
-        return Err(format!(
-            "job {job_id} already has a host; its agent's selection is edited through the agent editor"
-        ));
-    }
+    let mut job = load_job(owning.clone(), job_id.to_string(), "Job not found").await?;
     let project_path = load_project_path(orch.db.clone(), job.project_id.clone()).await?;
-    create_host_execution(
+    job.model = Some(selection.model.to_string());
+    let execution_id = create_host_execution(
         orch,
         &job,
         job.agent_config_id.as_deref(),
         Some(selection),
         project_path.as_deref(),
     )
-    .await
+    .await?;
+    let agent_id = job
+        .agent_config_id
+        .as_deref()
+        .ok_or("the job has no agent to pin")?;
+    // Older delegation hosts may not yet carry their own thread agent.
+    ensure_execution_agent_snapshot(
+        orch,
+        &execution_id,
+        agent_id,
+        job.model.as_deref(),
+        project_path.as_deref(),
+        SnapshotFreshness::for_job(&job),
+    )
+    .await?;
+    let lock = orch.execution_lock(&execution_id);
+    let _guard = lock.lock().await;
+    let selection = selection.clone();
+    let job_id = job_id.to_string();
+    let agent_id = agent_id.to_string();
+    let host_id = execution_id.clone();
+    owning
+        .write(move |conn| {
+            let selection = selection.clone();
+            let job_id = job_id.clone();
+            let agent_id = agent_id.clone();
+            let host_id = host_id.clone();
+            Box::pin(async move {
+                seat_job_selection_conn(conn, &host_id, &job_id, &agent_id, &selection).await
+            })
+        })
+        .await
+        .map_err(|error| db_error("Failed to seat job selection", error))?;
+    Ok(execution_id)
+}
+
+/// Seat the pair inside a caller's transaction while it holds the execution
+/// lock. Snapshot edits use this same writer so the pin cannot be replayed
+/// over a newer edit after the lock is released.
+pub(crate) async fn seat_job_selection_conn(
+    conn: &crate::storage::TrackedConnection,
+    execution_id: &str,
+    job_id: &str,
+    agent_id: &str,
+    selection: &crate::models::ModelSelection,
+) -> crate::storage::DbResult<()> {
+    let mut snapshot = load_execution_snapshot_conn(conn, execution_id)
+        .await?
+        .ok_or_else(|| crate::storage::DbError::Row("the host has no snapshot".into()))?;
+    let agent = snapshot
+        .agents
+        .get_mut(agent_id)
+        .ok_or_else(|| crate::storage::DbError::Row("the host has no job agent".into()))?;
+    agent.selection = Some(selection.clone());
+    let json = snapshot.to_json().map_err(crate::storage::DbError::Row)?;
+    conn.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        (json, execution_id),
+    )
+    .await?;
+    conn.execute(
+        "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3",
+        (
+            selection.model.to_string(),
+            chrono::Utc::now().timestamp(),
+            job_id,
+        ),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Create the passive host execution for a job that owns no recipe, seeded with
@@ -470,9 +539,9 @@ async fn create_host_execution(
 /// model change on the job flows into the snapshot on the next turn with no
 /// second write path.
 ///
-/// The model's provider comes from a selection naming that same model: the
-/// agent definition's own, else `carried`, the one the host already holds (a
-/// pin seated at creation, [`seat_job_selection`]). Only with neither is it
+/// The model's provider comes from a selection naming that same model:
+/// `carried`, the explicit pin the host already holds, else the agent
+/// definition's own selection. Only with neither is it
 /// inferred from the name, which cannot name a provider such as Antigravity's;
 /// a re-resolution that dropped the carried pin would move the thread onto
 /// the inferred provider on its next turn.
@@ -493,11 +562,9 @@ fn resolve_host_agent(
     if let Some(model) = job_model {
         let names_job_model =
             |selection: &&crate::models::ModelSelection| selection.model.as_str() == model;
-        let speaker = snapshot
-            .selection
-            .as_ref()
+        let speaker = carried
             .filter(names_job_model)
-            .or(carried.filter(names_job_model))
+            .or(snapshot.selection.as_ref().filter(names_job_model))
             .cloned();
         snapshot.selection = super::node_selection::pinned(job_model, speaker.as_ref());
     }
@@ -1243,6 +1310,35 @@ mod host_snapshot_tests {
         selection::serve_claude_and_codex(&fx.orch, selection::two_makers());
         select_job_model(&fx.orch, &fx.db, &fx.job("j").await, None).unwrap();
         assert_eq!(fx.orch.job_selection("j").unwrap().as_ref(), Some(&stored));
+
+        // Historical launch options must not replace an explicit provider edit
+        // simply because two providers use the same native model id.
+        let mut stale_job = fx.job("j").await;
+        let custom = crate::models::ModelSelection::new("custom", Model::new("gpt-5.6-sol"));
+        seat_job_selection(&fx.orch, "j", &custom).await.unwrap();
+        let agent =
+            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(agent.selection.as_ref(), Some(&custom));
+
+        // Capture must also replace a predecessor model read before the edit,
+        // so launch never combines its spelling with another provider's pin.
+        let neon = crate::models::ModelSelection::new("agy", Model::new("gemini-4-neon-high"));
+        seat_job_selection(&fx.orch, "j", &neon).await.unwrap();
+        let agent =
+            super::super::config_loading::load_launch_agent_config(&fx.orch, &mut stale_job, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(stale_job.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            crate::backends::effective_backend_name(
+                agent.selection.as_ref(),
+                stale_job.model.as_deref()
+            )
+            .as_deref(),
+            Some("agy"),
+        );
     }
 
     /// A thread that already ran on a provider before it had a stored choice
@@ -1302,7 +1398,7 @@ mod host_snapshot_tests {
     #[tokio::test]
     async fn backfill_repairs_a_delegation_only_snapshot_and_keeps_its_packets() {
         let fx = fixture("host-snapshot-backfill-delegation.db").await;
-        seed_thread_session(&fx, None).await;
+        seed_thread_session(&fx, Some("opus")).await;
 
         let delegated = serde_json::json!({
             "id": "pkt-1",
@@ -1346,14 +1442,37 @@ mod host_snapshot_tests {
             .await
             .unwrap();
 
-        let execution_id = fx.ensure("j", SnapshotFreshness::Tracking).await;
+        let stale_job = fx.job("j").await;
+        let selection = crate::models::ModelSelection::new("agy", Model::new("gemini-4-neon-high"));
+        let execution_id = seat_job_selection(&fx.orch, "j", &selection).await.unwrap();
+        fx.write_agent(
+            "thread",
+            &thread_agent("Revised while tracking.")
+                .replace("models: [lg]", "models: [claude/gemini-4-neon-high]"),
+        );
+        // A continuation that loaded the predecessor model before the edit must
+        // not overwrite the newer explicit provider when it eventually refreshes.
+        ensure_host_agent_snapshot(&fx.orch, &stale_job, None, SnapshotFreshness::Tracking)
+            .await
+            .unwrap();
 
         assert_eq!(
             execution_id, "e",
             "the repair is in place, not a second host"
         );
         let repaired = fx.snapshot("e").await;
-        assert!(repaired.agents.contains_key("thread"));
+        assert_eq!(
+            repaired.agents["thread"].selection.as_ref(),
+            Some(&selection)
+        );
+        assert_eq!(repaired.agents["thread"].edited_at, None);
+        assert!(repaired.agents["thread"]
+            .prompt
+            .contains("Revised while tracking."));
+        assert_eq!(
+            fx.job("j").await.model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
         assert!(
             repaired.agents.contains_key("pr-review"),
             "the delegated agent must survive the repair"

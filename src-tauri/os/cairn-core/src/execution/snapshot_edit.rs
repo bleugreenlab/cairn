@@ -107,7 +107,26 @@ pub async fn update_execution_agent(
 
     let job_ids = load_agent_job_ids(db, execution_id, agent_id).await?;
 
-    update_agent_snapshot(db, execution_id, &updated_json, edit).await?;
+    let mut thread_pins = Vec::new();
+    if let Some(selection) = normalized_snapshot.selection.as_ref() {
+        for job_id in &job_ids {
+            let is_thread_session = db
+                .query_text(
+                    &format!(
+                        "SELECT id FROM jobs j WHERE id = ?1 AND j.thread_id IS NOT NULL AND {}",
+                        crate::threads::SESSION_JOB_SHAPE
+                    ),
+                    (job_id.clone(),),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some();
+            if is_thread_session {
+                thread_pins.push((job_id.clone(), agent_id.to_string(), selection.clone()));
+            }
+        }
+    }
+    update_agent_snapshot(db, execution_id, &updated_json, edit, &thread_pins).await?;
     drop(snapshot_guard);
 
     if let Some(selection) = normalized_snapshot.selection.as_ref() {
@@ -217,7 +236,17 @@ async fn propagate_agent_changes_to_processes(
             continue;
         };
 
-        if let Some(selection) = &agent_snapshot.selection {
+        let session_backend = crate::sessions::queries::get(&owning, &session_id)
+            .await
+            .ok()
+            .map(|session| session.backend);
+        // Only the process's own provider can accept its native model id.
+        // A cross-provider successor has no process until Continue.
+        if let Some(selection) = agent_snapshot
+            .selection
+            .as_ref()
+            .filter(|selection| session_backend.as_deref() == Some(selection.backend.as_str()))
+        {
             let model_str = selection.model.to_string();
             if let Err(e) =
                 crate::backends::stdin::send_set_model(process_state, &run_id, &model_str)
@@ -320,30 +349,40 @@ fn changed_keys(before: Option<&AgentSnapshot>, after: &AgentSnapshot) -> Vec<St
 
 /// Persist the edited snapshot itself, and the record of the edit.
 ///
-/// The per-job model deliberately does NOT travel with this write. Updating
-/// every job's model up front and rotating afterwards is what let a snapshot
-/// edit strand a prefix of its jobs on the new model while their sessions still
-/// ran the old provider; each job's model now commits with that job's own
-/// transition, so a failure part-way leaves the remaining jobs untouched rather
-/// than half-changed.
+/// A thread's pin commits with the edited snapshot and audit record before
+/// the shared provider-change operation closes the old session and records
+/// the successor and boundary. No new provider process starts until Continue.
 async fn update_agent_snapshot(
     db: &LocalDb,
     execution_id: &str,
     snapshot_json: &str,
     edit: Option<AgentEdit>,
+    thread_pins: &[(String, String, crate::models::ModelSelection)],
 ) -> Result<(), String> {
+    let thread_pins = thread_pins.to_vec();
     let execution_id = execution_id.to_string();
     let snapshot_json = snapshot_json.to_string();
     db.write(|conn| {
         let execution_id = execution_id.clone();
         let snapshot_json = snapshot_json.clone();
         let edit = edit.clone();
+        let thread_pins = thread_pins.clone();
         Box::pin(async move {
             conn.execute(
                 "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
                 params![snapshot_json.as_str(), execution_id.as_str()],
             )
             .await?;
+            for (job_id, agent_id, selection) in thread_pins {
+                crate::execution::jobs::seat_job_selection_conn(
+                    conn,
+                    &execution_id,
+                    &job_id,
+                    &agent_id,
+                    &selection,
+                )
+                .await?;
+            }
             if let Some(edit) = edit {
                 conn.execute(
                     "INSERT INTO execution_agent_edits

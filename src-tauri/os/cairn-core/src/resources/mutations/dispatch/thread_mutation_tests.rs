@@ -206,7 +206,44 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     assert_eq!(job_model.as_deref(), Some("gemini-4-neon-high"));
     assert_eq!(backend, "agy");
 
-    // What every turn asks: the host snapshot's selection beside `jobs.model`,
+    // Exercise an edit on an already established host, including a bare id
+    // refusal before seating the explicit pair again.
+    let edit = |model| ChangeItem {
+        target: "cairn://p/prj/neon".into(),
+        mode: ChangeMode::Patch,
+        payload: Some(serde_json::json!({"model": model})),
+    };
+    apply(&orch, &edit(serde_json::json!("opus")))
+        .await
+        .unwrap();
+    assert!(apply(&orch, &edit(serde_json::json!("gemini-4-neon-high")))
+        .await
+        .is_err());
+    assert_eq!(
+        orch.db
+            .local
+            .query_text("SELECT model FROM jobs WHERE id = ?1", (job_id.clone(),))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("opus"),
+        "a refused bare edit preserves the previous model"
+    );
+    apply(
+        &orch,
+        &edit(serde_json::json!({"backend":"agy", "model":"gemini-4-neon-high"})),
+    )
+    .await
+    .unwrap();
+
+    let job_model = orch
+        .db
+        .local
+        .query_text("SELECT model FROM jobs WHERE id = ?1", (job_id.clone(),))
+        .await
+        .unwrap();
+    assert_eq!(job_model.as_deref(), Some("gemini-4-neon-high"));
+    // What every turn asks: the host snapshot's selection beside jobs.model,
     // before and after the per-turn tracking refresh.
     for refresh in [false, true] {
         if refresh {
@@ -281,6 +318,13 @@ async fn seeded_orch_with_emitter() -> (Orchestrator, Arc<CapturingEmitter>) {
             error: None,
         });
     }
+    let agents = orch.config_dir.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("thread.md"),
+        "---\nname: Thread\ndescription: Holds a topic\nmodels: [lg]\n---\nHold the topic.\n",
+    )
+    .unwrap();
     (orch, emitter)
 }
 
@@ -379,8 +423,15 @@ async fn same_provider_thread_model_patch_keeps_the_native_session() {
 }
 
 #[tokio::test]
-async fn cross_provider_thread_model_patch_rotates_at_edit_time() {
+async fn cross_provider_thread_model_edits_rotate_at_edit_time() {
     let orch = seeded_orch().await;
+    let mut enabled = orch.enabled_providers();
+    enabled.push(crate::backends::agy::AGY_BACKEND_KEY.to_string());
+    orch.update_settings(crate::models::UpdateSettings {
+        enabled_providers: Some(enabled),
+        ..Default::default()
+    })
+    .unwrap();
     let thread_id = seed_thread(&orch).await;
     let job_id = session_job_id(&orch).await;
     let (source_id, _) = current_session(&orch, &thread_id).await;
@@ -388,7 +439,7 @@ async fn cross_provider_thread_model_patch_rotates_at_edit_time() {
         .local
         .execute(
             "UPDATE sessions SET backend = 'codex' WHERE id = ?1",
-            (source_id.clone(),),
+            (source_id,),
         )
         .await
         .unwrap();
@@ -400,35 +451,155 @@ async fn cross_provider_thread_model_patch_rotates_at_edit_time() {
         )
         .await
         .unwrap();
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO runs (id, job_id, project_id, status, created_at, updated_at)
-             VALUES ('provider-change-run', ?1, 'p', 'live', 1, 1)",
-            (job_id.clone(),),
-        )
-        .await
-        .unwrap();
-
-    // A task this session spawned carries the thread's id too. The edit must
-    // address the session job by its shape, never "a job of this thread", or a
-    // completed task would be re-modelled by an edit that has nothing to do with
-    // the model it actually ran on.
+    // A task carrying this thread id is not the thread's session job.
     orch.db
         .local
         .execute(
             "INSERT INTO jobs (id, thread_id, parent_job_id, project_id, node_name,
-                               uri_segment, status, model, created_at, updated_at)
-             VALUES ('decoy-task', ?1, ?2, 'p', 'Survey', 'survey', 'complete', 'sonnet', 9, 9)",
+                           uri_segment, status, model, created_at, updated_at)
+         VALUES ('decoy-task', ?1, ?2, 'p', 'Survey', 'survey', 'complete', 'sonnet', 9, 9)",
             (thread_id.clone(), job_id.clone()),
         )
         .await
         .unwrap();
 
-    apply(&orch, &patch(serde_json::json!({ "model": "fable" })))
-        .await
-        .unwrap();
+    for (index, (snapshot_edit, backend, model)) in [
+        (false, "claude", "fable"),
+        (false, "agy", "gemini-4-neon-high"),
+        (true, "claude", "fable"),
+        (true, "agy", "gemini-4-neon-high"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (source_id, source_backend) = current_session(&orch, &thread_id).await;
+        let run_id = format!("provider-change-run-{index}");
+        orch.db.local.execute(
+            "INSERT INTO runs (id, job_id, project_id, session_id, status, created_at, updated_at)
+             VALUES (?1, ?2, 'p', ?3, 'live', 1, 1)",
+            (run_id.clone(), job_id.clone(), source_id.clone()),
+        ).await.unwrap();
+        let selection =
+            crate::models::ModelSelection::new(backend, crate::models::Model::new(model));
+        if snapshot_edit {
+            let execution_id = crate::execution::jobs::ensure_job_agent_snapshot(&orch, &job_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let json = orch
+                .db
+                .local
+                .query_text(
+                    "SELECT snapshot FROM executions WHERE id = ?1",
+                    (execution_id.clone(),),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let mut agent =
+                crate::config::snapshot_migrate::load(&json).unwrap().agents["thread"].clone();
+            agent.selection = Some(selection.clone());
+            crate::execution::snapshot_edit::update_execution_agent(
+                &orch,
+                &execution_id,
+                "thread",
+                agent,
+                None,
+            )
+            .await
+            .unwrap();
+        } else {
+            apply(
+                &orch,
+                &patch(serde_json::json!({
+                    "model": {"backend": backend, "model": model}
+                })),
+            )
+            .await
+            .unwrap();
+        }
 
+        let (successor_id, successor_backend) = current_session(&orch, &thread_id).await;
+        assert_ne!(
+            successor_id, source_id,
+            "the edit eagerly creates a successor"
+        );
+        assert_eq!(successor_backend, backend);
+        assert_eq!(
+            session_model(&orch, &thread_id).await.as_deref(),
+            Some(model)
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_one(
+                    "SELECT status, terminal_reason, replaced_by_id FROM sessions WHERE id = ?1",
+                    (source_id,),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+                )
+                .await
+                .unwrap(),
+            (
+                "closed".into(),
+                Some("provider_change".into()),
+                Some(successor_id.clone())
+            ),
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_one(
+                    "SELECT status, exit_reason FROM runs WHERE id = ?1",
+                    (run_id.clone(),),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap(),
+            ("exited".into(), Some("provider_change".into())),
+        );
+        let successor = crate::sessions::queries::get(&orch.db.local, &successor_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            successor.backend_id, None,
+            "Continue has not launched a native session"
+        );
+        assert!(orch
+            .process_state
+            .find_process_by_session(&successor_id)
+            .is_none());
+        let boundary = orch.db.local.query_text(
+            "SELECT data FROM events WHERE run_id = ?1 AND event_type = 'system:session_boundary'",
+            (run_id,),
+        ).await.unwrap().expect("provider-change boundary at the edit");
+        let boundary: serde_json::Value = serde_json::from_str(&boundary).unwrap();
+        assert_eq!(boundary["raw"]["kind"], "provider_change");
+        assert_eq!(boundary["raw"]["fromBackend"], source_backend);
+        assert_eq!(boundary["raw"]["toBackend"], backend);
+        assert_eq!(boundary["raw"]["model"], model);
+
+        crate::execution::jobs::ensure_job_agent_snapshot(&orch, &job_id)
+            .await
+            .unwrap();
+        let json = orch.db.local.query_text(
+            "SELECT e.snapshot FROM executions e JOIN jobs j ON j.execution_id = e.id WHERE j.id = ?1",
+            (job_id.clone(),),
+        ).await.unwrap().unwrap();
+        let snapshot = crate::config::snapshot_migrate::load(&json).unwrap();
+        assert_eq!(
+            snapshot.agents["thread"].selection.as_ref(),
+            Some(&selection)
+        );
+        assert_eq!(
+            crate::backends::effective_backend_name(
+                snapshot.agents["thread"].selection.as_ref(),
+                Some(model),
+            )
+            .as_deref(),
+            Some(backend),
+            "the Continue launch keeps the seated provider after refresh",
+        );
+    }
     assert_eq!(
         orch.db
             .local
@@ -437,72 +608,8 @@ async fn cross_provider_thread_model_patch_rotates_at_edit_time() {
             .unwrap()
             .as_deref(),
         Some("sonnet"),
-        "a spawned task keeps the model it ran with"
+        "a spawned task keeps the model it ran with",
     );
-
-    let (successor_id, successor_backend) = current_session(&orch, &thread_id).await;
-    assert_ne!(
-        successor_id, source_id,
-        "the edit eagerly mints a successor"
-    );
-    assert_eq!(successor_backend, "claude");
-    assert_eq!(
-        orch.db
-            .local
-            .query_one(
-                "SELECT status, terminal_reason, replaced_by_id FROM sessions WHERE id = ?1",
-                (source_id,),
-                |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
-            )
-            .await
-            .unwrap(),
-        (
-            "closed".into(),
-            Some("provider_change".into()),
-            Some(successor_id.clone())
-        )
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_text(
-                "SELECT current_session_id FROM jobs WHERE id = ?1",
-                (job_id,)
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(successor_id.as_str())
-    );
-    assert_eq!(
-        orch.db
-            .local
-            .query_one(
-                "SELECT status, exit_reason FROM runs WHERE id = 'provider-change-run'",
-                (),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .unwrap(),
-        ("exited".into(), Some("provider_change".into()))
-    );
-    let boundary = orch
-        .db
-        .local
-        .query_text(
-            "SELECT data FROM events WHERE run_id = 'provider-change-run' AND event_type = 'system:session_boundary'",
-            (),
-        )
-        .await
-        .unwrap()
-        .expect("provider-change boundary");
-    // The typed detail rides in the event's `raw`, which is where every
-    // transcript reader — the row model included — looks for it.
-    let boundary: serde_json::Value = serde_json::from_str(&boundary).unwrap();
-    assert_eq!(boundary["raw"]["kind"], "provider_change");
-    assert_eq!(boundary["raw"]["fromBackend"], "codex");
-    assert_eq!(boundary["raw"]["toBackend"], "claude");
-    assert_eq!(boundary["raw"]["model"], "fable");
 }
 
 async fn session_job_id(orch: &Orchestrator) -> String {

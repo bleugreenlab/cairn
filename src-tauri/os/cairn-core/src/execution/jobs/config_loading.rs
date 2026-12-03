@@ -1,6 +1,34 @@
 use super::*;
 use cairn_config::library::LibraryRoots;
 
+/// Capture the thread's model and agent snapshot under the same execution lock
+/// used by pin writers. A launch already preparing may have loaded its job
+/// before an edit; combining that old model with the new pin would infer a
+/// provider that neither selection named.
+pub(super) fn load_launch_agent_config(
+    orch: &Orchestrator,
+    job: &mut DbJob,
+    project_path: Option<&Path>,
+) -> Result<Option<AgentConfig>, String> {
+    if crate::threads::owner_of_job(job) != crate::threads::JobOwner::Thread {
+        return load_agent_config(orch, job, project_path);
+    }
+    let Some(execution_id) = job.execution_id.clone() else {
+        return load_agent_config(orch, job, project_path);
+    };
+    run_db_borrowed(async {
+        let lock = orch.execution_lock(&execution_id);
+        let _guard = lock.lock().await;
+        let owning = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
+            .await
+            .map_err(|error| error.to_string())?;
+        job.model = load_job(owning, job.id.clone(), "Job not found at launch")
+            .await?
+            .model;
+        load_agent_config(orch, job, project_path)
+    })
+}
+
 /// Load agent config for a job — tries execution snapshot first, falls back to
 /// config files — with the model the job launched on.
 ///
@@ -25,7 +53,10 @@ pub(super) fn load_agent_config(
                 agent.selection = Some(record.chosen);
                 agent.extras = Some(record.extras);
             }
-            Some(selection) if selection.model == record.chosen.model => {
+            Some(selection)
+                if selection.backend == record.chosen.backend
+                    && selection.model == record.chosen.model =>
+            {
                 agent.selection = Some(record.chosen);
                 if agent.extras.is_none() {
                     agent.extras = Some(record.extras);

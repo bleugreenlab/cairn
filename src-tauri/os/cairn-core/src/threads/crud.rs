@@ -32,9 +32,8 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
     })
 }
 
-/// Update a thread and immediately enact any provider change implied by its
-/// model. Host-facing edit surfaces use this wrapper so the database edit and
-/// session lifecycle cannot drift apart.
+/// Update a thread, seat its explicit model, and apply any provider change.
+/// Crossing providers closes the old session; Continue starts its successor.
 pub async fn update_with_lifecycle(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -79,16 +78,11 @@ pub async fn update_with_lifecycle(
             .ok_or_else(|| {
                 CairnError::Internal("thread has no session job after model edit".into())
             })?;
-        // Refresh the tracking host now rather than waiting for the next turn,
-        // so jobs.model and the effective snapshot selection change together.
-        // The snapshot is derived state a launch re-resolves regardless, so a
-        // host that cannot be resolved is reported and stepped over rather than
-        // failing the operator's edit.
-        if let Err(error) =
-            crate::execution::jobs::ensure_job_agent_snapshot(orch, &session_job_id).await
-        {
-            log::warn!("Failed to refresh a thread's host snapshot after a model edit: {error}");
-        }
+        // Seat the full pair before rotating so both the successor session and
+        // its later Continue launch resolve the explicit provider.
+        crate::execution::jobs::seat_job_selection(orch, &session_job_id, &selection)
+            .await
+            .map_err(CairnError::Internal)?;
         crate::execution::provider_change::apply_for_job(
             orch,
             db,
@@ -130,12 +124,8 @@ async fn session_job_id(db: &LocalDb, thread_id: &str) -> Result<Option<String>,
 /// ([`crate::execution::provider_change::resolve_model_edit`]), narrowed by
 /// `provider` when the model is bare.
 ///
-/// A thread's session job stores only the model's name, and every turn infers
-/// its provider from that name ([`crate::backends::resolved_backend_for_model`])
-/// unless the thread's agent snapshot pins that same model with its provider.
-/// An offer on a provider the name does not imply would be moved off it by
-/// the next turn, so it is refused here, pointing at the agent editor, whose
-/// selection carries the provider.
+/// A provider the model name cannot identify must be named explicitly.
+/// Creation and edits use the same admission and host-snapshot pin.
 pub(crate) async fn resolve_thread_model(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -153,16 +143,17 @@ fn resolve_model_for_project(
     provider: Option<&str>,
     requested: &str,
 ) -> Result<crate::models::ModelSelection, CairnError> {
+    let provider = provider.filter(|provider| !provider.is_empty());
     let resolved = crate::execution::provider_change::resolve_model_edit(
         orch, project_id, provider, requested,
     )
     .map_err(CairnError::Internal)?;
     let inferred = crate::backends::resolved_backend_for_model(resolved.model.as_str());
-    if inferred != resolved.backend {
+    if inferred != resolved.backend && !names_provider(provider, requested, &resolved.backend) {
         return Err(CairnError::Internal(format!(
-            "'{requested}' resolves to {provider}'s '{native}', but a thread's model edit stores \
-             only the model's name, from which each turn infers {inferred}; pin a {provider} \
-             model in the thread's agent editor, whose selection carries the provider",
+            "'{requested}' resolves to {provider}'s '{native}', whose name does not say \
+             which provider runs it; name the provider with the model, as \
+             {{backend: \"{provider}\", model: \"{native}\"}}",
             requested = requested.trim(),
             provider = resolved.backend,
             native = resolved.model,
@@ -299,8 +290,8 @@ async fn allocate_placeholder_name(
 /// Host-facing creation resolves it through the same catalog as edits; trusted
 /// imports and fixtures use the persistence primitive.
 ///
-/// Unlike an edit, creation can carry a provider the model's name does not
-/// imply: the new session job has no host yet, so the selection is seated as
+/// Creation and edits can carry a provider the model's name does not
+/// imply: the selection is seated as
 /// its agent's pin ([`crate::execution::jobs::seat_job_selection`]), which
 /// every later turn resolves the provider from. Such a selection must name its
 /// provider; one that reached it only because the catalog resolved a bare
@@ -314,25 +305,14 @@ pub async fn create_with_admission(
     let mut seat = None;
     if let Some(requested) = input.model.take() {
         let provider = Some(requested.backend.as_str()).filter(|backend| !backend.is_empty());
-        let resolved = crate::execution::provider_change::resolve_model_edit(
+        let resolved = resolve_model_for_project(
             orch,
             Some(&input.project_id),
             provider,
             requested.model.as_str(),
-        )
-        .map_err(CairnError::Internal)?;
-        let inferred = crate::backends::resolved_backend_for_model(resolved.model.as_str());
-        if inferred != resolved.backend {
-            if !names_provider(provider, requested.model.as_str(), &resolved.backend) {
-                return Err(CairnError::Internal(format!(
-                    "'{requested}' resolves to {provider}'s '{native}', whose name does not say \
-                     which provider runs it; name the provider with the model, as \
-                     {{backend: \"{provider}\", model: \"{native}\"}}",
-                    requested = requested.model.as_str().trim(),
-                    provider = resolved.backend,
-                    native = resolved.model,
-                )));
-            }
+        )?;
+        if crate::backends::resolved_backend_for_model(resolved.model.as_str()) != resolved.backend
+        {
             seat = Some(resolved.clone());
         }
         input.model = Some(resolved);
@@ -493,8 +473,8 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
     let input_jurisdiction = input.jurisdiction;
     let input_definition = input.definition;
     let input_status = input.status;
-    // `model` is applied by the provider-change transition, not here: it must
-    // commit with the session swap it has to agree with.
+    // Host-facing model edits seat the provider/model snapshot pin separately;
+    // this persistence primitive does not infer a provider from a model string.
     let _ = &input.model;
     db.write(|conn| {
         let id = id.clone();
@@ -1099,6 +1079,13 @@ mod tests {
         )
         .build();
         crate::execution::provider_change::tests::seed_edit_catalog(&orch).await;
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Holds a topic\nmodels: [lg]\n---\nHold the topic.\n",
+        )
+        .unwrap();
         let db = &orch.db.local;
         seed_project(db, "project-a").await;
         let thread = create(db, input("project-a", "roadmap")).await.unwrap();
@@ -1128,12 +1115,10 @@ mod tests {
             .unwrap();
         assert_eq!(session_model().await.as_deref(), Some(Model::OPUS));
 
-        // Cairn inference's offer is real, but its name reads as OpenRouter's
-        // to the turn that would launch it.
+        // An explicit qualifier carries the provider even when the native name does not.
         update_with_lifecycle(&orch, db, edit("claude", "inference/Qwen/Qwen3.6-35B-A3B"))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
         // The agent-facing patch names no provider, so a bare id two
         // providers offer is refused naming each.
         resolve_thread_model(
@@ -1151,7 +1136,7 @@ mod tests {
             .is_err());
         assert_eq!(
             session_model().await.as_deref(),
-            Some(Model::OPUS),
+            Some(crate::execution::provider_change::tests::QWEN_LOCAL),
             "a refused edit leaves the session job's model as it was"
         );
     }

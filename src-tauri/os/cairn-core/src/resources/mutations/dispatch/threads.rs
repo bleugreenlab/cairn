@@ -10,10 +10,12 @@ use cairn_uri::CairnResource;
 
 use crate::resources::db_rows::{self, PayloadUse, TableShape};
 
-/// A creation payload's `model`: an atomic `{backend, model}` selection, or a
+/// A thread payload's `model`: an atomic `{backend, model}` selection, or a
 /// bare model name that carries no provider (an empty backend, which
 /// [`crate::threads::crud::create_with_admission`] reads as none named).
-fn creation_model(value: &serde_json::Value) -> Result<crate::models::ModelSelection, String> {
+fn thread_model_selection(
+    value: &serde_json::Value,
+) -> Result<crate::models::ModelSelection, String> {
     fn non_empty(value: Option<&serde_json::Value>) -> Option<&str> {
         value
             .and_then(|value| value.as_str())
@@ -739,7 +741,7 @@ pub(super) async fn dispatch(
                 .map(str::to_string);
             let model = payload
                 .get("model")
-                .map(creation_model)
+                .map(thread_model_selection)
                 .transpose()
                 .map_err(|e| build_failure(index, item, e))?;
             if dry_run {
@@ -966,26 +968,17 @@ pub(super) async fn dispatch(
                     }
                     let model = payload
                         .get("model")
-                        .map(|value| {
-                            value
-                                .as_str()
-                                .filter(|model| !model.trim().is_empty())
-                                .ok_or_else(|| {
-                                    build_failure(
-                                        index,
-                                        item,
-                                        "payload.model must be a non-empty model name",
-                                    )
-                                })
-                        })
-                        .transpose()?;
-                    // The payload names only the model, so no provider narrows
-                    // it: a name two providers offer is refused naming each,
-                    // never settled by guessing from its spelling.
+                        .map(thread_model_selection)
+                        .transpose()
+                        .map_err(|e| build_failure(index, item, e))?;
                     let model = match model {
                         Some(model) => Some(
                             crate::threads::crud::resolve_thread_model(
-                                orch, &db, &thread.id, None, model,
+                                orch,
+                                &db,
+                                &thread.id,
+                                Some(&model.backend),
+                                model.model.as_str(),
                             )
                             .await
                             .map_err(|e| build_failure(index, item, e.to_string()))?,
