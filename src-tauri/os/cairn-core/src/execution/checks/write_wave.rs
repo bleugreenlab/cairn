@@ -705,7 +705,9 @@ where
     DF: std::future::Future<Output = ()> + Send + 'static,
 {
     // Its duration is the wait's. A caller dropped mid-wait closes it still
-    // reading `caller_dropped`.
+    // reading `caller_dropped`. The phase fields attribute that duration from
+    // the marks the wave publishes ([`WavePhases`]); one the wave never
+    // reached stays empty.
     let span = tracing::info_span!(
         target: "profiler",
         "write_check_inline_wait",
@@ -715,6 +717,18 @@ where
         admitted = tracing::field::Empty,
         start_bound_ms = whole_ms(bounds.start),
         total_bound_ms = whole_ms(bounds.total),
+        suite_count = tracing::field::Empty,
+        fixer_count = tracing::field::Empty,
+        planning_ms = tracing::field::Empty,
+        time_to_dispatch_ms = tracing::field::Empty,
+        time_to_first_admission_ms = tracing::field::Empty,
+        lane_count = tracing::field::Empty,
+        max_lane_queue_ms = tracing::field::Empty,
+        max_lane_exec_ms = tracing::field::Empty,
+        slowest_lane = tracing::field::Empty,
+        slowest_lane_queue_ms = tracing::field::Empty,
+        slowest_lane_exec_ms = tracing::field::Empty,
+        record_ms = tracing::field::Empty,
     );
     let (offer, mut inline) = tokio::sync::oneshot::channel::<OfferedOutcome>();
     cairn_common::task::spawn(async move {
@@ -726,7 +740,14 @@ where
         hand_off_wave_outcome(offer, settled_wave_summary(outcome), deliver_late).await;
     });
     let started = tokio::time::Instant::now();
+    let mut clock = InlineWaitClock {
+        started_unix_ms: unix_time_ms_for_checks(),
+        first_admission: None,
+    };
     let mut admitted = progress.borrow_and_update().admitted;
+    if admitted {
+        clock.first_admission = Some(std::time::Duration::ZERO);
+    }
     let mut watching = true;
     let settled = loop {
         let bound = if admitted { bounds.total } else { bounds.start };
@@ -738,6 +759,9 @@ where
                 // arrives on `inline`.
                 watching = changed.is_ok();
                 admitted = progress.borrow_and_update().admitted;
+                if admitted && clock.first_admission.is_none() {
+                    clock.first_admission = Some(started.elapsed());
+                }
             }
             () = tokio::time::sleep_until(started + bound) => break None,
         }
@@ -745,7 +769,13 @@ where
     let last = progress.borrow().clone();
     match settled {
         Some(Ok(offered)) => {
-            record_inline_wait(&span, InlineWaitOutcome::Served.as_str(), &last, admitted);
+            record_inline_wait(
+                &span,
+                InlineWaitOutcome::Served.as_str(),
+                &last,
+                admitted,
+                &clock,
+            );
             log::debug!(
                 "when:write checks answered inline after {}ms",
                 started.elapsed().as_millis()
@@ -754,7 +784,7 @@ where
         }
         // The supervisor always sends unless the runtime is shutting down.
         Some(Err(_)) => {
-            record_inline_wait(&span, "wave_lost", &last, admitted);
+            record_inline_wait(&span, "wave_lost", &last, admitted, &clock);
             None
         }
         None => {
@@ -763,7 +793,13 @@ where
             // refused and goes to late delivery instead.
             inline.close();
             if let Ok(offered) = inline.try_recv() {
-                record_inline_wait(&span, InlineWaitOutcome::Served.as_str(), &last, admitted);
+                record_inline_wait(
+                    &span,
+                    InlineWaitOutcome::Served.as_str(),
+                    &last,
+                    admitted,
+                    &clock,
+                );
                 return claim_offered_outcome(offered);
             }
             let pending = PendingWave {
@@ -771,7 +807,13 @@ where
                 waited: started.elapsed(),
                 progress: last,
             };
-            record_inline_wait(&span, pending.outcome.as_str(), &pending.progress, admitted);
+            record_inline_wait(
+                &span,
+                pending.outcome.as_str(),
+                &pending.progress,
+                admitted,
+                &clock,
+            );
             let why = pending_wave_reason(&pending, unix_time_ms_for_checks());
             log::info!(
                 "when:write checks pending after {}s ({}): {why}",
@@ -783,11 +825,19 @@ where
     }
 }
 
+/// The inline wait's own clock: when it began, and how long it had waited
+/// when it first saw a lane admitted.
+pub(super) struct InlineWaitClock {
+    pub(super) started_unix_ms: u64,
+    pub(super) first_admission: Option<std::time::Duration>,
+}
+
 pub(super) fn record_inline_wait(
     span: &tracing::Span,
     outcome: &str,
     progress: &WaveProgress,
     admitted: bool,
+    clock: &InlineWaitClock,
 ) {
     span.record("outcome", outcome);
     span.record("stage", progress.stage.as_str());
@@ -795,6 +845,61 @@ pub(super) fn record_inline_wait(
         span.record("executor", executor);
     }
     span.record("admitted", admitted);
+    record_wave_phases(span, progress, clock, unix_time_ms_for_checks());
+}
+
+/// Attribute the wait to the wave's phases: planning, everything else before
+/// the first lane is dispatched, each lane's queue and run, and recording.
+fn record_wave_phases(
+    span: &tracing::Span,
+    progress: &WaveProgress,
+    clock: &InlineWaitClock,
+    now_unix_ms: u64,
+) {
+    let phases = &progress.phases;
+    if let Some(count) = phases.suite_count {
+        span.record("suite_count", count as u64);
+    }
+    if let Some(count) = phases.fixer_count {
+        span.record("fixer_count", count as u64);
+    }
+    if let Some(planning_ms) = phases.planning_ms {
+        span.record("planning_ms", planning_ms);
+    }
+    if let Some(dispatched) = phases.dispatch_started_unix_ms {
+        span.record(
+            "time_to_dispatch_ms",
+            dispatched.saturating_sub(clock.started_unix_ms),
+        );
+    }
+    // The board's own stamp is exact; the wait's sighting is the fallback for
+    // progress that did not come through a board.
+    let first_admission = phases
+        .admitted_unix_ms
+        .map(|admitted| admitted.saturating_sub(clock.started_unix_ms))
+        .or(clock.first_admission.map(whole_ms));
+    if let Some(first_admission) = first_admission {
+        span.record("time_to_first_admission_ms", first_admission);
+    }
+    let lanes = phases.lane_timings(now_unix_ms);
+    if !lanes.is_empty() {
+        span.record("lane_count", lanes.len() as u64);
+        let max_queue = lanes.iter().map(|lane| lane.queue_ms).max();
+        let max_exec = lanes.iter().map(|lane| lane.exec_ms).max();
+        span.record("max_lane_queue_ms", max_queue.unwrap_or(0));
+        span.record("max_lane_exec_ms", max_exec.unwrap_or(0));
+        if let Some(slowest) = lanes
+            .iter()
+            .max_by_key(|lane| lane.queue_ms.saturating_add(lane.exec_ms))
+        {
+            span.record("slowest_lane", slowest.name);
+            span.record("slowest_lane_queue_ms", slowest.queue_ms);
+            span.record("slowest_lane_exec_ms", slowest.exec_ms);
+        }
+    }
+    if let Some(record_ms) = phases.record_ms {
+        span.record("record_ms", record_ms);
+    }
 }
 
 pub(super) fn whole_ms(duration: std::time::Duration) -> u64 {
@@ -1175,6 +1280,7 @@ pub(super) async fn run_owned_write_wave(
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
 ) -> Option<String> {
+    let phase_marks = progress.clone();
     // Keep the phase driver's large state out of every supervising future.
     let summary = Box::pin(drive_write_wave(
         orch,
@@ -1187,6 +1293,24 @@ pub(super) async fn run_owned_write_wave(
         only_suite,
     ))
     .await;
+    let completing = std::time::Instant::now();
+    complete_owned_write_wave(orch, run_context, ticket, summary.as_deref()).await;
+    // Published before the wave returns, so an inline wait that is served its
+    // summary reads it.
+    phase_marks.send_modify(|current| {
+        let since = current.phases.recording_since.unwrap_or(completing);
+        current.phases.record_ms = Some(whole_ms(since.elapsed()));
+    });
+    summary
+}
+
+/// Retire a finished wave's fixer custody and checkpoint its summary.
+async fn complete_owned_write_wave(
+    orch: &Orchestrator,
+    run_context: Option<&RunContext>,
+    ticket: &crate::execution::late_write_checks::WaveTicket,
+    summary: Option<&str>,
+) {
     if let Some(run) = run_context {
         if let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, &run.job_id).await {
             let id = durable::resolve_key(&db, &run.job_id, ticket.wave_id()).await;
@@ -1194,7 +1318,7 @@ pub(super) async fn run_owned_write_wave(
                 for index in snapshot.split.fixers {
                     for phase in ["fixer", "convergence"] {
                         let key = format!("{id}:{index}:{phase}");
-                        let reason = summary.as_deref().unwrap_or(
+                        let reason = summary.unwrap_or(
                             "the write wave has completed; this raw phase has no final-tree observation obligation");
                         durable::retry("terminal fixer custody", || {
                             requests::supersede_planned_check_request(
@@ -1209,7 +1333,7 @@ pub(super) async fn run_owned_write_wave(
                 }
             }
             loop {
-                match durable::complete(&db, &id, summary.as_deref()).await {
+                match durable::complete(&db, &id, summary).await {
                     Ok(()) => break,
                     Err(error) => {
                         log::error!("write-wave {id} retains summary pending checkpoint: {error}");
@@ -1222,7 +1346,6 @@ pub(super) async fn run_owned_write_wave(
             }
         }
     }
-    summary
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1340,6 +1463,12 @@ pub(super) async fn drive_write_wave(
             .await
             .ok()??,
     };
+    let planning_elapsed = planning_started.elapsed();
+    if recovered.is_none() {
+        progress.send_modify(|current| {
+            current.phases.planning_ms = Some(whole_ms(planning_elapsed));
+        });
+    }
     let PlannedWriteWave {
         mut keyed,
         tree_hash,
@@ -1374,7 +1503,7 @@ pub(super) async fn drive_write_wave(
     log::info!(
         "when:write checks: planned {} check(s) in {}ms; cache-filtering before submission",
         keyed.len(),
-        planning_started.elapsed().as_millis()
+        planning_elapsed.as_millis()
     );
 
     // The live status-line emitter. `run_planned_checks` calls this with a full
@@ -1455,6 +1584,13 @@ pub(super) async fn drive_write_wave(
             .map(|index| lane_key(&run_context.project_id, &keyed[*index])),
         &sealed_commit,
     );
+    // The board takes `progress`; the wave keeps a sender for the marks it
+    // sets after the board exists.
+    let phase_marks = progress.clone();
+    progress.send_modify(|current| {
+        current.phases.suite_count = Some(keyed.len());
+        current.phases.dispatch_started_unix_ms = Some(unix_time_ms_for_checks());
+    });
     let status_notify = wave_status_notify(
         move |checks, phase_status| {
             let _ = emitter.emit(
@@ -1514,6 +1650,7 @@ pub(super) async fn drive_write_wave(
                     .executor_name_for_text(crate::fleet::COLOCATED_EXECUTOR_ID),
             )
         });
+    phase_marks.send_modify(|current| current.phases.fixer_count = Some(split.fixers.len()));
     // What each lane already has, by plan index, before the verdicts run: a
     // fixer's own run, and a fixer the write cell cannot run, which is a
     // lane-configuration error whose sentence names the config line to change.
@@ -2037,6 +2174,9 @@ pub(super) async fn drive_write_wave(
         move |_checks| {},
     )
     .await;
+    phase_marks.send_modify(|current| {
+        current.phases.recording_since = Some(std::time::Instant::now());
+    });
 
     // Nudge any open Checks settings view (and other `check_result_cache`
     // consumers) to re-read the freshly stored verdicts. The turn-end cadence

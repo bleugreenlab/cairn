@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 tempfile = "3"

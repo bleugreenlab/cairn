@@ -89,9 +89,22 @@ impl WorkflowHost for CoreWorkflowHost {
         self.0.claimed_launch_job_ids()
     }
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String> {
+        // DAG reduction calls this synchronously while advancing a checkpoint
+        // node, so both halves block the effect loop; each is timed apart.
+        let span = tracing::info_span!(
+            target: "profiler",
+            "workflow_resolve_coordinate",
+            repository_ms = tracing::field::Empty,
+            resolve_ms = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let elapsed_ms = |since: std::time::Instant| {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        };
         let jj_binary_path = self.0.jj_binary_path.clone();
         let config_dir = self.0.config_dir.clone();
         let project_repo = repository.to_path_buf();
+        let started = std::time::Instant::now();
         let coordinate_repository = run_advancement_db(async move {
             tokio::task::spawn_blocking(move || {
                 let jj = crate::jj::environment(&jj_binary_path, &config_dir);
@@ -99,13 +112,18 @@ impl WorkflowHost for CoreWorkflowHost {
             })
             .await
             .map_err(|error| format!("checkpoint coordinate repository task failed: {error}"))?
-        })?;
+        });
+        span.record("repository_ms", elapsed_ms(started));
+        let coordinate_repository = coordinate_repository?;
         let branch = branch.to_owned();
-        run_advancement_db(async move {
+        let resolving = std::time::Instant::now();
+        let coordinate = run_advancement_db(async move {
             cairn_vcs::resolve_coordinate(&coordinate_repository, &branch)
                 .await
                 .map_err(|error| format!("Checkpoint branch '{branch}' is unresolvable: {error}"))
-        })
+        });
+        span.record("resolve_ms", elapsed_ms(resolving));
+        coordinate
     }
     fn job_head(&self, job_id: &str) -> Result<String, String> {
         crate::execution::cache::get_job_logical_head_sha(&self.0, job_id)

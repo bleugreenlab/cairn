@@ -119,6 +119,8 @@ mod write_wave;
 use board::wave_progress;
 use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
+#[cfg(test)]
+use board::{LaneTiming, WavePhases};
 pub use failure::CheckFailureKind;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,

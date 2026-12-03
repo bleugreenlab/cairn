@@ -388,6 +388,43 @@ fn pool(id: &str) -> Option<Vec<crate::models::allotment::AllotmentEntry>> {
     )])
 }
 
+/// The loop's profiler span names every effect kind it ran and the slowest,
+/// follow-on effects included, so a stall names its effect.
+#[tokio::test]
+async fn the_effect_loop_span_names_the_effect_kinds_it_ran() {
+    let (runtime, host, _dir) = fixture(true).await;
+    seed_condition(
+        &host,
+        legacy_ai_condition(serde_json::json!({"conditionType":"ai", "question":"Q?", "model":"md", "ports":["yes","no"], "onError":"block"})),
+    )
+    .await;
+    *host.condition_answer.lock().unwrap() = Some(Ok(picked("no")));
+    let capture = cairn_common::logging::ProfilerCapture::install();
+
+    effects::run::execute_effects(&runtime, vec![advance(None)])
+        .await
+        .unwrap();
+
+    let loops = capture.span_meta("effect_loop");
+    assert_eq!(loops.len(), 1, "{loops:?}");
+    let meta = &loops[0];
+    assert_eq!(meta["effects"], 1, "{meta:?}");
+    let kinds = meta["kinds"].as_str().expect("kinds recorded");
+    assert!(kinds.starts_with("AdvanceDag="), "{kinds}");
+    assert!(kinds.contains("EvaluateCondition=1"), "{kinds}");
+    let slowest = meta["slowest_kind"]
+        .as_str()
+        .expect("slowest kind recorded");
+    assert!(
+        kinds
+            .split(',')
+            .any(|entry| entry.starts_with(&format!("{slowest}="))),
+        "{slowest} not among {kinds}"
+    );
+    assert!(meta["slowest_ms"].is_u64(), "{meta:?}");
+    assert!(meta["attempted"].as_u64().unwrap() >= 3, "{meta:?}");
+}
+
 #[tokio::test]
 async fn a_frozen_ai_condition_is_asked_as_a_decision() {
     let (runtime, host, _dir) = fixture(true).await;

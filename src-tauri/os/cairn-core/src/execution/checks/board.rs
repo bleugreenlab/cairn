@@ -524,6 +524,101 @@ pub(super) struct WaveProgress {
     /// then steps back (to prepare the batch that re-verifies its fix) stays
     /// admitted, however its snapshots coalesce on the way to the waiter.
     pub(super) admitted: bool,
+    /// What the wave has measured of its own phases so far.
+    pub(super) phases: WavePhases,
+}
+
+/// Where a write wave's time went, measured by the wave itself and read by
+/// the committing call's inline wait onto its `write_check_inline_wait`
+/// profiler span. The checks themselves are a small part of that wait; these
+/// marks attribute the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WavePhases {
+    /// How long `plan_write_wave` took. `None` for a wave recovered from its
+    /// durable snapshot, which does not plan again.
+    pub(super) planning_ms: Option<u64>,
+    /// The suites the wave planned.
+    pub(super) suite_count: Option<usize>,
+    /// The planned suites that are declared fixers, which chain one after
+    /// another before any verdict runs.
+    pub(super) fixer_count: Option<usize>,
+    /// When the wave began dispatching lanes: its status board was published.
+    pub(super) dispatch_started_unix_ms: Option<u64>,
+    /// When the board first showed a lane admitted.
+    pub(super) admitted_unix_ms: Option<u64>,
+    /// Each lane's own clock, by check name.
+    pub(super) lanes: BTreeMap<String, LaneClock>,
+    /// When every lane had answered and the wave turned to recording.
+    pub(super) recording_since: Option<std::time::Instant>,
+    /// From `recording_since` (or, for a wave that ended before its lanes
+    /// ran, from the start of its completion) to its durable completion.
+    pub(super) record_ms: Option<u64>,
+}
+
+/// When one lane started running and when it stopped, from the board's
+/// per-entry state stamps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LaneClock {
+    pub(super) running_unix_ms: Option<u64>,
+    pub(super) settled_unix_ms: Option<u64>,
+}
+
+/// One lane's wait for a machine and its run on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LaneTiming<'a> {
+    pub(super) name: &'a str,
+    /// From the wave's dispatch to the lane's start.
+    pub(super) queue_ms: u64,
+    /// From the lane's start to its answer, or to now while it still runs.
+    pub(super) exec_ms: u64,
+}
+
+impl WavePhases {
+    /// Fold one board snapshot into the lane clocks. A lane's clock starts the
+    /// first time it reads `running` and stops when it leaves `running` for any
+    /// later state. A cached lane never ran and keeps no clock. A lane that runs
+    /// again (an uncached retry) reopens its stop, so its run spans every
+    /// attempt.
+    fn observe_lanes(&mut self, entries: &[CheckStatusEntry]) {
+        for entry in entries.iter().filter(|entry| !entry.cached) {
+            let stamp = entry
+                .since_unix_ms
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64);
+            match entry.state.as_str() {
+                "pending" => {}
+                "running" => {
+                    let clock = self.lanes.entry(entry.name.clone()).or_default();
+                    clock.running_unix_ms.get_or_insert(stamp);
+                    clock.settled_unix_ms = None;
+                }
+                _ => {
+                    if let Some(clock) = self.lanes.get_mut(&entry.name) {
+                        clock.settled_unix_ms.get_or_insert(stamp);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every lane that has started, with its queue and run time. A lane still
+    /// running is measured to `now_unix_ms`.
+    pub(super) fn lane_timings(&self, now_unix_ms: u64) -> Vec<LaneTiming<'_>> {
+        self.lanes
+            .iter()
+            .filter_map(|(name, clock)| {
+                let running = clock.running_unix_ms?;
+                let dispatched = self.dispatch_started_unix_ms.unwrap_or(running);
+                Some(LaneTiming {
+                    name,
+                    queue_ms: running.saturating_sub(dispatched),
+                    exec_ms: clock
+                        .settled_unix_ms
+                        .unwrap_or(now_unix_ms)
+                        .saturating_sub(running),
+                })
+            })
+            .collect()
+    }
 }
 
 /// The progress a board snapshot shows, given what was published before it.
@@ -531,8 +626,23 @@ pub(super) struct WaveProgress {
 /// A settled or idle board says nothing new and keeps the last stage: the
 /// wave's outcome is what reports its end. A lane's own start resets the
 /// board's phase to a bare `running`, so the machine the claim named is
-/// carried forward while the wave stays running.
+/// carried forward while the wave stays running. The wave's phase marks are
+/// carried forward whatever the stage, with each lane's clock advanced.
 pub(super) fn wave_progress(
+    previous: &WaveProgress,
+    entries: &[CheckStatusEntry],
+    phase: &CheckPhaseStatus,
+) -> WaveProgress {
+    let mut next = wave_stage_progress(previous, entries, phase);
+    next.phases = previous.phases.clone();
+    next.phases.observe_lanes(entries);
+    if next.admitted && next.phases.admitted_unix_ms.is_none() {
+        next.phases.admitted_unix_ms = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
+    }
+    next
+}
+
+fn wave_stage_progress(
     previous: &WaveProgress,
     entries: &[CheckStatusEntry],
     phase: &CheckPhaseStatus,
@@ -551,6 +661,7 @@ pub(super) fn wave_progress(
                 .or_else(|| carried.and_then(|previous| previous.since_unix_ms)),
             reason: None,
             admitted: true,
+            phases: WavePhases::default(),
         };
     }
     match phase.phase.as_deref() {
@@ -560,6 +671,7 @@ pub(super) fn wave_progress(
             since_unix_ms: phase.since_unix_ms,
             reason: phase.held_by.clone().or_else(|| phase.diagnostic.clone()),
             admitted: previous.admitted,
+            phases: WavePhases::default(),
         },
         Some("dispatching" | "provisioning") => WaveProgress {
             stage: WaveStage::Preparing,
@@ -567,6 +679,7 @@ pub(super) fn wave_progress(
             since_unix_ms: phase.since_unix_ms,
             reason: phase.diagnostic.clone(),
             admitted: previous.admitted,
+            phases: WavePhases::default(),
         },
         _ => previous.clone(),
     }

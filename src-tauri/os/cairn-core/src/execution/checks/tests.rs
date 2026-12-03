@@ -300,6 +300,7 @@ fn running_progress(executor: &str) -> WaveProgress {
         since_unix_ms: Some(unix_time_ms_for_checks()),
         reason: None,
         admitted: true,
+        phases: WavePhases::default(),
     }
 }
 
@@ -520,6 +521,126 @@ async fn a_verdict_offered_as_the_start_bound_expires_reaches_the_agent_once() {
     }
 }
 
+/// Each lane's clock runs from its own start to its own answer, and its queue
+/// from the wave's dispatch to that start, so one slow sibling is never read
+/// as the whole wave running.
+#[test]
+fn lane_clocks_measure_each_lanes_queue_and_run() {
+    let entry = |index, name: &str, state: &str, since, cached| CheckStatusEntry {
+        index,
+        name: name.into(),
+        state: state.into(),
+        annotation: None,
+        cached,
+        since_unix_ms: Some(since),
+    };
+    let mut dispatched = WaveProgress::default();
+    dispatched.phases.dispatch_started_unix_ms = Some(1_000);
+    let phase = CheckPhaseStatus::default();
+    let started = wave_progress(
+        &dispatched,
+        &[
+            entry(0, "slow", "running", 1_500, false),
+            entry(1, "fast", "running", 1_200, false),
+            entry(2, "reused", "passed", 1_000, true),
+        ],
+        &phase,
+    );
+    let one_answered = wave_progress(
+        &started,
+        &[
+            entry(0, "slow", "running", 1_500, false),
+            entry(1, "fast", "passed", 1_300, false),
+            entry(2, "reused", "passed", 1_000, true),
+        ],
+        &phase,
+    );
+
+    assert_eq!(
+        one_answered.phases.lane_timings(6_000),
+        vec![
+            LaneTiming {
+                name: "fast",
+                queue_ms: 200,
+                exec_ms: 100,
+            },
+            LaneTiming {
+                name: "slow",
+                queue_ms: 500,
+                exec_ms: 4_500,
+            },
+        ],
+        "a lane still running is measured to now; a cached lane never ran"
+    );
+    assert!(one_answered.phases.admitted_unix_ms.is_some());
+    assert_eq!(one_answered.phases.dispatch_started_unix_ms, Some(1_000));
+}
+
+/// The inline wait's profiler span says where its time went: planning, the
+/// wait to dispatch and to admission, the slowest lane's queue and run, and
+/// recording, beside the fields it always carried.
+#[tokio::test]
+async fn the_inline_wait_span_attributes_its_wait_to_the_waves_phases() {
+    let temp = TempDir::new().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let guard = WriteChecksInFlightGuard::new(&orch, "job-a");
+    let (progress, seen) = quiet_progress();
+    let capture = cairn_common::logging::ProfilerCapture::install();
+
+    let summary = await_write_check_wave(
+        guard,
+        wait_bounds(5_000, 5_000),
+        seen,
+        async move {
+            let marks = progress.clone();
+            marks.send_modify(|current| {
+                current.phases.planning_ms = Some(12);
+                current.phases.suite_count = Some(2);
+                current.phases.fixer_count = Some(0);
+                current.phases.dispatch_started_unix_ms = Some(unix_time_ms_for_checks());
+            });
+            let plans = vec![
+                (plan("mirror-guard", "true"), "a".to_string()),
+                (plan("input-reads", "true"), "b".to_string()),
+            ];
+            let board =
+                CheckStatusBoard::for_write_wave(&plans, wave_status_notify(|_, _| {}, progress));
+            board.transition(0, "running", None);
+            board.transition(1, "running", None);
+            board.transition(0, "finished", None);
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            board.transition(1, "finished", None);
+            marks.send_modify(|current| current.phases.record_ms = Some(7));
+            Some("Checks: \u{2713} mirror-guard \u{b7} \u{2713} input-reads".to_string())
+        },
+        ignore_late,
+    )
+    .await;
+    assert!(summary.is_some());
+
+    let spans = capture.span_meta("write_check_inline_wait");
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    let meta = &spans[0];
+    assert_eq!(meta["outcome"], "served", "{meta:?}");
+    assert_eq!(meta["start_bound_ms"], 5_000);
+    assert_eq!(meta["total_bound_ms"], 5_000);
+    assert_eq!(meta["admitted"], true);
+    assert!(meta["stage"].is_string(), "{meta:?}");
+    assert_eq!(meta["planning_ms"], 12);
+    assert_eq!(meta["suite_count"], 2);
+    assert_eq!(meta["fixer_count"], 0);
+    assert_eq!(meta["record_ms"], 7);
+    assert!(meta["time_to_dispatch_ms"].is_u64(), "{meta:?}");
+    assert!(meta["time_to_first_admission_ms"].is_u64(), "{meta:?}");
+    assert_eq!(meta["lane_count"], 2);
+    assert!(meta["max_lane_queue_ms"].is_u64(), "{meta:?}");
+    assert_eq!(meta["slowest_lane"], "input-reads", "{meta:?}");
+    assert!(meta["slowest_lane_queue_ms"].is_u64(), "{meta:?}");
+    let slowest_exec = meta["slowest_lane_exec_ms"].as_u64().unwrap();
+    assert!(slowest_exec >= 40, "{meta:?}");
+    assert_eq!(meta["max_lane_exec_ms"].as_u64(), Some(slowest_exec));
+}
+
 fn status_entry(state: &str) -> CheckStatusEntry {
     CheckStatusEntry {
         index: 0,
@@ -608,6 +729,15 @@ fn running_at(executor: &str, since_unix_ms: u64) -> WaveProgress {
         since_unix_ms: Some(since_unix_ms),
         reason: None,
         admitted: true,
+        phases: WavePhases::default(),
+    }
+}
+
+/// Where the wave stands, without the phase marks it measured on the way.
+fn stage_of(progress: &WaveProgress) -> WaveProgress {
+    WaveProgress {
+        phases: WavePhases::default(),
+        ..progress.clone()
     }
 }
 
@@ -688,17 +818,21 @@ async fn the_write_wave_board_feeds_its_dispatch_to_the_inline_wait() {
             since_unix_ms: Some(PARKED_AT),
             reason: Some(HELD_BY_THE_BRAKE.into()),
             admitted: false,
+            phases: WavePhases::default(),
         }),
         "a held lane's decline reaches the wait as its reason"
     );
     assert_eq!(
-        *seen.borrow_and_update(),
+        stage_of(&seen.borrow_and_update()),
         running_at("bgsrv-mac", PARKED_AT + 9_000),
         "a claim reaches the wait as running, with the machine"
     );
 
     board.transition(0, "running", None);
-    assert_eq!(*seen.borrow(), running_at("bgsrv-mac", PARKED_AT + 9_000));
+    assert_eq!(
+        stage_of(&seen.borrow()),
+        running_at("bgsrv-mac", PARKED_AT + 9_000)
+    );
     let shown = emitted.lock().unwrap().last().cloned().unwrap();
     assert_eq!(
         (shown.executor.as_deref(), shown.since_unix_ms),

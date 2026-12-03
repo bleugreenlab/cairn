@@ -23,11 +23,21 @@ pub struct EffectLoopReport {
 /// the error therefore carries every agent job claimed and not yet handed over:
 /// the failing reduction's own claims, every start still queued in this batch
 /// or the next, and a start whose handover itself failed.
+///
+/// The loop awaits its effects one at a time, so one slow effect is the whole
+/// loop's duration: the `effect_loop` span names every kind it ran and the
+/// slowest one ([`EffectLoopAttribution`]).
 #[tracing::instrument(
     target = "profiler",
     name = "effect_loop",
     skip_all,
-    fields(effects = effects.len())
+    fields(
+        effects = effects.len(),
+        attempted = tracing::field::Empty,
+        kinds = tracing::field::Empty,
+        slowest_kind = tracing::field::Empty,
+        slowest_ms = tracing::field::Empty,
+    )
 )]
 pub async fn execute_effects(
     runtime: &WorkflowRuntime,
@@ -35,13 +45,24 @@ pub async fn execute_effects(
 ) -> Result<EffectLoopReport, AdvanceError> {
     let mut report = EffectLoopReport::default();
     let mut acks = Vec::new();
+    let mut attribution = EffectLoopAttribution::new(tracing::Span::current());
 
     while !effects.is_empty() {
         let mut batch = std::mem::take(&mut effects).into_iter();
         while let Some(effect) = batch.next() {
             log::debug!("Executing effect: {:?}", effect);
             let retry_effect = effect.clone();
+            let started = std::time::Instant::now();
             let result = execute_effect(runtime, effect, &mut effects, &mut acks).await;
+            let elapsed = started.elapsed();
+            attribution.observe(retry_effect.kind(), elapsed);
+            if elapsed >= SLOW_EFFECT {
+                log::info!(
+                    "effect {} took {}ms: {retry_effect:?}",
+                    retry_effect.kind(),
+                    elapsed.as_millis()
+                );
+            }
             match result {
                 Ok(true) => report.effects_executed += 1,
                 Ok(false) => {}
@@ -67,7 +88,10 @@ pub async fn execute_effects(
     }
 
     for (index, id) in acks.iter().enumerate() {
-        if let Err(message) = mark_outbox_done(runtime, id).await {
+        let started = std::time::Instant::now();
+        let acked = mark_outbox_done(runtime, id).await;
+        attribution.observe(OUTBOX_ACK, started.elapsed());
+        if let Err(message) = acked {
             return Err(AdvanceError {
                 message,
                 claimed_agent_jobs: Vec::new(),
@@ -77,6 +101,75 @@ pub async fn execute_effects(
         }
     }
     Ok(report)
+}
+
+/// An effect at least this slow is logged with its identifiers, so a stall is
+/// named even while the profiler is off.
+const SLOW_EFFECT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The attribution name for acknowledging the loop's outbox entries, which
+/// runs after every effect and is timed like one.
+const OUTBOX_ACK: &str = "OutboxAck";
+
+/// Which effect kinds one effect loop ran, and which single one took longest.
+/// Recorded onto the loop's span when the loop ends, whether it returns, fails,
+/// or is dropped mid-effect.
+struct EffectLoopAttribution {
+    span: tracing::Span,
+    /// Each kind with how many times it ran, in order of first appearance.
+    kinds: Vec<(&'static str, usize)>,
+    attempted: usize,
+    slowest: Option<(&'static str, std::time::Duration)>,
+}
+
+impl EffectLoopAttribution {
+    fn new(span: tracing::Span) -> Self {
+        Self {
+            span,
+            kinds: Vec::new(),
+            attempted: 0,
+            slowest: None,
+        }
+    }
+
+    fn observe(&mut self, kind: &'static str, elapsed: std::time::Duration) {
+        if kind != OUTBOX_ACK {
+            self.attempted += 1;
+        }
+        match self.kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+            Some((_, count)) => *count += 1,
+            None => self.kinds.push((kind, 1)),
+        }
+        if self.slowest.is_none_or(|(_, slowest)| elapsed > slowest) {
+            self.slowest = Some((kind, elapsed));
+        }
+    }
+
+    /// `AdvanceDag=2,StartAgentJobs=1`.
+    fn kinds_field(&self) -> String {
+        self.kinds
+            .iter()
+            .map(|(kind, count)| format!("{kind}={count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl Drop for EffectLoopAttribution {
+    fn drop(&mut self) {
+        self.span.record("attempted", self.attempted as u64);
+        if self.kinds.is_empty() {
+            return;
+        }
+        self.span.record("kinds", self.kinds_field().as_str());
+        if let Some((kind, elapsed)) = self.slowest {
+            self.span.record("slowest_kind", kind);
+            self.span.record(
+                "slowest_ms",
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            );
+        }
+    }
 }
 
 /// Execute one effect, queueing any follow-on effects onto `effects`.
@@ -520,4 +613,29 @@ pub async fn load_action_node(
         .into_iter()
         .find(|node| node.id == node_id)
         .ok_or_else(|| format!("Node {node_id} not found in snapshot"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn effect_loop_attribution_counts_each_kind_and_keeps_the_slowest() {
+        let mut attribution = EffectLoopAttribution::new(tracing::Span::none());
+        attribution.observe("AdvanceDag", Duration::from_millis(3));
+        attribution.observe("RunCheckpointCommand", Duration::from_millis(10_500));
+        attribution.observe("AdvanceDag", Duration::from_millis(2));
+        attribution.observe(OUTBOX_ACK, Duration::from_millis(1));
+
+        assert_eq!(
+            attribution.kinds_field(),
+            "AdvanceDag=2,RunCheckpointCommand=1,OutboxAck=1"
+        );
+        assert_eq!(attribution.attempted, 3, "an outbox ack is not an effect");
+        assert_eq!(
+            attribution.slowest,
+            Some(("RunCheckpointCommand", Duration::from_millis(10_500)))
+        );
+    }
 }

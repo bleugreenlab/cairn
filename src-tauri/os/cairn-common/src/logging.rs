@@ -434,6 +434,62 @@ fn emit_span_profile(
     tracing::info!(target: PROFILER_TARGET, "{}", payload);
 }
 
+/// The profiler events this thread's closed `profiler` spans emit, through the
+/// same span-duration layer [`init`] installs, so a test asserts the `meta` a
+/// span really ships with. Installed as the thread's default subscriber until
+/// dropped; a current-thread Tokio test sees every span its futures open.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct ProfilerCapture {
+    events: Arc<Mutex<Vec<serde_json::Value>>>,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl ProfilerCapture {
+    pub fn install() -> Self {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                SpanDurationLayer.with_filter(profiler_span_filter(LogLevel::Verbose.directives())),
+            )
+            .with(ProfilerEventSink(events.clone()));
+        Self {
+            events,
+            _default: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// The `meta` of every closed span named `name`, in close order.
+    pub fn span_meta(&self, name: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event["name"] == name)
+            .filter_map(|event| event["meta"].as_object().cloned())
+            .collect()
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+struct ProfilerEventSink(Arc<Mutex<Vec<serde_json::Value>>>);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<S: Subscriber> Layer<S> for ProfilerEventSink {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() != PROFILER_TARGET {
+            return;
+        }
+        let mut visitor = FieldVisitor::default();
+        event.record(&mut visitor);
+        if let Some(serde_json::Value::String(message)) = visitor.0.get("message") {
+            if let Ok(payload) = serde_json::from_str(message) {
+                self.0.lock().unwrap().push(payload);
+            }
+        }
+    }
+}
+
 /// Build the [`SpanDurationLayer`]'s filter from the resolved file-layer
 /// directives so the layer tracks the exact same profiler on/off decision as the
 /// JSONL file layer that must record its emitted events. When profiler is off the

@@ -112,6 +112,23 @@ pub enum WorkflowEffect {
 }
 
 impl WorkflowEffect {
+    /// The variant's name, as the `effect_loop` profiler span attributes time to.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::AdvanceDag { .. } => "AdvanceDag",
+            Self::EmitLifecycleMessage { .. } => "EmitLifecycleMessage",
+            Self::StoreConditionEvaluation { .. } => "StoreConditionEvaluation",
+            Self::ApplyCheckpointApproval { .. } => "ApplyCheckpointApproval",
+            Self::BlockCheckpointJob { .. } => "BlockCheckpointJob",
+            Self::MarkJobFailed { .. } => "MarkJobFailed",
+            Self::MarkActionRunFailed { .. } => "MarkActionRunFailed",
+            Self::StartAgentJobs { .. } => "StartAgentJobs",
+            Self::ExecuteAction { .. } => "ExecuteAction",
+            Self::RunCheckpointCommand { .. } => "RunCheckpointCommand",
+            Self::EvaluateCondition { .. } => "EvaluateCondition",
+        }
+    }
+
     /// Execution lane for a root effect. Job-keyed effects currently occur only
     /// as follow-ons; the shared serial unkeyed lane is a totality fallback,
     /// not a live dispatch path.
