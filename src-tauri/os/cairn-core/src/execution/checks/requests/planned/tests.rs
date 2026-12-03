@@ -748,7 +748,7 @@ async fn a_transient_error_is_retried_until_a_pass_succeeds() {
         .await
         .unwrap();
     let mut settled = subscribe_settlements();
-    let driver = tokio::spawn({
+    let driver = cairn_common::task::spawn({
         let orch = orch.clone();
         let id = id.clone();
         async move { drive(&orch, orch.db.local.clone(), &id, None).await }
