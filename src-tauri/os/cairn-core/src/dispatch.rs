@@ -345,16 +345,13 @@ fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
         anchored.elide_tail_biased(budget);
         anchored.into_parts()
     }
-    match tool {
-        "run" => {
-            if let Ok(mut envelope) =
-                serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content)
-            {
-                (envelope.text, envelope.images) = elide(envelope.text, envelope.images, budget);
-                return serde_json::to_string(&envelope).unwrap_or(envelope.text);
-            }
+    if tool == "run" {
+        if let Ok(mut envelope) =
+            serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&content)
+        {
+            (envelope.text, envelope.images) = elide(envelope.text, envelope.images, budget);
+            return serde_json::to_string(&envelope).unwrap_or(envelope.text);
         }
-        _ => {}
     }
     cairn_common::read::elide_tail_biased(&content, budget)
 }

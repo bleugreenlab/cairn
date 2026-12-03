@@ -2779,7 +2779,8 @@ mod tests {
     #[test]
     fn following_every_continuation_delivers_every_unit_exactly_once() {
         const TOTAL: usize = 100;
-        let mut cases: Vec<(String, &str, Box<dyn Fn(&str) -> ReadSegment>)> = Vec::new();
+        type Produce = Box<dyn Fn(&str) -> ReadSegment>;
+        let mut cases: Vec<(String, &str, Produce)> = Vec::new();
         for counted in [true, false] {
             for framing in [Framing::OneLine, Framing::Ends, Framing::Undeclared] {
                 cases.push((
