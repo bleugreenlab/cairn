@@ -379,7 +379,10 @@ async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
     .await;
     orch.db
         .local
-        .execute("UPDATE artifacts SET updated_at=45 WHERE id='board-v1'", ())
+        .execute(
+            "UPDATE artifacts SET updated_at=45, confirmed=1 WHERE id='board-v1'",
+            (),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -398,7 +401,9 @@ async fn a_body_only_artifact_previews_its_opening_prose_and_last_write() {
 /// A review push's line is the resolver's artifact preview: the newest version
 /// of the named artifact, the `/artifact` alias read as the PR rather than the
 /// newest artifact of any name, its summary when it has one, and otherwise the
-/// body's opening line and nothing after it.
+/// body's opening line and nothing after it. A gated version's review line
+/// rides beneath the title, resolved at delivery, so a wake that lands after
+/// the version was deferred says it was already handled.
 #[tokio::test]
 async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
     use crate::orchestrator::attention_delivery::render_push_resolved;
@@ -434,10 +439,30 @@ async fn a_review_push_names_the_artifact_title_and_one_line_not_its_body() {
         render_push_resolved(&orch, &push(&format!("review:{plan}"), &plan)).await,
         format!(
             "{}\n\nWork product ready for review: Plan the rebase\n\
+             Review: awaiting the operator (v1, published {})\n\
              Reorders the tests, then rebases.\n\
              Read {plan} for the current content.",
-            header(&plan)
+            header(&plan),
+            crate::clock::stamp(30).unwrap()
         )
+    );
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO ask_conditions
+               (id, ask_kind, ask_id, job_id, issue_id, effect, until_json, created_by, created_at)
+             VALUES ('d', 'artifact', 'plan-v1', 'child-job', 'issue-1', 'resurface',
+                     '[{\"fact\":\"issue_resolution\",\"issue\":\"cairn://p/proj/9\",\"resolution\":\"merged\"}]',
+                     'cairn://p/proj/coordinator', 35)",
+            (),
+        )
+        .await
+        .unwrap();
+    let late = render_push_resolved(&orch, &push(&format!("review:{plan}"), &plan)).await;
+    assert!(
+        late.contains("\nReview: deferred by cairn://p/proj/coordinator until ")
+            && late.contains("; v1). Already handled: no verdict is owed until then.\n"),
+        "{late}"
     );
     for uri in [format!("{NODE}/create-pr"), format!("{NODE}/artifact")] {
         let rendered = render_push_resolved(&orch, &push(&format!("review:{uri}"), &uri)).await;

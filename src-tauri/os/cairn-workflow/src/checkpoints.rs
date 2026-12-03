@@ -60,18 +60,10 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
                 // rows written after it, so the earliest confirmed stamp on
                 // the gate's chain is when the gate was confirmed.
                 let gate = confirmation_gate_conn(conn, &job).await?;
-                let mut rows = conn
-                    .query(
-                        "SELECT MIN(updated_at) FROM artifacts
-                         WHERE job_id = ?1 AND confirmed = 1 AND (?2 IS NULL OR output_name = ?2)",
-                        params![job_id.as_str(), gate.clone().flatten()],
-                    )
-                    .await?;
-                let confirmed_at = match rows.next().await? {
-                    Some(row) => row.get::<Option<i64>>(0)?,
-                    None => None,
-                };
-                return match (gate, confirmed_at) {
+                let confirmed =
+                    earliest_confirmed_conn(conn, &job_id, gate.clone().flatten().as_deref())
+                        .await?;
+                return match (gate, confirmed.map(|(_, at)| at)) {
                     (Some(_), Some(at)) => Ok(Confirmability::AlreadyConfirmed { at }),
                     (None, Some(_)) => Ok(Confirmability::Ungated),
                     (_, None) => Err(DbError::internal(format!(
@@ -86,6 +78,73 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The earliest confirmed version on a job's chain `chain` (any chain when
+/// `None`) and its `updated_at`. Confirmation flips the then-newest version
+/// and stamps its `updated_at`; later versions are new rows written after it,
+/// so the earliest confirmed stamp is when the gate was confirmed.
+async fn earliest_confirmed_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    chain: Option<&str>,
+) -> DbResult<Option<(i64, i64)>> {
+    let mut rows = conn
+        .query(
+            "SELECT version, updated_at FROM artifacts
+              WHERE job_id = ?1 AND confirmed = 1 AND (?2 IS NULL OR output_name = ?2)
+              ORDER BY updated_at ASC, version ASC LIMIT 1",
+            params![job_id, chain],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some((row.i64(0)?, row.i64(1)?))),
+        None => Ok(None),
+    }
+}
+
+/// A job's confirmation gate and where its chain stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRecord {
+    /// The gated chain's output name; `None` for a checkpoint node, whose
+    /// artifact is unnamed.
+    pub chain: Option<String>,
+    /// The version that was confirmed and when (epoch seconds), once it is.
+    pub confirmed: Option<(i64, i64)>,
+    /// The chain's newest version, when it has one.
+    pub newest_version: Option<i64>,
+}
+
+/// The gate `job_id`'s node declares and its chain's confirmation, or `None`
+/// when the node has no gate. Loads the execution snapshot, so it is for
+/// single reads, never a census.
+pub async fn gate_record_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Option<GateRecord>> {
+    let Some(job) = load_job_by_id_conn(conn, job_id).await? else {
+        return Ok(None);
+    };
+    let Some(chain) = confirmation_gate_conn(conn, &job).await? else {
+        return Ok(None);
+    };
+    let confirmed = earliest_confirmed_conn(conn, job_id, chain.as_deref()).await?;
+    let mut rows = conn
+        .query(
+            "SELECT MAX(version) FROM artifacts
+              WHERE job_id = ?1 AND (?2 IS NULL OR output_name = ?2)",
+            params![job_id, chain.as_deref()],
+        )
+        .await?;
+    let newest_version = match rows.next().await? {
+        Some(row) => row.opt_i64(0)?,
+        None => None,
+    };
+    Ok(Some(GateRecord {
+        chain,
+        confirmed,
+        newest_version,
+    }))
 }
 
 /// The confirmation gate a job's node declares, by the rule the recompute
@@ -383,6 +442,17 @@ mod confirmable_tests {
             validate_confirmable(&db, "j").await,
             Ok(Confirmability::AlreadyConfirmed { at: 5 })
         ));
+        let record = db
+            .read(|conn| Box::pin(async move { gate_record_conn(conn, "j").await }))
+            .await
+            .unwrap()
+            .expect("the node is gated");
+        assert_eq!(
+            record.confirmed,
+            Some((1, 5)),
+            "version 1 was confirmed at 5"
+        );
+        assert_eq!(record.newest_version, Some(2));
     }
 
     #[tokio::test]

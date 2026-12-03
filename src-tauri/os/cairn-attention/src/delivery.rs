@@ -1350,13 +1350,24 @@ async fn review_artifact_line(runtime: &AttentionRuntime, content_ref: &str) -> 
     ) {
         return None;
     }
-    let ReferenceEntry::Preview { title, line, .. } = runtime.host.reference(content_ref).await?
+    let ReferenceEntry::Preview {
+        title,
+        status,
+        line,
+        ..
+    } = runtime.host.reference(content_ref).await?
     else {
         return None;
     };
+    // A gated artifact's status is its review line, resolved now rather than
+    // when the push was created, so a wake that arrives after the version was
+    // deferred or confirmed says it was already handled.
+    let status = status
+        .map(|status| format!("{status}\n"))
+        .unwrap_or_default();
     let summary = line.map(|line| format!("{line}\n")).unwrap_or_default();
     Some(format!(
-        "Work product ready for review: {title}\n{summary}Read {content_ref} for the current content."
+        "Work product ready for review: {title}\n{status}{summary}Read {content_ref} for the current content."
     ))
 }
 

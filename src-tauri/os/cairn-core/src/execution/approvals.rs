@@ -37,6 +37,18 @@
 //! `idx_artifacts_awaiting_confirmation` (partial on `confirmed = 0`), and the
 //! newer-version probe is covered by `idx_artifacts_output_job_version`, so no
 //! artifact row is ever read. The tests pin both plans.
+//!
+//! ## The review state line
+//!
+//! [`review_state_conn`] answers where one job's gated artifact stands for a
+//! single reader: awaiting its approver, deferred (until what, by whom, since
+//! when), confirmed, or closed without a verdict. Its [`ReviewState::line`] is
+//! the one sentence the artifact's read, its node's summary and the artifact's
+//! reference preview (and so a review wake, resolved at delivery) all print,
+//! so a late wake for a version already deferred or confirmed says so from the
+//! same derivation the read does. Publishing a new version clears an open
+//! deferral on the old one (the sweep latches it `cleared` and wakes nobody),
+//! and the new version's line says that it did.
 
 use std::collections::HashMap;
 
@@ -62,6 +74,8 @@ pub struct OpenDeferral {
     /// The clauses as the held-execution census renders them, joined by `and`.
     pub until_rendered: String,
     pub created_at: i64,
+    /// Who deferred: the deferring node's home, `operator`, or unrecorded.
+    pub created_by: Option<String>,
 }
 
 /// One gated artifact waiting on its approver.
@@ -75,6 +89,7 @@ pub struct PendingApproval {
     pub exec_seq: Option<i64>,
     /// The exact pending version.
     pub artifact_id: String,
+    pub version: i64,
     pub output_name: Option<String>,
     /// The artifact's canonical named address (`/plan`, never the `/artifact`
     /// alias, CAIRN-1219).
@@ -147,7 +162,8 @@ const PENDING_SQL: &str =
                      WHERE a.output_name IS NULL AND u.output_name IS NULL
                        AND u.job_id = a.job_id AND u.version > a.version)";
 
-const CONDITIONS_SQL: &str = "SELECT id, ask_id, until_json, created_at, fired_at, fired_kind
+const CONDITIONS_SQL: &str = "SELECT id, ask_id, until_json, created_at, fired_at, fired_kind,
+        created_by
    FROM ask_conditions
   WHERE ask_kind = 'artifact' AND ask_id IN";
 
@@ -222,6 +238,7 @@ pub async fn pending_approvals_conn(
                 node_name: row.opt_text(2)?.unwrap_or_else(|| "node".to_string()),
                 exec_seq,
                 artifact_id: row.text(7)?,
+                version,
                 output_name,
                 artifact_uri,
                 node_uri,
@@ -307,6 +324,7 @@ async fn attach_conditions(
                         until_rendered: render_until(&vocabulary, &until),
                         until,
                         created_at: row.i64(3)?,
+                        created_by: row.opt_text(6)?,
                     });
                 }
                 (Some(_), Some("satisfied" | "foreclosed")) => {
@@ -317,6 +335,188 @@ async fn attach_conditions(
         }
     }
     Ok(())
+}
+
+/// Where a gated artifact's review stands, for one reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewState {
+    /// Waiting on `approver` since version `version` was published at `since`.
+    /// `cleared` is the deferral an older version carried, which publishing a
+    /// newer one cleared.
+    Awaiting {
+        approver: String,
+        version: i64,
+        since: i64,
+        cleared: Option<ClearedDeferral>,
+    },
+    /// Set aside by `by` at `since` until every clause of `until` holds.
+    Deferred {
+        by: Option<String>,
+        until: String,
+        since: i64,
+        version: i64,
+    },
+    /// Version `version` was confirmed at `at`.
+    Confirmed { version: i64, at: i64 },
+    /// Unconfirmed, and no longer waiting on anyone.
+    Closed { version: i64 },
+}
+
+/// A deferral on an older version that a newer version's publication cleared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearedDeferral {
+    pub version: i64,
+    pub until: String,
+}
+
+impl ReviewState {
+    /// Whether the version needs a verdict now.
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Awaiting { .. } | Self::Deferred { .. })
+    }
+
+    /// The status line: one sentence, the same wherever it is printed.
+    pub fn line(&self) -> String {
+        let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
+        match self {
+            Self::Awaiting {
+                approver,
+                version,
+                since,
+                cleared,
+            } => {
+                let cleared = cleared
+                    .as_ref()
+                    .map(|cleared| {
+                        format!(
+                            "; the deferral on v{} (until {}) was cleared when a newer version was published",
+                            cleared.version, cleared.until
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "Review: awaiting {approver} (v{version}, published {}){cleared}",
+                    stamp(*since)
+                )
+            }
+            Self::Deferred {
+                by,
+                until,
+                since,
+                version,
+            } => {
+                let by = match by.as_deref() {
+                    Some("operator") => " by the operator".to_string(),
+                    Some(by) => format!(" by {by}"),
+                    None => String::new(),
+                };
+                format!(
+                    "Review: deferred{by} until {until} (since {}; v{version}). Already handled: no verdict is owed until then.",
+                    stamp(*since)
+                )
+            }
+            Self::Confirmed { version, at } => format!(
+                "Review: confirmed at {} (v{version}). Already handled: no verdict is owed.",
+                stamp(*at)
+            ),
+            Self::Closed { version } => format!(
+                "Review: closed without a verdict (v{version}): its node ended, its issue resolved, or it opened a pull request."
+            ),
+        }
+    }
+}
+
+/// Where `job_id`'s gated artifact stands, or `None` when the job has no gate.
+/// `chain` is the artifact name a reader is looking at; another chain's state
+/// is not its. A non-pending gate is read from the execution snapshot, so this
+/// is for single reads, never a census.
+pub async fn review_state_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    chain: Option<&str>,
+) -> DbResult<Option<ReviewState>> {
+    let shows = |name: Option<&str>| match (chain, name) {
+        (Some(shown), Some(name)) => shown == name,
+        _ => true,
+    };
+    if let Some(approval) = pending_approval_for_job_conn(conn, job_id).await? {
+        if shows(approval.output_name.as_deref()) {
+            let state = match approval.deferral.clone() {
+                Some(deferral) => ReviewState::Deferred {
+                    by: deferral.created_by,
+                    until: deferral.until_rendered,
+                    since: deferral.created_at,
+                    version: approval.version,
+                },
+                None => ReviewState::Awaiting {
+                    approver: approver_conn(conn, &approval.issue_id).await?,
+                    version: approval.version,
+                    since: approval.pending_since,
+                    cleared: cleared_deferral_conn(conn, &approval).await?,
+                },
+            };
+            return Ok(Some(state));
+        }
+    }
+    let Some(gate) = crate::execution::checkpoints::gate_record_conn(conn, job_id).await? else {
+        return Ok(None);
+    };
+    if !shows(gate.chain.as_deref()) {
+        return Ok(None);
+    }
+    Ok(match (gate.confirmed, gate.newest_version) {
+        (Some((version, at)), _) => Some(ReviewState::Confirmed { version, at }),
+        (None, Some(version)) => Some(ReviewState::Closed { version }),
+        (None, None) => None,
+    })
+}
+
+/// Whom a pending approval waits on, by address.
+async fn approver_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> DbResult<String> {
+    use cairn_attention::wakes::GateOwner;
+    let (owner, label) = crate::execution::checkpoints::gate_owner_conn(conn, issue_id).await?;
+    Ok(match (owner, label) {
+        (GateOwner::Operator, _) => "the operator".to_string(),
+        (_, Some(label)) => label,
+        (_, None) => "this issue's gate owner".to_string(),
+    })
+}
+
+/// The deferral an older version of `approval`'s chain carried when a newer
+/// version was published: its newest condition, when that was still open or
+/// was latched `cleared` (the sweep's verdict on a superseded version).
+async fn cleared_deferral_conn(
+    conn: &crate::storage::TrackedConnection,
+    approval: &PendingApproval,
+) -> DbResult<Option<ClearedDeferral>> {
+    let mut rows = conn
+        .query(
+            "SELECT a.version, c.until_json, c.fired_kind
+               FROM artifacts a
+               JOIN ask_conditions c ON c.ask_kind = 'artifact' AND c.ask_id = a.id
+              WHERE a.job_id = ?1 AND a.output_name IS ?2 AND a.version < ?3
+              ORDER BY c.created_at DESC, c.id DESC
+              LIMIT 1",
+            cairn_db::turso::params![
+                approval.job_id.as_str(),
+                approval.output_name.as_deref(),
+                approval.version
+            ],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    if !matches!(row.opt_text(2)?.as_deref(), None | Some("cleared")) {
+        return Ok(None);
+    }
+    Ok(Some(ClearedDeferral {
+        version: row.i64(0)?,
+        until: render_until(&gate_vocabulary(), &parse_until(&row.text(1)?)),
+    }))
 }
 
 /// A stored `until_json`, as clauses. A row this code wrote is always an array
@@ -483,6 +683,7 @@ pub(crate) mod tests {
                 until: Vec::new(),
                 until_rendered: String::new(),
                 created_at: 0,
+                created_by: None,
             }),
             ..approval
         };

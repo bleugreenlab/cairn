@@ -512,11 +512,25 @@ async fn artifact_preview(
     let name = name.unwrap_or(ALIAS_ARTIFACT).to_string();
     let artifact_name = name.clone();
     let key = node.clone();
-    let artifact = read_resource(&db, move |conn| {
+    // A gated artifact's preview carries its review status line, so a review
+    // wake resolved at delivery says whether the version was already handled.
+    let (artifact, review) = read_resource(&db, move |conn| {
         Box::pin(async move {
             let node = key;
             let job_id = node.job_id(conn).await?;
-            Ok::<_, String>(get_named_artifact_for_job(conn, &job_id, &artifact_name).await)
+            let Some(artifact) = get_named_artifact_for_job(conn, &job_id, &artifact_name).await
+            else {
+                return Ok::<_, String>(None);
+            };
+            let review = crate::execution::approvals::review_state_conn(
+                conn,
+                &job_id,
+                artifact.schema_name(),
+            )
+            .await
+            .ok()
+            .flatten();
+            Ok(Some((artifact, review)))
         })
     })
     .await
@@ -539,7 +553,7 @@ async fn artifact_preview(
         uri: cite.uri.clone(),
         resource: cite.resource.clone(),
         title: field("title")?,
-        status: None,
+        status: review.map(|state| state.line()),
         line,
         at: Some(artifact.updated_at),
     })

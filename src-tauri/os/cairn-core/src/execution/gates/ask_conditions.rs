@@ -1049,8 +1049,23 @@ mod tests {
         );
     }
 
+    async fn review(env: &Env) -> Option<crate::execution::approvals::ReviewState> {
+        env.db
+            .read(|conn| {
+                Box::pin(async move {
+                    crate::execution::approvals::review_state_conn(conn, "planner-i2", Some("plan"))
+                        .await
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The review state reads the deferral back with its cause and its author,
+    /// and a revision's state says it cleared the old version's deferral.
     #[tokio::test]
     async fn a_deferral_clears_silently_when_the_plan_is_confirmed_or_revised() {
+        use crate::execution::approvals::{ClearedDeferral, ReviewState};
         for (case, sql) in [
             ("confirmed", "UPDATE artifacts SET confirmed = 1 WHERE id = 'plan-i2'"),
             (
@@ -1062,8 +1077,20 @@ mod tests {
             let env = env(&format!("ask-conditions-clear-{case}.db")).await;
             pending_plan(&env, "i2", 2).await;
             defer_on(&env, "i2", merged(1)).await.unwrap();
+            let Some(ReviewState::Deferred { by, until, version, .. }) = review(&env).await else {
+                panic!("{case}: a deferred plan reads deferred: {:?}", review(&env).await);
+            };
+            assert_eq!((by.as_deref(), version), (Some("test"), 1), "{case}");
+            assert!(until.contains("merged"), "{case}: {until}");
             env.db.execute(sql, ()).await.unwrap();
             sweep_at(&env.orch, now()).await.unwrap();
+            if case == "revised" {
+                let Some(ReviewState::Awaiting { version, cleared, .. }) = review(&env).await else {
+                    panic!("the new version awaits its approver: {:?}", review(&env).await);
+                };
+                assert_eq!(version, 2);
+                assert_eq!(cleared, Some(ClearedDeferral { version: 1, until: until.clone() }));
+            }
             resolve_issue(&env, 1, "merged").await;
             sweep_at(&env.orch, now()).await.unwrap();
             assert_eq!(fired_kinds(&env).await, vec![Some("cleared".to_string())], "{case}");

@@ -247,15 +247,7 @@ async fn gate_facts(db: &LocalDb, job_id: &str) -> Result<GateFacts, ConfirmErro
                     owner_label: None,
                 });
             };
-            let owner =
-                crate::orchestrator::wakes::gate_owner_for_child_conn(conn, &issue_id).await?;
-            let owner_label = match &owner {
-                GateOwner::Job(owner_job) => {
-                    cairn_db::lineage::home_uri_for_job_conn(conn, owner_job).await?
-                }
-                GateOwner::Thread(thread_id) => thread_uri_conn(conn, thread_id).await?,
-                GateOwner::Operator => None,
-            };
+            let (owner, owner_label) = gate_owner_conn(conn, &issue_id).await?;
             Ok(GateFacts {
                 producer_root,
                 owner,
@@ -265,6 +257,24 @@ async fn gate_facts(db: &LocalDb, job_id: &str) -> Result<GateFacts, ConfirmErro
     })
     .await
     .map_err(|error| ConfirmError::Failed(error.to_string()))
+}
+
+/// Whom issue `issue_id`'s gate waits on through its parent edges as they
+/// stand now, with the owner's address (a node's home or a thread) when it
+/// has one.
+pub(crate) async fn gate_owner_conn(
+    conn: &TrackedConnection,
+    issue_id: &str,
+) -> DbResult<(GateOwner, Option<String>)> {
+    let owner = crate::orchestrator::wakes::gate_owner_for_child_conn(conn, issue_id).await?;
+    let label = match &owner {
+        GateOwner::Job(owner_job) => {
+            cairn_db::lineage::home_uri_for_job_conn(conn, owner_job).await?
+        }
+        GateOwner::Thread(thread_id) => thread_uri_conn(conn, thread_id).await?,
+        GateOwner::Operator => None,
+    };
+    Ok((owner, label))
 }
 
 async fn confirmer_facts(

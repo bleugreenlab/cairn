@@ -2828,6 +2828,12 @@ pub(super) async fn read_node(
         stopped.as_ref(),
     );
     push_missing_output(&mut output, db, &job.id).await;
+    if !named_artifacts.is_empty() {
+        if let Some(state) = review_state(db, &job.id, None).await {
+            output.push_str(&state.line());
+            output.push_str("\n\n");
+        }
+    }
     if let Some(reason) = failure_reason {
         output.push_str(&format!("Failure: {reason}\n\n"));
     }
@@ -3832,6 +3838,37 @@ fn absent_artifact_line(
     }
 }
 
+/// Where `job_id`'s gated artifact on chain `chain` stands. Best-effort: a
+/// read is better without the line than not rendered at all.
+async fn review_state(
+    db: &LocalDb,
+    job_id: &str,
+    chain: Option<&str>,
+) -> Option<crate::execution::approvals::ReviewState> {
+    let (owned_job, chain) = (job_id.to_string(), chain.map(str::to_string));
+    db.read(move |conn| {
+        let (job_id, chain) = (owned_job.clone(), chain.clone());
+        Box::pin(async move {
+            crate::execution::approvals::review_state_conn(conn, &job_id, chain.as_deref()).await
+        })
+    })
+    .await
+    .unwrap_or_else(|error| {
+        log::warn!("review state for job {job_id} could not be read: {error}");
+        None
+    })
+}
+
+/// `body` with the review status `line` just below its title heading, or above
+/// the body when it has no title.
+fn with_review_line(body: &str, line: &str) -> String {
+    match body.split_once('\n') {
+        Some((title, rest)) if title.starts_with("# ") => format!("{title}\n\n{line}\n{rest}"),
+        None if body.starts_with("# ") => format!("{body}\n\n{line}"),
+        _ => format!("{line}\n\n{body}"),
+    }
+}
+
 fn render_gated_artifact_actions(
     body: &str,
     artifact_uri: &str,
@@ -3839,26 +3876,14 @@ fn render_gated_artifact_actions(
     number: i32,
     exec_seq: i32,
     node_name: &str,
-    deferral: Option<&crate::execution::approvals::OpenDeferral>,
 ) -> String {
     let messages_uri = format!(
         "cairn://p/{}/{}/{}/{}/messages",
         project_key, number, exec_seq, node_name
     );
-    let deferred = deferral
-        .map(|deferral| {
-            let since = chrono::DateTime::from_timestamp(deferral.created_at, 0)
-                .map(|at| at.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| deferral.created_at.to_string());
-            format!(
-                "\n\n_Deferred until {} since {since}._",
-                deferral.until_rendered
-            )
-        })
-        .unwrap_or_default();
     let facts = crate::execution::gates::ask_conditions::deferrable_facts().join(", ");
     format!(
-        "{body}{deferred}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve this gated artifact and advance the DAG. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
+        "{body}\n\n## actions\n- [confirm]({artifact_uri}): patch with confirmed:true to approve this gated artifact and advance the DAG. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{confirmed:true}}}}]}})\n- [defer]({artifact_uri}): patch with defer:{{until:[...]}} to set it aside until a cause comes true, in the `after:` gate vocabulary ({facts}); you are woken once when every clause holds or one can never hold, and deferring again replaces the last deferral. e.g. write({{changes:[{{target:\"{artifact_uri}\",mode:\"patch\",payload:{{defer:{{until:[{{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/N\",resolution:\"merged\"}}]}}}}}}]}})\n- [continue]({messages_uri}): append a message to the producing node; it resumes with your feedback and revises (re-blocking on a new version). e.g. write({{changes:[{{target:\"{messages_uri}\",mode:\"append\",payload:{{content:\"...\"}}}}]}})"
     )
 }
 
@@ -3967,39 +3992,27 @@ pub(super) async fn read_node_artifact(
     let artifact_uri =
         build_node_artifact_uri_named(project_key, number, exec_seq, node_name, resolved_name);
 
-    // While this exact version waits on its approver, surface how to resolve
-    // it via `write`. Keyed on the one pending-approval definition, not on
-    // `blocked`: a planner whose plan waits can be stored `running`. This
-    // block is stateful, so it lives here rather than in the contract-derived
-    // `affordance_for_kind`.
-    let pending = crate::execution::approvals::pending_approvals(
-        db,
-        crate::execution::approvals::ApprovalScope::Jobs(vec![job.id.clone()]),
-    )
-    .await
-    .ok()
-    .and_then(|approvals| approvals.into_iter().next())
-    // The pending version is the newest of its chain, and a read shows a
-    // chain's newest, so the chain's name identifies it. An unnamed checkpoint
-    // chain is the only artifact its job has.
-    .filter(|approval| {
-        artifact.as_ref().is_some_and(|shown| {
-            approval
-                .output_name
-                .as_deref()
-                .is_none_or(|name| shown.schema_name() == Some(name))
-        })
-    });
-    let mut output = match pending {
-        Some(approval) => render_gated_artifact_actions(
-            &body,
+    // A gated artifact says where its review stands, and while this exact
+    // version waits on its approver, how to resolve it via `write`. Keyed on
+    // the one pending-approval definition, not on `blocked`: a planner whose
+    // plan waits can be stored `running`. The pending version is the newest of
+    // its chain, and a read shows a chain's newest, so the chain's name
+    // identifies it. This block is stateful, so it lives here rather than in
+    // the contract-derived `affordance_for_kind`.
+    let review = match artifact.as_ref() {
+        Some(shown) => review_state(db, &job.id, shown.schema_name()).await,
+        None => None,
+    };
+    let mut output = match &review {
+        Some(state) if state.is_pending() => render_gated_artifact_actions(
+            &with_review_line(&body, &state.line()),
             &artifact_uri,
             project_key,
             number,
             exec_seq,
             node_name,
-            approval.deferral.as_ref(),
         ),
+        Some(state) => with_review_line(&body, &state.line()),
         None => body,
     };
 
@@ -5104,29 +5117,61 @@ pub(super) async fn read_task_chat_event(
 
 #[cfg(test)]
 mod gated_artifact_tests {
-    use super::render_gated_artifact_actions;
+    use super::with_review_line;
+    use crate::execution::approvals::{ClearedDeferral, ReviewState};
 
+    /// The status line sits just below the title, and each state names what a
+    /// reviewer needs: the cause and who deferred, that a handled version owes
+    /// nothing, and what a newer version did to an old deferral.
     #[test]
-    fn an_open_deferral_is_shown_with_its_cause() {
-        let deferral = crate::execution::approvals::OpenDeferral {
-            condition_id: "c".into(),
-            until: Vec::new(),
-            until_rendered: "issue cairn://p/cairn/4526 merged".into(),
-            created_at: 1_786_000_000,
+    fn the_review_line_sits_below_the_title_and_says_where_the_review_stands() {
+        let deferred = ReviewState::Deferred {
+            by: Some("cairn://p/cairn/harness".into()),
+            until: "issue cairn://p/cairn/8027 merged".into(),
+            since: 1_786_000_000,
+            version: 13,
         };
-        let output = render_gated_artifact_actions(
-            "body",
-            "cairn://p/cairn/4527/1/planner/plan",
-            "cairn",
-            4527,
-            1,
-            "planner",
-            Some(&deferral),
-        );
+        let output = with_review_line("# Plan\n\nBody.", &deferred.line());
+        let (title, rest) = output.split_once("\n\n").unwrap();
+        assert_eq!(title, "# Plan");
         assert!(
-            output.contains("_Deferred until issue cairn://p/cairn/4526 merged since 2026-08-06._"),
+            rest.starts_with(
+                "Review: deferred by cairn://p/cairn/harness until issue cairn://p/cairn/8027 merged (since "
+            ) && rest.contains("; v13). Already handled: no verdict is owed until then.\n\nBody."),
             "{output}"
         );
+        assert!(with_review_line("Body.", "Review: x").starts_with("Review: x\n\nBody."));
+
+        let confirmed = ReviewState::Confirmed {
+            version: 13,
+            at: 1_786_000_000,
+        }
+        .line();
+        assert!(
+            confirmed.starts_with("Review: confirmed at "),
+            "{confirmed}"
+        );
+        assert!(
+            confirmed.ends_with("(v13). Already handled: no verdict is owed."),
+            "{confirmed}"
+        );
+
+        let superseding = ReviewState::Awaiting {
+            approver: "cairn://p/cairn/harness".into(),
+            version: 14,
+            since: 1_786_000_000,
+            cleared: Some(ClearedDeferral {
+                version: 13,
+                until: "issue cairn://p/cairn/8027 merged".into(),
+            }),
+        }
+        .line();
+        assert!(
+            superseding.starts_with("Review: awaiting cairn://p/cairn/harness (v14, published ")
+        );
+        assert!(superseding.ends_with(
+            "; the deferral on v13 (until issue cairn://p/cairn/8027 merged) was cleared when a newer version was published"
+        ));
     }
 }
 
