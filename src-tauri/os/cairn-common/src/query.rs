@@ -14,13 +14,7 @@
 //! a literal `&` immediately before a key token is `%26`.
 
 use crate::contract::RESOURCE_CONTRACTS;
-use cairn_uri::percent::{decode_component, encode_component};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryParam {
-    pub key: String,
-    pub value: String,
-}
+pub use cairn_uri::query::QueryParam;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitTargetQuery {
@@ -95,17 +89,6 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "pattern",
 ];
 
-/// Keys whose value is a free-text payload taken verbatim: the value is NOT
-/// percent-decoded, so a literal `%` — a SQL `LIKE '%x%'` wildcard, a
-/// `%`-carrying search query — rides through as-is instead of tripping the
-/// percent-escape validation (`Invalid percent escape in query component`).
-/// Segment splitting on `&`-before-a-query-key still applies to these values, so
-/// `?sql=...&limit=N` continues to separate in either order; only the decode
-/// step is skipped. These keys are unique to `cairn://db` / `cairn://dev/db`
-/// (`sql`) and `cairn://websearch` (`q`), so treating them as raw wherever they
-/// appear is unambiguous.
-const RAW_VALUE_KEYS: &[&str] = &["sql", "q"];
-
 /// Whether `token` is a query key the grammar splits on: a key some resource
 /// contract declares in its `read_projections`, or one of
 /// [`STATIC_QUERY_KEYS`]. The set is global rather than scoped to the target's
@@ -118,74 +101,29 @@ fn is_query_key(token: &str) -> bool {
             .any(|projection| projection.key == token)
 }
 
-/// Return true when the start of `rest` (the text immediately after a `&`) is a
-/// query key: the chars up to the next `=`, `&`, or end of string are exactly a
-/// key. This decides whether a `&` separates params or is literal value
-/// content, so `&mut self`, `&new(` and `&state.x)` stay inside a grep pattern
-/// while `&limit=5`, `&-i&` and a trailing `&full` split.
-fn next_token_is_query_key(rest: &str) -> bool {
-    let token = rest.split(['=', '&']).next().unwrap_or("");
-    is_query_key(token)
-}
-
-pub fn parse_query_params(query: &str) -> Result<Vec<QueryParam>, String> {
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Split into segments left-to-right. A `&` is a separator only when the
-    // token that follows it is a recognized key; otherwise the `&` is literal
-    // value content and stays in the current segment.
-    let mut segments: Vec<&str> = Vec::new();
-    let mut segment_start = 0;
-    let bytes = query.as_bytes();
-    // Inside a `sql=` value's single-quoted literal a `&` is SQL text, never a
-    // separator: `hits('x', 'kind=chat_turn&since=2026-11-01')` stays whole.
-    let mut in_sql_literal = false;
-    for index in 0..bytes.len() {
-        if bytes[index] == b'\'' && query[segment_start..].starts_with("sql=") {
-            in_sql_literal = !in_sql_literal;
-        } else if bytes[index] == b'&'
-            && !in_sql_literal
-            && next_token_is_query_key(&query[index + 1..])
-        {
-            segments.push(&query[segment_start..index]);
-            segment_start = index + 1;
-        }
-    }
-    segments.push(&query[segment_start..]);
-
-    segments
+/// The complete split vocabulary, sorted and deduplicated for native emitters
+/// and consumers outside the resource registry.
+pub fn query_keys() -> Vec<&'static str> {
+    STATIC_QUERY_KEYS
+        .iter()
+        .copied()
+        .chain(
+            RESOURCE_CONTRACTS
+                .iter()
+                .flat_map(|contract| contract.read_projections)
+                .map(|projection| projection.key),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = decode_component(raw_key)?;
-            // Free-text payloads (sql/q) are taken verbatim so a literal `%`
-            // survives; every other value is percent-decoded as usual.
-            let value = if RAW_VALUE_KEYS.contains(&key.as_str()) {
-                raw_value.to_string()
-            } else {
-                decode_component(raw_value)?
-            };
-            Ok(QueryParam { key, value })
-        })
         .collect()
 }
 
+pub fn parse_query_params(query: &str) -> Result<Vec<QueryParam>, String> {
+    cairn_uri::query::parse_query_params(query, is_query_key)
+}
+
 pub fn encode_query_params(params: &[QueryParam]) -> String {
-    params
-        .iter()
-        .map(|param| {
-            let value = if RAW_VALUE_KEYS.contains(&param.key.as_str()) {
-                param.value.clone()
-            } else {
-                encode_component(&param.value)
-            };
-            format!("{}={value}", encode_component(&param.key))
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+    cairn_uri::query::encode_query_params(params)
 }
 
 /// Query keys whose value is an integer: a line or record window, a match
@@ -574,6 +512,25 @@ mod normalize_read_target_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_uri::query::RAW_VALUE_KEYS;
+
+    #[test]
+    fn generated_query_keys_match_registry() {
+        let committed: Vec<String> = serde_json::from_str(include_str!(
+            "../../../../packages/ui/src/generated/query-keys.json"
+        ))
+        .expect("query-keys.json must be a JSON string array; run bun run gen:query-keys");
+        let live = query_keys();
+        let committed_set: std::collections::BTreeSet<_> =
+            committed.iter().map(String::as_str).collect();
+        let live_set: std::collections::BTreeSet<_> = live.iter().copied().collect();
+        let missing: Vec<_> = live_set.difference(&committed_set).collect();
+        let extra: Vec<_> = committed_set.difference(&live_set).collect();
+        assert_eq!(
+            committed, live,
+            "generated query keys are stale: missing {missing:?}; extra {extra:?}. Run bun run gen:query-keys"
+        );
+    }
 
     #[test]
     fn bare_known_key_splits_as_empty_value() {

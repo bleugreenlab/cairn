@@ -36,6 +36,7 @@ interface Fixture {
   named: string;
   samples: Sample[];
   unresolved: string[];
+  queries: { query: string; keys: string; result: { Ok: string } | { Err: string } }[];
 }
 const fixture: Fixture = JSON.parse(readFileSync(join(dir, "samples.json"), "utf8"));
 
@@ -67,4 +68,12 @@ describe("cairn-uri-wasm parity with the native grammar", () => {
     expect(() => grammar.label("cairn://p/CAIRN/42", "not json")).toThrow();
     expect(() => grammar.label("cairn://p/CAIRN/42", '{"node_label":"x"}')).toThrow();
   });
+});
+
+
+test("query parsing agrees with the native grammar, including failures", () => {
+  for (const { query, keys, result } of fixture.queries) {
+    if ("Ok" in result) expect(grammar.parseQuery(query, keys)).toBe(result.Ok);
+    else expect(() => grammar.parseQuery(query, keys)).toThrow();
+  }
 });

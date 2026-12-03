@@ -1,6 +1,6 @@
 //! The cairn:// URI grammar as the frontend calls it (tenet 1435).
 //!
-//! Three functions cross the boundary, each taking a URI string, so the module
+//! String-based functions cross the boundary, so the module
 //! needs no JS-object bindings and never deserializes a resource:
 //!
 //! - [`parse`]: what the URI addresses, after thread delegation, as JSON
@@ -12,7 +12,10 @@
 //! - [`canonical`]: the one spelling of what it addresses, `to_uri()` of the
 //!   resolved resource, so two spellings of one address compare equal.
 //!
-//! Each returns `undefined` for an address that names nothing. The frontend
+//! `parseQuery(query, keys_json)` separately parses ordered query parameters,
+//! returning JSON or throwing for malformed key JSON or query escapes.
+//!
+//! The address functions return `undefined` for an address that names nothing. The frontend
 //! builds URIs from typed fields itself, so there is no JSON-to-URI export:
 //! deserializing a resource was most of the module's size. `canonical` takes
 //! a URI string, not a resource, and `to_uri` is already linked for
@@ -66,6 +69,20 @@ pub fn surface(uri: &str) -> Option<String> {
 #[wasm_bindgen]
 pub fn canonical(uri: &str) -> Option<String> {
     resolve(uri).map(|resource| resource.to_uri())
+}
+
+/// Parse ordered query parameters with the caller's split vocabulary.
+#[wasm_bindgen(js_name = parseQuery)]
+pub fn parse_query(query: &str, keys_json: &str) -> Result<String, JsError> {
+    parse_query_with(query, keys_json).map_err(|error| JsError::new(&error))
+}
+
+/// Native entry point for the same boundary, without JavaScript error objects.
+pub fn parse_query_with(query: &str, keys_json: &str) -> Result<String, String> {
+    let keys: Vec<String> = serde_json::from_str(keys_json).map_err(|error| error.to_string())?;
+    let params =
+        cairn_uri::query::parse_query_params(query, |key| keys.iter().any(|known| known == key))?;
+    serde_json::to_string(&params).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

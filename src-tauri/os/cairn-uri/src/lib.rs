@@ -40,6 +40,7 @@ mod label;
 mod library_kind;
 mod parse;
 pub mod percent;
+pub mod query;
 mod refusal;
 mod relative;
 pub mod samples;

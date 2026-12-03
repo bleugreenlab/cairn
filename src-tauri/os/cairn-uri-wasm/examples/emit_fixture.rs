@@ -13,7 +13,7 @@
 //! `parity.test.ts` against the module built from the same commit.
 
 use cairn_uri::samples::every_resource_variant;
-use cairn_uri_wasm::{canonical, label_with, parse, resolve, surface};
+use cairn_uri_wasm::{canonical, label_with, parse, parse_query_with, resolve, surface};
 use serde_json::json;
 
 /// Parseable shapes the resolver refuses, and strings that are not addresses.
@@ -54,6 +54,28 @@ fn main() {
     for uri in UNRESOLVED {
         assert!(resolve(uri).is_none(), "{uri}");
     }
-    let fixture = json!({ "named": NAMED, "samples": samples, "unresolved": UNRESOLVED });
+    let queries: Vec<_> = [
+        ("", "[]"),
+        ("grep=a&custom=b&custom=c", r#"["custom"]"#),
+        ("grep=a&custom=b", "[]"),
+        ("grep=\\d+&-i&limit=5", r#"["-i","limit"]"#),
+        ("grep=a%26limit=5", r#"["limit"]"#),
+        ("sql=SELECT '%25'&limit=5", r#"["limit"]"#),
+        ("q=100% uptime", "[]"),
+        ("grep=bad%", "[]"),
+        ("grep=%FF", "[]"),
+        ("", "{}"),
+    ]
+    .into_iter()
+    .map(|(query, keys)| {
+        json!({
+            "query": query,
+            "keys": keys,
+            "result": parse_query_with(query, keys),
+        })
+    })
+    .collect();
+    let fixture =
+        json!({ "named": NAMED, "samples": samples, "unresolved": UNRESOLVED, "queries": queries });
     println!("{}", serde_json::to_string_pretty(&fixture).unwrap());
 }

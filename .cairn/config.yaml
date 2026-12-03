@@ -1016,6 +1016,7 @@ checks:
     - packages/ui/src/**/*.ts
     - packages/ui/src/**/*.tsx
     - packages/ui/src/transport/desktopLocalCommands.json
+    - packages/ui/src/generated/query-keys.json
     - src/**/*.ts
     - src/**/*.tsx
     - src/test/fixtures/text-template.json
@@ -1235,12 +1236,9 @@ extraInputs:
   - src-tauri/os/cairn-core/src/pages/page_imports.js
   - src-tauri/tauri.conf.json
   - web/src/components/scenes/heroFixture.ts
-  # Read through computed paths the input-read audit cannot follow: the
-  # QUERY_KEYS parity test (toolFormatters/read.test.tsx) rebuilds the backend's
-  # split-key set from these, and realPele.test.ts renders every docs page's
-  # mermaid blocks.
-  - src-tauri/os/cairn-common/src/query.rs
-  - src-tauri/os/cairn-common/src/contract/*.rs
+  # The formatter's split vocabulary is generated from the backend registry.
+  - packages/ui/src/generated/query-keys.json
+  # realPele.test.ts renders every docs page's mermaid blocks.
   - docs/**/*.md
   ts:@cairn/page-kit:
   # The headless host runs the app's own page bridge.
@@ -1286,6 +1284,7 @@ extraInputs:
   - packages/runtime-files.json
   - scripts/stage-workflow-runtime.ts
   rust:cairn-common:
+  - packages/ui/src/generated/query-keys.json
   - fixtures/approvals/phone-contract-v1.json
   - fixtures/approvals/runner-routes-v1.json
   - fixtures/executor-protocol-ledger-cases.json
