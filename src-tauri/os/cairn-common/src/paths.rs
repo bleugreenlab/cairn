@@ -117,9 +117,10 @@ pub const AGY_HOME_DIR: &str = "agy-home";
 /// The private home every Antigravity process this Cairn installation starts
 /// runs with, and the one its Open agy sign-in uses: the operator's personal
 /// agy rules, skills, settings and MCP servers never load into a session.
-/// agy keeps its sign-in and conversations here, so the path is stable per
-/// installation (production and each dev home have their own) and is never
-/// moved or rebuilt; a sign-in may be bound to it.
+/// agy keeps its configuration and conversations here, so the path is stable
+/// per installation (production and each dev home have their own) and is
+/// never moved or rebuilt. On macOS the sign-in token is not here: it lives in
+/// the login keychain, shared with the operator's own `agy`.
 pub fn agy_home() -> PathBuf {
     cairn_home().join(AGY_HOME_DIR)
 }

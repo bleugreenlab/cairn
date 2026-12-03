@@ -245,8 +245,8 @@ pub struct AgySpec {
     /// The whole assembled instructions, written as the body of the custom
     /// agent the process runs (`session::agy::launch::AGENT_NAME`).
     pub instructions: String,
-    /// Where the process keeps its state and sign-in, apart from the
-    /// operator's own agy.
+    /// Where the process keeps its configuration and conversations, apart
+    /// from the operator's own agy.
     pub home: AgyHome,
     /// The conversation's cumulative usage counters when its last turn
     /// settled, recorded by the caller. Read only on resume; `None` there
@@ -257,8 +257,8 @@ pub struct AgySpec {
 /// The homes an Antigravity launch spans. agy runs with `HOME` set to
 /// `private`, a root it shares with no other agy, so the operator's personal
 /// rules, skills, settings and MCP servers never load into a session. agy
-/// alone owns the sign-in it keeps there; Cairn never reads, copies or moves
-/// it. Cairn's MCP server, which agy launches and so would inherit the private
+/// alone owns its sign-in (on macOS, in the login keychain the private home
+/// links to); Cairn never reads, copies or moves it. Cairn's MCP server, which agy launches and so would inherit the private
 /// `HOME`, is given `runner_home` and `cairn_home` back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyHome {

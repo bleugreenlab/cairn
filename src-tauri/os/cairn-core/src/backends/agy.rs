@@ -7,8 +7,10 @@
 //! - The session verb only. Nothing here serves `complete`, `decide` or
 //!   `embed`, and the facet refuses a tool-free launch.
 //! - No credential from Cairn. Sessions run under Cairn's private agy home
-//!   (`cairn_common::paths::agy_home`), and the operator signs in to it in
-//!   the interactive `agy` that "Open agy" starts there; a signed-out CLI
+//!   (`cairn_common::paths::agy_home`), which isolates agy's configuration
+//!   and conversations; on macOS the sign-in itself lives in the login
+//!   keychain, shared with the operator's own `agy`. The operator signs in
+//!   in the interactive `agy` that "Open agy" starts there; a signed-out CLI
 //!   holds the work as "authentication required" until they have, and Cairn
 //!   never signs in.
 //! - Limits come only from agy's own output. A quota holds the work until the

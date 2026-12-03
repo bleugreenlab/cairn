@@ -290,8 +290,9 @@ pub fn residence_files(
 }
 
 /// Make the private agy `home` exist, readable only by its owner. It holds
-/// agy's sign-in and conversations, so it is created once and never moved,
-/// rebuilt or cleaned up by Cairn: a sign-in may be bound to its path.
+/// agy's configuration and conversations, so it is created once and never
+/// moved, rebuilt or cleaned up by Cairn. On macOS it also gets
+/// [`link_login_keychains`].
 pub fn prepare_private_home(home: &Path) -> Result<(), String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("Could not create Antigravity's home {home:?}: {error}"))?;
@@ -301,7 +302,51 @@ pub fn prepare_private_home(home: &Path) -> Result<(), String> {
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("Could not secure Antigravity's home {home:?}: {error}"))?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        let os_home = cairn_common::paths::os_home_dir().ok_or_else(|| {
+            "Cairn could not determine this machine's home directory, whose login keychain Antigravity saves its sign-in to".to_string()
+        })?;
+        link_login_keychains(home, &os_home.join("Library").join("Keychains"))?;
+    }
     Ok(())
+}
+
+/// Make `<home>/Library/Keychains` a link to the user's real `keychains`
+/// directory. macOS resolves the default keychain under
+/// `$HOME/Library/Keychains`; under a private `HOME` with none there, reads
+/// still find the login keychain through the search list, but agy's token
+/// refresh has nowhere to write and macOS raises its modal "A keychain cannot
+/// be found to store" dialog, whose Reset To Defaults would reset the login
+/// keychain. A correct link is left alone and a wrong one replaced; anything
+/// that is not a link is refused, never deleted.
+#[cfg(target_os = "macos")]
+pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String> {
+    let library = home.join("Library");
+    std::fs::create_dir_all(&library)
+        .map_err(|error| format!("Could not create {library:?}: {error}"))?;
+    let link = library.join("Keychains");
+    match std::fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let current = std::fs::read_link(&link)
+                .map_err(|error| format!("Could not read the link {link:?}: {error}"))?;
+            if current == keychains {
+                return Ok(());
+            }
+            std::fs::remove_file(&link)
+                .map_err(|error| format!("Could not replace the link {link:?}: {error}"))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{link:?} exists and is not a link to the login keychains at {keychains:?}. Cairn will not delete it; move it aside so Antigravity can save its sign-in to the login keychain."
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not inspect {link:?}: {error}")),
+    }
+    std::os::unix::fs::symlink(keychains, &link).map_err(|error| {
+        format!("Could not link {link:?} to the login keychains at {keychains:?}: {error}")
+    })
 }
 
 /// Prepare the directories a process needs before its files are placed:
@@ -572,5 +617,68 @@ mod tests {
                 "kept"
             );
         }
+    }
+
+    /// The private home's `Library/Keychains` points at the real one: created,
+    /// left alone when right, replaced when wrong, and never deleted when it is
+    /// a real directory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_private_home_links_the_login_keychains() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("agy-home");
+        let real = root.path().join("user").join("Library").join("Keychains");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = home.join("Library").join("Keychains");
+
+        link_login_keychains(&home, &real).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        let created = std::fs::symlink_metadata(&link)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        link_login_keychains(&home, &real).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        assert_eq!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            created,
+            "a correct link is left alone"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
+        link_login_keychains(&home, &real).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("login.keychain-db"), "keep").unwrap();
+        let refused = link_login_keychains(&home, &real).unwrap_err();
+        assert!(refused.contains("will not delete"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(link.join("login.keychain-db")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// Every preparation of the private home links it to the user's real
+    /// login keychains.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepared_home_links_the_os_homes_keychains() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("agy-home");
+        prepare_private_home(&home).unwrap();
+        let expected = cairn_common::paths::os_home_dir()
+            .unwrap()
+            .join("Library/Keychains");
+        assert_eq!(
+            std::fs::read_link(home.join("Library/Keychains")).unwrap(),
+            expected
+        );
     }
 }
