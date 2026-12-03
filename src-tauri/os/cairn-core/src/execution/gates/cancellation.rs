@@ -49,6 +49,63 @@ fn authorized(actor: &Actor, kind: Option<&str>, id: Option<&str>, parent: Optio
         || (actor.kind == "thread" && actor.id.is_some() && actor.id.as_deref() == parent)
 }
 
+/// Refuse `actor` unless it is the execution's authenticated filing node or
+/// thread, its issue's actual parent thread, or the verified operator: the
+/// authority to withdraw a held execution, and to hold a queued one that has
+/// not started. `act` names what is refused (`withdraw`, `hold`).
+fn require_authorized(
+    actor: &Actor,
+    kind: Option<&str>,
+    filer: Option<&str>,
+    parent: Option<&str>,
+    label: &str,
+    act: &str,
+) -> DbResult<()> {
+    if authorized(actor, kind, filer, parent) {
+        return Ok(());
+    }
+    let legacy = if kind.is_none() {
+        format!(" This legacy execution has no trustworthy filing principal, so filer authority cannot be established; only its actual parent thread or the verified operator may {act} it.")
+    } else {
+        String::new()
+    };
+    Err(DbError::Internal(format!(
+        "Refusing to {act} {label}: only its authenticated filing node/thread, its issue's actual parent thread, or the verified operator may {act} it.{legacy}"
+    )))
+}
+
+/// [`require_authorized`] against the execution's filing provenance and its
+/// issue's parent as they stand in the caller's transaction.
+pub(crate) async fn authorize_conn(
+    conn: &TrackedConnection,
+    execution: &str,
+    actor: &Actor,
+    label: &str,
+    act: &str,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT e.filing_principal_kind, e.filing_principal_id, i.parent_thread_id
+               FROM executions e JOIN issues i ON i.id = e.issue_id WHERE e.id = ?1",
+            params![execution],
+        )
+        .await?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| DbError::Internal(format!("{label} not found")))?;
+    let (kind, filer, parent) = (row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?);
+    drop(rows);
+    require_authorized(
+        actor,
+        kind.as_deref(),
+        filer.as_deref(),
+        parent.as_deref(),
+        label,
+        act,
+    )
+}
+
 /// Validate against the same facts for preview and commit. Parent and filing
 /// provenance are read inside the write transaction, not cached by the handler.
 async fn validate_conn(
@@ -82,16 +139,14 @@ async fn validate_conn(
     let jobs = row.i64(7)? != 0;
     let status = row.text(8)?;
     drop(rows);
-    if !authorized(actor, kind.as_deref(), filer.as_deref(), parent.as_deref()) {
-        let legacy = if kind.is_none() {
-            " This legacy execution has no trustworthy filing principal, so filer authority cannot be established; only its actual parent thread or the verified operator may withdraw it."
-        } else {
-            ""
-        };
-        return Err(DbError::Internal(format!(
-            "Refusing to withdraw {label}: only its authenticated filing node/thread, its issue's actual parent thread, or the verified operator may cancel it.{legacy}"
-        )));
-    }
+    require_authorized(
+        actor,
+        kind.as_deref(),
+        filer.as_deref(),
+        parent.as_deref(),
+        label,
+        "withdraw",
+    )?;
     if lifecycle == "withdrawn" {
         return Err(DbError::Internal(format!(
             "{label} is already withdrawn; nothing changed."

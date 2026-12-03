@@ -396,6 +396,10 @@ pub struct HoldState {
     pub withdrawn: bool,
     /// The execution's issue has been merged or closed.
     pub issue_resolved: bool,
+    /// A node of the execution has launched: one of its jobs has left `pending`
+    /// or has a run. A job the run queue held at launch is back in `pending`
+    /// with no run, so a queued execution has not launched.
+    pub launched: bool,
 }
 
 async fn hold_state_conn(
@@ -410,7 +414,12 @@ async fn hold_state_conn(
                         EXISTS (SELECT 1 FROM issues resolved_issue
                                  WHERE resolved_issue.id = e.issue_id AND ",
                 cairn_db::resolved_issue_sql!(),
-                "), e.lifecycle = 'withdrawn'
+                "), e.lifecycle = 'withdrawn',
+                        EXISTS (SELECT 1 FROM jobs launched_job
+                                 WHERE launched_job.execution_id = ?1
+                                   AND (launched_job.status <> 'pending'
+                                        OR EXISTS (SELECT 1 FROM runs launched_run
+                                                    WHERE launched_run.job_id = launched_job.id)))
                    FROM executions e WHERE e.id = ?1"
             ),
             cairn_db::turso::params![execution_id],
@@ -427,6 +436,7 @@ async fn hold_state_conn(
         has_gates: row.i64(2)? != 0,
         issue_resolved: row.i64(3)? != 0,
         withdrawn: row.i64(4)? != 0,
+        launched: row.i64(5)? != 0,
     })
 }
 
@@ -443,20 +453,10 @@ pub async fn hold_state(
     .map_err(|error| error.to_string())
 }
 
-/// Refuse a gate patch or early release on an execution that is not held,
-/// saying why. `label` names the execution (`execution 2 on cairn://p/x/7`).
-pub fn require_held(state: &HoldState, label: &str) -> Result<(), String> {
+/// Refuse any gate edit on an execution that can never start, saying why.
+fn require_startable(state: &HoldState, label: &str) -> Result<(), String> {
     if state.withdrawn {
         return Err(format!("{label} was withdrawn and cannot accept gate edits or release. File a new execution instead."));
-    }
-    if let Some(released_at) = state.released_at {
-        let at = crate::clock::stamp(released_at).unwrap_or_else(|| released_at.to_string());
-        return Err(format!(
-            "{label} was released at {at}, so its gates can no longer change. Gates may be \
-             added, removed, or released only while an execution is held: release is a one-way \
-             door, and a gate added to a running execution would be a second, weaker hold with no \
-             defined meaning."
-        ));
     }
     if state.issue_resolved {
         return Err(format!(
@@ -471,14 +471,70 @@ pub fn require_held(state: &HoldState, label: &str) -> Result<(), String> {
              can never start. File a new execution with the gates you want instead."
         ));
     }
+    Ok(())
+}
+
+/// Refuse an early release on an execution that is not held, saying why.
+/// `label` names the execution (`execution 2 on cairn://p/x/7`).
+pub fn require_held(state: &HoldState, label: &str) -> Result<(), String> {
+    require_startable(state, label)?;
+    if let Some(released_at) = state.released_at {
+        let at = crate::clock::stamp(released_at).unwrap_or_else(|| released_at.to_string());
+        return Err(format!(
+            "{label} was released at {at} and is already in the run queue; there is nothing \
+             left to release."
+        ));
+    }
     if !state.has_gates {
         return Err(format!(
-            "{label} was never held: it was filed without `after:` gates. Gates are set when an \
-             execution is filed — append {{recipe, after:[...]}} to the issue's executions \
-             collection."
+            "{label} was never held: it was filed without `after:` gates and joined the run \
+             queue directly, so there is nothing to release."
         ));
     }
     Ok(())
+}
+
+/// What a gate replacement does to an execution that accepts one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateEdit {
+    /// Replace a held execution's gates; an empty list starts it.
+    Held,
+    /// Hold a queued execution, none of whose nodes has launched, on the new
+    /// gates: its unlaunched jobs are removed and it leaves the run queue,
+    /// keeping its execution number.
+    Rehold,
+}
+
+/// Decide what replacing an execution's gates with `gates` would do, or refuse
+/// it, saying why and what to do instead.
+///
+/// A held execution takes any replacement. A queued one (filed without gates,
+/// or released) can still be held while nothing of it has started, because
+/// holding it then undoes nothing. Once a node has launched, a gate would be a
+/// second, weaker hold on running work with no defined meaning.
+pub fn gate_edit(state: &HoldState, label: &str, gates: &[String]) -> Result<GateEdit, String> {
+    require_startable(state, label)?;
+    if state.has_gates && state.released_at.is_none() {
+        return Ok(GateEdit::Held);
+    }
+    if state.launched {
+        return Err(format!(
+            "{label} has already started: a node of it has launched, so gates can no longer \
+             hold it. A gate on running work would be a second, weaker hold with no defined \
+             meaning. To sequence it behind another issue, record the dependency on the issue \
+             itself (append a message to the issue naming what it must wait for) so its agents \
+             see it, or stop its nodes and file a new execution with `after:` on the issue's \
+             executions collection."
+        ));
+    }
+    if gates.is_empty() {
+        return Err(format!(
+            "{label} is not held: it is already in the run queue and none of its nodes has \
+             launched, so there are no gates to remove. Patch {{after:[...]}} with at least one \
+             clause to hold it before it starts."
+        ));
+    }
+    Ok(GateEdit::Rehold)
 }
 
 /// Replace a held execution's gates with `gates` (canonical predicate JSON).
@@ -509,6 +565,35 @@ pub(crate) async fn replace_gates_observed(
     label: &str,
     satisfied: HashSet<String>,
 ) -> Result<String, String> {
+    write_gates(orch, execution_id, gates, label, satisfied, None).await
+}
+
+/// Hold a queued execution that has not launched on `gates` (canonical
+/// predicate JSON), as [`GateEdit::Rehold`] describes. `actor` must hold the
+/// authority to withdraw it, and is recorded as the override's principal.
+pub(crate) async fn rehold(
+    orch: &crate::orchestrator::Orchestrator,
+    execution_id: &str,
+    gates: &[String],
+    label: &str,
+    actor: super::cancellation::Actor,
+) -> Result<String, String> {
+    let satisfied = already_satisfied(orch, gates).await;
+    write_gates(orch, execution_id, gates, label, satisfied, Some(actor)).await
+}
+
+/// The one gate-writing transaction behind [`replace_gates`] and [`rehold`].
+/// The edit is re-decided inside it, against the rows as they stand, so a
+/// launch or release that lands between the caller's check and this write
+/// refuses the patch instead of being undone by it.
+async fn write_gates(
+    orch: &crate::orchestrator::Orchestrator,
+    execution_id: &str,
+    gates: &[String],
+    label: &str,
+    satisfied: HashSet<String>,
+    rehold: Option<super::cancellation::Actor>,
+) -> Result<String, String> {
     use cairn_workflow::gates::store;
 
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
@@ -517,26 +602,67 @@ pub(crate) async fn replace_gates_observed(
     let now = orch.services.clock.now();
     let (execution, gates_owned, label_owned) =
         (execution_id.to_string(), gates.to_vec(), label.to_string());
-    let released = db
+    let (released, reheld_issue) = db
         .write(|conn| {
             let execution_id = execution.clone();
             let gates = gates_owned.clone();
             let label = label_owned.clone();
             let satisfied = satisfied.clone();
+            let rehold = rehold.clone();
             let dbs = orch.db.clone();
             let own_db = db.clone();
             Box::pin(async move {
-                require_held(&hold_state_conn(conn, &execution_id).await?, &label)
-                    .map_err(DbError::Internal)?;
+                let state = hold_state_conn(conn, &execution_id).await?;
+                match &rehold {
+                    None => require_held(&state, &label).map_err(DbError::Internal)?,
+                    Some(actor) => {
+                        if gate_edit(&state, &label, &gates).map_err(DbError::Internal)?
+                            != GateEdit::Rehold
+                        {
+                            return Err(DbError::Internal(format!(
+                                "{label} was held by another change while this patch was \
+                                 applied; read it and patch its gates again."
+                            )));
+                        }
+                        super::cancellation::authorize_conn(
+                            conn,
+                            &execution_id,
+                            actor,
+                            &label,
+                            "hold",
+                        )
+                        .await?;
+                    }
+                }
                 // Write the execution row, which a release also writes, so a
                 // release racing this patch conflicts with it instead of
                 // committing against the gate list this patch is replacing.
+                // A re-hold also undoes the release that queued it.
                 conn.execute(
-                    "UPDATE executions SET released_at = NULL
-                      WHERE id = ?1 AND released_at IS NULL",
+                    if rehold.is_some() {
+                        "UPDATE executions
+                            SET released_at = NULL, release_override_json = NULL,
+                                queue_state = NULL
+                          WHERE id = ?1"
+                    } else {
+                        "UPDATE executions SET released_at = NULL
+                          WHERE id = ?1 AND released_at IS NULL"
+                    },
                     cairn_db::turso::params![execution_id.as_str()],
                 )
                 .await?;
+                if rehold.is_some() {
+                    // Nothing of it launched (checked above, in this
+                    // transaction), so its jobs are unclaimed rows and the
+                    // queue holds that kept them waiting for a seat. A held
+                    // execution has no jobs; its release mints them afresh.
+                    crate::jobs::cleanup::delete_owned_jobs(
+                        conn,
+                        crate::jobs::cleanup::JobOwner::Execution,
+                        &execution_id,
+                    )
+                    .await?;
+                }
                 let (issue_id, project_id) = {
                     use crate::storage::RowExt;
                     let mut rows = conn
@@ -607,19 +733,75 @@ pub(crate) async fn replace_gates_observed(
                     .await?
                 };
                 if gates.is_empty() {
-                    return super::sweep::release_conn(
+                    let released = super::sweep::release_conn(
                         conn,
                         &execution_id,
                         now,
                         &super::sweep::ReleaseCause::GatesRemoved,
                     )
-                    .await;
+                    .await?;
+                    return Ok((released, None));
                 }
-                Ok(super::sweep::ConnRelease::NotHeld)
+                let Some(actor) = rehold else {
+                    return Ok((super::sweep::ConnRelease::NotHeld, None));
+                };
+                // Recorded beside withdrawals: who decided this queued
+                // execution should wait after all, and when.
+                if let Some(issue_id) = issue_id.as_deref() {
+                    conn.execute(
+                        "INSERT INTO execution_supersessions
+                         (id, issue_id, superseded_execution_id, successor_execution_id, reason,
+                          actor_kind, actor_ref, created_at)
+                         VALUES (?1, ?2, ?3, NULL, 'reheld', ?4, ?5, ?6)",
+                        cairn_db::turso::params![
+                            uuid::Uuid::new_v4().to_string(),
+                            issue_id,
+                            execution_id.as_str(),
+                            actor.kind.as_str(),
+                            actor.id.as_deref(),
+                            now
+                        ],
+                    )
+                    .await?;
+                }
+                crate::transitions::outcome::recompute_execution_status_conn(conn, &execution_id)
+                    .await?;
+                if let Some(issue_id) = issue_id.as_deref() {
+                    crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id)
+                        .await?;
+                }
+                Ok((super::sweep::ConnRelease::NotHeld, Some((issue_id, actor))))
             })
         })
         .await
         .map_err(|error| error.to_string())?;
+
+    let reheld = match reheld_issue {
+        Some((issue_id, actor)) => {
+            // Held now, so the queue's next pass drops its row and the seat
+            // or place it had goes to the entries behind it.
+            if let Err(error) = crate::execution::queue::settle(orch).await {
+                log::warn!("run queue could not settle after holding {execution_id}: {error}");
+            }
+            let change =
+                crate::notify::execution_db_change_for_id(&db, execution_id, "update").await;
+            let _ = orch.services.emitter.emit("db-change", change);
+            let change =
+                crate::notify::execution_gates_db_change_for_execution(&db, execution_id, "insert")
+                    .await;
+            let _ = orch.services.emitter.emit("db-change", change);
+            if let Some(issue_id) = issue_id {
+                orch.invalidate_sidebar_active_issues();
+                orch.wake_for_issue(&issue_id).await;
+            }
+            let by = match actor.id {
+                Some(id) => format!("{} {id}", actor.kind),
+                None => actor.kind,
+            };
+            Some(by)
+        }
+        None => None,
+    };
 
     match released {
         super::sweep::ConnRelease::Released(released) => {
@@ -631,6 +813,17 @@ pub(crate) async fn replace_gates_observed(
         super::sweep::ConnRelease::NotHeld => {}
     }
     let evaluation = super::sweep::evaluate_execution(orch, execution_id).await?;
+    if let Some(by) = reheld {
+        let now_waits = if evaluation.released {
+            "every gate is already satisfied, so it rejoined the end of the run queue".to_string()
+        } else {
+            format!("it now waits after {}", evaluation.waiting.join("; after "))
+        };
+        return Ok(format!(
+            "Held {label} before any of its nodes launched: it left the run queue and keeps its \
+             execution number, and {now_waits}. Recorded as an override by {by}."
+        ));
+    }
     if evaluation.released {
         return Ok(format!(
             "Replaced the gates on {label}; every one is already satisfied, so it joined the run queue."

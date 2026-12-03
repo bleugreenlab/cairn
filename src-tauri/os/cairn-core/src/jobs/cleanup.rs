@@ -13,6 +13,9 @@ use cairn_db::turso::{params, Value};
 pub(crate) enum JobOwner {
     Issue,
     Thread,
+    /// One execution's jobs, which leave when a queued execution that never
+    /// launched is held again.
+    Execution,
 }
 
 impl JobOwner {
@@ -20,6 +23,7 @@ impl JobOwner {
         match self {
             Self::Issue => "issue_id",
             Self::Thread => "thread_id",
+            Self::Execution => "execution_id",
         }
     }
 
@@ -27,7 +31,9 @@ impl JobOwner {
         match self {
             // Historical issue runs may predate jobs or otherwise have no job_id.
             Self::Issue => format!("SELECT id FROM runs WHERE issue_id = ?1 OR job_id IN ({jobs})"),
-            Self::Thread => format!("SELECT id FROM runs WHERE job_id IN ({jobs})"),
+            Self::Thread | Self::Execution => {
+                format!("SELECT id FROM runs WHERE job_id IN ({jobs})")
+            }
         }
     }
 
@@ -41,7 +47,7 @@ impl JobOwner {
                 "{runs} OR job_id IN (SELECT id FROM jobs WHERE execution_id IN
                      (SELECT id FROM executions WHERE issue_id = ?1))"
             ),
-            Self::Thread => runs.to_string(),
+            Self::Thread | Self::Execution => runs.to_string(),
         }
     }
 }

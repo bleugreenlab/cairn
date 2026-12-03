@@ -552,9 +552,11 @@ pub(crate) enum GatePatch {
 
 /// Apply a [`GatePatch`].
 ///
-/// Both forms act only on a HELD execution. Release is a one-way door: adding a
-/// gate to a running execution would be a second, weaker hold with no defined
-/// meaning, and removing one would rewrite why it started.
+/// Release acts only on a HELD execution. A replacement acts on a held one, and
+/// also holds a queued one none of whose nodes has launched, under the same
+/// authority as `cancel` ([`crate::execution::gates::authoring::GateEdit`]).
+/// Once a node has launched, adding a gate would be a second, weaker hold with
+/// no defined meaning, and removing one would rewrite why it started.
 pub(crate) async fn patch_execution_gates(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -571,10 +573,10 @@ pub(crate) async fn patch_execution_gates(
         cairn_uri::build_issue_uri(&cairn_uri::canonical_project(project_key), number)
     );
     let state = crate::execution::gates::authoring::hold_state(&owning_db, &execution_id).await?;
-    crate::execution::gates::authoring::require_held(&state, &label)?;
 
     match patch {
         GatePatch::Release => {
+            crate::execution::gates::authoring::require_held(&state, &label)?;
             if dry_run {
                 return Ok(format!("Would release {label} early"));
             }
@@ -601,18 +603,62 @@ pub(crate) async fn patch_execution_gates(
             }
         }
         GatePatch::Replace(clauses) => {
+            use crate::execution::gates::authoring::{gate_edit, GateEdit};
             let gates = crate::execution::gates::authoring::canonical_predicates(
                 &clauses,
                 "payload.after",
             )?;
-            if dry_run {
-                return Ok(format!(
-                    "Would replace the gates on held {label} with {} gate(s)",
-                    gates.len()
-                ));
+            match gate_edit(&state, &label, &gates)? {
+                GateEdit::Held => {
+                    if dry_run {
+                        return Ok(format!(
+                            "Would replace the gates on held {label} with {} gate(s)",
+                            gates.len()
+                        ));
+                    }
+                    crate::execution::gates::authoring::replace_gates(
+                        orch,
+                        &execution_id,
+                        &gates,
+                        &label,
+                    )
+                    .await
+                }
+                GateEdit::Rehold => {
+                    let actor =
+                        crate::execution::gates::cancellation::request_actor(orch, request).await?;
+                    if dry_run {
+                        let (execution, check, label_owned) =
+                            (execution_id.clone(), actor.clone(), label.clone());
+                        owning_db
+                            .read(move |conn| {
+                                let (execution, actor, label) =
+                                    (execution.clone(), check.clone(), label_owned.clone());
+                                Box::pin(async move {
+                                    crate::execution::gates::cancellation::authorize_conn(
+                                        conn, &execution, &actor, &label, "hold",
+                                    )
+                                    .await
+                                })
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok(format!(
+                            "Would hold queued {label} on {} gate(s) before any of its nodes \
+                             launches; it would leave the run queue and keep its execution number",
+                            gates.len()
+                        ));
+                    }
+                    crate::execution::gates::authoring::rehold(
+                        orch,
+                        &execution_id,
+                        &gates,
+                        &label,
+                        actor,
+                    )
+                    .await
+                }
             }
-            crate::execution::gates::authoring::replace_gates(orch, &execution_id, &gates, &label)
-                .await
         }
     }
 }

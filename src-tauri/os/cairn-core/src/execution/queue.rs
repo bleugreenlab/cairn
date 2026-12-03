@@ -397,20 +397,20 @@ const STORED_ROWS_SQL: &str =
     "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL FROM run_queue ORDER BY rank, execution_id";
 
 /// The live executions on this runner (`?1`) in one database that `$source`
-/// names: each one's issue, its thread, and whether it is runnable now. `held`
-/// is an execution waiting on an authored `after:` gate; it is not in the list
-/// until released. What each is doing is read beside it from its jobs' stored
-/// activity. `$source` is the last conjunct, so a bound list can follow it.
-/// `CROSS JOIN` keeps the executions driving the issue lookup.
+/// names: each one's issue, its thread, and whether it is runnable now. A held
+/// execution (waiting on an authored `after:` gate) is not read at all, so it
+/// never joins the list until released, and a listed execution that is held
+/// again before it launched leaves it. What each is doing is read beside it
+/// from its jobs' stored activity. `$source` is the last conjunct, so a bound
+/// list can follow it. `CROSS JOIN` keeps the executions driving the issue
+/// lookup.
 macro_rules! live_executions_sql {
     ($index:literal, $source:expr) => {
         concat!(
             "SELECT e.id, e.issue_id, i.parent_thread_id,
                     CASE WHEN ",
             cairn_db::runnable_execution_status_sql!(),
-            " AND NOT (",
-            cairn_db::gated_unreleased_sql!(),
-            ") THEN 1 ELSE 0 END,
+            " THEN 1 ELSE 0 END,
                     COALESCE(e.released_at, e.started_at), e.queue_state
                FROM executions e ",
             $index,
@@ -418,7 +418,9 @@ macro_rules! live_executions_sql {
               WHERE e.lifecycle IN ('canonical', 'pending')
                 AND COALESCE(e.runner_device_id, ?1) = ?1 AND ",
             cairn_db::live_execution_sql!(),
-            " AND ",
+            " AND NOT (",
+            cairn_db::gated_unreleased_sql!(),
+            ") AND ",
             $source
         )
     };

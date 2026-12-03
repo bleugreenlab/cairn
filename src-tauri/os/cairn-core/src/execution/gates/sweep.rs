@@ -2747,14 +2747,80 @@ pub(crate) mod tests {
         );
     }
 
+    /// A queued execution none of whose nodes has launched can be held after
+    /// all: it leaves the run queue keeping its number, its unclaimed jobs go,
+    /// and the override names who decided. Once a node launches, the patch is
+    /// refused with what to do instead.
     #[tokio::test]
-    async fn gates_cannot_be_added_to_an_execution_that_was_never_held() {
-        let env = env("gate-sweep-ungated.db").await;
+    async fn a_queued_execution_can_be_held_until_a_node_launches() {
+        let env = env("gate-sweep-rehold.db").await;
+        env.orch
+            .update_settings(crate::models::UpdateSettings {
+                max_concurrent_executions: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        file(&env, 1, json!([])).await.unwrap();
         file(&env, 2, json!([])).await.unwrap();
-        let clauses =
-            super::super::authoring::parse_after(Some(&merged_after(1)), "after").unwrap();
-        patch(&env, 2, GatePatch::Replace(clauses))
+        let (id, _, _, jobs) = execution(&env, 2).await;
+        assert!(jobs > 0);
+        let queue = crate::execution::queue::read(&env.orch).await.unwrap();
+        assert!(queue.item(&id).is_some() && !queue.runs(&id), "{queue:?}");
+
+        async fn as_operator(env: &Env, after: Value) -> Result<String, String> {
+            let operator = CallbackRequest {
+                origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
+                ..Default::default()
+            };
+            let clauses = super::super::authoring::parse_after(Some(&after), "after").unwrap();
+            patch_execution_gates(
+                &env.orch,
+                &operator,
+                "prj",
+                2,
+                1,
+                GatePatch::Replace(clauses),
+                false,
+            )
             .await
-            .unwrap_err();
+        }
+        // No authority without an authenticated caller, and nothing to remove.
+        replace(&env, 2, merged_after(1)).await.unwrap_err();
+        let empty = as_operator(&env, json!([])).await.unwrap_err();
+        assert!(empty.contains("no gates to remove"), "got: {empty}");
+
+        let summary = as_operator(&env, merged_after(1)).await.unwrap();
+        assert!(summary.contains("left the run queue"), "got: {summary}");
+        let (same, status, released_at, jobs) = execution(&env, 2).await;
+        assert_eq!(
+            (same.as_str(), status.as_str(), released_at, jobs),
+            (id.as_str(), "held", None, 0)
+        );
+        let queue = crate::execution::queue::read(&env.orch).await.unwrap();
+        assert!(queue.item(&id).is_none(), "{queue:?}");
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM execution_supersessions
+                  WHERE reason = 'reheld' AND actor_kind = 'operator'"
+            )
+            .await,
+            1
+        );
+
+        // Its gate releases it; once a node has launched it cannot be held.
+        resolve_issue(&env, 1, "merged").await;
+        sweep_at(&env.orch, now()).await.unwrap();
+        let (_, _, released_at, jobs) = execution(&env, 2).await;
+        assert!(released_at.is_some() && jobs > 0);
+        env.db
+            .execute(
+                "UPDATE jobs SET status = 'running' WHERE execution_id = ?1",
+                (id.clone(),),
+            )
+            .await
+            .unwrap();
+        let started = as_operator(&env, merged_after(3)).await.unwrap_err();
+        assert!(started.contains("has already started"), "got: {started}");
     }
 }

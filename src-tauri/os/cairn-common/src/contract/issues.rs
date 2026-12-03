@@ -445,10 +445,10 @@ pub(crate) const ISSUE_EXECUTION_CONTRACT: ResourceContract =
             required: &[KeySpec::new(
                 "after",
                 KeyType::Array,
-                "full replacement list of a HELD execution's gate clauses; a kept clause keeps its evidence, and [] starts it now. Refused once the execution has been released",
+                "full replacement list of a HELD execution's gate clauses; a kept clause keeps its evidence, and [] starts it now. On a queued execution none of whose nodes has launched, a non-empty list holds it again on those gates: it leaves the run queue, keeps its execution number, and the acting principal is recorded (only its filing node/thread, its issue's actual parent thread, or the verified operator may do this). Refused once any node has launched",
             )],
             optional: &[],
-            label: "replace held execution's gates",
+            label: "set gates on a held or not-yet-started execution",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER/executions/2\",mode:\"patch\",payload:{after:[{fact:\"issue_resolution\",issue:\"cairn://p/PROJECT/12\",resolution:\"merged\"}]}}]})",
         }],
     };
