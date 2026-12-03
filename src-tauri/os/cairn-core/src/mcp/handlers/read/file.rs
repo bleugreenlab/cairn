@@ -1051,6 +1051,7 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
             "offset",
             "limit",
             "multiline",
+            "only_matching",
             "branch",
         ]
     } else if find_query_value(params, "ast").is_some() {
@@ -2445,6 +2446,8 @@ mod tests {
             offset: None,
             multiline: None,
             line_window: None,
+            only_matching: None,
+            lines_unaddressable: false,
         };
         let files = service.files().unwrap();
         let object_grep =

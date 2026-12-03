@@ -1294,6 +1294,7 @@ const GREP_FAMILY_KEYS: &[&str] = &[
     "limit",
     "offset",
     "multiline",
+    "only_matching",
     "output_mode",
 ];
 

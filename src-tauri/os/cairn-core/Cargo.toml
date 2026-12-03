@@ -89,6 +89,7 @@ ignore = "0.4"
 globset = "0.4"
 # The line merge the ordered-set landing merge re-runs around merged lists.
 diffy = "0.5"
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 tempfile = "3"

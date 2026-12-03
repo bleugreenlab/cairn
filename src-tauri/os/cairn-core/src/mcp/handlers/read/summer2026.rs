@@ -206,6 +206,8 @@ mod tests {
             offset: None,
             multiline: None,
             line_window: None,
+            only_matching: None,
+            lines_unaddressable: false,
         }
     }
 

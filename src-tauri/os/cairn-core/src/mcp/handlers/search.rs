@@ -111,6 +111,7 @@ pub fn render_tree_grep(
         payload.offset.unwrap_or(0) as usize,
         payload.head_limit,
         grep_context_window(payload),
+        &LineShape::for_payload(payload)?,
     ))
 }
 
@@ -284,6 +285,15 @@ pub struct GrepPayload {
     /// `grep`; never part of the tool payload.
     #[serde(skip)]
     pub line_window: Option<(i64, Option<usize>)>,
+    /// ripgrep's `-o`: render only the matched text of each match, one row per
+    /// match under its line number, and no context rows.
+    #[serde(default)]
+    pub only_matching: Option<bool>,
+    /// The target's `offset`/`limit` page something other than lines (its own
+    /// records, a transcript's fields), so a windowed line cannot be re-read
+    /// whole by its number. Only changes what the windowing note advises.
+    #[serde(skip)]
+    pub lines_unaddressable: bool,
 }
 
 /// Resolve the search directory from the payload path and the agent cwd.
@@ -502,6 +512,7 @@ pub(crate) async fn handle_grep(
     let head_limit = payload.head_limit;
     let pattern = payload.pattern.clone();
     let context = grep_context_window(&payload);
+    let shape = LineShape::for_payload(&payload)?;
     let deny_read = orch.sandbox_deny_read();
 
     let walk_mode = output_mode.clone();
@@ -526,6 +537,7 @@ pub(crate) async fn handle_grep(
             offset,
             head_limit,
             context,
+            &shape,
         )),
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(format!("grep task failed: {}", e)),
@@ -878,6 +890,13 @@ fn grep_window_unit(output_mode: &str) -> &'static str {
 /// text with no `path:N:` prefix, so nothing in the bytes distinguishes a match
 /// from its context. `is_match` is the ground truth and is always available
 /// here.
+///
+/// After selection, each kept `content` line is shaped by `shape` (see
+/// [`shape_grep_lines`]): long lines are windowed around their matches, or
+/// reduced to the matched text under `only_matching`. Shaping happens after
+/// the counts and the window, so it changes what a match looks like and never
+/// what counts as one.
+#[allow(clippy::too_many_arguments)]
 fn window_grep_lines(
     mut lines: Vec<GrepLine>,
     pattern: &str,
@@ -886,6 +905,7 @@ fn window_grep_lines(
     offset: usize,
     head_limit: Option<u32>,
     context: (usize, usize),
+    shape: &LineShape,
 ) -> GrepWindow {
     let unit_noun = grep_window_unit(output_mode);
     let content = output_mode == "content";
@@ -925,6 +945,11 @@ fn window_grep_lines(
         paths.len()
     };
 
+    let (kept, windowed) = if content {
+        shape_grep_lines(kept, shape, show_line_numbers)
+    } else {
+        (kept, 0)
+    };
     let body = render_grep_lines(
         kept,
         output_mode,
@@ -934,6 +959,11 @@ fn window_grep_lines(
     );
     let body = if body.is_empty() {
         grep_no_matches_body(pattern)
+    } else if windowed > 0 {
+        format!(
+            "{body}\n{}",
+            windowed_lines_note(windowed, shape.lines_addressable)
+        )
     } else {
         body
     };
@@ -947,6 +977,248 @@ fn window_grep_lines(
         shown: (shown < total_units).then_some(shown),
         unit_noun,
         total_units,
+    }
+}
+
+/// A line longer than this many characters renders as windows around its
+/// matches instead of whole. Formatted source stays far below it (rustfmt and
+/// prettier wrap at 80-120 columns, so even a long string literal rarely nears
+/// 400), which keeps an ordinary code grep byte-identical; minified JSON, a
+/// one-line HTML or markdown table row, or a log line carrying a payload runs
+/// to tens of thousands. At 400 a read's ~45k-character budget still holds
+/// about a hundred rows, where one uncapped line could consume all of it.
+const LONG_LINE_CAP: usize = 400;
+/// Characters kept on each side of an occurrence in a windowed line: enough for
+/// a JSON key and its value or the sentence around a word, and two of them plus
+/// the match fit within [`LONG_LINE_CAP`].
+const MATCH_WINDOW_RADIUS: usize = 150;
+/// Windows rendered per long line. A line can hold thousands of occurrences
+/// (every version object of a crate's JSON); four bounds one windowed row to
+/// about 1.6k characters, and the marker reports how many occurrences the row
+/// left out. `only_matching` is the tool for listing every one.
+const MAX_WINDOWS_PER_LINE: usize = 4;
+
+/// How [`window_grep_lines`] shapes a kept line before it renders.
+pub(crate) struct LineShape {
+    matcher: grep_regex::RegexMatcher,
+    only_matching: bool,
+    lines_addressable: bool,
+}
+
+impl LineShape {
+    fn for_payload(payload: &GrepPayload) -> Result<Self, String> {
+        Ok(Self {
+            matcher: build_grep_matcher(payload)?,
+            only_matching: payload.only_matching.unwrap_or(false),
+            lines_addressable: !payload.lines_unaddressable,
+        })
+    }
+}
+
+/// Byte spans of every occurrence of the grep's pattern in one line, found by
+/// the same matcher the search used.
+fn match_spans(matcher: &grep_regex::RegexMatcher, text: &str) -> Vec<(usize, usize)> {
+    use grep_matcher::Matcher;
+    let mut spans = Vec::new();
+    // The regex matcher's error type is uninhabited; the search cannot fail.
+    let _ = matcher.find_iter(text.as_bytes(), |found| {
+        spans.push((found.start(), found.end()));
+        true
+    });
+    spans
+}
+
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn thousands(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The head of an over-long text (a context line, or a match with nothing to
+/// centre on), followed by its marker.
+fn head_window(text: &str, marker: String) -> String {
+    let end = floor_boundary(text, 2 * MATCH_WINDOW_RADIUS);
+    format!("{}… [{marker}]", &text[..end])
+}
+
+/// Render a long matched line as windows of [`MATCH_WINDOW_RADIUS`] around
+/// each occurrence in `spans`. Windows that touch merge while the merged window
+/// stays within [`LONG_LINE_CAP`]; past that a new window starts where the last
+/// ended, so dense occurrences cannot grow one window into the whole line. `…`
+/// marks each elided stretch, and the marker gives the line's full length and,
+/// when [`MAX_WINDOWS_PER_LINE`] cut the row short, how many occurrences it
+/// shows.
+fn window_long_line(
+    text: &str,
+    spans: &[(usize, usize)],
+    line_number: u64,
+    chars: usize,
+) -> String {
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    let mut shown = 0;
+    for &(start, end) in spans {
+        if windows.last().is_some_and(|&(_, high)| end <= high) {
+            shown += 1;
+            continue;
+        }
+        let low = floor_boundary(text, start.saturating_sub(MATCH_WINDOW_RADIUS));
+        let reach = ceil_boundary(text, end.saturating_add(MATCH_WINDOW_RADIUS));
+        match windows.last_mut() {
+            Some(last) if low <= last.1 && reach - last.0 <= LONG_LINE_CAP => last.1 = reach,
+            _ => {
+                if windows.len() == MAX_WINDOWS_PER_LINE {
+                    break;
+                }
+                let low = windows.last().map_or(low, |&(_, high)| low.max(high));
+                let high = ceil_boundary(text, reach.min(low + LONG_LINE_CAP));
+                windows.push((low, high));
+            }
+        }
+        shown += 1;
+    }
+
+    let mut out = String::new();
+    let mut cursor = 0;
+    for &(low, high) in &windows {
+        if low > cursor {
+            out.push('…');
+        }
+        out.push_str(&text[low..high]);
+        cursor = high;
+    }
+    if cursor < text.len() {
+        out.push('…');
+    }
+    let chars = thousands(chars);
+    if shown < spans.len() {
+        out.push_str(&format!(
+            " [line {line_number}: {chars} chars; {shown} of {} occurrences shown]",
+            spans.len()
+        ));
+    } else {
+        out.push_str(&format!(" [line {line_number}: {chars} chars, windowed]"));
+    }
+    out
+}
+
+/// Shape the kept `content` lines of a grep, returning them with the number of
+/// rows that were windowed.
+///
+/// - A line (match or context) over [`LONG_LINE_CAP`] characters is windowed
+///   around its occurrences, or cut to its head when it has none to centre
+///   on. Shorter lines are untouched, so a grep over ordinary source renders
+///   exactly as before.
+/// - Under `only_matching` context rows are dropped and each match line
+///   becomes its matched substrings, one row each. Rows sharing a line number
+///   would collapse in [`render_grep_lines`]'s coordinate dedupe, so the
+///   fragments ride in one line's text joined by the row prefix the renderer
+///   gives that line (`N:`, or nothing under `-n=false`). That prefix is exact
+///   because this finalizer always renders in heading style, where a row
+///   never carries its path.
+fn shape_grep_lines(
+    mut lines: Vec<GrepLine>,
+    shape: &LineShape,
+    show_line_numbers: bool,
+) -> (Vec<GrepLine>, usize) {
+    if shape.only_matching {
+        lines.retain(|line| line.is_match);
+    }
+    let mut windowed = 0;
+    for line in &mut lines {
+        let number = line.line_number;
+        if shape.only_matching {
+            let separator = if show_line_numbers {
+                format!("\n{number}:")
+            } else {
+                "\n".to_string()
+            };
+            let fragments: Vec<String> = match_spans(&shape.matcher, &line.text)
+                .into_iter()
+                .filter(|(start, end)| end > start)
+                .map(|(start, end)| {
+                    let fragment = &line.text[start..end];
+                    let chars = fragment.chars().count();
+                    if chars > LONG_LINE_CAP {
+                        windowed += 1;
+                        head_window(
+                            fragment,
+                            format!(
+                                "match on line {number}: {} chars, windowed",
+                                thousands(chars)
+                            ),
+                        )
+                    } else {
+                        fragment.to_string()
+                    }
+                })
+                .collect();
+            line.text = fragments.join(&separator);
+            continue;
+        }
+        // Bytes bound characters from above: most lines skip the count.
+        if line.text.len() <= LONG_LINE_CAP {
+            continue;
+        }
+        let chars = line.text.chars().count();
+        if chars <= LONG_LINE_CAP {
+            continue;
+        }
+        windowed += 1;
+        let spans = if line.is_match {
+            match_spans(&shape.matcher, &line.text)
+        } else {
+            Vec::new()
+        };
+        line.text = if spans.is_empty() {
+            head_window(
+                &line.text,
+                format!("line {number}: {} chars, windowed", thousands(chars)),
+            )
+        } else {
+            window_long_line(&line.text, &spans, number, chars)
+        };
+    }
+    (lines, windowed)
+}
+
+/// The closing line of a body whose rows were windowed: says so, and names how
+/// to see a whole line where the target can address one by number.
+fn windowed_lines_note(windowed: usize, lines_addressable: bool) -> String {
+    let rows = if windowed == 1 {
+        "1 long row was".to_string()
+    } else {
+        format!("{windowed} long rows were")
+    };
+    if lines_addressable {
+        format!(
+            "[{rows} windowed around matches; to see a line whole, read its target without grep at `offset=<line-1>&limit=1`]"
+        )
+    } else {
+        format!(
+            "[{rows} windowed around matches; this target's `offset`/`limit` page its records, not lines, so a whole line cannot be re-read by number: narrow the pattern or add `only_matching`]"
+        )
     }
 }
 
@@ -1053,6 +1325,7 @@ pub(crate) fn render_single_file_grep(
         offset,
         head_limit,
         grep_context_window(payload),
+        &LineShape::for_payload(payload)?,
     ))
 }
 
@@ -1132,6 +1405,18 @@ fn grep_opt_u32(value: Option<&str>, key: &str) -> Result<Option<u32>, String> {
         .transpose()
 }
 
+/// A read modifier that is a bare flag (`?only_matching`): present or absent,
+/// never carrying a value.
+fn grep_bare_flag(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
+    match value {
+        None => Ok(None),
+        Some("") => Ok(Some(true)),
+        Some(value) => Err(format!(
+            "'{key}' is a bare flag: write `?{key}` with no value (got '{key}={value}')"
+        )),
+    }
+}
+
 fn grep_opt_bool(value: Option<&str>, key: &str) -> Result<Option<bool>, String> {
     value
         .map(|value| match value {
@@ -1176,6 +1461,8 @@ pub(crate) fn build_grep_payload(
         offset,
         multiline: grep_opt_bool(grep_query_value(params, "multiline"), "multiline")?,
         line_window: None,
+        only_matching: grep_bare_flag(grep_query_value(params, "only_matching"), "only_matching")?,
+        lines_unaddressable: false,
     })
 }
 
@@ -1257,6 +1544,7 @@ pub(crate) fn body_grep_payload_with(
         head_limit_fallback,
     )?;
     payload.line_window = line_window;
+    payload.lines_unaddressable = renderer_pages;
     Ok(Some(payload))
 }
 
@@ -1575,6 +1863,8 @@ mod tests {
             offset: None,
             multiline: Some(false),
             line_window: None,
+            only_matching: None,
+            lines_unaddressable: false,
         };
 
         let result = grep_search_with_limits(
@@ -1644,6 +1934,8 @@ mod tests {
                 offset: None,
                 multiline: Some(false),
                 line_window: None,
+                only_matching: None,
+                lines_unaddressable: false,
             };
             let result = grep_search_with_limits(
                 payload,
@@ -1811,6 +2103,90 @@ mod tests {
         let mut invalid = payload.clone();
         invalid.pattern = "(unclosed".to_string();
         grep_materialized_body(body, &invalid).unwrap_err();
+
+        // A one-line JSON document (a crates.io response) renders as windows
+        // around its occurrences rather than whole, and still counts as the one
+        // matched line it is.
+        let versions: Vec<String> = (0..200)
+            .map(|i| {
+                format!(
+                    r#"{{"num":"0.{i}.0","license":"MIT","pad":"{}"}}"#,
+                    "x".repeat(100)
+                )
+            })
+            .collect();
+        let json = format!(r#"{{"versions":[{}]}}"#, versions.join(","));
+        let body = format!("preamble\n{json}\n");
+        let license = [qp("grep", r#""license":"[^"]*""#), qp("head_limit", "4")];
+        let payload = body_grep_payload(&license, false).unwrap().unwrap();
+        let window = grep_materialized_body(&body, &payload).unwrap();
+        assert_eq!(
+            window.match_count,
+            Some(1),
+            "windowing never changes counts"
+        );
+        assert_eq!(window.shown, None);
+        assert!(window.body.len() < 2_000, "{}", window.body);
+        assert!(
+            window
+                .body
+                .starts_with(r#"2:{"versions":[{"num":"0.0.0","license":"MIT""#),
+            "{}",
+            window.body
+        );
+        assert!(
+            window.body.contains("of 200 occurrences shown]"),
+            "{}",
+            window.body
+        );
+        assert!(
+            window
+                .body
+                .ends_with("read its target without grep at `offset=<line-1>&limit=1`]"),
+            "{}",
+            window.body
+        );
+        // A long context line is cut to its head with the same marker.
+        let payload = body_grep_payload(&[qp("grep", "preamble"), qp("-A", "1")], false)
+            .unwrap()
+            .unwrap();
+        let rendered = grep_materialized_body(&body, &payload).unwrap().body;
+        assert!(
+            rendered.starts_with("1:preamble\n2-{\"versions\""),
+            "{rendered}"
+        );
+        let chars = super::thousands(json.chars().count());
+        assert!(
+            rendered.contains(&format!("… [line 2: {chars} chars, windowed]")),
+            "{rendered}"
+        );
+
+        // `only_matching` prints each matched text on its own numbered row.
+        let mut extract = license.to_vec();
+        extract.push(qp("only_matching", ""));
+        let payload = body_grep_payload(&extract, false).unwrap().unwrap();
+        let window = grep_materialized_body(&body, &payload).unwrap();
+        assert_eq!(window.match_count, Some(1));
+        let rows: Vec<&str> = window.body.lines().collect();
+        assert_eq!(rows.len(), 200, "{}", window.body);
+        assert!(
+            rows.iter().all(|row| *row == r#"2:"license":"MIT""#),
+            "{}",
+            window.body
+        );
+        // A bare flag takes no value.
+        extract.push(qp("only_matching", "true"));
+        body_grep_payload(&extract, false).unwrap_err();
+
+        // Where `offset` pages records, the note does not promise a line read.
+        let payload = body_grep_payload_with(&license, false, true)
+            .unwrap()
+            .unwrap();
+        let rendered = grep_materialized_body(&body, &payload).unwrap().body;
+        assert!(
+            rendered.contains("page its records, not lines"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -1841,6 +2217,8 @@ mod tests {
             offset: None,
             multiline: None,
             line_window: None,
+            only_matching: None,
+            lines_unaddressable: false,
         };
 
         let output = grep_search(payload, dir.path(), mode, true, Vec::new()).unwrap();
@@ -1864,6 +2242,8 @@ mod tests {
             offset: None,
             multiline: None,
             line_window: None,
+            only_matching: None,
+            lines_unaddressable: false,
         }
     }
 
@@ -1902,6 +2282,7 @@ mod tests {
             offset,
             payload.head_limit,
             grep_context_window(payload),
+            &LineShape::for_payload(payload)?,
         ))
     }
 

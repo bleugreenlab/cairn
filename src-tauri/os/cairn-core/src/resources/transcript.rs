@@ -1450,6 +1450,8 @@ pub(super) fn grep_transcript_content(
         payload.head_limit.map(|limit| limit as usize),
         |text, remaining| -> Result<continuation::FieldMatches, String> {
             let mut field = payload.clone();
+            // A field's line numbers count within that field, not the read.
+            field.lines_unaddressable = true;
             field.head_limit = remaining.map(|left| u32::try_from(left).unwrap_or(u32::MAX));
             let window = grep_materialized_body(text, &field)?;
             let matches = window.match_count.unwrap_or(0);

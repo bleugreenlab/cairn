@@ -542,6 +542,7 @@ const GREP_STRIP_KEYS: &[&str] = &[
     "context",
     "head_limit",
     "multiline",
+    "only_matching",
     "output_mode",
 ];
 

@@ -1102,6 +1102,7 @@ dependencies = [
  "filetime",
  "futures-util",
  "globset",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "hostname",

@@ -373,7 +373,7 @@ pub(super) async fn visible_job_node_segment(
 /// per-resource feature. Documents the modifiers, the line-number-prefixed match
 /// contract, and the tree-only limits in one place (resolving the prior
 /// `-A`/`-B`/`-C` documentation gap).
-const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` (universal) · `-i` · `-A`/`-B`/`-C`/`context=N` · `head_limit=N` (caps MATCHES, not lines; a capped read reports the full total and marks itself partial) — line-number-prefixed matches over the rendered body; `offset`/`limit` beside grep choose the lines it searches (or, where a filter above makes them this resource's own record paging, the page); `output_mode=count` counts the body's matches\n";
+const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` (universal) · `-i` · `-A`/`-B`/`-C`/`context=N` · `head_limit=N` (caps MATCHES, not lines; a capped read reports the full total and marks itself partial) · `only_matching` (bare; print just each matched text) — line-number-prefixed matches over the rendered body, a line over 400 chars windowed around its matches; `offset`/`limit` beside grep choose the lines it searches (or, where a filter above makes them this resource's own record paging, the page); `output_mode=count` counts the body's matches\n";
 
 /// The transcript kinds, whose `grep` reads the events behind the digest rather
 /// than its rendered rows.

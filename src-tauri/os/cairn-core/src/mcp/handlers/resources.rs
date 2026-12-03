@@ -672,6 +672,7 @@ const VIEW_GRAMMAR_KEYS: &[&str] = &[
     "context",
     "head_limit",
     "multiline",
+    "only_matching",
     "output_mode",
 ];
 

@@ -66,6 +66,7 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "-n",
     "head_limit",
     "multiline",
+    "only_matching",
     // Shared read-view continuation for a single line larger than the batch
     // budget, consumed together with `offset` to resume within a line.
     "char_offset",
