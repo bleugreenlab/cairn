@@ -25,7 +25,11 @@ pub(crate) struct FakeHost {
     envs: StdMutex<Vec<Vec<(String, String)>>>,
     next_boot: StdMutex<Option<Boot>>,
     frames: StdMutex<Vec<Value>>,
-    release_slow: Arc<Notify>,
+    /// Bumped by [`FakeHost::release_slow`]. A watch rather than a `Notify`:
+    /// each host loop keeps its own last-seen version, so a release sent while
+    /// the loop is handling a frame, or in the same poll as one, is still seen
+    /// on its next turn instead of being dropped with an unpolled `notified()`.
+    releases: watch::Sender<u64>,
     /// Refusals the next launches answer, in order, before any launch starts.
     refuse: StdMutex<VecDeque<LaunchError>>,
     /// Refusals the next placements answer, in order, before any bearer is
@@ -115,6 +119,12 @@ impl FakeHost {
 }
 
 impl FakeHost {
+    /// Answer every `slow` call each live generation has parked by now; one
+    /// that arrives later waits for the next release.
+    pub(crate) fn release_slow(&self) {
+        self.releases.send_modify(|release| *release += 1);
+    }
+
     pub(crate) fn frames_of(&self, kind: &str) -> Vec<Value> {
         self.frames
             .lock()
@@ -182,6 +192,7 @@ impl ServiceHost for Arc<FakeHost> {
         let (lines, mut input) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let (events, receiver) = mpsc::unbounded_channel();
         let host = self.clone();
+        let mut releases = self.releases.subscribe();
         cairn_common::task::spawn(async move {
             let mut slow: Vec<String> = Vec::new();
             // Calls that answer only once they are cancelled, as a service
@@ -260,7 +271,7 @@ impl ServiceHost for Arc<FakeHost> {
                             _ => {}
                         }
                     }
-                    () = host.release_slow.notified() => {
+                    Ok(()) = releases.changed() => {
                         for id in slow.drain(..) {
                             out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"slow": true, "generation": generation}}));
                         }
@@ -428,6 +439,13 @@ impl SourceProvider for FakeProvider {
 }
 
 pub(crate) const ECHO: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 5\n";
+
+/// Echo for a slow call held open across a whole generation replacement
+/// (launching the next generation, draining this one, routing another call).
+/// A loaded runner stretches that past `ECHO`'s 5 s, and the call then fails
+/// `deadline` though the draining generation answered it; these tests are about
+/// the replacement, not the deadline, so the call gets the longest one allowed.
+const ECHO_THROUGH_REPLACEMENT: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 300\n";
 
 /// Install a scripted host and an in-memory source declaring `echo`.
 pub(crate) fn install_fakes(orch: &Orchestrator) -> (Arc<FakeHost>, Arc<FakeSource>) {
@@ -636,7 +654,7 @@ async fn a_dropped_caller_still_ends_its_call_and_revokes_its_bearer() {
     let _ = caller.await;
     // Still in flight inside the service, still authorized for its call.
     assert!(h.orch.project_services.runs.get(&run_id).is_some());
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     eventually("the call to end", || {
         h.orch.project_services.runs.get(&run_id).is_none()
     })
@@ -794,7 +812,7 @@ async fn a_live_call_s_bearer_holds_past_its_deadline_until_its_run_ends() {
         .expect("a live call's bearer is good past its deadline");
     assert_eq!(verified.run_id(), Some(run_id.as_str()));
 
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     caller.await.unwrap().unwrap();
     // Ended, and refused at once: the clock is still well inside the backstop.
     assert!(matches!(
@@ -829,7 +847,7 @@ async fn a_call_bearer_past_its_backstop_is_refused_though_its_run_never_ended()
         "{refusal:?}"
     );
 
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     let _ = caller.await;
 }
 
@@ -849,7 +867,7 @@ async fn an_answer_taken_after_the_deadline_is_recorded_as_the_deadline() {
 
     // The service answers, and then the runtime stalls: nothing on it runs,
     // its timers included, while the wall clock passes the deadline.
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     std::thread::sleep(Duration::from_millis(1_300));
     // The service's own write, a minute on by the store's clock, lands.
     h.orch.run_bearers.advance_clock(Duration::from_secs(60));
@@ -902,7 +920,7 @@ async fn a_call_row_carries_its_wait_and_its_run_apart() {
         );
     dispatched(&h, "slow", &mut caller).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     caller.await.unwrap().unwrap();
     let total = began.elapsed().as_millis() as u64;
 
@@ -1020,6 +1038,7 @@ async fn entering_failed_wakes_the_owning_thread() {
 #[tokio::test]
 async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
     let h = harness().await;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, "serve({})");
     call(&h.orch, request("echo", "echo", agent()))
         .await
         .unwrap();
@@ -1031,7 +1050,8 @@ async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
         );
     eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
 
-    h.source.put("echo", ECHO, "serve({ v: 2 })");
+    h.source
+        .put("echo", ECHO_THROUGH_REPLACEMENT, "serve({ v: 2 })");
     apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
     let status_now = status(&h, "echo");
     assert_eq!(status_now.generation, Some(2));
@@ -1047,7 +1067,7 @@ async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
         .await
         .unwrap();
     assert_eq!(value["generation"], 2);
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     let slow = in_flight.await.unwrap().unwrap();
     assert_eq!(slow, json!({"slow": true, "generation": 1}));
 
@@ -1062,6 +1082,7 @@ async fn a_source_change_replaces_without_dropping_an_in_flight_call() {
 #[tokio::test]
 async fn a_call_that_reaches_a_draining_generation_is_answered_by_the_new_one() {
     let h = harness().await;
+    h.source.put("echo", ECHO_THROUGH_REPLACEMENT, "serve({})");
     call(&h.orch, request("echo", "echo", agent()))
         .await
         .unwrap();
@@ -1078,7 +1099,8 @@ async fn a_call_that_reaches_a_draining_generation_is_answered_by_the_new_one() 
             async move { call(&orch, request("echo", "slow", agent())).await },
         );
     eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
-    h.source.put("echo", ECHO, "serve({ v: 2 })");
+    h.source
+        .put("echo", ECHO_THROUGH_REPLACEMENT, "serve({ v: 2 })");
     apply_source(&h.orch, "p", &ServiceOwner::Project, "base advance", None).await;
     eventually("generation 1 to drain", || {
         h.host.frames_of("drain").len() == 1
@@ -1108,7 +1130,7 @@ async fn a_call_that_reaches_a_draining_generation_is_answered_by_the_new_one() 
         echoes[1]["authority"]["runId"], echoes[2]["authority"]["runId"],
         "one delegated run for the whole call"
     );
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
 
@@ -1208,7 +1230,7 @@ async fn a_page_call_reaches_only_its_threads_database_and_its_refusals_are_logg
     )
     .await
     .unwrap();
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
 
@@ -1538,7 +1560,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
     )
     .await
     .is_none());
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 
     // A task of the thread calls as an agent whose writable thread is the owner.
@@ -1559,7 +1581,7 @@ async fn a_thread_service_serves_only_its_thread_and_each_call_acts_for_it() {
             ..
         } if thread == "spanish"
     ));
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
 
@@ -1716,7 +1738,7 @@ async fn a_scheduled_method_runs_as_its_thread_with_no_turn() {
     )
     .await
     .expect("a workflow is not a tool target");
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert_eq!(tick.await.unwrap(), 1);
 
     // One occurrence runs once, however often it is asked.
@@ -2590,7 +2612,7 @@ async fn a_page_of_the_thread_gets_no_tool_targets() {
     )
     .await;
     assert!(refused.is_some(), "a page's call invokes no tool target");
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(in_flight.await.unwrap().is_ok());
 }
 
@@ -2649,7 +2671,7 @@ async fn a_prompt_from_a_scheduled_call_fails_closed_and_wakes_the_thread_once()
             "no prompt was persisted"
         );
         // The method answers ok; the call fails anyway.
-        h.host.release_slow.notify_waiters();
+        h.host.release_slow();
         assert_eq!(tick.await.unwrap(), 1);
         let row = &schedule::list(&h.orch.db.local, "p", &spanish(), "tutor")
             .await
@@ -3679,7 +3701,7 @@ async fn an_idle_on_demand_service_stops_and_the_next_call_starts_it() {
     eventually("the slow call", || h.host.frames_of("call").len() == 2).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(status(&h, "echo").state, ServiceState::Running);
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(slow.await.unwrap().is_ok());
 
     eventually("the idle stop", || {
@@ -3774,7 +3796,7 @@ async fn a_deadline_before_dispatch_sends_nothing_and_ends_its_delegation() {
     assert!(h.orch.project_services.runs.get(&delegated).is_some());
     assert!(!h.orch.run_bearers.run_is_revoked(&delegated));
 
-    h.host.release_slow.notify_waiters();
+    h.host.release_slow();
     assert!(holder.await.unwrap().is_ok());
     let error = caller.await.unwrap().unwrap_err();
     assert_eq!(error.code, "deadline", "{error:?}");
@@ -3825,7 +3847,7 @@ async fn calls_past_concurrency_and_queue_are_busy() {
     assert_eq!(busy.code, "busy");
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(30)).await;
-        h.host.release_slow.notify_waiters();
+        h.host.release_slow();
     }
     for call in held {
         assert!(call.await.unwrap().is_ok());
