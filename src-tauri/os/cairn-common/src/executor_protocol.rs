@@ -7284,6 +7284,13 @@ pub struct LearnedResourceEstimate {
 /// residency answer; a runner talking to an older executor receives the whole
 /// cell and reads the same residency, epoch, generation and status from it.
 ///
+/// cairn/8107 does not move the number. Storage maintenance's `staleSessions`
+/// and `linkOutputs` rungs no longer forget a cell's class completions, and a
+/// claim ranks the cells provisioning registers by the same rule as the rest.
+/// Both are executor-local choices over fields that keep their meaning: an
+/// older executor reports fewer completions and more absent `classAgeMs`,
+/// which a runner reads correctly, so it gets nothing wrong.
+///
 /// cairn/8014 does not move the number. The runner marks a check result that a
 /// durable write request handed back to its write wave, so the wave's recorder
 /// no longer delivers to a lane consumer it does not own, and a write request
