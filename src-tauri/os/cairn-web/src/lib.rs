@@ -11,9 +11,11 @@
 //! [`Mode`] is the one switch between the whole page and its main content;
 //! each consumer picks its own default.
 
+mod classify;
 mod extract;
 
-pub use extract::{html_to_markdown, Page};
+pub use classify::{page_kind, PageKind, ShellReason, NOSCRIPT_MAX_CHARS, SHELL_MAX_CHARS};
+pub use extract::{html_to_markdown, without_noise, Page};
 
 /// How much of an HTML page a conversion keeps. Bodies that are not HTML are
 /// never extracted from.
@@ -32,10 +34,22 @@ pub enum Mode {
 const ACCEPT: &str =
     "text/html,application/xhtml+xml,text/markdown;q=0.9,text/plain;q=0.8,*/*;q=0.5";
 
+/// A page as the built-in fetch received it.
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    /// The page's own address after redirects: the base its relative links
+    /// resolve against, and the URL the output names.
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// The built-in plain-HTTP fetch: a GET on the shared client (which supplies
-/// Cairn's User-Agent), then content-type-aware conversion. A non-2xx answer
-/// is an `Err` carrying the start of its body.
-pub async fn fetch_markdown(target: &str, mode: Mode) -> Result<String, String> {
+/// Cairn's User-Agent). A non-2xx answer is an `Err` carrying the start of its
+/// body, except a bot-check page: bot checks answer 403 or 503, and the caller
+/// may still get past one by rendering it, so it comes back with its status.
+pub async fn fetch(target: &str) -> Result<Fetched, String> {
     let resp = cairn_tls::client()
         .get(target)
         .header(reqwest::header::ACCEPT, ACCEPT)
@@ -43,8 +57,6 @@ pub async fn fetch_markdown(target: &str, mode: Mode) -> Result<String, String> 
         .await
         .map_err(|e| format!("Failed to fetch `{target}`: {e}"))?;
     let status = resp.status();
-    // The page's own address after redirects: the base its relative links
-    // resolve against, and the URL the output names.
     let url = resp.url().to_string();
     let content_type = resp
         .headers()
@@ -56,7 +68,23 @@ pub async fn fetch_markdown(target: &str, mode: Mode) -> Result<String, String> 
         .bytes()
         .await
         .map_err(|e| format!("Failed to read response from `{target}`: {e}"))?;
+    let fetched = Fetched {
+        url,
+        status: status.as_u16(),
+        content_type,
+        bytes: bytes.to_vec(),
+    };
     if !status.is_success() {
+        let challenged = convert(
+            &fetched.content_type,
+            &fetched.bytes,
+            &fetched.url,
+            Mode::Full,
+        )
+        .is_ok_and(|page| matches!(page.kind, PageKind::Challenge(_)));
+        if challenged {
+            return Ok(fetched);
+        }
         let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
         let tail = if snippet.trim().is_empty() {
             String::new()
@@ -68,7 +96,7 @@ pub async fn fetch_markdown(target: &str, mode: Mode) -> Result<String, String> 
             status.as_u16()
         ));
     }
-    body_to_markdown(&content_type, &bytes, &url, mode)
+    Ok(fetched)
 }
 
 /// Download a PDF and extract its text, whatever content type it is served
@@ -98,9 +126,66 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
     pdf_extract::extract_text_from_mem(bytes).map_err(|error| error.to_string())
 }
 
+/// A converted body, with what the page turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Converted {
+    /// An HTML page's title, when it has one.
+    pub title: Option<String>,
+    /// The markdown, or a body that is not HTML as it came.
+    pub markdown: String,
+    /// See [`Page::kept_percent`].
+    pub kept_percent: Option<u8>,
+    /// [`PageKind::Content`] for every body that is not HTML.
+    pub kind: PageKind,
+    /// Whether the body was HTML, and so is rendered under a header.
+    html: bool,
+}
+
+impl Converted {
+    /// The text an agent reads. An HTML page is headed with its title and URL;
+    /// `fetched`, when given, adds a `Fetched:` line saying how the page was
+    /// obtained. An ordinary static fetch passes `None` and reads exactly as it
+    /// always has. A body that is not HTML is returned untouched.
+    pub fn render(&self, url: &str, fetched: Option<&str>) -> String {
+        if !self.html {
+            return self.markdown.clone();
+        }
+        let fetched = fetched
+            .map(|how| format!("\nFetched: {how}"))
+            .unwrap_or_default();
+        // Main content is a default the reader did not choose, so a read that
+        // cut the page says so in the body itself, where it survives the
+        // affordance block collapsing on repeat reads. A fallback cut nothing.
+        let cut = self
+            .kept_percent
+            .map(|kept| {
+                format!(
+                    "\nMain content (kept ~{kept}% of page text); add ?full for the whole page."
+                )
+            })
+            .unwrap_or_default();
+        let markdown = &self.markdown;
+        match self.title.as_deref() {
+            Some(title) => format!("# {title}\n\nURL: {url}{fetched}{cut}\n\n{markdown}"),
+            None => format!("URL: {url}{fetched}{cut}\n\n{markdown}"),
+        }
+    }
+}
+
 /// Turn a fetched body into markdown, refusing anything that is not text.
 /// `url` is the page's address: the base for its links and the URL an HTML
 /// page's output is headed with.
+pub fn body_to_markdown(
+    content_type: &str,
+    bytes: &[u8],
+    url: &str,
+    mode: Mode,
+) -> Result<String, String> {
+    convert(content_type, bytes, url, mode).map(|page| page.render(url, None))
+}
+
+/// Convert a fetched body, refusing anything that is not text, and say what
+/// kind of page it was.
 ///
 /// A tool result is conversation: whatever this returns is persisted into the
 /// agent's transcript and replayed on every later turn. Decoded binary was
@@ -110,12 +195,19 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
 /// across thirteen lines, destroying a tool result. So a PDF is extracted like
 /// any other PDF, and a body that is not text at all becomes guidance instead of
 /// noise.
-pub fn body_to_markdown(
+pub fn convert(
     content_type: &str,
     bytes: &[u8],
     url: &str,
     mode: Mode,
-) -> Result<String, String> {
+) -> Result<Converted, String> {
+    let plain = |text: String| Converted {
+        title: None,
+        markdown: text,
+        kept_percent: None,
+        kind: PageKind::Content,
+        html: false,
+    };
     let kind = content_type
         .split(';')
         .next()
@@ -125,6 +217,7 @@ pub fn body_to_markdown(
 
     if kind == "application/pdf" || kind == "application/x-pdf" {
         return pdf_text(bytes)
+            .map(plain)
             .map_err(|e| format!("Failed to extract text from the PDF at `{url}`: {e}"));
     }
     if !kind.is_empty() && !is_textual_type(&kind) {
@@ -147,22 +240,15 @@ pub fn body_to_markdown(
         ));
     }
     if !kind.contains("html") {
-        return Ok(body.to_string());
+        return Ok(plain(body.to_string()));
     }
     let page = html_to_markdown(body, Some(url), mode);
-    let markdown = page.markdown.trim();
-    // Main content is a default the reader did not choose, so a read that
-    // cut the page says so in the body itself, where it survives the
-    // affordance block collapsing on repeat reads. A fallback cut nothing.
-    let cut = page
-        .kept_percent
-        .map(|kept| {
-            format!("\nMain content (kept ~{kept}% of page text); add ?full for the whole page.")
-        })
-        .unwrap_or_default();
-    Ok(match page.title.as_deref() {
-        Some(title) => format!("# {title}\n\nURL: {url}{cut}\n\n{markdown}"),
-        None => format!("URL: {url}{cut}\n\n{markdown}"),
+    Ok(Converted {
+        title: page.title,
+        markdown: page.markdown.trim().to_string(),
+        kept_percent: page.kept_percent,
+        kind: page.kind,
+        html: true,
     })
 }
 
@@ -259,6 +345,49 @@ mod tests {
         let full = body_to_markdown("text/html", form.as_bytes(), url, Mode::Full).unwrap();
         assert_eq!(main, full);
         assert!(main.starts_with("# Sign in\n\nURL: ") && main.contains("Forgot password"));
+
+        // Each page says what it is: the article is content, a script-only
+        // page with an empty mount node is a shell, and Cloudflare's
+        // interstitial is a bot check.
+        let kind = |html: &str| convert("text/html", html.as_bytes(), url, Mode::Main).unwrap();
+        assert_eq!(kind(&page).kind, PageKind::Content);
+        assert_eq!(kind(form).kind, PageKind::Content);
+        let shell = kind(
+            "<html><head><title>App</title><script src=\"/app.js\"></script></head>\
+             <body><div id=\"root\"></div></body></html>",
+        );
+        assert!(matches!(shell.kind, PageKind::Shell(_)), "{shell:?}");
+        let challenge = kind(
+            "<html><head><title>Just a moment...</title></head><body>\
+             <noscript>Enable JavaScript and cookies to continue</noscript>\
+             <script>window._cf_chl_opt={}</script></body></html>",
+        );
+        assert_eq!(challenge.kind, PageKind::Challenge("cloudflare"));
+        // A rendered document is judged whole, then converted without its
+        // noise: DataDome may name itself only inside a script, which
+        // stripping removes along with the evidence.
+        let datadome = "<html><head><title>example.com</title></head><body>\
+                        <p>Please enable JS and disable any ad blocker</p>\
+                        <script>var dd={'host':'geo.captcha-delivery.com'}</script></body></html>";
+        assert_eq!(page_kind(datadome), PageKind::Challenge("datadome"));
+        let stripped = without_noise(datadome);
+        assert!(!stripped.contains("captcha-delivery"), "{stripped}");
+        assert!(stripped.contains("Please enable JS"), "{stripped}");
+        assert_ne!(page_kind(&stripped), PageKind::Challenge("datadome"));
+        let json = convert("application/json", b"{}", url, Mode::Main).unwrap();
+        assert_eq!(json.kind, PageKind::Content);
+
+        // Only a page that was rendered, or wanted rendering, says how it was
+        // fetched; an ordinary read is unchanged.
+        assert_eq!(kind(form).render(url, None), main);
+        let rendered = kind(form).render(url, Some("rendered with WebKit"));
+        assert!(
+            rendered.starts_with(&format!(
+                "# Sign in\n\nURL: {url}\nFetched: rendered with WebKit\n\n"
+            )),
+            "{rendered}"
+        );
+        assert_eq!(json.render(url, Some("rendered")), "{}");
     }
 
     /// A small, well-formed PDF whose only object is `depth` nested arrays. The

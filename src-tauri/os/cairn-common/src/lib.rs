@@ -35,6 +35,7 @@ pub mod lock_proof;
 pub mod logging;
 pub mod maintenance;
 pub mod memory;
+pub mod net;
 pub mod operator_stop;
 pub mod paths;
 pub mod pipe_health;

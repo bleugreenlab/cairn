@@ -1332,16 +1332,25 @@ mod tests {
             paragraph.repeat(4),
             paragraph.repeat(4)
         );
+        // A script-only page: a client-rendered shell.
+        let shell = "<html><head><title>App</title><script src=\"/app.js\"></script></head>\
+                     <body><div id=\"root\"></div></body></html>";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = cairn_common::task::spawn(async move {
             let mut request_lines = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];
                 let read = socket.read(&mut request).await.unwrap();
                 let request = String::from_utf8_lossy(&request[..read]).to_string();
-                request_lines.push(request.lines().next().unwrap_or_default().to_string());
+                let line = request.lines().next().unwrap_or_default().to_string();
+                let page = if line.starts_with("GET /app ") {
+                    shell.to_string()
+                } else {
+                    page.clone()
+                };
+                request_lines.push(line);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     page.len()
@@ -1356,10 +1365,28 @@ mod tests {
         let url = format!("http://{address}/book?ch=4");
         let main = read_batch_text(&orch, serde_json::json!([url])).await;
         let full = read_batch_text(&orch, serde_json::json!([format!("{url}&full")])).await;
+        let app =
+            read_batch_text(&orch, serde_json::json!([format!("http://{address}/app")])).await;
 
         assert_eq!(
             server.await.unwrap(),
-            ["GET /book?ch=4 HTTP/1.1", "GET /book?ch=4 HTTP/1.1"]
+            [
+                "GET /book?ch=4 HTTP/1.1",
+                "GET /book?ch=4 HTTP/1.1",
+                "GET /app HTTP/1.1"
+            ]
+        );
+        // A page that held its content does not say how it was fetched.
+        assert!(!main.contains("Fetched:"), "{main}");
+        // A shell on loopback is exactly what rendering refuses: its scripts
+        // would run with the operator's network reach. The read is the static
+        // page, saying so.
+        assert!(
+            app.contains(
+                "Fetched: static; the page looks client-rendered (0 characters of text) but \
+                 rendering was refused: 127.0.0.1 is not a public https destination"
+            ),
+            "{app}"
         );
         assert!(
             main.contains(&format!("# Ownership\n\nURL: {url}\nMain content (kept ~")),

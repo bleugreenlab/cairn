@@ -11,6 +11,7 @@
 use dom_smoothie::dom_query::{Document, NodeRef};
 use dom_smoothie::Readability;
 
+use crate::classify::{classify, PageKind};
 use crate::Mode;
 
 /// The least share of the page's text an extraction must keep to be trusted.
@@ -38,6 +39,9 @@ pub struct Page {
     /// kept. `None` when nothing was cut: a [`Mode::Full`] read, or a
     /// [`Mode::Main`] read that fell back to the whole page.
     pub kept_percent: Option<u8>,
+    /// Whether the page held its content, was a client-rendered shell, or was
+    /// a bot check, judged on the page as served.
+    pub kind: PageKind,
 }
 
 /// Convert an HTML page to markdown. `url` is the page's absolute address,
@@ -47,19 +51,22 @@ pub struct Page {
 /// page's text, so a page with no article never comes back emptier than it is.
 pub fn html_to_markdown(html: &str, url: Option<&str>, mode: Mode) -> Page {
     let document = Document::from(html);
+    let title = document_title(&document);
+    let kind = classify(&document, title.as_deref());
     if mode == Mode::Main {
-        if let Some(page) = main_content(document.clone(), url) {
+        if let Some(page) = main_content(document.clone(), url, kind) {
             return page;
         }
     }
     Page {
-        title: document_title(&document),
+        title,
         markdown: htmd::convert(html).unwrap_or_else(|_| html.to_string()),
         kept_percent: None,
+        kind,
     }
 }
 
-fn main_content(document: Document, url: Option<&str>) -> Option<Page> {
+fn main_content(document: Document, url: Option<&str>, kind: PageKind) -> Option<Page> {
     let page_text = text_len(&document.select("body").text());
     keep_headings(&document);
     // An address Readability will not take (relative, `about:blank`) only
@@ -81,6 +88,7 @@ fn main_content(document: Document, url: Option<&str>) -> Option<Page> {
         title: (!title.is_empty()).then(|| title.to_string()),
         markdown,
         kept_percent: Some(kept.min(100.0) as u8),
+        kind,
     })
 }
 
@@ -116,7 +124,19 @@ fn wraps_only(heading: &NodeRef) -> bool {
             .all(|child| child.node_name().as_deref() == Some("span"))
 }
 
-fn document_title(document: &Document) -> Option<String> {
+/// The page without what a reader never sees and conversion must never
+/// leak: scripts (and the config blobs frameworks inline in them), styles,
+/// `<noscript>`, templates, links and metas. A rendered document arrives
+/// whole, so it can be classified first; this is what is then converted.
+pub fn without_noise(html: &str) -> String {
+    let document = Document::from(html);
+    document
+        .select("script, style, noscript, template, link, meta")
+        .remove();
+    document.html().to_string()
+}
+
+pub(crate) fn document_title(document: &Document) -> Option<String> {
     let title = document.select("head title").text();
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     (!title.is_empty()).then_some(title)

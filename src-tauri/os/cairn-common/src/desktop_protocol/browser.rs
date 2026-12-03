@@ -101,6 +101,24 @@ pub enum BrowserCommand {
         id: String,
         label: String,
     },
+    /// Render `url` in the desktop's private fetch pool: a network-isolated,
+    /// ephemeral webview that no pane shows and no agent can address, for a
+    /// web fetch whose static page turned out to be client-rendered. The
+    /// desktop answers exactly once on `browser_bridge_responses`, keyed by
+    /// `request_id`: `{ok:true, html, url, settled, elapsedMs, cold,
+    /// blockedLoads}`, or `{ok:false, cause, error}` where `cause` is one of
+    /// `busy`, `crashed`, `isolation_unavailable`, `load_failed`, `timeout`,
+    /// `unsupported`. `budget_ms` bounds the load and settle; extraction runs
+    /// even when it is spent. `hold_while_title` is the title of the bot-check
+    /// page the static fetch got: a challenge page is quiet while its script
+    /// works, so the page is not settled while its title is still that one.
+    RenderPage {
+        request_id: String,
+        url: String,
+        budget_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_while_title: Option<String>,
+    },
 }
 
 pub const MAX_CAPTURE_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -132,6 +150,24 @@ mod tests {
                 },
                 json!({"kind":"clearData", "id":"b", "request_id":"r", "kinds":["cookies"]}),
             ),
+            (
+                BrowserCommand::RenderPage {
+                    request_id: "r".into(),
+                    url: "https://crates.io/".into(),
+                    budget_ms: 10_000,
+                    hold_while_title: None,
+                },
+                json!({"kind":"renderPage", "request_id":"r", "url":"https://crates.io/", "budget_ms":10000}),
+            ),
+            (
+                BrowserCommand::RenderPage {
+                    request_id: "r".into(),
+                    url: "https://stackoverflow.com/".into(),
+                    budget_ms: 10_000,
+                    hold_while_title: Some("Just a moment...".into()),
+                },
+                json!({"kind":"renderPage", "request_id":"r", "url":"https://stackoverflow.com/", "budget_ms":10000, "hold_while_title":"Just a moment..."}),
+            ),
         ];
         for (command, wire) in cases {
             assert_eq!(serde_json::to_value(&command).unwrap(), wire);
@@ -139,6 +175,55 @@ mod tests {
                 serde_json::from_value::<BrowserCommand>(wire).unwrap(),
                 command
             );
+        }
+
+        // A render may only be asked for, and may only navigate, toward the
+        // public internet: `net::is_public_host` is the policy both sides of
+        // `RenderPage` apply.
+        use crate::net::is_public_host;
+        let public = |raw: &str| is_public_host(&url::Url::parse(raw).unwrap().host().unwrap());
+        for open in [
+            "https://crates.io/",
+            "https://8.8.8.8/",
+            "https://[2606:4700::1111]/",
+            "https://[::ffff:8.8.8.8]/",
+            "https://example.com./",
+        ] {
+            assert!(public(open), "{open} is public");
+        }
+        for closed in [
+            "https://localhost/",
+            "https://app.localhost/",
+            "https://printer.local/",
+            "https://nas.lan/",
+            "https://metadata.google.internal/",
+            "https://router.home.arpa/",
+            "https://intranet/",
+            "https://127.0.0.1/",
+            "https://2130706433/",
+            "https://0.0.0.0/",
+            "https://10.1.2.3/",
+            "https://172.20.0.1/",
+            "https://192.168.1.1/",
+            "https://100.100.0.1/",
+            "https://169.254.169.254/",
+            "https://192.0.0.8/",
+            "https://198.18.0.1/",
+            "https://203.0.113.9/",
+            "https://224.0.0.1/",
+            "https://255.255.255.255/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::7f00:1]/",
+            "https://[64:ff9b::a00:1]/",
+            "https://[2002:c0a8:101::]/",
+            "https://[fe80::1]/",
+            "https://[fd00::1]/",
+            "https://[ff02::1]/",
+            "https://[2001:db8::1]/",
+        ] {
+            assert!(!public(closed), "{closed} is not public");
         }
     }
 }

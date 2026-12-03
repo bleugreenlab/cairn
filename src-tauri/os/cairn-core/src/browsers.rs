@@ -888,6 +888,210 @@ pub async fn dispatch_browser_bridge(
         .map_err(|error| format!("invalid bridge response from page: {error}"))
 }
 
+/// How long past its render budget a rendered fetch waits for the desktop: the
+/// round trip, and the extraction the desktop runs even once the budget is
+/// spent.
+const RENDER_GRACE: Duration = Duration::from_secs(3);
+
+/// The least budget worth sending. A render that waited this close to its
+/// deadline for a slot gives up instead of rendering a page it cannot settle.
+const MIN_RENDER_BUDGET: Duration = Duration::from_secs(2);
+
+/// Renders in flight from this orchestrator, matching the desktop pool's two
+/// slots, so a third waits here, within its own deadline, rather than being
+/// refused as busy by the desktop.
+static RENDER_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// Why a page is being rendered, which sets how long the render may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderFor<'a> {
+    /// A client-rendered shell.
+    Shell,
+    /// A bot check, with its page's title: the page is not settled while it
+    /// still carries that title (see [`BrowserCommand::RenderPage`]).
+    Challenge { title: Option<&'a str> },
+}
+
+/// How long a shell's render may spend loading and settling. It covers a cold
+/// start, the page load and a framework's data fetches: measured (12-02) on
+/// crates.io, bsky.app, hn.algolia.com and excalidraw.com, load and settle took
+/// 1.4 to 3.1 s. Anything longer makes a read feel hung.
+const SHELL_RENDER_CAP: Duration = Duration::from_secs(10);
+
+/// How long a bot check's render may take. Cloudflare's non-interactive
+/// challenge cleared in 9.9 and 13.4 s on two Stack Overflow questions (12-02,
+/// the second after reloading itself twice); under the shell's cap those reads
+/// would be Blocked. Only bot-check pages pay the longer wait.
+const CHALLENGE_RENDER_CAP: Duration = Duration::from_secs(15);
+
+impl RenderFor<'_> {
+    /// The load-and-settle cap for this kind of page.
+    pub fn cap(self) -> Duration {
+        match self {
+            RenderFor::Shell => SHELL_RENDER_CAP,
+            RenderFor::Challenge { .. } => CHALLENGE_RENDER_CAP,
+        }
+    }
+}
+
+/// A page the desktop's private fetch pool rendered.
+#[derive(Debug, Clone)]
+pub struct RenderedPage {
+    /// The rendered document, whole: scripts and `<noscript>` included, so a
+    /// bot check can still be recognised before conversion strips them.
+    pub html: String,
+    /// Where the page ended up after redirects and client-side navigation.
+    pub url: String,
+    /// Whether the page went quiet before the budget ran out.
+    pub settled: bool,
+    pub elapsed_ms: u64,
+    /// Whether the render had to build its webview first.
+    pub cold: bool,
+    /// Navigations the isolation policy refused.
+    pub blocked_loads: u32,
+}
+
+/// Why a page could not be rendered. Its text completes "rendering was
+/// unavailable: …".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderUnavailable {
+    /// No desktop channel on this host (headless or server).
+    NoDesktop,
+    /// The runner has a channel but no desktop app is attached to it.
+    NotConnected,
+    Unsupported,
+    Busy,
+    Crashed,
+    IsolationUnavailable,
+    LoadFailed(String),
+    Timeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for RenderUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDesktop => f.write_str("this host has no desktop app (headless or server)"),
+            Self::NotConnected => f.write_str("the desktop app is not connected"),
+            Self::Unsupported => {
+                f.write_str("rendering needs the macOS desktop app, and this one is not")
+            }
+            Self::Busy => f.write_str("every render slot stayed busy"),
+            Self::Crashed => f.write_str(
+                "the page's web content process crashed (the next read rebuilds the renderer)",
+            ),
+            Self::IsolationUnavailable => f.write_str(
+                "the renderer's network isolation could not be installed, so nothing was rendered",
+            ),
+            Self::LoadFailed(error) => write!(f, "the page did not load ({error})"),
+            Self::Timeout => f.write_str("the desktop app did not answer in time"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+/// The desktop's one reply to a [`BrowserCommand::RenderPage`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderReply {
+    #[serde(default)]
+    ok: bool,
+    html: Option<String>,
+    url: Option<String>,
+    #[serde(default)]
+    settled: bool,
+    #[serde(default)]
+    elapsed_ms: u64,
+    #[serde(default)]
+    cold: bool,
+    #[serde(default)]
+    blocked_loads: u32,
+    cause: Option<String>,
+    error: Option<String>,
+}
+
+/// Render `url` in the desktop's private, network-isolated fetch pool. One
+/// deadline, the page kind's [`RenderFor::cap`] plus [`RENDER_GRACE`], covers
+/// waiting for a render slot, the round trip and the extraction, so a render
+/// that queued behind others gets a shorter budget rather than a later answer.
+pub async fn render_page(
+    orch: &Orchestrator,
+    url: &str,
+    reason: RenderFor<'_>,
+) -> Result<RenderedPage, RenderUnavailable> {
+    let budget = reason.cap();
+    let hold_while_title = match reason {
+        RenderFor::Challenge { title } => title,
+        RenderFor::Shell => None,
+    };
+    let tx = orch
+        .browser_command_tx
+        .as_ref()
+        .ok_or(RenderUnavailable::NoDesktop)?;
+    let deadline = tokio::time::Instant::now() + budget + RENDER_GRACE;
+    let _permit = tokio::time::timeout_at(deadline, RENDER_PERMITS.acquire())
+        .await
+        .map_err(|_| RenderUnavailable::Busy)?
+        .map_err(|_| RenderUnavailable::Busy)?;
+    let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(RENDER_GRACE);
+    if remaining < MIN_RENDER_BUDGET {
+        return Err(RenderUnavailable::Busy);
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    // Subscribe before sending, so a fast reply cannot race the awaiter.
+    let mut rx = orch.browser_bridge_responses.subscribe();
+    tx.send(BrowserCommand::RenderPage {
+        request_id: request_id.clone(),
+        url: url.to_string(),
+        budget_ms: remaining.as_millis() as u64,
+        hold_while_title: hold_while_title.map(str::to_owned),
+    })
+    .map_err(|_| RenderUnavailable::NoDesktop)?;
+    let payload = tokio::time::timeout_at(deadline, async {
+        loop {
+            match rx.recv().await {
+                Ok((id, payload)) if id == request_id => return Ok(payload),
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => {
+                    return Err(RenderUnavailable::Failed(
+                        "the browser reply channel closed".to_string(),
+                    ))
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| RenderUnavailable::Timeout)??;
+    let reply: RenderReply = serde_json::from_str(&payload).map_err(|error| {
+        RenderUnavailable::Failed(format!("the desktop's render reply did not parse: {error}"))
+    })?;
+    if reply.ok {
+        return Ok(RenderedPage {
+            html: reply.html.unwrap_or_default(),
+            url: reply.url.unwrap_or_else(|| url.to_string()),
+            settled: reply.settled,
+            elapsed_ms: reply.elapsed_ms,
+            cold: reply.cold,
+            blocked_loads: reply.blocked_loads,
+        });
+    }
+    let error = reply.error.unwrap_or_default();
+    Err(match reply.cause.as_deref() {
+        Some("busy") => RenderUnavailable::Busy,
+        Some("crashed") => RenderUnavailable::Crashed,
+        Some("unsupported") => RenderUnavailable::Unsupported,
+        Some("isolation_unavailable") => RenderUnavailable::IsolationUnavailable,
+        Some("load_failed") => RenderUnavailable::LoadFailed(error),
+        Some("timeout") => RenderUnavailable::Timeout,
+        // The runner's forwarder answers this way when no desktop is attached.
+        None if error == "no browser host connected" => RenderUnavailable::NotConnected,
+        _ => RenderUnavailable::Failed(error),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

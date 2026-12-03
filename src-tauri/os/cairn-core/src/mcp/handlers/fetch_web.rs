@@ -16,11 +16,17 @@
 //!
 //! The pipeline itself (the Regular fetch, content-type gating, main-content
 //! extraction, HTML to markdown) is [`cairn_web`]; this module only chooses
-//! who answers. PDF targets are handled by [`super::pdf`], not here.
+//! who answers, and whether a Regular page that turned out client-rendered is
+//! worth rendering in the desktop's private webview. Pack providers never
+//! escalate: the operator chose them, and the ones that render do so on their
+//! own side. PDF targets are handled by [`super::pdf`], not here.
 
 use cairn_packs::provider::http::{self, HttpAdapter, Inputs, MarkdownFailure, ResponseMapping};
 use cairn_packs::provider::{Adapter, CredentialKind, Slot};
 
+use cairn_web::PageKind;
+
+use crate::browsers::{self, RenderFor};
 use crate::orchestrator::Orchestrator;
 use crate::web_providers::choices::{self, Gap};
 use crate::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
@@ -34,7 +40,7 @@ pub(crate) async fn read_fetch_markdown(
     mode: cairn_web::Mode,
 ) -> Result<String, String> {
     match web_providers::resolve(&orch.config_dir, Slot::WebFetch) {
-        Resolved::Unconfigured => cairn_web::fetch_markdown(target, mode).await,
+        Resolved::Unconfigured => regular_fetch(orch, target, mode).await,
         Resolved::NotInstalled { name } => Ok(not_installed_message(&name)),
         Resolved::Invalid { name, error } => Err(format!(
             "The web-fetch provider `{name}` is installed, but its declaration does not \
@@ -42,6 +48,123 @@ pub(crate) async fn read_fetch_markdown(
         )),
         Resolved::Provider(mut active) => pack_fetch(orch, &mut active, target, mode).await,
     }
+}
+
+/// The built-in Regular fetch. A page that holds its content reads exactly as
+/// a static fetch always has. A client-rendered shell or a bot check is
+/// rendered in the desktop's private webview when the target is a public https
+/// destination, and the output's `Fetched:` line says what happened: rendered,
+/// or the static page with the reason rendering was refused or unavailable.
+async fn regular_fetch(
+    orch: &Orchestrator,
+    target: &str,
+    mode: cairn_web::Mode,
+) -> Result<String, String> {
+    let fetched = cairn_web::fetch(target).await?;
+    let url = fetched.url.as_str();
+    let page = cairn_web::convert(&fetched.content_type, &fetched.bytes, url, mode)?;
+    let static_kind = match page.kind {
+        PageKind::Content => return Ok(page.render(url, None)),
+        PageKind::Shell(reason) => format!("a client-rendered shell ({reason})"),
+        PageKind::Challenge(vendor) => format!("a {vendor} bot check"),
+    };
+    // A bot check's script runs quietly for seconds before it navigates to
+    // the page, so the render holds while the document is still the check,
+    // and gets the longer cap.
+    let reason = match page.kind {
+        PageKind::Challenge(_) => RenderFor::Challenge {
+            title: page.title.as_deref(),
+        },
+        _ => RenderFor::Shell,
+    };
+    let attempt = match render_target_allowed(url).await {
+        Err(refusal) => Err(format!("refused: {refusal}")),
+        Ok(()) => browsers::render_page(orch, url, reason)
+            .await
+            .map_err(|cause| format!("unavailable: {cause}")),
+    };
+    let rendered = match attempt {
+        Ok(rendered) => rendered,
+        Err(why) => {
+            return match page.kind {
+                PageKind::Challenge(vendor) => Err(format!(
+                "Blocked: {url} served a {vendor} bot check (HTTP {}), and rendering was {why}.",
+                fetched.status
+            )),
+                PageKind::Shell(reason) => Ok(page.render(
+                    url,
+                    Some(&format!(
+                        "static; the page looks client-rendered ({reason}) but rendering was {why}"
+                    )),
+                )),
+                PageKind::Content => unreachable!("content returned above"),
+            }
+        }
+    };
+    // The rendered document arrives whole: judged with its scripts, then
+    // converted without them.
+    let final_url = rendered.url.as_str();
+    let verdict = cairn_web::page_kind(&rendered.html);
+    let html = cairn_web::without_noise(&rendered.html);
+    let page = cairn_web::convert("text/html", html.as_bytes(), final_url, mode)?;
+    if let PageKind::Challenge(vendor) = verdict {
+        return Err(format!(
+            "Blocked: {url} served a {vendor} bot check even after rendering in WebKit; its \
+             content is not available to a fetch."
+        ));
+    }
+    let cold = if rendered.cold { ", cold" } else { "" };
+    let partial = if rendered.settled {
+        String::new()
+    } else {
+        format!(
+            "; still loading at the {} s cap, may be partial",
+            reason.cap().as_secs()
+        )
+    };
+    Ok(page.render(
+        final_url,
+        Some(&format!(
+            "rendered with WebKit (private desktop webview, {} ms{cold}{partial}); static fetch \
+             was {static_kind}",
+            rendered.elapsed_ms
+        )),
+    ))
+}
+
+/// Whether a page may be rendered: its JavaScript runs on the operator's
+/// machine, so the target must be https, a public name, and resolve only to
+/// public addresses. An address literal is refused too, since the renderer's
+/// isolation rules block every one. A static fetch has no such limit: it runs
+/// no page code, and agents use it on their own local servers.
+async fn render_target_allowed(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|error| format!("`{url}` is not a URL ({error})"))?;
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let refusal = || format!("{host} is not a public https destination");
+    let name = match parsed.host() {
+        Some(url::Host::Domain(name))
+            if parsed.scheme() == "https"
+                && cairn_common::net::is_public_host(&url::Host::Domain(name)) =>
+        {
+            name.to_string()
+        }
+        _ => return Err(refusal()),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), port))
+        .await
+        .map_err(|error| format!("{host} did not resolve ({error})"))?
+        .collect();
+    // Every address, not just the first: a name with one private address
+    // among public ones would let the renderer reach it.
+    if addresses.is_empty()
+        || !addresses
+            .iter()
+            .all(|address| cairn_common::net::is_public_ip(address.ip()))
+    {
+        return Err(refusal());
+    }
+    Ok(())
 }
 
 fn not_installed_message(name: &str) -> String {
