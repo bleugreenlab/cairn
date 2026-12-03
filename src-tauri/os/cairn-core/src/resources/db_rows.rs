@@ -29,6 +29,7 @@ use super::read::{
     DB_SQL_MAX_LIMIT,
 };
 use super::sql_schema::quote_identifier;
+use crate::mcp::text_replacement::TextReplacement;
 use crate::storage::{DbResult, LocalDb};
 
 /// Markdown cells longer than this are cut; `format=json` carries full values.
@@ -1082,6 +1083,200 @@ pub(crate) fn payload_columns(
     Ok(columns)
 }
 
+/// The payload keys of an in-place text edit. In an edit they are operations,
+/// never column names.
+const TEXT_EDIT_KEYS: [&str; 4] = ["old_string", "new_string", "field", "replace_all"];
+
+/// True for a declared type SQLite gives TEXT affinity: CHAR, CLOB or TEXT,
+/// decided after INT.
+fn has_text_affinity(decl_type: &str) -> bool {
+    let declared = decl_type.to_ascii_uppercase();
+    !declared.contains("INT")
+        && ["CHAR", "CLOB", "TEXT"]
+            .iter()
+            .any(|marker| declared.contains(marker))
+}
+
+/// The columns an in-place text edit may default to: every non-key column
+/// with TEXT affinity.
+fn text_columns(shape: &TableShape) -> Vec<&Column> {
+    shape
+        .columns
+        .iter()
+        .filter(|column| column.pk == 0 && has_text_affinity(&column.decl_type))
+        .collect()
+}
+
+fn text_column_list(shape: &TableShape) -> String {
+    let names: Vec<&str> = text_columns(shape)
+        .into_iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    if names.is_empty() {
+        "(none)".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Whether a row payload is an in-place text edit rather than a column map: it
+/// carries `old_string` and the table has no column of that name. A table that
+/// really has such a column keeps reading the payload as a column map.
+pub(crate) fn is_text_edit(
+    shape: &TableShape,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    payload.contains_key("old_string") && shape.column("old_string").is_none()
+}
+
+/// A row patch's in-place text edit, `{old_string, new_string, field?,
+/// replace_all?}`, on one column, beside any whole column values the payload
+/// also carries.
+struct RowTextEdit {
+    column: String,
+    old: String,
+    new: String,
+    replace_all: bool,
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Parse the edit [`is_text_edit`] recognized. `field` names the column; without
+/// it the table's only non-key TEXT column is meant.
+fn parse_row_text_edit(
+    shape: &TableShape,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> Result<RowTextEdit, String> {
+    let whole = serde_json::Value::Object(payload.clone());
+    let edit = TextReplacement::from_payload(&whole)?.ok_or_else(|| {
+        "a text replacement sends {old_string, new_string, field?, replace_all?}".to_string()
+    })?;
+    let column = match payload.get("field") {
+        None | Some(serde_json::Value::Null) => match text_columns(shape).as_slice() {
+            [only] => *only,
+            _ => {
+                return Err(format!(
+                    "payload.field names the column old_string/new_string edits; `{}` has no single text column to default to. Its text columns are: {}",
+                    shape.table,
+                    text_column_list(shape)
+                ))
+            }
+        },
+        Some(serde_json::Value::String(name)) => {
+            let column = shape.column(name).ok_or_else(|| {
+                format!(
+                    "`{}` has no column `{name}` for payload.field; its text columns are: {}",
+                    shape.table,
+                    text_column_list(shape)
+                )
+            })?;
+            if column.pk > 0 {
+                return Err(format!(
+                    "`{}` is the primary key, the row's address, so it cannot be edited; its text columns are: {}",
+                    column.name,
+                    text_column_list(shape)
+                ));
+            }
+            if !has_text_affinity(&column.decl_type) && !has_no_affinity(&column.decl_type) {
+                return Err(format!(
+                    "`{}`.`{}` is {}, not text, so old_string/new_string cannot edit it; its text columns are: {}",
+                    shape.table,
+                    column.name,
+                    column.decl_type,
+                    text_column_list(shape)
+                ));
+            }
+            column
+        }
+        Some(_) => return Err("payload.field must be a string naming a text column".to_string()),
+    };
+    let mut rest = payload.clone();
+    for key in TEXT_EDIT_KEYS {
+        rest.remove(key);
+    }
+    if let Some(key) = rest.keys().find(|key| {
+        shape
+            .column(key)
+            .or_else(|| shape.mapped_column(key))
+            .is_some_and(|named| named.name == column.name)
+    }) {
+        return Err(format!(
+            "payload.{key} cannot be combined with old_string/new_string editing `{}`; send the whole value OR one targeted text replacement",
+            column.name
+        ));
+    }
+    Ok(RowTextEdit {
+        column: column.name.clone(),
+        old: edit.old.to_string(),
+        new: edit.new.to_string(),
+        replace_all: edit.replace_all,
+        rest,
+    })
+}
+
+/// Resolve a row patch into the column map it amounts to. A column map is
+/// returned as given. An in-place text edit reads the row's current text,
+/// applies the edit through [`TextReplacement`] (the one replacement issues
+/// and artifacts use), and returns the payload's other columns plus the edited
+/// column's whole new value, so [`payload_columns`] checks it like any patch.
+pub(crate) async fn resolve_row_patch(
+    db: &LocalDb,
+    shape: &TableShape,
+    pk: &Column,
+    pk_text: &str,
+    row_uri: &str,
+    payload: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if !is_text_edit(shape, &payload) {
+        return Ok(payload);
+    }
+    let edit = parse_row_text_edit(shape, &payload)?;
+    let (where_sql, values) = key_match(pk, pk_text);
+    let sql = format!(
+        "SELECT {} FROM {}{where_sql}",
+        quote_identifier(&edit.column),
+        quote_identifier(&shape.table)
+    );
+    let fetched = db
+        .read(move |conn| {
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                fetch(conn, &sql, values).await
+            })
+        })
+        .await
+        .map_err(|error| {
+            format!(
+                "Reading {row_uri} failed: {}",
+                crate::threads::db_store::sanitize_error(error)
+            )
+        })?;
+    let current = match fetched.rows.first().and_then(|row| row.first()) {
+        None => return Err(format!("No row at {row_uri}")),
+        Some(Value::Text(text)) => text.clone(),
+        Some(Value::Null) => {
+            return Err(format!(
+                "`{}` is null on {row_uri}, so there is no text for old_string to match; patch its whole value: payload:{{{}:\"...\"}}",
+                edit.column, edit.column
+            ))
+        }
+        Some(_) => {
+            return Err(format!(
+                "`{}` holds a non-text value on {row_uri}, so old_string/new_string cannot edit it; patch its whole value",
+                edit.column
+            ))
+        }
+    };
+    let replaced = TextReplacement {
+        old: &edit.old,
+        new: &edit.new,
+        replace_all: edit.replace_all,
+    }
+    .apply(&current)?;
+    let mut columns = edit.rest;
+    columns.insert(edit.column, serde_json::Value::String(replaced));
+    Ok(columns)
+}
+
 fn quoted_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
     names.map(quote_identifier).collect::<Vec<_>>().join(", ")
 }
@@ -1945,6 +2140,50 @@ pub(crate) fn table_affordance(
                     "; the primary key is the row's address and is not patchable".to_string(),
                 ),
             });
+            if shape.column("old_string").is_none() {
+                let texts = text_columns(shape);
+                let field_note = match texts.as_slice() {
+                    [only] => format!(
+                        "the text column to edit; defaults to `{}`, the only one",
+                        only.name
+                    ),
+                    _ => format!(
+                        "the text column to edit, one of: {}",
+                        text_column_list(shape)
+                    ),
+                };
+                let example_field = texts
+                    .first()
+                    .map(|column| serde_json::Value::String(column.name.clone()).to_string())
+                    .unwrap_or_else(|| "\"COLUMN\"".to_string());
+                let operation_key = |key: &str, ty: &str, note: String| KeyInfo {
+                    key: key.to_string(),
+                    ty: ty.to_string(),
+                    note,
+                    aliases: Vec::new(),
+                };
+                actions.push(ActionSpec {
+                    label: "replace text in place in one column of one row".to_string(),
+                    mode: ChangeMode::Patch.as_str().to_string(),
+                    uri_template: row_template.clone(),
+                    uri: row_uri.clone(),
+                    required: vec![
+                        operation_key("old_string", "str", "must match exactly once unless replace_all".to_string()),
+                        operation_key("new_string", "str", String::new()),
+                    ],
+                    optional: vec![
+                        operation_key("field", "str", field_note),
+                        operation_key("replace_all", "bool", "replace every match".to_string()),
+                    ],
+                    example: format!(
+                        "write({{changes:[{{target:\"{target}\",mode:\"patch\",payload:{{old_string:\"old\",new_string:\"new\",field:{example_field}}}}}]}})"
+                    ),
+                    guidance: Some(
+                        "; other columns may ride beside it as whole values, but not the edited one"
+                            .to_string(),
+                    ),
+                });
+            }
             actions.push(ActionSpec {
                 label: "delete one row".to_string(),
                 mode: ChangeMode::Delete.as_str().to_string(),

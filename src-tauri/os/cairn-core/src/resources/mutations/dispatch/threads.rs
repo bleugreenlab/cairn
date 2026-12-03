@@ -526,6 +526,15 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?;
             let filters = db_rows::parse_write_filters(&params, &shape, &collection, mode_name)
                 .map_err(|error| build_failure(index, item, error))?;
+            if mode == ChangeMode::Patch && db_rows::is_text_edit(&shape, &payload) {
+                return Err(build_failure(
+                    index,
+                    item,
+                    format!(
+                        "old_string/new_string edits one row's text in place; patch that row's URI ({collection}/<pk>), or send whole column values to patch every row where= matches"
+                    ),
+                ));
+            }
             let mut adjustments = Vec::new();
             let (sql, params, action) = if mode == ChangeMode::Patch {
                 let columns = db_rows::payload_columns(
@@ -611,6 +620,12 @@ pub(super) async fn dispatch(
             })?;
             let mut adjustments = Vec::new();
             let (sql, params, action) = if mode == ChangeMode::Patch {
+                let db = crate::threads::db_store::open(&scope.thread_id)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                let payload = db_rows::resolve_row_patch(&db, &shape, key, pk, &row_uri, payload)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 let columns = db_rows::payload_columns(
                     &shape,
                     &payload,

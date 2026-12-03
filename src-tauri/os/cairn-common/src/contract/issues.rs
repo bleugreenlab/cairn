@@ -219,7 +219,7 @@ pub(crate) const THREAD_DB_ROW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ThreadDbRow,
     uri_template: "cairn://p/{project}/{name}/db/{table}/{pk}",
     name: "Thread database row",
-    description: "One row of a thread database table, addressed by its single-column primary key. Patch a column map to update it; delete to remove it. The primary key is the row's address and is not patchable. A table with a composite or absent primary key has no row URIs; read its rows with ?sql= or the collection's where= filter.",
+    description: "One row of a thread database table, addressed by its single-column primary key. Patch a column map to update it, or replace text in place in one column with {old_string, new_string, field?, replace_all?} (field defaults to the table's only non-key TEXT column; these are operation keys unless the table has a column named old_string); delete to remove it. The primary key is the row's address and is not patchable. A table with a composite or absent primary key has no row URIs; read its rows with ?sql= or the collection's where= filter.",
     read_projections: DB_ROW_PROJECTIONS,
     related: &[RelatedSpec {
         label: "database overview and queries",
@@ -232,8 +232,8 @@ pub(crate) const THREAD_DB_ROW_CONTRACT: ResourceContract = ResourceContract {
             mode: ChangeMode::Patch,
             required: &[],
             optional: &[],
-            label: "update columns of this row (payload is a column map)",
-            example: r#"write({changes:[{target:"cairn:~/db/TABLE/PK",mode:"patch",payload:{COLUMN:"value"}}]})"#,
+            label: "update columns of this row (payload is a column map), or replace text in place in one column ({old_string, new_string, field?, replace_all?})",
+            example: r#"column map: write({changes:[{target:"cairn:~/db/TABLE/PK",mode:"patch",payload:{COLUMN:"value"}}]}) | text replacement: write({changes:[{target:"cairn:~/db/intent/1",mode:"patch",payload:{old_string:"old",new_string:"new",field:"working"}}]})"#,
         },
         MutationSpec {
             mode: ChangeMode::Delete,

@@ -180,9 +180,20 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
         json!({ "id": 1, "problem": "two-sum", "created_at": 10 })
     );
 
-    write(&fixture, &first, "patch", Some(json!({ "created_at": 40 }))).await;
+    // A row patch carrying old_string/new_string edits that text in place
+    // through the shared replacement, leaving the other columns as stored.
+    write(
+        &fixture,
+        &first,
+        "patch",
+        Some(json!({ "old_string": "two", "new_string": "four", "field": "problem" })),
+    )
+    .await;
     let row = common::read_resource(&fixture.orch, format!("{first}?format=json")).await;
-    assert_eq!(json_document(&row)["row"]["created_at"], 40);
+    assert_eq!(
+        json_document(&row)["row"],
+        json!({ "id": 1, "problem": "four-sum", "created_at": 10 })
+    );
 }
 
 /// A column with no declared type has no affinity: a stored `7` never equals
