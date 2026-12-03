@@ -22,6 +22,13 @@ impl CacheDistance {
         (((self.crates_transitive as u64) << 32) | self.files as u64).min(u64::MAX - 1)
     }
 
+    /// Whether a build at one end is current at the other: no workspace crate,
+    /// directly or through its dependencies, and no JavaScript workspace
+    /// changed between them.
+    pub fn rebuilds_nothing(&self) -> bool {
+        self.crates_transitive == 0 && self.js_workspaces == 0
+    }
+
     /// `12 files / 3 crates`: what a warm tree still has to rebuild.
     pub fn describe_short(&self) -> String {
         format!("{} files / {} crates", self.files, self.crates)

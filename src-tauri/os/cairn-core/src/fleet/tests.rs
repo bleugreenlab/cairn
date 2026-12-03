@@ -11039,7 +11039,7 @@ fn materialization_read_cell(
     cairn_common::executor_protocol::PersistentCellState {
         observed_head: None,
         size_bytes: 0,
-        warm_command_classes: Vec::new(),
+        class_completions: Vec::new(),
         executor_id: String::new(),
         executor_display_name: None,
         project_id: "p".into(),
@@ -14557,7 +14557,7 @@ fn resident_process_cell(
     PersistentCellState {
         observed_head: None,
         size_bytes: 0,
-        warm_command_classes: Vec::new(),
+        class_completions: Vec::new(),
         executor_id: String::new(),
         executor_display_name: None,
         project_id: "p".into(),

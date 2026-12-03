@@ -213,7 +213,6 @@ fn lane_with_env(
             execution_seq: None,
             node_kind: None,
         },
-        affinity_key: Some("job".into()),
         priority: crate::fleet::CellPriority::WriteCheck,
         env: batch_env,
         items: vec![item.clone()],

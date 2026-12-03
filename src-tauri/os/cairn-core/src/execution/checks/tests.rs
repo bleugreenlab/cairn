@@ -933,7 +933,6 @@ async fn a_runner_lane_marks_its_wave_admitted_as_it_starts() {
             execution_seq: None,
             node_kind: None,
         },
-        affinity_key: None,
         priority: CellPriority::WriteCheck,
         env: Vec::new(),
         items: Vec::new(),
@@ -3769,15 +3768,6 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         })
         .collect();
     assert_eq!(machines, [Some("bbs".into()), Some("local".into())]);
-    let keys: Vec<Option<String>> = built
-        .iter()
-        .map(|request| request.affinity_key.clone())
-        .collect();
-    assert_eq!(
-        keys,
-        [Some("job:cargo-test".into()), Some("job:translate".into())],
-        "each suite returns to its own warm cell"
-    );
     for request in &built {
         assert_eq!(request.sealed_commit, "sealed");
         assert_eq!(

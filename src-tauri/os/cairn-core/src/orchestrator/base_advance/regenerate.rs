@@ -2066,7 +2066,6 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
                 execution_seq: None,
                 node_kind: Some("regenerate".to_string()),
             },
-            affinity_key: None,
             priority: CellPriority::WriteCheck,
             env: Vec::new(),
             items: vec![

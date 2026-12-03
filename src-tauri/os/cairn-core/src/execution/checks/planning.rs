@@ -499,7 +499,6 @@ pub(crate) async fn execute_job_verdict(
                 execution_seq: None,
                 node_kind: Some(name.to_string()),
             },
-            affinity_key: Some(check_affinity_key(job_id, name)),
             priority: CellPriority::ReviewCheck,
             // No PATH: a check resolves its tools against the PATH the executor
             // composed on the machine that runs it, the same as every other

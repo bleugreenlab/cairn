@@ -254,12 +254,11 @@ fn connect_machine(
                     batch: Some(batch),
                     ..
                 }) => {
-                    let suite = request
-                        .affinity_key
-                        .as_deref()
-                        .and_then(|key| key.strip_prefix(&format!("{JOB}:")))
-                        .expect("every write check carries a job:suite key")
-                        .to_string();
+                    assert_eq!(
+                        request.affinity_key, None,
+                        "a check lane carries no affinity"
+                    );
+                    let suite = batch.items[0].header.clone();
                     grants_tx
                         .send(Grant {
                             suite: suite.clone(),

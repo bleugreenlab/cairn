@@ -52,9 +52,9 @@
 //! ## Slot-backed concurrency
 //!
 //! Each cache-miss review check is its own request, placed and priced by
-//! itself, and the requests run concurrently. A request's cell affinity is the
-//! job and the suite ([`crate::execution::checks::check_affinity_key`]), so
-//! each suite returns to the cell holding its own previous build. Each suite's
+//! itself, and the requests run concurrently. A request carries no cell
+//! affinity: the executor sends it to the cell where its command class most
+//! recently completed. Each suite's
 //! verdict is recorded as its request settles; delivery and the failure wake
 //! wait for the whole set. The slot scheduler owns admission and backpressure; the shared check engine still
 //! owns caching, parsing, ordered results, cancellation, and wake delivery. There
@@ -105,7 +105,7 @@ use cairn_uri::{build_node_checks_uri, build_task_checks_uri};
 use sha2::{Digest, Sha256};
 
 use crate::execution::checks::{
-    check_affinity_key, check_input_hashes, execute_check_contract, load_checks_contract_at_commit,
+    check_input_hashes, execute_check_contract, load_checks_contract_at_commit,
     resolve_check_contract_at_commit, resolve_check_timeout_ms, submit_planned_check,
     turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
     CheckRunProducer, CheckRunTarget, CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest,
@@ -2592,8 +2592,6 @@ async fn run_turn_end_checks_inner(
                         execution_seq: Some(coords.exec_seq),
                         node_kind: Some(coords.node_segment.clone()),
                     },
-                    // Each suite returns to the cell its own last run left.
-                    affinity_key: Some(check_affinity_key(job_id, &plan.name)),
                     priority: CellPriority::ReviewCheck,
                     env: extra_env.clone(),
                     item,
@@ -4650,7 +4648,7 @@ mod tests {
         PersistentCellState {
             observed_head: None,
             size_bytes: 0,
-            warm_command_classes: Vec::new(),
+            class_completions: Vec::new(),
             executor_id: "executor".into(),
             executor_display_name: None,
             project_id: "p".into(),

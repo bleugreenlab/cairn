@@ -177,7 +177,7 @@ pub(crate) fn build_check_batch_wire(
         timeout_ms,
         mutation_policy: batch.mutation_policy.clone(),
         requesting_job_id: Some(batch.requesting_job_id.clone()),
-        affinity_key: batch.affinity_key.clone(),
+        affinity_key: None,
         executor,
         pinned_executor_id: None,
         placement_mobility: batch_placement_mobility(&batch.mutation_policy),

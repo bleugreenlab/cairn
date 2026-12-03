@@ -39,7 +39,6 @@ fn request() -> PlannedCheckRequest {
             execution_seq: None,
             node_kind: None,
         },
-        affinity_key: Some("j:fix".into()),
         priority: CellPriority::WriteCheck,
         env: vec![("SECRET".into(), "credential-must-not-persist".into())],
         item: PlannedCheckBatchItem {

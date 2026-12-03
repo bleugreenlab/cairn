@@ -5140,6 +5140,7 @@ mod process_peak_tests {
                     },
                 },
                 warmth: Some(ExecutionWarmth::Cold),
+                class_age_ms: None,
             }),
             ..cold.clone()
         };

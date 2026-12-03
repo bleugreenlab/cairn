@@ -887,7 +887,6 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
                     execution_seq: Some(1),
                     node_kind: Some("builder".into()),
                 },
-                affinity_key: Some("j:unit".into()),
                 priority: crate::fleet::CellPriority::WriteCheck,
                 env: Vec::new(),
                 item,

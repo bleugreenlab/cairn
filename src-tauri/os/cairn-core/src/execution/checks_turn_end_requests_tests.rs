@@ -128,6 +128,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
 /// What the machine saw of one granted request.
 #[derive(Debug)]
 struct Grant {
+    suite: String,
     affinity_key: Option<String>,
     request_id: String,
     items: usize,
@@ -285,17 +286,14 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
                     granted += 1;
                     grants_tx
                         .send(Grant {
+                            suite: batch.items[0].header.clone(),
                             affinity_key: request.affinity_key.clone(),
                             request_id: request.request_id.clone(),
                             items: batch.items.len(),
                         })
                         .unwrap();
                     let outcome = passed_batch(&request, &batch.items[0].header, generation);
-                    let is_held = request
-                        .affinity_key
-                        .as_deref()
-                        .is_some_and(|key| key.ends_with(&format!(":{HELD}")));
-                    if is_held {
+                    if batch.items[0].header == HELD {
                         held = Some((request, outcome));
                     } else {
                         answer(&request, outcome);
@@ -333,16 +331,11 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
     for grant in &seen {
         assert_eq!(grant.items, 1, "one suite, one batch item: {grant:?}");
     }
-    let affinity: BTreeSet<_> = seen
-        .iter()
-        .map(|grant| grant.affinity_key.clone().expect("each suite has a key"))
-        .collect();
-    assert_eq!(
-        affinity,
-        SUITES
-            .iter()
-            .map(|suite| check_affinity_key(JOB, suite))
-            .collect::<BTreeSet<_>>(),
+    let suites: BTreeSet<_> = seen.iter().map(|grant| grant.suite.as_str()).collect();
+    assert_eq!(suites, SUITES.into_iter().collect::<BTreeSet<_>>());
+    assert!(
+        seen.iter().all(|grant| grant.affinity_key.is_none()),
+        "a check lane carries no cell affinity; the executor ranks cells by class: {seen:?}"
     );
     let request_ids: BTreeSet<_> = seen.iter().map(|grant| grant.request_id.as_str()).collect();
     assert_eq!(

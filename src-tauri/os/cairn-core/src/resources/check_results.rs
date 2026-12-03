@@ -1188,8 +1188,10 @@ fn nested_sandbox_lane_line(lane: &str) -> String {
 }
 
 /// `- Cell: preparedWarmSlot · origin reused (12 files / 3 crates from the
-/// commit)`: the executor's warmth and cell origin under its own names, so a
-/// compile phase is read beside the cell state that decides it.
+/// commit) · class here 14 min before`: the executor's warmth, cell origin,
+/// and how long before the lane its class last completed in the cell, under
+/// the executor's own names, so a compile phase is read beside the cell state
+/// that decides it.
 fn cell_line(
     warmth: Option<&str>,
     origin: Option<&crate::execution::cache::ObservedCellOrigin>,
@@ -1206,8 +1208,22 @@ fn cell_line(
             _ => String::new(),
         };
         parts.push(format!("origin {}{distance}", origin.kind));
+        if let Some(age) = origin.class_age_ms.and_then(|age| u64::try_from(age).ok()) {
+            parts.push(format!("class here {} before", age_span(age)));
+        }
     }
     (!parts.is_empty()).then(|| format!("- Cell: {}", parts.join(" · ")))
+}
+
+/// `40 s`, `14 min`, `3 h 5 min`: how long ago, at the precision it is read.
+fn age_span(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let minutes = seconds / 60;
+    match minutes {
+        0 => format!("{seconds} s"),
+        1..=59 => format!("{minutes} min"),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
 }
 
 /// `12 s`, `6 m 48 s`, `450 ms`: a phase's length at the precision it is read.

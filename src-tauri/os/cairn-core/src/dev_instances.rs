@@ -1672,7 +1672,7 @@ mod tests {
         PersistentCellState {
             observed_head: None,
             size_bytes: 0,
-            warm_command_classes: Vec::new(),
+            class_completions: Vec::new(),
             executor_id: "executor-a".into(),
             executor_display_name: None,
             project_id: project_id.into(),

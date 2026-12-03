@@ -97,7 +97,6 @@ fn manual_check_wire(
             execution_seq: None,
             node_kind: Some("manual-check".into()),
         },
-        affinity_key: Some("job".into()),
         priority: CellPriority::ReviewCheck,
         env: Vec::new(),
         items: vec![item],

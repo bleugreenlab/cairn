@@ -32,10 +32,10 @@
 //!
 //! ## Requests, ordering, and the fold
 //!
-//! Every affected cache-MISS check is its own request for one suite, keyed
-//! `{job}:{suite}` ([`check_affinity_key`]) so it returns to the cell its own
-//! last run left. Cache hits are resolved before admission, so an all-hit
-//! cadence acquires no cell.
+//! Every affected cache-MISS check is its own request for one suite. It carries
+//! no cell affinity: the executor sends each request to the cell where its
+//! command class most recently completed. Cache hits are resolved before
+//! admission, so an all-hit cadence acquires no cell.
 //!
 //! Checks declared `fixes: true` run FIRST, chained in plan order: each is a
 //! change-returning request ([`submit_planned_fix`]) on the commit the previous
@@ -1237,10 +1237,6 @@ pub(crate) struct PlannedCheckRequest {
     pub sealed_commit: String,
     pub requesting_job_id: String,
     pub owner: cairn_common::executor_protocol::CellOwnerRef,
-    /// Which idle cell the executor prefers. A job's check requests key it by
-    /// suite ([`check_affinity_key`]), so each suite returns to the cell
-    /// holding its own previous build.
-    pub affinity_key: Option<String>,
     pub priority: CellPriority,
     pub env: Vec<(String, String)>,
     pub item: PlannedCheckBatchItem,
@@ -1264,7 +1260,6 @@ impl PlannedCheckRequest {
             sealed_commit: self.sealed_commit,
             requesting_job_id: self.requesting_job_id,
             owner: self.owner,
-            affinity_key: self.affinity_key,
             priority: self.priority,
             env: self.env,
             items: vec![self.item],
@@ -1276,13 +1271,6 @@ impl PlannedCheckRequest {
             publication: self.publication,
         }
     }
-}
-
-/// The cell-affinity key a job's request for one suite carries: the job and
-/// the suite, so concurrent suites of one job never contend for one warm cell
-/// and each comes back to the target directory its own last run left.
-pub(crate) fn check_affinity_key(job_id: &str, suite: &str) -> String {
-    format!("{job_id}:{suite}")
 }
 
 /// The carrier every submission is planned through. Every check suite is
@@ -1301,7 +1289,6 @@ pub(crate) struct PlannedCheckBatchRequest {
     pub sealed_commit: String,
     pub requesting_job_id: String,
     pub owner: cairn_common::executor_protocol::CellOwnerRef,
-    pub affinity_key: Option<String>,
     pub priority: CellPriority,
     pub env: Vec<(String, String)>,
     pub items: Vec<PlannedCheckBatchItem>,

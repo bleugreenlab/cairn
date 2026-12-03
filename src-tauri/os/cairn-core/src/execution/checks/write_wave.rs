@@ -2146,7 +2146,6 @@ impl WriteWaveRequests {
                 execution_seq: context.exec_seq,
                 node_kind: context.job_name.clone(),
             },
-            affinity_key: Some(check_affinity_key(&context.job_id, &plan.name)),
             priority: CellPriority::WriteCheck,
             env: self.cell_env.clone(),
             item: PlannedCheckBatchItem {

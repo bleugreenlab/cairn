@@ -1283,7 +1283,6 @@ async fn place_leg(
                 execution_seq: None,
                 node_kind: Some(name.clone()),
             },
-            affinity_key: None,
             priority: CellPriority::ReviewCheck,
             env: Vec::new(),
             item: PlannedCheckBatchItem {

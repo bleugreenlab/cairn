@@ -1724,7 +1724,6 @@ pub(crate) async fn execute_check_contract(
             let submitted_producer = submitted_producer.clone();
             async move {
                 require_snapshot_command(&snapshot_command, &command)?;
-                let affinity_key = check_affinity_key(&job_id, &item_template.name);
                 let mut batch_outcome = submit_planned_check(
                     &orch,
                     PlannedCheckRequest {
@@ -1742,7 +1741,6 @@ pub(crate) async fn execute_check_contract(
                             execution_seq: None,
                             node_kind: Some(node_kind),
                         },
-                        affinity_key: Some(affinity_key),
                         priority: CellPriority::ReviewCheck,
                         env: Vec::new(),
                         item: PlannedCheckBatchItem {

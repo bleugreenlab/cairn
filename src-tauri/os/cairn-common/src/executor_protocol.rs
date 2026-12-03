@@ -5902,13 +5902,16 @@ impl CellCommandClass {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum ExecutionWarmth {
-    /// A retained cell for this project and repository had already completed
-    /// this work class, so whatever that class writes into the tree — a target
-    /// directory, a build cache, installed modules — was on disk before this
-    /// command began.
+    /// The cell had completed this work class at a commit from which this
+    /// command's commit rebuilds nothing (no workspace crate and no JavaScript
+    /// workspace changed), so whatever that class writes into the tree — a
+    /// target directory, a build cache, installed modules — was on disk and
+    /// current before this command began.
     PreparedWarmSlot,
     /// The repository objects for the requested commit were already verified
-    /// present, but no retained cell had completed this work class. Object
+    /// present, but the cell held no current build of this work class: it
+    /// never completed here, or completed at a commit this one rebuilds from,
+    /// or at a commit no record kept. Object
     /// warmth is not compile warmth, and conflating them is how a machine that
     /// merely holds the commit came to look as fast as one that has built it.
     RepositoryOnly,
@@ -5928,7 +5931,9 @@ impl ExecutionWarmth {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Self::PreparedWarmSlot => "a retained cell had already run this work class",
+            Self::PreparedWarmSlot => {
+                "the cell had already built this work class at a commit that rebuilds nothing"
+            }
             Self::RepositoryOnly => "the repository objects were present, no prepared cell was",
             Self::Cold => "neither the objects nor a prepared cell were present",
         }
@@ -10293,7 +10298,21 @@ pub struct LearnedResourceEstimate {
 /// plain control channel rather than the retained queue, so a final Healthy
 /// lost to a link drop leaves its load unsplit too, which is the same safe
 /// fallback.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 183;
+///
+/// Version 184 (cairn/8013) changes what [`ExecutionWarmth::PreparedWarmSlot`]
+/// means. It used to say only that the cell had once completed the command's
+/// work class; it now says the class completed there at a commit from which
+/// this command's commit rebuilds nothing. A cell records each class's latest
+/// completion ([`ClassCompletion`]) instead of a bare list of classes, a claim
+/// returns to the cell where its class most recently completed, and
+/// [`CellOrigin`] gains a defaulted `class_age_ms`. What a runner gets wrong
+/// talking to an older executor: that executor still calls every cell that
+/// once ran the class warm, and the runner would file those runs, cold
+/// compiles included, into duration profiles under the new meaning. That is a
+/// wrong read rather than a refusal, so the number moves. The completion
+/// record and the new field are additive: an older record's
+/// `warmCommandClasses` decodes as undated completions.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 184;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -17464,16 +17483,28 @@ pub struct PersistentCellState {
     pub last_affinity_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_fingerprint: Option<String>,
-    /// Work classes that have completed at least once in this checkout since it
-    /// was created.
+    /// The latest completion of each work class in this checkout since it was
+    /// created.
     ///
-    /// The one fact that separates a cell which has compiled this project from
-    /// one that merely exists. It accumulates over the cell's life because build
-    /// products do: re-preparing onto a different base leaves the target
-    /// directory in place, and only recreating the checkout clears it. Bounded
-    /// by the number of [`CellCommandClass`] variants, so it never grows.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warm_command_classes: Vec<CellCommandClass>,
+    /// What separates a cell which has compiled this project from one that
+    /// merely exists, and how recently: a cell's build session belongs to the
+    /// class that last ran there, so the most recent completion of a class is
+    /// the cell a claim of that class returns to. Re-preparing onto a
+    /// different base leaves the target directory in place, and only
+    /// recreating the checkout clears it. One entry per class, so it never
+    /// grows past the number of [`CellCommandClass`] variants.
+    ///
+    /// A record written before completions were dated carried a bare list of
+    /// classes under `warmCommandClasses`; each decodes as a completion at an
+    /// unrecorded commit and time ([`ClassCompletion::finished_at_unix_ms`]
+    /// zero), which ranks behind every dated completion.
+    #[serde(
+        default,
+        alias = "warmCommandClasses",
+        deserialize_with = "deserialize_class_completions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub class_completions: Vec<ClassCompletion>,
     /// Who holds this cell. Absent for a free cell and for a transient batch
     /// that took a cell of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -17501,6 +17532,53 @@ pub struct PersistentCellState {
     /// name it after the fact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded_from: Option<CellSeed>,
+}
+
+/// The latest completion of one work class in a cell.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassCompletion {
+    pub class: CellCommandClass,
+    /// The commit the completed command ran at: where the class's build
+    /// session in this tree stands. Absent when it was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// When the command finished. Zero only for a completion carried over
+    /// from a record that kept no time.
+    pub finished_at_unix_ms: u64,
+}
+
+/// Accept a completion as written now, or a bare class as a record that
+/// predates dated completions wrote it.
+fn deserialize_class_completions<'de, D>(deserializer: D) -> Result<Vec<ClassCompletion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Dated(ClassCompletion),
+        Undated(CellCommandClass),
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    let mut completions: Vec<ClassCompletion> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let completion = match entry {
+            Entry::Dated(completion) => completion,
+            Entry::Undated(class) => ClassCompletion {
+                class,
+                commit: None,
+                finished_at_unix_ms: 0,
+            },
+        };
+        if !completions
+            .iter()
+            .any(|existing| existing.class == completion.class)
+        {
+            completions.push(completion);
+        }
+    }
+    Ok(completions)
 }
 
 /// How a new cell's tree was seeded.
@@ -17575,6 +17653,11 @@ pub struct CellOrigin {
     pub provenance: CellProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmth: Option<ExecutionWarmth>,
+    /// How long before this command its work class last completed in the
+    /// cell: the fact the cell was chosen on. Absent when the class had never
+    /// completed there, or completed at a time no record kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_age_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17586,8 +17669,10 @@ pub struct CellOrigin {
 pub enum CellProvenance {
     /// The cell's first occupancy: how its tree was seeded.
     Seeded { seed: CellSeed },
-    /// A cell that had run before, and how far its tree was from this
-    /// command's commit when it was claimed.
+    /// A cell that had run before, and how far this command's commit is from
+    /// where its work class last completed there: what the class's build
+    /// session in the tree still has to rebuild. Absent when the class never
+    /// completed there or the distance could not be measured.
     Reused {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance: Option<crate::cache_distance::CacheDistance>,
@@ -17596,7 +17681,7 @@ pub enum CellProvenance {
 
 impl CellOrigin {
     /// `cell 7 cloned from cell 3 (...)`, `cell 7 seeded from the dependency
-    /// catalog`, `cell 7 (cold: no clone source)`, `cell 3 (warm: 0 files / 0
+    /// catalog`, `cell 7 (cold: no clone source)`, `cell 3 (0 files / 0
     /// crates)`.
     pub fn describe(&self) -> String {
         let cell = cell_label(&self.cell_id);
@@ -17604,7 +17689,7 @@ impl CellOrigin {
             CellProvenance::Seeded { seed } => format!("cell {cell} {}", seed.describe()),
             CellProvenance::Reused {
                 distance: Some(distance),
-            } => format!("cell {cell} (warm: {})", distance.describe_short()),
+            } => format!("cell {cell} ({})", distance.describe_short()),
             CellProvenance::Reused { distance: None } => {
                 format!("cell {cell} (reused; distance unmeasured)")
             }
@@ -17645,14 +17730,36 @@ impl PersistentCellState {
     /// Whether this checkout has already completed the given work class, and so
     /// holds whatever that class writes into the tree.
     pub fn is_warm_for(&self, class: CellCommandClass) -> bool {
-        self.warm_command_classes.contains(&class)
+        self.last_completed(class).is_some()
     }
 
-    /// Record that a work class completed here. Idempotent, and bounded by the
-    /// number of classes that exist.
-    pub fn mark_warm_for(&mut self, class: CellCommandClass) {
-        if !self.warm_command_classes.contains(&class) {
-            self.warm_command_classes.push(class);
+    /// The latest completion of a work class here, if it ever completed.
+    pub fn last_completed(&self, class: CellCommandClass) -> Option<&ClassCompletion> {
+        self.class_completions
+            .iter()
+            .find(|completion| completion.class == class)
+    }
+
+    /// Record that a work class completed here at `commit`, replacing the
+    /// class's earlier completion: one entry per class.
+    pub fn record_completion(
+        &mut self,
+        class: CellCommandClass,
+        commit: Option<String>,
+        finished_at_unix_ms: u64,
+    ) {
+        let completion = ClassCompletion {
+            class,
+            commit,
+            finished_at_unix_ms,
+        };
+        match self
+            .class_completions
+            .iter_mut()
+            .find(|existing| existing.class == class)
+        {
+            Some(existing) => *existing = completion,
+            None => self.class_completions.push(completion),
         }
     }
 
@@ -32345,7 +32452,7 @@ mod tests {
                 failure: Some("verify cell HEAD commit: fatal: Needed a single revision".into()),
             }),
             size_bytes: 4_294_967_296,
-            warm_command_classes: Vec::new(),
+            class_completions: Vec::new(),
             executor_id: "executor-a".into(),
             executor_display_name: Some("Executor A".into()),
             project_id: "project".into(),
@@ -33739,6 +33846,45 @@ mod tests {
             ..MachineTelemetry::default()
         };
         assert_eq!(telemetry.oldest_measured_age_ms(10_000), Some(6_000));
+    }
+
+    #[test]
+    fn a_legacy_class_list_decodes_as_undated_completions() {
+        let legacy = serde_json::json!({
+            "projectId": "p",
+            "slotId": "slot-7",
+            "path": "/tmp/slot-7",
+            "repository": "/tmp/repo",
+            "lifecycle": "idle",
+            "cellEpoch": 3,
+            "lastSealedCommit": "abc",
+            "lastUsedUnixMs": 4,
+            "warmCommandClasses": ["cargoTest", "vitest", "cargoTest"]
+        });
+        let mut state: PersistentCellState = serde_json::from_value(legacy).unwrap();
+        assert!(state.is_warm_for(CellCommandClass::CargoTest));
+        assert!(state.is_warm_for(CellCommandClass::Vitest));
+        assert!(!state.is_warm_for(CellCommandClass::CargoClippy));
+        assert_eq!(
+            state.last_completed(CellCommandClass::CargoTest),
+            Some(&ClassCompletion {
+                class: CellCommandClass::CargoTest,
+                commit: None,
+                finished_at_unix_ms: 0,
+            })
+        );
+        assert_eq!(state.class_completions.len(), 2, "one entry per class");
+
+        state.record_completion(CellCommandClass::CargoTest, Some("def".into()), 9);
+        assert_eq!(state.class_completions.len(), 2);
+        let value = serde_json::to_value(&state).unwrap();
+        assert!(value.get("warmCommandClasses").is_none());
+        assert_eq!(
+            value["classCompletions"][0],
+            serde_json::json!({"class": "cargoTest", "commit": "def", "finishedAtUnixMs": 9})
+        );
+        let round: PersistentCellState = serde_json::from_value(value).unwrap();
+        assert_eq!(round, state);
     }
 
     #[test]

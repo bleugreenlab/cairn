@@ -2396,13 +2396,16 @@ impl ObservationTestCounts {
 
 /// Where the cell a command ran in came from, as the executor's `CellOrigin`
 /// reported it: the seed on the cell's first occupancy (`clone`, `catalog`,
-/// `cold`) or `reused` after it, and the `CacheDistance` from its tree to the
-/// command's commit when the executor measured one.
+/// `cold`) or `reused` after it, and the `CacheDistance` to the command's
+/// commit when the executor measured one: from a clone's source, or from where
+/// the command's class last completed in a reused cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedCellOrigin {
     pub kind: String,
     pub distance_files: Option<i64>,
     pub distance_crates: Option<i64>,
+    /// How long before the command its class last completed in the cell.
+    pub class_age_ms: Option<i64>,
 }
 
 impl ObservedCellOrigin {
@@ -2424,6 +2427,7 @@ impl ObservedCellOrigin {
             kind: kind.to_string(),
             distance_files: distance.map(|distance| i64::from(distance.files)),
             distance_crates: distance.map(|distance| i64::from(distance.crates)),
+            class_age_ms: origin.class_age_ms.and_then(|age| i64::try_from(age).ok()),
         }
     }
 }
@@ -2443,8 +2447,13 @@ type ObservationMeasurements = (
     Option<cairn_common::executor_protocol::BuildJobs>,
 );
 
-/// Decode [`OBSERVATION_PHASE_COLUMNS`] starting at column `at`.
-fn observation_phases(row: &cairn_db::turso::Row, at: usize) -> DbResult<ObservationMeasurements> {
+/// Decode [`OBSERVATION_PHASE_COLUMNS`] starting at column `at`, and the
+/// cell's class age (`o.cell_class_age_ms`) at column `class_age_at`.
+fn observation_phases(
+    row: &cairn_db::turso::Row,
+    at: usize,
+    class_age_at: usize,
+) -> DbResult<ObservationMeasurements> {
     let millis = |offset: usize| -> DbResult<Option<u64>> {
         Ok(row
             .opt_i64(at + offset)?
@@ -2485,6 +2494,7 @@ fn observation_phases(row: &cairn_db::turso::Row, at: usize) -> DbResult<Observa
             kind,
             distance_files: row.opt_i64(at + 10)?,
             distance_crates: row.opt_i64(at + 11)?,
+            class_age_ms: row.opt_i64(class_age_at)?,
         })
     });
     // A record this build cannot decode reads as unstated, never as a fault
@@ -2896,6 +2906,7 @@ async fn write_fresh_check_observation(
                     "cellOriginKind": observation.cell_origin.as_ref().map(|o| o.kind.as_str()),
                     "cellOriginDistanceFiles": observation.cell_origin.as_ref().and_then(|o| o.distance_files),
                     "cellOriginDistanceCrates": observation.cell_origin.as_ref().and_then(|o| o.distance_crates),
+                    "cellClassAgeMs": observation.cell_origin.as_ref().and_then(|o| o.class_age_ms),
                     "buildJobs": observation.build_jobs.map(|jobs| jobs.jobs),
                     "buildJobsJson": observation.build_jobs
                         .and_then(|jobs| serde_json::to_string(&jobs).ok()),
@@ -2943,6 +2954,7 @@ async fn write_fresh_check_observation(
                            AND cell_origin_kind IS json_extract(?31,'$.cellOriginKind')
                            AND cell_origin_distance_files IS json_extract(?31,'$.cellOriginDistanceFiles')
                            AND cell_origin_distance_crates IS json_extract(?31,'$.cellOriginDistanceCrates')
+                           AND cell_class_age_ms IS json_extract(?31,'$.cellClassAgeMs')
                            AND build_jobs IS json_extract(?31,'$.buildJobs')
                            AND build_jobs_json IS json_extract(?31,'$.buildJobsJson')
                            AND failure_signature IS json_extract(?31,'$.failureSignature')
@@ -3016,7 +3028,8 @@ async fn write_fresh_check_observation(
                         execution_warmth, cell_origin_kind, cell_origin_distance_files,
                         cell_origin_distance_crates, build_jobs, build_jobs_json,
                         failure_signature, placement_facts, substrate_shape, verdict_result_json, publication_id,
-                        plan_audit_state, plan_audit_note, nested_sandbox_lane, number
+                        plan_audit_state, plan_audit_note, nested_sandbox_lane, number,
+                        cell_class_age_ms
                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
                               ?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,
                               json_extract(?31,'$.definedByCommitSha'),
@@ -3048,7 +3061,8 @@ async fn write_fresh_check_observation(
                               json_extract(?31,'$.planAuditState'),
                               json_extract(?31,'$.planAuditNote'),
                               json_extract(?31,'$.nestedSandboxLane'),
-                              json_extract(?31,'$.number'))
+                              json_extract(?31,'$.number'),
+                              json_extract(?31,'$.cellClassAgeMs'))
                        ON CONFLICT(id) DO NOTHING",
                     Vec::<cairn_db::turso::Value>::from([
                         observation.id.as_str().into(), observation.project_id.as_str().into(),
@@ -3628,7 +3642,8 @@ pub(crate) fn get_check_result_observation(
                             o.output_tail,a.defined_by_commit_sha,o.defined_by_commit_sha,
                             o.verdict_platform,o.verdict_arch,o.selection,o.deferred_count,
                             {OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,o.number,
-                            o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane
+                            o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,
+                            o.cell_class_age_ms
                        FROM check_result_commit_aliases a
                        JOIN check_result_observations o ON o.id=a.source_observation_id
                       WHERE a.project_id=?1 AND a.commit_sha=?2 AND a.check_name=?3
@@ -3638,7 +3653,7 @@ pub(crate) fn get_check_result_observation(
                 let Some(row) = rows.next().await? else { return Ok(None); };
                 let observation_id = row.text(4)?;
                 let (phases, execution_warmth, cell_origin, build_jobs) =
-                    observation_phases(&row, 40)?;
+                    observation_phases(&row, 40, 58)?;
                 let (audit_findings, audit_reported) =
                     observation_audit_findings(conn, &observation_id).await?;
                 let mut projection = CheckResultObservationProjection {
@@ -3712,7 +3727,8 @@ fn observation_row_sql(source: &str) -> String {
                 o.executor_finished_at_unix_ms,o.runner_build_id,o.toolchain_fingerprint,
                 o.output_tail,o.defined_by_commit_sha,o.verdict_platform,o.verdict_arch,
                 o.selection,o.deferred_count,{OBSERVATION_PHASE_COLUMNS},o.verdict_result_json,
-                o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,o.number
+                o.plan_audit_state,o.plan_audit_note,o.nested_sandbox_lane,o.number,
+                o.cell_class_age_ms
            FROM {source}"
     )
 }
@@ -3757,7 +3773,7 @@ fn load_observation_row(
                 };
                 let id = row.text(0)?;
                 let (phases, execution_warmth, cell_origin, build_jobs) =
-                    observation_phases(&row, 35)?;
+                    observation_phases(&row, 35, 53)?;
                 let (audit_findings, audit_reported) =
                     observation_audit_findings(conn, &id).await?;
                 let mut projection = CheckResultObservationProjection {
@@ -4683,6 +4699,7 @@ pub(crate) mod tests {
             kind: "clone".to_string(),
             distance_files: Some(12),
             distance_crates: Some(3),
+            class_age_ms: Some(840_000),
         });
         write.phases = Some(CheckPhases {
             origin: "executor".to_string(),
