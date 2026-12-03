@@ -3309,11 +3309,12 @@ impl Orchestrator {
         match crate::execution::main_incidents_store::source_health(
             &self.db.local,
             None,
+            None,
             chrono::Utc::now().timestamp(),
         )
         .await
         {
-            Ok(health) if health.held_observations > 0 => log::warn!("retention hold: {health}"),
+            Ok(health) if health.holds_anything() => log::warn!("retention hold: {health}"),
             Err(error) => log::warn!("retention incident holds could not be read: {error}"),
             _ => {}
         }

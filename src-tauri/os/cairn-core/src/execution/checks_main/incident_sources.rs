@@ -139,8 +139,16 @@ async fn preparation_failed(db: &LocalDb, source: &IncidentSource, error: &str) 
     {
         log::error!("could not record main incident source retry error: {error}");
     }
-    if let Ok(health) = store::source_health(db, Some(&source.project_id), now_ms() / 1000).await {
-        message.push_str(&format!("\n{health}"));
+    match store::source_health(
+        db,
+        Some(&source.project_id),
+        Some(&source.draft.event_key),
+        now_ms() / 1000,
+    )
+    .await
+    {
+        Ok(health) if health.backlogged() => message.push_str(&format!("\n{health}")),
+        _ => {}
     }
     log::error!("{message}");
     message
@@ -516,7 +524,7 @@ mod tests {
         .expect("unpreparable source must notify its owner, not only log");
         retry(&orch, &db).await;
         retry(&orch, &db).await;
-        let health = store::source_health(&db, Some("p"), now_ms() / 1000)
+        let health = store::source_health(&db, Some("p"), None, now_ms() / 1000)
             .await
             .unwrap();
         assert_eq!(
@@ -575,7 +583,7 @@ mod tests {
         observed(&db, "ambiguous", &commit, &tree, true, now_ms()).await;
         retry(&orch, &db).await;
         retry(&orch, &db).await;
-        let health = store::source_health(&db, Some("p"), now_ms() / 1000)
+        let health = store::source_health(&db, Some("p"), None, now_ms() / 1000)
             .await
             .unwrap();
         assert_eq!((health.pending, health.held_observations), (1, 1));
@@ -651,7 +659,7 @@ mod tests {
             retry(&orch, &db).await;
         }
         assert_eq!(count(&db, "issues").await, 0);
-        let health = store::source_health(&db, Some("p"), now_ms() / 1000)
+        let health = store::source_health(&db, Some("p"), None, now_ms() / 1000)
             .await
             .unwrap();
         assert_eq!(
@@ -762,7 +770,9 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        let health = store::source_health(&db, Some("p"), now).await.unwrap();
+        let health = store::source_health(&db, Some("p"), None, now)
+            .await
+            .unwrap();
         assert_eq!(
             (
                 health.pending,

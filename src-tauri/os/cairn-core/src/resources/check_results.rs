@@ -1462,9 +1462,10 @@ mod tests {
         seed_held_observation(&orch).await;
         let db = orch.db.for_project("proj").await;
         let now = 1 + 3600 + 1;
-        let health = crate::execution::main_incidents_store::source_health(&db, Some("p"), now)
-            .await
-            .unwrap();
+        let health =
+            crate::execution::main_incidents_store::source_health(&db, Some("p"), None, now)
+                .await
+                .unwrap();
         assert_eq!(health.stuck, 1);
         let text = health.to_string();
         let prefix = "held observation cairn://p/proj/check-observations/";

@@ -1452,10 +1452,18 @@ mod retry_tests {
 /// The bound names an operational failure, not permission to discard its source.
 const SOURCE_STUCK_ATTEMPTS: i64 = 3;
 const SOURCE_STUCK_AGE_S: i64 = 3600;
+/// How long an unattempted source may be in flight before it counts as
+/// backlog. Every lane's report prepares its own source moments after the
+/// observation lands, so a report composed while another lane is finishing
+/// would otherwise count that lane's source; healthy sources are acknowledged
+/// within a few seconds, and a slow one rarely takes more than this.
+pub(crate) const SOURCE_GRACE_S: i64 = 30;
 
 #[derive(Debug)]
 pub(crate) struct SourceHealth {
-    /// Due for preparation: not held, or held past the end of its wait.
+    /// Overdue for preparation: due (not held, or held past the end of its
+    /// wait) and either already attempted or due for longer than
+    /// [`SOURCE_GRACE_S`]. A source still in flight is not backlog.
     pub pending: i64,
     /// Waiting for corroboration ([`hold_source`]); not a failure.
     pub held_for_corroboration: i64,
@@ -1464,12 +1472,24 @@ pub(crate) struct SourceHealth {
     examples: Vec<String>,
 }
 
+impl SourceHealth {
+    /// Sources the cadence has failed to prepare: what a report should name.
+    pub(crate) fn backlogged(&self) -> bool {
+        self.pending > 0 || self.stuck > 0
+    }
+
+    /// A backlog, or reds waiting for corroboration: what retention should log.
+    pub(crate) fn holds_anything(&self) -> bool {
+        self.backlogged() || self.held_for_corroboration > 0
+    }
+}
+
 impl std::fmt::Display for SourceHealth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "main incident preparation: {} pending source events",
-            self.pending
+            "main incident preparation: {} pending source events overdue (already attempted, or unacknowledged past {}s)",
+            self.pending, SOURCE_GRACE_S
         )?;
         if self.held_for_corroboration > 0 {
             write!(
@@ -1504,22 +1524,35 @@ impl std::fmt::Display for SourceHealth {
     }
 }
 
+/// Incident-source health for `project` (every project when `None`). `own` is
+/// the source of the report this health is printed beneath: that report
+/// already says what became of it, so it is never counted as backlog.
 pub(crate) async fn source_health(
     db: &LocalDb,
     project: Option<&str>,
+    own: Option<&str>,
     now: i64,
 ) -> DbResult<SourceHealth> {
     // A held source is waiting, not failing: it is neither pending nor stuck
     // until its wait ends, and its age counts from then.
     let (pending, held_for_corroboration, held_observations, stuck) = db
         .query_one(
-            "SELECT COALESCE(SUM(CASE WHEN held_until IS NULL OR held_until<=?4 THEN 1 ELSE 0 END),0),
+            "SELECT COALESCE(SUM(CASE WHEN (held_until IS NULL OR held_until<=?4)
+                    AND (?5 IS NULL OR event_key<>?5)
+                    AND (attempts>0 OR COALESCE(held_until,created_at)<=?6) THEN 1 ELSE 0 END),0),
                 COALESCE(SUM(CASE WHEN held_until>?4 THEN 1 ELSE 0 END),0),
                 COUNT(DISTINCT observation_id),
                 COALESCE(SUM(CASE WHEN (held_until IS NULL OR held_until<=?4)
                     AND (attempts>=?3 OR COALESCE(held_until,created_at)<=?2) THEN 1 ELSE 0 END),0)
          FROM main_incident_sources WHERE processed_at IS NULL AND (?1 IS NULL OR project_id=?1)",
-            params![project, now - SOURCE_STUCK_AGE_S, SOURCE_STUCK_ATTEMPTS, now],
+            params![
+                project,
+                now - SOURCE_STUCK_AGE_S,
+                SOURCE_STUCK_ATTEMPTS,
+                now,
+                own,
+                now - SOURCE_GRACE_S
+            ],
             |r| Ok((r.i64(0)?, r.i64(1)?, r.i64(2)?, r.i64(3)?)),
         )
         .await?;
@@ -1593,6 +1626,25 @@ mod incident_health_tests {
                 exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail)
                VALUES('held-red','p','commit','tree','rust-tests','input','env',1,'failed',0,0,1,1,1000,1,'main','raw failure');"
         ).await.unwrap();
+        // In flight (created at 1, never attempted) is not backlog until the
+        // grace ends, and the source's own report never counts it.
+        let in_flight = source_health(&db, Some("p"), None, 1 + SOURCE_GRACE_S - 1)
+            .await
+            .unwrap();
+        assert!(!in_flight.backlogged(), "{in_flight}");
+        let overdue = source_health(&db, Some("p"), None, 1 + SOURCE_GRACE_S)
+            .await
+            .unwrap();
+        assert_eq!((overdue.pending, overdue.stuck), (1, 0), "{overdue}");
+        let own = source_health(
+            &db,
+            Some("p"),
+            Some("observation:held-red"),
+            1 + SOURCE_GRACE_S,
+        )
+        .await
+        .unwrap();
+        assert!(!own.backlogged(), "{own}");
         for _ in 0..SOURCE_STUCK_ATTEMPTS {
             finish_source(
                 &db,
@@ -1617,7 +1669,8 @@ mod incident_health_tests {
                 .unwrap(),
             1
         );
-        let health = source_health(&db, Some("p"), 3).await.unwrap();
+        // Attempted counts at once, whatever its age.
+        let health = source_health(&db, Some("p"), None, 3).await.unwrap();
         assert_eq!(
             (health.pending, health.held_observations, health.stuck),
             (1, 1, 1)
@@ -1631,7 +1684,7 @@ mod incident_health_tests {
         )
         .await
         .unwrap();
-        let health = source_health(&db, None, 5).await.unwrap();
+        let health = source_health(&db, None, None, 5).await.unwrap();
         assert_eq!(
             (health.pending, health.held_observations, health.stuck),
             (0, 0, 0)

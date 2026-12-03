@@ -3063,11 +3063,12 @@ async fn incident_note(
     match crate::execution::main_incidents_store::source_health(
         db,
         Some(project_id),
+        delivery.map(|(event_key, _)| event_key),
         now_ms() / 1000,
     )
     .await
     {
-        Ok(health) if health.pending > 0 => note.push_str(&format!(
+        Ok(health) if health.backlogged() => note.push_str(&format!(
             "\n{health}. The existing cadence retries these sources.\n"
         )),
         Err(error) => note.push_str(&format!(
@@ -7550,6 +7551,15 @@ mod tests {
         db.execute_script("DROP TRIGGER reject_cadence_delivery;")
             .await
             .unwrap();
+        // Another lane's source, in flight as this report is composed, is not
+        // a backlog the report should name.
+        db.execute(
+            "INSERT INTO main_incident_sources(project_id,event_key,check_name,platform,created_at)
+             VALUES('p','attempt:other-lane','frontend-tests','linux',?1)",
+            cairn_db::turso::params![now_ms() / 1000],
+        )
+        .await
+        .unwrap();
         try_report_lane(
             &orch,
             &db,
@@ -7563,14 +7573,16 @@ mod tests {
         )
         .await
         .unwrap();
-        let count = db.query_all(
-            "SELECT COUNT(*) FROM messages WHERE channel_id='testing' AND sender_name='main cadence'",
-            (), |row| row.i64(0),
-        ).await.unwrap()[0];
+        let sent = db.query_all(
+            "SELECT content FROM messages WHERE channel_id='testing' AND sender_name='main cadence'",
+            (), |row| row.text(0),
+        ).await.unwrap();
         assert_eq!(
-            count, 1,
+            sent.len(),
+            1,
             "failed sends are retried rather than mistaken for prior delivery"
         );
+        assert!(!sent[0].contains("pending source events"), "{}", sent[0]);
         // A genuine Quiet decision is successful and attempts no second write.
         db.execute_script(
             "CREATE TRIGGER reject_duplicate_delivery BEFORE INSERT ON messages
