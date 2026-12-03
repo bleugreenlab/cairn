@@ -1,7 +1,7 @@
 //! Action resource reads: the `cairn://actions` collection and single actions.
 //!
-//! Action definitions are DB-backed (`action_configs`), so this mirrors the
-//! memories read surface rather than the file-backed recipes/agents. The
+//! Action definitions are DB-backed (`action_configs`), unlike the
+//! file-backed recipes/agents. The
 //! contextual collection lists user-defined workspace + current-project actions
 //! (built-in PR/issue actions are internal and excluded). Workspace actions use
 //! the `default` workspace id, matching what `change create` writes.

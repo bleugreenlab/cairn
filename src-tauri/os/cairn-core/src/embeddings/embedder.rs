@@ -55,7 +55,7 @@ const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
 pub enum Corpus {
     /// Per-turn vectors behind search's semantic lane.
     Turns,
-    /// Recall vectors (issues, skills, memories, artifacts, tenets, owner
+    /// Recall vectors (issues, skills, artifacts, tenets, owner
     /// centroids) and the event vectors folded into them.
     Resources,
 }

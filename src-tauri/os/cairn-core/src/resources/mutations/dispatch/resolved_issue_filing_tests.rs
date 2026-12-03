@@ -16,7 +16,7 @@ async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
         target: format!("cairn://p/prj/{number}/executions"),
         mode: ChangeMode::Append,
         payload: Some(
-            json!({"recipe": "memory-triage", "after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
+            json!({"recipe": "build", "after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
         ),
     };
     crate::resources::mutations::dispatch_resource_change(

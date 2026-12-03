@@ -9,8 +9,8 @@
 //!
 //! ## Not keyed on `blocked`
 //!
-//! A planner whose plan waits can still be stored `running` (a warm run, or the
-//! post-completion memory review), so a check on `jobs.status = 'blocked'`
+//! A planner whose plan waits can still be stored `running` (a warm run, or a
+//! follow-up turn), so a check on `jobs.status = 'blocked'`
 //! misses it. Confirmability is already decoupled from `blocked`
 //! (`cairn_workflow::checkpoints::validate_confirmable`, CAIRN-1576); this is
 //! the same rule.

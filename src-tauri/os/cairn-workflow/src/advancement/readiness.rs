@@ -187,7 +187,7 @@ pub(super) async fn dependency_failure_analysis_conn(
                 "SELECT COALESCE(t.end_reason, '') = 'user_stop'
                     OR COALESCE(r.exit_reason, '') = 'user_stop'
              FROM turns t LEFT JOIN runs r ON r.id = t.run_id
-             WHERE t.job_id = ?1 AND t.start_reason != 'memory_review'
+             WHERE t.job_id = ?1
              ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1",
                 (job_id.as_str(),),
             )
@@ -425,8 +425,7 @@ pub async fn is_job_dag_ready_conn(
 ///
 /// Settled iff, across every job of the issue's executions:
 /// - no job has a live latest turn (Running/Pending/Yielded, *including* a
-///   trailing memory-review turn and a self-suspended own-work wait — a yielded
-///   turn reads live), and
+///   self-suspended own-work wait — a yielded turn reads live), and
 /// - no job is Pending **and** DAG-ready — a claimable job is imminent work; this
 ///   is what covers the builder-end → review-start gap once the pr node fires its
 ///   open port and the review job becomes ready. A job held for want of supply is

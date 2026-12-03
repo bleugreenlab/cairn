@@ -333,11 +333,6 @@ pub(crate) async fn delete_owned_jobs(
         params![owner_id],
     )
     .await?;
-    conn.execute(
-        &format!("DELETE FROM memories WHERE job_id IN ({jobs})"),
-        params![owner_id],
-    )
-    .await?;
     for table in [
         "thread_compaction_entries",
         "thread_compactions",

@@ -544,8 +544,7 @@ impl RunHandle {
         self.last_activity = Instant::now();
         // The terminal-tool boundary interrupt is armed by an output-artifact
         // write to end *this* turn. Clear it when the turn ends so it cannot
-        // bleed into the next turn on the same warm process (e.g. the
-        // post-completion memory-review turn).
+        // bleed into the next turn on the same warm process.
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
@@ -570,8 +569,8 @@ impl RunHandle {
         // Clear the terminal-tool arm when the turn warms. The arm is scoped to
         // the turn that wrote the terminal artifact; carrying it through the
         // warm idle period would re-fire the interrupt (and suppress events) on
-        // the next turn the warm process serves — notably the memory-review turn,
-        // whose resume prompt is delivered before the next-turn reset would run.
+        // the next turn the warm process serves, whose resume prompt can be
+        // delivered before the next-turn reset would run.
         // Safe for EOF classification: a run that reached warm reads `was_warm`
         // at EOF, which dominates the terminal-tool flag in `classify_eof`.
         self.terminal_tool_called.store(false, Ordering::Release);

@@ -2619,29 +2619,6 @@ mod tests {
                                 .as_deref(),
                             Some("idle")
                         );
-                        db.execute_script(
-                            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-                             VALUES('review','s','r','j',3,'running','memory_review',4,4);"
-                        ).await.unwrap();
-                        crate::execution::advancement::recompute_job(&orch, "j").unwrap();
-                        assert_eq!(
-                            text(&db, "SELECT status FROM jobs WHERE id='j'")
-                                .await
-                                .as_deref(),
-                            Some("running"),
-                            "a genuinely live memory review remains work"
-                        );
-                        db.execute("UPDATE turns SET state='cancelled' WHERE id='review'", ())
-                            .await
-                            .unwrap();
-                        crate::execution::advancement::recompute_job(&orch, "j").unwrap();
-                        assert_eq!(
-                            text(&db, "SELECT status FROM jobs WHERE id='j'")
-                                .await
-                                .as_deref(),
-                            Some("idle"),
-                            "a cancelled memory review cannot revive the stopped work turn"
-                        );
                     }
                 } else {
                     crate::execution::advancement::recompute_job(&orch, "j").unwrap();

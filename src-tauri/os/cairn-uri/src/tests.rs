@@ -1067,7 +1067,6 @@ fn parses_first_class_thread_resources() {
             vec!["repl", "analysis"],
         ),
         ("cairn://p/cairn/design-review/wakes", vec!["wakes"]),
-        ("cairn://p/cairn/design-review/memories", vec!["memories"]),
         ("cairn://p/cairn/design-review/eras", vec!["eras"]),
         ("cairn://p/cairn/design-review/plan", vec!["plan"]),
     ] {
@@ -1851,26 +1850,6 @@ fn project_reference_resources_report_project_and_kind() {
     assert_eq!(member.project(), Some("cairn"));
     assert_eq!(member.issue_number(), None);
     assert_eq!(member.kind(), ResourceKind::ProjectReference);
-}
-
-#[test]
-fn parses_only_node_memory_resources() {
-    assert_eq!(parse_uri("cairn://memories"), None);
-    assert_eq!(parse_uri("cairn://memories/abc-123"), None);
-    assert_eq!(parse_uri("cairn://p/cairn/memories"), None);
-    assert_eq!(parse_uri("cairn://p/cairn/memories/abc-123"), None);
-
-    let resource = CairnResource::NodeMemory {
-        project: "cairn".to_string(),
-        number: 1498,
-        exec_seq: 1,
-        node_id: "builder".to_string(),
-        memory_seq: 2,
-    };
-    let uri = "cairn://p/cairn/1498/1/builder/memories/2";
-    assert_eq!(parse_uri(uri), Some(resource.clone()));
-    assert_eq!(resource.to_uri(), uri);
-    assert_eq!(resource.project(), Some("cairn"));
 }
 
 #[test]

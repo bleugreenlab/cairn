@@ -1395,6 +1395,43 @@ fn run_job_execution(db: &Arc<LocalDb>, run_id: &str) -> (Option<String>, Option
     .unwrap_or((None, None))
 }
 
+/// The hook settings file passed to the Claude CLI via `--settings`: it posts
+/// tool-use and prompt-submit events to the MCP callback server, which pulls
+/// channel messages and serves slash commands. A standalone file keeps the
+/// hooks scoped to Cairn runs only.
+fn hook_settings_file(mcp_callback_port: u16) -> cairn_models::interface::session::PlacedFile {
+    // The configured Cairn home, not a hardcoded `~/.cairn`: a dev instance keeps
+    // its hook settings in its own home rather than writing into the production
+    // one it is otherwise isolated from.
+    let cairn_dir = cairn_common::paths::cairn_home();
+
+    let hook_command = format!(
+        "curl -sf -X POST http://127.0.0.1:{}/api/hooks -H 'Content-Type: application/json' -d @- 2>/dev/null || true",
+        mcp_callback_port
+    );
+
+    let hook_entry = serde_json::json!([{
+        "hooks": [{
+            "type": "command",
+            "command": hook_command
+        }]
+    }]);
+
+    let settings = serde_json::json!({
+        "hooks": {
+            "PostToolUse": hook_entry,
+            "PostToolUseFailure": hook_entry,
+            "UserPromptSubmit": hook_entry,
+        }
+    });
+
+    cairn_models::interface::session::PlacedFile {
+        dir: cairn_dir.to_string_lossy().into_owned(),
+        name: "hook-settings.json".to_string(),
+        contents: serde_json::to_string_pretty(&settings).expect("a JSON value always serializes"),
+    }
+}
+
 /// Claude CLI agent backend.
 pub struct ClaudeBackend;
 
@@ -1608,10 +1645,7 @@ impl AgentBackend for ClaudeBackend {
             account_id: managed_account,
             provider: ProviderSpec::Claude(ClaudeSpec {
                 system_prompt,
-                // Hook settings for memory surfacing (passed via --settings).
-                hook_settings: Some(crate::memories::hooks::hook_settings_file(
-                    orch.mcp_callback_port,
-                )),
+                hook_settings: Some(hook_settings_file(orch.mcp_callback_port)),
                 mode: if bidirectional {
                     ClaudeMode::Interactive
                 } else {

@@ -847,7 +847,6 @@ mod tests {
                 "create",
                 json!({"interpreter": "python"}),
             ),
-            one("cairn:~/memories", "append", json!({"content": "x"})),
             one("cairn:~/wakes", "append", json!({})),
             one("cairn:~/questions?x=1", "append", json!({"questions": []})),
             one(

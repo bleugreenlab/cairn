@@ -77,7 +77,7 @@ pub(crate) enum RetireGrounds {
     CliReplaced,
     /// The fresh-pipe floor's release experiment. Also requires that the warm
     /// collector, reading its metadata now, does not protect the run (live
-    /// delegated children, a pending memory review, an unresolved database).
+    /// delegated children, an unresolved database).
     PipePressure,
 }
 

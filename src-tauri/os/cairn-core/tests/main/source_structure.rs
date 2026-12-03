@@ -7,7 +7,7 @@ fn core_source(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("failed to read core source {relative}: {error}"))
 }
 
-/// The whole Rust workspace, minus build output and the memory-triage archive.
+/// The whole Rust workspace, minus build output.
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -24,7 +24,7 @@ fn walk_source_files(root: &std::path::Path, found: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(name.as_ref(), "target" | "node_modules" | "memory-triage") {
+            if matches!(name.as_ref(), "target" | "node_modules") {
                 continue;
             }
             walk_source_files(&path, found);

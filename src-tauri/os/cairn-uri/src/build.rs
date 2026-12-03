@@ -1027,10 +1027,6 @@ pub fn build_label_uri(label_id: &str) -> String {
     format!("cairn://labels/{}", label_id)
 }
 
-fn build_node_memories_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
-    build_node_subresource_uri(project, number, exec_seq, node_id, "memories")
-}
-
 fn build_node_symbols_uri(
     project: &str,
     number: i32,
@@ -1051,20 +1047,6 @@ fn build_project_symbols_uri(project: &str, symbol: Option<&str>) -> String {
         Some(symbol) => format!("{base}/{symbol}"),
         None => base,
     }
-}
-
-pub fn build_node_memory_uri(
-    project: &str,
-    number: i32,
-    exec_seq: i32,
-    node_id: &str,
-    memory_seq: i32,
-) -> String {
-    format!(
-        "{}/{}",
-        build_node_memories_uri(project, number, exec_seq, node_id),
-        memory_seq
-    )
 }
 
 /// Build a node eras collection URI (`.../{node}/eras`). Public: the resource
@@ -1938,19 +1920,6 @@ impl CairnResource {
             Self::ProjectReference { project, name } => build_project_reference_uri(project, name),
             Self::Labels => build_labels_uri(),
             Self::Label { label_id } => build_label_uri(label_id),
-            Self::NodeMemories {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            } => build_node_memories_uri(project, *number, *exec_seq, node_id),
-            Self::NodeMemory {
-                project,
-                number,
-                exec_seq,
-                node_id,
-                memory_seq,
-            } => build_node_memory_uri(project, *number, *exec_seq, node_id, *memory_seq),
             Self::NodeEras {
                 project,
                 number,

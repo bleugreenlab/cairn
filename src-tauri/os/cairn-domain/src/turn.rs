@@ -262,11 +262,6 @@ pub enum TurnStartReason {
     ManagerWake,
     DependencyUnblock,
     WaitResolved,
-    /// The post-completion memory review/reflection turn. It runs after the
-    /// job's real work turn has already completed, so the job-status projection
-    /// excludes it when gathering facts (the work turn stays the latest fact),
-    /// and review completion keys off this turn actually ending.
-    MemoryReview,
 }
 
 impl std::fmt::Display for TurnStartReason {
@@ -280,7 +275,6 @@ impl std::fmt::Display for TurnStartReason {
             TurnStartReason::ManagerWake => write!(f, "manager_wake"),
             TurnStartReason::DependencyUnblock => write!(f, "dependency_unblock"),
             TurnStartReason::WaitResolved => write!(f, "wait_resolved"),
-            TurnStartReason::MemoryReview => write!(f, "memory_review"),
         }
     }
 }
@@ -298,7 +292,6 @@ impl std::str::FromStr for TurnStartReason {
             "manager_wake" => Ok(TurnStartReason::ManagerWake),
             "dependency_unblock" => Ok(TurnStartReason::DependencyUnblock),
             "wait_resolved" => Ok(TurnStartReason::WaitResolved),
-            "memory_review" => Ok(TurnStartReason::MemoryReview),
             _ => Err(format!("Unknown start reason: {}", s)),
         }
     }
@@ -368,7 +361,6 @@ mod tests {
             TurnStartReason::Retry,
             TurnStartReason::ManagerWake,
             TurnStartReason::DependencyUnblock,
-            TurnStartReason::MemoryReview,
         ] {
             let s = reason.to_string();
             let parsed: TurnStartReason = s.parse().unwrap();

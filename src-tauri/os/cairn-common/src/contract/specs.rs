@@ -488,37 +488,6 @@ pub(crate) const SKILL_REPLACE_SECTION: KeySpec = KeySpec::with_aliases(
     KeyType::Object,
     "{heading, content} — replace one SKILL.md section in place",
 );
-pub(crate) const MEMORY_NAME: KeySpec = KeySpec::new(
-    "name",
-    KeyType::Str,
-    "short display handle; not used for identity",
-);
-pub(crate) const MEMORY_SCOPE: KeySpec = KeySpec::new(
-    "scope",
-    KeyType::Str,
-    "project | role | workspace; backend resolves scope_value",
-);
-pub(crate) const MEMORY_STATUS: KeySpec = KeySpec::new(
-    "status",
-    KeyType::Str,
-    "draft | pending | claimed | promoted | discarded | deferred",
-);
-pub(crate) const MEMORY_ACTION: KeySpec = KeySpec::new(
-    "action",
-    KeyType::Str,
-    "promote | discard | defer — reasoned triage decision for claimed memories",
-);
-pub(crate) const MEMORY_REASON: KeySpec = KeySpec::new(
-    "reason",
-    KeyType::Str,
-    "why this triage decision is correct",
-);
-pub(crate) const MEMORY_NEW_SCOPE: KeySpec = KeySpec::with_aliases(
-    "newScope",
-    &["new_scope"],
-    KeyType::Object,
-    "optional for defer: {scope,value} (project key or role name); re-pools as pending",
-);
 pub(crate) const LABEL_NAME: KeySpec = KeySpec::new(
     "name",
     KeyType::Str,
@@ -1049,11 +1018,6 @@ pub(crate) const SETTINGS_EXPECTED_REVISION: KeySpec = KeySpec::new(
 );
 pub(crate) const SETTINGS_MERGE_TYPE: KeySpec =
     KeySpec::new("mergeType", KeyType::Str, "squash|merge|rebase");
-pub(crate) const SETTINGS_MEMORY_REVIEW_ENABLED: KeySpec = KeySpec::new(
-    "memoryReviewEnabled",
-    KeyType::Bool,
-    "enable memory review prompts and automatic triage",
-);
 pub(crate) const SETTINGS_GIT_IDENTITIES: KeySpec = KeySpec::new(
     "gitIdentities",
     KeyType::Object,
@@ -1126,16 +1090,6 @@ pub(crate) const SETTINGS_LOG_RETENTION_DAYS: KeySpec = KeySpec::new(
     KeyType::Int,
     "days of daily JSONL logs to retain",
 );
-pub(crate) const SETTINGS_MEMORY_TRIAGE_ENABLED: KeySpec = KeySpec::new(
-    "memoryTriageEnabled",
-    KeyType::Bool,
-    "whether memory-triage issues are created automatically",
-);
-pub(crate) const SETTINGS_MAX_OPEN_TRIAGE_ISSUES: KeySpec = KeySpec::new(
-    "maxOpenTriageIssuesPerScope",
-    KeyType::Int,
-    "cap on simultaneously open memory-triage issues for one exact scope",
-);
 pub(crate) const SETTINGS_MAX_CONCURRENT_EXECUTIONS: KeySpec = KeySpec::new(
     "maxConcurrentExecutions",
     KeyType::Int,
@@ -1145,11 +1099,6 @@ pub(crate) const SETTINGS_MAX_OPEN_CHILDREN_PER_THREAD: KeySpec = KeySpec::new(
     "maxOpenChildrenPerThread",
     KeyType::Int,
     "seats per thread in the runner queue (minimum 1), counted the same way as maxConcurrentExecutions",
-);
-pub(crate) const SETTINGS_PENDING_MEMORY_THRESHOLD: KeySpec = KeySpec::new(
-    "pendingMemoryThreshold",
-    KeyType::Int,
-    "pending memories in one scope that trigger a triage issue",
 );
 pub(crate) const SETTINGS_THREAD_COMPACT_THRESHOLD: KeySpec = KeySpec::new(
     "threadCompactThreshold",

@@ -1129,7 +1129,7 @@ impl ClaudeRuntime {
         // Set when we send the terminal-tool boundary interrupt to end a work
         // turn; consumed by the next `Result{is_error}` (the interrupt ack) so
         // that stray ack is not misread as a crash of the turn that has since
-        // resumed on this warm process (the memory-review turn). See CAIRN-1576.
+        // resumed on this warm process (a follow-up turn). See CAIRN-1576.
         let mut terminal_interrupt_ack_pending = false;
         let mut streaming_state: Option<StreamingState> = None;
         let mut last_thinking_tokens: Option<u32> = None;
@@ -2066,12 +2066,12 @@ impl ClaudeRuntime {
                     // below so the warm transition logic stays unchanged.
                     //
                     // The terminal-tool boundary interrupt is the same thing with
-                    // a tighter race: it warms the work turn and resumes the
-                    // memory-review turn before its own interrupt notice arrives,
+                    // a tighter race: it warms the work turn and a follow-up turn
+                    // can resume before its own interrupt notice arrives,
                     // so occupancy is no longer Idle by then. `terminal_interrupt_
                     // ack_pending` covers exactly that window, so the work turn's
                     // "[Request interrupted by user]" notice is suppressed instead
-                    // of being stored against the now-current review turn
+                    // of being stored against the now-current follow-up turn
                     // (CAIRN-1576).
                     if (host.was_interrupted(run_id) || terminal_interrupt_ack_pending)
                         && !matches!(&event, ClaudeEvent::Result { .. })
@@ -2228,9 +2228,9 @@ impl ClaudeRuntime {
                             );
                         }
                         // The interrupt produces a delayed Result{is_error} ack. The
-                        // work turn is warmed right here, and the memory-review turn
-                        // may resume before that ack arrives — flag it so the ack is
-                        // swallowed rather than crashing the review turn.
+                        // work turn is warmed right here, and a follow-up turn may
+                        // resume before that ack arrives — flag it so the ack is
+                        // swallowed rather than crashing the follow-up turn.
                         terminal_interrupt_ack_pending = true;
                         host.host.artifact_handoff();
                     }

@@ -174,7 +174,7 @@ mod artifact_format_tests {
 ///
 /// `task_name: None` resolves a node job; `Some` resolves a sub-agent task job.
 /// The one resolver every node-scoped READ surface shares -- todos, progress,
-/// artifacts, memories, messages, wakes, checks -- so a URI names the same job
+/// artifacts, messages, wakes, checks -- so a URI names the same job
 /// whichever collection hangs off it.
 ///
 /// A thread that has never run resolves to nothing here, reported as the

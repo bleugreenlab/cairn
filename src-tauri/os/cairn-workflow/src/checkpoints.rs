@@ -325,7 +325,7 @@ mod confirmable_tests {
     #[tokio::test]
     async fn running_job_with_unconfirmed_artifact_is_confirmable() {
         // The key CAIRN-1576 guarantee: an unconfirmed artifact is confirmable
-        // even while the producing agent is Running (e.g. mid memory review).
+        // even while the producing agent is Running (e.g. mid follow-up).
         let db = crate::storage::migrated_test_db("confirmable-running.db").await;
         seed_job(&db, "running").await;
         insert_artifact(&db, 0).await;

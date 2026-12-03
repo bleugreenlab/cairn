@@ -326,36 +326,6 @@ fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &Recompu
     for change in &changes {
         match change.to {
             JobStatus::Complete => {
-                match crate::memories::commands::confirm_drafts_for_completed_job_without_artifact_review(
-                    orch,
-                    &change.job_id,
-                ) {
-                    Ok(completion) if completion.confirmed_count > 0 => {
-                        log::info!(
-                            "Confirmed {} draft memor{} for completed no-artifact job {}",
-                            completion.confirmed_count,
-                            if completion.confirmed_count == 1 { "y" } else { "ies" },
-                            &change.job_id[..change.job_id.len().min(8)]
-                        );
-                        let triage_orch = orch.clone();
-                        let confirmed_scopes = completion.confirmed_scopes.clone();
-                        cairn_common::task::spawn(async move {
-                            if let Err(error) = crate::memories::triage::maybe_spawn_triage(
-                                triage_orch,
-                                confirmed_scopes,
-                            )
-                            .await
-                            {
-                                log::warn!("memory triage check after no-artifact confirmation failed: {error}");
-                            }
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(error) => log::warn!(
-                        "Failed to run no-artifact draft-memory safety net for completed job {}: {error}",
-                        &change.job_id[..change.job_id.len().min(8)]
-                    ),
-                }
                 crate::messages::system::emit_job_event(
                     orch,
                     &change.job_id,

@@ -20,7 +20,6 @@ pub use identity::GitIdentity;
 mod job;
 mod label;
 mod launch_deltas;
-mod memory;
 mod message;
 mod permissions;
 mod post;
@@ -170,11 +169,6 @@ pub use files::{detect_language, BranchInfo, FileContent};
 pub use message::{ChannelType, DeliveryUrgency, Message, MessageRecipient, Wake};
 
 // Embedding types
-
-// Memory types
-pub use memory::{
-    CreateMemory, Memory, MemoryScope, MemoryStatus, MemoryTriageDecision, UpdateMemory,
-};
 
 // Trigger event types
 pub use trigger_event::{JobEndedEvent, SkillCalledEvent, TriggerEvent};

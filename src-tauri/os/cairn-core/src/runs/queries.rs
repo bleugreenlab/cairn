@@ -192,11 +192,10 @@ fn answer_calls_cut_off_by_restart(
     }
 }
 
-/// The job's latest work turn, as a scalar subquery over a `jobs j` row. Memory
-/// review is excluded because it runs after the work turn ended and is not the
-/// work's own state; the order is the one the job-status projection reads.
+/// The job's latest turn, as a scalar subquery over a `jobs j` row, in the
+/// order the job-status projection reads.
 const HEAD_WORK_TURN: &str = "(SELECT latest.id FROM turns latest
-      WHERE latest.job_id = j.id AND latest.start_reason != 'memory_review'
+      WHERE latest.job_id = j.id
       ORDER BY latest.created_at DESC, latest.sequence DESC
       LIMIT 1)";
 

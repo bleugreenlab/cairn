@@ -2083,11 +2083,6 @@ async fn reconcile_stale_runs_db(
             // facts at boot. Like the orphan repair above, this is a
             // re-derivation and not an assertion: a job whose facts still say
             // Running is written Running.
-            //
-            // The ABSOLUTE latest turn is the one asked, memory review included,
-            // mirroring `TurnFacts::work_live`. Keying on the latest *work* turn
-            // instead would select a job whose trailing review is merely paused
-            // mid-resume, on the strength of an older turn's outcome.
             let mut rows = conn
                 .query(
                     "SELECT j.id
@@ -2165,7 +2160,7 @@ async fn reconcile_stale_runs_db(
             // live work and tell its parent it was over. A candidate must
             // therefore have stopped, and own nothing still waiting:
             //
-            // - its latest work turn (memory review excluded) is terminal —
+            // - its latest turn is terminal —
             //   complete, failed, interrupted or cancelled, never yielded,
             //   pending or running. A yielded turn is a wait in progress,
             //   including a wait on the task's own sub-tasks;
@@ -2202,7 +2197,6 @@ async fn reconcile_stale_runs_db(
                                (
                                    SELECT latest.state FROM turns latest
                                    WHERE latest.job_id = j.id
-                                     AND latest.start_reason != 'memory_review'
                                    ORDER BY latest.created_at DESC, latest.sequence DESC
                                    LIMIT 1
                                ) IN ('complete', 'failed', 'interrupted', 'cancelled')

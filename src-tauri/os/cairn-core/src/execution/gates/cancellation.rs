@@ -426,7 +426,7 @@ mod cancellation_api_tests {
             target: "cairn://p/prj/1/executions".into(),
             mode: ChangeMode::Append,
             payload: Some(
-                json!({"recipe":"memory-triage","after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
+                json!({"recipe":"build","after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
             ),
         };
         crate::resources::mutations::dispatch_resource_change(&env.orch, &caller, 0, &item, false)

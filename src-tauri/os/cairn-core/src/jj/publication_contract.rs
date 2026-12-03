@@ -5,14 +5,11 @@ const PUBLICATION_SITES: &[(&str, &str)] = &[
         "write",
         include_str!("../mcp/handlers/write/file_mutations.rs"),
     ),
-    ("memory triage", include_str!("../execution/actions.rs")),
 ];
 
 /// The verbs that commit on behalf of an agent, and therefore owe an origin
 /// push while a remote PR is open on the branch. Each carries every source
-/// file its ladder is spread across. The memory-triage ledger is excluded
-/// deliberately: it publishes onto a branch whose PR its own action opens
-/// afterwards.
+/// file its ladder is spread across.
 const AGENT_COMMIT_VERBS: &[(&str, &[&str])] = &[
     ("run", &[include_str!("../mcp/handlers/run/mod.rs")]),
     (

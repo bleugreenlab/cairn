@@ -2322,39 +2322,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_db_detaches_memories_before_deleting_jobs() {
-        let db = crate::storage::migrated_test_db("issue-delete-memory-detach.db").await;
-        db.execute_script(
-            "
-            INSERT OR IGNORE INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
-             VALUES ('project-1', 'default', 'Project', 'prj', '/tmp/prj', 1, 1);
-            INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
-             VALUES ('issue-1', 'project-1', 1, 'Issue', 1, 1);
-            INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
-             VALUES ('exec-1', 'recipe', 'issue-1', 'project-1', 'running', 1, 1);
-            INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, uri_segment, status, created_at, updated_at)
-             VALUES ('job-1', 'exec-1', 'issue-1', 'project-1', 'builder', 'builder', 'complete', 1, 1);
-            INSERT INTO memories(id, name, project_id, content, status, scope, scope_value, job_id, node_seq, created_at, updated_at)
-             VALUES ('draft-1', 'Draft', 'project-1', 'draft content', 'draft', 'project', 'project-1', 'job-1', 1, 1, 1);
-            ",
-        )
-        .await
-        .unwrap();
-
-        delete_db(&db, "issue-1").await.unwrap();
-
-        let count = db
-            .query_one(
-                "SELECT COUNT(*) FROM memories WHERE id = 'draft-1'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[tokio::test]
     async fn delete_db_removes_full_run_subtree() {
         // Regression: a worked-on issue has runs/sessions/turns plus a PR and a
         // trigger source. Those reference the subtree without ON DELETE CASCADE,

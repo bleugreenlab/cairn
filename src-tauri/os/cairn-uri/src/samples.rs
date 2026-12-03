@@ -250,14 +250,6 @@ resource_samples! {
         node_id: node(),
         segment: "perm-1".to_string(),
     } => Parser,
-    NodeMemories { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
-    NodeMemory {
-        project: project(),
-        number: 42,
-        exec_seq: 2,
-        node_id: node(),
-        memory_seq: 4,
-    } => Parser,
     NodeEras { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeEra {
         project: project(),

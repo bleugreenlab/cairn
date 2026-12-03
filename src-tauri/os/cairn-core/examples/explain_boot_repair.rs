@@ -22,7 +22,7 @@ const OLD_ORPHAN: &str = "SELECT j.id FROM jobs j JOIN turns t ON t.id = (
     AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))";
 
 const NEW_WARM: &str = "SELECT j.id FROM jobs j JOIN turns t ON t.id = (
-    SELECT latest.id FROM turns latest WHERE latest.job_id = j.id AND latest.start_reason != 'memory_review'
+    SELECT latest.id FROM turns latest WHERE latest.job_id = j.id
     ORDER BY latest.created_at DESC, latest.sequence DESC LIMIT 1)
   WHERE j.status = 'running' AND t.state IN ('complete', 'failed')";
 

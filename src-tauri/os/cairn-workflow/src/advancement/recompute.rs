@@ -86,7 +86,6 @@ async fn has_active_run_conn(
                    WHERE t.id = (
                      SELECT latest.id FROM turns latest
                      WHERE latest.job_id = ?1
-                       AND latest.start_reason != 'memory_review'
                        AND NOT {UNSERVED_LAUNCH}
                      ORDER BY latest.created_at DESC, latest.sequence DESC LIMIT 1
                    )
@@ -248,20 +247,15 @@ fn gate_for(
 }
 
 /// The turn truths a job's status derives from, read from the `turns` table in
-/// a single query so both answers come from one snapshot.
-///
-/// The two facts are scoped differently on purpose. The terminal OUTCOME
-/// (`turn_complete` / `turn_failed`) derives from the latest *work* turn: the
-/// post-completion memory-review turn (`start_reason = 'memory_review'`) is
-/// excluded so a failed review turn never fails the job, and a completed review
-/// turn never stands in for the work turn's outcome. LIVENESS derives from the
-/// absolute latest turn, review *included*, so the job reads Running while the
-/// review agent is active. Confirmation is decoupled from run state — it keys
-/// off the unconfirmed artifact, not the job status — so a live review no longer
-/// hides the confirm affordance. CAIRN-1576.
+/// a single query so every answer comes from one snapshot. Confirmation is
+/// decoupled from run state: it keys off the unconfirmed artifact, not the job
+/// status. CAIRN-1576.
 #[derive(Debug, Clone, Default)]
 pub struct TurnFacts {
     /// State of the latest work turn, or `None` when the job has run none.
+    /// Every liveness question is asked of this one state rather than of a
+    /// pre-reduced flag, so the questions below can never disagree about which
+    /// turn they are describing.
     pub work_state: Option<TurnState>,
     /// State of the latest work turn that reached an outcome (`Complete` or
     /// `Failed`), skipping later interrupted, cancelled, or yielded turns.
@@ -271,20 +265,11 @@ pub struct TurnFacts {
     /// cancelled turn; its recorded outcome is still the completion, and the
     /// settlement must say Complete rather than Cancelled.
     pub outcome_state: Option<TurnState>,
-    /// State of the absolute latest turn — memory review included — or `None`
-    /// when the job has run none. Every liveness question is asked of this one
-    /// state rather than of a pre-reduced flag, so the two questions below can
-    /// never disagree about which turn they are describing.
-    pub latest_state: Option<TurnState>,
     /// End reason of the latest work turn (the turn `work_state` describes).
     pub work_end_reason: Option<crate::models::TurnEndReason>,
-    /// End reason of the absolute latest turn (the turn `latest_state`
-    /// describes).
-    pub latest_end_reason: Option<crate::models::TurnEndReason>,
     /// When the latest work turn (the turn `work_state` describes) ended, or
     /// last moved if it never recorded an end. For a job blocked on a missing
-    /// output this is the moment the turn that owed it stopped; a later
-    /// memory-review turn does not move it.
+    /// output this is the moment the turn that owed it stopped.
     pub work_ended_at: Option<i64>,
 }
 
@@ -300,16 +285,16 @@ impl TurnFacts {
                 .is_some_and(crate::models::TurnEndReason::truncates_work)
     }
 
-    /// Whether the absolute latest turn is live (Running/Pending/Yielded). Host
+    /// Whether the latest work turn is live (Running/Pending/Yielded). Host
     /// waits (Yielded) read live, so a job waiting on one stays Running.
     pub fn live(&self) -> bool {
         matches!(
-            self.latest_state,
+            self.work_state,
             Some(TurnState::Running | TurnState::Pending | TurnState::Yielded)
         )
     }
 
-    /// Whether the absolute latest turn ended in an authoritative outcome — the
+    /// Whether the latest work turn ended in an authoritative outcome — the
     /// two states after which nothing is owed until something new starts.
     /// `Yielded` is live work, and `Interrupted`/`Cancelled` are user-initiated
     /// pauses that leave the job resumable, so neither settles it (deliberately
@@ -319,11 +304,11 @@ impl TurnFacts {
     /// task owing its `return` would never be asked for it.
     fn latest_turn_settled(&self) -> bool {
         matches!(
-            self.latest_state,
+            self.work_state,
             Some(TurnState::Complete | TurnState::Failed)
-        ) || (self.latest_state == Some(TurnState::Interrupted)
+        ) || (self.work_state == Some(TurnState::Interrupted)
             && self
-                .latest_end_reason
+                .work_end_reason
                 .as_ref()
                 .is_some_and(crate::models::TurnEndReason::truncates_work))
     }
@@ -341,11 +326,6 @@ impl TurnFacts {
     /// It therefore supplies liveness only where there is no outcome to mask:
     /// the real start/resume gap, where a run is admitted before its turn row
     /// exists, or resumes past an interrupted/cancelled turn.
-    ///
-    /// This asks the ABSOLUTE latest turn, not the latest work turn. The two
-    /// diverge exactly when a memory-review turn trails a completed work turn,
-    /// and reading the work turn there would call a review that is mid-resume
-    /// "settled" on the strength of an older turn's outcome.
     pub fn work_live(&self, active_run: bool) -> bool {
         self.live() || (active_run && !self.latest_turn_settled())
     }
@@ -360,33 +340,26 @@ const UNSERVED_LAUNCH: &str =
     "(state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')";
 
 /// One row of a job's turn facts: the latest work turn's state (0), end reason
-/// (4) and end time (6); the absolute latest turn's state (1) and end reason
-/// (5); the latest authoritative outcome (2); and whether a provider hold owns
-/// the job's current turn (3). Each turn is read once, by one index seek,
+/// (3) and end time (4); the latest authoritative outcome (1); and whether a
+/// provider hold owns the job's current turn (2). Each turn is read once, by one index seek,
 /// however many of its columns the facts use.
 fn turn_facts_sql() -> String {
     format!(
-        "SELECT w.state, l.state, o.state,
+        "SELECT w.state, o.state,
            EXISTS (
              SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
              WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
            ),
-           w.end_reason, l.end_reason, w.ended
+           w.end_reason, w.ended
          FROM (SELECT 1) AS anchor
          LEFT JOIN (
            SELECT state, end_reason, COALESCE(ended_at, updated_at) AS ended FROM turns
-           WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+           WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
            ORDER BY created_at DESC, sequence DESC LIMIT 1
          ) AS w ON 1 = 1
          LEFT JOIN (
-           SELECT state, end_reason FROM turns
-           WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
-           ORDER BY created_at DESC, sequence DESC LIMIT 1
-         ) AS l ON 1 = 1
-         LEFT JOIN (
            SELECT state FROM turns
-           WHERE job_id = ?1 AND start_reason != 'memory_review'
-             AND state IN ('complete', 'failed')
+           WHERE job_id = ?1 AND state IN ('complete', 'failed')
            ORDER BY created_at DESC, sequence DESC LIMIT 1
          ) AS o ON 1 = 1"
     )
@@ -403,33 +376,23 @@ pub async fn turn_facts(
     let state = |raw: Option<String>| raw.and_then(|s| s.parse::<TurnState>().ok());
     // A provider hold owns the job's head explicitly. Whatever turn rows came
     // after it, the held head is the live work.
-    let provider_held = row.i64(3)? != 0;
+    let provider_held = row.i64(2)? != 0;
     let work_state = if provider_held {
         Some(TurnState::Yielded)
     } else {
         state(row.opt_text(0)?)
     };
-    let latest_state = if provider_held {
-        Some(TurnState::Yielded)
+    let outcome_state = state(row.opt_text(1)?);
+    let work_end_reason = if provider_held {
+        None
     } else {
-        state(row.opt_text(1)?)
-    };
-    let outcome_state = state(row.opt_text(2)?);
-    let (work_end_reason, latest_end_reason) = if provider_held {
-        (None, None)
-    } else {
-        (
-            row.opt_text(4)?.and_then(|reason| reason.parse().ok()),
-            row.opt_text(5)?.and_then(|reason| reason.parse().ok()),
-        )
+        row.opt_text(3)?.and_then(|reason| reason.parse().ok())
     };
     Ok(TurnFacts {
         work_state,
         outcome_state,
-        latest_state,
         work_end_reason,
-        latest_end_reason,
-        work_ended_at: row.opt_i64(6)?,
+        work_ended_at: row.opt_i64(4)?,
     })
 }
 
@@ -1998,8 +1961,8 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         }
         None => None,
     };
-    // Work-turn filtering excludes memory review and refused launches. Neither
-    // makes a job turnless: this rule requires the absence of every turn row.
+    // Work-turn filtering excludes refused launches, which do not make a job
+    // turnless: this rule requires the absence of every turn row.
     let no_turn = {
         let mut rows = conn
             .query("SELECT 1 FROM turns WHERE job_id = ?1 LIMIT 1", (job_id,))
@@ -2775,9 +2738,7 @@ mod gate_tests {
         ] {
             let turn = TurnFacts {
                 work_state: Some(TurnState::Interrupted),
-                latest_state: Some(TurnState::Interrupted),
-                work_end_reason: Some(reason.clone()),
-                latest_end_reason: Some(reason),
+                work_end_reason: Some(reason),
                 ..Default::default()
             };
             assert!(turn.latest_turn_settled());
@@ -2786,9 +2747,7 @@ mod gate_tests {
         }
         let stopped = TurnFacts {
             work_state: Some(TurnState::Interrupted),
-            latest_state: Some(TurnState::Interrupted),
             work_end_reason: Some(crate::models::TurnEndReason::UserStop),
-            latest_end_reason: Some(crate::models::TurnEndReason::UserStop),
             ..Default::default()
         };
         assert!(!stopped.latest_turn_settled());
@@ -2799,7 +2758,6 @@ mod gate_tests {
     fn provider_yield_is_live_work_without_an_authoritative_outcome() {
         let turn = TurnFacts {
             work_state: Some(TurnState::Yielded),
-            latest_state: Some(TurnState::Yielded),
             ..Default::default()
         };
         assert!(!turn.latest_turn_settled());
@@ -3023,14 +2981,6 @@ mod turnless_settlement_tests {
             (5, vec!["live", "crashed"], None, true, true, None),
             (6, vec!["starting", "exited"], None, false, true, None),
             (
-                7,
-                vec!["crashed"],
-                Some(("memory_review", "complete")),
-                true,
-                true,
-                None,
-            ),
-            (
                 8,
                 vec!["crashed"],
                 Some(("initial", "interrupted")),
@@ -3109,33 +3059,26 @@ mod turnless_settlement_tests {
 mod turn_facts_tests {
     use super::*;
 
-    /// The seven-subquery form `turn_facts` replaced, kept to prove the
-    /// collapsed query answers identically.
-    fn seven_subquery_sql() -> String {
+    /// The one-subquery-per-column form `turn_facts` replaced, kept to prove
+    /// the collapsed query answers identically.
+    fn per_column_sql() -> String {
         format!(
             "SELECT
-               (SELECT state FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
                (SELECT state FROM turns
                 WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
                 ORDER BY created_at DESC, sequence DESC LIMIT 1),
                (SELECT state FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review'
-                  AND state IN ('complete', 'failed')
+                WHERE job_id = ?1 AND state IN ('complete', 'failed')
                 ORDER BY created_at DESC, sequence DESC LIMIT 1),
                EXISTS (
                  SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
                  WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
                ),
                (SELECT end_reason FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
-                ORDER BY created_at DESC, sequence DESC LIMIT 1),
-               (SELECT end_reason FROM turns
                 WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
                 ORDER BY created_at DESC, sequence DESC LIMIT 1),
                (SELECT COALESCE(ended_at, updated_at) FROM turns
-                WHERE job_id = ?1 AND start_reason != 'memory_review' AND NOT {UNSERVED_LAUNCH}
+                WHERE job_id = ?1 AND NOT {UNSERVED_LAUNCH}
                 ORDER BY created_at DESC, sequence DESC LIMIT 1)"
         )
     }
@@ -3143,9 +3086,7 @@ mod turn_facts_tests {
     type FactsRow = (
         Option<String>,
         Option<String>,
-        Option<String>,
         i64,
-        Option<String>,
         Option<String>,
         Option<i64>,
     );
@@ -3162,16 +3103,14 @@ mod turn_facts_tests {
         Ok(Some((
             row.opt_text(0)?,
             row.opt_text(1)?,
-            row.opt_text(2)?,
-            row.i64(3)?,
-            row.opt_text(4)?,
-            row.opt_text(5)?,
-            row.opt_i64(6)?,
+            row.i64(2)?,
+            row.opt_text(3)?,
+            row.opt_i64(4)?,
         )))
     }
 
     #[tokio::test]
-    async fn collapsed_turn_facts_query_matches_the_seven_subquery_form() {
+    async fn collapsed_turn_facts_query_matches_the_per_column_form() {
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(dir.path().join("facts.db"))
             .await
@@ -3211,37 +3150,6 @@ mod turn_facts_tests {
                     10,
                     Some("completed"),
                     Some(20),
-                    None,
-                )],
-            ),
-            (
-                "review-trails-work",
-                None,
-                vec![
-                    (
-                        "a",
-                        "complete",
-                        "initial",
-                        1,
-                        10,
-                        Some("completed"),
-                        Some(20),
-                        None,
-                    ),
-                    ("b", "running", "memory_review", 2, 30, None, None, None),
-                ],
-            ),
-            (
-                "review-only",
-                None,
-                vec![(
-                    "a",
-                    "complete",
-                    "memory_review",
-                    1,
-                    10,
-                    None,
-                    Some(11),
                     None,
                 )],
             ),
@@ -3339,7 +3247,7 @@ mod turn_facts_tests {
                         None,
                         Some("provider_limit"),
                     ),
-                    ("c", "running", "memory_review", 3, 30, None, None, None),
+                    ("c", "running", "resume", 3, 30, None, None, None),
                 ],
             ),
             (
@@ -3358,14 +3266,14 @@ mod turn_facts_tests {
             ),
         ];
         let collapsed = turn_facts_sql();
-        let seven = seven_subquery_sql();
+        let per_column = per_column_sql();
         for (job, current, turns) in cases {
             let collapsed = collapsed.clone();
-            let seven = seven.clone();
+            let per_column = per_column.clone();
             db.write(move |conn| {
                 let turns = turns.clone();
                 let collapsed = collapsed.clone();
-                let seven = seven.clone();
+                let per_column = per_column.clone();
                 Box::pin(async move {
                     conn.execute(
                         "INSERT INTO jobs(id,project_id,execution_id,status,created_at,updated_at)
@@ -3399,7 +3307,7 @@ mod turn_facts_tests {
                         )
                         .await?;
                     }
-                    let expected = facts_row(conn, &seven, job).await?;
+                    let expected = facts_row(conn, &per_column, job).await?;
                     assert!(expected.is_some(), "{job}: the old form always yields a row");
                     assert_eq!(facts_row(conn, &collapsed, job).await?, expected, "{job}");
                     Ok(())

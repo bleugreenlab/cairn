@@ -1700,7 +1700,6 @@ pub(super) async fn finalize_file_commit(
     affected_paths: &[String],
     _recorded_changes: &[RecordFileChange],
     first_change: &IndexedChange<'_>,
-    promoted_memory_uris: &[String],
     logical_resolution: &super::super::branch::BranchResolution,
     publication_base: &super::super::branch::PublicationBase,
     prepared: Option<&super::PreparedWrite>,
@@ -1788,41 +1787,13 @@ pub(super) async fn finalize_file_commit(
         }));
     };
 
-    if commit_msg == "^" && !promoted_memory_uris.is_empty() {
-        return Err(Box::new(IndexedFailure {
-            failure: ChangeFailure {
-                index: first_change.index,
-                target: first_change.item.target.clone(),
-                mode: mode_name(first_change.item.mode).to_string(),
-                kind: "file".to_string(),
-                error: "promote_memory cannot ride an amend; make a new canon commit".to_string(),
-            },
-            commit: Some(CommitReport {
-                status: "failed".to_string(),
-                sha: None,
-                pr_number: None,
-                message: Some(
-                    "promote_memory cannot ride an amend; make a new canon commit".to_string(),
-                ),
-            }),
-        }));
-    }
-
     let agent_prefix = get_agent_commit_prefix_async(orch, request)
         .await
         .unwrap_or_default();
     let final_commit_msg = if commit_msg == "^" {
         "^".to_string()
-    } else if promoted_memory_uris.is_empty() {
-        format!("{}{}", agent_prefix, commit_msg)
     } else {
-        let provenance = promoted_memory_uris.join("\n");
-        format!(
-            "{}{}\n\n{}",
-            agent_prefix,
-            commit_msg.trim_end(),
-            provenance
-        )
+        format!("{}{}", agent_prefix, commit_msg)
     };
 
     let author = resolve_git_author_for_run(orch, request).await;

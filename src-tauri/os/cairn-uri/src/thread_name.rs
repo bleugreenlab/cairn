@@ -22,7 +22,6 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "issues",
     "map",
     "messages",
-    "memories",
     "pages",
     "publish",
     "queue",

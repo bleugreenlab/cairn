@@ -17,7 +17,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
 use cairn_core::internal::services::{HttpResponse, RealGitClient};
 use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
-use cairn_core::memories::db as memory_db;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
@@ -1622,20 +1621,6 @@ fn github_with_open_pull_request() -> MockHttpClient {
         )
 }
 
-async fn insert_issue(db: &LocalDb, project_id: &str, number: i64, title: &str) -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    let project_id = project_id.to_string();
-    let title = title.to_string();
-    db.execute(
-        "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'active', 1, 1)",
-        params![id.as_str(), project_id.as_str(), number, title.as_str()],
-    )
-    .await
-    .unwrap();
-    id
-}
-
 /// A file body carrying a real conflict, as an agent mid-resolution would send
 /// it if it forgot to finish.
 const MARKER_BODY: &str =
@@ -1781,143 +1766,6 @@ async fn a_file_write_without_commit_msg_commits_under_a_message_from_its_target
         String::from_utf8_lossy(&description.stdout).trim(),
         "Update new.rs, lib.rs"
     );
-}
-
-#[tokio::test]
-async fn change_atomic_promote_amend_rolls_back_decision() {
-    let Some(repo) = ChangeTestRepo::try_new().await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    repo.write("canon.md", "old canon\n");
-    repo.seal_base("initial canon");
-    let project_id = common::create_project(&repo.orch.db.local, "mcp").await;
-    repo.orch
-        .db
-        .local
-        .execute_script(format!(
-            "\
-            INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)\
-             VALUES ('issue-atomic-promote', '{project_id}', 1, 'Promote memory', 'active', 1, 1);\
-            INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)\
-             VALUES ('exec-atomic-promote', 'recipe', 'issue-atomic-promote', '{project_id}', 'running', 1, 1);\
-            INSERT INTO jobs(id, execution_id, issue_id, project_id, recipe_node_id, node_name, uri_segment, status, created_at, updated_at)\
-             VALUES ('job-atomic-promote', 'exec-atomic-promote', 'issue-atomic-promote', '{project_id}', 'builder', 'builder', 'builder', 'running', 1, 1);\
-            INSERT INTO memories (id, name, project_id, content, status, scope, scope_value, job_id, node_seq, created_at, updated_at)\
-             VALUES ('atomic-promote-memory', 'atomic promote', '{project_id}', 'promote me', 'claimed', 'project', '{project_id}', 'job-atomic-promote', 1, 1, 1);"
-        ))
-        .await
-        .unwrap();
-
-    let report = repo
-        .change_report(json!({
-            "changes": [
-                {
-                    "target": "file:canon.md",
-                    "mode": "patch",
-                    "payload": { "old_string": "old canon", "new_string": "new canon" }
-                },
-                {
-                    "target": "cairn://p/mcp/1/1/builder/memories/1",
-                    "mode": "patch",
-                    "payload": { "action": "promote", "reason": "ready for canon" }
-                }
-            ],
-            "commit_msg": "^",
-            "atomic": true
-        }))
-        .await;
-
-    assert_eq!(failure_count(&report), 1, "{report:?}");
-    assert_eq!(report["transactional"], true);
-
-    let (status, triage_decision, reason, promoted_commit_sha) = repo
-        .orch
-        .db
-        .local
-        .query_one(
-            "SELECT status, triage_decision, reason, promoted_commit_sha FROM memories WHERE id = 'atomic-promote-memory'",
-            (),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    row.opt_text(1)?,
-                    row.opt_text(2)?,
-                    row.opt_text(3)?,
-                ))
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(status, "claimed");
-    assert!(triage_decision.is_none());
-    assert!(reason.is_none());
-    assert!(promoted_commit_sha.is_none());
-}
-
-#[tokio::test]
-async fn node_memory_append_uses_target_node_and_scope_owner() {
-    let orch = test_file_change_orchestrator().await;
-    orch.db
-        .local
-        .execute(
-            "INSERT OR IGNORE INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace)
-             VALUES ('workspace', 'default', 'Workspace', 'WS', '/tmp/workspace', 1, 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-    let project_id = common::create_project(&orch.db.local, "mcp").await;
-    let issue_id = insert_issue(&orch.db.local, &project_id, 1, "Memory target").await;
-    orch.db
-        .local
-        .execute_script(format!(
-            "\
-            INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)\
-             VALUES ('exec-memory-target', 'recipe', '{issue_id}', '{project_id}', 'running', 1, 1);\
-            INSERT INTO jobs(id, execution_id, issue_id, project_id, recipe_node_id, node_name, uri_segment, status, created_at, updated_at)\
-             VALUES ('job-builder', 'exec-memory-target', '{issue_id}', '{project_id}', 'builder', 'builder', 'builder', 'running', 1, 1);\
-            INSERT INTO jobs(id, execution_id, issue_id, project_id, recipe_node_id, node_name, uri_segment, status, created_at, updated_at)\
-             VALUES ('job-reviewer', 'exec-memory-target', '{issue_id}', '{project_id}', 'reviewer', 'reviewer', 'reviewer', 'running', 1, 1);"
-        ))
-        .await
-        .unwrap();
-
-    let request = make_request(
-        "/tmp/test-repo",
-        json!({
-            "changes": [{
-                "target": "cairn://p/mcp/1/1/reviewer/memories",
-                "mode": "append",
-                "payload": {
-                    "name": "workspace fact",
-                    "content": "Workspace-scoped memory should live with workspace canon",
-                    "scope": "workspace"
-                }
-            }]
-        }),
-    );
-
-    let report = parse_report(&handle_write(&orch, &request).await);
-    assert_successful_change(&report, 1);
-    let resolved = memory_db::resolve_node_memory_id(&orch.db.local, "mcp", 1, 1, "reviewer", 1)
-        .await
-        .unwrap();
-    let memory_id = resolved.expect("returned node URI resolves");
-    let (job_id, project_id, scope, scope_value) = orch
-        .db
-        .local
-        .query_one(
-            "SELECT job_id, project_id, scope, scope_value FROM memories WHERE id = ?1",
-            params![memory_id.as_str()],
-            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?)),
-        )
-        .await
-        .unwrap();
-    assert_eq!(job_id, "job-reviewer");
-    assert_eq!(project_id, "workspace");
-    assert_eq!(scope, "workspace");
-    assert_eq!(scope_value, "workspace");
 }
 
 #[tokio::test]

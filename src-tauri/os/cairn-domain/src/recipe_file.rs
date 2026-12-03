@@ -1906,10 +1906,6 @@ edges: []
                 "setup",
                 include_str!("../../../packs/core/recipes/setup.yaml"),
             ),
-            (
-                "memory-triage",
-                include_str!("../../../packs/core/recipes/memory-triage.yaml"),
-            ),
         ];
         for (name, yaml) in recipes {
             let parsed = RecipeFile::from_yaml(yaml)

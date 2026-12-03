@@ -294,8 +294,7 @@ const CANDIDATE_SQL: &str = "SELECT j.id, j.current_session_id, i.id, p.key, i.n
            WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving')
         )";
 
-/// The job's latest work turn. A memory review, a refused launch, and an
-/// automatic retry that was claimed and abandoned before it started are not
+/// The job's latest work turn. A refused launch and an automatic retry that was claimed and abandoned before it started are not
 /// work turns: the last of these is instead the evidence that a dispatch for
 /// its predecessor failed.
 const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
@@ -310,7 +309,6 @@ const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
             )
        FROM turns t
       WHERE t.job_id = ?1
-        AND t.start_reason != 'memory_review'
         AND COALESCE(t.end_reason, '') != 'launch_refused'
         AND NOT (t.start_reason = 'retry' AND t.started_at IS NULL
                  AND t.end_reason IS NULL AND t.state IN ('interrupted', 'cancelled'))

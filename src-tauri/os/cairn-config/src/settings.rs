@@ -438,24 +438,12 @@ pub struct SettingsFile {
     /// Age-based retention for shared JSONL logs.
     #[serde(default)]
     log_retention_days: Option<u64>,
-    /// Whether end-of-job memory review prompts are enabled.
-    #[serde(default)]
-    memory_review_enabled: Option<bool>,
-    /// Whether automatic memory-triage issue creation is enabled.
-    #[serde(default)]
-    memory_triage_enabled: Option<bool>,
-    /// Maximum open memory-triage issues for an exact scope.
-    #[serde(default)]
-    max_open_triage_issues_per_scope: Option<i32>,
     /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
     /// Seats per thread in this runner's ordered queue.
     #[serde(default)]
     max_open_children_per_thread: Option<i32>,
-    /// Number of exact-scope pending memories that triggers a memory-triage issue.
-    #[serde(default)]
-    pending_memory_threshold: Option<i32>,
     /// Fraction of the model's context window at which a warm thread session rebuilds.
     #[serde(default)]
     thread_compact_threshold: Option<f64>,
@@ -943,14 +931,6 @@ impl SettingsFile {
                 .unwrap_or(ThinkingDisplayMode::Full),
             transcript_text_size: self.transcript_text_size.unwrap_or_default(),
             transcript_density: self.transcript_density.unwrap_or_default(),
-            memory_review_enabled: self.memory_review_enabled.unwrap_or(true),
-            memory_triage_enabled: self
-                .memory_triage_enabled
-                .unwrap_or(self.memory_review_enabled.unwrap_or(true)),
-            max_open_triage_issues_per_scope: self
-                .max_open_triage_issues_per_scope
-                .unwrap_or(1)
-                .max(1),
             max_concurrent_executions: self
                 .max_concurrent_executions
                 .unwrap_or(DEFAULT_MAX_CONCURRENT_EXECUTIONS)
@@ -959,7 +939,6 @@ impl SettingsFile {
                 .max_open_children_per_thread
                 .unwrap_or(DEFAULT_MAX_OPEN_CHILDREN_PER_THREAD)
                 .max(1),
-            pending_memory_threshold: self.pending_memory_threshold.unwrap_or(5).max(1),
             thread_compact_threshold: clamp_compact_threshold(
                 self.thread_compact_threshold
                     .unwrap_or(DEFAULT_THREAD_COMPACT_THRESHOLD),
@@ -1022,14 +1001,8 @@ impl SettingsFile {
             transcript_density: Some(settings.transcript_density),
             log_level: Some(settings.log_level),
             log_retention_days: Some(settings.log_retention_days.max(1)),
-            memory_review_enabled: Some(settings.memory_review_enabled),
-            memory_triage_enabled: Some(settings.memory_triage_enabled),
-            max_open_triage_issues_per_scope: Some(
-                settings.max_open_triage_issues_per_scope.max(1),
-            ),
             max_concurrent_executions: Some(settings.max_concurrent_executions.max(1)),
             max_open_children_per_thread: Some(settings.max_open_children_per_thread.max(1)),
-            pending_memory_threshold: Some(settings.pending_memory_threshold.max(1)),
             thread_compact_threshold: Some(clamp_compact_threshold(
                 settings.thread_compact_threshold,
             )),
@@ -1620,14 +1593,10 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "transcriptDensity",
     "logLevel",
     "logRetentionDays",
-    "memoryReviewEnabled",
-    "memoryTriageEnabled",
-    "maxOpenTriageIssuesPerScope",
     "maxConcurrentExecutions",
     "maxOpenChildrenPerThread",
     // Retired: remove the obsolete open-PR bound from existing YAML on save.
     "maxOpenPrsPerThread",
-    "pendingMemoryThreshold",
     "threadCompactThreshold",
     "seedBudgetTokens",
     "seedEras",
@@ -2257,23 +2226,11 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.transcript_density {
         current.transcript_density = value;
     }
-    if let Some(value) = input.memory_review_enabled {
-        current.memory_review_enabled = value;
-    }
-    if let Some(value) = input.memory_triage_enabled {
-        current.memory_triage_enabled = value;
-    }
-    if let Some(value) = input.max_open_triage_issues_per_scope {
-        current.max_open_triage_issues_per_scope = value.max(1);
-    }
     if let Some(value) = input.max_concurrent_executions {
         current.max_concurrent_executions = value.max(1);
     }
     if let Some(value) = input.max_open_children_per_thread {
         current.max_open_children_per_thread = value.max(1);
-    }
-    if let Some(value) = input.pending_memory_threshold {
-        current.pending_memory_threshold = value.max(1);
     }
     if let Some(value) = input.thread_compact_threshold {
         current.thread_compact_threshold = clamp_compact_threshold(value);
@@ -2559,23 +2516,6 @@ mod tests {
         assert_eq!(load_settings(dir.path()).max_open_children_per_thread, 2);
         save_settings(dir.path(), &updated).unwrap();
         assert_eq!(load_settings(dir.path()).max_open_children_per_thread, 2);
-    }
-
-    #[test]
-    fn memory_triage_defaults_inherit_review_and_clamp_cap() {
-        let disabled: SettingsFile =
-            serde_yaml::from_str("memoryReviewEnabled: false\nmaxOpenTriageIssuesPerScope: 0\n")
-                .unwrap();
-        let settings = disabled.to_settings();
-        assert!(!settings.memory_triage_enabled);
-        assert_eq!(settings.max_open_triage_issues_per_scope, 1);
-
-        let overridden: SettingsFile = serde_yaml::from_str(
-            "memoryReviewEnabled: false\nmemoryTriageEnabled: true\nmaxOpenTriageIssuesPerScope: 3\n",
-        )
-        .unwrap();
-        let settings = overridden.to_settings();
-        assert!(settings.memory_triage_enabled);
     }
 
     #[test]

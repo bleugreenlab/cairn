@@ -1384,8 +1384,7 @@ pub struct FailureEvidence {
     pub reason: String,
 }
 
-/// Read the latest work attempt only. A failed memory review or an older failed
-/// attempt must not stand in for a successful retry. Synthetic rejection turns
+/// Read the latest work attempt only. An older failed attempt must not stand in for a successful retry. Synthetic rejection turns
 /// have no run id, so their detail lives on the job's latest run.
 pub async fn job_failure_reason_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -1397,7 +1396,7 @@ pub async fn job_failure_reason_conn(
                 r.status, r.exit_reason, j.status, j.return_abandoned_at
          FROM jobs j
          LEFT JOIN turns t ON t.id=(
-             SELECT id FROM turns WHERE job_id=j.id AND start_reason != 'memory_review'
+             SELECT id FROM turns WHERE job_id=j.id
              ORDER BY created_at DESC, sequence DESC LIMIT 1)
          LEFT JOIN runs r ON r.id=COALESCE(t.run_id, (
              SELECT id FROM runs WHERE job_id=j.id ORDER BY created_at DESC, rowid DESC LIMIT 1))

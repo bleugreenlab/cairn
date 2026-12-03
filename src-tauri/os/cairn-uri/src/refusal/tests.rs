@@ -143,12 +143,6 @@ fn a_garbled_address_names_its_fault() {
             segment: Some("abc".to_string())
         }
     );
-    assert_eq!(
-        malformed(classify_uri("cairn://p/cairn/42/2/builder/memories/x")),
-        MalformedUri::InvalidValue {
-            segment: Some("x".to_string())
-        }
-    );
     assert!(matches!(
         malformed(classify_uri("cairn://p")),
         MalformedUri::Incomplete { .. }

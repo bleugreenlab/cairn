@@ -218,7 +218,6 @@ async fn setup_clean_merge_seeded(
         source_branch: source.to_string(),
         title: "child PR".to_string(),
         is_workspace: false,
-        has_triage_batch: false,
     };
 
     let origin_path = origin.path().to_path_buf();
@@ -293,7 +292,6 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
         source_branch: "agent/PROJ-2-builder-0".to_string(),
         title: "child PR".to_string(),
         is_workspace: false,
-        has_triage_batch: false,
     };
 
     let request = landing_preparation_request(&orch, "job-src", &LandingSubject::from(&ctx));

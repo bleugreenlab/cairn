@@ -352,57 +352,6 @@ pub(crate) const PROJECT_SYMBOLS_CONTRACT: ResourceContract =
         mutations: NO_MUTATIONS,
     };
 
-pub(crate) const NODE_MEMORIES_CONTRACT: ResourceContract =
-    ResourceContract {
-        kind: ResourceKind::NodeMemories,
-        uri_template: "cairn://p/{project}/{number}/{exec}/{node}/memories",
-        name: "Node memories",
-        description: "Draft intake ledger entries captured by a node; append creates a draft",
-        read_projections: NO_PROJECTIONS,
-        related: NO_RELATED,
-        cross_actions: NO_CROSS_ACTIONS,
-        mutations: &[MutationSpec {
-            mode: ChangeMode::Append,
-            required: &[CONTENT],
-            optional: &[MEMORY_NAME, MEMORY_SCOPE],
-            label: "append node memory",
-            example: "write({changes:[{target:\"cairn:~/memories\",mode:\"append\",payload:{content:\"...\"}}]})",
-        }],
-    };
-
-pub(crate) const NODE_MEMORY_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::NodeMemory,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/memories/{memory_seq}",
-    name: "Node memory",
-    description: "A single node-captured draft/pending intake ledger entry",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[],
-            optional: &[CONTENT, MEMORY_STATUS],
-            label: "patch node memory",
-            example: r#"write({changes:[{target:"cairn:~/memories/1",mode:"patch",payload:{content:"...",status:"draft"}}]})"#,
-        },
-        MutationSpec {
-            mode: ChangeMode::Patch,
-            required: &[MEMORY_ACTION, MEMORY_REASON],
-            optional: &[MEMORY_NEW_SCOPE],
-            label: "triage node memory",
-            example: r#"write({changes:[{target:"cairn:~/memories/1",mode:"patch",payload:{action:"promote",reason:"..."}}]})"#,
-        },
-        MutationSpec {
-            mode: ChangeMode::Delete,
-            required: &[],
-            optional: &[],
-            label: "delete node memory",
-            example: r#"write({changes:[{target:"cairn:~/memories/1",mode:"delete"}]})"#,
-        },
-    ],
-};
-
 pub(crate) const NODE_ERAS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeEras,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/eras",

@@ -211,8 +211,7 @@ fn job_ships_a_pr(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
 /// turn-end callers (`finalize_run` and `transition_to_warm_state`) so the two
 /// stay mirrored.
 ///
-/// Topology, memory-review and resolved-issue gates exclude work that owes no
-/// review. A live or self-suspended turn yields inside the bounded settle loop
+/// Topology and resolved-issue gates exclude work that owes no review. A live or self-suspended turn yields inside the bounded settle loop
 /// instead of dropping the wave. A turn end refused by
 /// single-flight is not dropped: the running wave owes the job one successor,
 /// armed when it releases if the head has moved past the commit it checked.
@@ -268,7 +267,7 @@ pub(crate) fn arm_turn_end_successor_now(orch: &Orchestrator, job_id: &str) {
 /// refused it. A head that cannot be resolved arms one, because skipping it
 /// could drop the review gate on the head the agent actually ended on.
 ///
-/// Topology, memory-review and resolved-issue gates still apply inside the arm.
+/// Topology and resolved-issue gates still apply inside the arm.
 /// A live or self-suspended turn keeps its successor and yields in the bounded
 /// settle loop. A dormant PR owner has no future turn-end edge,
 /// so a wave it had in flight is replaced here; a dormant owner with NO wave in
@@ -366,13 +365,6 @@ pub(super) fn claim_review_wave(
         Err(error) => log::warn!(
             "turn-end checks for job {short}: PR topology unresolved ({error}); running the cadence anyway"
         ),
-    }
-    if latest_turn_is_memory_review(orch, job_id) {
-        terminal("skipped", "latest turn is a memory-review turn");
-        log::debug!(
-            "turn-end checks for job {short}: skipped, latest turn is a memory-review turn (not a work turn)"
-        );
-        return None;
     }
     // A live or self-suspended head turn yields inside the bounded settle loop,
     // not here. Skipping it would discard a stale wave's owed successor and
@@ -543,13 +535,7 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             return;
         }
     };
-    // 2. The whole issue must be quiescent (no imminent agent/action work). This
-    //    liveness check *includes* a trailing memory-review turn, so a review is
-    //    never fired mid-reflection; once the reflection turn terminalizes the
-    //    issue settles and the review fires normally (there is deliberately no
-    //    separate "latest turn is memory_review" gate: a builder's latest turn is
-    //    permanently its memory-review turn, so gating on it would block the
-    //    review forever — CAIRN-2483).
+    // 2. The whole issue must be quiescent (no imminent agent/action work).
     match crate::execution::advancement::issue_settled(&db, issue_id).await {
         Ok(true) => {}
         Ok(false) => return,
@@ -1084,12 +1070,6 @@ pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = "WITH live_job AS (
                             ORDER BY t.sequence DESC
                             LIMIT 1
                          ) = 'complete'
-                         AND COALESCE((
-                           SELECT t.start_reason FROM turns t
-                            WHERE t.job_id = latest.job_id
-                            ORDER BY t.created_at DESC, t.sequence DESC
-                            LIMIT 1
-                         ), '') != 'memory_review'
                          AND (
                            EXISTS (
                              SELECT 1 FROM artifacts a
@@ -1538,22 +1518,6 @@ fn wake_review_recipients(orch: &Orchestrator, recipients: &[String]) {
             );
         }
     }
-}
-
-/// Whether the job's most recent turn was a memory-review turn. The work-turn
-/// idle gate for the review push: a trailing `memory_review` turn end is not a
-/// work turn and must not create a review push (CAIRN-1882).
-fn latest_turn_is_memory_review(orch: &Orchestrator, job_id: &str) -> bool {
-    blocking_text_lookup(
-        orch,
-        job_id,
-        "SELECT CASE WHEN start_reason = 'memory_review' THEN '1' ELSE '0' END
-         FROM turns WHERE job_id = ?1
-         ORDER BY created_at DESC, sequence DESC LIMIT 1",
-        TextColumn::Optional,
-    )
-    .as_deref()
-        == Some("1")
 }
 
 /// The reviewable content_ref + change fingerprint at a work-turn idle, or `None`

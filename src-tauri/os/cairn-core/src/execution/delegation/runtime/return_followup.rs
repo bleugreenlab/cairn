@@ -82,8 +82,7 @@ fn reprompt_text(artifact_name: &str) -> String {
     )
 }
 
-/// A job's latest work turn, the memory review excluded, as the job-status
-/// derivation orders it.
+/// A job's latest turn, as the job-status derivation orders it.
 struct WorkTurn {
     id: String,
     state: String,
@@ -107,7 +106,7 @@ async fn latest_work_turn(
                       OR COALESCE(r.exit_reason, '') = 'user_stop',
                     t.created_at, t.sequence, t.end_reason
              FROM turns t LEFT JOIN runs r ON r.id = t.run_id
-             WHERE t.job_id = ?1 AND t.start_reason != 'memory_review'
+             WHERE t.job_id = ?1
              ORDER BY t.created_at DESC, t.sequence DESC
              LIMIT 1",
             params![job_id],

@@ -96,7 +96,7 @@ On every callback, cairn-cmd sends the secret as a bearer token in the `Authoriz
 
 ## Tool Resolution
 
-Native provider tools are fully off. Cairn exposes exactly three working verbs — `mcp__cairn__read`, `mcp__cairn__write`, `mcp__cairn__run` — plus the corpus tools (`create_pr`, `return`, read-only issue/plan access; memories are managed via `write` on node-scoped memory URIs). All operations route through the callback loop, which gives the host control over file I/O, git commits, and process management.
+Native provider tools are fully off. Cairn exposes exactly three working verbs — `mcp__cairn__read`, `mcp__cairn__write`, `mcp__cairn__run` — plus the corpus tools (`create_pr`, `return`, read-only issue/plan access). All operations route through the callback loop, which gives the host control over file I/O, git commits, and process management.
 
 `resolve_tools()` is a small alias map:
 

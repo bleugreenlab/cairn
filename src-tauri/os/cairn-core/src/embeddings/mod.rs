@@ -4,7 +4,7 @@
 //! one door every consumer shares ([`embedder`]): Cairn's cloud gateway
 //! (Cohere Embed v4) today. Assistant event text is embedded at store time by
 //! an async worker, used to assign a vibe color (persisted in `event_vibes`),
-//! then discarded. Corpus resources (issues, skills, memories, artifacts)
+//! then discarded. Corpus resources (issues, skills, artifacts)
 //! persist their vectors in `resource_embeddings` for in-engine recall.
 //! Colouring needs axes learned in the active model's space: Cohere v4's ship
 //! bundled, and any other model's are learned from history by

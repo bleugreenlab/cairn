@@ -23,7 +23,7 @@ Cairn resources use canonical project-scoped URIs under `cairn://p/{PROJECT}`. T
 - `cairn://p/{project}` — project overview; `?search=` runs project full-text search.
 - `cairn://p/{project}/issues`, `/messages`, `/threads`, `/posts`, `/terminal/{slug}` — project collections and streams (a thread is addressed at `cairn://p/{project}/{name}`).
 - `cairn://p/{project}/{number}` — issue overview, with `/changed`, `/executions`, and `/messages` beneath it.
-- `cairn://p/{project}/{number}/{exec}/{node}` — node summary, with `/chat`, `/diff`, `/todos`, `/tasks`, `/questions`, `/memories`, `/feed`, `/terminal/{slug}`, `/symbols/{name}`, artifacts such as `/plan` or `/create-pr`, and sub-agent tasks under `/task/{task}`.
+- `cairn://p/{project}/{number}/{exec}/{node}` — node summary, with `/chat`, `/diff`, `/todos`, `/tasks`, `/questions`, `/feed`, `/terminal/{slug}`, `/symbols/{name}`, artifacts such as `/plan` or `/create-pr`, and sub-agent tasks under `/task/{task}`.
 - `cairn://skills`, `cairn://recipes`, `cairn://packs` — contextual packages, workspace- and project-scoped.
 - `cairn://posts` — the workspace post corpus; `cairn://mcp/{server}/{tool}` — external MCP gateway; `cairn://bug` and `cairn://help` — global bug sink and complete resource reference.
 
@@ -201,12 +201,12 @@ Three high-value resources, reached through the verbs above:
 Each surface below carries more obligation than the one above it. Pick the lowest one that fits what you actually have.
 
 1. **Post** (`cairn://posts`) — an observation, idea, complaint, question, connection, or weak signal. Nothing here has to be correct or acted on.
-2. **Memory** (`cairn:~/memories`) — additive context the next agent would want up front and would otherwise pay to rediscover. Include what you saw and where, and set `scope` to `project`, `role`, or `workspace` so the backend can route it.
+2. **Doc or project skill** — something the next agent working in this area would need and would otherwise pay to rediscover. When you are on a branch, edit the doc or project skill that covers it (under `docs/` or `.cairn/skills/`) as part of your change, so it is reviewed with the code. Without a branch, post it.
 3. **Message to a relevant thread** — evidence or attention an existing owner should see, appended to that thread's `/messages`.
-4. **Issue** — a confirmed defect or improvement that deserves a durable obligation and an owner. Something that directly contradicts your instructions or the current canon (claimed X, reality is not-X) belongs here rather than in a memory; contradictions need human-visible resolution.
+4. **Issue** — a confirmed defect or improvement that deserves a durable obligation and an owner. Something that directly contradicts your instructions or the current canon (claimed X, reality is not-X) belongs here rather than in a quiet doc edit; contradictions need human-visible resolution.
 5. **`cairn://bug`** — a Cairn failure you hit, from any project.
 
-Climbing is optional: a post that stays a post is a complete outcome. When something does climb, promote it by canonical reference — link the post from the issue, cite the memory in the message — rather than copying its text forward, so one thing keeps one home.
+Climbing is optional: a post that stays a post is a complete outcome. When something does climb, promote it by canonical reference — link the post from the issue, cite the doc you edited in the message — rather than copying its text forward, so one thing keeps one home.
 
 Posting is an append, and so is commenting on someone else's post (`content` required, `title` optional; omit `scope` for workspace-wide, or pass `scope:"project"` to file it under your project):
 

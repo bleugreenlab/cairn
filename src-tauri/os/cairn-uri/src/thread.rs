@@ -268,8 +268,6 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["permissions", segment] => at_thread!(NodePermission, segment: (*segment).to_string()),
         ["messages"] => at_thread!(NodeMessages),
         ["progress"] => at_thread!(NodeProgress),
-        ["memories"] => at_thread!(NodeMemories),
-        ["memories", seq] => at_thread!(NodeMemory, memory_seq: parse_seq("memory sequence", seq)?),
         ["eras"] => at_thread!(NodeEras),
         ["eras", seq] => at_thread!(NodeEra, era_seq: parse_seq("era sequence", seq)?),
         ["pages"] => at_thread!(NodePages),

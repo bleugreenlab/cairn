@@ -305,8 +305,7 @@ enum ResumeMode {
     Repair,
 }
 
-/// When a task's work ended: its latest work turn's end, the memory review
-/// excluded. `None` when the task never ran a turn.
+/// When a task's work ended: its latest turn's end. `None` when the task never ran a turn.
 async fn task_finished_at(db: &LocalDb, job_id: &str) -> Result<Option<i64>, String> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -315,7 +314,7 @@ async fn task_finished_at(db: &LocalDb, job_id: &str) -> Result<Option<i64>, Str
             let mut rows = conn
                 .query(
                     "SELECT ended_at FROM turns
-                     WHERE job_id = ?1 AND start_reason != 'memory_review'
+                     WHERE job_id = ?1
                      ORDER BY created_at DESC, sequence DESC LIMIT 1",
                     (job_id.as_str(),),
                 )

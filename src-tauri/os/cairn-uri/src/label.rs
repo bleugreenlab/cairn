@@ -735,23 +735,6 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "progress"),
-            Self::NodeMemories {
-                project,
-                number,
-                exec_seq,
-                node_id,
-            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "memories"),
-            Self::NodeMemory {
-                project,
-                number,
-                exec_seq,
-                node_id,
-                memory_seq,
-            } => self.job(
-                ctx,
-                Job::node(project, *number, *exec_seq, node_id),
-                Some(format!("memory {memory_seq}")),
-            ),
             Self::NodeEras {
                 project,
                 number,

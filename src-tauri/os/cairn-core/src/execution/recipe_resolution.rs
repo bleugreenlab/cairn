@@ -836,7 +836,7 @@ mod tests {
         let resolved = settle(
             None,
             candidates(),
-            Some((pick("memory-triage"), true)),
+            Some((pick("setup"), true)),
             Some("build".into()),
             loads,
         )
@@ -884,8 +884,8 @@ mod tests {
     }
 
     /// The doors themselves, over the gate-sweep world: a project `prj` whose
-    /// workspace has the `memory-triage` recipe on disk (one agent step,
-    /// Integrator), written to by a live coordinator's run.
+    /// workspace has the `build` recipe on disk (one agent step, Builder),
+    /// written to by a live coordinator's run.
     mod doors {
         use crate::execution::gates::sweep::tests::{count, Env};
         use crate::mcp::types::McpCallbackRequest;
@@ -957,7 +957,7 @@ mod tests {
                     &env,
                     "cairn://p/prj/4/executions",
                     "append",
-                    json!({ "recipe": "memory-triage" }),
+                    json!({ "recipe": "build" }),
                 )
                 .await,
             );
@@ -986,7 +986,7 @@ mod tests {
                 &env.orch,
                 "prj",
                 4,
-                Some("memory-triage"),
+                Some("build"),
                 Default::default(),
                 None,
             )
@@ -1001,25 +1001,22 @@ mod tests {
                 1,
             );
             let fix = reply.lines().last().unwrap();
-            assert!(reply.contains("\nIntegrator chose: "), "{reply}");
+            assert!(reply.contains("\nBuilder chose: "), "{reply}");
             assert!(
                 fix.starts_with(
                     "move a launched or pinned step: patch cairn://p/prj/4/executions/1 \
-                     {agent:\"integrator\",snapshot:{selection:"
+                     {agent:\"build\",snapshot:{selection:"
                 ),
                 "{fix}"
             );
             assert!(!fix.contains("snapshot:{models"), "{fix}");
-            assert!(
-                fix.contains(" · re-run: append {recipe:\"memory-triage\""),
-                "{fix}"
-            );
+            assert!(fix.contains(" · re-run: append {recipe:\"build\""), "{fix}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn execution_true_with_a_default_starts_and_says_the_default_chose() {
             let env = env("resolution-true.db").await;
-            default_recipe(&env, Some("memory-triage"));
+            default_recipe(&env, Some("build"));
             summary(
                 &write(
                     &env,
@@ -1036,7 +1033,7 @@ mod tests {
                        FROM recipe_resolutions"
                 )
                 .await,
-                "workspace_default memory-triage defaultRecipe setting agent"
+                "workspace_default build defaultRecipe setting agent"
             );
             // The preview is stored, one entry per agent step.
             let preview: Value =
@@ -1066,7 +1063,7 @@ mod tests {
                     &env,
                     "cairn://p/prj/issues",
                     "append",
-                    json!({ "title": "Child", "execution": { "recipe": "Memory-Triage" } }),
+                    json!({ "title": "Child", "execution": { "recipe": "Build" } }),
                 )
                 .await,
             );
@@ -1120,7 +1117,7 @@ mod tests {
                 0
             );
 
-            default_recipe(&env, Some("memory-triage"));
+            default_recipe(&env, Some("build"));
             summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
 
             // A re-run is linked to the execution it superseded.
@@ -1130,7 +1127,7 @@ mod tests {
                     &env,
                     "cairn://p/prj/1/executions",
                     "append",
-                    json!({ "recipe": "memory-triage", "overrides": { "agents": { "integrator": { "models": ["lg"] } } } }),
+                    json!({ "recipe": "build", "overrides": { "agents": { "build": { "models": ["lg"] } } } }),
                 )
                 .await,
             );
@@ -1141,7 +1138,7 @@ mod tests {
                       WHERE supersedes_execution_id IS NOT NULL"
                 )
                 .await,
-                format!("{first} {{\"agents\":{{\"integrator\":{{\"models\":[\"lg\"]}}}}}}")
+                format!("{first} {{\"agents\":{{\"build\":{{\"models\":[\"lg\"]}}}}}}")
             );
         }
 
@@ -1153,7 +1150,7 @@ mod tests {
                     &env,
                     "cairn://p/prj/3/executions",
                     "append",
-                    json!({ "recipe": "memory-triage" }),
+                    json!({ "recipe": "build" }),
                 )
                 .await,
             );
@@ -1162,8 +1159,8 @@ mod tests {
                     &env,
                     "cairn://p/prj/3/executions/1",
                     "patch",
-                    // The Integrator's own allotment is [lg].
-                    json!({ "agent": "integrator", "snapshot": { "models": ["sm"] } }),
+                    // The Builder's own allotment is [sm, md, lg].
+                    json!({ "agent": "build", "snapshot": { "models": ["sm"] } }),
                 )
                 .await,
             );
@@ -1173,7 +1170,7 @@ mod tests {
                     "SELECT changed || ' ' || before || ' ' || after FROM execution_agent_edits"
                 )
                 .await,
-                "[\"models\"] {\"models\":[\"lg\"],\"selection\":null} \
+                "[\"models\"] {\"models\":[\"sm\",\"md\",\"lg\"],\"selection\":null} \
                  {\"models\":[\"sm\"],\"selection\":null}"
             );
         }

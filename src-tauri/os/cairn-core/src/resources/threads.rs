@@ -422,12 +422,6 @@ mod tests {
             .await
             .unwrap();
         db.execute(
-            "INSERT INTO memories (id, name, project_id, content, scope, scope_value, job_id, node_seq, created_at, updated_at) VALUES ('m-thread', 'Thread fact', 'p-threads', 'Remember this detail', 'project', 'p-threads', ?1, 1, 6, 6)",
-            (job_id.as_str(),),
-        )
-        .await
-        .unwrap();
-        db.execute(
             "INSERT INTO jobs (id, parent_job_id, project_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('j-task', ?1, 'p-threads', 'complete', 'research', 'research', 7, 8)",
             (job_id.as_str(),),
         )
@@ -463,15 +457,6 @@ mod tests {
             .unwrap()
             .as_deref(),
             Some("j-task")
-        );
-
-        assert_eq!(
-            crate::memories::db::resolve_node_memory_id(&db, "thr", 0, 0, "design-review", 1)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("m-thread"),
-            "a thread's memories are individually addressable"
         );
     }
 

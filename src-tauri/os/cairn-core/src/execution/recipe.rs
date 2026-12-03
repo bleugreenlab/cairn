@@ -1726,8 +1726,8 @@ async fn insert_execution(db: Arc<LocalDb>, execution: NewExecution) -> Result<(
 /// The recipe id a filing names, as its launch will resolve it.
 ///
 /// The id of the file [`crate::config::recipes::get_recipe`] loads for it in
-/// this project, which is what the launch snapshots: `Memory-Triage` comes
-/// back as the file's own `memory-triage`. A path, a file name, or anything
+/// this project, which is what the launch snapshots: `PlanBuild` comes
+/// back as the file's own `planbuild`. A path, a file name, or anything
 /// else that is not a recipe id is refused here, naming the canonical id when
 /// one resolves. A plain id no file answers to comes back as named, and the
 /// launch then refuses it as not found. The launch is handed this id, so a

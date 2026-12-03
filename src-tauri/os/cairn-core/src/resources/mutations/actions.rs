@@ -1,7 +1,7 @@
 //! Action resource mutations (create / patch / delete via `write`).
 //!
-//! DB-backed via `action_configs::queries`, so this mirrors the memories
-//! mutations rather than the file-backed recipes/agents. Workspace actions use
+//! DB-backed via `action_configs::queries`, unlike the file-backed
+//! recipes/agents. Workspace actions use
 //! the `default` workspace id (matching the actions read collection); project
 //! actions resolve their project id from the URI. Built-in actions are
 //! read-only — the underlying queries reject patch/delete on them.

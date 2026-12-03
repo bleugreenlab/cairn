@@ -26,7 +26,7 @@ use crate::orchestrator::base_advance::preparation::{
 use crate::orchestrator::Orchestrator;
 use crate::resources::mutations::{
     blocking_append_kind, dispatch_resource_change_under_store, project_write_crossing_path,
-    run_blocking_group, validate_blocking_group, PromotedMemoryRef,
+    run_blocking_group, validate_blocking_group,
 };
 use crate::storage::RowExt;
 use cairn_common::authorization::AuthorityRequest;
@@ -276,19 +276,6 @@ fn append_check_summary(text: String, summary: &Option<String>) -> String {
     match summary {
         Some(s) => format!("{text}\n\n{s}"),
         None => text,
-    }
-}
-
-async fn rollback_promoted_memory_decisions(
-    orch: &Orchestrator,
-    promoted_memories: &[(usize, String, String, PromotedMemoryRef)],
-) {
-    let ids: Vec<String> = promoted_memories
-        .iter()
-        .map(|(_, _, _, promoted)| promoted.memory_id.clone())
-        .collect();
-    if let Err(error) = crate::memories::db::clear_triage_decisions(&orch.db.local, &ids).await {
-        log::warn!("Failed to roll back rejected memory promote decisions: {error}");
     }
 }
 
@@ -1858,7 +1845,6 @@ async fn handle_write_attempt(
     let mut recorded_changes = Vec::new();
     let mut logical_mutations = Vec::new();
     let mut first_file_change: Option<IndexedChange<'_>> = None;
-    let mut promoted_memories: Vec<(usize, String, String, PromotedMemoryRef)> = Vec::new();
     // create-pr artifacts stored under this batch's store guard; their pull
     // requests are synced in completion, after the guard is released.
     let mut deferred_pr_syncs: Vec<(
@@ -2064,9 +2050,7 @@ async fn handle_write_attempt(
             if let Some(progress) = resource_progress.as_mut() {
                 if progress.stop_requested() {
                     return seal_stopped_before_commit(
-                        orch,
                         progress,
-                        &promoted_memories,
                         &deferred_pr_syncs,
                         &mut applied,
                         &failures,
@@ -2079,15 +2063,12 @@ async fn handle_write_attempt(
                 // still an effect: its delivery's stop and abandonment hold here
                 // exactly as a claimed write's do.
                 return stop_unclaimed(
-                    orch,
                     &payload,
-                    &promoted_memories,
                     &deferred_pr_syncs,
                     &mut applied,
                     &failures,
                     atomic,
-                )
-                .await;
+                );
             }
             // A batch with file targets holds its store guard through here; a
             // resource item on that store runs under it.
@@ -2108,14 +2089,6 @@ async fn handle_write_attempt(
             }
             match dispatched {
                 Ok(change) => {
-                    if let Some(promoted) = change.promoted_memory.clone() {
-                        promoted_memories.push((
-                            change.index,
-                            change.target.clone(),
-                            change.mode.clone(),
-                            promoted,
-                        ));
-                    }
                     if let Some(deferral) = change.deferred_pr_sync.clone() {
                         deferred_pr_syncs.push((
                             change.index,
@@ -2221,11 +2194,6 @@ async fn handle_write_attempt(
             }
         }
     }
-
-    let promoted_memory_uris: Vec<String> = promoted_memories
-        .iter()
-        .map(|(_, _, _, promoted)| promoted.memory_uri.clone())
-        .collect();
 
     let first_file_change_index = first_file_change.as_ref().map(|change| change.index);
     let had_file_change = first_file_change.is_some();
@@ -2352,9 +2320,7 @@ async fn handle_write_attempt(
         if let Some(progress) = resource_progress.as_mut() {
             if progress.stop_requested() || !crate::dispatch::begin_delivery_effect() {
                 return seal_stopped_before_commit(
-                    orch,
                     progress,
-                    &promoted_memories,
                     &deferred_pr_syncs,
                     &mut applied,
                     &failures,
@@ -2366,15 +2332,12 @@ async fn handle_write_attempt(
             // Unclaimed: no row is recorded, so a file-only write stays freely
             // retryable, exactly as one that published nothing always was.
             return stop_unclaimed(
-                orch,
                 &payload,
-                &promoted_memories,
                 &deferred_pr_syncs,
                 &mut applied,
                 &failures,
                 atomic,
-            )
-            .await;
+            );
         }
         let _seal_phase = write_store_guard
             .as_ref()
@@ -2386,7 +2349,6 @@ async fn handle_write_attempt(
             &affected_paths,
             &recorded_changes,
             &first_file_change,
-            &promoted_memory_uris,
             logical_resolution
                 .as_ref()
                 .expect("file writes require a resolved logical head"),
@@ -2446,7 +2408,6 @@ async fn handle_write_attempt(
                     applied.retain(|change| change.index != failure.index);
                 }
                 if atomic {
-                    rollback_promoted_memory_decisions(orch, &promoted_memories).await;
                     return settle_claim(
                         &mut resource_progress,
                         atomic_stop_report(&payload.changes, applied, failure, failure_commit),
@@ -2748,57 +2709,6 @@ async fn handle_write_attempt(
                 None
             };
 
-        if !promoted_memories.is_empty() {
-            let commit_sha = commit.as_ref().and_then(|report| report.sha.clone());
-            if let Some(sha) = commit_sha {
-                let ids: Vec<String> = promoted_memories
-                    .iter()
-                    .map(|(_, _, _, promoted)| promoted.memory_id.clone())
-                    .collect();
-                if let Err(error) = crate::memories::db::set_memories_promoted_commit_sha(
-                    &orch.db.local,
-                    &ids,
-                    &sha,
-                )
-                .await
-                {
-                    failures.push(ChangeFailure {
-                        index: promoted_memories[0].0,
-                        target: promoted_memories[0].1.clone(),
-                        mode: promoted_memories[0].2.clone(),
-                        kind: "resource".to_string(),
-                        error: format!(
-                        "Committed file changes but failed to record promoted memory SHA: {error}"
-                    ),
-                    });
-                }
-            } else {
-                rollback_promoted_memory_decisions(orch, &promoted_memories).await;
-                let promoted_indices: std::collections::HashSet<usize> = promoted_memories
-                    .iter()
-                    .map(|(index, _, _, _)| *index)
-                    .collect();
-                applied.retain(|change| !promoted_indices.contains(&change.index));
-                for (index, target, mode, _) in &promoted_memories {
-                    failures.push(ChangeFailure {
-                        index: *index,
-                        target: target.clone(),
-                        mode: mode.clone(),
-                        kind: "resource".to_string(),
-                        error: "promote_memory requires a committed file change in the same write"
-                            .to_string(),
-                    });
-                }
-                if atomic {
-                    return settle_claim(
-                        &mut resource_progress,
-                        change_report_json(applied, failures, commit, atomic),
-                    )
-                    .await;
-                }
-            }
-        }
-
         let mut report = empty_change_report(applied, failures, commit, false, atomic);
         report.partial_success = !report.applied.is_empty() && !report.failures.is_empty();
         if report.commit.is_some() {
@@ -2945,15 +2855,11 @@ async fn settle_claim(
     report
 }
 
-/// Seal a claimed write that a Stop reached before its commit. A memory
-/// promotion stands only with the commit that carries it, so the promotions
-/// this write applied are rolled back, and the stopped report lists them not
-/// applied. A create-pr artifact it stored keeps its version, but its deferred
-/// pull-request sync never runs, and its summary says so.
+/// Seal a claimed write that a Stop reached before its commit. A create-pr
+/// artifact it stored keeps its version, but its deferred pull-request sync
+/// never runs, and its summary says so.
 async fn seal_stopped_before_commit(
-    orch: &Orchestrator,
     progress: &mut replay::ResourceWriteProgress,
-    promoted_memories: &[(usize, String, String, PromotedMemoryRef)],
     deferred_pr_syncs: &[(
         usize,
         String,
@@ -2970,25 +2876,15 @@ async fn seal_stopped_before_commit(
             "pull request not synced: the write was stopped before its commit",
         );
     }
-    if !promoted_memories.is_empty() {
-        rollback_promoted_memory_decisions(orch, promoted_memories).await;
-        applied.retain(|change| {
-            !promoted_memories
-                .iter()
-                .any(|(index, ..)| *index == change.index)
-        });
-    }
     progress.seal_stopped(applied, failures).await
 }
 
 /// Stop a write holding no ledger claim at a boundary, the way
-/// [`seal_stopped_before_commit`] stops a claimed one, recording nothing: the
-/// memory promotions it applied are rolled back, its deferred pull-request
-/// syncs never run, and its report lists what it dispatched.
-async fn stop_unclaimed(
-    orch: &Orchestrator,
+/// [`seal_stopped_before_commit`] stops a claimed one, recording nothing: its
+/// deferred pull-request syncs never run, and its report lists what it
+/// dispatched.
+fn stop_unclaimed(
     payload: &ChangePayload,
-    promoted_memories: &[(usize, String, String, PromotedMemoryRef)],
     deferred_pr_syncs: &[(
         usize,
         String,
@@ -3005,14 +2901,6 @@ async fn stop_unclaimed(
             *index,
             "pull request not synced: the write was stopped before its commit",
         );
-    }
-    if !promoted_memories.is_empty() {
-        rollback_promoted_memory_decisions(orch, promoted_memories).await;
-        applied.retain(|change| {
-            !promoted_memories
-                .iter()
-                .any(|(index, ..)| *index == change.index)
-        });
     }
     replay::stopped_unclaimed_report(payload, applied, failures, atomic)
 }

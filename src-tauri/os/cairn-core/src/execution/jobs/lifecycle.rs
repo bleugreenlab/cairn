@@ -768,12 +768,6 @@ fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             exec_seq,
             node_id,
         }
-        | CairnResource::NodeMemories {
-            project,
-            number,
-            exec_seq,
-            node_id,
-        }
         | CairnResource::NodeSymbols {
             project,
             number,
@@ -3319,8 +3313,7 @@ fn continue_job_launch_locked_inner(
     //
     // Placed here because EVERY resume funnels through this function — the idle
     // flush, the urgency nudge, parent wakes, permission and question answers,
-    // durable-suspend resolution, delegation completion, memory review, DAG
-    // actions, and watchdog recovery (which reaches it through
+    // durable-suspend resolution, delegation completion, DAG actions, and watchdog recovery (which reaches it through
     // `continue_job_launch_locked_for_recovery`). Provider session recovery and
     // native goal continuation both terminate in that watchdog path, so they are
     // covered here rather than needing their own guard.
@@ -3380,11 +3373,6 @@ fn continue_job_launch_locked_inner(
     // Owned-wait and retry resumes already carry their own pending turn; every
     // ordinary resume creates the same canonical follow-up here instead of near
     // process spawn, so head-turn liveness is continuous across turnover.
-    let user_initiated = has_queued
-        || message.is_some()
-        || prompt_resume
-            .as_ref()
-            .is_some_and(|context| context.preclaimed_retry_turn_id.is_none());
     let supersede_pending_retry = prompt_resume
         .as_ref()
         .is_some_and(|context| context.supersede_pending_retry);
@@ -3406,7 +3394,6 @@ fn continue_job_launch_locked_inner(
                 orch,
                 current_session_id,
                 job_id,
-                user_initiated,
                 supersede_pending_retry,
             )?)
         } else {
@@ -3425,10 +3412,9 @@ fn continue_job_launch_locked_inner(
     };
 
     // ---- Transition job to Running if in terminal state -------------------
-    // Any resume (including the post-completion memory review) makes the agent
-    // active, so the job is Running. The confirm affordance is decoupled from
-    // run state (it keys off the unconfirmed artifact), so a Running review does
-    // not hide it (CAIRN-1576).
+    // Any resume makes the agent active, so the job is Running. The confirm
+    // affordance is decoupled from run state (it keys off the unconfirmed
+    // artifact), so a Running follow-up does not hide it (CAIRN-1576).
     let job_runnable = if job.status == "running" {
         JobRunnable::Attested
     } else {
@@ -4155,11 +4141,6 @@ fn continue_job_launch_locked_inner(
     process_decision.emit();
 
     // ---- Create successor turn for follow-up ----------------------------
-    // A resume carrying user-authored content (an explicit message or a
-    // prompt/permission answer) is a work turn, never the post-completion
-    // memory-review reflection. The pending-queued-message case (a user steer
-    // that arrives without an explicit message) is detected inside
-    // `create_followup_turn` against the rows the claim below sweeps up.
     let turn_id = if let Some(successor_id) = preclaimed_successor_turn_id.as_deref() {
         // Reuse the pre-created owned-wait successor instead of allocating a
         // follow-up; it is started (pending -> running on this run) below like any
@@ -4175,13 +4156,7 @@ fn continue_job_launch_locked_inner(
         turn_id.to_string()
     } else {
         let step_started = std::time::Instant::now();
-        let turn_id = create_followup_turn(
-            orch,
-            &session_id,
-            job_id,
-            user_initiated,
-            supersede_pending_retry,
-        )?;
+        let turn_id = create_followup_turn(orch, &session_id, job_id, supersede_pending_retry)?;
         let mut event = crate::resume_timing::ResumeTimingEvent::new("resume_step_turn_created");
         event.step_us = Some(step_started.elapsed().as_micros());
         event.resume_id = Some(resume_id);
@@ -4805,9 +4780,8 @@ pub(crate) const PROCESS_LOST_RESUME_NOTE: &str = "The agent process serving you
 pub(crate) const ORPHANED_PENDING_RESUME_NOTE: &str = "Cairn restarted before your queued turn started, so nothing from it ran. Continue from where you were.";
 
 /// The restart notice owed to the next launch of `job_id`, read from the end
-/// reason of the job's latest work turn, and from whether that turn ever started. Memory review turns are not work, and a
-/// turn a refused launch cancelled never ran, so neither hides the restart that
-/// preceded it: an agent whose boot resume was refused still learns about the
+/// reason of the job's latest work turn, and from whether that turn ever started. A turn a refused launch cancelled never
+/// ran, so it does not hide the restart that preceded it: an agent whose boot resume was refused still learns about the
 /// restart on whichever launch next reaches it. Callers read this before
 /// minting the launch's own turn.
 ///
@@ -4830,7 +4804,6 @@ fn restart_resume_turn_id(owning_db: &Arc<LocalDb>, job_id: &str) -> Option<Stri
     run_db(async move {
         db.query_opt_text(
             "SELECT id FROM turns WHERE job_id = ?1
-                AND start_reason != 'memory_review'
                 AND COALESCE(end_reason, '') != 'launch_refused'
               ORDER BY created_at DESC, sequence DESC LIMIT 1",
             (job_id,),
@@ -6969,7 +6942,7 @@ mod tests {
         .await
         .unwrap();
 
-        let successor = super::create_followup_turn(&orch, "s", "j", true, false).unwrap();
+        let successor = super::create_followup_turn(&orch, "s", "j", false).unwrap();
         assert!(crate::messages::delivery::head_turn_active_sync(&db, "j"));
         let head = crate::turns::queries::get_head_turn(&db, "j")
             .await
@@ -7782,7 +7755,7 @@ mod tests {
         // be created from: a non-terminal head is refused by `create_turn_conn`,
         // so a `running` t1 here would abort the test before it reached the
         // rotation it exists to check.
-        let successor = super::create_followup_turn(&orch, "s1", "j", true, false).unwrap();
+        let successor = super::create_followup_turn(&orch, "s1", "j", false).unwrap();
         crate::orchestrator::lifecycle::finalize_run(&orch, "r1", crate::models::RunStatus::Exited);
         assert_eq!(
             db.query_opt_text("SELECT state FROM turns WHERE id=?1", (successor.clone(),))

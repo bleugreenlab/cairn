@@ -363,23 +363,6 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["labels", label_id] => Some(CairnResource::Label {
             label_id: (*label_id).to_string(),
         }),
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "memories"] => {
-            Some(CairnResource::NodeMemories {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-            })
-        }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "memories", memory_seq] => {
-            Some(CairnResource::NodeMemory {
-                project: canonical_project(project),
-                number: parse_positive_i32(number)?,
-                exec_seq: parse_positive_i32(exec_seq)?,
-                node_id: (*node_id).to_string(),
-                memory_seq: parse_positive_i32(memory_seq)?,
-            })
-        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
             Some(CairnResource::NodeEras {
                 project: canonical_project(project),

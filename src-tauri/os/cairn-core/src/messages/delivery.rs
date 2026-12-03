@@ -4,7 +4,7 @@
 //! handler using a per-process cursor — no push needed.
 //!
 //! Direct messages ride the attention push queue as `direct:` pushes
-//! (CAIRN-1900): [`queue_system_direct`]/[`enqueue_direct_push`] persist the
+//! (CAIRN-1900): [`queue_system_direct`] persists the
 //! message and `nudge_job_for_urgency` rouses an idle recipient. A busy
 //! (mid-turn) recipient drains the push at its next event boundary via the
 //! queued-direct injection paths (Claude `additionalContext` hook +
@@ -1052,15 +1052,7 @@ pub(crate) async fn insert_system_direct_push_once_conn(
 /// at drain). The wake level follows the urgency: `Interrupt` for interrupt,
 /// `Passive` for a passive (ride-along) urgency, else `Wake`. Returns the
 /// effective wake so the caller decides whether to nudge.
-pub(crate) fn enqueue_direct_push(
-    orch: &Orchestrator,
-    recipient_job_id: &str,
-    message_id: &str,
-    urgency: DeliveryUrgency,
-) -> Result<crate::orchestrator::attention_push::Wake, String> {
-    enqueue_direct_push_with_operator_trigger(orch, recipient_job_id, message_id, urgency, None)
-}
-
+#[cfg(test)]
 pub(crate) fn enqueue_direct_push_with_operator_trigger(
     orch: &Orchestrator,
     recipient_job_id: &str,

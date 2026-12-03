@@ -100,28 +100,12 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
         settings.thinking_display_mode
     ));
     out.push_str(&format!(
-        "- memoryReviewEnabled: {}\n",
-        yes_no(settings.memory_review_enabled)
-    ));
-    out.push_str(&format!(
-        "- memoryTriageEnabled: {}\n",
-        yes_no(settings.memory_triage_enabled)
-    ));
-    out.push_str(&format!(
-        "- maxOpenTriageIssuesPerScope: {}\n",
-        settings.max_open_triage_issues_per_scope
-    ));
-    out.push_str(&format!(
         "- maxConcurrentExecutions: {}\n",
         settings.max_concurrent_executions
     ));
     out.push_str(&format!(
         "- maxOpenChildrenPerThread: {}\n",
         settings.max_open_children_per_thread
-    ));
-    out.push_str(&format!(
-        "- pendingMemoryThreshold: {}\n",
-        settings.pending_memory_threshold
     ));
     out.push_str(&format!(
         "- threadCompactThreshold: {}\n",

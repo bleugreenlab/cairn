@@ -343,37 +343,6 @@ async fn bounded_rearm_selects_retryable_review_work() {
         bounded_rearm_candidates(&orch.db).await.unwrap().is_empty(),
         "the attempt bound remains a hot-loop circuit breaker during the cooldown"
     );
-
-    orch.db
-        .local
-        .execute_script(
-            "UPDATE turns SET start_reason='memory_review' WHERE id='t-prod';
-             INSERT INTO jobs(id, execution_id, project_id, issue_id, status, uri_segment,
-                              node_name, branch, created_at, updated_at)
-               VALUES('j-later','e-rev','p-rev','i-rev','running','later','builder','later',2,2);
-             INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
-               VALUES('t-later','s-later','j-later',1,'complete','follow_up',2,2);
-             INSERT INTO artifacts
-               (id, job_id, artifact_type, schema_version, data, version, output_name,
-                confirmed, created_at, updated_at)
-               VALUES('a-later','j-later','create-pr',1,'{}',1,'create-pr',1,2,2);
-             INSERT INTO check_result_cache
-               (project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                output_tail, duration_ms, ran_at, job_id, failure_kind, infra_failure_streak)
-               VALUES('p-rev','tree','later-input','review',-1,0,'failed',0,2,
-                      'j-later','infrastructure',1);",
-        )
-        .await
-        .unwrap();
-    let candidates = bounded_rearm_candidates(&orch.db).await.unwrap();
-    assert_eq!(
-        candidates
-            .iter()
-            .map(|candidate| candidate.job_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["j-later"],
-        "a completed memory-review head must not starve later dormant PR recovery"
-    );
 }
 
 /// The bounded re-arm sweep re-reads its candidate set every 30 seconds, so what
@@ -1426,41 +1395,6 @@ async fn pr_open_changed_head_sha_refires_even_with_same_diffstat() {
             .unwrap(),
         Some(Some("sha:sha-ccc".to_string()))
     );
-}
-
-#[tokio::test]
-async fn running_memory_review_turn_defers_then_fires_on_settle() {
-    // A running memory-review turn keeps the issue unsettled (issue_settled's
-    // liveness check includes memory-review turns), so no review fires
-    // mid-reflection. Once that reflection turn completes the issue settles and
-    // the review fires — exactly once (CAIRN-2483).
-    let db = test_db().await;
-    seed(&db, "memory_review").await;
-    insert_open_pr(&db).await;
-    db.execute_script("UPDATE turns SET state='running' WHERE id='t-prod';")
-        .await
-        .unwrap();
-    let orch = test_orchestrator(db);
-
-    run_pr_open(&orch).await;
-    assert!(
-        pending(&orch, "j-watch").await.is_empty(),
-        "a running memory-review turn must defer the review"
-    );
-
-    orch.db
-        .local
-        .execute_script("UPDATE turns SET state='complete' WHERE id='t-prod';")
-        .await
-        .unwrap();
-    run_pr_open(&orch).await;
-    let watcher = pending(&orch, "j-watch").await;
-    assert_eq!(
-        watcher.len(),
-        1,
-        "the review fires once the reflection turn settles"
-    );
-    assert_eq!(watcher[0].key, REVIEW_KEY);
 }
 
 #[tokio::test]

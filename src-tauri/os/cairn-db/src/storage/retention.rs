@@ -539,7 +539,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("doc_references", "issues"),
     owned("issue_labels", "issues"),
     owned("issue_workspaces", "issues"),
-    owned("memory_triage_issue_memories", "issues"),
     owned("message_recipients", "messages"),
     owned("thread_read_positions", "threads"),
     owned("headline_read_cursors", "threads"),
@@ -553,7 +552,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // Kept: authored, configuration, identity, rollups and small state.
     keep("comments", AUTHORED),
     keep("messages", AUTHORED).budget(256),
-    keep("memories", AUTHORED),
     keep("posts", AUTHORED),
     keep("operator_messages", AUTHORED),
     keep("post_comments", AUTHORED),

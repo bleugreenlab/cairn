@@ -58,11 +58,6 @@ pub struct MergeMrContext {
     pub(crate) source_branch: String,
     pub(crate) title: String,
     pub(crate) is_workspace: bool,
-    /// Whether the issue owns a memory-triage batch (rows in
-    /// `memory_triage_issue_memories`). Drives canon resolution: resolve/revert
-    /// the triage batch on merge/close. This is the structural truth — it does
-    /// not depend on a label being applied.
-    pub(crate) has_triage_batch: bool,
 }
 
 /// Who a landing is journaled under, and so how its recovery finds it again.
@@ -384,19 +379,14 @@ pub async fn resolve_merge_mr_context_for_job(
     let mr = resolve_mr_context_for_job(db, job_id).await?;
     let mr_id = mr.mr_id.clone();
 
-    let (issue_id, default_branch, project_id, target_branch, source_branch, title, is_workspace, has_triage_batch) = db
+    let (issue_id, default_branch, project_id, target_branch, source_branch, title, is_workspace) = db
         .read(|conn| {
             let mr_id = mr_id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
                         "SELECT mr.issue_id, p.default_branch, mr.project_id, mr.target_branch, mr.source_branch, mr.title,
-                                p.is_workspace,
-                                EXISTS(
-                                    SELECT 1
-                                    FROM memory_triage_issue_memories tm
-                                    WHERE tm.issue_id = mr.issue_id
-                                ) AS has_triage_batch
+                                p.is_workspace
                          FROM merge_requests mr
                          JOIN projects p ON mr.project_id = p.id
                          WHERE mr.id = ?1
@@ -417,7 +407,6 @@ pub async fn resolve_merge_mr_context_for_job(
                     row.text(4)?,
                     row.text(5)?,
                     row.i64(6)? != 0,
-                    row.i64(7)? != 0,
                 ))
             })
         })
@@ -433,7 +422,6 @@ pub async fn resolve_merge_mr_context_for_job(
         source_branch,
         title,
         is_workspace,
-        has_triage_batch,
     })
 }
 

@@ -658,7 +658,6 @@ pub async fn seed_workspace_project_db(
         })
     })
     .await?;
-    crate::memories::db::backfill_workspace_project_id(db).await?;
     Ok(())
 }
 

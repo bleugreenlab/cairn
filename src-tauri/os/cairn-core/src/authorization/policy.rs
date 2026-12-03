@@ -34,7 +34,7 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     "decisionModel",
     "imageModel",
     "speechModel",
-    // Which provider every transcript, issue and memory is sent to for
+    // Which provider every transcript and issue is sent to for
     // embedding, history included once it is set explicitly.
     "embeddingModel",
     "openrouterRouting",
@@ -77,12 +77,8 @@ const LOCAL_PREFERENCE_SETTINGS: &[&str] = &[
     "logLevel",
     "logRetentionDays",
     "maxThinkingTokens",
-    "maxOpenTriageIssuesPerScope",
-    "memoryReviewEnabled",
-    "memoryTriageEnabled",
     "mergeType",
     "orphanCleanupDays",
-    "pendingMemoryThreshold",
     // A ceiling on how many agent sessions this host keeps resident. Raising or
     // clearing it changes how much of the operator's own machine Cairn uses;
     // every admitted session still runs with exactly the authority it had.

@@ -320,7 +320,6 @@ fn cairn_kind(path: &str) -> String {
         "diff",
         "changed",
         "messages",
-        "memories",
         "todos",
         "tasks",
         "questions",

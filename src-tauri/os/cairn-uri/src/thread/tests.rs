@@ -244,7 +244,6 @@ fn multi_segment_thread_paths_address_what_a_node_does() {
         ("chat/turn/3", "chat/turn/3"),
         ("chat/2/7", "chat/2/7"),
         ("symbols/build_widget", "symbols/build_widget"),
-        ("memories/4", "memories/4"),
         ("eras/7", "eras/7"),
         ("questions/q-1", "questions/q-1"),
         ("permissions/perm-1", "permissions/perm-1"),

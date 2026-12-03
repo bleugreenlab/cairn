@@ -27,7 +27,7 @@ pub(crate) fn apply_claude_turn_completion(
         match outcome {
             ClaudeTurnOutcome::Failed { message } => {
                 if context.terminal_interrupt_ack_pending {
-                    // A successor (for example memory review) may already be
+                    // A successor (for example a follow-up) may already be
                     // running on this process. The acknowledgement owns no turn.
                     log::info!("Swallowed terminal-tool interrupt ack for run {} (work turn already warmed)", &run_id[..run_id.len().min(8)]);
                     return;

@@ -260,8 +260,6 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     workspace::LABEL_CONTRACT,
     workspace::NODE_SYMBOLS_CONTRACT,
     workspace::PROJECT_SYMBOLS_CONTRACT,
-    workspace::NODE_MEMORIES_CONTRACT,
-    workspace::NODE_MEMORY_CONTRACT,
     workspace::NODE_ERAS_CONTRACT,
     workspace::NODE_ERA_CONTRACT,
     registry::RECIPES_CONTRACT,

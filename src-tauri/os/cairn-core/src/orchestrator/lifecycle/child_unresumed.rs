@@ -250,7 +250,6 @@ async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, Str
                     ended_at, run_id
                FROM turns
               WHERE job_id = ?1
-                AND start_reason != 'memory_review'
                 AND COALESCE(end_reason, '') != 'launch_refused'
               ORDER BY created_at DESC, sequence DESC
               LIMIT 1",
@@ -297,7 +296,7 @@ const IN_MOTION_SQL: &str = "SELECT 1 WHERE
 /// stranded, whose latest turn has ended.
 const OPEN_TASKS_SQL: &str = "SELECT task.id,
             COALESCE((SELECT head.ended_at IS NULL FROM turns head
-                       WHERE head.job_id = task.id AND head.start_reason != 'memory_review'
+                       WHERE head.job_id = task.id
                        ORDER BY head.created_at DESC, head.sequence DESC
                        LIMIT 1), 0)
        FROM jobs task

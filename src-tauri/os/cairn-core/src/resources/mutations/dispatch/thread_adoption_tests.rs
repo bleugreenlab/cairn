@@ -76,8 +76,8 @@ async fn executions_of(env: &Env, number: i32) -> i64 {
     .await
 }
 
-fn triage() -> Value {
-    json!({"recipe": "memory-triage"})
+fn build() -> Value {
+    json!({"recipe": "build"})
 }
 
 /// Nothing but a same-project thread's filing on an unparented issue adopts:
@@ -108,15 +108,15 @@ async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
         .await
         .unwrap();
 
-    file_as(&env, None, 210, triage()).await.unwrap();
+    file_as(&env, None, 210, build()).await.unwrap();
     assert_eq!(parents(&env, 210).await, (None, None, None), "operator");
 
-    file_as(&env, Some("run-coord"), 211, triage())
+    file_as(&env, Some("run-coord"), 211, build())
         .await
         .unwrap();
     assert_eq!(parents(&env, 211).await, (None, None, None), "issue worker");
 
-    file_as(&env, Some("run-foreign"), 213, triage())
+    file_as(&env, Some("run-foreign"), 213, build())
         .await
         .unwrap();
     assert_eq!(
@@ -125,11 +125,11 @@ async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
         "a foreign project's same-named thread"
     );
 
-    file_as(&env, Some(ALPHA), 212, triage()).await.unwrap();
+    file_as(&env, Some(ALPHA), 212, build()).await.unwrap();
     assert_eq!(parents(&env, 212).await.1.as_deref(), Some("tb"));
 
     // Issue 2 hangs from issue 9, filed by its coordinator.
-    file_as(&env, Some(ALPHA), 2, triage()).await.unwrap();
+    file_as(&env, Some(ALPHA), 2, build()).await.unwrap();
     assert_eq!(
         parents(&env, 2).await,
         (Some("ip".to_string()), None, Some("coord".to_string()))
@@ -149,7 +149,7 @@ async fn adoption_keeps_the_creator_provenance() {
         )
         .await
         .unwrap();
-    file_as(&env, Some(ALPHA), 210, triage()).await.unwrap();
+    file_as(&env, Some(ALPHA), 210, build()).await.unwrap();
     assert_eq!(
         parents(&env, 210).await,
         (None, Some("ta".to_string()), Some("coord".to_string()))
@@ -164,7 +164,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
     let env = adoption_env("adopt-preview.db").await;
     add_issue(&env, 210, None).await;
 
-    let preview = preview_as(&env, Some(ALPHA), 210, triage()).await;
+    let preview = preview_as(&env, Some(ALPHA), 210, build()).await;
     assert!(
         preview.contains("Would adopt prj/210 under thread alpha first: it has no parent."),
         "room to spare, so nothing would hold it: {preview}"
@@ -178,17 +178,17 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "memory-triage", "lifecycle": "sideways"}),
+        json!({"recipe": "build", "lifecycle": "sideways"}),
     )
     .await
     .unwrap_err();
     assert!(malformed.contains("payload.lifecycle"), "{malformed}");
-    // memory-triage declares no branch targets.
+    // build declares no branch targets.
     let undeclared = file_as(
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "memory-triage", "branch": "base"}),
+        json!({"recipe": "build", "branch": "base"}),
     )
     .await
     .unwrap_err();
@@ -212,7 +212,7 @@ async fn a_start_refused_after_adoption_keeps_the_parent_and_says_so() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "memory-triage",
+        json!({"recipe": "build",
                "after": [{"fact": "issue_resolution", "issue": "cairn://p/prj/210", "resolution": "merged"}]}),
     )
     .await
@@ -220,7 +220,7 @@ async fn a_start_refused_after_adoption_keeps_the_parent_and_says_so() {
     assert_eq!(parents(&env, 210).await.1.as_deref(), Some("ta"));
     assert_eq!(executions_of(&env, 210).await, 0);
 
-    file_as(&env, Some(ALPHA), 210, triage()).await.unwrap();
+    file_as(&env, Some(ALPHA), 210, build()).await.unwrap();
     assert_eq!(executions_of(&env, 210).await, 1);
 }
 

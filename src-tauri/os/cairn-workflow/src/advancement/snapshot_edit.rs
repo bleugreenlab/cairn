@@ -197,12 +197,7 @@ impl From<crate::transitions::status::Resolution> for SessionCloseReason {
 ///
 /// The one way a job's sessions close when it is cancelled or its issue is
 /// resolved, whatever the job's status, so such a job never keeps an open
-/// session that would let a turn through or tell the operator nothing. A job
-/// whose memory review turn is live keeps its session: the review is still
-/// running there, and its finalizer closes the session once the review ends. A
-/// review that was sent but never started gets no such hold: it never will
-/// start, because the closed session refuses its delivery, and nothing else
-/// would close the session. The orphan-draft sweep confirms its drafts.
+/// session that would let a turn through or tell the operator nothing.
 pub async fn close_job_sessions_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -211,16 +206,7 @@ pub async fn close_job_sessions_conn(
 ) -> DbResult<Vec<String>> {
     let mut rows = conn
         .query(
-            "SELECT s.id FROM sessions s JOIN jobs j ON j.id = s.job_id
-              WHERE s.job_id = ?1 AND s.status = 'open'
-                AND NOT (
-                    COALESCE(j.memory_review_state, '') = 'sent'
-                    AND EXISTS (
-                        SELECT 1 FROM turns t
-                         WHERE t.job_id = j.id AND t.start_reason = 'memory_review'
-                           AND t.state IN ('pending', 'running', 'yielded')
-                    )
-                )",
+            "SELECT s.id FROM sessions s WHERE s.job_id = ?1 AND s.status = 'open'",
             params![job_id],
         )
         .await?;
@@ -819,11 +805,9 @@ mod tests {
         .unwrap();
     }
 
-    /// A cancel no resolution explains closes as `job_cancelled`. A job whose
-    /// memory review turn is live keeps its session for that turn; one whose
-    /// review was sent but never started does not, since nothing would close it.
+    /// A cancel no resolution explains closes as `job_cancelled`.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_derived_cancel_without_a_resolution_or_during_a_review() {
+    async fn a_derived_cancel_without_a_resolution_closes_as_job_cancelled() {
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -832,25 +816,13 @@ mod tests {
                 for sql in [
                     "INSERT INTO jobs (id, project_id, status, created_at, updated_at)
                        VALUES ('job-task', 'proj-1', 'running', 1, 1)",
-                    "INSERT INTO jobs (id, project_id, issue_id, status, memory_review_state,
-                                       created_at, updated_at)
-                       VALUES ('job-review', 'proj-1', 'issue-1', 'running', 'sent', 1, 1)",
-                    "INSERT INTO jobs (id, project_id, issue_id, status, memory_review_state,
-                                       created_at, updated_at)
-                       VALUES ('job-unstarted', 'proj-1', 'issue-1', 'running', 'sent', 1, 1)",
                     "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
-                       VALUES ('sess-task', 'job-task', 'claude', 'open', 1, 1, 1),
-                              ('sess-review', 'job-review', 'claude', 'open', 1, 1, 1),
-                              ('sess-unstarted', 'job-unstarted', 'claude', 'open', 1, 1, 1)",
-                    "INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason,
-                                        created_at, updated_at)
-                       VALUES ('turn-review', 'sess-review', 'job-review', 1, 'running',
-                               'memory_review', 1, 1)",
+                       VALUES ('sess-task', 'job-task', 'claude', 'open', 1, 1, 1)",
                 ] {
                     conn.execute(sql, ()).await?;
                 }
 
-                for job in ["job-task", "job-review", "job-unstarted"] {
+                for job in ["job-task"] {
                     crate::advancement::recompute::write_job_status(
                         conn,
                         job,
@@ -863,16 +835,6 @@ mod tests {
                 assert_eq!(
                     session_state(conn, "sess-task").await,
                     "closed:job_cancelled:1"
-                );
-                assert_eq!(
-                    session_state(conn, "sess-review").await,
-                    "open::0",
-                    "the review's finalizer closes it once the review ends"
-                );
-                assert_eq!(
-                    session_state(conn, "sess-unstarted").await,
-                    "closed:job_cancelled:1",
-                    "a review that never started will not start on a cancelled job"
                 );
                 Ok(())
             })

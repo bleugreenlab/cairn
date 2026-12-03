@@ -126,7 +126,7 @@ async fn resolve_chat_uri(db: &LocalDb, node_id: &str, job_id: &str) -> Result<S
 
 /// Render the eras collection from already-resolved coordinates. Split from
 /// [`read_node_eras_collection`] so it is directly testable against a bare
-/// `LocalDb`, the way `memories::render_job_memories` is.
+/// `LocalDb`.
 pub(crate) async fn render_node_eras(
     db: &LocalDb,
     node_id: &str,

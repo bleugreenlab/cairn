@@ -367,21 +367,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_later_memory_review_turn_does_not_move_since() {
-        let db = fixture("missing-output-review.db").await;
-        db.execute(
-            "INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
-             VALUES ('t-review', 's-j-plan', 'j-plan', 2, 'complete', 'memory_review', 600, 900, 900)",
-            (),
-        )
-        .await
-        .unwrap();
-        let blocked = listed(&db).await;
-        assert_eq!(blocked.len(), 1, "{blocked:#?}");
-        assert_eq!(blocked[0].since, 500);
-    }
-
-    #[tokio::test]
     async fn a_malformed_snapshot_skips_only_its_own_job() {
         let db = fixture("missing-output-malformed.db").await;
         seed_blocked_planner(&db, "i5", 5, "j-broken", 400).await;

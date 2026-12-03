@@ -854,8 +854,7 @@ pub(crate) async fn write_artifact_change(
 
     // 5. Recompute the job so its status re-derives. Runs after the typed emit
     //    so the artifact's content reaches the watcher before any downstream
-    //    Resolved. Draft memories are reviewed from the idle hook after the
-    //    terminal artifact/tool boundary warms the process.
+    //    Resolved.
     if let Err(e) = crate::execution::advancement::recompute_job(orch, &job_id) {
         log::warn!("recompute_job after artifact write failed for {job_id}: {e}");
     }

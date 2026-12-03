@@ -1751,8 +1751,7 @@ async fn orphaned_pending_turn_is_resumed_once_after_readiness() {
 }
 
 /// The jobs that must not auto-resume: a user's interrupt, an operator's Stop
-/// (sticky hold), a job on a merged issue, an interrupted memory review, and a
-/// closed thread. The restart reaches each of them and none is relaunched.
+/// (sticky hold), a job on a merged issue, and a closed thread. The restart reaches each of them and none is relaunched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_that_must_not_auto_resume_get_no_continuation() {
     let (orch, db, _prompts, _backend) = host("restart-resume-negatives").await;
@@ -1806,31 +1805,6 @@ async fn jobs_that_must_not_auto_resume_get_no_continuation() {
     )
     .await;
 
-    // Work finished; the restart cut off only the memory review after it.
-    seed_node_job(&db, "j-review", 4, "active").await;
-    seed_turn(
-        &db,
-        "t-work",
-        "j-review",
-        Some("r-j-review"),
-        1,
-        "complete",
-        "initial",
-        Some("artifact_handoff"),
-    )
-    .await;
-    seed_turn(
-        &db,
-        "t-review",
-        "j-review",
-        Some("r-j-review"),
-        2,
-        "running",
-        "memory_review",
-        None,
-    )
-    .await;
-
     // A closed thread's session, mid-turn.
     seed_thread_session(&db, "j-closed", "th-closed", "closed").await;
     seed_turn(
@@ -1851,14 +1825,10 @@ async fn jobs_that_must_not_auto_resume_get_no_continuation() {
         "interrupted/host_restart"
     );
     assert_eq!(status(&db, "j-merged").await, "cancelled");
-    assert_eq!(
-        settlement(&db, "t-review").await,
-        "interrupted/host_restart"
-    );
 
     let summary = resume(&orch).await;
     assert_eq!(summary.admitted, 0, "{summary:?}");
-    for job in ["j-user", "j-hold", "j-merged", "j-review", "j-closed"] {
+    for job in ["j-user", "j-hold", "j-merged", "j-closed"] {
         assert!(
             launched_turns(&db, job).await.is_empty(),
             "{job} must not be resumed"

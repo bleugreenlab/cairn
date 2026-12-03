@@ -100,8 +100,6 @@ impl CairnResource {
             | ProjectBrowser { project, .. }
             | ProjectSkills { project, .. }
             | ProjectSkill { project, .. }
-            | NodeMemories { project, .. }
-            | NodeMemory { project, .. }
             | NodeEras { project, .. }
             | NodeEra { project, .. }
             | NodePages { project, .. }
@@ -246,8 +244,6 @@ impl CairnResource {
             | Self::ProjectSkill { project, .. }
             | Self::ProjectReferences { project }
             | Self::ProjectReference { project, .. }
-            | Self::NodeMemories { project, .. }
-            | Self::NodeMemory { project, .. }
             | Self::NodeEras { project, .. }
             | Self::NodeEra { project, .. }
             | Self::NodePages { project, .. }
@@ -435,8 +431,6 @@ impl CairnResource {
             | Self::IssueExecution { number, .. }
             | Self::NodeDiff { number, .. }
             | Self::NodeRebase { number, .. }
-            | Self::NodeMemories { number, .. }
-            | Self::NodeMemory { number, .. }
             | Self::NodeEras { number, .. }
             | Self::NodeEra { number, .. }
             | Self::NodePages { number, .. }
@@ -655,8 +649,6 @@ impl CairnResource {
             | Self::TaskMessages { node_id, .. }
             | Self::NodeDiff { node_id, .. }
             | Self::NodeRebase { node_id, .. }
-            | Self::NodeMemories { node_id, .. }
-            | Self::NodeMemory { node_id, .. }
             | Self::NodeEras { node_id, .. }
             | Self::NodeEra { node_id, .. }
             | Self::NodePages { node_id, .. }

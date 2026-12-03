@@ -9,7 +9,6 @@
 //! |---|---|---|
 //! | issue `cairn://p/K/N` | issue create and update (description) | this sweep |
 //! | node or task artifact (latest version of each) | artifact write | this sweep |
-//! | memory `…/memories/N` | memory create and update | this sweep |
 //! | tenet `cairn://p/K/tenets/N` (approved) | the tenet evidence worker, lazily | this sweep |
 //! | skill `cairn://skills/ID` | skill create and update (description) | this sweep, with consent |
 //! | node summary (owner centroid) | the embed worker, from live events | live events only |
@@ -48,7 +47,6 @@ use super::embedder::{Corpus, EmbedFailure, Purpose, VectorKey};
 use super::space::{Reconciled, ResourceProgress, SpaceKeeper, Trigger};
 use super::turns::{gate_wait, install_boundary, REJECTED_PAUSE_SECS};
 use super::{queries, vector};
-use crate::models::Memory;
 use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Resources considered per step.
@@ -79,19 +77,6 @@ pub struct ResourceTarget {
 /// An issue embeds its description.
 pub fn issue_embed_text(description: Option<&str>) -> String {
     description.unwrap_or_default().to_string()
-}
-
-/// A memory embeds its content.
-pub fn memory_embed_text(memory: &Memory) -> String {
-    memory.content.clone()
-}
-
-/// A memory's vector lives at its node's `…/memories/{seq}`.
-pub async fn memory_embed_target(db: &LocalDb, memory: &Memory) -> DbResult<ResourceTarget> {
-    Ok(ResourceTarget {
-        uri: crate::memories::db::build_node_memory_uri_for_memory(db, memory).await?,
-        text: memory_embed_text(memory),
-    })
 }
 
 /// An artifact's vector lives at its producing job's home plus the name it is
@@ -132,8 +117,8 @@ pub fn skill_embed_target(skill_id: &str, description: &str) -> ResourceTarget {
 
 // ===== where the corpus lives =====
 
-/// What the sweep walks: the databases holding issues, memories, artifacts and
-/// tenets, and the skills on disk. The orchestrator in production.
+/// What the sweep walks: the databases holding issues, artifacts and tenets,
+/// and the skills on disk. The orchestrator in production.
 #[async_trait]
 pub trait ResourceSource: Send + Sync {
     /// The private database and every open team replica.
@@ -145,19 +130,12 @@ pub trait ResourceSource: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Issues,
-    Memories,
     Artifacts,
     Tenets,
     Skills,
 }
 
-const KINDS: [Kind; 5] = [
-    Kind::Issues,
-    Kind::Memories,
-    Kind::Artifacts,
-    Kind::Tenets,
-    Kind::Skills,
-];
+const KINDS: [Kind; 4] = [Kind::Issues, Kind::Artifacts, Kind::Tenets, Kind::Skills];
 
 /// What remains of the current kind in the current database, newest first:
 /// row ids still to be read, or targets already built.
@@ -287,19 +265,6 @@ impl Walk {
                 .await?
                 .into(),
             ),
-            Kind::Memories => Queue::Ids(
-                db.query_all(
-                    // A draft is embedded when it is confirmed, not before.
-                    "SELECT id FROM memories
-                      WHERE job_id IS NOT NULL AND node_seq IS NOT NULL AND status != 'draft'
-                        AND created_at >= ?1
-                      ORDER BY created_at DESC, id DESC",
-                    params![since],
-                    ids,
-                )
-                .await?
-                .into(),
-            ),
             Kind::Artifacts => Queue::Ids(latest_artifacts(db, since).await?.into()),
             Kind::Tenets => Queue::Targets(approved_tenets(db, self.since).await?.into()),
             // Skills are files, not rows: walked once, with the private
@@ -345,23 +310,6 @@ impl Walk {
                             text: issue_embed_text(description.as_deref()),
                         },
                     );
-                }
-            }
-            Kind::Memories => {
-                let memories = db
-                    .query_all(
-                        format!(
-                            "SELECT {} FROM memories WHERE id IN ({placeholders})",
-                            crate::memories::db::MEMORY_COLUMNS_FOR_COMMANDS
-                        ),
-                        values,
-                        crate::memories::db::memory_from_row_for_commands,
-                    )
-                    .await?;
-                for memory in memories {
-                    if let Ok(target) = memory_embed_target(db, &memory).await {
-                        by_id.insert(memory.id.clone(), target);
-                    }
                 }
             }
             Kind::Artifacts => {
@@ -820,8 +768,8 @@ mod tests {
 
     const HOME: &str = "cairn://p/prj/42/1/builder";
 
-    /// A project with an addressable node, three described issues, a
-    /// confirmed memory, a plan in two versions and an empty return.
+    /// A project with an addressable node, three described issues, a plan in
+    /// two versions and an empty return.
     async fn corpus(name: &str) -> Arc<LocalDb> {
         let db = Arc::new(crate::storage::migrated_test_db(name).await);
         db.execute_script(
@@ -841,26 +789,6 @@ mod tests {
                VALUES ('a1', 'job-main', 'plan', '{\"title\":\"old\"}', 1, NULL, 'plan', 150, 150),
                       ('a2', 'job-main', 'plan', '{\"title\":\"new\"}', 2, 'a1', 'plan', 250, 250),
                       ('a3', 'job-main', 'return', '{\"content\":\"\"}', 1, NULL, 'return', 260, 260);",
-        )
-        .await
-        .unwrap();
-        crate::memories::db::create_memory(
-            &db,
-            "m1",
-            None,
-            "remember",
-            Some("project-1"),
-            "project",
-            "project-1",
-            Some("job-main"),
-            Some(1),
-            None,
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "UPDATE memories SET status = 'pending', created_at = 220 WHERE id = 'm1'",
-            (),
         )
         .await
         .unwrap();
@@ -912,13 +840,8 @@ mod tests {
         let sent: Vec<Vec<String>> = stub.calls().into_iter().map(|call| call.texts).collect();
         assert_eq!(
             sent,
-            [
-                vec!["three", "two", "one"],
-                vec!["remember"],
-                vec!["new"],
-                vec!["skill desc"],
-            ]
-            .map(|texts| texts.into_iter().map(str::to_string).collect::<Vec<_>>()),
+            [vec!["three", "two", "one"], vec!["new"], vec!["skill desc"],]
+                .map(|texts| texts.into_iter().map(str::to_string).collect::<Vec<_>>()),
             "newest first within a kind; only the plan's latest version"
         );
         assert!(stub
@@ -927,9 +850,6 @@ mod tests {
             .all(|call| (call.corpus, call.purpose) == (Corpus::Resources, Purpose::Document)));
 
         // Each URI is the one its producer's builder derives.
-        let memory = crate::memories::db::load_memory(&db, "m1").await.unwrap();
-        let memory_target = memory_embed_target(&db, &memory).await.unwrap();
-        assert_eq!(memory_target.uri, format!("{HOME}/memories/1"));
         assert_eq!(
             artifact_embed_uri(&db, "job-main", Some("plan"), "plan")
                 .await
@@ -946,7 +866,6 @@ mod tests {
             ("cairn://p/prj/1".to_string(), "m".to_string(), 4),
             ("cairn://p/prj/2".to_string(), "m".to_string(), 4),
             ("cairn://p/prj/3".to_string(), "m".to_string(), 4),
-            (format!("{HOME}/memories/1"), "m".to_string(), 4),
             (format!("{HOME}/plan"), "m".to_string(), 4),
             (format!("{HOME}/return"), "m".to_string(), 0),
             ("cairn://skills/s1".to_string(), "m".to_string(), 4),
@@ -955,8 +874,8 @@ mod tests {
         assert_eq!(
             keeper.resource_progress(),
             Some(ResourceProgress {
-                embedded: 6,
-                eligible: 6
+                embedded: 5,
+                eligible: 5
             }),
             "the empty return is not eligible"
         );
@@ -966,13 +885,13 @@ mod tests {
         assert_eq!(sweep.step(true).await, Step::Idle);
         let (mut again, again_keeper) = sweep_over(db.clone(), stub.clone());
         assert_eq!(walk(&mut again, true).await.last(), Some(&Step::Finished));
-        assert_eq!(stub.calls().len(), 4);
+        assert_eq!(stub.calls().len(), 3);
         assert_eq!(stored(&db).await, expected);
         assert_eq!(
             again_keeper
                 .resource_progress()
                 .map(|p| (p.embedded, p.eligible)),
-            Some((6, 6))
+            Some((5, 5))
         );
     }
 
@@ -1037,18 +956,18 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            ["three", "two", "remember", "new"],
+            ["three", "two", "new"],
             "no pre-boundary issue, no skill"
         );
         assert_eq!(
             keeper.resource_progress().map(|p| (p.embedded, p.eligible)),
-            Some((4, 4))
+            Some((3, 3))
         );
 
         // Consent widens the scope at once, without waiting out the rest.
         assert_eq!(walk(&mut sweep, true).await.last(), Some(&Step::Finished));
-        // The narrow walk made one call per kind: issues, memories, artifacts.
-        let widened: Vec<String> = stub.calls()[3..]
+        // The narrow walk made one call per kind: issues, artifacts.
+        let widened: Vec<String> = stub.calls()[2..]
             .iter()
             .flat_map(|call| call.texts.clone())
             .collect();
@@ -1076,7 +995,7 @@ mod tests {
                 "SELECT COUNT(*) FROM resource_embeddings WHERE dims > 0 AND model = 'm2'"
             )
             .await,
-            6
+            5
         );
         assert_eq!(
             count(
@@ -1088,7 +1007,7 @@ mod tests {
         );
         assert_eq!(
             keeper.resource_progress().map(|p| (p.embedded, p.eligible)),
-            Some((6, 6))
+            Some((5, 5))
         );
     }
 

@@ -1238,12 +1238,6 @@ async fn assert_answer_author_delivery(operator: bool, resume: bool) {
         .unwrap();
     let text = if resume {
         db.execute(
-            "UPDATE jobs SET memory_review_state = 'sent' WHERE id = 'job-1'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute(
             "UPDATE turns SET state = 'complete' WHERE id = 'turn-ask'",
             (),
         )
@@ -1255,7 +1249,7 @@ async fn assert_answer_author_delivery(operator: bool, resume: bool) {
             db.query_text("SELECT start_reason FROM turns WHERE job_id = 'job-1' ORDER BY sequence DESC LIMIT 1", ())
                 .await.unwrap().as_deref(),
             Some("follow_up"),
-            "an answer is real work, never a memory-review turn",
+            "an answer resumes as a follow-up turn",
         );
         let delivered = delivered_text(&delivered);
         let envelope: serde_json::Value = serde_json::from_str(delivered.trim()).unwrap();

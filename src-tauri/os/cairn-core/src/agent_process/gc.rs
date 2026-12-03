@@ -26,9 +26,8 @@
 //! - Recent user view (+50 if viewed within 10 minutes)
 //! - Time decay (-10 per minute since last activity)
 //!
-//! Protected processes (a suspended parent with active children, a pending
-//! memory review, or an unresolved owning database) are never evicted,
-//! regardless of pressure.
+//! Protected processes (a suspended parent with active children, or an
+//! unresolved owning database) are never evicted, regardless of pressure.
 
 use crate::agent_process::memory::{MemoryProbe, OsMemoryProbe};
 use crate::agent_process::process::{AgentProcessState, WarmProcess};
@@ -385,13 +384,8 @@ impl WarmProcessGC {
             };
             match load_job_relevance(&db, &job_id).await {
                 Ok(job) => {
-                    if let Some((status, memory_review_state)) = job {
+                    if let Some(status) = job {
                         metadata.job_statuses.insert(job_id.clone(), status);
-                        if memory_review_state.as_deref() == Some("sent") {
-                            metadata
-                                .jobs_with_pending_memory_review
-                                .insert(job_id.clone());
-                        }
                     }
                     match parent_has_active_children(&db, &job_id).await {
                         Ok(true) => {
@@ -473,20 +467,15 @@ async fn load_session_id_for_run(
 async fn load_job_relevance(
     db: &LocalDb,
     job_id: &str,
-) -> Result<Option<(String, Option<String>)>, crate::storage::DbError> {
+) -> Result<Option<String>, crate::storage::DbError> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         Box::pin(async move {
             let mut rows = conn
-                .query(
-                    "SELECT status, memory_review_state
-                     FROM jobs
-                     WHERE id = ?1",
-                    (job_id.as_str(),),
-                )
+                .query("SELECT status FROM jobs WHERE id = ?1", (job_id.as_str(),))
                 .await?;
             match rows.next().await? {
-                Some(row) => Ok(Some((row.text(0)?, row.opt_text(1)?))),
+                Some(row) => Ok(Some(row.text(0)?)),
                 None => Ok(None),
             }
         })
@@ -526,22 +515,18 @@ struct RelevanceMetadata {
     /// evicted (killing one forces a costly full reload and leaves the parent
     /// with no live process until resume fires).
     parents_with_active_children: HashSet<String>,
-    /// Job IDs whose first-artifact memory review has been queued but not
-    /// completed. These runs must stay warm so flush-on-idle can deliver the
-    /// review prompt.
-    jobs_with_pending_memory_review: HashSet<String>,
     /// Run IDs whose owning database could not be resolved or queried. GC treats
     /// them as protected because their relevance/protection state is unknown.
     unresolved_run_ids: HashSet<String>,
     /// Job IDs whose owning database could not be resolved or queried. GC treats
-    /// them as protected because their active-child or memory-review state is unknown.
+    /// them as protected because their active-child state is unknown.
     unresolved_job_ids: HashSet<String>,
 }
 
 impl RelevanceMetadata {
     /// Whether a warm process must never be evicted, regardless of memory
-    /// pressure: a suspended parent with active children, a job with a pending
-    /// memory review, or a run/job whose owning database could not be resolved.
+    /// pressure: a suspended parent with active children, or a run/job whose
+    /// owning database could not be resolved.
     fn is_protected(&self, run_id: &str, job_id: Option<&str>) -> bool {
         if self.unresolved_run_ids.contains(run_id) {
             return true;
@@ -549,7 +534,6 @@ impl RelevanceMetadata {
         if let Some(jid) = job_id {
             if self.unresolved_job_ids.contains(jid)
                 || self.parents_with_active_children.contains(jid)
-                || self.jobs_with_pending_memory_review.contains(jid)
             {
                 return true;
             }
@@ -586,8 +570,7 @@ mod tests {
             CREATE TABLE jobs (
                 id TEXT PRIMARY KEY NOT NULL,
                 status TEXT NOT NULL,
-                parent_job_id TEXT,
-                memory_review_state TEXT
+                parent_job_id TEXT
             );
 
             CREATE TABLE runs (
@@ -813,41 +796,6 @@ mod tests {
             .find_eviction_set(&state, &dbs, SpawnRoom::None)
             .await
             .is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_sent_memory_review_job_is_not_evicted() {
-        let (_temp, db) = test_db().await;
-        insert_job(&db, "job-review", "complete").await;
-        db.execute(
-            "UPDATE jobs SET memory_review_state = 'sent' WHERE id = 'job-review'",
-            (),
-        )
-        .await
-        .unwrap();
-        insert_job(&db, "job-other", "running").await;
-        insert_run(&db, "run-review", Some("session-review")).await;
-        insert_run(&db, "run-other", Some("session-other")).await;
-
-        let gc = fallback_gc(1);
-        let state = AgentProcessState::default();
-        {
-            let mut processes = state.processes.lock().unwrap();
-            processes.register(
-                "run-review".to_string(),
-                warm_handle(Some("session-review"), Some("job-review"), 600),
-            );
-            processes.register(
-                "run-other".to_string(),
-                warm_handle(Some("session-other"), Some("job-other"), 60),
-            );
-        }
-
-        let dbs = test_db_state(&_temp, db.clone());
-        assert_eq!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await,
-            vec!["run-other".to_string()]
-        );
     }
 
     #[tokio::test]

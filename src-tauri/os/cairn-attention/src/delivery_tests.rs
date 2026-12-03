@@ -785,9 +785,7 @@ async fn failed_resolution_reason_names_own_failure_not_inherited_descendant() {
     assert!(!reason.contains('\n'));
     db.execute_script(
         "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
-         VALUES('retry-success','sess','child-job',2,'complete','retry',11,11);
-         INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
-         VALUES('failed-memory','sess','child-job',3,'failed','memory_review',12,12);",
+         VALUES('retry-success','sess','child-job',2,'complete','retry',11,11);",
     )
     .await
     .unwrap();
@@ -798,7 +796,7 @@ async fn failed_resolution_reason_names_own_failure_not_inherited_descendant() {
         .await
         .unwrap()
         .is_none(),
-        "successful retry and failed memory review are not own failures"
+        "successful retry is not an own failure"
     );
 }
 

@@ -887,8 +887,8 @@ pub async fn is_long_running_node_conn(
 /// carrying it) ends that branch of the walk.
 ///
 /// This is what separates a node whose branch will actually ship — the builder
-/// of `build`/`planbuild`, the executor of `task-list`, the integrator of
-/// `memory-triage`, a coordinator running on its own integration branch — from
+/// of `build`/`planbuild`, the executor of `task-list`, the setup agent of
+/// `setup`, a coordinator running on its own integration branch — from
 /// every node that merely reads or reviews that work: a planner (whose
 /// `context-out` terminates in a plan artifact consumed by the builder), a
 /// review node (which has no `context-out` at all), and a delegated sub-agent
@@ -1707,7 +1707,6 @@ mod port_model_tests {
     const PLANBUILD_YAML: &str = include_str!("../../../packs/core/recipes/planbuild.yaml");
     const TASK_LIST_YAML: &str = include_str!("../../../packs/core/recipes/task-list.yaml");
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
-    const MEMORY_TRIAGE_YAML: &str = include_str!("../../../packs/core/recipes/memory-triage.yaml");
     const SETUP_YAML: &str = include_str!("../../../packs/core/recipes/setup.yaml");
 
     /// The bundled recipes, parsed the way an execution snapshot is built from
@@ -1741,12 +1740,11 @@ mod port_model_tests {
     /// the turn-end review cadence is scoped on (CAIRN-3334).
     #[test]
     fn bundled_recipes_qualify_only_the_agent_whose_branch_ships() {
-        let cases: [(&str, &str, &[&str]); 6] = [
+        let cases: [(&str, &str, &[&str]); 5] = [
             (BUILD_YAML, "build", &[]),
             (PLANBUILD_YAML, "build", &["planner", "pr-review"]),
             (TASK_LIST_YAML, "executor", &["task-planner"]),
             (COORDINATOR_YAML, "coordinator", &[]),
-            (MEMORY_TRIAGE_YAML, "integrator", &[]),
             (SETUP_YAML, "cairn-setup", &[]),
         ];
         for (yaml, shipper, bystanders) in cases {

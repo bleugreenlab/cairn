@@ -374,10 +374,6 @@ mod artifact_present_tests {
                 "setup",
                 include_str!("../../../../../packs/core/recipes/setup.yaml"),
             ),
-            (
-                "memory-triage",
-                include_str!("../../../../../packs/core/recipes/memory-triage.yaml"),
-            ),
         ];
         for (name, yaml) in shipping {
             assert_recipe_derivation(&db, name, snapshot_from_yaml(yaml), None).await;
@@ -484,129 +480,6 @@ mod artifact_present_tests {
             .await
             .unwrap();
         assert_eq!(advance_count, 0, "an idle node must not advance the DAG");
-    }
-
-    #[tokio::test]
-    async fn pending_memory_review_allows_completion_and_advancement() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = test_db().await;
-        let snapshot = review_snapshot_json();
-        db.write(|conn| {
-            let snapshot = snapshot.clone();
-            Box::pin(async move {
-                conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-review','W',1,1)", ()).await?;
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-review','w-review','P','prj','/tmp/prj',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-review','p-review',2,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-review','recipe','i-review','p-review','running',1,1,?1)", (snapshot.as_str(),)).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, memory_review_state, created_at, updated_at) VALUES ('j-review','e-review','builder','i-review','p-review','running','builder','builder','sent',1,1)", ()).await?;
-                conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-review','j-review','codex','open',1,1,1)", ()).await?;
-                conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-review','s-review','j-review',1,'complete','initial',1,2,2)", ()).await?;
-                conn.execute("INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at) VALUES ('a-review','j-review','create-pr',1,'{}',1,'create-pr',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let search_index =
-            Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
-        let db_state = Arc::new(DbState::new(Arc::new(db), search_index));
-        let services = Arc::new(TestServicesBuilder::new().build());
-        let (effect_tx, _effect_rx) = tokio::sync::mpsc::unbounded_channel();
-        let orch = OrchestratorBuilder::new(db_state, services, temp.path().join("config"))
-            .effect_tx(Some(effect_tx))
-            .build();
-
-        recompute_job(&orch, "j-review").unwrap();
-
-        let status = orch
-            .db
-            .local
-            .query_one("SELECT status FROM jobs WHERE id = 'j-review'", (), |row| {
-                row.text(0)
-            })
-            .await
-            .unwrap();
-        assert_eq!(status, "complete");
-        let outbox_count = orch
-            .db
-            .local
-            .query_one(
-                "SELECT COUNT(*) FROM effect_outbox WHERE kind = 'advance_dag' AND dedupe_key = 'e-review'",
-                (),
-                |row| row.i64(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(outbox_count, 1);
-    }
-
-    #[tokio::test]
-    async fn live_review_turn_keeps_job_running() {
-        // A running MemoryReview turn keeps the job Running — the agent is active,
-        // so the job must not be artificially blocked. Confirmation is decoupled
-        // from run state (it keys off the unconfirmed artifact), so a live review
-        // no longer needs the job forced Blocked. The terminal outcome still
-        // derives from the work turn once the review ends (CAIRN-1576).
-        let db = test_db().await;
-        let snapshot = review_snapshot_json();
-        db.write(|conn| {
-            let snapshot = snapshot.clone();
-            Box::pin(async move {
-                conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-review','W',1,1)", ()).await?;
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-review','w-review','P','prj','/tmp/prj',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-review','p-review',2,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-review','recipe','i-review','p-review','running',1,1,?1)", (snapshot.as_str(),)).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, memory_review_state, created_at, updated_at) VALUES ('j-review','e-review','builder','i-review','p-review','running','builder','builder','sent',1,1)", ()).await?;
-                conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-review','j-review','codex','open',1,1,1)", ()).await?;
-                // Work turn: completed earlier.
-                conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-work','s-review','j-review',1,'complete','initial',1,2,2)", ()).await?;
-                // Review turn: running, created after the work turn.
-                conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-review','s-review','j-review',2,'running','memory_review',3,NULL,3)", ()).await?;
-                conn.execute("INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at) VALUES ('a-review','j-review','create-pr',1,'{}',1,'create-pr',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let derived = db
-            .read(|conn| Box::pin(async move { recompute_job_status_conn(conn, "j-review").await }))
-            .await
-            .unwrap();
-        assert_eq!(derived, JobStatus::Running);
-    }
-
-    #[tokio::test]
-    async fn failed_review_turn_does_not_fail_a_confirmed_complete_job() {
-        // A failed MemoryReview turn is excluded from the facts, so a job whose
-        // work turn completed (and whose output is confirmed) stays Complete
-        // rather than being flipped to Failed by the review turn's failure.
-        let db = test_db().await;
-        let snapshot = review_snapshot_json();
-        db.write(|conn| {
-            let snapshot = snapshot.clone();
-            Box::pin(async move {
-                conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-review','W',1,1)", ()).await?;
-                conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-review','w-review','P','prj','/tmp/prj',1,1)", ()).await?;
-                conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-review','p-review',2,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-review','recipe','i-review','p-review','running',1,1,?1)", (snapshot.as_str(),)).await?;
-                conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, memory_review_state, created_at, updated_at) VALUES ('j-review','e-review','builder','i-review','p-review','complete','builder','builder','done',1,1)", ()).await?;
-                conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-review','j-review','codex','open',1,1,1)", ()).await?;
-                conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-work','s-review','j-review',1,'complete','initial',1,2,2)", ()).await?;
-                conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-review','s-review','j-review',2,'failed','memory_review',3,4,4)", ()).await?;
-                conn.execute("INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at) VALUES ('a-review','j-review','create-pr',1,'{}',1,'create-pr',1,1)", ()).await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-
-        let derived = db
-            .read(|conn| Box::pin(async move { recompute_job_status_conn(conn, "j-review").await }))
-            .await
-            .unwrap();
-        assert_eq!(derived, JobStatus::Complete);
     }
 
     #[tokio::test]
@@ -1336,12 +1209,6 @@ mod warm_provider_run_tests {
         insert_turn(db, job, id, state, "initial", end_reason, created_at).await;
     }
 
-    /// A post-completion memory-review turn: the one `start_reason` the work
-    /// outcome skips and liveness does not.
-    async fn add_review_turn(db: &LocalDb, job: &str, id: &str, state: &str, created_at: i64) {
-        insert_turn(db, job, id, state, "memory_review", None, created_at).await;
-    }
-
     async fn insert_turn(
         db: &LocalDb,
         job: &str,
@@ -1370,23 +1237,6 @@ mod warm_provider_run_tests {
                         start_reason.as_str(),
                         end_reason.as_deref()
                     ],
-                )
-                .await?;
-                Ok::<_, DbError>(())
-            })
-        })
-        .await
-        .unwrap();
-    }
-
-    async fn set_turn_state(db: &LocalDb, turn: &str, state: &str) {
-        let (turn, state) = (turn.to_string(), state.to_string());
-        db.write(move |conn| {
-            let (turn, state) = (turn.clone(), state.clone());
-            Box::pin(async move {
-                conn.execute(
-                    "UPDATE turns SET state = ?1 WHERE id = ?2",
-                    params![state.as_str(), turn.as_str()],
                 )
                 .await?;
                 Ok::<_, DbError>(())
@@ -1668,49 +1518,6 @@ mod warm_provider_run_tests {
         add_turn(&db, "j-builder", "t-build", "pending", None, 3).await;
         add_run(&db, "j-builder", "r-builder", "starting").await;
         assert_eq!(derived(&db, "j-builder").await, JobStatus::Running);
-    }
-
-    #[tokio::test]
-    async fn a_resuming_memory_review_is_not_settled_by_the_work_turn_beneath_it() {
-        // The two turn facts are scoped differently: the work-turn outcome skips
-        // memory-review turns, liveness does not. So a completed work turn sits
-        // beneath a trailing review turn, and asking the WORK turn whether
-        // anything is settled would call a review that is mid-resume "finished"
-        // on the strength of the older turn underneath it — completing the job
-        // and firing DAG effects while review work is still coming back.
-        let temp = tempfile::tempdir().unwrap();
-        let fx = fixture();
-        let db = test_db(temp.path()).await;
-        seed(&db, &fx).await;
-        add_turn(
-            &db,
-            "j-planner",
-            "t-plan",
-            "complete",
-            Some("artifact_handoff"),
-            2,
-        )
-        .await;
-        add_artifact(&db, "j-planner", "a-plan", "plan", 1).await;
-        // The review turn was interrupted; its successor row does not exist yet,
-        // and the run admitted to resume it is the only evidence of that work.
-        add_review_turn(&db, "j-planner", "t-review", "interrupted", 4).await;
-        add_run(&db, "j-planner", "r-planner", "starting").await;
-
-        assert_eq!(
-            derived(&db, "j-planner").await,
-            JobStatus::Running,
-            "a paused memory review resuming under an active run is still work in flight"
-        );
-
-        // Once that review turn settles, the warm run stops standing for it and
-        // the confirmed plan completes as it should.
-        set_turn_state(&db, "t-review", "complete").await;
-        assert_eq!(
-            derived(&db, "j-planner").await,
-            JobStatus::Complete,
-            "a settled review leaves the warm run with nothing to stand for"
-        );
     }
 
     #[tokio::test]

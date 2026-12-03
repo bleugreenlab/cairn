@@ -374,13 +374,13 @@ mod tests {
         assert_eq!(
             parse_headers(
                 "f.sql",
-                "-- lineage: private\n-- rebuild-fk-off: Conserved(jobs), Reshaped(memories)\nSELECT 1;"
+                "-- lineage: private\n-- rebuild-fk-off: Conserved(jobs), Reshaped(issues)\nSELECT 1;"
             ),
             Ok(Headers {
                 lineage: FileLineage::Private,
                 rebuild_fk_off: Some(vec![
                     RebuildSpec::Conserved("jobs".into()),
-                    RebuildSpec::Reshaped("memories".into())
+                    RebuildSpec::Reshaped("issues".into())
                 ])
             })
         );

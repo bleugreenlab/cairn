@@ -22,7 +22,6 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "changed",
     "diff",
     "todos",
-    "memories",
     "eras",
     "feed",
     "tasks",
@@ -855,21 +854,6 @@ pub enum CairnResource {
     Label {
         label_id: String,
     },
-    /// Memories captured by a specific node job (collection).
-    NodeMemories {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-    },
-    /// A single node-captured memory addressed by node-local sequence.
-    NodeMemory {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-        memory_seq: i32,
-    },
     /// Persisted era summaries for a thread session (collection), newest
     /// first. An era is minted and summarized at thread-compaction fold time
     /// and never recomputed on read.
@@ -1530,8 +1514,6 @@ impl CairnResource {
             Self::ProjectReference { .. } => ResourceKind::ProjectReference,
             Self::Labels => ResourceKind::Labels,
             Self::Label { .. } => ResourceKind::Label,
-            Self::NodeMemories { .. } => ResourceKind::NodeMemories,
-            Self::NodeMemory { .. } => ResourceKind::NodeMemory,
             Self::NodeEras { .. } => ResourceKind::NodeEras,
             Self::NodeEra { .. } => ResourceKind::NodeEra,
             Self::NodePages { .. } => ResourceKind::NodePages,

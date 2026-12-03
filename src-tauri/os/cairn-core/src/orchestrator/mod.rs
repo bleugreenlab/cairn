@@ -3756,20 +3756,6 @@ impl Orchestrator {
         crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(self).await;
     }
 
-    /// Spawn the memory-triage reconciliation sweep: once immediately at
-    /// startup, then on a periodic timer. The sweep is driven entirely by DB
-    /// state and guarantees every at-threshold pending pool has a triage issue
-    /// even when no fresh same-scope confirmation occurs (accumulated pools,
-    /// reverted/deferred batches, lowered thresholds, crashes between claim and
-    /// issue creation, drafts stranded on failed/interrupted jobs). Idempotent;
-    /// errors are logged, never fatal. Must be called from within a tokio
-    /// runtime context.
-    pub async fn run_memory_triage_reconcile(&self) {
-        if let Err(error) = crate::memories::triage::reconcile_memory_triage(self.clone()).await {
-            log::warn!("memory triage reconcile failed: {error}");
-        }
-    }
-
     /// Settle approved base merges whose outcome a crash or an unreachable
     /// provider left open: once now, then on a slow cadence. A merge still
     /// being driven in this process is left to its own call.
@@ -3782,82 +3768,6 @@ impl Orchestrator {
                 interval.tick().await;
                 crate::pr_data::actions::reconcile_approved_merges(&orch).await;
                 crate::pr_data::actions::reconcile_pending_landings(&orch).await;
-            }
-        });
-    }
-
-    pub fn spawn_memory_triage_reconcile(&self) {
-        self.spawn_memory_triage_reconcile_loop(false);
-    }
-
-    pub fn spawn_memory_triage_reconcile_periodic(&self) {
-        self.spawn_memory_triage_reconcile_loop(true);
-    }
-
-    fn spawn_memory_triage_reconcile_loop(&self, skip_initial: bool) {
-        const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
-        let orch = self.clone();
-        cairn_common::task::spawn(async move {
-            let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
-            if skip_initial {
-                interval.tick().await;
-            }
-            loop {
-                interval.tick().await;
-                if let Err(error) =
-                    crate::memories::triage::reconcile_memory_triage(orch.clone()).await
-                {
-                    log::warn!("memory triage reconcile failed: {error}");
-                }
-            }
-        });
-    }
-
-    /// Spawn the Memory Review delivery reconciliation sweep: once immediately at
-    /// startup, then periodically. This backstops jobs that were already marked
-    /// `memory_review_state = 'sent'` before the direct-delivery path moved to
-    /// attention pushes. It is conservative and idempotent; errors are logged.
-    pub async fn run_memory_review_reconcile(&self) {
-        let orch = self.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::memories::commands::reconcile_stranded_memory_reviews(orch)
-        })
-        .await
-        {
-            Ok(Ok(count)) if count > 0 => {
-                log::info!("memory review reconcile resumed {count} stranded review(s)")
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => log::warn!("memory review reconcile failed: {error}"),
-            Err(error) => log::warn!("memory review reconcile task failed: {error}"),
-        }
-    }
-
-    pub fn spawn_memory_review_reconcile(&self) {
-        self.spawn_memory_review_reconcile_loop(false);
-    }
-
-    pub fn spawn_memory_review_reconcile_periodic(&self) {
-        self.spawn_memory_review_reconcile_loop(true);
-    }
-
-    fn spawn_memory_review_reconcile_loop(&self, skip_initial: bool) {
-        const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
-        let orch = self.clone();
-        cairn_common::task::spawn(async move {
-            let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
-            if skip_initial {
-                interval.tick().await;
-            }
-            loop {
-                interval.tick().await;
-                match crate::memories::commands::reconcile_stranded_memory_reviews(orch.clone()) {
-                    Ok(count) if count > 0 => {
-                        log::info!("memory review reconcile resumed {count} stranded review(s)");
-                    }
-                    Ok(_) => {}
-                    Err(error) => log::warn!("memory review reconcile failed: {error}"),
-                }
             }
         });
     }

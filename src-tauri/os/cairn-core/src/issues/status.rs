@@ -1944,8 +1944,7 @@ mod projection_tests {
     ///   beside the newer builder job) after a completed turn;
     /// - a job archived by removing its node;
     /// - a failed job;
-    /// - a complete job whose memory review was sent and whose review turn was
-    ///   cancelled, so no finalizer will close its session;
+    /// - a second complete job;
     ///
     /// plus a superseded earlier execution whose builder the supersession froze.
     async fn orch_with_execution() -> Orchestrator {
@@ -1979,9 +1978,8 @@ mod projection_tests {
                    ('builder-attempt-1', 'e-t', 'builder', 'issue-t', 'p-t', 'builder', 'builder-1', 'cancelled', 's-attempt-1', 0, 0),
                    ('archived', 'e-t', 'removed', 'issue-t', 'p-t', 'removed', 'removed', 'cancelled', NULL, 1, 1),
                    ('old-builder', 'e-old', 'builder', 'issue-t', 'p-t', 'builder', 'builder', 'cancelled', NULL, 1, 1),
-                   ('qa', 'e-t', 'qa', 'issue-t', 'p-t', 'qa', 'qa', 'failed', 's-qa', 1, 1);
-            INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment, status, current_session_id, memory_review_state, created_at, updated_at)
-             VALUES('reviewed', 'e-t', 'reviewed', 'issue-t', 'p-t', 'reviewed', 'reviewed', 'complete', 's-reviewed', 'sent', 1, 1);
+                   ('qa', 'e-t', 'qa', 'issue-t', 'p-t', 'qa', 'qa', 'failed', 's-qa', 1, 1),
+                   ('reviewed', 'e-t', 'reviewed', 'issue-t', 'p-t', 'reviewed', 'reviewed', 'complete', 's-reviewed', 1, 1);
             INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
              VALUES('s-builder', 'builder', 'claude', 'open', 1, 1, 1),
                    ('s-planner', 'planner', 'claude', 'open', 1, 1, 1),
@@ -1997,8 +1995,7 @@ mod projection_tests {
                    ('t-followup-1', 's-followup', 'followup', 1, 'complete', 'initial', 1, 2, 2),
                    ('t-attempt-1', 's-attempt-1', 'builder-attempt-1', 1, 'complete', 'initial', 0, 0, 0),
                    ('t-qa', 's-qa', 'qa', 1, 'failed', 'initial', 1, 2, 2),
-                   ('t-reviewed', 's-reviewed', 'reviewed', 1, 'complete', 'initial', 1, 2, 2),
-                   ('t-reviewed-review', 's-reviewed', 'reviewed', 2, 'cancelled', 'memory_review', 3, 4, 4);
+                   ('t-reviewed', 's-reviewed', 'reviewed', 1, 'complete', 'initial', 1, 2, 2);
             INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
              VALUES('t-followup-2', 's-followup', 'followup', 2, 'running', 'follow_up', 3, 3);
             ",
@@ -2091,8 +2088,7 @@ mod projection_tests {
             }
             // The resolution closes every job's sessions with its own reason,
             // whatever the job's status, which is what tells the operator that
-            // reopening the issue picks the work back up. A sent memory review
-            // whose turn has ended holds nothing open.
+            // reopening the issue picks the work back up.
             let reason = match resolution {
                 Resolution::Merged => "issue_merged",
                 Resolution::Closed => "issue_closed",
@@ -2430,25 +2426,21 @@ mod projection_tests {
                    ('merged-bare', 'p', 3, 'MB', 'merged', 'merged', 'none', NULL, NULL, 300, 1, 1),
                    ('closed-unstamped', 'p', 4, 'CU', 'closed', 'closed', 'none', NULL, NULL, NULL, 1, 1),
                    ('open', 'p', 5, 'O', 'active', 'active', 'none', NULL, NULL, NULL, 1, 1);
-            INSERT INTO jobs(id, project_id, issue_id, status, memory_review_state, created_at, updated_at)
-             VALUES('complete', 'p', 'merged', 'complete', NULL, 1, 1),
-                   ('failed', 'p', 'closed', 'failed', NULL, 1, 1),
-                   ('pending', 'p', 'merged', 'pending', NULL, 1, 1),
-                   ('reviewing', 'p', 'merged', 'complete', 'sent', 1, 1),
-                   ('bare', 'p', 'merged-bare', 'complete', NULL, 1, 1),
-                   ('unstamped', 'p', 'closed-unstamped', 'failed', NULL, 1, 1),
-                   ('live', 'p', 'open', 'running', NULL, 1, 1);
+            INSERT INTO jobs(id, project_id, issue_id, status, created_at, updated_at)
+             VALUES('complete', 'p', 'merged', 'complete', 1, 1),
+                   ('failed', 'p', 'closed', 'failed', 1, 1),
+                   ('pending', 'p', 'merged', 'pending', 1, 1),
+                   ('bare', 'p', 'merged-bare', 'complete', 1, 1),
+                   ('unstamped', 'p', 'closed-unstamped', 'failed', 1, 1),
+                   ('live', 'p', 'open', 'running', 1, 1);
             INSERT INTO sessions(id, job_id, backend, status, terminal_reason, closed_at, sequence, created_at, updated_at)
              VALUES('s-complete', 'complete', 'claude', 'open', NULL, NULL, 1, 1, 1),
                    ('s-failed', 'failed', 'claude', 'open', NULL, NULL, 1, 1, 1),
                    ('s-pending', 'pending', 'claude', 'open', NULL, NULL, 1, 1, 1),
-                   ('s-reviewing', 'reviewing', 'claude', 'open', NULL, NULL, 1, 1, 1),
                    ('s-bare', 'bare', 'claude', 'open', NULL, NULL, 1, 1, 1),
                    ('s-unstamped', 'unstamped', 'claude', 'open', NULL, NULL, 1, 1, 1),
                    ('s-earlier', 'complete', 'claude', 'closed', 'rotated_reseed', 5, 0, 1, 1),
                    ('s-live', 'live', 'claude', 'open', NULL, NULL, 1, 1, 1);
-            INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
-             VALUES('t-review', 's-reviewing', 'reviewing', 1, 'yielded', 'memory_review', 1, 1);
             ",
         )
         .await
@@ -2463,11 +2455,6 @@ mod projection_tests {
             ("s-complete", "closed:issue_merged:100", "a complete job"),
             ("s-failed", "closed:issue_closed:200", "a failed job"),
             ("s-pending", "closed:issue_merged:100", "a pending stray"),
-            (
-                "s-reviewing",
-                "closed:issue_merged:100",
-                "no review turn is live while migrations run",
-            ),
             (
                 "s-bare",
                 "closed:issue_merged:300",

@@ -36,7 +36,6 @@ pub mod issues;
 pub mod jobs;
 pub mod judgment;
 pub mod labels;
-pub mod memories;
 pub mod merge_requests;
 pub mod messages;
 pub mod navigation;

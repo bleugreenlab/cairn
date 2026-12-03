@@ -1567,7 +1567,7 @@ mod tests {
     #[tokio::test]
     async fn allowed_merge_attempts_append_terminal_outcomes_with_the_same_attempt_id() {
         let db = merge_journal_test_db().await;
-        let context = merge_context(false, false);
+        let context = merge_context(false);
         let policy = r#"{"version":1,"state":"disabled"}"#;
 
         for result in [
@@ -1652,7 +1652,7 @@ mod tests {
     async fn landed_attempt(db: &LocalDb, landing: &str) -> (String, PublishedLanding) {
         let attempt_id = journal_policy_gate_event(
             db,
-            &super::super::context::LandingSubject::from(&merge_context(false, false)),
+            &super::super::context::LandingSubject::from(&merge_context(false)),
             "policy_disabled",
             DISABLED,
             None,
@@ -1848,7 +1848,7 @@ mod tests {
     #[tokio::test]
     async fn policy_refusal_is_a_truthful_terminal_sequence_zero_event() {
         let db = merge_journal_test_db().await;
-        let context = merge_context(false, false);
+        let context = merge_context(false);
         let policy = r#"{"version":2,"state":"enabled"}"#;
         let detail = "stored policy unavailable";
 
@@ -1918,7 +1918,7 @@ mod tests {
         }
     }
 
-    fn merge_context(is_workspace: bool, has_triage_batch: bool) -> MergeMrContext {
+    fn merge_context(is_workspace: bool) -> MergeMrContext {
         MergeMrContext {
             mr: MrContext {
                 mr_id: "mr".to_string(),
@@ -1937,7 +1937,6 @@ mod tests {
             source_branch: "feature".to_string(),
             title: "PR".to_string(),
             is_workspace,
-            has_triage_batch,
         }
     }
 
@@ -1948,7 +1947,7 @@ mod tests {
     fn effective_merge_method_defaults_squash_and_only_forces_merge_for_workspace() {
         // An explicit method on a normal PR is honored.
         assert_eq!(
-            effective_merge_method(&merge_context(false, false), Some("merge".to_string())),
+            effective_merge_method(&merge_context(false), Some("merge".to_string())),
             "merge"
         );
     }
@@ -1959,7 +1958,7 @@ mod tests {
     #[test]
     #[allow(clippy::single_element_loop)]
     fn a_remote_default_landing_takes_only_squash_and_refuses_other_methods_by_name() {
-        let mut remote = merge_context(false, false);
+        let mut remote = merge_context(false);
         remote.mr.github_pr_number = Some(7);
         assert_eq!(
             default_landing_method(&remote, "main", None).unwrap(),
@@ -1972,13 +1971,13 @@ mod tests {
 
         // Local-only default PR (a local fold): a normal PR defaults to squash,
         // a workspace PR is forced to merge (preserve).
-        let mut local = merge_context(false, false);
+        let mut local = merge_context(false);
         local.mr.is_local = true;
         assert_eq!(
             default_landing_method(&local, "main", None).unwrap(),
             "squash"
         );
-        let mut local_ws = merge_context(true, false);
+        let mut local_ws = merge_context(true);
         local_ws.mr.is_local = true;
         assert_eq!(
             default_landing_method(&local_ws, "main", Some("squash".to_string())).unwrap(),
@@ -1992,7 +1991,7 @@ mod tests {
     #[test]
     fn is_remote_default_landing_only_for_remote_default_branch_pr() {
         // Base case: a real remote PR on the default branch.
-        let mut ctx = merge_context(false, false);
+        let mut ctx = merge_context(false);
         ctx.mr.github_pr_number = Some(7);
         assert!(is_remote_default_landing(&ctx, "main"));
 
@@ -2009,8 +2008,7 @@ mod tests {
         child.target_branch = "agent/cairn-1-coordinator-0".to_string();
         assert!(!is_remote_default_landing(&child, "main"));
 
-        // Workspace PRs (keep-every-commit) are excluded; memory-triage PRs land
-        // like normal PRs.
+        // Workspace PRs (keep-every-commit) are excluded.
         let mut workspace = ctx.clone();
         workspace.is_workspace = true;
         assert!(!is_remote_default_landing(&workspace, "main"));

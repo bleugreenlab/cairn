@@ -123,14 +123,14 @@ pub async fn record_job_failure_conn(
         .collect();
     conn.execute(
         "UPDATE turns SET failure_reason = ?1 WHERE id = (
-            SELECT id FROM turns WHERE job_id = ?2 AND start_reason != 'memory_review'
+            SELECT id FROM turns WHERE job_id = ?2
             ORDER BY created_at DESC, sequence DESC LIMIT 1)",
         params![bounded.as_str(), job_id],
     )
     .await?;
     conn.execute(
         "UPDATE runs SET error_message = ?1 WHERE id = (
-            SELECT run_id FROM turns WHERE job_id = ?2 AND start_reason != 'memory_review'
+            SELECT run_id FROM turns WHERE job_id = ?2
             ORDER BY created_at DESC, sequence DESC LIMIT 1)",
         params![bounded.as_str(), job_id],
     )

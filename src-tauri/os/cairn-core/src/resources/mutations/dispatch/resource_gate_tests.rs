@@ -102,24 +102,6 @@ fn gate_accepts_node_message_content_and_escalate() {
     }
 }
 
-/// One mode can declare SEVERAL payload shapes. A node memory patch is either an
-/// edit or a triage; checking only the first-listed shape would reject the other
-/// outright, so both have to clear the gate.
-#[test]
-fn gate_accepts_every_payload_shape_a_mode_declares() {
-    for payload in [
-        serde_json::json!({ "content": "revised", "status": "draft" }),
-        serde_json::json!({ "action": "promote", "reason": "durable canon" }),
-    ] {
-        let it = item(
-            "cairn://p/cairn/1/1/builder/memories/1",
-            ChangeMode::Patch,
-            Some(payload.clone()),
-        );
-        assert!(gate(&it).is_ok(), "{payload} is a declared shape");
-    }
-}
-
 /// Artifact payloads are the addressed artifact's schema, resolved at write
 /// time, so the contract cannot enumerate them. They must clear this gate and be
 /// closed by the artifact handler against the real schema instead.

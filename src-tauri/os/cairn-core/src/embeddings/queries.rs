@@ -1,8 +1,8 @@
 //! Database queries for the Cohere embedding storage model.
 //!
 //! Two stores:
-//! - `resource_embeddings`: persisted corpus vectors (artifacts, issues, skills,
-//!   memories) keyed by canonical cairn:// URI. Queried in-engine for recall.
+//! - `resource_embeddings`: persisted corpus vectors (artifacts, issues, skills)
+//!   keyed by canonical cairn:// URI. Queried in-engine for recall.
 //! - `event_vibes`: persisted per-event vibe color. The event vector itself is
 //!   transient — computed by the async worker, used to assign a color, discarded.
 

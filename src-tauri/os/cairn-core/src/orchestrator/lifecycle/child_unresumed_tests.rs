@@ -361,33 +361,6 @@ async fn a_runless_turn_points_at_the_nodes_last_run() {
     );
 }
 
-/// A memory review runs after a turn ends and is not the work's own state, so it
-/// does not move the head.
-#[tokio::test]
-async fn a_memory_review_does_not_hide_the_episode() {
-    let db = migrated_db().await;
-    seed(&db).await;
-    orphan(&db, "turn-e", 2, AFTER_BOOT).await;
-    add_turn(
-        &db,
-        Turn {
-            id: "turn-m",
-            job: "child-job",
-            session: "child-session",
-            seq: 3,
-            state: "complete",
-            start_reason: "memory_review",
-            end_reason: None,
-            started: true,
-            ended_at: Some(AFTER_BOOT),
-            run: None,
-        },
-    )
-    .await;
-
-    assert_eq!(standing(&db).await[0].fingerprint(), "turn-e");
-}
-
 /// Two nodes on one child issue are two episodes. Sharing a key would make each
 /// tick's push overwrite the other's fingerprint, and the parent would be woken
 /// every thirty seconds for as long as both stood.

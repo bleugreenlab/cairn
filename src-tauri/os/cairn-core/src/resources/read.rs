@@ -16,7 +16,6 @@ use super::issue::{
     read_issue_executions,
 };
 use super::labels::{read_label, read_labels};
-use super::memories::{read_node_memories_collection, read_node_memory};
 use super::messages::{
     read_issue_messages, read_node_messages, read_project_message, read_project_messages,
 };
@@ -3922,31 +3921,6 @@ async fn render_resource_body(
         }
         CairnResource::ProjectSymbols { project, symbol } => {
             read_project_symbols(orch, &project, symbol.as_deref(), &params).await
-        }
-        CairnResource::NodeMemories {
-            project,
-            number,
-            exec_seq,
-            node_id,
-        } => {
-            if let Some(error) = reject_query_params("node memories", &params) {
-                error
-            } else {
-                read_node_memories_collection(orch, &project, number, exec_seq, &node_id).await
-            }
-        }
-        CairnResource::NodeMemory {
-            project,
-            number,
-            exec_seq,
-            node_id,
-            memory_seq,
-        } => {
-            if let Some(error) = reject_query_params("node memory", &params) {
-                error
-            } else {
-                read_node_memory(orch, &project, number, exec_seq, &node_id, memory_seq).await
-            }
         }
         CairnResource::NodeEras {
             project,

@@ -1619,138 +1619,65 @@ async fn resolve_pr_node_in_context(
     }
 
     let finish: Result<(), String> = async {
-    if let Some(issue_id) = issue_to_resolve {
-        if merge_context.has_triage_batch {
-            let result = match resolution {
-                PrNodeResolution::Merge => {
-                    crate::memories::db::resolve_triage_batch_on_merge(&db, issue_id).await
-                }
-                PrNodeResolution::Close => {
-                    crate::memories::db::revert_triage_batch_on_close(&db, issue_id).await
-                }
-            };
-            match result {
-                Ok(ids) if !ids.is_empty() => log::info!(
-                    "Resolved {} canon memory triage row(s) for issue {} via {:?}",
-                    ids.len(),
-                    issue_id,
-                    resolution
-                ),
-                Ok(_) => {}
-                Err(error) => log::warn!(
-                    "Memory triage {:?} reconciliation failed for issue {}: {}",
-                    resolution,
-                    issue_id,
-                    error
-                ),
+        let port = match resolution {
+            PrNodeResolution::Merge => "merge",
+            PrNodeResolution::Close => "close",
+        };
+        crate::pr_data::ports::fire_pr_node_port_for_owner(&db, owner_id, port).await?;
+        // A first-class `pr` action_run was `Blocked` while the PR was open;
+        // resolution completes it so the execution can finish. The durable MR owner
+        // is the producing job, so the action_run is found by parent_job_id. Legacy
+        // `create_pr` PRs have no action_run to flip; a single-job recompute covers
+        // that path. See CAIRN-1220.
+        match complete_pr_action_run_if_owner(&db, owner_id, now).await? {
+            Some(execution_id) => {
+                crate::execution::advancement::recompute_execution_jobs(orch, &execution_id)?
             }
+            None => crate::execution::advancement::recompute_job(orch, owner_id)?,
         }
-
-        if matches!(resolution, PrNodeResolution::Close) {
-            match crate::memories::db::discard_draft_memories_for_closed_issue(&db, issue_id).await
-            {
-                Ok(ids) if !ids.is_empty() => log::info!(
-                    "Discarded {} draft memory row(s) for closed issue {}",
-                    ids.len(),
-                    issue_id
-                ),
-                Ok(_) => {}
-                Err(error) => log::warn!(
-                    "Failed to discard draft memories for closed issue {}: {}",
-                    issue_id,
-                    error
-                ),
-            }
-        }
-    }
-
-    let port = match resolution {
-        PrNodeResolution::Merge => "merge",
-        PrNodeResolution::Close => "close",
-    };
-    crate::pr_data::ports::fire_pr_node_port_for_owner(&db, owner_id, port).await?;
-    // A first-class `pr` action_run was `Blocked` while the PR was open;
-    // resolution completes it so the execution can finish. The durable MR owner
-    // is the producing job, so the action_run is found by parent_job_id. Legacy
-    // `create_pr` PRs have no action_run to flip; a single-job recompute covers
-    // that path. See CAIRN-1220.
-    match complete_pr_action_run_if_owner(&db, owner_id, now).await? {
-        Some(execution_id) => {
-            crate::execution::advancement::recompute_execution_jobs(orch, &execution_id)?
-        }
-        None => crate::execution::advancement::recompute_job(orch, owner_id)?,
-    }
-    if let Err(e) = advance_producing_execution_after_pr_resolution(orch, &mr_id).await {
-        log::warn!(
-            "Failed to advance producing execution after PR resolution: {}",
-            e
-        );
-    }
-
-    if claimed && matches!(resolution, PrNodeResolution::Merge) {
-        if let Some(issue_id) = issue_to_resolve.map(str::to_string) {
-            let orch_for_memories = orch.clone();
-            cairn_common::task::spawn(async move {
-                let started = std::time::Instant::now();
-                match crate::memories::commands::confirm_and_spawn_drafts_for_merged_issue(
-                    orch_for_memories,
-                    &issue_id,
-                )
-                .await
-                {
-                    Ok(spawned) if !spawned.is_empty() => log::info!(
-                        "Confirmed draft memories for merged issue {} and spawned {} triage issue(s) in {:?}",
-                        issue_id,
-                        spawned.len(),
-                        started.elapsed()
-                    ),
-                    Ok(_) => log::info!(
-                        "Confirmed draft memories for merged issue {} with no triage issue spawned in {:?}",
-                        issue_id,
-                        started.elapsed()
-                    ),
-                    Err(error) => log::warn!(
-                        "Failed to confirm draft memories for merged issue {}: {}",
-                        issue_id,
-                        error
-                    ),
-                }
-            });
-        }
-
-        // The base-advance follow-up (importing origin's default, base checks,
-        // service and code-map notices, re-pointing children of the merged
-        // branch) touches no sibling branch and has no bearing on whether THIS
-        // PR is merged. It is best-effort and idempotent, so spawn it off the
-        // synchronous merge path: the resolution — and the "merging" button —
-        // returns immediately, and the reconcile lands in the background.
-        // Recorded as the merge attempt's own `merge_downstream` record, so any
-        // branch work or wake it causes is attributed to this merge.
-        let orch = orch.clone();
-        let owner_id = owner_id.to_string();
-        cairn_common::task::spawn(super::merge_metrics::downstream(async move {
-            let started = std::time::Instant::now();
-            let notified = crate::orchestrator::base_advance::notify_downstream_of_base_advance(
-                &orch, &owner_id,
-            )
-            .await;
-            if let Err(e) = &notified {
-                log::warn!("Failed to notify downstream jobs of base advance: {}", e);
-            }
-            log::info!(
-                "Deferred downstream base-advance reconcile for owner {} took {:?}",
-                owner_id,
-                started.elapsed()
+        if let Err(e) = advance_producing_execution_after_pr_resolution(orch, &mr_id).await {
+            log::warn!(
+                "Failed to advance producing execution after PR resolution: {}",
+                e
             );
-            notified
-        }));
-    }
+        }
 
-    if claimed {
-        announce_pr_resolution(orch, &merge_context);
+        if claimed && matches!(resolution, PrNodeResolution::Merge) {
+            // The base-advance follow-up (importing origin's default, base checks,
+            // service and code-map notices, re-pointing children of the merged
+            // branch) touches no sibling branch and has no bearing on whether THIS
+            // PR is merged. It is best-effort and idempotent, so spawn it off the
+            // synchronous merge path: the resolution — and the "merging" button —
+            // returns immediately, and the reconcile lands in the background.
+            // Recorded as the merge attempt's own `merge_downstream` record, so any
+            // branch work or wake it causes is attributed to this merge.
+            let orch = orch.clone();
+            let owner_id = owner_id.to_string();
+            cairn_common::task::spawn(super::merge_metrics::downstream(async move {
+                let started = std::time::Instant::now();
+                let notified =
+                    crate::orchestrator::base_advance::notify_downstream_of_base_advance(
+                        &orch, &owner_id,
+                    )
+                    .await;
+                if let Err(e) = &notified {
+                    log::warn!("Failed to notify downstream jobs of base advance: {}", e);
+                }
+                log::info!(
+                    "Deferred downstream base-advance reconcile for owner {} took {:?}",
+                    owner_id,
+                    started.elapsed()
+                );
+                notified
+            }));
+        }
+
+        if claimed {
+            announce_pr_resolution(orch, &merge_context);
+        }
+        Ok(())
     }
-    Ok(())
-    }.await;
+    .await;
     if let Err(error) = finish {
         report.resources.extend(
             crate::issues::status::pending_for_job(orch, owner_id, issue_resolution, error)

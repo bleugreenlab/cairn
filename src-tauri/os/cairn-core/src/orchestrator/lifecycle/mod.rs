@@ -17,7 +17,7 @@
 //! - [`stop`] — stop/kill/suspend paths
 //! - [`unanswered_calls`] — answering the tool calls an interrupted turn left open
 //! - [`review_push`] — review-push creation and turn-end emitters
-//! - [`finalize`] — warm transition, run finalization, memory-review completion
+//! - [`finalize`] — warm transition, run finalization
 
 mod backend_turn;
 mod child_attention;
@@ -51,14 +51,13 @@ pub(crate) use common::interrupt_turn;
 pub(crate) use common::live_turn_id_for_run;
 pub(crate) use common::set_exit_reason;
 pub(crate) use common::FailureOwner;
+pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 pub(crate) use finalize::{
-    current_session_closed, finalize_owned_completion, finalize_run_for_operator_compact,
-    finalize_run_for_recovery, interrupt_run_for_provider_depletion, memory_review_turn_ended,
-    record_run_cause_if_active, record_run_failure_if_active, release_and_stop_process,
-    release_owned_completion, transition_owned_completion_to_warm,
+    finalize_owned_completion, finalize_run_for_operator_compact, finalize_run_for_recovery,
+    interrupt_run_for_provider_depletion, record_run_cause_if_active, record_run_failure_if_active,
+    release_and_stop_process, release_owned_completion, transition_owned_completion_to_warm,
     LAUNCH_ATTACH_FAILED_EXIT_REASON,
 };
-pub use finalize::{fail_run, finalize_run, transition_to_warm_state, warm_provider_held_run};
 #[cfg(test)]
 pub(crate) use process_lifetime::RetireCause;
 pub(crate) use process_lifetime::{
@@ -115,11 +114,9 @@ pub(crate) use watchdog_recovery::{
 };
 
 #[cfg(test)]
-pub(crate) use finalize::finish_memory_review_if_due;
-#[cfg(test)]
 pub(crate) use finalize::{handle_session_crash, run_digest_reseed_fallback};
 #[cfg(test)]
-pub(crate) use review_push::{record_bounded_rearm_lookup_failure, review_artifact_ref};
+pub(crate) use review_push::record_bounded_rearm_lookup_failure;
 #[cfg(test)]
 pub(crate) use stop::{stop_session_internal, StopReason};
 
@@ -133,8 +130,6 @@ mod child_stall_tests;
 /// is one wake however many ticks and boots observe it.
 #[cfg(test)]
 mod child_unresumed_tests;
-#[cfg(test)]
-mod memory_review_tests;
 #[cfg(test)]
 mod watchdog_recovery_tests;
 
@@ -160,8 +155,7 @@ mod warm_completion_tests;
 /// CAIRN-1882: the work-turn idle edge is the single creator of a review push.
 /// These cover the canonical scenarios from `docs/attention-redesign.md`: a
 /// reviewable work-turn idle pushes exactly one `review:{issue}` to each watcher
-/// (never to the producing node), a memory-review turn end does not, an idle with
-/// no reviewable output does not, and successive idles supersede to one
+/// (never to the producing node), an idle with no reviewable output does not, and successive idles supersede to one
 /// undelivered row.
 #[cfg(test)]
 mod review_push_tests;

@@ -8,7 +8,6 @@ pub(super) mod dispatch;
 mod hash;
 mod labels;
 mod mcp;
-mod memories;
 mod models_accounts;
 pub(crate) mod models_clients;
 pub mod packs;
@@ -51,12 +50,6 @@ pub(crate) struct ResourceTargetHash {
 // `data` carries a structured, machine-readable echo of the post-mutation
 // state for UI renderers (e.g. the todos snapshot). `serde_json::Value` is not
 // `Eq`, so this struct is `PartialEq` only.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PromotedMemoryRef {
-    pub(crate) memory_id: String,
-    pub(crate) memory_uri: String,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResourceAppliedChange {
     pub(crate) index: usize,
@@ -65,7 +58,6 @@ pub(crate) struct ResourceAppliedChange {
     pub(crate) kind: String,
     pub(crate) summary: String,
     pub(crate) data: Option<serde_json::Value>,
-    pub(crate) promoted_memory: Option<PromotedMemoryRef>,
     /// A create-pr artifact stored under the caller's held store lock, whose
     /// pull-request sync the caller runs once it releases the lock.
     pub(crate) deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,

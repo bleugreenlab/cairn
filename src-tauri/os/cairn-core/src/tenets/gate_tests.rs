@@ -18,7 +18,7 @@ use crate::storage::{LocalDb, RowExt, SearchIndex};
 
 const NOW: i64 = 1_900_000_000;
 /// The one recipe on disk; it stands for any recipe, planning ones included.
-const RECIPE: &str = "memory-triage";
+const RECIPE: &str = "build";
 /// The planning thread's session run.
 const THREAD_RUN: &str = "run-thread";
 /// A coordinator working issue 9: an agent, but acting for no thread.
@@ -42,13 +42,13 @@ async fn env(name: &str) -> Env {
     std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
     std::fs::write(
-        config_dir.join("recipes/memory-triage.yaml"),
-        include_str!("../../../../packs/core/recipes/memory-triage.yaml"),
+        config_dir.join("recipes/build.yaml"),
+        include_str!("../../../../packs/core/recipes/build.yaml"),
     )
     .unwrap();
     std::fs::write(
-        config_dir.join("agents/integrator.md"),
-        include_str!("../../../../packs/core/agents/integrator.md"),
+        config_dir.join("agents/build.md"),
+        include_str!("../../../../packs/core/agents/build.md"),
     )
     .unwrap();
     let mut seed = format!(
@@ -221,7 +221,7 @@ async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
             },
         },
         Proposal {
-            statement: "Plan the memory triage now, not after the release.".into(),
+            statement: "Plan the migration now, not after the release.".into(),
             rationale: rationale.map(str::to_string),
             supersedes: None,
             origin: TenetOrigin::Standing,
@@ -429,7 +429,7 @@ async fn a_yes_releases_and_comments_on_the_held_issue() {
     assert_eq!(
         comments,
         vec![
-            "Tenet #1 approved by the operator (signed in as alice): Plan the memory triage \
+            "Tenet #1 approved by the operator (signed in as alice): Plan the migration \
              now, not after the release.\nRationale: Rejected: waiting, because the backlog \
              doubles by then.\nComment: after the release."
                 .to_string()
@@ -574,7 +574,7 @@ async fn a_filing_names_its_recipe_by_id() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/1/executions",
-        json!({"recipe": "MEMORY-Triage"}),
+        json!({"recipe": "BUILD"}),
     )
     .await
     .unwrap();
@@ -584,6 +584,6 @@ async fn a_filing_names_its_recipe_by_id() {
             "SELECT recipe_id FROM executions WHERE issue_id != 'ip'"
         )
         .await,
-        vec!["memory-triage".to_string()]
+        vec!["build".to_string()]
     );
 }

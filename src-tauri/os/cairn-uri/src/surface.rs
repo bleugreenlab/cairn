@@ -621,8 +621,6 @@ impl CairnResource {
             | Self::NodeBatch { .. }
             | Self::NodeMessages { .. }
             | Self::NodeProgress { .. }
-            | Self::NodeMemories { .. }
-            | Self::NodeMemory { .. }
             | Self::NodeEras { .. }
             | Self::NodeEra { .. }
             | Self::NodePages { .. }
