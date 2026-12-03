@@ -1022,6 +1022,21 @@ pub enum NodeCheckState {
     Unsupported,
 }
 
+impl NodeCheckState {
+    /// The final account of a lane, shared by retired pages and settled waits.
+    pub(crate) fn settled_label(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Unverified => "unverified",
+            Self::Failed => "failed",
+            Self::Running => "running",
+            Self::Pending => "no verdict recorded at this head",
+            Self::NotApplicable => "not applicable",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
 /// The lanes for the checks a contract declares that this build cannot run.
 fn unsupported_lanes<'a>(
     job_id: &str,
@@ -1091,6 +1106,17 @@ pub async fn node_check_statuses(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
+    // Retirement changes the coordinate being answered: the live branch may
+    // already be gone, and its cached applicability is not evidence about the
+    // last recorded head. Both the page and wait must read that head directly.
+    if let Some(retired) = node_retirement(orch, job_id).await {
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+            .await
+            .ok()?;
+        let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
+        return retired_statuses(orch, job_id, &db, &coords, &retired, WaveCadence::default())
+            .await;
+    }
     // Both branches go through one cache. While a wave runs, its lanes move
     // with nothing to announce each move, so the live branch is bounded by age
     // rather than fenced by invalidation; either way every concurrent observer
@@ -5484,6 +5510,20 @@ mod moved_wave_projection_tests {
         .await
         .unwrap();
         f.observe(&judged, true, "rust-lint-pass");
+
+        // A cached live projection must not answer a retired head's lanes.
+        let mut stale = test_status(
+            "rust-fmt",
+            "advisory",
+            "write",
+            NodeCheckState::NotApplicable,
+        );
+        stale.job_id = "job-a".to_string();
+        f.orch
+            .node_check_status_cache
+            .get_or_compute("job-a", || async { Some(vec![stale.clone()]) })
+            .await
+            .unwrap();
 
         let statuses = node_check_statuses(&f.orch, "job-a")
             .await

@@ -1665,11 +1665,15 @@ mod tests {
     }
 
     async fn wait_on_child(orch: &Orchestrator) -> serde_json::Value {
+        wait_on_child_suite(orch, None).await
+    }
+
+    async fn wait_on_child_suite(orch: &Orchestrator, suite: Option<&str>) -> serde_json::Value {
         let armed = record(
             Condition::Checks {
                 uri: "cairn://p/prj/2/1/builder/checks".into(),
                 job_id: "child".into(),
-                suite: None,
+                suite: suite.map(str::to_string),
             },
             None,
         );
@@ -1707,9 +1711,10 @@ mod tests {
         let lanes = value["lanes"].as_array().unwrap();
         assert_eq!(lanes.len(), 2, "{value}");
         assert!(
-            lanes
-                .iter()
-                .all(|lane| !lane.as_str().unwrap().contains("[no verdict]")),
+            lanes.iter().all(|lane| !lane
+                .as_str()
+                .unwrap()
+                .contains("[no verdict recorded at this head]")),
             "{value}"
         );
 
@@ -1739,6 +1744,60 @@ mod tests {
         assert_eq!(value["verdict"], "incomplete", "{value}");
         assert_eq!(value["verdictless"], serde_json::json!(["lint"]), "{value}");
         assert_eq!(value["retired"]["head"], "feedfacecafe0123", "{value}");
+
+        // Cancellation may not yet have marked the attempt terminal.
+        orch.db
+            .local
+            .execute(
+                "UPDATE turn_end_check_attempts SET state='submitted' WHERE id='a1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let value = wait_on_child_suite(&orch, Some("lint")).await;
+        assert_eq!(value["verdict"], "incomplete", "{value}");
+        assert_eq!(value["outcome"], "merged_before_settlement", "{value}");
+        assert!(
+            value["lanes"][0]
+                .as_str()
+                .unwrap()
+                .contains("no verdict recorded at this head"),
+            "{value}"
+        );
+        let section =
+            crate::execution::checks_turn_end::render_turn_end_checks_section(&orch, "child")
+                .await
+                .unwrap();
+        assert!(
+            section.contains("lint: no verdict recorded at this head"),
+            "{section}"
+        );
+
+        // Only a planner exclusion warrants not_applicable.
+        let json = orch
+            .db
+            .local
+            .query_text(
+                "SELECT plan_json FROM turn_end_check_attempts WHERE id='a1'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut plan: crate::execution::checks_turn_end::WavePlan =
+            serde_json::from_str(&json).unwrap();
+        plan.applicable_names.remove("lint");
+        orch.db
+            .local
+            .execute(
+                "UPDATE turn_end_check_attempts SET plan_json=?1 WHERE id='a1'",
+                (serde_json::to_string(&plan).unwrap(),),
+            )
+            .await
+            .unwrap();
+        let excluded = wait_on_child_suite(&orch, Some("lint")).await;
+        assert_eq!(excluded["verdict"], "not_applicable", "{excluded}");
+        assert_eq!(excluded["outcome"], "settled", "{excluded}");
     }
 
     /// A node that retired before any review wave recorded a plan has no lanes

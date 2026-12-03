@@ -3772,8 +3772,9 @@ fn push_check_lines(
             }
             NodeCheckState::Pending => match (cadence, existence) {
                 (None, _) => out.push_str(&format!(
-                    "- {}: no verdict recorded at this head\n",
-                    status.name
+                    "- {}: {}\n",
+                    status.name,
+                    status.state.settled_label()
                 )),
                 (Some(_), Some(LaneExistence::Absent)) => out.push_str(&format!(
                     "- {}: absent \u{2014} no lane has run it on this head\n",

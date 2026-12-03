@@ -336,18 +336,13 @@ impl ChecksSnapshot {
         self.statuses
             .iter()
             .map(|status| {
-                let state = match status.state {
-                    NodeCheckState::Passed => "passed",
-                    NodeCheckState::Unverified => "unverified",
-                    NodeCheckState::Failed => "failed",
-                    NodeCheckState::Running => "running",
-                    NodeCheckState::NotApplicable => "not applicable",
-                    NodeCheckState::Unsupported => "unsupported",
-                    // A pending lane in a SETTLED snapshot is one that stopped
-                    // without a verdict, so it says that rather than "pending",
-                    // which would read as "still queued".
-                    NodeCheckState::Pending if self.settlement.is_settled() => "no verdict",
-                    NodeCheckState::Pending => "pending",
+                let state = if self.settlement.is_settled() {
+                    status.state.settled_label()
+                } else {
+                    match status.state {
+                        NodeCheckState::Pending => "pending",
+                        state => state.settled_label(),
+                    }
                 };
                 let line = match format_status_annotation(status) {
                     Some(annotation) => format!("- {} [{state}] {annotation}", status.name),
@@ -458,9 +453,12 @@ pub(crate) async fn node_checks_settlement(
                 .unwrap_or_else(|| attempt.state.clone())
         })
     });
-    let wave_in_flight = durable_moving
-        || orch.turn_end_checks_in_flight(job_id)
-        || orch.write_checks_in_flight(job_id);
+    // Retirement is final even while cancellation is still unwinding the
+    // attempt's durable or in-memory state.
+    let wave_in_flight = retired.is_none()
+        && (durable_moving
+            || orch.turn_end_checks_in_flight(job_id)
+            || orch.write_checks_in_flight(job_id));
     let settlement = classify(&statuses, turn, wave_in_flight);
     Ok(ChecksSnapshot {
         statuses,
