@@ -78,12 +78,14 @@ pub(crate) mod parked_writes {
     ) -> (Arc<tokio::sync::Semaphore>, tokio::task::JoinHandle<()>) {
         db.limit_pooled_writes_for_test(1);
         let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
         let holder = {
-            let (db, release) = (db.clone(), release.clone());
+            let (db, release, held) = (db.clone(), release.clone(), held.clone());
             cairn_common::task::spawn(async move {
                 db.write(move |_conn| {
-                    let release = release.clone();
+                    let (release, held) = (release.clone(), held.clone());
                     Box::pin(async move {
+                        held.add_permits(1);
                         release.acquire().await.expect("open").forget();
                         Ok(())
                     })
@@ -92,12 +94,9 @@ pub(crate) mod parked_writes {
                 .unwrap();
             })
         };
-        until("the slot is held", || {
-            db.overdue_holders(Duration::ZERO, Duration::ZERO)
-                .iter()
-                .any(|holder| holder.kind == crate::storage::HolderKind::PooledWrite)
-        })
-        .await;
+        // A background writer can hold a slot before this transaction does.
+        // Only this transaction entering proves the slot we will release is held.
+        held.acquire().await.expect("open").forget();
         (release, holder)
     }
 
