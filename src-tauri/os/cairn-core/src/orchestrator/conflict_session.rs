@@ -1094,7 +1094,7 @@ pub(crate) enum RestoreProof {
     /// genuinely nothing a merge could discard.
     NothingToProve,
     /// The assessment ran over every path it was asked about.
-    Assessed(TipAssessment),
+    Assessed(Box<TipAssessment>),
     /// The proof could not be constructed at all — a missing coordinate, an
     /// unresolvable bookmark, a store that would not answer. Carries the reason,
     /// written for the requester.
@@ -1181,7 +1181,7 @@ pub(crate) fn assess_session_tip_exhaustively(
         jj, store, session, base, &basis, &deleted, &added, tip, scope, None,
     );
     assessment.newly_attested = newly_attested;
-    RestoreProof::Assessed(assessment)
+    RestoreProof::Assessed(Box::new(assessment))
 }
 
 fn assess_session_tip_within(
@@ -2870,13 +2870,13 @@ mod tests {
 
     #[test]
     fn a_proof_that_every_path_is_lossless_lets_the_replay_through() {
-        let proved = RestoreProof::Assessed(assessment(
+        let proved = RestoreProof::Assessed(Box::new(assessment(
             vec![
                 ("a.rs", RestoreVerdict::Lossless),
                 ("b.rs", RestoreVerdict::Lossless),
             ],
             0,
-        ));
+        )));
         assert_eq!(decide_replay(&proved, None), ReplayDecision::Proceed);
     }
 
@@ -2909,14 +2909,16 @@ mod tests {
 
     #[test]
     fn a_truncated_proof_refuses_because_it_answers_for_only_some_paths() {
-        let truncated =
-            RestoreProof::Assessed(assessment(vec![("a.rs", RestoreVerdict::Lossless)], 25));
+        let truncated = RestoreProof::Assessed(Box::new(assessment(
+            vec![("a.rs", RestoreVerdict::Lossless)],
+            25,
+        )));
         assert!(refusal(&truncated).contains("1 of 26"));
     }
 
     #[test]
     fn a_refusal_for_dropped_work_names_the_file_and_the_merged_view() {
-        let lossy = RestoreProof::Assessed(assessment(vec![("b.rs", drops())], 0));
+        let lossy = RestoreProof::Assessed(Box::new(assessment(vec![("b.rs", drops())], 0)));
         let refusal = refusal(&lossy);
         assert!(refusal.contains("`b.rs`"), "{refusal}");
         assert!(
@@ -2937,10 +2939,10 @@ mod tests {
             theirs: crate::jj::FileContent::Text("Y\nA\n".to_string()),
         };
         let verdict = crate::jj::assess_whole_file_restore(&sides);
-        let refusal = refusal(&RestoreProof::Assessed(assessment(
+        let refusal = refusal(&RestoreProof::Assessed(Box::new(assessment(
             vec![("mod.rs", verdict)],
             0,
-        )));
+        ))));
         assert!(refusal.contains("`mod.rs`"), "{refusal}");
         assert!(
             refusal.contains("\n+Y\n"),
@@ -2964,13 +2966,13 @@ mod tests {
 
     #[test]
     fn a_refusal_for_an_unjudged_path_offers_no_merged_file_because_there_is_none() {
-        let unjudged = RestoreProof::Assessed(assessment(
+        let unjudged = RestoreProof::Assessed(Box::new(assessment(
             vec![(
                 "logo.png",
                 RestoreVerdict::NotAssessed("one side is not UTF-8 text".to_string()),
             )],
             0,
-        ));
+        )));
         let refusal = refusal(&unjudged);
         assert!(refusal.contains("could not judge"), "{refusal}");
         assert!(
@@ -2986,8 +2988,11 @@ mod tests {
     fn a_stated_reason_carries_every_blocked_arm_through_with_a_caveat() {
         let blocked = [
             RestoreProof::Unavailable("the store would not answer".to_string()),
-            RestoreProof::Assessed(assessment(vec![("b.rs", drops())], 0)),
-            RestoreProof::Assessed(assessment(vec![("a.rs", RestoreVerdict::Lossless)], 9)),
+            RestoreProof::Assessed(Box::new(assessment(vec![("b.rs", drops())], 0))),
+            RestoreProof::Assessed(Box::new(assessment(
+                vec![("a.rs", RestoreVerdict::Lossless)],
+                9,
+            ))),
         ];
         for proof in &blocked {
             let ReplayDecision::ProceedOnStatedReason(caveat) =
@@ -3224,7 +3229,7 @@ mod tests {
         assert!(!covered.resolves_nothing());
         assert!(covered.every_path_is_resolved());
         assert_eq!(
-            decide_replay(&RestoreProof::Assessed(covered), None),
+            decide_replay(&RestoreProof::Assessed(Box::new(covered)), None),
             ReplayDecision::Proceed
         );
     }
@@ -3242,16 +3247,16 @@ mod tests {
             uncovered.unproven()[..],
             [("fence.rs", Unproven::DeletionOutpaced(_))]
         ));
-        let named = refusal(&RestoreProof::Assessed(uncovered));
+        let named = refusal(&RestoreProof::Assessed(Box::new(uncovered)));
         assert!(
             named.contains("`f98e1e1d` fence: refuse a stale grant (#4372)"),
             "{named}"
         );
         assert!(named.contains("between `fork` and `d2`"), "{named}");
 
-        let older = refusal(&RestoreProof::Assessed(deleted_assessment(outpaced(Some(
-            "ported into auth/",
-        )))));
+        let older = refusal(&RestoreProof::Assessed(Box::new(deleted_assessment(
+            outpaced(Some("ported into auth/")),
+        ))));
         assert!(
             older.contains(
                 "Your statement (\"ported into auth/\") covered the base's version of it at `d1`"
@@ -3274,7 +3279,7 @@ mod tests {
         nothing.unresolved = vec!["list.txt".to_string()];
         nothing.uncovered_deletions = 1;
         assert!(nothing.resolves_nothing());
-        let both = refusal(&RestoreProof::Assessed(nothing));
+        let both = refusal(&RestoreProof::Assessed(Box::new(nothing)));
         assert!(both.contains("resolves none"), "{both}");
         assert!(both.contains("- `list.txt`"), "{both}");
         assert!(both.contains("`f98e1e1d`"), "{both}");
@@ -3401,7 +3406,7 @@ mod tests {
         one_sided.unresolved = vec!["list.txt".to_string(), "other.txt".to_string()];
         assert!(one_sided.resolves_nothing());
         assert!(!one_sided.every_path_is_resolved());
-        let proof = RestoreProof::Assessed(one_sided);
+        let proof = RestoreProof::Assessed(Box::new(one_sided));
         for reason in [None, Some("trust me")] {
             let ReplayDecision::Refuse(refusal) = decide_replay(&proof, reason) else {
                 panic!("nothing resolved must refuse with {reason:?}");
@@ -3441,7 +3446,7 @@ mod tests {
             "the page must not claim both sides while a file is one-sided"
         );
         assert_eq!(
-            decide_replay(&RestoreProof::Assessed(partly), None),
+            decide_replay(&RestoreProof::Assessed(Box::new(partly)), None),
             ReplayDecision::Proceed
         );
     }
@@ -3450,7 +3455,10 @@ mod tests {
     /// passed does not get labelled as an accepted risk.
     #[test]
     fn a_stated_reason_on_a_clean_proof_is_still_a_plain_proceed() {
-        let clean = RestoreProof::Assessed(assessment(vec![("a.rs", RestoreVerdict::Lossless)], 0));
+        let clean = RestoreProof::Assessed(Box::new(assessment(
+            vec![("a.rs", RestoreVerdict::Lossless)],
+            0,
+        )));
         assert_eq!(
             decide_replay(&clean, Some("just in case")),
             ReplayDecision::Proceed

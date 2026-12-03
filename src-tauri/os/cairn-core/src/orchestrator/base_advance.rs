@@ -6953,7 +6953,7 @@ mod real_store_collision_tests {
         assert!(crate::jj::commits_contained_in(
             &fx.jj,
             &fx.store,
-            &[theirs.clone()],
+            std::slice::from_ref(&theirs),
             &crate::jj::bookmark_commit(&fx.jj, &fx.store, branch).unwrap()
         )
         .unwrap()
