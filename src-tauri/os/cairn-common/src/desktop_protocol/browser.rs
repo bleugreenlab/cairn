@@ -121,6 +121,14 @@ pub enum BrowserCommand {
     },
 }
 
+/// The error a desktop host replies with to a [`BrowserCommand::Bridge`] whose
+/// webview has not committed its first navigation. Until then WebKit (through
+/// wry) queues an evaluated script and never invokes its completion, so the
+/// host refuses the eval and answers at once instead of leaving the awaiter to
+/// time out.
+pub const BRIDGE_PAGE_NOT_COMMITTED: &str =
+    "page has not loaded yet; retry once navigation commits";
+
 pub const MAX_CAPTURE_PAYLOAD_BYTES: usize = 256 * 1024;
 
 pub const MAX_CAPTURES_PER_BATCH: usize = 128;
