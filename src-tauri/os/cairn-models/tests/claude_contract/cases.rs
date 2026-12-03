@@ -1773,8 +1773,9 @@ pub fn account_email_never_reaches_the_model(env: &ContractEnv, prepare: bool) -
 }
 
 /// Diagnostic rather than a claimed host-handoff fix: the real CLI owns all
-/// cancellation text. MCP release and the CLI's tool-result frame establish
-/// the two orderings; no grace timer is used as evidence of consumption.
+/// cancellation text. The CLI's message-stop frame establishes that streaming
+/// ended before interruption; MCP release and the tool-result frame establish
+/// consumption. No grace timer is used as evidence of either ordering.
 pub fn interrupt_context_probe(env: &ContractEnv, consumed: bool, cold: bool) -> CaseResult {
     interrupt_context_case(env, consumed, cold, MCP_TOOL_TEXT, false)
 }
@@ -1845,6 +1846,7 @@ fn interrupt_context_case(
         gate.wait(),
         "waiting for the MCP call to reach the response barrier",
     )?;
+    wait_for_tool_message_stop(c, &mut session)?;
     if consumed {
         gate.release();
         c.some(
@@ -1919,6 +1921,23 @@ fn interrupt_context_case(
     })
 }
 
+/// Tool execution can start before the CLI finishes the assistant stream.
+/// Observe its message-stop frame while the MCP response is still held, so
+/// interruption cannot race between streaming and tool execution. The deadline
+/// only bounds a missing-frame failure; elapsed time never establishes ordering.
+fn wait_for_tool_message_stop(c: Check, session: &mut Session) -> CaseResult {
+    let stopped = |frame: &crate::env::Frame| {
+        frame.kind() == "stream_event" && frame.raw["event"]["type"] == "message_stop"
+    };
+    if !session.frames.iter().any(stopped) {
+        c.some(
+            session.until(Duration::from_secs(60), stopped),
+            "CLI message-stop emission before interrupting held tools",
+        )?;
+    }
+    Ok(())
+}
+
 /// One sibling has actually returned while the other's response remains held.
 /// The CLI, not the fake, decides which results survive interruption.
 pub fn interrupt_context_mixed_siblings() -> CaseResult {
@@ -1939,6 +1958,7 @@ pub fn interrupt_context_mixed_siblings() -> CaseResult {
             }),
             "read sibling consumed before interruption",
         )?;
+        wait_for_tool_message_stop(c, &mut session)?;
         c.ok(
             session
                 .control
