@@ -213,7 +213,7 @@ fn handle_selected_model_capacity_failure(
     };
     let next_attempt = completed_retries + 1;
     if next_attempt > CAPACITY_RETRY_DELAYS.len() as u32 {
-        match hold_at_capacity(orch, run_db, run_id, session_id, &target, owner) {
+        match hold_at_capacity(orch, run_db, run_id, &target, owner) {
             CapacityHoldOutcome::Armed => return true,
             CapacityHoldOutcome::StaleOwner => return false,
             CapacityHoldOutcome::Unarmed => {}
@@ -351,11 +351,12 @@ enum CapacityHoldOutcome {
 ///
 /// Only an unarmed hold permits exact-owner failure fallback. Once persisted,
 /// the hold owns recovery even if its process occupancy could not be released.
+/// The hold writes nothing to the transcript: while it lasts it is the job's
+/// state, which its chat reads live (`Orchestrator::job_provider_hold`).
 fn hold_at_capacity(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
     run_id: &str,
-    session_id: Option<&str>,
     target: &CapacityRetryTarget,
     owner: &crate::agent_process::process::ProcessTurnOwner,
 ) -> CapacityHoldOutcome {
@@ -392,13 +393,10 @@ fn hold_at_capacity(
             crate::orchestrator::wakes::yield_and_arm_provider_limit_hold(&db, observation).await
         }
     });
-    let hold = match armed {
-        Ok(hold) => hold,
-        Err(error) => {
-            log::warn!("Could not hold run {run_id} at Codex capacity: {error}");
-            return CapacityHoldOutcome::Unarmed;
-        }
-    };
+    if let Err(error) = armed {
+        log::warn!("Could not hold run {run_id} at Codex capacity: {error}");
+        return CapacityHoldOutcome::Unarmed;
+    }
     let warmed = orch.process_state.transition_to_warm_if_owned(owner);
     drop(launch_guard);
     if !warmed {
@@ -414,27 +412,6 @@ fn hold_at_capacity(
         );
     }
     crate::backends::codex::emit_codex_run_turn_completed(&orch.services.emitter, run_id);
-    if hold.observed_count == 1 {
-        let note = format!(
-            "{}. The node holds and re-checks every {} minutes, or sooner if an account changes; continue it to retry now.",
-            refusal.reason,
-            crate::orchestrator::wakes::SUPPLY_RECHECK_SECS / 60
-        );
-        if let Err(error) = crate::messages::transcript::insert_system_message_sync(
-            orch,
-            run_id,
-            session_id,
-            Some(&target.cairn_turn_id),
-            &note,
-            serde_json::json!({
-                "provider": "codex",
-                "kind": "selected_model_capacity_hold",
-                "holdId": hold.id,
-            }),
-        ) {
-            log::warn!("Failed to record the Codex capacity hold for run {run_id}: {error}");
-        }
-    }
     CapacityHoldOutcome::Armed
 }
 
@@ -1752,7 +1729,7 @@ mod tests {
             &owner
         ));
         assert_eq!(
-            hold_at_capacity(&orch, &db, "r", Some("s"), &target, &owner),
+            hold_at_capacity(&orch, &db, "r", &target, &owner),
             CapacityHoldOutcome::StaleOwner
         );
         assert_eq!(
@@ -3103,15 +3080,21 @@ mod tests {
         assert_eq!(hold.retry_not_before, None, "no reset is inferred");
         let due = hold.updated_at + SUPPLY_RECHECK_SECS;
         assert_eq!(hold.next_due_at(), Some(due), "a bounded re-check");
-        assert_eq!(
-            db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE data LIKE '%selected_model_capacity_hold%'",
-                (),
-            )
+        let line = orch
+            .job_provider_hold("j")
             .await
-            .unwrap(),
-            Some(1),
-            "the hold says what it waits for and when it asks again"
+            .expect("the child's chat shows its hold");
+        assert_eq!(
+            (line.resumes_at, line.rechecks_at),
+            (None, Some(due)),
+            "the hold says when it asks again, as state rather than a transcript row"
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM events WHERE data LIKE '%holdId%'", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "arming writes no transcript row"
         );
 
         assert_eq!(

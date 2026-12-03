@@ -27,8 +27,8 @@ impl Orchestrator {
         )
     }
 
-    /// [`Self::provider_usage_pool`] with the holds on the provider as a whole,
-    /// as the providers page renders it.
+    /// [`Self::provider_usage_pool`] with the jobs held on the provider, as
+    /// the providers page and Fleet render it.
     pub async fn provider_usage_pool_with_holds(
         &self,
         backend: &str,
@@ -39,8 +39,9 @@ impl Orchestrator {
         pool
     }
 
-    /// The active holds on `backend` that no account carries, across every
-    /// open database. A database that fails to answer is skipped, in the log.
+    /// The active holds on `backend`, on any of its accounts or none, across
+    /// every open database. A database that fails to answer is skipped, in the
+    /// log.
     async fn provider_holds(&self, backend: &str) -> Vec<ProviderHold> {
         let mut rows = Vec::new();
         for db in self.db.all_dbs().await {
@@ -52,7 +53,7 @@ impl Orchestrator {
                         let mut found = conn
                             .query(
                                 "SELECT resume_gate, retry_not_before FROM provider_limit_holds
-                                 WHERE backend = ?1 AND state = 'active' AND account_id IS NULL
+                                 WHERE backend = ?1 AND state = 'active'
                                    AND boundary_source <> 'queue'",
                                 (backend.as_str(),),
                             )
@@ -83,37 +84,31 @@ impl Orchestrator {
                 return None;
             }
         };
-        let job = job_id.to_string();
-        let row = db
-            .read(move |conn| {
-                let job = job.clone();
-                Box::pin(async move {
-                    let mut found = conn
-                        .query(
-                            "SELECT backend, resume_gate, retry_not_before FROM provider_limit_holds
-                             WHERE job_id = ?1 AND state = 'active' AND boundary_source <> 'queue'
-                             ORDER BY created_at DESC LIMIT 1",
-                            (job.as_str(),),
-                        )
-                        .await?;
-                    match found.next().await? {
-                        Some(row) => Ok(Some((row.text(0)?, row.opt_text(1)?, row.opt_i64(2)?))),
-                        None => Ok(None),
-                    }
-                })
-            })
-            .await;
-        match row {
-            Ok(row) => row.map(|(backend, gate, reset)| JobProviderHold {
-                backend,
-                reason: hold_reason(gate.as_deref()),
-                resumes_at: reset.filter(|_| gate.is_none()),
-            }),
+        let hold = match crate::orchestrator::wakes::active_provider_hold(&db, job_id).await {
+            Ok(hold) => hold?,
             Err(error) => {
                 log::warn!("Could not read job {job_id}'s provider hold: {error}");
-                None
+                return None;
             }
-        }
+        };
+        let account = hold.account_id.as_deref().and_then(|id| {
+            self.get_credential_store()?
+                .accounts
+                .into_iter()
+                .find(|account| account.id == id)
+        });
+        // Only an ungated hold resumes on the clock.
+        let resumes_at = hold.retry_not_before.filter(|_| hold.resume_gate.is_none());
+        Some(JobProviderHold {
+            reason: hold_reason(hold.resume_gate.as_deref()),
+            resumes_at,
+            rechecks_at: resumes_at.is_none().then(|| hold.next_due_at()).flatten(),
+            account_label: account.as_ref().map(|account| account.label.clone()),
+            account_hold: account
+                .and_then(|account| account.health?.held)
+                .filter(|_| resumes_at.is_none()),
+            backend: hold.backend,
+        })
     }
 }
 

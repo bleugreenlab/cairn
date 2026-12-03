@@ -821,18 +821,30 @@ async fn a_credits_message_before_a_generic_error_holds() {
         .await,
         replacement
     );
-    let note = text(
-        &db,
-        "SELECT data FROM events WHERE run_id=?1 AND data LIKE '%provider_limit_hold%'",
-        "run",
-    )
-    .await;
-    assert!(
-        note.replace('\\', "")
-            .contains(r#""depletionKind":"credits""#),
-        "{note}"
+    // The hold is state, not a transcript row: it names the refused account,
+    // and that account's own hold says why, which the chat line reads.
+    assert_eq!(hold.account_id.as_deref(), Some(exhausted.as_str()));
+    let held = orch
+        .provider_usage_pool("claude", None)
+        .accounts
+        .into_iter()
+        .find(|account| account.account_id == exhausted)
+        .and_then(|account| account.held)
+        .expect("the exhausted account is held");
+    assert_eq!(
+        held.kind,
+        cairn_models::types::usage::AccountHoldKind::Credits
     );
-    assert!(note.contains(exhausted.as_str()), "{note}");
+    assert_eq!(
+        common::scalar_i64_by_id(
+            &db,
+            "SELECT COUNT(*) FROM events WHERE run_id=?1 AND event_type='system:message'",
+            "run"
+        )
+        .await,
+        0,
+        "arming the hold writes no notice"
+    );
 }
 
 #[tokio::test]

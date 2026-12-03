@@ -341,15 +341,6 @@ fn next_reset_in_zone<T: chrono::TimeZone>(
     None
 }
 
-/// Why an account stopped serving, as a predicate on its name.
-fn depletion_why(depletion: ProviderDepletion) -> &'static str {
-    match depletion {
-        ProviderDepletion::RollingWindow { .. } => "reached its usage limit",
-        ProviderDepletion::Credits => "has no usage credits left",
-        ProviderDepletion::TermsAcceptance => "must accept Anthropic's updated Consumer Terms",
-    }
-}
-
 /// The hold a depletion puts on its account when no clock lifts it.
 fn account_hold_kind(depletion: ProviderDepletion) -> Option<AccountHoldKind> {
     match depletion {
@@ -375,7 +366,9 @@ const TERMS_REFUSAL_UNSEEN: &str = "Anthropic's updated Consumer Terms and Priva
 /// Fail the account over when policy allows, then yield the refused turn and arm
 /// the hold that owns it. Returns whether the account's health was persisted.
 /// On `Err` neither the yield nor the hold landed, and the caller settles the
-/// turn as the refusal it observed.
+/// turn as the refusal it observed. The hold writes nothing to the transcript:
+/// while it lasts it is the job's state, which its chat reads live
+/// (`Orchestrator::job_provider_hold`).
 fn hold_claude_provider_limit(
     host: &ClaudeReaderHost,
     report: ProviderLimitReport<'_>,
@@ -419,13 +412,10 @@ fn hold_claude_provider_limit(
         block_recorded,
     );
     let quarantined = rotation.is_some();
-    let switched_to = rotation
+    let switched = rotation
         .as_ref()
-        .and_then(|rotation| rotation.replacement.clone());
-    let explicitly_pinned = rotation
-        .as_ref()
-        .is_some_and(|rotation| rotation.explicitly_pinned);
-    let (mut reset, source) = if switched_to.is_some() {
+        .is_some_and(|rotation| rotation.replacement.is_some());
+    let (mut reset, source) = if switched {
         (Some(now), "account_switch")
     } else if credits {
         // Credits do not refill on a clock Cairn can see.
@@ -440,7 +430,7 @@ fn hold_claude_provider_limit(
     // when the first account it may select can serve again, which is this
     // account's own reset only when no other comes sooner. An explicit pin
     // waits on its own account.
-    let mut boundary_account: Option<(String, String)> = None;
+    let mut boundary_account: Option<String> = None;
     if let Some(rotation) = rotation
         .as_ref()
         .filter(|rotation| rotation.replacement.is_none() && !rotation.explicitly_pinned)
@@ -456,8 +446,7 @@ fn hold_claude_provider_limit(
         {
             if account != rotation.target.account_id {
                 reset = Some(at);
-                let label = account_label(&rotation.accounts, &account);
-                boundary_account = Some((account, label));
+                boundary_account = Some(account);
             }
         }
     }
@@ -498,110 +487,32 @@ fn hold_claude_provider_limit(
         run_id: host.run_id.clone(),
         turn_id: turn_id.clone(),
         backend: "claude".to_string(),
-        account_id: account_id.clone(),
+        account_id,
         retry_not_before: reset,
         boundary_source: source.to_string(),
         observed_text: text.map(str::to_string),
         resume_gate: tool_in_flight.then_some(RESUME_GATE_TOOL_IN_FLIGHT),
-        boundary_account_id: boundary_account.as_ref().map(|(id, _)| id.clone()),
+        boundary_account_id: boundary_account,
         now,
     };
     let db = host.run_db.clone();
     let emitter = host.orch.services.emitter.clone();
-    let held_turn = turn_id.clone();
-    let armed = run_backend_db(CLAUDE_BACKEND_NAME, async move {
-        let hold = yield_and_arm_provider_limit_hold(&db, observation).await?;
-        let change = cairn_db::changes::turn_db_change_for_id(&db, &held_turn, "update").await;
+    run_backend_db(CLAUDE_BACKEND_NAME, async move {
+        yield_and_arm_provider_limit_hold(&db, observation).await?;
+        let change = cairn_db::changes::turn_db_change_for_id(&db, &turn_id, "update").await;
         let _ = emitter.emit("db-change", change);
-        Ok::<_, String>(hold)
-    });
-    let hold = armed?;
+        Ok::<_, String>(())
+    })?;
     crate::orchestrator::lifecycle::warm_provider_held_run(&host.orch, &host.run_id);
     // The warm process carries the exhausted account's credentials; the resumed
     // turn must cold-start on the replacement pin.
-    if switched_to.is_some()
+    if switched
         && matches!(
             host.orch.process_state.get_occupancy(&host.run_id),
             Some(crate::agent_process::process::RunOccupancy::Idle)
         )
     {
         crate::orchestrator::lifecycle::release_and_stop_process(&host.orch, &host.run_id);
-    }
-    if hold.observed_count == 1 {
-        let account = rotation
-            .as_ref()
-            .map(|rotation| rotation.old_label.clone())
-            .unwrap_or_else(|| "Claude".to_string());
-        let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
-        let why = depletion_why(depletion);
-        let content = if tool_in_flight {
-            // Account bookkeeping and the repin above still happened; only the
-            // automatic resume is withheld.
-            let resume = match (&switched_to, reset) {
-                (Some((_, to)), _) => {
-                    format!("Switched this session to {to}; continue once to resume on it.")
-                }
-                (None, Some(at)) => format!(
-                    "Continue once to resume after the provider reset at {}.",
-                    stamp(at)
-                ),
-                (None, None) => {
-                    "Continue once to resume when the account is available again.".to_string()
-                }
-            };
-            format!("{account} {why} while a tool call was still waiting for its result, so Cairn did not resume automatically: resuming could run that tool call again. {resume}")
-        } else if let Some((_, to)) = &switched_to {
-            format!("{account} {why}. Switched this session to {to}; the unfinished work will continue on it automatically.")
-        } else if explicitly_pinned {
-            match reset {
-                Some(at) => format!("The Claude account chosen for this execution, {account}, {why}. Work is held until its reset at {}, then will continue automatically. To resume sooner, choose another account or Automatic, then continue.", stamp(at)),
-                None => format!("The Claude account chosen for this execution, {account}, {why}. Work remains held; choose another account or Automatic, then continue."),
-            }
-        } else {
-            let none_left = if quarantined {
-                " and no other eligible Claude account is available"
-            } else {
-                ""
-            };
-            match reset {
-                Some(at) if boundary_account.is_some() => {
-                    let (_, first) = boundary_account.as_ref().expect("checked above");
-                    format!("{account} {why}{none_left}. Work is held until {first} resets at {}, then account selection runs again and the work continues automatically.", stamp(at))
-                }
-                _ if hold_kind.is_some() => format!("{account} {why}{none_left}. Work remains held until an operator continues it."),
-                Some(at) => format!("{account} reached its usage limit{none_left}. Work is held until the provider reset at {}, then will continue automatically.", stamp(at)),
-                None => format!("{account} reached its usage limit{none_left}, without a readable reset time. Work remains held until an operator continues it."),
-            }
-        };
-        // Only the operator lifts a hold, so the note says how.
-        let content = match (hold_kind, account_id.as_deref()) {
-            (Some(kind), Some(id)) => format!(
-                "{content} {}",
-                kind.operator_action(&signed_in_as(&host.orch, id))
-            ),
-            _ => content,
-        };
-        let (to_id, to_label) = switched_to.clone().unzip();
-        crate::messages::transcript::insert_system_message_sync(
-            &host.orch,
-            &host.run_id,
-            host.session_id.as_deref(),
-            Some(&turn_id),
-            &content,
-            serde_json::json!({"provider":"claude","kind":"provider_limit_hold",
-                "retryNotBefore":reset,"boundarySource":source,
-                "depletionKind": match depletion {
-                    ProviderDepletion::RollingWindow { .. } => "rolling_window",
-                    ProviderDepletion::Credits => "credits",
-                    ProviderDepletion::TermsAcceptance => "terms_acceptance",
-                },
-                "fromAccountId":account_id,
-                "fromAccountLabel":rotation.as_ref().map(|rotation| rotation.old_label.clone()),
-                "toAccountId":to_id,"toAccountLabel":to_label,
-                "explicitlyPinned":explicitly_pinned,
-                "boundaryAccountId":boundary_account.as_ref().map(|(id, _)| id.clone()),
-                "resumeGate":tool_in_flight.then_some(RESUME_GATE_TOOL_IN_FLIGHT)}),
-        )?;
     }
     Ok(quarantined)
 }
@@ -928,6 +839,65 @@ mod account_reach_tests {
         assert_eq!(hold.boundary_account_id, None);
     }
 
+    // A hold is the job's state while it lasts, never a transcript row: its
+    // chat line and the provider's Fleet lane both read it off the hold, and
+    // the line is gone once the hold is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_hold_is_live_state_and_writes_no_transcript_row() {
+        use cairn_models::types::pool::{JobProviderHold, ProviderHold, ProviderHoldReason};
+        let f = fixture("hold-is-state").await;
+        f.orch
+            .set_project_overrides(
+                "p",
+                Some(crate::credentials::AccountOverrides {
+                    anthropic_account_id: Some(f.refused.clone()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        limit_both(&f).await;
+        let reset = f.now + 2 * HOUR;
+
+        assert_eq!(
+            f.db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE run_id='run' AND event_type='system:message'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "arming writes no notice"
+        );
+        assert_eq!(
+            f.orch.job_provider_hold("a").await,
+            Some(JobProviderHold {
+                backend: "claude".to_string(),
+                reason: ProviderHoldReason::UsageLimit,
+                resumes_at: Some(reset),
+                rechecks_at: None,
+                account_label: Some("Work Max".to_string()),
+                account_hold: None,
+            })
+        );
+        assert_eq!(
+            f.orch
+                .provider_usage_pool_with_holds("claude", None)
+                .await
+                .provider_holds,
+            vec![ProviderHold {
+                reason: ProviderHoldReason::UsageLimit,
+                jobs: 1,
+                resumes_at: Some(reset),
+            }],
+            "a hold on an account counts on the provider's lane"
+        );
+
+        crate::orchestrator::wakes::cancel_provider_limit_holds_for_job(&f.db, "a")
+            .await
+            .unwrap();
+        assert_eq!(f.orch.job_provider_hold("a").await, None);
+    }
+
     async fn successors(f: &Fixture) -> Option<i64> {
         f.db.query_opt_i64(
             "SELECT COUNT(*) FROM turns WHERE predecessor_id='turn' AND start_reason='wait_resolved'",
@@ -1197,14 +1167,6 @@ fn rate_limit_retry_target(
     }))
 }
 
-fn account_label(accounts: &[crate::credentials::AccountInfo], account_id: &str) -> String {
-    accounts
-        .iter()
-        .find(|account| account.id == account_id)
-        .map(|account| account.label.clone())
-        .unwrap_or_else(|| account_id.to_string())
-}
-
 /// Apply a verified depletion of the turn's pinned account.
 ///
 /// Health is persisted against the exact pinned account before any
@@ -1223,13 +1185,11 @@ fn account_label(accounts: &[crate::credentials::AccountInfo], account_id: &str)
 /// policy allows one and an eligible account remains.
 struct AccountRotation {
     target: RateLimitRetryTarget,
-    old_label: String,
-    /// `(account id, label)` the session is now pinned to.
-    replacement: Option<(String, String)>,
+    /// The account the session is now pinned to.
+    replacement: Option<String>,
     explicitly_pinned: bool,
     /// The account the routing policy names, if it names one.
     explicit_policy: Option<String>,
-    accounts: Vec<crate::credentials::AccountInfo>,
 }
 
 /// Record a depleted account's health, then repin the session away from it.
@@ -1287,8 +1247,6 @@ fn rotate_depleted_account(
         return None;
     }
 
-    let accounts = orch.list_accounts(target.project_id.as_deref());
-    let old_label = account_label(&accounts, &target.account_id);
     let snapshot_override = crate::orchestrator::session::snapshot_account_override(orch, run_id)
         .ok()
         .flatten();
@@ -1328,24 +1286,15 @@ fn rotate_depleted_account(
             }
         });
         match repinned {
-            Ok(true) => {
-                let label = account_label(&accounts, &replacement_id);
-                Some((replacement_id, label))
-            }
+            Ok(true) => Some(replacement_id),
             // A concurrent repin won; report the durable winner.
-            Ok(false) => {
-                let winner = crate::storage::run_db_blocking({
-                    let db = run_db.clone();
-                    let session_id = target.session_id.clone();
-                    move || async move { crate::sessions::queries::get(&db, &session_id).await }
-                })
-                .ok()
-                .and_then(|session| session.account_id);
-                winner.map(|id| {
-                    let label = account_label(&accounts, &id);
-                    (id, label)
-                })
-            }
+            Ok(false) => crate::storage::run_db_blocking({
+                let db = run_db.clone();
+                let session_id = target.session_id.clone();
+                move || async move { crate::sessions::queries::get(&db, &session_id).await }
+            })
+            .ok()
+            .and_then(|session| session.account_id),
             Err(error) => {
                 log::warn!("Failed to atomically repin depleted Claude account: {error}");
                 return None;
@@ -1357,11 +1306,9 @@ fn rotate_depleted_account(
     let explicit_policy = explicit_policy.map(str::to_string);
     Some(AccountRotation {
         target,
-        old_label,
         replacement,
         explicitly_pinned,
         explicit_policy,
-        accounts,
     })
 }
 

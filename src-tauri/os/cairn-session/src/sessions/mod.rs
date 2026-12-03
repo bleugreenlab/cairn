@@ -238,7 +238,7 @@ pub async fn conversation_residence(
         ("usage_baseline", &mut residence.usage_baseline),
     ] {
         *slot = db
-            .query_all(&latest(column), params![session_id, backend_id], |row| {
+            .query_all(latest(column), params![session_id, backend_id], |row| {
                 row.opt_text(0)
             })
             .await

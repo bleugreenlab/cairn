@@ -1163,6 +1163,25 @@ pub async fn load_active_provider_limit_holds(
     .map_err(|error| error.to_string())
 }
 
+/// `job_id`'s active hold on its provider, if it has one. A queue hold is the
+/// run queue's seat, not the provider's, and is not one.
+pub async fn active_provider_hold(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<ProviderLimitHold>, String> {
+    db.query_opt(
+        format!(
+            "SELECT {COLUMNS} FROM provider_limit_holds
+              WHERE job_id = ?1 AND state = 'active' AND boundary_source <> 'queue'
+              ORDER BY created_at DESC LIMIT 1"
+        ),
+        (job_id.to_string(),),
+        from_row,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub async fn cancel_provider_limit_holds_for_job(db: &LocalDb, job_id: &str) -> Result<(), String> {
     let job_id = job_id.to_string();
     db.write(move |conn| {

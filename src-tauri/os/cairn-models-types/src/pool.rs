@@ -36,9 +36,9 @@ pub struct ProviderPoolSnapshot {
     pub unsupported_reason: Option<String>,
     /// The OLDEST contributing capture, so "Updated" never overstates freshness.
     pub captured_at: Option<i64>,
-    /// Work held on this provider as a whole, not on one of its accounts: an
-    /// accountless provider (Antigravity) is held here when its CLI reports a
-    /// usage limit or that it is signed out. One entry per kind of hold.
+    /// Every job held on this provider, whichever account (if any) it ran on,
+    /// one entry per kind of hold. Each job's chat shows its own hold from the
+    /// same rows (see [`JobProviderHold`]).
     #[serde(default)]
     pub provider_holds: Vec<ProviderHold>,
 }
@@ -65,6 +65,16 @@ pub struct JobProviderHold {
     pub reason: ProviderHoldReason,
     /// The reset the provider printed, when the hold resumes on it.
     pub resumes_at: Option<i64>,
+    /// When a hold with no printed reset next asks by itself whether its work
+    /// can run. `None` when it resumes on `resumes_at` or waits for the
+    /// operator.
+    pub rechecks_at: Option<i64>,
+    /// The label of the account the provider refused, when the work ran on one.
+    pub account_label: Option<String>,
+    /// The refusal that holds that account out of rotation until its operator
+    /// acts, when one does and no printed reset ends the wait: what the
+    /// operator does to resume the work.
+    pub account_hold: Option<AccountHold>,
 }
 
 /// The held work of one [`ProviderHoldReason`].
