@@ -36,6 +36,47 @@ pub struct ProviderPoolSnapshot {
     pub unsupported_reason: Option<String>,
     /// The OLDEST contributing capture, so "Updated" never overstates freshness.
     pub captured_at: Option<i64>,
+    /// Work held on this provider as a whole, not on one of its accounts: an
+    /// accountless provider (Antigravity) is held here when its CLI reports a
+    /// usage limit or that it is signed out. One entry per kind of hold.
+    #[serde(default)]
+    pub provider_holds: Vec<ProviderHold>,
+}
+
+/// Why work on a whole provider is held.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderHoldReason {
+    /// The provider's CLI is signed out; the operator signs in themselves.
+    AuthenticationRequired,
+    /// The provider reported a usage limit.
+    UsageLimit,
+    /// Held for the operator to check before resuming (a tool call was still
+    /// unanswered), whatever the provider said.
+    OperatorCheck,
+}
+
+/// One job's active hold on its provider: the state its chat shows until the
+/// hold resolves.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobProviderHold {
+    pub backend: String,
+    pub reason: ProviderHoldReason,
+    /// The reset the provider printed, when the hold resumes on it.
+    pub resumes_at: Option<i64>,
+}
+
+/// The held work of one [`ProviderHoldReason`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHold {
+    pub reason: ProviderHoldReason,
+    /// How many jobs wait on it.
+    pub jobs: u32,
+    /// The earliest reset the provider printed, when every hold of this kind
+    /// has one; `None` means one waits for the operator.
+    pub resumes_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -390,6 +431,7 @@ pub fn build_provider_pool(
     }
 
     ProviderPoolSnapshot {
+        provider_holds: Vec::new(),
         backend: backend.to_string(),
         accounts,
         families,

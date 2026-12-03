@@ -1554,6 +1554,11 @@ async fn augment_with_queued_dms(
     {
         reminders.push(line.to_string());
     }
+    // A process that takes input only between turns would get nothing claimed
+    // here until its turn ended; leave it all pending for the turn-end claim.
+    if crate::backends::run_takes_input_only_between_turns(&orch.process_state, run_id) {
+        return;
+    }
     if !tool_boundary_has_pending(orch, &job_id).await {
         return;
     }

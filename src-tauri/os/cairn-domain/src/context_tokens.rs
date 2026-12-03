@@ -17,6 +17,11 @@ pub struct ContextTokenState {
     pub reasoning_tokens: Option<i64>,
     pub last_output_tokens: Option<i64>,
     pub captured_at: i64,
+    /// `used_tokens` is the provider's estimate of what the model last saw,
+    /// not a measured occupancy, and the window is unknown, so there is no
+    /// fraction to show (Antigravity's last model call).
+    #[serde(default)]
+    pub estimate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +66,7 @@ impl ContextTokenEventSnapshot {
             reasoning_tokens: self.thinking_tokens,
             last_output_tokens: self.output_tokens,
             captured_at: self.captured_at,
+            estimate: false,
         }
     }
 }

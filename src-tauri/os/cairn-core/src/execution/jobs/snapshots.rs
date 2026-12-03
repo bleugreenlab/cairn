@@ -431,12 +431,11 @@ fn resolve_host_agent(
             .map_err(|e| format!("Failed to load agent config '{agent_config_id}': {e}"))?
             .ok_or_else(|| format!("Agent config '{agent_config_id}' not found"))?;
     let mut snapshot = file_agent.snapshot();
-    snapshot.selection = job_model.map(|model| {
-        crate::models::ModelSelection::new(
-            crate::backends::resolved_backend_for_model(model),
-            Model::new(model),
-        )
-    });
+    // The agent's own selection supplies the provider when it names the job's
+    // model (a provider no name reveals, such as Antigravity's).
+    if job_model.is_some() {
+        snapshot.selection = super::node_selection::pinned(job_model, snapshot.selection.as_ref());
+    }
     Ok(snapshot)
 }
 

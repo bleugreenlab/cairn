@@ -46,7 +46,7 @@ pub mod skyline_watermarks;
 pub mod usage_readings;
 
 pub use blocking::{install_bridge_runtime, panic_message, run_db_blocking};
-pub use context_tokens::get_latest_context_token_event;
+pub use context_tokens::{get_latest_context_estimate, get_latest_context_token_event};
 pub use error::{DbError, DbResult};
 pub use fact_log::{
     claim_due_wake as claim_due_fact_wake, claim_for_index, claim_next_queued,

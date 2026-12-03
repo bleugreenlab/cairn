@@ -906,8 +906,11 @@ impl SettingsFile {
                 Some(enabled) => cairn_models_types::catalog::in_catalog_order(enabled),
                 // Un-migrated: every shipped provider, which is the surface this
                 // workspace already had. `migrate_enabled_providers` narrows it.
-                None => cairn_models_types::catalog::supported_keys()
-                    .map(str::to_string)
+                // An opt-in provider was never part of that surface.
+                None => cairn_models_types::catalog::PROVIDER_CATALOG
+                    .iter()
+                    .filter(|entry| !entry.opt_in)
+                    .map(|entry| entry.key.to_string())
                     .collect(),
             }
             .into_iter()
@@ -3880,11 +3883,17 @@ mod enabled_provider_tests {
         // the full catalog is what makes this change invisible until the
         // migration has actually looked at the workspace's evidence.
         let file: SettingsFile = serde_yaml::from_str("tiers: [sm, md, lg]\n").unwrap();
-        let expected: Vec<String> = cairn_models_types::catalog::supported_keys()
-            .filter(|key| !cairn_models_types::catalog::is_built_in(key))
-            .map(str::to_string)
+        let expected: Vec<String> = cairn_models_types::catalog::PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| !entry.built_in && !entry.opt_in)
+            .map(|entry| entry.key.to_string())
             .collect();
-        assert_eq!(file.to_settings().enabled_providers, expected);
+        let enabled = file.to_settings().enabled_providers;
+        assert_eq!(enabled, expected);
+        // Antigravity is added by choice, never assumed.
+        assert!(!enabled
+            .iter()
+            .any(|key| key == cairn_models_types::catalog::AGY_BACKEND_KEY));
     }
 
     #[test]

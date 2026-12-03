@@ -693,6 +693,21 @@ fn no_success_without_a_matching_natural_result() {
         outcome,
         TurnOutcome::Failed(TurnFailure::ForeignConversation { .. })
     ));
+    // Signed out, agy fails before opening the conversation it resumes: its
+    // error names none, and is this turn's failure with a refusal to read
+    // (the result's error as 1.5.21 printed it on the operator's Mac; the
+    // "authentication required" advice went to stderr).
+    let outcome = settle(
+        &mut tracker_in("mine"),
+        json!({"conversation_id":"","status":"ERROR","response":"","finished_reason":"error","error":"authentication failed or timed out"}),
+    );
+    let TurnOutcome::Failed(failure) = outcome else {
+        panic!("a signed-out result fails the turn");
+    };
+    assert_eq!(
+        failure.refusal(),
+        Some(super::ProviderRefusal::AuthenticationRequired)
+    );
     // An unknown finish reason on SUCCESS.
     let outcome = settle(
         &mut tracker_in("c"),

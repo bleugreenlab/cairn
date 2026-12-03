@@ -82,7 +82,11 @@ pub struct ProviderDescriptor {
     /// The credential provider this backend authenticates through. Not the same
     /// as the backend key wherever one account spans more than one way of being
     /// served: an OpenCode Zen key serves the Go subscription.
-    pub api_provider: ApiProvider,
+    ///
+    /// `None` for a provider whose CLI owns its sign-in outright (Antigravity):
+    /// Cairn holds no credential, key or account for it, so it has no accounts
+    /// to list, add, pool or rotate.
+    pub api_provider: Option<ApiProvider>,
     /// One line explaining what installing this provider gets you.
     pub summary: &'static str,
     /// Verb for the setup control on the provider's own panel.
@@ -101,6 +105,10 @@ pub struct ProviderDescriptor {
     /// Whether Cairn provides it itself, so a workspace never adds or removes
     /// it: it is installed whenever it has something to serve.
     pub built_in: bool,
+    /// Whether a workspace has it only by adding it. An opt-in provider is
+    /// never part of the default surface an un-migrated workspace reads as
+    /// installed: it is one the operator chooses, not one they already had.
+    pub opt_in: bool,
     /// Extra search terms for the Add-provider catalog, beyond the display name
     /// and key (which are always searched).
     pub keywords: &'static [&'static str],
@@ -189,13 +197,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed("claude"),
         display_name: Cow::Borrowed("Anthropic"),
         category: ProviderCategory::Subscription,
-        api_provider: ApiProvider::Anthropic,
+        api_provider: Some(ApiProvider::Anthropic),
         summary: "Claude models through the Claude CLI, on a Cairn-managed sign-in or an API key.",
         setup_action: "Sign in",
         setup_requirement: "Sign in to a Claude account or add an Anthropic API key.",
         catalog_driven: false,
         supports_mcp_install: true,
         built_in: false,
+        opt_in: false,
         keywords: &["claude", "anthropic", "opus", "sonnet", "haiku"],
         maker: Some(Cow::Borrowed("anthropic")),
         effort: CLAUDE_EFFORT,
@@ -204,28 +213,53 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed("codex"),
         display_name: Cow::Borrowed("OpenAI"),
         category: ProviderCategory::Subscription,
-        api_provider: ApiProvider::OpenAI,
+        api_provider: Some(ApiProvider::OpenAI),
         summary: "GPT and Codex models through the Codex CLI, on a ChatGPT sign-in or an API key.",
         setup_action: "Sign in",
         setup_requirement: "Sign in to a ChatGPT account or add an OpenAI API key.",
         catalog_driven: false,
         supports_mcp_install: true,
         built_in: false,
+        opt_in: false,
         keywords: &["codex", "openai", "chatgpt", "gpt"],
         maker: Some(Cow::Borrowed("openai")),
         effort: CODEX_EFFORT,
+    },
+    // Tenet 1472: agent sessions only, through the unmodified CLI signed in
+    // by the operator themselves. One Google account, no credential in Cairn,
+    // and no complete, decide or embed offer: the backend serves only
+    // `Verb::Session`. A model is reached only through an atomic
+    // `{ backend: "agy", model }` selection, never by its name.
+    ProviderDescriptor {
+        key: Cow::Borrowed(AGY_BACKEND_KEY),
+        display_name: Cow::Borrowed("Antigravity"),
+        category: ProviderCategory::Subscription,
+        api_provider: None,
+        summary: "Gemini agents through Google's Antigravity CLI, on your own Google sign-in. Agent sessions only: no responses, decisions or embeddings.",
+        setup_action: "Sign in with agy",
+        setup_requirement: "Sign in by running `agy`.",
+        catalog_driven: false,
+        supports_mcp_install: false,
+        built_in: false,
+        opt_in: true,
+        keywords: &["antigravity", "agy", "gemini", "google", "neon"],
+        maker: Some(Cow::Borrowed("google")),
+        // The model slug names its level (gemini-4-neon-high); the CLI takes
+        // no separate effort.
+        effort: EffortVocabulary::NONE,
     },
     ProviderDescriptor {
         key: Cow::Borrowed("openrouter"),
         display_name: Cow::Borrowed("OpenRouter"),
         category: ProviderCategory::Api,
-        api_provider: ApiProvider::OpenRouter,
+        api_provider: Some(ApiProvider::OpenRouter),
         summary: "Hundreds of models from every major lab behind one metered API key.",
         setup_action: "Add API key",
         setup_requirement: "Add an OpenRouter API key.",
         catalog_driven: true,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &["openrouter", "router", "metered"],
         maker: None,
         effort: EffortVocabulary::DISCOVERED,
@@ -234,13 +268,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed(OPENCODE_BACKEND_KEY),
         display_name: Cow::Borrowed("OpenCode Go"),
         category: ProviderCategory::Api,
-        api_provider: ApiProvider::OpenCode,
+        api_provider: Some(ApiProvider::OpenCode),
         summary: "Set-price rolling-window access to strong open models, on an OpenCode Zen key.",
         setup_action: "Add API key",
         setup_requirement: "Add an OpenCode Zen API key.",
         catalog_driven: true,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &["opencode", "zen", "go", "deepseek", "kimi", "glm"],
         maker: None,
         effort: OPENCODE_EFFORT,
@@ -249,13 +284,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed(TYPESAFE_BACKEND_KEY),
         display_name: Cow::Borrowed("TypeSafe"),
         category: ProviderCategory::Api,
-        api_provider: ApiProvider::TypeSafe,
+        api_provider: Some(ApiProvider::TypeSafe),
         summary: "TypeSafe's Jev decision models, answering typed questions with calibrated probabilities on a metered API key. Decisions only: no agents or responses.",
         setup_action: "Add API key",
         setup_requirement: "Add a TypeSafe API key.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &["typesafe", "jev", "decisions", "system one"],
         maker: None,
         effort: EffortVocabulary::NONE,
@@ -264,13 +300,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed("ollama"),
         display_name: Cow::Borrowed("Ollama"),
         category: ProviderCategory::Local,
-        api_provider: ApiProvider::Ollama,
+        api_provider: Some(ApiProvider::Ollama),
         summary: "Models served from an Ollama host you run, on your own hardware.",
         setup_action: "Add host",
         setup_requirement: "Add the base URL of an Ollama host.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &["ollama", "local", "self-hosted", "private"],
         maker: None,
         effort: EffortVocabulary::DISCOVERED,
@@ -279,13 +316,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         key: Cow::Borrowed(ACTUAL_BACKEND_KEY),
         display_name: Cow::Borrowed("Actual"),
         category: ProviderCategory::Local,
-        api_provider: ApiProvider::Actual,
+        api_provider: Some(ApiProvider::Actual),
         summary: "Your own devices as an inference cluster, reached locally or through Actual's end-to-end Private Relay. Requires a free Actual account to authorize each device.",
         setup_action: "Add target",
         setup_requirement: "Install Actual and authorize the device against an Actual account, then add its local address or a Private Relay credential.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &[
             "actual",
             "local",
@@ -303,13 +341,14 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         category: ProviderCategory::Local,
         // It holds no account: its models are cairn-inference's deployment
         // records. Custom is the placeholder Cairn's own gateway uses too.
-        api_provider: ApiProvider::Custom,
+        api_provider: Some(ApiProvider::Custom),
         summary: "The models Cairn's own inference deployments serve, loaded on demand: asking for one that is not loaded loads it.",
         setup_action: "Open inference",
         setup_requirement: "Cairn holds no inference deployments yet. Write them at cairn://inference, which lists them. Its models are listed whenever a profile is deployed; nothing installs it.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: true,
+        opt_in: false,
         keywords: &[
             "inference",
             "local",
@@ -400,13 +439,14 @@ pub fn custom_descriptor(provider: &CustomProvider) -> ProviderDescriptor {
         // exactly what this category promises. It is why no per-token cost is
         // shown and no provider-side usage window is expected.
         category: ProviderCategory::Local,
-        api_provider: ApiProvider::Custom,
+        api_provider: Some(ApiProvider::Custom),
         summary: "An OpenAI-compatible endpoint you run.",
         setup_action: "Edit endpoint",
         setup_requirement: "Give this provider a reachable endpoint URL.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &[],
         maker: None,
         effort: EffortVocabulary::DISCOVERED,
@@ -424,13 +464,14 @@ pub fn cairn_gateway_descriptor() -> ProviderDescriptor {
         key: Cow::Borrowed(CAIRN_GATEWAY_KEY),
         display_name: Cow::Borrowed("Cairn"),
         category: ProviderCategory::Api,
-        api_provider: ApiProvider::Custom,
+        api_provider: Some(ApiProvider::Custom),
         summary: "Cairn's cloud embedding gateway (Cohere Embed v4), on this device's Cairn token.",
         setup_action: "Sign in",
         setup_requirement: "This device has no Cairn token yet. Sign in to Cairn, or let it reach Cairn's API once to register.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: true,
+        opt_in: false,
         keywords: &[],
         maker: None,
         effort: EffortVocabulary::NONE,
@@ -448,13 +489,14 @@ pub fn unknown_descriptor(key: &str) -> ProviderDescriptor {
         key: Cow::Owned(key.to_string()),
         display_name: Cow::Owned(key.to_string()),
         category: ProviderCategory::Api,
-        api_provider: ApiProvider::Custom,
+        api_provider: Some(ApiProvider::Custom),
         summary: "This version of Cairn does not ship this provider.",
         setup_action: "Connect",
         setup_requirement: "This version of Cairn does not ship this provider. Update Cairn, or remove it from this workspace.",
         catalog_driven: false,
         supports_mcp_install: false,
         built_in: false,
+        opt_in: false,
         keywords: &[],
         maker: None,
         effort: EffortVocabulary::DISCOVERED,
@@ -518,6 +560,17 @@ where
     ordered
 }
 
+/// The backend key of Antigravity, Google's agent CLI (`agy`).
+pub const AGY_BACKEND_KEY: &str = "agy";
+/// The models Antigravity runs headless, as its CLI names them. Each slug
+/// names its level; none is a default, so a session runs only the one
+/// selected.
+pub const AGY_MODELS: [&str; 4] = [
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+];
 pub const OPENCODE_BACKEND_KEY: &str = "opencode-go";
 pub const TYPESAFE_BACKEND_KEY: &str = "typesafe";
 pub const ACTUAL_BACKEND_KEY: &str = "actual";
@@ -531,6 +584,10 @@ const CODEX_MODEL_PREFIXES: &[&str] = &["codex-mini", "gpt-5", "gpt-6"];
 
 /// Infer backend from a model identifier.
 /// Returns "codex" for known Codex/OpenAI models, None (= Claude) otherwise.
+///
+/// Never answers Antigravity: its Gemini slugs are reached only through an
+/// atomic `{ backend, model }` selection (tenet 349), so a bare `gemini-*`
+/// name is not evidence of where it runs.
 ///
 /// **Deprecated path:** The primary path now is preset resolution via
 /// `config::presets::resolve_preset()`. This function remains as a fallback
@@ -1526,6 +1583,27 @@ mod tests {
     fn catalog_order_survives_arbitrary_input_order_and_keeps_unknowns() {
         let ordered = in_catalog_order(["ollama", "zeta", "claude", "claude", "openrouter"]);
         assert_eq!(ordered, vec!["claude", "openrouter", "ollama", "zeta"]);
+    }
+
+    #[test]
+    fn antigravity_is_an_opt_in_accountless_provider_never_inferred_from_a_name() {
+        let agy = descriptor(AGY_BACKEND_KEY).expect("shipped");
+        assert_eq!(agy.display_name, "Antigravity");
+        assert_eq!(agy.api_provider, None);
+        assert!(agy.opt_in && !agy.built_in && !agy.supports_mcp_install);
+        for slug in [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ] {
+            assert_eq!(backend_for_model(slug), None, "{slug}");
+        }
+        // Every other shipped provider holds its credentials in Cairn.
+        assert!(PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.key != AGY_BACKEND_KEY)
+            .all(|entry| entry.api_provider.is_some() && !entry.opt_in));
     }
 
     #[test]

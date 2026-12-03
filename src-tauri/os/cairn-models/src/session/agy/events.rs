@@ -9,8 +9,9 @@
 //!   the end of the stream when none did. End of stream is never success; with
 //!   an interrupt outstanding it is that interrupt's unacknowledged answer.
 //! - Usage is the turn's own: the result's cumulative counters minus the
-//!   conversation's baseline ([`CumulativeUsage`]), which the caller persists
-//!   after each settled turn ([`AgyEventMapper::usage_baseline`]) so a resumed
+//!   conversation's baseline ([`CumulativeUsage`]). Each settled turn reports
+//!   the new baseline as [`SessionEvent::UsageBaseline`] just before its
+//!   [`SessionEvent::TurnComplete`]; the caller persists it so a resumed
 //!   process continues the count.
 //! - The last finished model call's token estimate is reported as
 //!   [`SessionEvent::ContextEstimate`], never as a fraction of a window: the
@@ -299,16 +300,22 @@ impl AgyEventMapper {
         }
         self.tracker = self.tracker.next_turn();
         self.streaming.clear();
+        let baseline = SessionEvent::UsageBaseline {
+            cumulative: self.usage.baseline(),
+        };
         refused
             .into_iter()
-            .chain([SessionEvent::TurnComplete {
-                status,
-                text,
-                structured: None,
-                usage,
-                cost_usd: None,
-                error,
-            }])
+            .chain([
+                baseline,
+                SessionEvent::TurnComplete {
+                    status,
+                    text,
+                    structured: None,
+                    usage,
+                    cost_usd: None,
+                    error,
+                },
+            ])
             .collect()
     }
 

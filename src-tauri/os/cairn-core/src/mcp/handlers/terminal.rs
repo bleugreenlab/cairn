@@ -5049,6 +5049,15 @@ fn send_terminal_exit_context(
         }
     };
 
+    // Written mid-turn, this would run as a turn of its own that Cairn never
+    // opened; such an agent reads the terminal itself instead.
+    if crate::backends::run_takes_input_only_between_turns(&process_state, &run_id) {
+        log::info!(
+            "Run {run_id} takes input only between turns; not writing the terminal update to it"
+        );
+        return;
+    }
+
     match crate::backends::stdin::send_user_message(
         &process_state,
         &run_id,

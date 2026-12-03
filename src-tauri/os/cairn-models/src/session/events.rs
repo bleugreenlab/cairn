@@ -127,6 +127,15 @@ pub enum SessionEvent {
         refusal: crate::wire::agy_stream::ProviderRefusal,
         evidence: String,
     },
+    /// Antigravity's cumulative counters as of the turn that is about to
+    /// settle: the baseline a process resumed in this conversation subtracts
+    /// from its first result. It precedes that turn's [`Self::TurnComplete`],
+    /// so a caller that persists it before recording the turn's usage can
+    /// lose one turn's figure in a crash but never charge it twice. `None`:
+    /// the counters are unknown, and the next turn's usage will be too.
+    UsageBaseline {
+        cumulative: Option<crate::wire::agy_stream::AgyUsage>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

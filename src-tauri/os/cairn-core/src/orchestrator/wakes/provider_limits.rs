@@ -263,10 +263,16 @@ pub async fn yield_and_arm_provider_limit_hold(
     {
         return Err("provider limit boundary and source disagree".into());
     }
-    if observation
-        .resume_gate
-        .is_some_and(|gate| gate != RESUME_GATE_TOOL_IN_FLIGHT)
-    {
+    // The gates a provider's refusal arms; `launch_failed` is only ever
+    // restored onto a hold, never observed.
+    if observation.resume_gate.is_some_and(|gate| {
+        !matches!(
+            gate,
+            RESUME_GATE_TOOL_IN_FLIGHT
+                | RESUME_GATE_UNDECLARED_RESET
+                | RESUME_GATE_AUTHENTICATION_REQUIRED
+        )
+    }) {
         return Err("unknown provider limit resume gate".into());
     }
     db.write(move |conn| {
@@ -2543,6 +2549,43 @@ mod tests {
             .await
             .unwrap();
         assert_activity(&db, "e1", "dormant", "cancel the job's holds").await;
+    }
+
+    /// Antigravity's refusals hold on the operator: a lapsed sign-in, or a
+    /// usage limit that printed no reset. Each arms, and is never due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operator_gated_refusal_arms_and_waits_for_the_operator() {
+        use crate::execution::queue::tests::{seed_project, seed_turn_job};
+        for gate in [
+            RESUME_GATE_AUTHENTICATION_REQUIRED,
+            RESUME_GATE_UNDECLARED_RESET,
+        ] {
+            let db = crate::storage::migrated_test_db(&format!("gate-{gate}.db")).await;
+            seed_project(&db).await;
+            seed_turn_job(&db, 1, "running", "running").await;
+            let armed = yield_and_arm_provider_limit_hold(
+                &db,
+                ProviderLimitObservation {
+                    job_id: "j1".into(),
+                    run_id: "r-j1".into(),
+                    turn_id: "t1".into(),
+                    backend: "agy".into(),
+                    account_id: None,
+                    retry_not_before: None,
+                    boundary_source: "unknown".into(),
+                    observed_text: Some("authentication failed or timed out".into()),
+                    resume_gate: Some(gate),
+                    boundary_account_id: None,
+                    now: NOW,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{gate}: {error}"));
+            let hold = loaded(&db, &armed.id).await;
+            assert_eq!(hold.resume_gate.as_deref(), Some(gate));
+            assert_eq!(hold.due_at(i64::MAX), None, "{gate}");
+            assert!(!hold.releasable(), "{gate}");
+        }
     }
 
     /// Job `a` running on a stored selection that chose `claude/opus`; job `b`

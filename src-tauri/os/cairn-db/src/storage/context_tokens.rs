@@ -1,7 +1,7 @@
 //! Latest persisted context-token observation.
 use super::events::columns::reported_model;
 use super::{DbResult, LocalDb, RowExt};
-use cairn_domain::ContextTokenEventSnapshot;
+use cairn_domain::{ContextTokenEventSnapshot, ContextTokenState};
 use serde_json::Value;
 use std::sync::Arc;
 use turso::params;
@@ -94,9 +94,91 @@ pub async fn get_latest_context_token_event(
     .await
 }
 
+/// The last model call's token estimate the session's latest top-level result
+/// recorded (`raw.lastModelCallTokens`, which Antigravity's driver writes), as
+/// an estimate with no window. For a session whose provider records no
+/// measured counts on its turns' rows, which is when the caller asks.
+pub async fn get_latest_context_estimate(
+    db: Arc<LocalDb>,
+    session_id: &str,
+) -> DbResult<Option<ContextTokenState>> {
+    let session_id = session_id.to_string();
+    db.query_opt(
+        "SELECT e.run_id,
+                e.session_id,
+                COALESCE(s.backend, 'claude'),
+                j.model,
+                CAST(json_extract(e.data, '$.raw.lastModelCallTokens') AS INTEGER),
+                e.created_at
+         FROM events e
+         LEFT JOIN runs r ON r.id = e.run_id
+         LEFT JOIN sessions s ON s.id = e.session_id
+         LEFT JOIN jobs j ON j.id = COALESCE(r.job_id, s.job_id)
+         WHERE e.session_id = ?1
+           AND e.parent_tool_use_id IS NULL
+           AND e.event_type LIKE 'result%'
+           AND json_extract(e.data, '$.raw.lastModelCallTokens') IS NOT NULL
+         ORDER BY e.created_at DESC, e.sequence DESC
+         LIMIT 1",
+        params![session_id],
+        |row| {
+            Ok(ContextTokenState {
+                run_id: row.text(0)?,
+                session_id: Some(row.text(1)?),
+                backend: row.text(2)?.to_ascii_lowercase(),
+                model: row.opt_text(3)?,
+                used_tokens: row.i64(4)?,
+                context_window: None,
+                auto_compact_limit: None,
+                reasoning_tokens: None,
+                last_output_tokens: None,
+                captured_at: row.i64(5)?,
+                estimate: true,
+            })
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_estimate_is_read_from_the_latest_result_that_recorded_one() {
+        let db = Arc::new(crate::storage::migrated_test_db("context-estimate.db").await);
+        db.execute_script(r#"
+            INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
+            INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+              VALUES('p', 'w', 'P', 'P', '/tmp/p', 1, 1);
+            INSERT INTO jobs(id, project_id, status, model, created_at, updated_at)
+              VALUES('j', 'p', 'running', 'gemini-4-neon-high', 1, 1);
+            INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
+              VALUES('s', 'j', 'agy', 'open', 1, 1, 1);
+            INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+              VALUES('r', 'p', 'j', 'exited', 's', 1, 1);
+            INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                parent_tool_use_id, created_at, input_tokens)
+              VALUES
+                ('t1', 'r', 's', 1, 10, 'result:success', '{"raw":{"lastModelCallTokens":11358,"contextWindow":null}}', NULL, 10, 22964),
+                ('t2', 'r', 's', 2, 20, 'result:success', '{"raw":{"lastModelCallTokens":11606,"contextWindow":null}}', NULL, 20, 5410),
+                ('t3', 'r', 's', 3, 30, 'result:error', '{"raw":{"lastModelCallTokens":null}}', NULL, 30, NULL);
+        "#).await.unwrap();
+        let state = get_latest_context_estimate(db.clone(), "s")
+            .await
+            .unwrap()
+            .unwrap();
+        // The last call's estimate, never the turn's cumulative share.
+        assert_eq!(state.used_tokens, 11606);
+        assert!(state.estimate);
+        assert_eq!(state.context_window, None);
+        assert_eq!(state.backend, "agy");
+        assert_eq!(state.model.as_deref(), Some("gemini-4-neon-high"));
+        assert!(get_latest_context_estimate(db, "other")
+            .await
+            .unwrap()
+            .is_none());
+    }
 
     #[tokio::test]
     async fn latest_observation_excludes_results_children_and_empty_updates() {

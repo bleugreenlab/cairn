@@ -4327,13 +4327,26 @@ impl Orchestrator {
                 return None;
             }
         };
-        let snapshot = match get_latest_context_token_event(db, session_id).await {
+        let snapshot = match get_latest_context_token_event(db.clone(), session_id).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 log::warn!("Failed to derive context token state from events: {error}");
                 None
             }
-        }?;
+        };
+        let Some(snapshot) = snapshot else {
+            // A provider that records no measured counts on its turns' rows
+            // (Antigravity) may have recorded an estimate on its results.
+            let estimate = cairn_db::storage::get_latest_context_estimate(db, session_id)
+                .await
+                .inspect_err(|error| log::warn!("Failed to read a context estimate: {error}"))
+                .ok()
+                .flatten()?;
+            if let Ok(mut guard) = self.context_token_snapshots.write() {
+                guard.insert(session_id.to_string(), estimate.clone());
+            }
+            return Some(estimate);
+        };
         let context_window = if snapshot
             .backend
             .eq_ignore_ascii_case(crate::backends::CLAUDE_FAMILY_BACKEND)
@@ -5376,6 +5389,7 @@ mod tests {
             reasoning_tokens: Some(0),
             last_output_tokens: Some(5),
             captured_at: 123,
+            estimate: false,
         };
 
         orch.store_context_token_snapshot(state.clone());

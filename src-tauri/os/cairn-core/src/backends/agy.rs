@@ -16,9 +16,15 @@
 //!   the process, and the conversation continues in a new process resumed by
 //!   its recorded id.
 //!
-//! The provider has no catalog entry yet, so no preset, allotment or setting
-//! can select it; registering the backend makes it runnable for the
-//! increments that add one.
+//! The catalog ships it opt-in, and it is reached only through an atomic
+//! `{ backend: "agy", model }` selection: a Gemini slug alone never names it,
+//! and [`refuse_off_provider`] stops one whose provider was lost from
+//! starting anywhere else.
+//!
+//! A conversation lives in agy's state on one machine, recorded on its
+//! session as that machine's device id; a resume anywhere else is refused.
+//! A message for a running turn waits in Cairn's queue for the turn's end
+//! ([`AgentBackend::takes_input_only_between_turns`]).
 
 use super::run_state::{
     resolve_run_db, run_backend_db, run_job_id, run_status, transition_run_to_live,
@@ -39,8 +45,8 @@ use crate::storage::{DbError, RowExt};
 use cairn_models::interface::session::{
     AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
-use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, Wire};
-use cairn_models::wire::agy_stream::ProviderRefusal;
+use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, Wire, AGY_MODELS};
+use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
 use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd};
 use std::collections::BTreeMap;
@@ -67,11 +73,42 @@ impl AgentBackend for AgyBackend {
         }
     }
 
+    /// The declared models: the CLI's own listing is not read, because
+    /// refreshing a catalog must not start agy.
     fn discover_models(&self) -> Result<Vec<DiscoveredModel>, String> {
-        Err(
-            "Antigravity lists its models through its own CLI, which Cairn does not read yet"
-                .to_string(),
-        )
+        Ok(self.declared_models())
+    }
+
+    fn declared_models(&self) -> Vec<DiscoveredModel> {
+        AGY_MODELS
+            .iter()
+            .map(|slug| DiscoveredModel {
+                availability: None,
+                availability_by_verb: Default::default(),
+                id: slug.to_string(),
+                model: slug.to_string(),
+                display_name: neon_display_name(slug),
+                description: None,
+                hidden: false,
+                is_default: false,
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
+                // agy reports no window; the context gauge shows an estimate.
+                context_window: None,
+                canonical_slug: None,
+                serving_account_ids: Vec::new(),
+                pricing: None,
+                supported_parameters: Vec::new(),
+                router: false,
+                modalities: None,
+                serves: Some(vec![ServedVerb {
+                    verb: Verb::Session,
+                    wire: Wire::AgyStreamJson,
+                }]),
+                tokenizer: None,
+                maker: Some("google".to_string()),
+            })
+            .collect()
     }
 
     /// An agent session over agy's stream, and nothing else.
@@ -97,9 +134,19 @@ impl AgentBackend for AgyBackend {
                     .to_string(),
             );
         }
+        refuse_account_pin(config.account_id.as_deref())?;
         let run_id = config.run_id.clone();
         let session_id = Some(config.session_start.session_id().to_string());
         let run_db = resolve_run_db(AGY_BACKEND_NAME, orch, &run_id)?;
+
+        // The conversation lives in agy's state on one machine. Check it is
+        // this one before anything is placed, and claim it for a new one.
+        let usage_baseline = settle_residence(
+            &run_db,
+            &config.session_start,
+            &orch.anon_device_manager.device_id(),
+        )
+        .inspect_err(|message| insert_error_event(orch, &run_id, session_id.as_deref(), message))?;
 
         // The stdio attachment authenticates by process lineage, which needs
         // no secret. One that did would have to be written into agy's MCP
@@ -142,7 +189,7 @@ impl AgentBackend for AgyBackend {
             effort: config.reasoning_effort.clone(),
             approval: super::approval_mode(config.permissions.fence),
             output_schema: config.output_schema.clone(),
-            cwd: config.working_dir.clone(),
+            cwd: agy_residence(&config.working_dir),
             env: launch_env(
                 &run_id,
                 config
@@ -156,7 +203,7 @@ impl AgentBackend for AgyBackend {
             account_id: None,
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: flatten_prompt_segments(&segments),
-                usage_baseline: None,
+                usage_baseline,
             }),
         };
 
@@ -240,10 +287,122 @@ impl AgentBackend for AgyBackend {
     fn supports_warm_processes(&self) -> bool {
         true
     }
+
+    /// agy delivers a message written mid-turn at the next turn boundary, as
+    /// a turn of its own (measured), so Cairn keeps it queued until then.
+    fn takes_input_only_between_turns(&self) -> bool {
+        true
+    }
+}
+
+/// Antigravity runs on the one Google account signed in to agy on this
+/// machine. Cairn holds no account for it, so a launch pinned to one is asking
+/// for a second account, which is refused rather than ignored.
+fn refuse_account_pin(account_id: Option<&str>) -> Result<(), String> {
+    match account_id {
+        Some(account) => Err(format!(
+            "Antigravity runs only on the Google account signed in to agy on this machine; Cairn does not choose an account for it, so the pinned account {account} cannot be used. Remove the account pin, or switch accounts by signing in to agy yourself."
+        )),
+        None => Ok(()),
+    }
+}
+
+/// "gemini-4-neon-high" as "Gemini 4 Neon (high)".
+fn neon_display_name(slug: &str) -> String {
+    match slug.strip_prefix("gemini-4-neon-") {
+        Some(level) => format!("Gemini 4 Neon ({level})"),
+        None => slug.to_string(),
+    }
+}
+
+/// Refuse to start a model only Antigravity serves on any other provider.
+/// Its selection names the provider; a launch that lost it would otherwise
+/// infer Claude from the bare name and hand Claude a Gemini slug.
+pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), String> {
+    match model {
+        Some(model) if backend != AGY_BACKEND_KEY && AGY_MODELS.contains(&model) => Err(format!(
+            "{model} runs only on Antigravity, but this session resolved to {backend}. Select it with its provider (agy) in the agent's model selection; Cairn never infers a provider from a Gemini model's name."
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Check that the conversation `start` opens lives on this machine (`here`,
+/// its stable device id), claim this machine for a session that has none
+/// recorded, and answer the usage baseline a resume continues from.
+///
+/// A session with no recorded host is claimed rather than refused: before
+/// the host was recorded, agy ran only on the machine of the Cairn that owns
+/// this database, so an unrecorded conversation is already this machine's.
+fn settle_residence(
+    run_db: &Arc<crate::storage::LocalDb>,
+    start: &SessionStart,
+    here: &str,
+) -> Result<Option<AgyUsage>, String> {
+    let session = start.session_id().to_string();
+    let backend_id = match start {
+        SessionStart::Resume { backend_id, .. } => Some(backend_id.clone()),
+        _ => None,
+    };
+    let db = run_db.clone();
+    let residence = run_backend_db(AGY_BACKEND_NAME, async move {
+        crate::sessions::queries::conversation_residence(&db, &session, backend_id.as_deref()).await
+    })?;
+    let baseline = residence_baseline(&residence, start, here)?;
+    if residence.host_id.is_none() {
+        let db = run_db.clone();
+        let session = start.session_id().to_string();
+        let here = here.to_string();
+        run_backend_db(AGY_BACKEND_NAME, async move {
+            crate::sessions::queries::claim_host_if_unset(&db, &session, &here).await
+        })?;
+    }
+    Ok(baseline)
+}
+
+/// What a recorded residence allows: a refusal when the conversation lives on
+/// another machine, otherwise the baseline a resume continues from. A new
+/// conversation counts from zero whatever was recorded, and a baseline that
+/// no longer parses is unknown, so the first resumed turn says so.
+fn residence_baseline(
+    residence: &crate::sessions::queries::ConversationResidence,
+    start: &SessionStart,
+    here: &str,
+) -> Result<Option<AgyUsage>, String> {
+    if let Some(host) = residence.host_id.as_deref().filter(|host| *host != here) {
+        return Err(format!(
+            "This Antigravity conversation lives in agy's state on another machine (device {host}), not this one (device {here}). Continue it from Cairn on that machine: a conversation never moves between machines."
+        ));
+    }
+    if !matches!(start, SessionStart::Resume { .. }) {
+        return Ok(None);
+    }
+    Ok(residence
+        .usage_baseline
+        .as_deref()
+        .and_then(|json| match serde_json::from_str(json) {
+            Ok(baseline) => Some(baseline),
+            Err(error) => {
+                log::warn!("agy: an unreadable usage baseline is treated as unknown: {error}");
+                None
+            }
+        }))
 }
 
 /// The non-secret environment of a launch: the run identity Cairn's MCP
 /// entry reports, and the git identity commits are authored with.
+/// agy's working directory: its own directory inside the run's residence.
+/// agy loads its rules from `AGENTS.md` in its working directory, and project
+/// instructions are read from `AGENTS.md` in the residence itself, so placing
+/// the rules there would hand every later launch the whole previous prompt as
+/// project instructions, growing the prompt each time.
+fn agy_residence(working_dir: &str) -> String {
+    std::path::Path::new(working_dir)
+        .join("agy")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn launch_env(
     run_id: &str,
     user: Option<crate::identity::UserIdentity>,
@@ -366,38 +525,21 @@ impl AgyReaderHost {
             boundary_account_id: None,
             now,
         };
+        // The hold is state, not history: the job's chat shows it while it is
+        // active (`job_provider_hold`), and nothing is written to the
+        // transcript that would outlive it. The turn's change is what tells
+        // that view to look again.
         let db = self.run_db.clone();
         let emitter = self.orch.services.emitter.clone();
-        let held_turn = turn_id.clone();
-        let armed = run_backend_db(AGY_BACKEND_NAME, async move {
-            let hold = yield_and_arm_provider_limit_hold(&db, observation).await?;
-            let change = cairn_db::changes::turn_db_change_for_id(&db, &held_turn, "update").await;
+        run_backend_db(AGY_BACKEND_NAME, async move {
+            yield_and_arm_provider_limit_hold(&db, observation).await?;
+            let change = cairn_db::changes::turn_db_change_for_id(&db, &turn_id, "update").await;
             let _ = emitter.emit("db-change", change);
-            Ok::<_, String>(hold)
+            Ok::<_, String>(())
         })?;
         crate::orchestrator::lifecycle::warm_provider_held_run(&self.orch, &self.run_id);
         // The process is retired: the held work resumes in a new one.
         crate::orchestrator::lifecycle::release_and_stop_process(&self.orch, &self.run_id);
-        if armed.observed_count == 1 {
-            let content = hold_notice(refusal, hold.retry_not_before, tool_in_flight);
-            crate::messages::transcript::insert_system_message_sync(
-                &self.orch,
-                &self.run_id,
-                self.session_id.as_deref(),
-                Some(&turn_id),
-                &content,
-                serde_json::json!({
-                    "provider": AGY_BACKEND_KEY,
-                    "kind": match refusal {
-                        ProviderRefusal::Quota { .. } => "provider_limit_hold",
-                        ProviderRefusal::AuthenticationRequired => "authentication_required",
-                    },
-                    "retryNotBefore": hold.retry_not_before,
-                    "boundarySource": hold.boundary_source,
-                    "resumeGate": gate,
-                }),
-            )?;
-        }
         Ok(())
     }
 }
@@ -467,6 +609,42 @@ impl AgyHost for AgyReaderHost {
             .map(|_| ())
     }
 
+    fn context_estimate(&self, last_model_call_tokens: u64) {
+        self.orch
+            .store_context_token_snapshot(crate::models::ContextTokenState {
+                run_id: self.run_id.clone(),
+                session_id: self.session_id.clone(),
+                backend: AGY_BACKEND_KEY.to_string(),
+                model: self.orch.process_state.effective_model(&self.run_id),
+                used_tokens: i64::try_from(last_model_call_tokens).unwrap_or(i64::MAX),
+                context_window: None,
+                auto_compact_limit: None,
+                reasoning_tokens: None,
+                last_output_tokens: None,
+                captured_at: chrono::Utc::now().timestamp(),
+                estimate: true,
+            });
+    }
+
+    fn record_usage_baseline(&self, cumulative: Option<AgyUsage>) {
+        let Some(session) = self.session_id.clone() else {
+            return;
+        };
+        let json = cumulative.and_then(|usage| serde_json::to_string(&usage).ok());
+        let db = self.run_db.clone();
+        let recorded = run_backend_db(AGY_BACKEND_NAME, async move {
+            crate::sessions::queries::set_usage_baseline(&db, &session, json.as_deref()).await
+        });
+        if let Err(error) = recorded {
+            // The next resumed turn then reports its usage as unknown rather
+            // than charging this one again.
+            log::warn!(
+                "Could not record Antigravity's usage baseline for run {}: {error}",
+                self.run_id
+            );
+        }
+    }
+
     /// Every turn the stream owed was reported before this. A process that a
     /// completed turn left warm, and that then died (a hard kill, an exit),
     /// ends its run as an exit: the conversation resumes from its id.
@@ -484,7 +662,10 @@ impl AgyHost for AgyReaderHost {
             );
             return;
         }
-        let message = "Antigravity's process ended without completing the turn";
+        // The message that opened the turn was written and claimed; whether
+        // agy recorded it before the process ended is unknown, and it is not
+        // sent again, so a resume never repeats it blindly.
+        let message = "Antigravity's process ended without completing the turn. Whether it recorded the message that opened the turn is unknown; Cairn has not sent it again.";
         let owned = crate::orchestrator::lifecycle::record_run_failure_if_active(
             &self.orch,
             &self.run_id,
@@ -526,48 +707,94 @@ fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
                 .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
                 .map(|at| at.timestamp())
                 .filter(|at| *at > now);
+            // The hold table's own vocabulary, as Claude's holds use it: a
+            // reset read from the provider's words, or none known. What kind
+            // of hold it is lives in the gate.
             match reset {
                 Some(at) => RefusalHold {
                     retry_not_before: Some(at),
-                    boundary_source: "agy_reported_reset",
+                    boundary_source: "result_text",
                     gate: None,
                 },
                 None => RefusalHold {
                     retry_not_before: None,
-                    boundary_source: "agy_no_reset",
+                    boundary_source: "unknown",
                     gate: Some(HoldGate::UndeclaredReset),
                 },
             }
         }
         ProviderRefusal::AuthenticationRequired => RefusalHold {
             retry_not_before: None,
-            boundary_source: "authentication_required",
+            boundary_source: "unknown",
             gate: Some(HoldGate::AuthenticationRequired),
         },
     }
 }
 
-fn hold_notice(refusal: &ProviderRefusal, reset: Option<i64>, tool_in_flight: bool) -> String {
-    let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
-    let what = match (refusal, reset) {
-        (ProviderRefusal::AuthenticationRequired, _) => {
-            return "Authentication required: Antigravity's CLI is not signed in. Sign in by running `agy` yourself in a terminal on this machine, then continue this work. Cairn never signs in for you.".to_string();
+impl Orchestrator {
+    /// Open a terminal on this machine running `backend`'s own CLI (only
+    /// Antigravity has one to sign in with), for the operator to sign in.
+    /// The terminal is the operator's: Cairn starts it and reads nothing of
+    /// what passes through it. Only macOS opens one; any other host is told
+    /// the command to run instead. Blocks while a first install lands.
+    pub fn open_cli_sign_in(&self, backend: &str) -> Result<(), String> {
+        if backend != AGY_BACKEND_KEY {
+            return Err(format!("{backend} has no CLI sign-in to open"));
         }
-        (ProviderRefusal::Quota { .. }, Some(at)) => format!(
-            "Antigravity reported a usage limit that resets at {}. Work is held until then",
-            stamp(at)
-        ),
-        (ProviderRefusal::Quota { .. }, None) => {
-            "Antigravity reported a usage limit without a reset time. Work is held until you continue it".to_string()
-        }
-    };
-    if tool_in_flight {
-        format!("{what}; a tool call was still waiting for its result, so it will not resume by itself, because resuming could run that call again. Continue it once you have checked.")
-    } else if reset.is_some() {
-        format!("{what}, then continues automatically.")
-    } else {
-        format!("{what}.")
+        let agy = self
+            .models_runtime()
+            .host
+            .resolve_agy()
+            .map_err(|error| error.to_string())?;
+        open_terminal_running(&sign_in_script(&agy))
     }
+}
+
+/// The shell script that runs `agy` interactively as every launch runs it:
+/// with its self-updater off, so the pinned binary stays the pinned one.
+fn sign_in_script(agy: &str) -> String {
+    let env: Vec<String> = cairn_models::session::agy::AGY_LAUNCH_ENV
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!(
+        "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\nexec env {} '{}'\n",
+        env.join(" "),
+        agy.replace('\'', "'\\''")
+    )
+}
+
+/// A `.command` file opens in Terminal.app as a new window that runs it,
+/// without the Automation permission scripting Terminal would need.
+#[cfg(target_os = "macos")]
+fn open_terminal_running(script: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join("cairn-agy-sign-in.command");
+    std::fs::write(&path, script)
+        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)))
+        .map_err(|error| format!("Cairn could not write the sign-in script: {error}"))?;
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-a", "Terminal"])
+        .arg(&path)
+        .status()
+        .map_err(|error| format!("Cairn could not open Terminal: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Terminal did not open ({status})"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_terminal_running(script: &str) -> Result<(), String> {
+    let command = script
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim_start_matches("exec ");
+    Err(format!(
+        "Cairn opens a terminal for this only on macOS. Run this in a terminal on this machine to sign in: {command}"
+    ))
 }
 
 #[cfg(test)]
@@ -575,6 +802,45 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_796_000_000;
+
+    /// The operator signs in to the same pinned binary every launch runs,
+    /// with its self-updater off as it is on every launch.
+    #[test]
+    fn the_sign_in_script_runs_the_managed_agy_without_its_updater() {
+        let script = sign_in_script("/Users/o'neil/tools/agy/1.5.21-mac_arm64/agy");
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.ends_with(
+            "exec env AGY_CLI_DISABLE_AUTO_UPDATE=true '/Users/o'\\''neil/tools/agy/1.5.21-mac_arm64/agy'\n"
+        ));
+    }
+
+    /// The rules agy loads are the assembled prompt; read back as project
+    /// instructions they would compound into every later launch's prompt.
+    #[test]
+    fn a_launchs_rules_file_is_never_read_back_as_project_instructions() {
+        let residence = tempfile::tempdir().unwrap();
+        let working_dir = residence.path().to_string_lossy().into_owned();
+        let files = cairn_models::session::agy::launch::residence_files(
+            &agy_residence(&working_dir),
+            "the whole assembled prompt",
+            &cairn_models::session::mcp::McpServers::new(Vec::new()).unwrap(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for file in files {
+            std::fs::create_dir_all(&file.dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&file.dir).join(&file.name),
+                file.contents,
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            crate::workspace::instructions::read_project_instructions(residence.path()),
+            None
+        );
+    }
 
     #[test]
     fn a_quota_waits_only_on_a_future_reset_agy_printed() {
@@ -600,13 +866,82 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_resumes_only_on_its_machine_with_its_baseline() {
+        use crate::sessions::queries::ConversationResidence;
+        let resume = SessionStart::Resume {
+            session_id: "s".to_string(),
+            backend_id: "conv".to_string(),
+        };
+        let recorded = ConversationResidence {
+            host_id: Some("mac".to_string()),
+            usage_baseline: Some(r#"{"input_tokens":5410,"output_tokens":336}"#.to_string()),
+        };
+        let refused = residence_baseline(&recorded, &resume, "linux").unwrap_err();
+        assert!(refused.contains("another machine"), "{refused}");
+        let baseline = residence_baseline(&recorded, &resume, "mac")
+            .unwrap()
+            .expect("the recorded baseline");
+        assert_eq!(baseline.input_tokens, Some(5410));
+        assert_eq!(baseline.output_tokens, Some(336));
+        assert_eq!(baseline.cache_read_tokens, None);
+
+        // A new conversation counts from zero; nothing recorded, or nothing
+        // readable, is unknown; an unclaimed conversation is not refused.
+        let new = SessionStart::New {
+            session_id: "s".to_string(),
+        };
+        assert_eq!(residence_baseline(&recorded, &new, "mac").unwrap(), None);
+        let garbled = ConversationResidence {
+            host_id: None,
+            usage_baseline: Some("not json".to_string()),
+        };
+        assert_eq!(
+            residence_baseline(&garbled, &resume, "linux").unwrap(),
+            None
+        );
+    }
+
+    /// The hold table checks its `boundary_source`; a value outside that
+    /// check fails the insert, and the work fails instead of being held.
+    #[tokio::test]
+    async fn every_hold_agy_arms_records_a_boundary_the_table_admits() {
+        let db = cairn_db::storage::migrated_test_db("agy-holds.db").await;
+        let schema = db
+            .query_opt_text(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_limit_holds'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the hold table");
+        for refusal in [
+            ProviderRefusal::Quota {
+                resets_at: Some("2026-12-08T19:53:36Z".to_string()),
+            },
+            ProviderRefusal::Quota { resets_at: None },
+            ProviderRefusal::AuthenticationRequired,
+        ] {
+            let source = refusal_hold(&refusal, NOW).boundary_source;
+            assert!(
+                schema.contains(&format!("'{source}'")),
+                "{refusal:?} records {source}, which the table refuses"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_account_is_refused_by_name() {
+        assert!(refuse_account_pin(None).is_ok());
+        let refused = refuse_account_pin(Some("acc_google_2")).unwrap_err();
+        assert!(refused.contains("acc_google_2"), "{refused}");
+        assert!(refused.contains("signing in to agy yourself"), "{refused}");
+    }
+
+    #[test]
     fn a_signed_out_cli_waits_on_the_operator() {
         let hold = refusal_hold(&ProviderRefusal::AuthenticationRequired, NOW);
         assert_eq!(hold.retry_not_before, None);
         assert_eq!(hold.gate, Some(HoldGate::AuthenticationRequired));
-        let notice = hold_notice(&ProviderRefusal::AuthenticationRequired, None, false);
-        assert!(notice.starts_with("Authentication required"), "{notice}");
-        assert!(notice.contains("running `agy` yourself"), "{notice}");
     }
 
     /// Tenet 1472: the session verb, over agy's own wire, and nothing a
@@ -628,5 +963,90 @@ mod tests {
             .response_completion_availability(&orch, None)
             .is_err());
         assert!(backend.native_tools_removed().is_err());
+        assert!(backend.takes_input_only_between_turns());
+        let declared = backend.declared_models();
+        assert_eq!(
+            declared.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            AGY_MODELS
+        );
+        assert!(declared.iter().all(|model| !model.is_default
+            && model.context_window.is_none()
+            && model.serves
+                == Some(vec![ServedVerb {
+                    verb: Verb::Session,
+                    wire: Wire::AgyStreamJson,
+                }])));
+    }
+
+    /// Tenet 1472 at the catalog: once installed, an explicit Antigravity
+    /// model is offered for a session and refused for every other verb.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explicit_antigravity_model_is_offered_only_for_a_session() {
+        use cairn_models::interface::{ModelScope, Models, OfferQuery};
+        use cairn_models::types::catalog::VerbKind;
+        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let mut enabled = orch.enabled_providers();
+        enabled.push(AGY_BACKEND_KEY.to_string());
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(enabled),
+            ..Default::default()
+        })
+        .unwrap();
+        let catalog = orch.catalog(&ModelScope::default()).unwrap();
+        for slug in AGY_MODELS {
+            let requested = format!("{AGY_BACKEND_KEY}/{slug}");
+            assert!(
+                catalog
+                    .offer_for(OfferQuery {
+                        requested: Some(&requested),
+                        ..OfferQuery::new(VerbKind::Session)
+                    })
+                    .is_ok(),
+                "{requested} as a session"
+            );
+            for verb in VerbKind::ALL
+                .into_iter()
+                .filter(|verb| *verb != VerbKind::Session)
+            {
+                assert!(
+                    catalog
+                        .offer_for(OfferQuery {
+                            requested: Some(&requested),
+                            ..OfferQuery::new(verb)
+                        })
+                        .is_err(),
+                    "{requested} must not serve {verb:?}"
+                );
+            }
+        }
+    }
+
+    /// Tenet 349: a Gemini model selected under Antigravity runs on
+    /// Antigravity at every resolution a launch makes, and one whose provider
+    /// was lost (only the bare name left) is refused, never run on Claude.
+    #[test]
+    fn a_gemini_model_selected_under_antigravity_never_lands_on_claude() {
+        use crate::models::{Model, ModelSelection};
+        for slug in AGY_MODELS {
+            let selected = ModelSelection::new(AGY_BACKEND_KEY, Model::new(slug));
+            assert_eq!(
+                super::super::effective_backend_name(Some(&selected), Some(slug)).as_deref(),
+                Some(AGY_BACKEND_KEY)
+            );
+            assert_eq!(
+                crate::execution::jobs::node_selection::pinned(Some(slug), Some(&selected))
+                    .unwrap()
+                    .backend,
+                AGY_BACKEND_KEY
+            );
+            assert!(refuse_off_provider(AGY_BACKEND_KEY, Some(slug)).is_ok());
+
+            // The bare name infers Claude; the launch refuses it.
+            let inferred = super::super::effective_backend_name(None, Some(slug)).unwrap();
+            assert_eq!(inferred, "claude", "the trap this guards");
+            let refused = refuse_off_provider(&inferred, Some(slug)).unwrap_err();
+            assert!(refused.contains("only on Antigravity"), "{refused}");
+        }
+        assert!(refuse_off_provider("claude", Some("sonnet")).is_ok());
     }
 }

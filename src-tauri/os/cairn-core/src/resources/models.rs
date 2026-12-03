@@ -405,7 +405,9 @@ fn account_serves(account: &Value, provider: &ProviderDescriptor) -> bool {
     }
     match custom_account_id(&provider.key) {
         Some(id) => account["id"].as_str() == Some(id),
-        None => account["apiProvider"].as_str() == Some(provider.api_provider.as_str()),
+        None => provider.api_provider.is_some_and(|api_provider| {
+            account["apiProvider"].as_str() == Some(api_provider.as_str())
+        }),
     }
 }
 

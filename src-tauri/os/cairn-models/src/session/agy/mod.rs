@@ -45,7 +45,7 @@ use crate::wire::agy_stream::user_message;
 use crate::wire::MessageContent;
 
 /// The provider key an Antigravity session's facts carry.
-pub const AGY_PROVIDER: &str = "agy";
+pub const AGY_PROVIDER: &str = crate::types::catalog::AGY_BACKEND_KEY;
 
 /// The first line of every message Cairn sends that is not the operator's
 /// own words: a peer's message, a notice, text Cairn composed.

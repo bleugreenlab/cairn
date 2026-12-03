@@ -1,11 +1,13 @@
 //! What agy's own error text says about the operator's Google account: that
 //! it ran out of quota, or that agy is not signed in.
 //!
-//! Neither shape has been measured. Exhausting the quota was deliberately not
-//! induced, and signing the operator out is theirs to do, so the phrases below
-//! are the ones Google's CLIs and APIs use for these conditions, not phrases
-//! recorded from agy 1.5.21. A text this does not recognise is an ordinary
-//! failure, never a guess. The only inputs are agy's own words: a `result`'s
+//! One shape is measured: signed out, agy 1.5.21's `result` carries the error
+//! "authentication failed or timed out", while the "authentication required"
+//! advice goes only to stderr, which may still be unread when the result
+//! settles the turn. Exhausting the quota was deliberately not induced, so
+//! the quota phrases, and the remaining sign-in ones, are those Google's CLIs
+//! and APIs use, not phrases recorded from agy. A text this does not
+//! recognise is an ordinary failure, never a guess. The only inputs are agy's own words: a `result`'s
 //! `error`, or the stderr a process printed before exiting with no result;
 //! never a tool's output, which can quote anything.
 
@@ -24,8 +26,9 @@ pub enum ProviderRefusal {
     AuthenticationRequired,
 }
 
-const AUTHENTICATION: [&str; 12] = [
+const AUTHENTICATION: [&str; 13] = [
     "authentication required",
+    "authentication failed",
     "unauthenticated",
     "not authenticated",
     "not signed in",
@@ -111,6 +114,8 @@ mod tests {
     #[test]
     fn a_signed_out_cli_reads_as_authentication_required() {
         for text in [
+            // A signed-out result's whole error, as agy 1.5.21 printed it.
+            "authentication failed or timed out",
             "Authentication required. Run `agy` to sign in.",
             "rpc error: code = Unauthenticated desc = request had invalid credentials",
             "You are not signed in",

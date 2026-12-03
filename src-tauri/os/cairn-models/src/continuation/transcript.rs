@@ -210,6 +210,7 @@ impl TranscriptBuilder {
             | SessionEvent::CredentialAcknowledged { .. }
             | SessionEvent::ContextEstimate { .. }
             | SessionEvent::ProviderRefused { .. }
+            | SessionEvent::UsageBaseline { .. }
             | SessionEvent::ThinkingDelta { .. } => {}
         }
     }

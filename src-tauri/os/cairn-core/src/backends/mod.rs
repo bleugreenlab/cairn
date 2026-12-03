@@ -407,6 +407,15 @@ pub trait AgentBackend: Send + Sync {
     /// Whether this backend supports warm process retention
     fn supports_warm_processes(&self) -> bool;
 
+    /// Whether a live process takes a message only between turns. Such a
+    /// process is never written to while a turn runs: steering, notices and
+    /// pushes wait in Cairn's durable queue and reach it at the turn's end,
+    /// rather than being claimed at a tool boundary into a turn the model
+    /// cannot change.
+    fn takes_input_only_between_turns(&self) -> bool {
+        false
+    }
+
     /// Resolve provider-cost admission metadata for a concrete launch.
     /// Backends with multiple launch shapes must override this method.
     fn runtime_launch_capability(
@@ -436,6 +445,22 @@ pub trait AgentBackend: Send + Sync {
             max_concurrency: None,
         }
     }
+}
+
+/// Whether the live process of `run_id` takes input only between turns
+/// ([`AgentBackend::takes_input_only_between_turns`]). A run with no live
+/// process answers false: nothing is written to it either way.
+pub(crate) fn run_takes_input_only_between_turns(
+    process_state: &crate::agent_process::process::AgentProcessState,
+    run_id: &str,
+) -> bool {
+    let provider = process_state.processes.lock().ok().and_then(|processes| {
+        processes
+            .get(run_id)
+            .and_then(|process| process.facts.as_ref())
+            .map(|facts| facts.provider.clone())
+    });
+    provider.is_some_and(|key| backend_for_name(Some(&key)).takes_input_only_between_turns())
 }
 
 /// Create an AgentBackend for the given backend name.

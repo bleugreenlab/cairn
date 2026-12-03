@@ -2,9 +2,12 @@
 //! `cairn_models::usage::pool`; the orchestrator supplies its usage book and
 //! credential store.
 
-use cairn_models::types::pool::ProviderPoolSnapshot;
+use cairn_models::types::pool::{
+    JobProviderHold, ProviderHold, ProviderHoldReason, ProviderPoolSnapshot,
+};
 
 use super::Orchestrator;
+use crate::storage::RowExt;
 
 impl Orchestrator {
     /// One provider's pooled capacity, as settings renders it.
@@ -23,6 +26,134 @@ impl Orchestrator {
             chrono::Utc::now().timestamp(),
         )
     }
+
+    /// [`Self::provider_usage_pool`] with the holds on the provider as a whole,
+    /// as the providers page renders it.
+    pub async fn provider_usage_pool_with_holds(
+        &self,
+        backend: &str,
+        project_id: Option<&str>,
+    ) -> ProviderPoolSnapshot {
+        let mut pool = self.provider_usage_pool(backend, project_id);
+        pool.provider_holds = self.provider_holds(backend).await;
+        pool
+    }
+
+    /// The active holds on `backend` that no account carries, across every
+    /// open database. A database that fails to answer is skipped, in the log.
+    async fn provider_holds(&self, backend: &str) -> Vec<ProviderHold> {
+        let mut rows = Vec::new();
+        for db in self.db.all_dbs().await {
+            let backend = backend.to_string();
+            let read = db
+                .read(move |conn| {
+                    let backend = backend.clone();
+                    Box::pin(async move {
+                        let mut found = conn
+                            .query(
+                                "SELECT resume_gate, retry_not_before FROM provider_limit_holds
+                                 WHERE backend = ?1 AND state = 'active' AND account_id IS NULL
+                                   AND boundary_source <> 'queue'",
+                                (backend.as_str(),),
+                            )
+                            .await?;
+                        let mut rows = Vec::new();
+                        while let Some(row) = found.next().await? {
+                            rows.push((row.opt_text(0)?, row.opt_i64(1)?));
+                        }
+                        Ok(rows)
+                    })
+                })
+                .await;
+            match read {
+                Ok(found) => rows.extend(found),
+                Err(error) => log::warn!("Could not read provider holds: {error}"),
+            }
+        }
+        summarize_holds(&rows)
+    }
+
+    /// `job_id`'s active hold on its provider, if it has one. Held queue
+    /// seats are the queue's, not the provider's, and are not one.
+    pub async fn job_provider_hold(&self, job_id: &str) -> Option<JobProviderHold> {
+        let db = match crate::execution::routing::owning_db_for_job(&self.db, job_id).await {
+            Ok(db) => db,
+            Err(error) => {
+                log::warn!("Could not find job {job_id}'s database: {error}");
+                return None;
+            }
+        };
+        let job = job_id.to_string();
+        let row = db
+            .read(move |conn| {
+                let job = job.clone();
+                Box::pin(async move {
+                    let mut found = conn
+                        .query(
+                            "SELECT backend, resume_gate, retry_not_before FROM provider_limit_holds
+                             WHERE job_id = ?1 AND state = 'active' AND boundary_source <> 'queue'
+                             ORDER BY created_at DESC LIMIT 1",
+                            (job.as_str(),),
+                        )
+                        .await?;
+                    match found.next().await? {
+                        Some(row) => Ok(Some((row.text(0)?, row.opt_text(1)?, row.opt_i64(2)?))),
+                        None => Ok(None),
+                    }
+                })
+            })
+            .await;
+        match row {
+            Ok(row) => row.map(|(backend, gate, reset)| JobProviderHold {
+                backend,
+                reason: hold_reason(gate.as_deref()),
+                resumes_at: reset.filter(|_| gate.is_none()),
+            }),
+            Err(error) => {
+                log::warn!("Could not read job {job_id}'s provider hold: {error}");
+                None
+            }
+        }
+    }
+}
+
+/// Why a hold with resume gate `gate` holds.
+fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
+    use crate::orchestrator::wakes::{
+        RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_UNDECLARED_RESET,
+    };
+    match gate {
+        Some(RESUME_GATE_AUTHENTICATION_REQUIRED) => ProviderHoldReason::AuthenticationRequired,
+        None | Some(RESUME_GATE_UNDECLARED_RESET) => ProviderHoldReason::UsageLimit,
+        Some(_) => ProviderHoldReason::OperatorCheck,
+    }
+}
+
+/// Group active holds (each its resume gate and printed reset) by why they
+/// hold, in a fixed order: sign-in, usage limit, operator check.
+fn summarize_holds(rows: &[(Option<String>, Option<i64>)]) -> Vec<ProviderHold> {
+    let mut holds: Vec<ProviderHold> = Vec::new();
+    for (gate, reset) in rows {
+        let reason = hold_reason(gate.as_deref());
+        // Only an ungated hold resumes on the clock.
+        let resumes_at = reset.filter(|_| gate.is_none());
+        match holds.iter_mut().find(|hold| hold.reason == reason) {
+            Some(hold) => {
+                hold.jobs += 1;
+                hold.resumes_at = match (hold.resumes_at, resumes_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+            }
+            None => holds.push(ProviderHold {
+                reason,
+                jobs: 1,
+                resumes_at,
+            }),
+        }
+    }
+    holds.sort_by_key(|hold| hold.reason as u8);
+    holds
 }
 
 #[cfg(test)]
@@ -37,6 +168,45 @@ mod tests {
     use cairn_models::types::usage::ProviderUsageSnapshot;
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
     use std::sync::Arc;
+
+    #[test]
+    fn holds_group_by_why_and_resume_only_on_a_printed_reset() {
+        let rows = [
+            (Some("authentication_required".to_string()), None),
+            (None, Some(200)),
+            (None, Some(100)),
+            (Some("authentication_required".to_string()), None),
+            (Some("tool_in_flight".to_string()), Some(50)),
+        ];
+        let holds = summarize_holds(&rows);
+        assert_eq!(
+            holds,
+            vec![
+                ProviderHold {
+                    reason: ProviderHoldReason::AuthenticationRequired,
+                    jobs: 2,
+                    resumes_at: None,
+                },
+                ProviderHold {
+                    reason: ProviderHoldReason::UsageLimit,
+                    jobs: 2,
+                    resumes_at: Some(100),
+                },
+                ProviderHold {
+                    reason: ProviderHoldReason::OperatorCheck,
+                    jobs: 1,
+                    resumes_at: None,
+                },
+            ]
+        );
+        // One limit with no printed reset waits on the operator.
+        let mixed = summarize_holds(&[
+            (None, Some(100)),
+            (Some("undeclared_reset".to_string()), None),
+        ]);
+        assert_eq!(mixed[0].resumes_at, None);
+        assert!(summarize_holds(&[]).is_empty());
+    }
 
     async fn test_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();

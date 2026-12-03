@@ -433,6 +433,46 @@ impl SessionProvider for TermsRefusingClaude {
     }
 }
 
+/// An Antigravity CLI that records its launch and holds its stream open.
+struct RecordingAgy(Arc<Recorder>);
+
+impl SessionProvider for RecordingAgy {
+    fn open(
+        &self,
+        host: &dyn SessionHost,
+        spec: SessionSpec,
+    ) -> Result<LaunchedSession, SessionError> {
+        self.0.record("agy:open");
+        let ProviderSpec::Agy(_) = &spec.provider else {
+            panic!("an Antigravity launch opened a {:?}", spec.provider);
+        };
+        assert!(
+            spec.mcp.is_some(),
+            "an Antigravity session carries Cairn's tools"
+        );
+        assert!(
+            spec.secrets.is_empty(),
+            "Cairn gives Antigravity no credential"
+        );
+        let (tx, rx) = unbounded();
+        self.0.open_outputs.lock().unwrap().push(tx);
+        Ok(LaunchedSession {
+            control: Box::new(RecordingControl {
+                recorder: self.0.clone(),
+                provider: "agy",
+            }),
+            events: SessionEvents::agy_replay(
+                Box::new(std::io::BufReader::new(HeldOutput { rx })),
+                None,
+                &cairn_models::session::agy::AgyStart::New,
+                0,
+            ),
+            process: Arc::new(Mutex::new(None)),
+            facts: facts(&spec, "agy", "agy-conversation", host),
+        })
+    }
+}
+
 struct RecordingCodex(Arc<Recorder>);
 
 impl SessionProvider for RecordingCodex {
@@ -623,6 +663,16 @@ fn plan(key: &str) -> Plan {
             logprobs_decide: None,
             routed: None,
         },
+        // A session only: no one-shot, no decision.
+        "agy" => Plan {
+            model: "gemini-4-neon-high",
+            launch: vec!["agy:open".into(), "agy:open_turn".into()],
+            one_shot: None,
+            warm: Some("agy"),
+            decide: None,
+            logprobs_decide: None,
+            routed: None,
+        },
         "openrouter" => http("openai/gpt-coverage", key),
         "opencode-go" => http("glm-coverage", key),
         "typesafe" => Plan {
@@ -659,6 +709,7 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
         codex: Arc::new(RecordingCodex(recorder.clone())),
+        agy: Arc::new(RecordingAgy(recorder.clone())),
         host: Arc::new(InertHost),
         ..orch.models_runtime.clone()
     };
@@ -1333,6 +1384,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
         codex: Arc::new(RecordingCodex(recorder.clone())),
+        agy: Arc::new(RecordingAgy(recorder.clone())),
         host: Arc::new(InertHost),
         ..orch.models_runtime.clone()
     };
@@ -1582,6 +1634,7 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(TermsRefusingClaude(recorder.clone(), None)),
         codex: Arc::new(RecordingCodex(recorder.clone())),
+        agy: Arc::new(RecordingAgy(recorder.clone())),
         host: Arc::new(InertHost),
         ..orch.models_runtime.clone()
     };
@@ -1707,6 +1760,7 @@ async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(TermsRefusingClaude(recorder.clone(), Some(fresh.clone()))),
         codex: Arc::new(RecordingCodex(recorder.clone())),
+        agy: Arc::new(RecordingAgy(recorder.clone())),
         host: Arc::new(InertHost),
         ..orch.models_runtime.clone()
     };
@@ -1751,6 +1805,7 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
         complete: Arc::new(RecordingComplete(recorder.clone())),
         claude: Arc::new(RecordingClaude(recorder.clone())),
         codex: Arc::new(RecordingCodex(recorder.clone())),
+        agy: Arc::new(RecordingAgy(recorder.clone())),
         host: Arc::new(InertHost),
         ..orch.models_runtime.clone()
     };

@@ -419,7 +419,13 @@ impl TurnTracker {
         self.settled = true;
         self.settled_turns = result.num_turns;
         let expected = self.conversation_id.clone().unwrap_or_default();
-        if expected.is_empty() || result.conversation_id != expected {
+        // agy that cannot sign in fails before it opens any conversation, so
+        // its error names none (measured signed out on 1.5.21). An error that
+        // names no conversation is this process's own failure, never another
+        // conversation's result, and its text says why.
+        let unscoped_error =
+            result.conversation_id.is_empty() && matches!(result.status, ResultStatus::Error);
+        if !unscoped_error && (expected.is_empty() || result.conversation_id != expected) {
             return TurnOutcome::Failed(TurnFailure::ForeignConversation {
                 expected,
                 actual: result.conversation_id.clone(),

@@ -97,11 +97,13 @@ fn two_turns_each_end_once_with_their_own_usage() {
             "text_delta",
             "text",
             "context_estimate",
+            "usage_baseline",
             "turn_complete",
             "text_delta",
             "text_delta",
             "text",
             "context_estimate",
+            "usage_baseline",
             "turn_complete"
         ]
     );
@@ -131,17 +133,20 @@ fn two_turns_each_end_once_with_their_own_usage() {
     assert_eq!(second.completion_tokens, Some(37));
     assert_eq!(second.reasoning_tokens, Some(35));
 
-    // What the caller persists for the next process in this conversation.
-    assert_eq!(
-        mapper.usage_baseline(),
-        Some(AgyUsage {
-            input_tokens: Some(13161),
-            output_tokens: Some(63),
-            thinking_tokens: Some(59),
-            cache_read_tokens: Some(8933),
-            total_tokens: Some(13224),
-        })
-    );
+    // What the caller persists for the next process in this conversation,
+    // reported just before the turn it closes.
+    let last = Some(AgyUsage {
+        input_tokens: Some(13161),
+        output_tokens: Some(63),
+        thinking_tokens: Some(59),
+        cache_read_tokens: Some(8933),
+        total_tokens: Some(13224),
+    });
+    assert_eq!(mapper.usage_baseline(), last);
+    assert!(matches!(
+        &events[events.len() - 2],
+        SessionEvent::UsageBaseline { cumulative } if *cumulative == last
+    ));
     assert_eq!(mapper.conversation_id(), Some(MULTI_TURN_CONVERSATION));
     assert!(mapper.end_of_stream().is_empty(), "nothing was owed");
 }
@@ -269,6 +274,36 @@ fn a_resumed_process_naming_another_conversation_is_reported() {
     let ends = turn_ends(&events);
     assert_eq!(ends.len(), 1);
     assert_eq!(ends[0].0, TurnStatus::Failed);
+}
+
+#[test]
+fn a_signed_out_result_is_refused_whether_the_process_opened_or_resumed() {
+    // The result agy 1.5.21 printed on the operator's Mac after signing out;
+    // its "authentication required" advice went to stderr, not here.
+    let signed_out = serde_json::json!({"event": "result", "result": {
+        "conversation_id": "", "status": "ERROR", "response": "",
+        "finished_reason": "error",
+        "error": "authentication failed or timed out"
+    }})
+    .to_string();
+    let resume = AgyStart::Resume {
+        conversation_id: MULTI_TURN_CONVERSATION.to_string(),
+    };
+    for start in [AgyStart::New, resume] {
+        let mut mapper = AgyEventMapper::new(&start, vec!["cairn".to_string()], None, ledger(1));
+        let events = mapper.map_line(&signed_out);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::ProviderRefused {
+                    refusal: crate::wire::agy_stream::ProviderRefusal::AuthenticationRequired,
+                    ..
+                }
+            )),
+            "{start:?}: {events:?}"
+        );
+        assert_eq!(turn_ends(&events)[0].0, TurnStatus::Failed);
+    }
 }
 
 #[test]

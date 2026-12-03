@@ -743,6 +743,7 @@ pub(crate) fn codex_context_tokens_from_notification(
         reasoning_tokens: Some(context.reasoning_tokens),
         last_output_tokens: Some(context.last_output_tokens),
         captured_at,
+        estimate: false,
     })
 }
 

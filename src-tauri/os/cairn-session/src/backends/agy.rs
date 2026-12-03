@@ -34,7 +34,7 @@ use cairn_common::ids;
 use cairn_db::storage::LocalDb;
 use cairn_models::interface::session::SessionEvents;
 use cairn_models::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus};
-use cairn_models::wire::agy_stream::ProviderRefusal;
+use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +90,13 @@ pub trait AgyHost: Send + Sync {
     fn recover_watchdog(&self, identity: &WatchdogIdentity, now: i64) -> Result<(), String>;
     /// The stream closed; every turn it owed has already been completed.
     fn eof(&self);
+    /// Persist agy's cumulative counters as of the turn about to settle, the
+    /// baseline a resumed process subtracts. Called before that turn's
+    /// `result:*` row is written; `None` records that they are unknown.
+    fn record_usage_baseline(&self, cumulative: Option<AgyUsage>);
+    /// The last finished model call handled this many tokens: an estimate of
+    /// what the model last saw, with no window agy reports.
+    fn context_estimate(&self, last_model_call_tokens: u64);
 }
 
 pub struct AgyRuntime {
@@ -232,9 +239,15 @@ impl AgyRuntime {
                 }
                 SessionEvent::ContextEstimate {
                     last_model_call_tokens,
-                } => turn.last_model_call_tokens = Some(last_model_call_tokens),
+                } => {
+                    turn.last_model_call_tokens = Some(last_model_call_tokens);
+                    self.host.context_estimate(last_model_call_tokens);
+                }
                 SessionEvent::ProviderRefused { refusal, evidence } => {
                     turn.refusal = Some((refusal, evidence));
+                }
+                SessionEvent::UsageBaseline { cumulative } => {
+                    self.host.record_usage_baseline(cumulative)
                 }
                 SessionEvent::Error {
                     message,
@@ -651,6 +664,9 @@ mod tests {
         ends: Mutex<Vec<AgyTurnEnd>>,
         errors: Mutex<Vec<String>>,
         eofs: Mutex<usize>,
+        /// Each baseline recorded, with how many rows were written before it.
+        baselines: Mutex<Vec<(Option<AgyUsage>, usize)>>,
+        estimates: Mutex<Vec<u64>>,
     }
 
     impl TranscriptHost for RecordingHost {
@@ -687,6 +703,13 @@ mod tests {
         }
         fn eof(&self) {
             *self.eofs.lock().unwrap() += 1;
+        }
+        fn record_usage_baseline(&self, cumulative: Option<AgyUsage>) {
+            let written = self.rows.lock().unwrap().len();
+            self.baselines.lock().unwrap().push((cumulative, written));
+        }
+        fn context_estimate(&self, last_model_call_tokens: u64) {
+            self.estimates.lock().unwrap().push(last_model_call_tokens);
         }
     }
 
@@ -752,6 +775,22 @@ mod tests {
         assert_eq!(raw["raw"]["lastModelCallTokens"], 2519 + 9026 + 61);
         assert!(raw["raw"]["contextWindow"].is_null());
         drop(rows);
+        // The conversation's counters are persisted before the result row,
+        // so a crash between the two never charges this turn again.
+        let baselines = host.baselines.lock().unwrap();
+        assert_eq!(baselines.len(), 1, "{baselines:?}");
+        let (baseline, written_before) = &baselines[0];
+        assert_eq!(*written_before, 4, "before the result row");
+        let baseline = baseline.expect("a known baseline");
+        assert_eq!(baseline.input_tokens, Some(5410));
+        assert_eq!(baseline.cache_read_tokens, Some(17218));
+        assert_eq!(baseline.output_tokens, Some(336));
+        drop(baselines);
+        // Each finished model call's estimate is published as it lands.
+        assert_eq!(
+            *host.estimates.lock().unwrap(),
+            [2891 + 8192 + 275, 2519 + 9026 + 61]
+        );
         assert_eq!(*host.ends.lock().unwrap(), [AgyTurnEnd::Completed]);
         assert_eq!(*host.eofs.lock().unwrap(), 1);
     }

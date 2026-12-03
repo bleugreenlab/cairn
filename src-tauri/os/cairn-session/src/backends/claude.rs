@@ -747,6 +747,7 @@ pub(crate) fn build_claude_context_snapshot(
             .map(|tokens| tokens as i64),
         last_output_tokens: Some(usage.output_tokens as i64),
         captured_at: chrono::Utc::now().timestamp(),
+        estimate: false,
     }
 }
 

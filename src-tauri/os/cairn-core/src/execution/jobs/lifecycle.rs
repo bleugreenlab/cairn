@@ -3768,25 +3768,34 @@ fn continue_job_launch_locked_inner(
                                             Some("provider_change" | "operator_compact")
                                         )
                                     {
-                                        let seed_content =
-                                            compose_forced_reseed(orch, &owning_db, &job, &parent)?
-                                                .framed()
-                                                .to_string();
-                                        if continues_closed_work {
-                                            // No rotation wrote this seam's marker:
-                                            // the reopen's rotation carries none.
-                                            session_boundary =
-                                                Some(SessionBoundary::digest_reseed(
-                                                    session.backend.clone(),
-                                                    seed_content.len(),
-                                                ));
-                                        } else {
-                                            resumes_provider_change = true;
+                                        // A parent with no rows (a thread pinned to
+                                        // another provider before its first turn)
+                                        // carries nothing: the successor starts fresh.
+                                        let composed = match compose_forced_reseed(
+                                            orch, &owning_db, &job, &parent,
+                                        ) {
+                                            Ok(composed) => Some(composed),
+                                            Err(ComposeRefusal::NoTranscript) => None,
+                                            Err(refusal) => return Err(refusal.into()),
+                                        };
+                                        if let Some(composed) = composed {
+                                            let seed_content = composed.framed().to_string();
+                                            if continues_closed_work {
+                                                // No rotation wrote this seam's marker:
+                                                // the reopen's rotation carries none.
+                                                session_boundary =
+                                                    Some(SessionBoundary::digest_reseed(
+                                                        session.backend.clone(),
+                                                        seed_content.len(),
+                                                    ));
+                                            } else {
+                                                resumes_provider_change = true;
+                                            }
+                                            reseed_outcome = Some(ReseedOutcome {
+                                                new_session_id: session.id.clone(),
+                                                seed_content,
+                                            });
                                         }
-                                        reseed_outcome = Some(ReseedOutcome {
-                                            new_session_id: session.id.clone(),
-                                            seed_content,
-                                        });
                                     }
                                 }
                             }
@@ -5708,8 +5717,12 @@ fn compose_forced_reseed(
     // An operator forcing a digest resume on a thread gets the thread's own seed
     // shape; there is only one way to reconstruct a thread's context.
     if thread_compaction_capability(owning_db, &job.id).is_enabled() {
-        let seed =
-            compose_thread_seed_blocking(orch, owning_db, job).map_err(ComposeRefusal::Failed)?;
+        // A thread that has never run (pinned to another provider before its
+        // first turn) has nothing to carry, exactly as an ordinary node with no
+        // rows: it rotates without a seed rather than refusing its first turn.
+        let seed = compose_thread_seed_blocking(orch, owning_db, job).map_err(|error| {
+            thread_seed_refusal(error, job_event_rows_exist(owning_db, &job.id))
+        })?;
         let idle_secs = run_db(load_last_event_time_for_session(
             owning_db.clone(),
             session.id.clone(),
@@ -5746,6 +5759,16 @@ fn compose_forced_reseed(
     Ok(ComposedReseed::Node {
         framed: build_reseed_seed_content(&composed),
     })
+}
+
+/// What a thread seed that could not be composed means, given a direct read of
+/// whether the job has any event rows: none is an empty history, and anything
+/// else keeps the composition's own error.
+fn thread_seed_refusal(error: String, event_rows_exist: Result<bool, String>) -> ComposeRefusal {
+    match event_rows_exist {
+        Ok(false) => ComposeRefusal::NoTranscript,
+        _ => ComposeRefusal::Failed(error),
+    }
 }
 
 /// What an empty digest rendering means, given a direct read of whether the job
@@ -7105,6 +7128,22 @@ mod tests {
 
     /// An empty digest rendering is not an empty history. Only a successful read
     /// that found no event rows may rotate a session without a seed.
+    #[test]
+    fn a_thread_with_no_rows_rotates_without_a_seed() {
+        assert!(matches!(
+            super::thread_seed_refusal("no transcript".into(), Ok(false)),
+            super::ComposeRefusal::NoTranscript
+        ));
+        assert!(matches!(
+            super::thread_seed_refusal("unreadable".into(), Ok(true)),
+            super::ComposeRefusal::Failed(error) if error == "unreadable"
+        ));
+        assert!(matches!(
+            super::thread_seed_refusal("unreadable".into(), Err("db".into())),
+            super::ComposeRefusal::Failed(_)
+        ));
+    }
+
     #[test]
     fn only_a_proven_empty_history_rotates_without_a_seed() {
         assert!(matches!(
@@ -8822,6 +8861,7 @@ mod tests {
             reasoning_tokens: None,
             last_output_tokens: None,
             captured_at: 1,
+            estimate: false,
         };
         orch.store_context_token_snapshot(occupancy(20_000));
 
@@ -9151,6 +9191,7 @@ mod tests {
             reasoning_tokens: None,
             last_output_tokens: None,
             captured_at: 1,
+            estimate: false,
         }
     }
 
@@ -9237,6 +9278,7 @@ mod tests {
             reasoning_tokens: None,
             last_output_tokens: None,
             captured_at: 1,
+            estimate: false,
         });
 
         let job = super::load_job(db.clone(), "j".to_string(), "thread capacity")

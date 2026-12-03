@@ -2748,6 +2748,10 @@ pub fn start_agent_session(
         let spawning_backend = effective_backend_name
             .as_deref()
             .unwrap_or(backends::CLAUDE_FAMILY_BACKEND);
+        backends::agy::refuse_off_provider(
+            spawning_backend,
+            resolved_model.as_ref().map(Model::as_str),
+        )?;
         let recorded_backend = run_db_blocking({
             let dbs = orch.db.clone();
             let run_id = run_id.to_string();
