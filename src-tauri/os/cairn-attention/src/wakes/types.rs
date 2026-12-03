@@ -36,6 +36,12 @@ pub const SOURCE_KIND_RUN_BATCH: &str = "run_batch";
 /// generation's bound agent. The row's `source_ref` is the verification id;
 /// its content is Cairn's own account of the result, never anyone's message.
 pub const SOURCE_KIND_INFERENCE_VERIFICATION: &str = "inference_verification";
+/// A durable wait (`waitFor`, checks, a terminal, an MCP continuation) that
+/// resolved after the job had moved past the turn that made the call, so the
+/// call could no longer take its result. The row's `source_ref` is the wait id;
+/// its content is Cairn's own sentence carrying the result, never anyone's
+/// message.
+pub const SOURCE_KIND_DURABLE_WAIT: &str = "durable_wait";
 pub const FACT_KIND_MESSAGE: &str = "message";
 pub const FACT_KIND_TERMINAL_EXIT: &str = "terminal_exit";
 pub const FACT_KIND_TERMINAL_OUTPUT: &str = "terminal_output";

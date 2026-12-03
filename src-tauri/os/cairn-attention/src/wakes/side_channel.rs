@@ -78,6 +78,14 @@ pub fn run_batch_notice_id(request_id: &str) -> String {
     format!("run-batch:{request_id}")
 }
 
+/// The notice row a durable wait's result is queued under when the turn that
+/// made the call has already ended, so a replayed resolution queues nothing
+/// new. Written in the transaction that resolves the wait (cairn-core
+/// `durable_suspend`).
+pub fn durable_wait_notice_id(wait_id: &str) -> String {
+    format!("durable-wait:{wait_id}")
+}
+
 pub async fn peek_pending_live_side_channel_for_job(
     db: &LocalDb,
     job_id: &str,

@@ -1548,13 +1548,15 @@ async fn never_queued(orch: &Orchestrator, request_id: &str) -> bool {
     }
 }
 
-/// Jobs with a run-batch result notice still queued.
+/// Jobs with a result notice Cairn owes them still queued: a run batch's, or a
+/// suspended call's whose turn had ended (`durable_suspend`).
 async fn jobs_with_waiting_notices(db: &LocalDb) -> Vec<String> {
+    use crate::orchestrator::wakes::{SOURCE_KIND_DURABLE_WAIT, SOURCE_KIND_RUN_BATCH};
     let cutoff =
         chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
     db.query_all(
-        "SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind='run_batch' AND delivered_at IS NULL AND created_at > ?1",
-        params![cutoff],
+        "SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN (?2, ?3) AND delivered_at IS NULL AND created_at > ?1",
+        params![cutoff, SOURCE_KIND_RUN_BATCH, SOURCE_KIND_DURABLE_WAIT],
         |row| row.text(0),
     )
     .await
@@ -2019,10 +2021,10 @@ pub(crate) async fn report_late(
     }
 }
 
-/// Wake a job whose batch result notice is queued, if it is idle. A job busy
+/// Wake a job whose result notice is queued, if it is idle. A job busy
 /// with a turn takes the notice at its next tool boundary; one suspended on
 /// its own work takes it when that resumes.
-async fn wake_job(orch: &Orchestrator, job_id: &str, what: &str) {
+pub(crate) async fn wake_job(orch: &Orchestrator, job_id: &str, what: &str) {
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "suppressed_wakes", "action": "insert"}),

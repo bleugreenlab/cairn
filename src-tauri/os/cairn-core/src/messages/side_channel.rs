@@ -28,16 +28,41 @@ pub enum SideChannelOrigin {
     InferenceVerification {
         verification: String,
     },
+    /// Cairn handing the job the result of a suspended call whose turn had
+    /// already ended when it resolved. Cairn's own sentence, rendered as it
+    /// stands: nobody sent it.
+    DurableWait {
+        wait_id: String,
+    },
 }
+
+/// The `suppressed_wakes.source_kind`s whose notice is a result Cairn owes the
+/// job. The one list both [`SideChannelOrigin::is_owed_result`] and the SQL
+/// readers that ask the same question in a query are built from.
+pub(crate) const OWED_RESULT_SOURCE_KINDS: [&str; 3] = [
+    crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+    crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION,
+    crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+];
 
 impl SideChannelOrigin {
     /// A result Cairn owes the job, which is reason enough to resume an idle
     /// one: nothing else will carry it.
     pub(crate) fn is_owed_result(&self) -> bool {
-        matches!(
-            self,
-            Self::RunBatch { .. } | Self::InferenceVerification { .. }
-        )
+        OWED_RESULT_SOURCE_KINDS.contains(&self.channel_type_of())
+    }
+
+    fn channel_type_of(&self) -> &'static str {
+        match self {
+            Self::UserChild => "child_side_channel",
+            Self::IssueComment { .. } => "issue_comment",
+            Self::IssueMessage { .. } => "issue_message",
+            Self::RunBatch { .. } => crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+            Self::InferenceVerification { .. } => {
+                crate::orchestrator::wakes::SOURCE_KIND_INFERENCE_VERIFICATION
+            }
+            Self::DurableWait { .. } => crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+        }
     }
 }
 
@@ -89,18 +114,13 @@ impl SideChannelNotice {
                 )
             }
             SideChannelOrigin::RunBatch { .. }
-            | SideChannelOrigin::InferenceVerification { .. } => self.content.clone(),
+            | SideChannelOrigin::InferenceVerification { .. }
+            | SideChannelOrigin::DurableWait { .. } => self.content.clone(),
         }
     }
 
     pub(crate) fn channel_type(&self) -> &'static str {
-        match &self.origin {
-            SideChannelOrigin::UserChild => "child_side_channel",
-            SideChannelOrigin::IssueComment { .. } => "issue_comment",
-            SideChannelOrigin::IssueMessage { .. } => "issue_message",
-            SideChannelOrigin::RunBatch { .. } => "run_batch",
-            SideChannelOrigin::InferenceVerification { .. } => "inference_verification",
-        }
+        self.origin.channel_type_of()
     }
 }
 
@@ -193,6 +213,9 @@ fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideCha
             SideChannelOrigin::InferenceVerification { verification },
             rendered,
         )
+    } else if wake.source_kind == crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT {
+        let wait_id = source_ref.unwrap_or_default();
+        (SideChannelOrigin::DurableWait { wait_id }, rendered)
     } else if wake.source_kind == "issue_comment" {
         let (source, content) = parse_issue_notice_content(
             rendered,

@@ -36,10 +36,14 @@
 //! A turn that yielded (a `waitFor`, a held batch, a provider hold), failed, or
 //! was stopped by the operator did not end its work and owes nothing. Neither
 //! does a node that something durable will wake: an unanswered question or
-//! permission request, a pending wait, an undelivered queued message, or a
-//! sub-task that has started and is still open. A sub-task that never started
-//! does not count: the standard recipe mints the builder's review task
-//! `pending` at launch, and it waits on the builder, not the other way round.
+//! permission request, a pending wait, an undelivered queued message, a result
+//! Cairn owes it that no turn has carried yet (a detached batch's, or a
+//! suspended call's whose turn had ended), or a sub-task that has started and
+//! is still open. A sub-task that never started does not count: the standard
+//! recipe mints the builder's review task `pending` at launch, and it waits on
+//! the builder, not the other way round. The node summary and census read the
+//! same predicate ([`will_wake_by_itself`]), so they never say "nothing resumes
+//! it" about a node this leaves alone.
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -134,10 +138,19 @@ pub(crate) fn steer_text(artifact_name: Option<&str>) -> String {
 }
 
 /// Something durable that will wake the job by itself. Each arm is a fact the
-/// node is waiting on, never a guess about whether it is still working.
-const SELF_SUSPENDED_SQL: &str = "SELECT 1 WHERE
+/// node is waiting on, never a guess about whether it is still working. An
+/// owed-result notice counts while it is inside the horizon the delivery path
+/// still carries it in.
+static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let owed = crate::messages::side_channel::OWED_RESULT_SOURCE_KINDS
+        .map(|kind| format!("'{kind}'"))
+        .join(", ");
+    format!(
+        "SELECT 1 WHERE
        EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
        OR EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
+       OR EXISTS (SELECT 1 FROM suppressed_wakes WHERE job_id = ?1 AND delivered_at IS NULL
+                   AND created_at > ?2 AND source_kind IN ({owed}))
        OR EXISTS (SELECT 1 FROM prompts p JOIN runs r ON r.id = p.run_id
                    WHERE r.job_id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL)
        OR EXISTS (SELECT 1 FROM permission_requests pr JOIN runs r ON r.id = pr.run_id
@@ -146,7 +159,23 @@ const SELF_SUSPENDED_SQL: &str = "SELECT 1 WHERE
                    WHERE task.parent_job_id = ?1
                      AND task.status NOT IN ('failed', 'cancelled', 'complete')
                      AND EXISTS (SELECT 1 FROM turns t WHERE t.job_id = task.id))
-     LIMIT 1";
+     LIMIT 1"
+    )
+});
+
+/// Whether something durable will wake job `job_id` by itself, so a turn that
+/// ended without its handoff is not the end of the story.
+pub(crate) async fn will_wake_by_itself(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    let cutoff =
+        chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
+    Ok(conn
+        .query_first_row(SELF_SUSPENDED_SQL.as_str(), params![job_id, cutoff])
+        .await?
+        .is_some())
+}
 
 struct NodeRow {
     status: String,
@@ -227,11 +256,7 @@ async fn settle_conn(
     if !latest.ended_owing_output() {
         return Ok(MissingHandoff::NotOwed);
     }
-    if conn
-        .query_first_row(SELF_SUSPENDED_SQL, params![job_id])
-        .await?
-        .is_some()
-    {
+    if will_wake_by_itself(conn, job_id).await? {
         return Ok(MissingHandoff::NotOwed);
     }
 

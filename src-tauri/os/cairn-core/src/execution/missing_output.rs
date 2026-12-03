@@ -182,6 +182,14 @@ pub async fn blocked_on_output_conn(
         .await
         {
             Ok(Some(missing)) => {
+                // A job something durable will wake (a pending wait, a result
+                // Cairn owes it) is waiting, not stuck on its own agent: the
+                // same rule the turn-end steer uses to leave it alone.
+                if crate::execution::handoff_followup::will_wake_by_itself(conn, &row.job_id)
+                    .await?
+                {
+                    continue;
+                }
                 row.output_name = missing.output_name;
                 row.since = missing.since.unwrap_or(updated_at);
                 blocked.push(row);
@@ -352,7 +360,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn nothing_is_listed_once_the_job_is_not_blocked_on_its_output() {
-        let cases: [(&str, &str); 6] = [
+        let cases: [(&str, &str); 8] = [
+            (
+                "a wait will resume it",
+                "INSERT INTO runs(id, issue_id, project_id, job_id, status, session_id, created_at, updated_at)
+                   VALUES ('r-plan', 'i4', 'p', 'j-plan', 'idle', 's-j-plan', 1, 1);
+                 INSERT INTO agent_waits(id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, created_at)
+                   VALUES ('w1', 'j-plan', 'r-plan', 's-j-plan', 't-j-plan', 'tool-1', '{\"kind\":\"duration\"}', 'pending', 600);",
+            ),
+            (
+                "a result it is owed is still undelivered",
+                "INSERT INTO suppressed_wakes(id, job_id, source_kind, source_ref, fact_kind, content, created_at, updated_at)
+                   VALUES ('durable-wait:w1', 'j-plan', 'durable_wait', 'w1', 'message', 'result', 4102444800, 4102444800);",
+            ),
             (
                 "an unconfirmed plan is an approval",
                 "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
@@ -373,7 +393,7 @@ pub(crate) mod tests {
         ];
         for (index, (case, sql)) in cases.into_iter().enumerate() {
             let db = fixture(&format!("missing-output-not-listed-{index}.db")).await;
-            db.execute(sql, ()).await.unwrap();
+            db.execute_script(sql).await.unwrap();
             assert!(listed(&db).await.is_empty(), "{case}");
         }
     }

@@ -2456,18 +2456,21 @@ async fn resolve_inner(
                 start_reason,
                 state,
             } => {
-                // A running or already-finished continuation resumed the run through
-                // the predecessor's successor (e.g. a user steer mid-suspension): the
-                // run resumed exactly once via that path. The awaited result is
-                // already in the transcript (delivered above), so resolve without a
-                // second, competing resume. Live delivery into an already-active turn
-                // is precluded by one-active-turn, so the result is preserved there
-                // rather than reaching this turn's prompt.
-                log::warn!(
-                    "suspension {} resolved into an existing {start_reason} successor {turn_id} (state {state}); recorded result without a second resume",
-                    r.id
+                // Another continuation already took the predecessor's single
+                // successor and started it, possibly before this result
+                // existed (a Codex native goal turn admitted after the call's
+                // provider turn completed). That turn's prompt cannot have
+                // carried this result, whether it is still running or has
+                // ended, and the tool result written above answers a call in a
+                // turn the agent no longer reads. So the job has moved past this
+                // call: hand the result to the job, which a turn then carries,
+                // rather than hijacking the foreign turn or resuming a second.
+                log::info!(
+                    "suspension {} resolved after its predecessor continued in {start_reason} turn {turn_id} (state {state}); handing its result to job {}",
+                    r.id,
+                    r.job_id
                 );
-                break;
+                return divert_to_job(orch, db, r, result, replay).await;
             }
         }
     }
@@ -2508,10 +2511,14 @@ async fn turn_moved_past(db: &LocalDb, r: &Record) -> bool {
     .is_ok_and(|moved| moved != 0)
 }
 
-/// Settle a run-batch wait whose turn is gone by handing its batch's result to
-/// the job: the wait resolves, and the batch becomes a detached one in the
-/// same write. A live resolver settles that row with the batch's verdict right
-/// after; a replay has no resolver behind it and settles it here.
+/// Settle a wait whose turn the job has moved past by handing its result to
+/// the job (tenet 1421): the call it answers belongs to a turn the agent no
+/// longer reads, so the tool result alone informs no one.
+///
+/// A run batch becomes a detached batch in the same write that resolves the
+/// wait. A live resolver settles that row with the batch's verdict right after,
+/// which queues its notice; a replay has no resolver behind it and settles it
+/// here. Every other call is handed over by [`notify_job_of_result`].
 async fn divert_to_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2520,7 +2527,7 @@ async fn divert_to_job(
     replay: bool,
 ) -> Result<(), String> {
     let Condition::RunBatch { request_id, .. } = r.condition.clone() else {
-        return Ok(());
+        return notify_job_of_result(orch, db, r, result).await;
     };
     let (id, job_id, run_id, condition) = (
         r.id.clone(),
@@ -2598,6 +2605,197 @@ async fn divert_to_job(
         .await;
     }
     Ok(())
+}
+
+/// What a resolution handed to the job says: Cairn's own sentence naming the
+/// call, then exactly what the call would have resumed with.
+fn moved_past_notice(label: &str, result: &str) -> String {
+    format!(
+        "Your suspended call ({label}) finished after the turn that made it had already ended, \
+         so its result could not be returned to that call and is delivered here instead. That \
+         call will not resume; act on this result.\n\n{result}"
+    )
+}
+
+/// Whether a stored resolution is a result the agent is owed. An abandonment
+/// replaced the call's turn, a transfer handed the call to an inner wait that
+/// answers it, and an inline delivery already answered it on its own socket:
+/// none of them carries anything to act on.
+fn owes_a_result(resolution: Option<&str>) -> bool {
+    !is_abandonment(resolution)
+        && !matches!(
+            resolution,
+            Some(TRANSFERRED_OUTCOME) | Some(DELIVERED_INLINE_OUTCOME)
+        )
+}
+
+/// Queue the notice that carries wait `wait_id`'s result to its job, once:
+/// keyed by the wait, so a replay or a repeated repair queues nothing new.
+async fn queue_wait_notice_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    wait_id: &str,
+    content: &str,
+    now_secs: i64,
+) -> DbResult<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
+        params![
+            crate::orchestrator::wakes::durable_wait_notice_id(wait_id),
+            job_id,
+            crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,
+            wait_id,
+            crate::orchestrator::wakes::FACT_KIND_MESSAGE,
+            content,
+            now_secs
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Hand a resolved call's result to its job as Cairn's notice, in the same
+/// write that resolves the wait, then wake the job.
+///
+/// The notice is an owed result, so it is reason enough to resume an idle job
+/// (`messages::delivery`'s idle flush), a turn already running takes it at its
+/// next tool boundary or its end, and a job suspended on other work of its own
+/// takes it when that resumes. The notice carries every parked call of the
+/// turn, as the resume prompt would have. Nothing here trusts that the turn
+/// the job moved on to has delivered anything: the result stays owed until a
+/// turn's prompt claims it, and the periodic sweep re-wakes the job while it
+/// is.
+async fn notify_job_of_result(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    r: &Record,
+    result: &str,
+) -> Result<(), String> {
+    let body = resume_prompt_for_turn(db, r, result).await;
+    let label = if body == result {
+        r.condition.label()
+    } else {
+        "several calls of one turn".to_string()
+    };
+    let notice = moved_past_notice(&label, &body);
+    let (id, job_id) = (r.id.clone(), r.job_id.clone());
+    let queued = db
+        .write(|c| {
+            let (id, job_id, notice) = (id.clone(), job_id.clone(), notice.clone());
+            Box::pin(async move {
+                let mut rows = c
+                    .query(
+                        "SELECT state,resolution_json,successor_turn_id FROM agent_waits WHERE id=?1",
+                        params![id.clone()],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(false);
+                };
+                let (state, resolution, successor) =
+                    (row.text(0)?, row.opt_text(1)?, row.opt_text(2)?);
+                drop(rows);
+                // Compaction or supersession may have overtaken the resolver
+                // since its state read; that owns the answer and the state.
+                if state != "resolving" || successor.is_some() {
+                    return Ok(false);
+                }
+                let owed = owes_a_result(resolution.as_deref());
+                if owed {
+                    queue_wait_notice_conn(c, &job_id, &id, &notice, chrono::Utc::now().timestamp())
+                        .await?;
+                }
+                let before = wait_now(c, &id).await?;
+                let resolved = c
+                    .execute(
+                        "UPDATE agent_waits SET state='resolved',resolved_at=?2 WHERE id=?1 AND state='resolving'",
+                        params![id.as_str(), chrono::Utc::now().timestamp_millis()],
+                    )
+                    .await?;
+                moved_if_changed(c, &before, resolved, "resolved").await?;
+                Ok(owed && resolved > 0)
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if queued {
+        super::run::detached::wake_job(orch, &r.job_id, &format!("the result of wait {}", r.id))
+            .await;
+    }
+    Ok(())
+}
+
+/// Resolutions an earlier host recorded into a call whose turn the job had
+/// already moved past, and never delivered: resolved with no successor of
+/// their own, after a foreign successor of their predecessor had started, on a
+/// job still open that has not run a turn since, with no notice queued for any
+/// call of that turn. A run batch is left out: its diversion already handed it
+/// to its detached row.
+const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('complete','cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
+
+/// Deliver, once, each result [`STRANDED_RESOLUTIONS_SQL`] finds in `db`, and
+/// wake its job. Returns how many it queued. Startup runs it so a job stranded
+/// before results were handed over is not left waiting on a message.
+async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usize {
+    let rows = db
+        .query_all(
+            STRANDED_RESOLUTIONS_SQL,
+            params![crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT],
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?)),
+        )
+        .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("startup could not read stranded wait resolutions: {error}");
+            return 0;
+        }
+    };
+    let mut queued = 0;
+    for (wait_id, job_id, condition_json, resolution) in rows {
+        if !owes_a_result(resolution.as_deref()) {
+            continue;
+        }
+        let label = serde_json::from_str::<Condition>(&condition_json)
+            .map(|condition| condition.label())
+            .unwrap_or_else(|_| "suspended call".to_string());
+        let notice = moved_past_notice(&label, resolution.as_deref().unwrap_or_default());
+        let written = db
+            .write(|c| {
+                let (job_id, wait_id, notice) = (job_id.clone(), wait_id.clone(), notice.clone());
+                Box::pin(async move {
+                    queue_wait_notice_conn(
+                        c,
+                        &job_id,
+                        &wait_id,
+                        &notice,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .await
+                })
+            })
+            .await;
+        match written {
+            Ok(()) => {
+                log::warn!(
+                    "wait {wait_id} resolved after job {job_id} had moved past its turn and was never delivered; handing its result to the job"
+                );
+                super::run::detached::wake_job(
+                    orch,
+                    &job_id,
+                    &format!("the result of wait {wait_id}"),
+                )
+                .await;
+                queued += 1;
+            }
+            Err(error) => {
+                log::warn!(
+                    "could not hand stranded wait {wait_id}'s result to job {job_id}: {error}"
+                )
+            }
+        }
+    }
+    queued
 }
 
 /// Decide, in one statement, whether this resolver is the last of its turn's
@@ -3485,6 +3683,7 @@ async fn settle_if_unresumable(orch: &Orchestrator, db: &LocalDb, record: &Recor
 /// (`run::detached::sweep_unreported`).
 pub(crate) async fn reconcile(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
+        deliver_stranded_resolutions(orch, &db).await;
         let records = db.read(|conn| Box::pin(async move {
             let mut rows = conn.query(
                 "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at,state,resolution_json,hold FROM agent_waits WHERE state IN ('pending','resolving')",
@@ -8383,20 +8582,41 @@ mod tests {
             .unwrap();
     }
 
+    /// The durable-wait notices queued for `job-1`: content and delivery stamp.
+    async fn durable_wait_notices(orch: &Orchestrator) -> Vec<(String, Option<i64>)> {
+        orch.db
+            .local
+            .query_all(
+                "SELECT content, delivered_at FROM suppressed_wakes WHERE job_id='job-1' AND source_kind=?1 ORDER BY created_at",
+                params![crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT],
+                |r| Ok((r.text(0)?, r.opt_i64(1)?)),
+            )
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn collision_with_running_continuation_records_result_and_resolves() {
         let (orch, record, _) = durable_env().await;
         insert(&orch.db.local, &record).await.unwrap();
-        // A continuation already RESUMED the run through the predecessor's successor.
+        // A continuation started the predecessor's successor before the result
+        // existed, so its prompt cannot carry it.
         insert_foreign_successor(&orch, "running").await;
         register_warm(&orch);
 
-        resolve(&orch, &orch.db.local, &record, ELAPSED, false)
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            resolve(&orch, &orch.db.local, &record, ELAPSED, false)
+                .await
+                .unwrap();
+        }
 
-        // The run has resumed exactly once (via the foreign turn); the wait records
-        // its result and resolves without creating or hijacking a turn.
+        // The wait records its result and resolves without creating or
+        // hijacking a turn, and hands the result to the job exactly once: the
+        // running turn takes it at its next boundary or its end.
+        let notices = durable_wait_notices(&orch).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].0.contains(ELAPSED), "{notices:?}");
+        assert_eq!(notices[0].1, None, "the running turn has not taken it yet");
         assert!(
             wait_resolved_turns(&orch).await.is_empty(),
             "no WaitResolved turn created on collision"
@@ -8422,6 +8642,102 @@ mod tests {
             successor, None,
             "foreign turn is not recorded as the successor"
         );
+    }
+
+    /// cairn/8095's ordering, for a checks wait: the call's provider turn
+    /// completes, the native goal's next turn is admitted as its `follow_up`
+    /// and ends, and only then does the wait resolve. The agent receives the
+    /// result exactly once, as Cairn's notice, and a turn starts to carry it.
+    #[tokio::test]
+    async fn a_checks_wait_resolving_after_its_turn_moved_on_reaches_the_agent_once() {
+        let (orch, base, _) = durable_env().await;
+        let record = Record {
+            condition: Condition::CheckRequests {
+                uri: "cairn://p/prj/check-requests/7".into(),
+                project_id: "p".into(),
+                ids: vec!["7".into()],
+            },
+            ..base
+        };
+        insert(&orch.db.local, &record).await.unwrap();
+        orch.db
+            .local
+            .execute("UPDATE turns SET state='complete' WHERE id='pred-turn'", ())
+            .await
+            .unwrap();
+        insert_foreign_successor(&orch, "complete").await;
+        register_warm(&orch);
+
+        let verdict = r#"{"outcome":"settled","verdict":"failed"}"#;
+        for _ in 0..2 {
+            resolve(&orch, &orch.db.local, &record, verdict, false)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(wait_state(&orch).await, "resolved");
+        assert_eq!(tool_result_count(&orch).await, 1);
+        assert!(
+            wait_resolved_turns(&orch).await.is_empty(),
+            "the predecessor's successor is not hijacked or doubled"
+        );
+        let notices = durable_wait_notices(&orch).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].0.contains(verdict), "{notices:?}");
+        let started: i64 = orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM turns WHERE job_id='job-1' AND sequence>2",
+                (),
+                |r| r.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started, 1, "exactly one turn starts to carry the result");
+        assert!(
+            notices[0].1.is_some(),
+            "the started turn's prompt claimed the notice"
+        );
+    }
+
+    /// A resolution an earlier host recorded into a turn the job had moved
+    /// past is handed to the job once at startup; one whose job has run a turn
+    /// since is left alone.
+    #[tokio::test]
+    async fn startup_hands_a_stranded_resolution_to_its_job_once() {
+        let (orch, record, _) = durable_env().await;
+        insert(&orch.db.local, &record).await.unwrap();
+        insert_foreign_successor(&orch, "complete").await;
+        for sql in [
+            "UPDATE turns SET state='complete' WHERE id='pred-turn'",
+            "UPDATE agent_waits SET state='resolved', resolution_json='{\"outcome\":\"elapsed\"}', resolved_at=3000 WHERE id='wait-1'",
+        ] {
+            orch.db.local.execute(sql, ()).await.unwrap();
+        }
+        register_warm(&orch);
+
+        for _ in 0..2 {
+            deliver_stranded_resolutions(&orch, &orch.db.local).await;
+        }
+        let notices = durable_wait_notices(&orch).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].0.contains("elapsed"), "{notices:?}");
+
+        orch.db
+            .local
+            .execute("DELETE FROM suppressed_wakes", ())
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO turns (id,session_id,run_id,job_id,sequence,predecessor_id,state,start_reason,created_at,updated_at) VALUES ('later','session-1','run-1','job-1',99,'foreign','complete','follow_up',4,4)",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliver_stranded_resolutions(&orch, &orch.db.local).await, 0);
     }
 
     #[tokio::test]
