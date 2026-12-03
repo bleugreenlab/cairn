@@ -842,9 +842,9 @@ fn parse_line_count(value: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// The Claude backend's declared limit, the one most model-facing batches
-    /// compose under.
-    const CEILING: usize = cairn_common::delivery::CLAUDE_TOOL_RESULT_DELIVERY_BYTES;
+    /// The limit a Claude session on a 200k window composes under, the one
+    /// many model-facing batches do.
+    const CEILING: usize = 50_000;
     const CONTEXT: RunOutputBudget = RunOutputBudget::Context {
         byte_ceiling: CEILING,
     };

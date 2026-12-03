@@ -4,11 +4,13 @@
 //!
 //! The limit is a fact about what sits between Cairn and the model, not a
 //! context-saving number. Past a client's limit the client stops delivering
-//! the result as text (the Claude Agent SDK saves it to a file and shows a
-//! preview; Codex cuts it to its truncation policy), so Cairn composes below
-//! it and a cut result still ends on Cairn's own `continue:` footer. Only
-//! Cairn's own HTTP loop, with no client in between, bounds a result by a
-//! share of the model's context window instead.
+//! the result as text (agy spills it to a file; Codex cuts it to its
+//! truncation policy), so Cairn composes below it and a cut result still ends
+//! on Cairn's own `continue:` footer. A backend whose client delivers far more
+//! than any one result should take (Cairn's own HTTP loop, with no client in
+//! between, and Claude, whose every Cairn tool declares
+//! [`AGENT_TOOL_RESULT_CHAR_CEILING`]) bounds a result by a share of the
+//! model's context window instead: [`window_share_delivery_bytes`].
 //!
 //! Each value carries its provenance: measured, configured by Cairn, or
 //! unmeasured. Session backends report theirs through
@@ -16,17 +18,6 @@
 //! constants. Text whose receiving backend cannot be resolved (a model-facing
 //! request with no live run, an MCP door with no backend in sight) composes
 //! under [`SMALLEST_DECLARED_DELIVERY_BYTES`], which no client overshoots.
-
-/// Claude (Agent SDK / Claude Code): the size at which a tool result without an
-/// `anthropic/maxResultSizeChars` annotation is still delivered inline rather
-/// than replaced by a persisted-output preview.
-///
-/// Measured with the Claude Agent SDK on 2026-08-22: 16.4 KB passed through and
-/// 49.8 KB was persisted (with further failures at 50.8 and 51.7 KB). 45,000
-/// bytes preserves margin below that empirical bracket and for JSON escaping in
-/// the surrounding MCP payload. This is deliberately a byte count, not a Unicode
-/// scalar count: the downstream boundary is serialized bytes.
-pub const CLAUDE_TOOL_RESULT_DELIVERY_BYTES: usize = 45_000;
 
 /// Codex: configured by Cairn and read from the pinned source (`rust-v0.173.0`),
 /// not measured. Codex cuts each tool output it records for the model to its
@@ -44,14 +35,16 @@ pub const CODEX_TOOL_RESULT_DELIVERY_BYTES: usize =
     CODEX_TOOL_OUTPUT_TOKEN_LIMIT * CODEX_BYTES_PER_TOKEN;
 
 /// The most text, in characters, Cairn has every agent CLI carry inline from
-/// one `run` result: Claude's per-tool `anthropic/maxResultSizeChars` and
-/// Codex's `tool_output_token_limit`. Cairn's own composer, not the client,
-/// decides what a run result shows. It keeps command output well under this,
-/// and a model door's reply is data that must arrive whole. Without it Claude
-/// moves any result past about 50,000 characters to a file the agent cannot
-/// open, and Codex cuts every tool output to 10,000 tokens. 500,000 is the most
-/// Claude accepts for the annotation, so a reply longer than this still leaves
-/// an agent's conversation, and nothing on Cairn's side can lift that.
+/// one tool result: the `anthropic/maxResultSizeChars` every Cairn MCP tool
+/// declares for Claude, and Codex's `tool_output_token_limit`. Cairn's own
+/// composer, not the client, decides what a result shows. It keeps a read,
+/// a write report, and command output well under this, and a model door's
+/// reply is data that must arrive whole. Without it Claude moves any result
+/// past about 50,000 characters to a file the agent cannot open (see
+/// [`window_share_delivery_bytes`]), and Codex cuts every tool output to
+/// 10,000 tokens. 500,000 is the most Claude accepts for the annotation, so a
+/// reply longer than this still leaves an agent's conversation, and nothing on
+/// Cairn's side can lift that.
 pub const AGENT_TOOL_RESULT_CHAR_CEILING: usize = 500_000;
 
 /// The `tool_output_token_limit` Cairn writes into Codex's generated
@@ -71,39 +64,51 @@ const CODEX_BYTES_PER_TOKEN: usize = 4;
 /// for agy's own framing. This bounds the final text, reminders included.
 pub const AGY_TOOL_RESULT_DELIVERY_BYTES: usize = 10_000;
 
-/// Cairn's own HTTP agent loop (OpenRouter, OpenCode Go, Ollama, Actual, the
-/// inference fleet, custom providers) hands a tool result to the model API
-/// itself, with no client to spill or cut it, so the model's context window is
-/// the only bound: [`http_loop_delivery_bytes`]. This is the most it ever
-/// declares, for a window of 400,000 tokens or more: about 25,000 tokens of
-/// code or prose, generous next to Claude's limit without one read becoming a
-/// large share of even the largest windows.
-pub const HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES: usize = 100_000;
+/// The most [`window_share_delivery_bytes`] ever declares, for a window of
+/// 400,000 tokens or more: about 25,000 tokens of code or prose, a generous
+/// read without one result becoming a large share of even the largest
+/// windows.
+pub const WINDOW_SHARE_MAX_DELIVERY_BYTES: usize = 100_000;
 
 /// The smallest limit any backend declares: what a model-facing result composes
 /// under when the backend that will receive it cannot be resolved, and what
-/// the HTTP loop uses for a model whose window Cairn does not know.
+/// a window-share backend uses for a model whose window Cairn does not know.
 pub const SMALLEST_DECLARED_DELIVERY_BYTES: usize = min(
     min(
-        CLAUDE_TOOL_RESULT_DELIVERY_BYTES,
         CODEX_TOOL_RESULT_DELIVERY_BYTES,
-    ),
-    min(
         AGY_TOOL_RESULT_DELIVERY_BYTES,
-        HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES,
     ),
+    WINDOW_SHARE_MAX_DELIVERY_BYTES,
 );
 
-/// The HTTP loop's limit for a model with `context_window_tokens`:
-/// [`HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES`], held to a quarter of the window's
-/// token count in bytes so a small local model's reads shrink with it. Every
-/// token of a byte-level tokenizer covers at least one byte, so such a result is
-/// at most a quarter of the window whatever it holds; ordinary code and prose,
-/// at about four bytes a token, take a sixteenth. A model whose window Cairn
-/// does not know gets [`SMALLEST_DECLARED_DELIVERY_BYTES`].
-pub fn http_loop_delivery_bytes(context_window_tokens: Option<i64>) -> usize {
+/// The limit of a backend whose client does not spill or cut a result Cairn
+/// would compose, for a model with `context_window_tokens`:
+/// [`WINDOW_SHARE_MAX_DELIVERY_BYTES`], held to a quarter of the window's token
+/// count in bytes so a small model's reads shrink with it. Every token of a
+/// byte-level tokenizer covers at least one byte, so such a result is at most a
+/// quarter of the window whatever it holds; ordinary code and prose, at about
+/// four bytes a token, take a sixteenth. A model whose window Cairn does not
+/// know gets [`SMALLEST_DECLARED_DELIVERY_BYTES`].
+///
+/// Two backends size by it:
+///
+/// - Cairn's own HTTP agent loop (OpenRouter, OpenCode Go, Ollama, Actual, the
+///   inference fleet, custom providers) hands a tool result to the model API
+///   itself, with no client in between.
+/// - Claude (Claude Code / the Agent SDK) delivers a tool result inline up to
+///   the `anthropic/maxResultSizeChars` the tool declares, and every Cairn MCP
+///   tool declares [`AGENT_TOOL_RESULT_CHAR_CEILING`]. That annotation is what
+///   makes this hold, and it is required on every tool: an unannotated result
+///   past about 50 KB is replaced by a persisted-output preview pointing at a
+///   file the agent cannot open. Measured with the Agent SDK on 2026-08-22:
+///   16.4 KB passed through, and 49.8, 50.8 and 51.7 KB were persisted. On the
+///   pinned Claude Code 2.1.335 on 2026-12-03 (cairn/8069), a 90,000-byte
+///   result from an annotated tool named `read` reached the model whole, while
+///   the same result from an unannotated tool arrived as an "Output too large
+///   (87.9KB)" preview.
+pub fn window_share_delivery_bytes(context_window_tokens: Option<i64>) -> usize {
     match context_window_tokens.and_then(|tokens| usize::try_from(tokens).ok()) {
-        Some(tokens) if tokens > 0 => HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES.min(tokens / 4),
+        Some(tokens) if tokens > 0 => WINDOW_SHARE_MAX_DELIVERY_BYTES.min(tokens / 4),
         _ => SMALLEST_DECLARED_DELIVERY_BYTES,
     }
 }

@@ -3291,8 +3291,8 @@ mod tests {
         assert!(shell_action_result(timed_out).is_err());
     }
 
-    /// A shell action's run is composed for code, so an output past the 45k a
-    /// model's context is held to is recorded whole. The decision node that
+    /// A shell action's run is composed for code, so an output past any
+    /// client's delivery limit is recorded whole. The decision node that
     /// hands it to a model bounds it there.
     #[test]
     fn a_shell_action_records_its_whole_output() {

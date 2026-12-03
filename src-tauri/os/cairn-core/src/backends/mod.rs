@@ -449,10 +449,11 @@ pub trait AgentBackend: Send + Sync {
     /// The largest tool result, in bytes, this backend delivers whole to a
     /// session whose model runs with `context_window_tokens` (when known): what
     /// a model-facing `read` or `run` result in that session composes under.
-    /// Each value and its provenance lives in [`cairn_common::delivery`]. Only
-    /// a backend with no client between Cairn and the model (the HTTP loop)
-    /// sizes it by the window. A backend that runs no agent session keeps the
-    /// default, the smallest any backend declares.
+    /// Each value and its provenance lives in [`cairn_common::delivery`]. A
+    /// backend whose client does not spill below what Cairn composes (the HTTP
+    /// loop, with no client at all, and Claude, whose every Cairn tool declares
+    /// its result size) sizes it by the window. A backend that runs no agent
+    /// session keeps the default, the smallest any backend declares.
     fn tool_result_delivery_bytes(&self, _context_window_tokens: Option<i64>) -> usize {
         cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES
     }
@@ -462,7 +463,10 @@ pub trait AgentBackend: Send + Sync {
 /// live session's backend's [`AgentBackend::tool_result_delivery_bytes`] for
 /// the window the session runs with, the one its backend reported when it has
 /// (the HTTP loop's turn records the window it resolved, which for a served
-/// route can be smaller than the catalog's), else the catalog's for its model.
+/// route can be smaller than the catalog's; a Claude turn's result records the
+/// window its CLI reported), else the catalog's for its model, else the
+/// catalog's for the model its backend reported resolving (a Claude session
+/// launched on the CLI's default model names none of its own).
 /// A request with no run, a run with no live session, or a session whose
 /// provider no backend recognizes gets the smallest declared limit, which no
 /// client overshoots.
@@ -485,9 +489,12 @@ pub(crate) fn tool_result_delivery_bytes_for_run(
     let Some(backend) = known_backend(&provider) else {
         return cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
     };
-    let reported = run_id.and_then(|run_id| orch.process_state.reported_model_and_window(run_id).1);
-    let window =
-        reported.or_else(|| orch.context_window_for_context_tokens(&provider, model.as_deref()));
+    let (reported_model, reported_window) = run_id
+        .map(|run_id| orch.process_state.reported_model_and_window(run_id))
+        .unwrap_or_default();
+    let window = reported_window
+        .or_else(|| orch.context_window_for_context_tokens(&provider, model.as_deref()))
+        .or_else(|| orch.context_window_for_context_tokens(&provider, reported_model.as_deref()));
     backend.tool_result_delivery_bytes(window)
 }
 

@@ -1179,39 +1179,24 @@ mod tests {
         assert!(plain.bodies.is_none());
     }
 
-    /// The read budget is the calling session's client delivery limit. A
-    /// model-facing read in a Claude session is cut to Claude's declared limit;
-    /// the same read in an HTTP-loop session on a large-window model, whose
-    /// declared limit is larger, carries more of the target; both cut reads end
-    /// on a `continue:` footer that resumes exactly where the shown text stops.
-    /// The same read from code (the CLI's `cli` stamp, or an `@cairn/sdk`
-    /// script, a service, or the database browser, which stamp nothing)
-    /// carries the target whole.
+    /// The read budget is the calling session's client delivery limit, which
+    /// for Claude is a share of its model's window: a model-facing read in a
+    /// Claude session on a 200k window composes under 50,000 bytes, and the
+    /// same read on a 1M window under 100,000 and carries more of the target;
+    /// both cut reads end on a `continue:` footer that resumes exactly where
+    /// the shown text stops. The same read from code (the CLI's `cli` stamp,
+    /// or an `@cairn/sdk` script, a service, or the database browser, which
+    /// stamp nothing) carries the target whole.
     #[tokio::test]
     async fn only_a_model_facing_read_is_cut_to_its_backends_delivery_limit() {
-        use cairn_common::delivery::{
-            CLAUDE_TOOL_RESULT_DELIVERY_BYTES, HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES,
-        };
         use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
         use cairn_models::interface::session::SessionFacts;
-        use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
 
         let orch = seeded_orch().await;
-        let mut wide = claude_models().remove(0);
-        wide.id = "wide/model".to_string();
-        wide.model = "wide/model".to_string();
-        wide.context_window = Some(1_000_000);
-        orch.seed_model_catalog_for_test(ProviderModelCatalog {
-            backend: "openrouter".to_string(),
-            models: vec![wide],
-            options: Vec::new(),
-            refreshed_at: Some(1),
-            error: None,
-        });
-        for (run_id, provider, model) in [
-            ("run-claude", "claude", "opus"),
-            ("run-http-loop", "openrouter", "wide/model"),
-        ] {
+        // Claude's windows come from its model table: a bare `haiku` runs on
+        // 200k tokens, `opus` on 1M.
+        let provider = "claude";
+        for (run_id, model) in [("run-claude-200k", "haiku"), ("run-claude-1m", "opus")] {
             let mut handle =
                 crate::agent_process::process::RunHandle::test_handle(Some(run_id), Some("job"));
             handle.facts = Some(SessionFacts {
@@ -1227,7 +1212,6 @@ mod tests {
                 .unwrap()
                 .register(run_id.to_string(), handle);
         }
-        assert!(HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES > CLAUDE_TOOL_RESULT_DELIVERY_BYTES);
 
         let worktree = tempfile::tempdir().unwrap();
         // One 300 KB line of numbered words, so any 64 bytes of it say where
@@ -1253,10 +1237,12 @@ mod tests {
         // How far into the target a cut read's footer resumes, checked to be
         // exactly where the shown text stops.
         let mut resumes = Vec::new();
-        for (run_id, limit) in [
-            ("run-claude", CLAUDE_TOOL_RESULT_DELIVERY_BYTES),
-            ("run-http-loop", HTTP_LOOP_TOOL_RESULT_DELIVERY_BYTES),
-        ] {
+        for (run_id, limit) in [("run-claude-200k", 50_000), ("run-claude-1m", 100_000)] {
+            assert_eq!(
+                crate::backends::tool_result_delivery_bytes_for_run(&orch, Some(run_id)),
+                limit,
+                "{run_id}"
+            );
             let request = read(Some(MODEL_FACING_ORIGIN), Some(run_id));
             let raw = handle_read_batch(&orch, &request, &cursors).await;
             let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
@@ -1293,7 +1279,7 @@ mod tests {
         }
         assert!(
             resumes[1] > resumes[0],
-            "the HTTP-loop session reads further into the target: {resumes:?}"
+            "the 1M-window session reads further into the target: {resumes:?}"
         );
 
         for origin in [Some("cli"), None] {

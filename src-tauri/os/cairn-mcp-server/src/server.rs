@@ -37,11 +37,14 @@ use crate::output::{
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
 
-/// The `run` tool's `_meta`: the client carries its results inline up to
-/// [`AGENT_TOOL_RESULT_CHAR_CEILING`] rather than moving a long one to a file.
+/// Every tool's `_meta`: the client carries its results inline up to
+/// [`AGENT_TOOL_RESULT_CHAR_CEILING`] rather than moving a long one to a file,
+/// so the host's own composer, sized to the session's window
+/// ([`window_share_delivery_bytes`]), decides what a result shows.
 ///
 /// [`AGENT_TOOL_RESULT_CHAR_CEILING`]: cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
-fn run_tool_meta() -> rmcp::model::MetaObject {
+/// [`window_share_delivery_bytes`]: cairn_common::delivery::window_share_delivery_bytes
+fn tool_result_size_meta() -> rmcp::model::MetaObject {
     let mut meta = serde_json::Map::new();
     meta.insert(
         "anthropic/maxResultSizeChars".into(),
@@ -129,7 +132,8 @@ Targets:
 
 Don't guess a resource's payload: `read` the target URI first — its affordance block lists the exact actions (mode + required/optional payload keys + a copy-paste example) and read filters. If a mutation is unsupported or missing a required key, the rejection enumerates what the resource accepts.
 
-Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` names the one commit a batch with file targets makes; without one, the message is written from the targets and the report says so (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place). A mode synonym (`update`, `add`, `insert`, `remove`) is carried out as the mode it means, reported as an `Adjusted:` line; task/question appends to `cairn:~/tasks` and `cairn:~/questions` block until results return. Change reports list per-item `applied` and `failures`."#
+Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` names the one commit a batch with file targets makes; without one, the message is written from the targets and the report says so (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place). A mode synonym (`update`, `add`, `insert`, `remove`) is carried out as the mode it means, reported as an `Adjusted:` line; task/question appends to `cairn:~/tasks` and `cairn:~/questions` block until results return. Change reports list per-item `applied` and `failures`."#,
+        meta = tool_result_size_meta()
     )]
     pub(crate) async fn write(
         &self,
@@ -234,7 +238,8 @@ Per-target scoping rides in each URI's query string — append `?key=value&...`:
 - Structural code: `ast=PATTERN` runs an ast-grep pattern (real code with `$VAR`/`$$$` metavariables, e.g. `ast=console.log($$$)`) over any file/dir target; `outline` (bare flag) renders a signature skeleton. Symbol navigation lives on `cairn:~/symbols/{name}?op=definition|references|callers|implementations` (`in=GLOB` scopes it).
 - Resources: `offset`/`limit` page rendered lines, and each collection takes its own keys (e.g. `/issues?status=active&limit=20`, `/messages?since=EPOCH`, project search `cairn://p/PROJECT?search=QUERY`); the affordance block lists them. Raw transcripts (`/chat/raw?format=json`) return JSONL, one event per line.
 
-Partial failures never abort: a failed target stays in place under an `[error]` header. A read's budget is the largest result your client delivers to the model whole, so nothing spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read."#
+Partial failures never abort: a failed target stays in place under an `[error]` header. A read's budget is the largest result your client delivers to the model whole, so nothing spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read."#,
+        meta = tool_result_size_meta()
     )]
     pub(crate) async fn read(
         &self,
@@ -366,7 +371,7 @@ Items run in PARALLEL by default; `sequential:true` runs in order (fail-fast unl
 If a successful batch dirties the tree, `commit_msg` is required and commits all worktree changes once after success (`^` amends); without it the worktree is restored to HEAD. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. `executor` places the batch on a specific machine (`{name:"..."}`) or platform (`{os:"linux"}`), optionally refined by `requiredToolchains`: the batch runs on a machine that satisfies it or is refused naming what prevents it, never quietly elsewhere. It is a call-level option beside `commands` (one batch runs on one machine), and a selector inside every item moves beside `commands` when all items name the same selector (different machines require separate calls); read cairn://executors for what is available, and omit it otherwise. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it may be omitted when exactly one machine serves the server, is required when several do, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. Every result's first line names the machine the batch ran on, unless an item failed: then the result is `isError:true` and its first line names each failed item ahead of that (`1 of 2 items failed: item 2 exited 1.`). A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default machine with `write cairn:~ patch {executor:{...}}`; a call that names none inherits it (the result says `(node default)`), and sub-agent tasks and check lanes never do.
 
 A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`), a terminal exits or prints a phrase (`{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}`), or ANOTHER node's project check lanes settle (`{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}`, or `on:"verdict",suite:"..."` for one suite), resuming with the lanes' verdicts. You cannot wait on your own lanes; for those, end the turn on `write cairn:~/wakes {subscribe:{kind:"checks"}}` instead."#,
-        meta = run_tool_meta()
+        meta = tool_result_size_meta()
     )]
     async fn run(
         &self,
@@ -809,22 +814,23 @@ mod tests {
     }
 
     /// Claude moves a tool result past about 50,000 characters to a file unless
-    /// the tool declares a larger size, and a model door's reply routinely is.
-    /// Only `run` declares one: `read` composes within its own client ceiling.
+    /// the tool declares a larger size, so every tool declares the ceiling and
+    /// the host's composer, not the client, decides what a result shows.
     #[test]
-    fn only_the_run_tool_declares_its_result_size() {
+    fn every_tool_declares_its_result_size() {
         let key = "anthropic/maxResultSizeChars";
-        for tool in test_server().tool_router.list_all() {
+        let tools = test_server().tool_router.list_all();
+        assert!(!tools.is_empty());
+        for tool in tools {
             let declared = tool.meta.as_ref().and_then(|meta| meta.0.get(key));
-            match tool.name.as_ref() {
-                "run" => assert_eq!(
-                    declared,
-                    Some(&serde_json::json!(
-                        cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
-                    ))
-                ),
-                _ => assert_eq!(declared, None, "{}", tool.name),
-            }
+            assert_eq!(
+                declared,
+                Some(&serde_json::json!(
+                    cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
+                )),
+                "{}",
+                tool.name
+            );
         }
     }
 
