@@ -45,7 +45,6 @@ pub enum SegmentKind {
     Resource,
     Image,
     Error,
-    Duplicate,
 }
 
 /// A base64-encoded image block, surfaced as its own `CallToolResult` content

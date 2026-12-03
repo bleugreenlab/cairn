@@ -5,7 +5,7 @@
 //! every handler, so a model-originated call carrying a registered credential is
 //! refused before it can produce a side effect. Outbound, every result leaves as
 //! an [`crate::security::ObservedSafe`], so no return branch — success, handler
-//! error, refusal, duplicate stub, reminder — can skip sanitization.
+//! error, refusal, reminder — can skip sanitization.
 
 use crate::security::{CheckedInvocation, Crossing, ObservedSafe, Sanitize};
 use cairn_platform::stack::off_frame;
@@ -158,28 +158,6 @@ pub(crate) fn begin_delivery_effect() -> bool {
 /// or was abandoned; otherwise the delivery is marked effectful.
 pub(crate) fn delivery_may_take_effect() -> bool {
     current_delivery().is_none_or(|delivery| !delivery.stop_requested() && delivery.begin_effect())
-}
-
-pub(crate) fn effective_read_target(payload: &serde_json::Value) -> Option<&str> {
-    payload
-        .get("uri")
-        .or_else(|| payload.get("path"))
-        .and_then(|value| value.as_str())
-}
-
-/// Explicit paging is deliberate navigation. It must never be suppressed by
-/// content dedup, even when the requested window happens to be unchanged.
-pub(crate) fn is_explicitly_paged_target(target: &str) -> bool {
-    cairn_common::query::split_target_query(target)
-        .map(|split| {
-            split.params.iter().any(|param| {
-                matches!(
-                    param.key.as_str(),
-                    "offset" | "limit" | "head_limit" | "char_offset"
-                )
-            })
-        })
-        .unwrap_or(false)
 }
 
 impl Sanitize for DispatchOutput {
@@ -345,8 +323,7 @@ pub async fn dispatch_tool(
     }
 
     // Inbound crossing (CAIRN-3822). Placed after ownership fencing, which costs
-    // no side effects either, and before everything that does: dedup bookkeeping,
-    // continuation restoration, and every handler. Every authenticated dispatch
+    // no side effects either, and before continuation restoration and every handler. Every authenticated dispatch
     // entry reaches handlers through this one function, and the functions below
     // it take only `CheckedInvocation`, so there is no second door.
     let checked = match CheckedInvocation::from_model(request) {
@@ -362,7 +339,7 @@ pub async fn dispatch_tool(
         }
     };
 
-    let content = dispatch_with_dedup(orch, &checked, read_cursors).await;
+    let content = execute_tool(orch, &checked, read_cursors).await;
     let mut reminders = Vec::new();
     augment_with_queued_dms(orch, request, &mut reminders).await;
     augment_with_poll_nudge(orch, request, &mut reminders).await;
@@ -962,84 +939,6 @@ async fn load_run_ownership(
     .await
 }
 
-/// Execute a read-family call with content-aware dedup, or execute any other
-/// tool directly.
-///
-/// Content-aware flail dedup (CAIRN-1271, supersedes the fingerprint-only dedup
-/// of CAIRN-1230): a read-family call always executes, then its returned
-/// content is hashed and compared against the prior identical call's content
-/// this turn. Identical content short-circuits to a `[duplicate call]` stub;
-/// changed content returns the fresh result and updates the stored hash so the
-/// agent sees the update. Re-reading a resource whose state advanced within the
-/// turn (a question just answered, an issue whose status moved, a node that just
-/// produced an artifact) therefore returns fresh content rather than a stale
-/// stub.
-///
-/// There is no terminal special-case: a cursor-advancing terminal poll via the
-/// `read` tool naturally returns changed content while there is new output (so
-/// it is never stubbed then) and dedups only once the terminal has gone
-/// genuinely quiet. The dedicated `read_resource` cursor-poll path is excluded
-/// by [`is_read_family`] entirely and is unaffected.
-///
-/// Trade-off: content-aware dedup must execute the read to learn whether the
-/// content changed, where the old fingerprint-only dedup could skip execution.
-/// The cairn:// resources and files this covers are cheap DB and file reads, so
-/// the correctness win outweighs the cost.
-///
-/// Only a model-facing call is deduped or recorded
-/// ([`crate::mcp::types::McpCallbackRequest::is_model_facing`]). The seen-set is
-/// keyed on the run, and code the turn starts (a procedure's or service's
-/// `@cairn/sdk` reads, a `run` item's inline code, the CLI) shares that run, so
-/// gating on the run alone would hand a program the stub for a page it never
-/// received, and let a program's read stub the model's first.
-async fn dispatch_with_dedup(
-    orch: &crate::orchestrator::Orchestrator,
-    checked: &CheckedInvocation<'_, crate::mcp::types::McpCallbackRequest>,
-    read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
-) -> String {
-    let request = checked.request();
-    let result = execute_tool(orch, checked, read_cursors).await;
-
-    // The duplicate stub is guidance for a model that already holds the prior
-    // body in context; any other caller hands the result to a program.
-    if !request.is_model_facing() || !is_read_family(&request.tool) {
-        return result;
-    }
-    let Some(run_id) = request.run_id.as_deref() else {
-        return result;
-    };
-
-    let target = effective_read_target(&request.payload);
-    if target.is_some_and(is_explicitly_paged_target) {
-        return result;
-    }
-
-    let fp = call_fingerprint(&request.tool, &request.payload);
-    let content_hash = hash_content(&result);
-    match orch
-        .process_state
-        .check_and_record_content(run_id, &fp, content_hash)
-    {
-        crate::agent_process::process::DedupOutcome::Duplicate {
-            count,
-            distinct_dupes,
-        } => {
-            let target = target.unwrap_or("this target");
-            log::info!(
-                "flail_dedup: tool={} run={} count={} distinct_dupes={} target={}",
-                request.tool,
-                run_id,
-                count,
-                distinct_dupes,
-                target
-            );
-            build_dup_stub(&request.tool, target, count, distinct_dupes)
-        }
-        // First occurrence, changed content, or PassThrough -> fresh result.
-        _ => result,
-    }
-}
-
 /// Dispatch a tool call to the appropriate cairn-core handler.
 ///
 /// Takes a [`CheckedInvocation`] rather than a request: this is the function that
@@ -1118,31 +1017,7 @@ async fn execute_tool(
     }
 }
 
-/// Read-family tools whose identical-content repeats within a turn are flail,
-/// not work, and short-circuit to a stub.
-///
-/// `read_resource` is deliberately excluded: in the CLI/server routing it is
-/// exclusively the cursor-based terminal-output poll, where an identical call
-/// intentionally returns only the new bytes since the last read — the same
-/// intentional-repeat pattern as `watch`. Terminal URIs that arrive via the
-/// unified `read` tool route to the same cursor handler; they are dedup-eligible
-/// but content-aware dedup leaves them effectively unaffected (a poll that
-/// returns new bytes has different content and is never stubbed), so no target
-/// type special-case is needed.
-///
-/// `watch` (a blocking attention long-poll), `write`, and `run` are likewise
-/// never deduped — a write must never be silently dropped.
-///
-/// `read_batch` is deliberately excluded: collapsing dedup to batch granularity
-/// would lose the per-target `[duplicate call]` stub. The batch handler re-applies
-/// dedup per segment instead (see [`crate::mcp::handlers::read::batch`]).
-fn is_read_family(tool: &str) -> bool {
-    matches!(tool, "read" | "read_issue_resource" | "read_web")
-}
-
-/// Hash a tool result for content-aware dedup. A 64-bit hash keeps the per-turn
-/// seen-set small; the worst case of a collision is one missed re-fetch (a stub
-/// where fresh content was due), which the next turn corrects.
+/// Hash an affordance block for session-scoped collapse.
 pub(crate) fn hash_content(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1150,66 +1025,17 @@ pub(crate) fn hash_content(content: &str) -> u64 {
     hasher.finish()
 }
 
-/// Thresholds at which the duplicate stub appends a calming nudge. Conservative
-/// to start; tune from the `flail_dedup` telemetry.
-const NUDGE_COUNT: u32 = 3;
-const NUDGE_DISTINCT: usize = 3;
-
 /// Reads of the same terminal within one turn before nudging the agent to set a
 /// wake instead of polling. Re-fires every multiple thereafter (the 3rd, 6th,
 /// 9th… read). Conservative to start; tune from the `terminal_poll_nudge`
-/// telemetry, mirroring [`NUDGE_COUNT`].
+/// telemetry.
 const TERMINAL_POLL_NUDGE_COUNT: u32 = 3;
-
-/// Canonical JSON for a value with every object's keys recursively sorted.
-///
-/// Byte-identical payloads already produce the same string; sorting is cheap
-/// insurance against object key-order variance between otherwise-equal calls.
-fn canonical_json(value: &serde_json::Value) -> String {
-    fn write_canonical(value: &serde_json::Value, out: &mut String) {
-        match value {
-            serde_json::Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (i, k) in keys.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&serde_json::Value::String((*k).clone()).to_string());
-                    out.push(':');
-                    write_canonical(&map[*k], out);
-                }
-                out.push('}');
-            }
-            serde_json::Value::Array(arr) => {
-                out.push('[');
-                for (i, v) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canonical(v, out);
-                }
-                out.push(']');
-            }
-            other => out.push_str(&other.to_string()),
-        }
-    }
-    let mut out = String::new();
-    write_canonical(value, &mut out);
-    out
-}
 
 /// Nudge an agent that is busy-polling a still-moving resource -- a running
 /// terminal, or a node's unsettled check lanes -- toward waiting on it instead.
 ///
-/// A terminal read can never trip the content-aware flail dedup: its status
-/// banner carries `elapsed`/`last output ... ago` fields that advance on every
-/// poll (and an actively compiling terminal's buffer changes too), so the
-/// content hash differs every call and the `Duplicate` branch never fires. The
-/// only reliable busy-poll signal is therefore a content-independent *call
-/// count* — "this agent read this terminal N times this turn" — tracked per turn
-/// via [`crate::agent_process::process::ProcessState::record_repeat`].
+/// Busy-poll detection uses a content-independent call count per target and
+/// turn, tracked via [`crate::agent_process::process::ProcessState::record_repeat`].
 ///
 /// A poll loop is a single turn (an agent that reads a still-running terminal and
 /// *ends* its turn goes idle, and with no wake nothing resumes it), so the
@@ -1259,10 +1085,7 @@ async fn augment_with_poll_nudge(
 /// Nudge an agent that is busy-polling a node's check lanes toward waiting on
 /// them instead.
 ///
-/// The same call-count signal the terminal nudge uses, and for the same reason:
-/// a `/checks` render carries a running lane's live log tail, so its content
-/// changes on every poll and no content-equality dedup can catch the loop. This
-/// is the read the specimen in CAIRN-3437 was stuck in.
+/// Uses the same per-target, per-turn call count as the terminal nudge.
 async fn augment_with_checks_poll_nudge(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
@@ -1345,7 +1168,7 @@ async fn checks_wake_active(
 /// copy-pasteable call that actually waits.
 fn build_checks_poll_nudge(checks_uri: &str, own: bool, count: u32) -> String {
     let head = format!(
-        "You've read `{checks_uri}` {count} times this turn and its lanes haven't settled. Polling spends the current turn waiting, and re-reading the same URI can also be suppressed as a duplicate call."
+        "You've read `{checks_uri}` {count} times this turn and its lanes haven't settled. Polling spends the current turn waiting."
     );
     if own {
         return format!(
@@ -1503,45 +1326,6 @@ fn build_terminal_poll_nudge(reference: &str, count: u32) -> String {
     format!(
         "You've read `{reference}` {count} times this turn and it hasn't finished. Polling spends the current turn waiting.\n\nWait for exit:\n  run({{commands:[{{waitFor:{{kind:\"terminal\",ref:\"{reference}\",on:\"exit\"}}}}]}})\n\nWait for readiness output:\n  run({{commands:[{{waitFor:{{kind:\"terminal\",ref:\"{reference}\",on:\"output\",phrase:\"<ready line>\"}}}}]}})\n\nUse `cairn:~/wakes` only if your turn is otherwise complete and you want a later notification. Do not keep reading the terminal."
     )
-}
-
-/// Stable key for a call: tool name plus the canonical JSON of the full
-/// payload. Every query param (`?offset`, `?limit`, `?grep`, ...) is part of
-/// the payload, so a different slice of the same target is a different call and
-/// is never stubbed. This is strict call-identity, not a freshness check.
-fn call_fingerprint(tool: &str, payload: &serde_json::Value) -> String {
-    format!("{tool}\u{1}{}", canonical_json(payload))
-}
-
-/// Build the duplicate-call stub returned when a read-family call returned the
-/// same content as its prior identical occurrence this turn.
-///
-/// Because dedup is now content-aware (CAIRN-1271), the stub truthfully reports
-/// that the content is unchanged: the call *was* re-executed and its result
-/// compared against the earlier one. On broad thrash a calming nudge is
-/// appended.
-pub(crate) fn build_dup_stub(
-    tool: &str,
-    target: &str,
-    count: u32,
-    distinct_dupes: usize,
-) -> String {
-    let mut stub = format!(
-        "[duplicate call] You already made this exact `{tool}` call this turn (call #{count}): \
-         `{target}`, and its content is unchanged since the earlier call — refer to that result. \
-         If you need different information, read a different slice (?offset / ?limit / ?grep) or a \
-         different target. To read it again anyway, give it an explicit window, which is never \
-         deduplicated: `{target}{}offset=0`.",
-        if target.contains('?') { '&' } else { '?' }
-    );
-    if count >= NUDGE_COUNT || distinct_dupes >= NUDGE_DISTINCT {
-        stub.push_str(
-            "\n\nRepeated identical calls detected — this usually signals a retry loop, not \
-             progress. Slow down: re-read the result you already have, or change the query, \
-             before calling again.",
-        );
-    }
-    stub
 }
 
 /// Deliver what waits for this agent into a tool result: the user's `steer`
@@ -1920,64 +1704,6 @@ mod tests {
                 None
             );
         }
-    }
-
-    #[test]
-    fn explicit_paging_classification_uses_parsed_query_keys() {
-        for key in ["offset", "limit", "head_limit", "char_offset"] {
-            assert!(is_explicitly_paged_target(&format!("file:x?{key}=2")));
-            assert!(is_explicitly_paged_target(&format!("file:x?{key}=bad")));
-        }
-        assert!(!is_explicitly_paged_target("file:x?grep=offset=2"));
-        assert!(!is_explicitly_paged_target("file:x?branch=main"));
-        assert!(!is_explicitly_paged_target("file:x"));
-    }
-
-    #[test]
-    fn effective_read_target_prefers_uri_then_path() {
-        assert_eq!(
-            effective_read_target(&serde_json::json!({"uri":"cairn://x?limit=1","path":"file:y"})),
-            Some("cairn://x?limit=1")
-        );
-        assert_eq!(
-            effective_read_target(&serde_json::json!({"path":"file:y?offset=1"})),
-            Some("file:y?offset=1")
-        );
-    }
-
-    #[test]
-    fn call_fingerprint_is_key_order_independent() {
-        let a = serde_json::json!({ "uri": "cairn://p/cairn/1", "full": true });
-        let b = serde_json::json!({ "full": true, "uri": "cairn://p/cairn/1" });
-        assert_eq!(
-            call_fingerprint("read_resource", &a),
-            call_fingerprint("read_resource", &b),
-            "object key order must not change the fingerprint"
-        );
-    }
-
-    #[test]
-    fn canonical_json_sorts_nested_object_keys() {
-        let a = serde_json::json!({ "b": { "y": 1, "x": 2 }, "a": 3 });
-        let b = serde_json::json!({ "a": 3, "b": { "x": 2, "y": 1 } });
-        assert_eq!(canonical_json(&a), canonical_json(&b));
-    }
-
-    #[test]
-    fn call_fingerprint_distinguishes_tool_and_slice() {
-        let p = serde_json::json!({ "path": "file:src/lib.rs" });
-        // Different tool name -> different fingerprint.
-        assert_ne!(
-            call_fingerprint("read", &p),
-            call_fingerprint("read_web", &p)
-        );
-        // A different slice of the same target is a different call, never stubbed.
-        let s0 = serde_json::json!({ "path": "file:src/lib.rs?offset=0" });
-        let s100 = serde_json::json!({ "path": "file:src/lib.rs?offset=100" });
-        assert_ne!(
-            call_fingerprint("read", &s0),
-            call_fingerprint("read", &s100)
-        );
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! Policy this backend keeps (tenet 1472):
 //! - The session verb only. Nothing here serves `complete`, `decide` or
 //!   `embed`, and the facet refuses a tool-free launch.
-//! - No credential from Cairn. The operator signs in by running `agy`
-//!   themselves; a signed-out CLI holds the work as "authentication
-//!   required" until they have, and Cairn never signs in.
+//! - No credential from Cairn. Sessions run under Cairn's private agy home
+//!   (`cairn_common::paths::agy_home`), and the operator signs in to it in
+//!   the interactive `agy` that "Open agy" starts there; a signed-out CLI
+//!   holds the work as "authentication required" until they have, and Cairn
+//!   never signs in.
 //! - Limits come only from agy's own output. A quota holds the work until the
 //!   reset agy printed; with none printed, until the operator continues it.
 //!   Nothing retries on a clock of Cairn's.
@@ -43,7 +45,7 @@ use crate::orchestrator::session::{
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, RowExt};
 use cairn_models::interface::session::{
-    AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
+    AgyHome, AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
 use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, Wire, AGY_MODELS};
 use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
@@ -119,8 +121,9 @@ impl AgentBackend for AgyBackend {
         }]
     }
 
-    // `native_tools_removed` keeps the default refusal: agy's native tools
-    // are denied by rule, not removed, and its web search stays available.
+    // `native_tools_removed` keeps the default refusal: Cairn's custom agent
+    // declares no native tool, but agy still injects helpers of its own
+    // (`call_mcp_tool`, `list_resources`, `read_resource`, `manage_task`).
 
     fn start_session(
         &self,
@@ -203,6 +206,9 @@ impl AgentBackend for AgyBackend {
             account_id: None,
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: flatten_prompt_segments(&segments),
+                home: agy_home().inspect_err(|message| {
+                    insert_error_event(orch, &run_id, session_id.as_deref(), message)
+                })?,
                 usage_baseline,
             }),
         };
@@ -389,13 +395,30 @@ fn residence_baseline(
         }))
 }
 
-/// The non-secret environment of a launch: the run identity Cairn's MCP
-/// entry reports, and the git identity commits are authored with.
+/// The homes a launch spans: agy's private one, and the runner's own `HOME`
+/// and Cairn home, which Cairn's MCP server gets back. `cairn run` batches
+/// execute through the runner and its executors, never agy's shell, so they
+/// keep the executor's `HOME`, Git and SSH configuration and toolchains.
+fn agy_home() -> Result<AgyHome, String> {
+    let runner_home = cairn_common::paths::os_home_dir().ok_or_else(|| {
+        "Cairn could not determine this machine's home directory, which Antigravity's MCP attachment needs".to_string()
+    })?;
+    Ok(AgyHome {
+        private: cairn_common::paths::agy_home()
+            .to_string_lossy()
+            .into_owned(),
+        runner_home: runner_home.to_string_lossy().into_owned(),
+        cairn_home: cairn_common::paths::cairn_home()
+            .to_string_lossy()
+            .into_owned(),
+    })
+}
+
 /// agy's working directory: its own directory inside the run's residence.
-/// agy loads its rules from `AGENTS.md` in its working directory, and project
-/// instructions are read from `AGENTS.md` in the residence itself, so placing
-/// the rules there would hand every later launch the whole previous prompt as
-/// project instructions, growing the prompt each time.
+/// agy reads `.agents/` from its working directory, and project instructions
+/// are read from `AGENTS.md` in the residence itself; keeping agy's files a
+/// level down means nothing Cairn writes for agy is ever read back as the
+/// next launch's project instructions.
 fn agy_residence(working_dir: &str) -> String {
     std::path::Path::new(working_dir)
         .join("agy")
@@ -403,6 +426,8 @@ fn agy_residence(working_dir: &str) -> String {
         .into_owned()
 }
 
+/// The non-secret environment of a launch: the run identity Cairn's MCP
+/// entry reports, and the git identity commits are authored with.
 fn launch_env(
     run_id: &str,
     user: Option<crate::identity::UserIdentity>,
@@ -746,21 +771,38 @@ impl Orchestrator {
             .host
             .resolve_agy()
             .map_err(|error| error.to_string())?;
-        open_terminal_running(&sign_in_script(&agy))
+        let home = cairn_common::paths::agy_home();
+        cairn_models::session::agy::launch::prepare_private_home(&home)?;
+        open_terminal_running(&sign_in_script(&agy, &home.to_string_lossy()))
     }
 }
 
-/// The shell script that runs `agy` interactively as every launch runs it:
-/// with its self-updater off, so the pinned binary stays the pinned one.
-fn sign_in_script(agy: &str) -> String {
+/// `value` as one single-quoted shell word.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The command that runs `agy` interactively as every launch runs it: in
+/// Cairn's private agy `home` (as `HOME` and as its working directory), so
+/// the sign-in lands where sessions look for it, and with its self-updater
+/// off, so the pinned binary stays the pinned one.
+fn sign_in_command(agy: &str, home: &str) -> String {
     let env: Vec<String> = cairn_models::session::agy::AGY_LAUNCH_ENV
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     format!(
-        "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\nexec env {} '{}'\n",
+        "cd {home} && exec env HOME={home} {} {}",
         env.join(" "),
-        agy.replace('\'', "'\\''")
+        shell_quote(agy),
+        home = shell_quote(home)
+    )
+}
+
+fn sign_in_script(agy: &str, home: &str) -> String {
+    format!(
+        "#!/bin/sh\n# Opened by Cairn. Sign in to Antigravity here, then continue the held work in Cairn.\n{}\n",
+        sign_in_command(agy, home)
     )
 }
 
@@ -787,11 +829,7 @@ fn open_terminal_running(script: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn open_terminal_running(script: &str) -> Result<(), String> {
-    let command = script
-        .lines()
-        .last()
-        .unwrap_or_default()
-        .trim_start_matches("exec ");
+    let command = script.lines().last().unwrap_or_default();
     Err(format!(
         "Cairn opens a terminal for this only on macOS. Run this in a terminal on this machine to sign in: {command}"
     ))
@@ -803,21 +841,26 @@ mod tests {
 
     const NOW: i64 = 1_796_000_000;
 
-    /// The operator signs in to the same pinned binary every launch runs,
-    /// with its self-updater off as it is on every launch.
+    /// The operator signs in to the same pinned binary every launch runs, in
+    /// the same private home, with its self-updater off as on every launch.
     #[test]
-    fn the_sign_in_script_runs_the_managed_agy_without_its_updater() {
-        let script = sign_in_script("/Users/o'neil/tools/agy/1.5.21-mac_arm64/agy");
+    fn the_sign_in_script_runs_the_managed_agy_in_the_private_home_without_its_updater() {
+        let script = sign_in_script(
+            "/Users/o'neil/tools/agy/1.5.22-mac_arm64/agy",
+            "/Users/o'neil/My Cairn/agy-home",
+        );
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(script.ends_with(
-            "exec env AGY_CLI_DISABLE_AUTO_UPDATE=true '/Users/o'\\''neil/tools/agy/1.5.21-mac_arm64/agy'\n"
+            "\ncd '/Users/o'\\''neil/My Cairn/agy-home' && exec env HOME='/Users/o'\\''neil/My Cairn/agy-home' AGY_CLI_DISABLE_AUTO_UPDATE=true '/Users/o'\\''neil/tools/agy/1.5.22-mac_arm64/agy'\n"
         ));
+        assert!(cairn_common::paths::agy_home().ends_with(cairn_common::paths::AGY_HOME_DIR));
     }
 
-    /// The rules agy loads are the assembled prompt; read back as project
-    /// instructions they would compound into every later launch's prompt.
+    /// What a launch writes for agy is the assembled prompt; read back as
+    /// project instructions it would compound into every later launch's
+    /// prompt.
     #[test]
-    fn a_launchs_rules_file_is_never_read_back_as_project_instructions() {
+    fn a_launchs_files_are_never_read_back_as_project_instructions() {
         let residence = tempfile::tempdir().unwrap();
         let working_dir = residence.path().to_string_lossy().into_owned();
         let files = cairn_models::session::agy::launch::residence_files(
@@ -825,6 +868,11 @@ mod tests {
             "the whole assembled prompt",
             &cairn_models::session::mcp::McpServers::new(Vec::new()).unwrap(),
             &BTreeMap::new(),
+            &AgyHome {
+                private: "/h/.cairn/agy-home".to_string(),
+                runner_home: "/h".to_string(),
+                cairn_home: "/h/.cairn".to_string(),
+            },
         )
         .unwrap();
         for file in files {
@@ -945,8 +993,8 @@ mod tests {
     }
 
     /// Tenet 1472: the session verb, over agy's own wire, and nothing a
-    /// one-shot route could select. Native tools are denied by rule, not
-    /// removed, so the backend never claims their removal.
+    /// one-shot route could select. agy injects helpers of its own beside
+    /// Cairn's tools, so the backend never claims native tools are removed.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_registered_backend_serves_only_sessions() {
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;

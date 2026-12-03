@@ -168,9 +168,9 @@ pub const CALLBACK_ORIGIN_KEY: &str = "_cairn_origin";
 /// context as a tool result: the `cairn-cmd` MCP tools and the in-process
 /// HTTP-loop backend.
 ///
-/// The host's per-turn context bookkeeping (the `[duplicate call]` stub, the
-/// session affordance collapse, the poll nudges) and tool-boundary delivery of
-/// the run's queued steers, side-channel notices and attention pushes apply
+/// The host's context bookkeeping (the session affordance collapse and poll
+/// nudges) and tool-boundary delivery of the run's queued steers, side-channel
+/// notices and attention pushes apply
 /// only to calls that carry it. Every other caller under the same run
 /// (`@cairn/sdk` in a procedure or service, a `run` item's inline code, the
 /// CLI) shares the run's `CAIRN_RUN_ID` but hands its result to a program,

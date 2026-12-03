@@ -102,6 +102,12 @@ impl SessionHost for LocalSessionHost {
         resolve_managed(&self.managed.agy, &mut |_| {}, &|| true)
     }
 
+    #[cfg(not(windows))]
+    fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
+        crate::session::agy::launch::prepare_dirs(Path::new(home), Path::new(residence))
+            .map_err(SessionError::Setup)
+    }
+
     fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
         let dir = Path::new(dir);
         std::fs::create_dir_all(dir)

@@ -242,13 +242,32 @@ pub enum ProviderSpec {
 /// it must be Cairn's own scratch directory and never a checkout.
 #[derive(Debug, Clone)]
 pub struct AgySpec {
-    /// The whole assembled instructions, written as the residence's always-on
-    /// rules file.
+    /// The whole assembled instructions, written as the body of the custom
+    /// agent the process runs (`session::agy::launch::AGENT_NAME`).
     pub instructions: String,
+    /// Where the process keeps its state and sign-in, apart from the
+    /// operator's own agy.
+    pub home: AgyHome,
     /// The conversation's cumulative usage counters when its last turn
     /// settled, recorded by the caller. Read only on resume; `None` there
     /// means no record, and the first resumed turn's usage is then unknown.
     pub usage_baseline: Option<crate::wire::agy_stream::AgyUsage>,
+}
+
+/// The homes an Antigravity launch spans. agy runs with `HOME` set to
+/// `private`, a root it shares with no other agy, so the operator's personal
+/// rules, skills, settings and MCP servers never load into a session. agy
+/// alone owns the sign-in it keeps there; Cairn never reads, copies or moves
+/// it. Cairn's MCP server, which agy launches and so would inherit the private
+/// `HOME`, is given `runner_home` and `cairn_home` back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyHome {
+    /// `cairn_common::paths::agy_home()` on the host that runs agy.
+    pub private: String,
+    /// The runner's own `HOME`.
+    pub runner_home: String,
+    /// The runner's resolved Cairn home (`CAIRN_HOME`).
+    pub cairn_home: String,
 }
 
 pub struct CodexSpec {
@@ -464,6 +483,17 @@ pub trait SessionHost: Send + Sync {
     /// an `agy` found on the `PATH`. agy is signed in only on the operator's
     /// own machine, so a host that is not that machine keeps this refusal.
     fn resolve_agy(&self) -> Result<String, SessionError> {
+        Err(SessionError::CliNotFound(format!(
+            "Antigravity runs only on the operator's own machine, where they installed and signed in to agy; {} is not that host",
+            self.name()
+        )))
+    }
+    /// Prepare, on this host, the private agy home and the residence an
+    /// Antigravity process starts in
+    /// (`crate::session::agy::launch::prepare_dirs`). Refused wherever
+    /// [`Self::resolve_agy`] is.
+    fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
+        let _ = (home, residence);
         Err(SessionError::CliNotFound(format!(
             "Antigravity runs only on the operator's own machine, where they installed and signed in to agy; {} is not that host",
             self.name()

@@ -48,7 +48,6 @@ pub fn file_at_commit(
 // name, and re-export the non-content segment constructors, so every producer
 // and suppression path uses the same structured states.
 pub(crate) use crate::storage::render as view;
-pub(crate) use crate::storage::render::duplicate_segment;
 pub(crate) use crate::storage::render::error_segment;
 
 #[cfg(test)]

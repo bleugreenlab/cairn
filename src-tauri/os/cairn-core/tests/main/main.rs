@@ -54,7 +54,6 @@ mod execution_job_creation;
 mod execution_lock;
 mod execution_supersession;
 mod executor_offer_lifecycle;
-mod flail_dedup;
 mod github_credentials;
 mod grant_revocation;
 mod issue_outcome;
@@ -62,6 +61,7 @@ mod issue_status_resolution;
 mod issues;
 mod job_continue_recovery;
 mod operator_compact;
+mod repeat_reads;
 // Linux-only: it pins the feature choice behind the Linux Secret Service
 // backend, and no other platform's keychain has a runtime to nest inside.
 #[cfg(target_os = "linux")]

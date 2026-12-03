@@ -90,7 +90,7 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
     let failed = envelope
         .segments
         .first()
-        .is_some_and(|segment| matches!(segment.kind, SegmentKind::Error | SegmentKind::Duplicate));
+        .is_some_and(|segment| segment.kind == SegmentKind::Error);
     let body = envelope
         .bodies
         .and_then(|bodies| bodies.into_iter().next())

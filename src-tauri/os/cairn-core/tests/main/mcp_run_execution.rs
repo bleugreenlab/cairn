@@ -139,54 +139,6 @@ async fn read_shaped_items_are_served_as_labeled_reads_without_any_executor() {
     );
 }
 
-/// Read's per-turn dedup is for the model holding the earlier result, so a run
-/// item served as a read is deduped exactly when the run itself is model-facing
-/// (the `_cairn_origin: model` stamp): never for a program's run, which neither
-/// receives the stub nor records anything that would stub the model.
-#[tokio::test]
-async fn a_served_read_is_deduped_only_for_a_model_facing_run() {
-    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
-
-    let run_id = "run-read-dedup";
-    let (_temp, _db, orch, cwd) = setup_without_executor(run_id).await;
-    orch.process_state.processes.lock().unwrap().register(
-        run_id.to_string(),
-        RunHandle::test_handle(Some("sess"), None),
-    );
-    assert!(orch.process_state.begin_turn(run_id, "turn-1"));
-    let run = |model_facing: bool| {
-        let mut payload = one_command("rg initial .");
-        if model_facing {
-            stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
-        }
-        let request = request(&cwd, Some(run_id), payload);
-        let orch = &orch;
-        async move { run_text(&handle_run(orch, &request).await) }
-    };
-
-    // An unstamped (SDK-shaped) run is served in full every time.
-    for attempt in 1..=2 {
-        let text = run(false).await;
-        assert!(
-            text.contains("1:initial") && !text.contains("[duplicate"),
-            "a program's run #{attempt} gets the whole read: {text}"
-        );
-    }
-
-    // The model's first run is fresh (the program's runs recorded nothing);
-    // its unchanged repeat is read's duplicate stub.
-    let first = run(true).await;
-    assert!(
-        first.contains("1:initial") && !first.contains("[duplicate"),
-        "{first}"
-    );
-    let repeat = run(true).await;
-    assert!(
-        repeat.contains("[duplicate") && !repeat.contains("1:initial"),
-        "the model's unchanged repeat is a duplicate: {repeat}"
-    );
-}
-
 /// A read-shaped item is served under its caller's read budget: a program's run
 /// gets a body past the model-context frame whole, and a model-facing run of
 /// the same item gets read's framed page with its continue footer.

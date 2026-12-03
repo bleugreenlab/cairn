@@ -3747,9 +3747,9 @@ pub(super) mod tests {
 
         // A row whose entry and sequence are already journaled is ignored by
         // the insert, and that is said.
-        let mut duplicate = journal_row_for_test(&second_id);
-        duplicate.sequence = 0;
-        second.journal(vec![duplicate]);
+        let mut repeated = journal_row_for_test(&second_id);
+        repeated.sequence = 0;
+        second.journal(vec![repeated]);
         let (_marker, _again) = enqueue(&second, "marker-2", PlacementMobility::SpillEligible);
         landed("marker-2", "runner-2");
         second.journal_error().expect("the ignored row is reported");

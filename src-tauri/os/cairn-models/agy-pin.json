@@ -1,7 +1,7 @@
 {
-  "integration": 1,
+  "integration": 2,
   "version": "1.5.22",
-  "reason": "Upstream stable bump from 1.5.21 with integration 1 unchanged; digests and sizes are Google's own, from the GitHub release's asset digests. Merges only by review, after agy:pin:check passes and agy-contract passes on the operator's signed-in Mac.",
+  "reason": "Integration 2: sessions launch a Cairn custom agent (--agent cairn-session, tools: []) under Cairn's private agy home, with Cairn's MCP tools eager. Version 1.5.22 and Google's own digests and sizes are unchanged from the upstream bump. Merges only by review, after agy:pin:check passes and agy-contract passes on the operator's signed-in Mac.",
   "skip": [],
   "packages": {
     "mac_arm64": { "sha256": "41c133a87705e7ac33c5cb79f180c57ab1749468874fc11d1517f4e2b5f7e3ef", "size": 87102702 },

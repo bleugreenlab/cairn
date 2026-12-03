@@ -1,7 +1,9 @@
 //! Antigravity's CLI (`agy`) as an agent session: Google's unmodified binary,
 //! pinned and checksum-verified by the managed-tool mechanism
-//! ([`crate::managed::agy::AGY`]), in headless stream-json mode, signed in by
-//! the operator in their own interactive `agy` session. Cairn supplies the instructions,
+//! ([`crate::managed::agy::AGY`]), in headless stream-json mode. It runs under
+//! Cairn's private agy home ([`crate::interface::session::AgyHome`]), signed
+//! in by the operator in an interactive `agy` Cairn opens on that same home.
+//! Cairn supplies the instructions (as a custom agent's body, see [`launch`]),
 //! the messages, and its MCP server; agy runs its own agent loop and makes its
 //! own model calls. Cairn never reads, copies, or refreshes agy's credentials
 //! and never calls Google's endpoints.
@@ -89,8 +91,10 @@ pub(crate) struct TurnLedger {
 #[derive(Debug)]
 pub struct AgyLaunch {
     pub config: SpawnConfig,
-    /// The rules file and the MCP config, written into the residence.
+    /// The agent definition and the MCP config, written into the residence.
     pub files: Vec<PlacedFile>,
+    /// The private agy home the process runs with as `HOME`.
+    pub home: String,
     pub start: AgyStart,
     pub model: String,
     /// The attached MCP servers' names.
@@ -137,7 +141,14 @@ impl AgyCli {
         }
         let start = AgyStart::from_session(&spec.start)?;
         let model = launch::selected_model(spec.model.as_deref())?;
-        let files = launch::residence_files(&spec.cwd, &agy.instructions, servers, &spec.env)?;
+        if agy.home.private.trim().is_empty() {
+            return Err(SessionError::Setup(
+                "An Antigravity session needs Cairn's private agy home, and none was given"
+                    .to_string(),
+            ));
+        }
+        let files =
+            launch::residence_files(&spec.cwd, &agy.instructions, servers, &spec.env, &agy.home)?;
         let settings = launch::permission_settings(servers);
         let mut config = SpawnConfig::new(cli_path)
             .args(launch::build_agy_args(&model, &start, &settings))
@@ -146,6 +157,9 @@ impl AgyCli {
         for (name, value) in &spec.env {
             config = config.env(name, value);
         }
+        // Set after the launch environment so nothing can point agy back at
+        // the operator's personal home.
+        config = config.env("HOME", &agy.home.private);
         for (name, value) in AGY_LAUNCH_ENV {
             config = config.env(name, value);
         }
@@ -155,6 +169,7 @@ impl AgyCli {
         Ok(AgyLaunch {
             config,
             files,
+            home: agy.home.private.clone(),
             start,
             model,
             servers: servers.iter().map(|server| server.name.clone()).collect(),
@@ -175,6 +190,7 @@ impl SessionProvider for AgyCli {
         };
         let cli_path = host.resolve_agy()?;
         let launch = Self::plan(&cli_path, &spec)?;
+        host.prepare_agy(&launch.home, &spec.cwd)?;
         for file in &launch.files {
             host.place_file(&file.dir, &file.name, file.contents.as_bytes())
                 .map_err(SessionError::Setup)?;

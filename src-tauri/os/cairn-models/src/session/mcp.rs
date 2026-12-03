@@ -3,9 +3,9 @@
 //!
 //! A session is given exactly the servers in its [`McpServers`] and nothing
 //! else: Claude through `--strict-mcp-config`, Codex through a clean
-//! `CODEX_HOME` the host prepares. Antigravity is the exception: it reads its
-//! servers from a file in its working directory and has no strict mode, so
-//! servers the operator configured globally for it still load (see
+//! `CODEX_HOME` the host prepares. Antigravity reads its servers from a file
+//! in its working directory and has no strict mode; it is isolated from the
+//! operator's own agy servers by running under Cairn's private agy home (see
 //! [`McpServers::agy_mcp_config`]). Each [`McpServer`] is named, and reached
 //! over one of two transports:
 //!
@@ -251,12 +251,25 @@ impl McpServers {
     /// not). A variable the launch environment does not hold is refused
     /// rather than left out, so a server whose credential travels in the
     /// environment (the Windows bearer) cannot be attached this way. An HTTP
-    /// server is refused: only stdio attachment was measured.
+    /// server is refused: only stdio attachment was measured. `restored_env`
+    /// is set last on every stdio server: agy runs under its own private
+    /// `HOME`, and a server it launches must see the runner's.
     ///
     /// `timeoutSeconds` replaces Antigravity's 180-second per-call and
     /// 300-second connect defaults, which would abandon a `write` that blocks
     /// on a sub-agent or a question while the host keeps working.
-    pub fn agy_mcp_config(&self, launch_env: &BTreeMap<String, String>) -> Result<String, String> {
+    ///
+    /// Each of a server's `required_tools` is marked `eager`, so agy declares
+    /// it to the model directly (as `mcp_<server>_<tool>`) instead of naming
+    /// a schema file the model would need a native file read to open, and an
+    /// oversized result keeps a head-and-tail preview rather than a bare file
+    /// pointer. Eagerness is per tool, not a count or size threshold
+    /// (measured on agy 1.5.21).
+    pub fn agy_mcp_config(
+        &self,
+        launch_env: &BTreeMap<String, String>,
+        restored_env: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
         let mut servers = serde_json::Map::new();
         for server in &self.0 {
             let McpTransport::Stdio {
@@ -281,15 +294,22 @@ impl McpServers {
                 })?;
                 rendered.insert(name.clone(), value.clone());
             }
-            servers.insert(
-                server.name.clone(),
-                serde_json::json!({
-                    "command": command,
-                    "args": args,
-                    "env": rendered,
-                    "timeoutSeconds": AGENT_MCP_TOOL_TIMEOUT.as_secs(),
-                }),
-            );
+            rendered.extend(restored_env.clone());
+            let mut entry = serde_json::json!({
+                "command": command,
+                "args": args,
+                "env": rendered,
+                "timeoutSeconds": AGENT_MCP_TOOL_TIMEOUT.as_secs(),
+            });
+            if !server.required_tools.is_empty() {
+                let tools: serde_json::Map<String, serde_json::Value> = server
+                    .required_tools
+                    .iter()
+                    .map(|tool| (tool.clone(), serde_json::json!({ "eager": true })))
+                    .collect();
+                entry["tools"] = serde_json::Value::Object(tools);
+            }
+            servers.insert(server.name.clone(), entry);
         }
         Ok(
             serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": servers }))
@@ -514,7 +534,14 @@ mod tests {
                 "never-asked-for".to_string(),
             ),
         ]);
-        let rendered = stdio().agy_mcp_config(&launch_env);
+        let restored = BTreeMap::from([
+            ("HOME".to_string(), "/Users/operator".to_string()),
+            (
+                "CAIRN_HOME".to_string(),
+                "/Users/operator/.cairn".to_string(),
+            ),
+        ]);
+        let rendered = stdio().agy_mcp_config(&launch_env, &restored);
         #[cfg(windows)]
         {
             // The Windows bearer is a secret and inherited by name; a file
@@ -532,17 +559,28 @@ mod tests {
             "cairn://p/CAIRN/1/1/builder"
         );
         assert!(cairn["env"].get("CAIRN_MCP_SECRET").is_none());
+        assert_eq!(cairn["env"]["HOME"], "/Users/operator");
+        assert_eq!(cairn["env"]["CAIRN_HOME"], "/Users/operator/.cairn");
         assert_eq!(cairn["timeoutSeconds"], 604_800);
+        assert_eq!(
+            cairn["tools"],
+            serde_json::json!({
+                "read": {"eager": true},
+                "run": {"eager": true},
+                "write": {"eager": true},
+            })
+        );
     }
 
     #[test]
     fn agy_config_refuses_what_a_file_cannot_carry() {
-        assert!(stdio().agy_mcp_config(&BTreeMap::new()).is_err());
-        assert!(http().agy_mcp_config(&BTreeMap::new()).is_err());
+        let empty = BTreeMap::new();
+        assert!(stdio().agy_mcp_config(&empty, &empty).is_err());
+        assert!(http().agy_mcp_config(&empty, &empty).is_err());
         let none = McpServers::new(Vec::new()).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
-                &none.agy_mcp_config(&BTreeMap::new()).unwrap()
+                &none.agy_mcp_config(&empty, &empty).unwrap()
             )
             .unwrap(),
             serde_json::json!({"mcpServers": {}})

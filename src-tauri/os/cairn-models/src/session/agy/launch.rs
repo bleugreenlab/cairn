@@ -1,9 +1,14 @@
 //! What one `agy` process is started with, and the files it reads.
 //!
 //! ```text
-//! agy --input-format stream-json --output-format stream-json \
-//!     --model <selected slug> --settings <permissions> [--conversation <id>]
+//! HOME=<private agy home> agy --input-format stream-json --output-format stream-json \
+//!     --agent cairn-session --model <selected slug> --settings <permissions> \
+//!     [--conversation <id>]
 //! ```
+//!
+//! agy still runs its own agent loop: it plans, calls the model, executes
+//! tools and iterates (tenet 1472). Cairn chooses which agent definition that
+//! loop runs and what is in it.
 //!
 //! What a launch never carries, each for a measured reason:
 //!
@@ -14,35 +19,56 @@
 //!   `always-proceed`, approving every native tool. Permission is the deny
 //!   and allow rules below, under the default `request-review` mode, which
 //!   `init` reports and the session checks.
-//! - `--agent`: an ordinary agent loop runs without it, and its billing has
-//!   not been established.
 //! - `--continue` or a most-recent resume: a conversation resumes only by the
 //!   exact id Cairn recorded.
 //! - A default model: the selected slug passes through unchanged, and no
 //!   selection is an error rather than a quiet choice.
+//!
+//! # The custom agent
+//!
+//! Every launch runs [`AGENT_NAME`], an agent definition Cairn writes into the
+//! residence ([`agent_definition`]): `tools: []` and Cairn's whole assembled
+//! instructions as its Markdown body. Measured on agy 1.5.21, that body
+//! replaces agy's own identity and instruction prompt, arrives untruncated
+//! (55,837 bytes checked, with no ceiling found), survives a cross-process
+//! resume, and removes every native tool declaration. agy still injects four
+//! helpers of its own beside the eager MCP tools (`call_mcp_tool`,
+//! `list_resources`, `read_resource`, `manage_task`); whether they can be
+//! removed is unknown. `tools` takes only native registry names, so it stays
+//! empty rather than naming a guess (`call_mcp_tool` there fails to start).
+//! The always-on rules file (`AGENTS.md`) is not used: agy cuts each rules
+//! file at 24,000 bytes, which Cairn's instructions exceed. `init.tools`
+//! keeps listing the default inventory under a custom agent and is no
+//! evidence of what the model is shown.
+//!
+//! Billing for a custom-agent launch is unmeasured; the operator accepted
+//! that in adopting this route.
 //!
 //! # Permissions
 //!
 //! Every launch, new or resumed, carries the same per-invocation settings:
 //! seven deny rules covering native shell, file, and URL access, and one
 //! allow rule per attached MCP server (Cairn attaches only `cairn`, so
-//! `mcp(cairn/*)`). Deny rules refuse native tools; they do not remove them,
-//! and the CLI still declares its whole native inventory. Native web search
-//! is not covered by any rule and completed under these denies; the operator
-//! accepted that difference from Claude and Codex sessions.
+//! `mcp(cairn/*)`). With `tools: []` the native tools they cover are not
+//! declared at all; the denies stay as defence in depth. Deny beats allow,
+//! however specific the allow (measured), so no narrow native read is
+//! carved out for agy's own spill files.
 //!
-//! # Files
+//! # Files and directories
 //!
-//! Antigravity reads MCP servers from `.agents/mcp_config.json` and always-on
-//! rules from `AGENTS.md`, both in its working directory. Both are written
-//! whole on every launch, so an instruction is never appended a second time
-//! on resume, and they belong in the session's own residence directory, never
-//! in a checkout. Global rules, skills, and MCP servers the operator
-//! configured for agy are cumulative with these and still load.
+//! [`residence_files`] are written whole on every launch, new or resumed, so
+//! nothing is ever appended twice: the agent definition under
+//! `.agents/agents/`, and the MCP config `.agents/mcp_config.json`. They
+//! belong in the session's own residence directory, never in a checkout.
+//! [`prepare_dirs`] runs first on the host: it secures the private agy home,
+//! gives the residence its own Git root so agy stops its walk up the parent
+//! directories for rules there, and removes the rules file earlier launches
+//! wrote.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use crate::interface::session::{PlacedFile, SessionError, SessionStart};
+use crate::interface::session::{AgyHome, PlacedFile, SessionError, SessionStart};
 use crate::session::mcp::McpServers;
 
 /// Native actions every launch denies.
@@ -56,11 +82,18 @@ pub const DENY_RULES: [&str; 7] = [
     "download_url(*)",
 ];
 
-/// The always-on rules file agy loads from its working directory.
-pub const RULES_FILE: &str = "AGENTS.md";
-/// The directory, under the working directory, holding [`MCP_CONFIG_FILE`].
+/// The custom agent every launch runs (`--agent`).
+pub const AGENT_NAME: &str = "cairn-session";
+/// The directory, under the working directory, holding [`MCP_CONFIG_FILE`]
+/// and [`AGENTS_DIR`].
 pub const MCP_CONFIG_DIR: &str = ".agents";
 pub const MCP_CONFIG_FILE: &str = "mcp_config.json";
+/// The directory, under [`MCP_CONFIG_DIR`], agy reads agent definitions from.
+pub const AGENTS_DIR: &str = "agents";
+/// The always-on rules file earlier launches wrote Cairn's instructions to.
+/// A residence is reused across launches, so [`prepare_dirs`] removes it:
+/// left in place, it would hand the model a truncated second copy.
+pub const RETIRED_RULES_FILE: &str = "AGENTS.md";
 
 /// How the process opens its conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +161,8 @@ pub fn build_agy_args(model: &str, start: &AgyStart, settings: &str) -> Vec<Stri
         "stream-json".to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
+        "--agent".to_string(),
+        AGENT_NAME.to_string(),
         "--model".to_string(),
         model.to_string(),
         "--settings".to_string(),
@@ -140,8 +175,24 @@ pub fn build_agy_args(model: &str, start: &AgyStart, settings: &str) -> Vec<Stri
     args
 }
 
-/// The two files placed in `residence` before the process starts: the
-/// assembled instructions as the always-on rules file, and the MCP config.
+/// The agent definition file [`AGENT_NAME`] is read from.
+pub fn agent_file_name() -> String {
+    format!("{AGENT_NAME}.md")
+}
+
+/// The definition of [`AGENT_NAME`]: front matter declaring it agy's main
+/// agent with no native tools, then `instructions`, unchanged, as its body.
+/// The body starts right after the closing `---` line and runs to the end of
+/// the file, so it is the instructions byte for byte.
+pub fn agent_definition(instructions: &str) -> String {
+    format!(
+        "---\nname: {AGENT_NAME}\ndescription: A Cairn agent session. Every action goes through Cairn's MCP tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\n{instructions}"
+    )
+}
+
+/// The files placed in `residence` before the process starts: the agent
+/// definition carrying the assembled instructions, and the MCP config, whose
+/// stdio servers get back the runner's `HOME` and Cairn home from `home`.
 /// Empty instructions are refused: a session without Cairn's instructions
 /// must not start.
 pub fn residence_files(
@@ -149,31 +200,78 @@ pub fn residence_files(
     instructions: &str,
     servers: &McpServers,
     launch_env: &BTreeMap<String, String>,
+    home: &AgyHome,
 ) -> Result<Vec<PlacedFile>, SessionError> {
     if instructions.trim().is_empty() {
         return Err(SessionError::Setup(
             "An Antigravity session needs its instructions, and they were empty".to_string(),
         ));
     }
+    let restored = BTreeMap::from([
+        ("HOME".to_string(), home.runner_home.clone()),
+        ("CAIRN_HOME".to_string(), home.cairn_home.clone()),
+    ]);
     let mcp_config = servers
-        .agy_mcp_config(launch_env)
+        .agy_mcp_config(launch_env, &restored)
         .map_err(SessionError::Setup)?;
-    let mcp_dir = std::path::Path::new(residence)
-        .join(MCP_CONFIG_DIR)
-        .to_string_lossy()
-        .into_owned();
+    let mcp_dir = Path::new(residence).join(MCP_CONFIG_DIR);
     Ok(vec![
         PlacedFile {
-            dir: residence.to_string(),
-            name: RULES_FILE.to_string(),
-            contents: instructions.to_string(),
+            dir: mcp_dir.join(AGENTS_DIR).to_string_lossy().into_owned(),
+            name: agent_file_name(),
+            contents: agent_definition(instructions),
         },
         PlacedFile {
-            dir: mcp_dir,
+            dir: mcp_dir.to_string_lossy().into_owned(),
             name: MCP_CONFIG_FILE.to_string(),
             contents: mcp_config,
         },
     ])
+}
+
+/// Make the private agy `home` exist, readable only by its owner. It holds
+/// agy's sign-in and conversations, so it is created once and never moved,
+/// rebuilt or cleaned up by Cairn: a sign-in may be bound to its path.
+pub fn prepare_private_home(home: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(home)
+        .map_err(|error| format!("Could not create Antigravity's home {home:?}: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure Antigravity's home {home:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Prepare the directories a process needs before its files are placed:
+///
+/// - the private `home` ([`prepare_private_home`]);
+/// - a Git root of the `residence`'s own. agy reads every `AGENTS.md` from
+///   its working directory up to the enclosing repository's root, and a
+///   residence sits inside Cairn's home, itself a repository whose
+///   `AGENTS.md` would load a second time (measured). An existing `.git` is
+///   left as it is. This is the residence's own directory, never a checkout;
+///   nothing is ever committed to it;
+/// - the removal of [`RETIRED_RULES_FILE`], which only earlier launches put
+///   in this Cairn-owned directory.
+pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
+    prepare_private_home(home)?;
+    let git = residence.join(".git");
+    if !git.exists() {
+        for dir in [git.join("objects"), git.join("refs").join("heads")] {
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("Could not create {dir:?}: {error}"))?;
+        }
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")
+            .map_err(|error| format!("Could not write {git:?}/HEAD: {error}"))?;
+    }
+    let retired = residence.join(RETIRED_RULES_FILE);
+    match std::fs::remove_file(&retired) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove {retired:?}: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +292,14 @@ mod tests {
 
     fn launch_env() -> BTreeMap<String, String> {
         BTreeMap::from([("CAIRN_RUN_ID".to_string(), "run-1".to_string())])
+    }
+
+    fn home() -> AgyHome {
+        AgyHome {
+            private: "/Users/o/.cairn/agy-home".to_string(),
+            runner_home: "/Users/o".to_string(),
+            cairn_home: "/Users/o/.cairn".to_string(),
+        }
     }
 
     fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -228,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn no_launch_carries_a_timeout_blanket_approval_agent_or_recency_resume() {
+    fn every_launch_runs_cairns_agent_and_no_timeout_blanket_approval_or_recency_resume() {
         let settings = permission_settings(&cairn());
         for start in [
             AgyStart::New,
@@ -240,7 +346,6 @@ mod tests {
             for forbidden in [
                 "--print-timeout",
                 "--dangerously-skip-permissions",
-                "--agent",
                 "--continue",
                 "-p",
                 "--print",
@@ -252,6 +357,8 @@ mod tests {
             }
             assert_eq!(flag_value(&args, "--input-format"), Some("stream-json"));
             assert_eq!(flag_value(&args, "--output-format"), Some("stream-json"));
+            assert_eq!(flag_value(&args, "--agent"), Some(AGENT_NAME));
+            assert_eq!(args.iter().filter(|arg| *arg == "--agent").count(), 1);
         }
     }
 
@@ -316,28 +423,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn residence_holds_the_whole_instructions_and_the_cairn_server() {
-        let instructions = "# Cairn\n\nYou are an agent.\n\n## Project\n\nBuild carefully.\n";
-        let files = residence_files("/scratch/run", instructions, &cairn(), &launch_env()).unwrap();
+    fn residence_holds_cairns_agent_and_the_cairn_server() {
+        // Unicode, a `---` line inside the text, and a final byte with no
+        // newline: the body is still the instructions exactly.
+        let instructions =
+            "# Cairn\n\nYou are an agent. \u{3053}\u{3093}\n---\n## Project\n\nBuild carefully. END\u{2713}";
+        let files = residence_files(
+            "/scratch/run",
+            instructions,
+            &cairn(),
+            &launch_env(),
+            &home(),
+        )
+        .unwrap();
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0].dir, "/scratch/run");
-        assert_eq!(files[0].name, "AGENTS.md");
-        assert_eq!(files[0].contents, instructions);
+        assert!(files.iter().all(|file| file.name != RETIRED_RULES_FILE));
+
+        assert_eq!(files[0].dir, "/scratch/run/.agents/agents");
+        assert_eq!(files[0].name, "cairn-session.md");
+        let (front, body) = files[0]
+            .contents
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("front matter, then the body");
+        assert_eq!(body.as_bytes(), instructions.as_bytes());
+        let front: Vec<&str> = front.lines().collect();
+        assert_eq!(front[0], "name: cairn-session");
+        assert!(front[1].starts_with("description: "));
+        assert!(!front[1]["description: ".len()..].contains(':'));
+        assert_eq!(
+            &front[2..],
+            ["tools: []", "mainAgent: true", "subagent: false"]
+        );
+
         assert_eq!(files[1].dir, "/scratch/run/.agents");
         assert_eq!(files[1].name, "mcp_config.json");
         let config: serde_json::Value = serde_json::from_str(&files[1].contents).unwrap();
+        let cairn = &config["mcpServers"]["cairn"];
+        assert_eq!(cairn["env"]["CAIRN_RUN_ID"], "run-1");
+        assert_eq!(cairn["env"]["HOME"], "/Users/o");
+        assert_eq!(cairn["env"]["CAIRN_HOME"], "/Users/o/.cairn");
         assert_eq!(
-            config["mcpServers"]["cairn"]["env"]["CAIRN_RUN_ID"],
-            "run-1"
-        );
-        assert_eq!(
-            config["mcpServers"]["cairn"]["timeoutSeconds"],
+            cairn["timeoutSeconds"],
             cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT.as_secs()
         );
+        let eager: Vec<&str> = cairn["tools"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, tool)| tool["eager"] == true)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(eager, crate::session::mcp::CAIRN_TOOLS);
     }
 
     #[test]
     fn empty_instructions_are_refused() {
-        assert!(residence_files("/scratch/run", " \n", &cairn(), &launch_env()).is_err());
+        assert!(residence_files("/scratch/run", " \n", &cairn(), &launch_env(), &home()).is_err());
+    }
+
+    /// A residence reused across launches: the private home is owner-only,
+    /// the residence is its own Git root, the retired rules file is gone, and
+    /// a second preparation changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn prepared_dirs_are_private_bounded_and_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("cairn home").join("agy-home");
+        let residence = root.path().join("run").join("agy");
+        std::fs::create_dir_all(&residence).unwrap();
+        std::fs::write(residence.join(RETIRED_RULES_FILE), "old prompt").unwrap();
+        std::fs::write(residence.join("notes.md"), "kept").unwrap();
+
+        for _ in 0..2 {
+            prepare_dirs(&home, &residence).unwrap();
+            let mode = std::fs::metadata(&home).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert!(!residence.join(RETIRED_RULES_FILE).exists());
+            assert_eq!(
+                std::fs::read_to_string(residence.join(".git/HEAD")).unwrap(),
+                "ref: refs/heads/main\n"
+            );
+            assert!(residence.join(".git/objects").is_dir());
+            assert!(residence.join(".git/refs/heads").is_dir());
+            assert_eq!(
+                std::fs::read_to_string(residence.join("notes.md")).unwrap(),
+                "kept"
+            );
+        }
     }
 }

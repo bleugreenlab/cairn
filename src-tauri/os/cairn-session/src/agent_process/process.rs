@@ -68,63 +68,14 @@ pub enum RunOccupancy {
 pub type ProcessState = RunLifecycle;
 
 // ============================================================================
-// Turn-scoped flail dedup (CAIRN-1230)
+// Turn-scoped polling counts
 // ============================================================================
 
-/// Per-run record of the read-family calls seen in the current turn, each with
-/// the content hash it last returned.
-///
-/// Dedup is content-aware (CAIRN-1271): a repeated identical call is only a
-/// duplicate when it returns the *same content* as its prior occurrence this
-/// turn. When the underlying resource changed since the last read, the repeat
-/// returns fresh content and the stored hash is updated. This subsumes the old
-/// terminal special-case — a cursor-advancing terminal poll naturally produces
-/// changed content while there is new output and dedups only once it has gone
-/// genuinely quiet.
-///
-/// The set self-resets whenever the live turn id differs from `turn_id` — this
-/// is the single source of truth for turn scoping, so there is no `begin_turn`
-/// hook to keep in sync. It dies with its [`RunHandle`], exactly like
-/// `consumed_uris`, so there is no global map to sweep and nothing to leak.
+/// Per-run polling counts, reset when the live turn changes.
 #[derive(Default)]
-pub struct TurnSeenCalls {
-    /// The turn these fingerprints belong to. When the live turn id differs,
-    /// the set is reset before recording.
+struct TurnPollCounts {
     turn_id: Option<String>,
-    /// Normalized call fingerprint -> the record of its occurrences this turn.
-    calls: HashMap<String, CallRecord>,
-}
-
-/// One read-family fingerprint's history within a turn.
-#[derive(Default)]
-struct CallRecord {
-    /// Number of times this exact call has been made this turn (>= 1).
-    count: u32,
-    /// Hash of the content the most recent occurrence returned.
-    content_hash: u64,
-    /// Whether the most recent occurrence returned content identical to the one
-    /// before it (a genuine duplicate). Drives the broad-thrash signal.
-    is_dup: bool,
-}
-
-/// Result of recording a read-family call (with the content it returned)
-/// against the current turn's seen-set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DedupOutcome {
-    /// No tracked process, or no active turn id -> do not dedup.
-    PassThrough,
-    /// First occurrence of this fingerprint this turn -> return fresh content.
-    First,
-    /// Repeat of this fingerprint this turn whose content *changed* since the
-    /// last occurrence -> return the fresh content. `count` is this call's
-    /// occurrence number (>= 2).
-    Changed { count: u32 },
-    /// Repeat of this fingerprint this turn whose content is *identical* to the
-    /// last occurrence -> return the duplicate stub. `count` is this call's
-    /// occurrence number (>= 2); `distinct_dupes` is how many distinct
-    /// fingerprints have produced an identical-content repeat this turn (the
-    /// broad-thrash signal).
-    Duplicate { count: u32, distinct_dupes: usize },
+    calls: HashMap<String, u32>,
 }
 
 // ============================================================================
@@ -375,9 +326,8 @@ pub struct RunHandle {
     /// reserved for semantic surfacing; only changes when the live position moves;
     /// a run of reads with an unchanged position recommends only on the first.
     pub last_recommend_pos: Arc<Mutex<Option<Vec<u8>>>>,
-    /// Turn-scoped fingerprints of tool calls already made this turn, for
-    /// flail dedup (CAIRN-1230). Self-resets on turn change.
-    turn_seen_calls: Arc<Mutex<TurnSeenCalls>>,
+    /// Turn-scoped polling counts for waiting nudges. Self-resets on turn change.
+    turn_poll_counts: Arc<Mutex<TurnPollCounts>>,
     /// Whether the backend driving this run owns its turn/tool loop in-process
     /// (OpenRouter). Owned-loop runs suspend on a foreground question or inline
     /// task instead of inline-waiting; warm-process backends (Claude/Codex)
@@ -466,7 +416,7 @@ impl RunHandle {
             turn_forward: Arc::new(Mutex::new(ProviderOwnerLink::default())),
             consumed_seeded: Arc::new(AtomicBool::new(false)),
             last_recommend_pos: Arc::new(Mutex::new(None)),
-            turn_seen_calls: Arc::new(Mutex::new(TurnSeenCalls::default())),
+            turn_poll_counts: Arc::new(Mutex::new(TurnPollCounts::default())),
             owns_turn_loop: false,
             pending_suspend: Arc::new(Mutex::new(None)),
             seen_affordances: Arc::new(Mutex::new(HashSet::new())),
@@ -1938,81 +1888,8 @@ impl AgentProcessState {
         true
     }
 
-    /// Record a read-family call's returned content against the current turn and
-    /// report whether it is a content-level duplicate (content-aware flail
-    /// dedup, CAIRN-1271).
-    ///
-    /// Returns [`DedupOutcome::PassThrough`] when there is no tracked process
-    /// for `run_id` or the process has no active turn id (Idle/Busy, or an
-    /// external/untracked run) — in those cases dedup is disabled and the call
-    /// executes normally. On the first occurrence this turn it records the
-    /// fingerprint and its `content_hash` and returns [`DedupOutcome::First`].
-    /// On a repeat it compares `content_hash` against the stored hash:
-    /// identical content returns [`DedupOutcome::Duplicate`] (the caller serves
-    /// a stub); changed content updates the stored hash and returns
-    /// [`DedupOutcome::Changed`] (the caller serves the fresh content).
-    ///
-    /// The seen-set self-resets when the live turn id differs from the one it
-    /// last recorded, so turn-to-turn and `Busy -> ServingTurn` transitions are
-    /// handled without any `begin_turn` hook. The `processes` lock serializes
-    /// concurrent calls (the parallel-block case).
-    pub fn check_and_record_content(
-        &self,
-        run_id: &str,
-        fingerprint: &str,
-        content_hash: u64,
-    ) -> DedupOutcome {
-        let Ok(processes) = self.processes.lock() else {
-            return DedupOutcome::PassThrough;
-        };
-        let Some(process) = processes.get(run_id) else {
-            return DedupOutcome::PassThrough;
-        };
-        let Some(turn) = process.current_turn_id().map(str::to_string) else {
-            return DedupOutcome::PassThrough; // Idle/Busy -> no dedup
-        };
-        let Ok(mut seen) = process.turn_seen_calls.lock() else {
-            return DedupOutcome::PassThrough;
-        };
-        if seen.turn_id.as_deref() != Some(turn.as_str()) {
-            seen.turn_id = Some(turn);
-            seen.calls.clear();
-        }
-        let (count, unchanged) = {
-            let record = seen.calls.entry(fingerprint.to_string()).or_default();
-            record.count += 1;
-            // Genuine duplicate only on a repeat whose content matches the prior
-            // occurrence's. First occurrences and changed content are not.
-            let unchanged = record.count > 1 && record.content_hash == content_hash;
-            record.content_hash = content_hash;
-            record.is_dup = unchanged;
-            (record.count, unchanged)
-        };
-        if count == 1 {
-            DedupOutcome::First
-        } else if unchanged {
-            let distinct_dupes = seen.calls.values().filter(|r| r.is_dup).count();
-            DedupOutcome::Duplicate {
-                count,
-                distinct_dupes,
-            }
-        } else {
-            DedupOutcome::Changed { count }
-        }
-    }
-
-    /// Increment and return this fingerprint's per-turn occurrence count,
-    /// independent of returned content. Returns 0 when there is no tracked
-    /// process or active turn (no nudge basis). Used by the terminal-poll
-    /// nudge, where the read result legitimately changes every call (the
-    /// status banner's elapsed/idle fields advance) so content-equality dedup
-    /// can never see a repeat.
-    ///
-    /// It shares [`TurnSeenCalls`] with [`Self::check_and_record_content`] but
-    /// only touches `count`, never `content_hash` / `is_dup`. Callers key it on
-    /// a distinct fingerprint namespace (`terminal_poll\u{1}...`), so it never
-    /// collides with the content-aware dedup's `read_batch_target\u{1}...`
-    /// records and never perturbs the broad-thrash (`is_dup`) signal.
+    /// Increment this target's per-turn polling count for waiting nudges.
+    /// Returns 0 when there is no tracked process or active turn.
     pub fn record_repeat(&self, run_id: &str, fingerprint: &str) -> u32 {
         let Ok(processes) = self.processes.lock() else {
             return 0;
@@ -2023,7 +1900,7 @@ impl AgentProcessState {
         let Some(turn) = process.current_turn_id().map(str::to_string) else {
             return 0; // Idle/Busy -> no turn, no count
         };
-        let Ok(mut seen) = process.turn_seen_calls.lock() else {
+        let Ok(mut seen) = process.turn_poll_counts.lock() else {
             return 0;
         };
         if seen.turn_id.as_deref() != Some(turn.as_str()) {
@@ -2031,8 +1908,8 @@ impl AgentProcessState {
             seen.calls.clear();
         }
         let record = seen.calls.entry(fingerprint.to_string()).or_default();
-        record.count += 1;
-        record.count
+        *record += 1;
+        *record
     }
 
     /// Get the current turn ID for a process by run_id.
@@ -3061,134 +2938,6 @@ mod tests {
 
         // Removing again is a no-op.
         assert!(!state.stop_and_remove("run-1"));
-    }
-
-    #[test]
-    fn test_check_and_record_content_refetches_when_content_changed() {
-        let state = state_with_run("run-1");
-        state.begin_turn("run-1", "turn-1");
-        let fp = "read\u{1}{\"path\":\"a\"}";
-
-        // First read of the resource.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, 0x1111),
-            DedupOutcome::First
-        );
-        // Resource changed since the last read -> Changed, not Duplicate.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, 0x2222),
-            DedupOutcome::Changed { count: 2 }
-        );
-        // Re-reading the now-current content is a genuine duplicate again.
-        assert_eq!(
-            state.check_and_record_content("run-1", fp, 0x2222),
-            DedupOutcome::Duplicate {
-                count: 3,
-                distinct_dupes: 1
-            }
-        );
-    }
-
-    #[test]
-    fn test_check_and_record_content_resets_on_turn_change() {
-        let state = state_with_run("run-1");
-        state.begin_turn("run-1", "turn-1");
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp", 7),
-            DedupOutcome::First
-        );
-        assert!(matches!(
-            state.check_and_record_content("run-1", "fp", 7),
-            DedupOutcome::Duplicate { .. }
-        ));
-
-        // A new turn wipes the seen-set: the same fingerprint is First again.
-        state.begin_turn("run-1", "turn-2");
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp", 7),
-            DedupOutcome::First
-        );
-    }
-
-    #[test]
-    fn test_check_and_record_content_passthrough_when_no_turn_or_unknown_run() {
-        let state = state_with_run("run-1");
-        // Idle process (no active turn) -> never deduped.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp", 1),
-            DedupOutcome::PassThrough
-        );
-        // Unknown run -> never deduped.
-        assert_eq!(
-            state.check_and_record_content("ghost", "fp", 1),
-            DedupOutcome::PassThrough
-        );
-    }
-
-    #[test]
-    fn test_check_and_record_content_counts_distinct_dupes() {
-        let state = state_with_run("run-1");
-        state.begin_turn("run-1", "turn-1");
-        // Two distinct fingerprints, each a first occurrence.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-a", 10),
-            DedupOutcome::First
-        );
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-b", 20),
-            DedupOutcome::First
-        );
-        // Repeating fp-a with unchanged content -> one distinct dupe.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-a", 10),
-            DedupOutcome::Duplicate {
-                count: 2,
-                distinct_dupes: 1
-            }
-        );
-        // Repeating fp-b with unchanged content -> two distinct dupes.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-b", 20),
-            DedupOutcome::Duplicate {
-                count: 2,
-                distinct_dupes: 2
-            }
-        );
-    }
-
-    #[test]
-    fn test_check_and_record_content_changed_repeat_drops_distinct_dupe() {
-        let state = state_with_run("run-1");
-        state.begin_turn("run-1", "turn-1");
-        // fp-a duplicates (unchanged), fp-b will change on its repeat.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-a", 1),
-            DedupOutcome::First
-        );
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-b", 2),
-            DedupOutcome::First
-        );
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-a", 1),
-            DedupOutcome::Duplicate {
-                count: 2,
-                distinct_dupes: 1
-            }
-        );
-        // fp-b's content changed -> Changed, and it is not a distinct dupe.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-b", 99),
-            DedupOutcome::Changed { count: 2 }
-        );
-        // fp-a is still the only distinct dupe.
-        assert_eq!(
-            state.check_and_record_content("run-1", "fp-a", 1),
-            DedupOutcome::Duplicate {
-                count: 3,
-                distinct_dupes: 1
-            }
-        );
     }
 }
 

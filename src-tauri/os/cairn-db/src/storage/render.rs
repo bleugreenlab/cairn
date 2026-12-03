@@ -35,16 +35,6 @@ pub fn error_segment(uri: impl Into<String>, message: impl Into<String>) -> Read
     )
 }
 
-/// Build a `Duplicate`-kind segment carrying the existing human-facing
-/// suppression explanation. Suppression is not a producer failure and must stay
-/// distinguishable in both structured metadata and composed text.
-pub fn duplicate_segment(uri: impl Into<String>, message: impl Into<String>) -> ReadSegment {
-    ReadSegment::text(
-        message.into(),
-        SegmentMeta::new(uri, SegmentKind::Duplicate, NaturalUnit::Line),
-    )
-}
-
 /// The render seam for an archived read's file bytes.
 ///
 /// Archival reconstruction lives in `storage` (it will descend into `cairn-db`),
@@ -610,10 +600,7 @@ fn segment_suffix(meta: &SegmentMeta, shown: usize) -> Option<String> {
             }
         }
         SegmentKind::Glob => Some(format!("{} files", meta.file_count?)),
-        SegmentKind::Directory
-        | SegmentKind::Image
-        | SegmentKind::Error
-        | SegmentKind::Duplicate => None,
+        SegmentKind::Directory | SegmentKind::Image | SegmentKind::Error => None,
     }
 }
 
@@ -721,7 +708,6 @@ fn header_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
 fn label_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
     match meta.kind {
         SegmentKind::Error => return format!("{} [error]", meta.uri),
-        SegmentKind::Duplicate => return format!("{} [duplicate]", meta.uri),
         _ => {}
     }
     // The revision leads: which tree answered comes before how much of it is

@@ -1,12 +1,4 @@
-//! CAIRN-1230 / CAIRN-1271: turn-scoped content-aware dedup at the MCP dispatch
-//! boundary.
-//!
-//! These tests drive [`dispatch_tool`] with a real [`Orchestrator`] and a run
-//! registered with an active turn, exercising the read-family flail dedup: a
-//! repeated identical call whose content is *unchanged* short-circuits to a
-//! stub, while a repeat whose underlying content *changed* re-fetches fresh.
-//! Mutations, different slices, turn boundaries, and untracked runs are never
-//! deduped.
+//! Repeated model-facing reads return their content at the dispatch boundary.
 
 use crate::common;
 
@@ -19,9 +11,7 @@ use cairn_core::internal::dispatch::dispatch_tool;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 
-/// Register a run and put it into a `ServingTurn` so dedup has a turn id to
-/// scope against. Mirrors the in-app path where a turn begins on stream parse
-/// before any tool call dispatches.
+/// Register the run before its serving turn begins.
 fn register_run(orch: &Orchestrator, run_id: &str) {
     let mut processes = orch.process_state.processes.lock().unwrap();
     let child = Arc::new(Mutex::new(None));
@@ -63,10 +53,7 @@ fn read_request(run_id: &str, path: &str) -> McpCallbackRequest {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dispatch_refetches_when_content_changed() {
-    // The core CAIRN-1271 behavior: a repeated identical read whose underlying
-    // content changed within the turn must return the fresh content, not the
-    // stale duplicate stub. An unchanged repeat still dedups.
+async fn repeated_reads_return_full_content_in_one_turn() {
     let (_temp, orch, cursors) = active_turn_fixture().await;
 
     // A real file we can mutate between reads.
@@ -84,15 +71,34 @@ async fn dispatch_refetches_when_content_changed() {
         "first read returns content: {first}"
     );
 
-    // Identical call, file unchanged -> duplicate stub.
+    // The identical unwindowed model-facing read still returns the whole body.
     let unchanged = dispatch_tool(&orch, &request, &cursors)
         .await
         .into_inner()
         .content;
     assert!(
-        unchanged.starts_with("[duplicate call]"),
-        "unchanged content must dedup: {unchanged}"
+        unchanged.contains("before"),
+        "unchanged read returns content: {unchanged}"
     );
+
+    let other = dir.path().join("other.txt");
+    std::fs::write(&other, "second-target-body").unwrap();
+    let mut batch = request.clone();
+    batch.tool = "read_batch".to_string();
+    batch.payload = serde_json::json!({
+        "paths": [format!("file:{}", path.display()), format!("file:{}", other.display())],
+        "include_bodies": true
+    });
+    stamp_callback_origin(&mut batch.payload, MODEL_FACING_ORIGIN);
+    for _ in 0..2 {
+        let result = dispatch_tool(&orch, &batch, &cursors).await.into_inner();
+        let envelope: cairn_common::read::ReadBatchEnvelope =
+            serde_json::from_str(&result.content).unwrap();
+        let bodies = envelope.bodies.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("before"), "{}", bodies[0]);
+        assert!(bodies[1].contains("second-target-body"), "{}", bodies[1]);
+    }
 
     // Mutate the file; the same call must now re-fetch the fresh content.
     std::fs::write(&path, "after").unwrap();

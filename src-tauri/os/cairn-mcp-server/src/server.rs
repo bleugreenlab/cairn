@@ -235,7 +235,7 @@ Per-target scoping rides in each URI's query string — append `?key=value&...`:
 - Structural code: `ast=PATTERN` runs an ast-grep pattern (real code with `$VAR`/`$$$` metavariables, e.g. `ast=console.log($$$)`) over any file/dir target; `outline` (bare flag) renders a signature skeleton. Symbol navigation lives on `cairn:~/symbols/{name}?op=definition|references|callers|implementations` (`in=GLOB` scopes it).
 - Resources: `offset`/`limit` page rendered lines, and each collection takes its own keys (e.g. `/issues?status=active&limit=20`, `/messages?since=EPOCH`, project search `cairn://p/PROJECT?search=QUERY`); the affordance block lists them. Raw transcripts (`/chat/raw?format=json`) return JSONL, one event per line.
 
-Partial failures never abort: a failed target stays in place under an `[error]` header, and an unchanged unwindowed repeat is suppressed as `[duplicate]` (explicit windows are deliberate navigation and never suppressed). A multi-target read shares a single ~45k-char budget, water-filled so small targets render whole; every truncated or windowed segment ends with a valid `continue:` footer — follow it rather than re-reading."#
+Partial failures never abort: a failed target stays in place under an `[error]` header. A multi-target read shares a single ~45k-char budget, water-filled so small targets render whole; every truncated or windowed segment ends with a valid `continue:` footer — follow it rather than re-reading."#
     )]
     pub(crate) async fn read(
         &self,
@@ -1041,8 +1041,8 @@ mod tests {
         );
     }
 
-    /// The host keeps its per-turn context bookkeeping (duplicate stubs,
-    /// affordance collapse) only for reads marked model-facing, so the MCP tool
+    /// The host collapses repeated affordance blocks only for reads marked
+    /// model-facing, so the MCP tool
     /// must mark its reads and the CLI must not.
     #[tokio::test]
     async fn the_read_tool_marks_its_reads_model_facing_and_the_cli_does_not() {

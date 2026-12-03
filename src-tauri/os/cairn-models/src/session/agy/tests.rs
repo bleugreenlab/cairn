@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::interface::session::{AgySpec, ApprovalMode, SecretEnv, SessionStart};
+use crate::interface::session::{AgyHome, AgySpec, ApprovalMode, SecretEnv, SessionStart};
 use crate::session::events::{SessionEvent, TurnStatus};
 use crate::session::mcp::{McpServer, McpServers};
 use crate::wire::agy_stream::AgyUsage;
@@ -306,6 +306,41 @@ fn a_signed_out_result_is_refused_whether_the_process_opened_or_resumed() {
     }
 }
 
+/// A conversation recorded under the operator's personal agy is not in
+/// Cairn's private home; agy's not-found error says which conversation, and
+/// Cairn adds why. A new conversation's errors are left as agy wrote them.
+#[test]
+fn a_resumed_conversation_agy_cannot_find_is_explained() {
+    let not_found = serde_json::json!({"event": "result", "result": {
+        "conversation_id": MULTI_TURN_CONVERSATION, "status": "ERROR", "response": "",
+        "finished_reason": "error",
+        "error": format!("conversation \"{MULTI_TURN_CONVERSATION}\" not found")
+    }})
+    .to_string();
+    let error_of = |start: &AgyStart| {
+        let mut mapper = AgyEventMapper::new(start, vec!["cairn".to_string()], None, ledger(1));
+        mapper
+            .map_line(&not_found)
+            .into_iter()
+            .find_map(|event| match event {
+                SessionEvent::TurnComplete { status, error, .. } => {
+                    assert_eq!(status, TurnStatus::Failed);
+                    error
+                }
+                _ => None,
+            })
+            .expect("a failed turn with its error")
+    };
+    let resumed = error_of(&AgyStart::Resume {
+        conversation_id: MULTI_TURN_CONVERSATION.to_string(),
+    });
+    assert!(resumed.contains("not found"), "{resumed}");
+    assert!(
+        resumed.ends_with(events::MISSING_CONVERSATION_NOTE),
+        "{resumed}"
+    );
+}
+
 #[test]
 fn end_of_stream_is_never_success() {
     // A message was written and no result came: the turn failed.
@@ -588,6 +623,11 @@ fn spec(start: SessionStart) -> SessionSpec {
         account_id: None,
         provider: ProviderSpec::Agy(AgySpec {
             instructions: "# Cairn\n\nYou are an agent.\n".to_string(),
+            home: AgyHome {
+                private: "/Users/o/.cairn/agy-home".to_string(),
+                runner_home: "/Users/o".to_string(),
+                cairn_home: "/Users/o/.cairn".to_string(),
+            },
             usage_baseline: None,
         }),
     }
@@ -611,7 +651,21 @@ fn a_launch_is_the_measured_argv_in_its_residence_with_no_foreign_identity() {
     };
     assert_eq!(value("--model"), Some("gemini-4-neon-medium"));
     assert_eq!(value("--input-format"), Some("stream-json"));
+    assert_eq!(value("--agent"), Some(launch::AGENT_NAME));
     assert!(value("--settings").unwrap().contains("mcp(cairn/*)"));
+    assert_eq!(
+        launch.config.env.get("HOME").map(String::as_str),
+        Some("/Users/o/.cairn/agy-home")
+    );
+    assert_eq!(launch.home, "/Users/o/.cairn/agy-home");
+    assert_eq!(
+        launch
+            .config
+            .env
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
+        Some("true")
+    );
     assert_eq!(value("--conversation"), None);
     assert_eq!(launch.config.cwd.as_deref(), Some("/scratch/run-1"));
     assert_eq!(launch.servers, ["cairn"]);
@@ -705,6 +759,12 @@ fn launches_agy_cannot_honour_are_refused() {
         };
         agy.instructions = String::new();
     }));
+    assert!(refused(&|spec| {
+        let ProviderSpec::Agy(agy) = &mut spec.provider else {
+            unreachable!()
+        };
+        agy.home.private = " ".to_string();
+    }));
 }
 
 /// A host that is not the operator's machine cannot run agy at all.
@@ -779,6 +839,10 @@ fn an_opened_session_is_written_and_read_end_to_end() {
             std::fs::write(&path, contents).map_err(|e| e.to_string())?;
             Ok(path.to_string_lossy().into_owned())
         }
+        fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
+            launch::prepare_dirs(std::path::Path::new(home), std::path::Path::new(residence))
+                .map_err(SessionError::Setup)
+        }
         fn prepare_codex_home(
             &self,
             _: crate::interface::session::CodexModels<'_>,
@@ -790,13 +854,21 @@ fn an_opened_session_is_written_and_read_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let mut spec = spec(new_start());
     spec.cwd = dir.path().to_string_lossy().into_owned();
+    let ProviderSpec::Agy(agy) = &mut spec.provider else {
+        unreachable!()
+    };
+    agy.home.private = dir.path().join("agy-home").to_string_lossy().into_owned();
+    std::fs::write(dir.path().join("AGENTS.md"), "an earlier launch's rules").unwrap();
     let launched = AgyCli
         .open(&StandIn(dir.path().to_path_buf()), spec)
         .unwrap();
     assert_eq!(launched.facts.provider, AGY_PROVIDER);
     assert_eq!(launched.facts.backend_session_id, None, "init names it");
-    assert!(dir.path().join("AGENTS.md").exists());
+    assert!(!dir.path().join("AGENTS.md").exists());
+    assert!(dir.path().join(".agents/agents/cairn-session.md").exists());
     assert!(dir.path().join(".agents/mcp_config.json").exists());
+    assert!(dir.path().join(".git/HEAD").exists());
+    assert!(dir.path().join("agy-home").is_dir());
 
     let mut control = launched.control;
     control

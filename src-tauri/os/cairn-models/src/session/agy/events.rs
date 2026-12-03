@@ -46,7 +46,15 @@ pub struct AgyEventMapper {
     /// Why this process must not run turns, once known.
     refused: Option<String>,
     ended: bool,
+    /// Whether this process resumed a recorded conversation.
+    resumed: bool,
 }
+
+/// Appended to agy's own error when a resumed conversation is not found.
+/// Sessions moved to Cairn's private agy home, and agy keeps conversations
+/// per home: one recorded under the operator's personal agy is not there, and
+/// Cairn neither reads nor moves it.
+pub const MISSING_CONVERSATION_NOTE: &str = "Antigravity sessions now keep their conversations in Cairn's own agy home, apart from your personal agy. A conversation recorded before that change stays in your personal agy state, which Cairn does not read or move, so it cannot be resumed here; continue this work in a new conversation.";
 
 impl std::fmt::Debug for AgyEventMapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,6 +93,22 @@ impl AgyEventMapper {
             called: BTreeSet::new(),
             refused: None,
             ended: false,
+            resumed: matches!(start, AgyStart::Resume { .. }),
+        }
+    }
+
+    /// `failure`'s text, explaining a resumed conversation agy did not find.
+    fn failure_text(&self, failure: &TurnFailure) -> String {
+        let text = failure.to_string();
+        match failure {
+            TurnFailure::Provider { message, .. }
+                if self.resumed
+                    && message.contains("conversation")
+                    && message.contains("not found") =>
+            {
+                format!("{text}. {MISSING_CONVERSATION_NOTE}")
+            }
+            _ => text,
         }
     }
 
@@ -287,7 +311,7 @@ impl AgyEventMapper {
                 Some(self.interrupt_note("Antigravity stopped the turn")),
             ),
             (TurnOutcome::Failed(failure), None) => {
-                (TurnStatus::Failed, None, Some(failure.to_string()))
+                (TurnStatus::Failed, None, Some(self.failure_text(&failure)))
             }
         };
         {

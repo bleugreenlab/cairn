@@ -89,12 +89,9 @@ impl ExitRule {
     }
 }
 
-/// A grep segment found something. A duplicate stands for a result the caller
-/// already holds unchanged, so it is not a miss.
+/// A grep segment found something.
 fn matched(meta: &SegmentMeta) -> bool {
-    meta.kind == SegmentKind::Duplicate
-        || meta.match_count.unwrap_or(0) > 0
-        || meta.file_count.unwrap_or(0) > 0
+    meta.match_count.unwrap_or(0) > 0 || meta.file_count.unwrap_or(0) > 0
 }
 
 /// Why a read-shaped item runs on a machine.

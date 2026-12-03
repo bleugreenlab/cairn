@@ -26,7 +26,7 @@ use super::spec::{Artifact, ToolSpec};
 /// `agy-integration-v{N}` tag and builds that predate the changes keep the
 /// last pin published for their own `N`. A version bump that needs no Cairn
 /// change leaves it alone.
-pub const AGY_INTEGRATION: u32 = 1;
+pub const AGY_INTEGRATION: u32 = 2;
 
 /// The GitHub repository Google publishes Antigravity CLI releases from,
 /// each tagged with its bare version. A pin chooses only a version and its
@@ -158,7 +158,7 @@ mod tests {
         std::env::remove_var("CAIRN_RELEASE_BASE_URL");
         assert_eq!(
             AGY.published_pin_url(),
-            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v1/agy-pin.json"
+            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v2/agy-pin.json"
         );
     }
 

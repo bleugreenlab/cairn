@@ -3809,7 +3809,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
             Some(&owner),
             RunStatus::Crashed,
             Some("turn_failed"),
-            Some("duplicate callback's cause"),
+            Some("repeated callback's cause"),
             || panic!("duplicate owner published"),
         ));
         assert_eq!(

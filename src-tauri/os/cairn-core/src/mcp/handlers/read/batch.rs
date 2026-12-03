@@ -3,7 +3,7 @@
 //! The CLI resolves the `paths` array and forwards it as one `read_batch`
 //! callback. Here we classify each target, run its producer to a
 //! [`ReadSegment`], window/truncate each under one shared budget via the view
-//! layer, re-apply per-target flail dedup (CAIRN-1271), append deduped
+//! layer, append shared
 //! affordances once after truncation, and return a [`ReadBatchEnvelope`].
 
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 
-use super::{duplicate_segment, error_segment, view, FenceAsk, Produced};
+use super::{error_segment, view, FenceAsk, Produced};
 
 pub(crate) type ReadCursorState = Mutex<HashMap<String, usize>>;
 
@@ -30,7 +30,7 @@ struct ReadBatchPayload {
     include_bodies: bool,
 }
 
-/// Handle a `read_batch` callback: classify, produce, dedup, and assemble under
+/// Handle a `read_batch` callback: classify, produce, and assemble under
 /// [`read_budget_for`].
 pub(crate) async fn handle_read_batch(
     orch: &Orchestrator,
@@ -115,7 +115,7 @@ pub(crate) enum Composed {
 }
 
 /// Compose `paths` into one envelope: produce every segment, apply the
-/// per-turn dedup passes, promote images, and assemble under `options.budget`.
+/// affordance collapse, promote images, and assemble under `options.budget`.
 /// `read` serializes the envelope; a `run` item served as a read renders it
 /// item by item, so both are the same read.
 pub(crate) async fn compose_read(
@@ -126,9 +126,8 @@ pub(crate) async fn compose_read(
     options: ReadOptions,
 ) -> Composed {
     // Produce every segment first. A fence suspension aborts the whole batch
-    // before any dedup is recorded, so the permission flow's re-dispatch re-runs
-    // the batch without the earlier targets being mistaken for duplicate calls.
-    // A decline aborts it the same way, for the same reason.
+    // before affordance bookkeeping, so a permission re-dispatch still gets
+    // the full reference blocks. A decline aborts it the same way.
     let mut segments: Vec<ReadSegment> = Vec::with_capacity(paths.len());
     for path in paths {
         match produce_segment(orch, request, read_cursors, path, options.fence_ask).await {
@@ -151,43 +150,18 @@ pub(crate) async fn compose_read(
         }
     }
 
-    // Both passes below are per-turn bookkeeping for the model this result is
-    // composed for. A read from code under the same run (`@cairn/sdk` in a
-    // procedure or service, a `run` item's inline code, the CLI) gets every body
-    // and full affordance block, and records nothing that would stub or collapse
-    // the model's own later read.
+    // Only model-facing reads collapse affordances. Code under the same run
+    // gets full blocks without affecting the model's later read.
     let model_run = request
         .run_id
         .as_deref()
         .filter(|_| request.is_model_facing());
 
-    // Per-target flail dedup: re-applied here because `read_batch` is kept out of
-    // the outer `is_read_family` so the batch granularity does not collapse the
-    // per-target `[duplicate call]` stub.
-    if let Some(run_id) = model_run {
-        // Deictic targets are classified on the resource they name, so the home
-        // is resolved once for the batch, and only when some target needs it. A
-        // failed lookup leaves deictic targets unresolved; their producer failed
-        // the same lookup, so each is already an error segment.
-        let home_uri = if segments
-            .iter()
-            .any(|segment| crate::resources::mutations::is_home_relative_target(&segment.meta.uri))
-        {
-            crate::mcp::handlers::run_context::lookup_home_uri_routed(&orch.db, request)
-                .await
-                .ok()
-        } else {
-            None
-        };
-        apply_flail_dedup(orch, run_id, home_uri.as_deref(), &mut segments);
-    }
-
     // Session-scoped affordance collapse (CAIRN-2592): the full affordance block
     // for a resource kind renders once per session. A later read whose block was
     // already shown collapses to a one-line `cairn://help?kind=<slug>` pointer,
     // keeping the full reference one cheap read away without re-paying the whole
-    // block. Runs on the post-flail segment list (error stubs carry no
-    // affordance, so the two passes never fight). Keyed by block-content hash so
+    // block. Keyed by block-content hash so
     // schema-distinct artifact blocks never collapse into one another.
     if let Some(run_id) = model_run {
         // Distinct affordance blocks still present. Deciding per distinct hash
@@ -226,9 +200,7 @@ pub(crate) async fn compose_read(
     // Promote every image a producer emitted into the owning project's content
     // store and record its durable URI on the block, so the composed text carries
     // a reference the transcript keeps and the frontend can resolve. Runs after
-    // both dedup passes: a deduped or affordance-collapsed segment has already
-    // been replaced by a stub carrying no images, so nothing is stored for a read
-    // whose result the agent will not see.
+    // affordance collapse, which leaves every segment's body and images intact.
     crate::mcp::handlers::durable_images::promote_read_images(orch, request, &mut segments).await;
 
     let meter = request
@@ -452,56 +424,6 @@ fn is_cairn_resource_target(target: &str) -> bool {
     target.starts_with("cairn://") || crate::resources::mutations::is_home_relative_target(target)
 }
 
-/// Per-target flail dedup over a produced batch (CAIRN-1271).
-///
-/// Each segment is keyed and classified by its CANONICAL target: a deictic
-/// `cairn:~`/`cairn:@` target is joined onto `home_uri` first, because the URI
-/// parser cannot read the deictic form and every exemption below is a parse.
-/// The stub still names the target as the agent typed it.
-fn apply_flail_dedup(
-    orch: &Orchestrator,
-    run_id: &str,
-    home_uri: Option<&str>,
-    segments: &mut [ReadSegment],
-) {
-    for segment in segments {
-        let target = home_uri
-            .and_then(|home| {
-                crate::resources::resolve_home_relative_against(home, &segment.meta.uri)
-            })
-            .unwrap_or_else(|| segment.meta.uri.clone());
-        if is_flail_dedup_exempt(&target) {
-            continue;
-        }
-        let fingerprint = format!("read_batch_target\u{1}{target}");
-        if let crate::agent_process::process::DedupOutcome::Duplicate {
-            count,
-            distinct_dupes,
-        } = orch.process_state.check_and_record_content(
-            run_id,
-            &fingerprint,
-            segment_content_hash(segment),
-        ) {
-            let stub =
-                crate::dispatch::build_dup_stub("read", &segment.meta.uri, count, distinct_dupes);
-            let uri = segment.meta.uri.clone();
-            *segment = duplicate_segment(uri, stub);
-        }
-    }
-}
-
-/// Targets whose repeated read is intentional rather than flailing.
-///
-/// Browser reads are snapshots of an interactive surface, so a repeat is a
-/// visual re-check of a page that may have changed. An explicitly paged read is
-/// navigation. A `?wait` long-poll repeats until it resolves, and its pending
-/// results are identical by design. `target` must be canonical.
-fn is_flail_dedup_exempt(target: &str) -> bool {
-    is_browser_resource_target(target)
-        || crate::dispatch::is_explicitly_paged_target(target)
-        || is_wait_poll_target(target)
-}
-
 /// The resource a canonical target names, normalized the way the dispatchers
 /// normalize it, so a thread home's descendants classify as the node-family
 /// resources they stand for.
@@ -509,41 +431,6 @@ fn classify_resource(target: &str) -> Option<(CairnResource, Vec<QueryParam>)> {
     let split = split_target_query(target).ok()?;
     let resource = cairn_uri::delegate_thread_descendant(parse_uri(&split.identity)?).ok()?;
     Some((resource, split.params))
-}
-
-fn is_browser_resource_target(target: &str) -> bool {
-    matches!(
-        classify_resource(target),
-        Some((
-            CairnResource::NodeBrowser { .. }
-                | CairnResource::TaskBrowser { .. }
-                | CairnResource::ProjectBrowser { .. },
-            _
-        ))
-    )
-}
-
-/// A `?wait` long-poll on a call/task-artifact URI (the harness `agent()`
-/// await).
-fn is_wait_poll_target(target: &str) -> bool {
-    matches!(
-        classify_resource(target),
-        Some((CairnResource::TaskArtifact { .. }, params)) if params.iter().any(|p| p.key == "wait")
-    )
-}
-
-/// Everything a segment returns to the agent, hashed: the body and every image
-/// block. A read whose content lives partly outside the body (a screenshot, an
-/// image file) must not be judged unchanged on its text alone.
-fn segment_content_hash(segment: &ReadSegment) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    segment.body.hash(&mut hasher);
-    for image in &segment.images {
-        image.mime_type.hash(&mut hasher);
-        image.data.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 /// Grep-family params peeled off a materialized body (web URL, terminal buffer)
@@ -1253,46 +1140,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn explicit_windows_bypass_dedup_while_unwindowed_repeats_are_duplicates() {
-        let orch = seeded_orch().await;
-        orch.process_state.processes.lock().unwrap().register(
-            "run-paging-dedup".to_string(),
-            crate::agent_process::process::RunHandle::test_handle(Some("session"), Some("job")),
-        );
-        orch.process_state
-            .set_current_turn_id("run-paging-dedup", Some("turn"));
-        let worktree = tempfile::tempdir().unwrap();
-        std::fs::write(worktree.path().join("big.rs"), "a\nb\nc\nd\ne\nf").unwrap();
-        let cursors = Mutex::new(HashMap::new());
-
-        let request = |path: &str| McpCallbackRequest {
-            answer_bound_ms: None,
-            thread_id: None,
-            cwd: worktree.path().display().to_string(),
-            run_id: Some("run-paging-dedup".to_string()),
-            tool: "read_batch".to_string(),
-            payload: model_facing(serde_json::json!({"paths":[path], "include_bodies":true})),
-            tool_use_id: None,
-            origin: None,
-        };
-
-        for _ in 0..2 {
-            let raw =
-                handle_read_batch(&orch, &request("file:big.rs?offset=2&limit=3"), &cursors).await;
-            let envelope: ReadBatchEnvelope = serde_json::from_str(&raw).unwrap();
-            assert_eq!(envelope.segments[0].kind, SegmentKind::File);
-            assert!(envelope.bodies.unwrap()[0].contains("continue: file:big.rs?offset=5"));
-        }
-
-        let first = handle_read_batch(&orch, &request("file:big.rs"), &cursors).await;
-        let first: ReadBatchEnvelope = serde_json::from_str(&first).unwrap();
-        assert_eq!(first.segments[0].kind, SegmentKind::File);
-        let second = handle_read_batch(&orch, &request("file:big.rs"), &cursors).await;
-        let second: ReadBatchEnvelope = serde_json::from_str(&second).unwrap();
-        assert_eq!(second.segments[0].kind, SegmentKind::Duplicate);
-    }
-
     async fn seeded_orch() -> Orchestrator {
         use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
@@ -1639,43 +1486,6 @@ mod tests {
         );
     }
 
-    /// The forms every doc teaches are home-relative, and the URI parser cannot
-    /// read them. The exemptions hold only for the canonical form the dedup pass
-    /// resolves them to, from every kind of home.
-    #[test]
-    fn home_relative_targets_are_exempt_on_their_canonical_form() {
-        let homes = [
-            "cairn://p/X/1/1/builder",
-            "cairn://p/X/1/1/builder/task/explore",
-            "cairn://p/X/devops",
-            "cairn://p/X/devops/task/scout",
-        ];
-        let exempt = |home: &str, target: &str| {
-            let canonical = crate::resources::resolve_home_relative_against(home, target)
-                .unwrap_or_else(|| panic!("{target} resolves against {home}"));
-            is_flail_dedup_exempt(&canonical)
-        };
-        for home in homes {
-            for target in [
-                "cairn:~/browser",
-                "cairn:~/browser?screenshot",
-                "cairn:~/browser?format=text",
-                "cairn:~/browser/preview?screenshot",
-            ] {
-                assert!(exempt(home, target), "{target} from {home}");
-            }
-            assert!(!exempt(home, "cairn:~/todos"), "todos from {home}");
-        }
-        assert!(exempt("cairn://p/X/1/1/builder", "cairn:@/browser/main"));
-
-        // A `?wait` long-poll on a task artifact, reached home-relatively.
-        let node = "cairn://p/X/1/1/builder";
-        assert!(exempt(node, "cairn:~/task/explore/result?wait"));
-        assert!(exempt(node, "cairn:~/task/explore/artifact?wait=30"));
-        assert!(!exempt(node, "cairn:~/task/explore/result"));
-        assert!(!exempt(node, "cairn:~/todos?wait"));
-    }
-
     async fn read_batch_envelope(
         orch: &Orchestrator,
         paths: serde_json::Value,
@@ -1775,137 +1585,6 @@ mod tests {
         let cursors = Mutex::new(HashMap::new());
         let result = handle_read_batch(orch, &request, &cursors).await;
         serde_json::from_str(&result).unwrap()
-    }
-
-    fn register_turn(orch: &Orchestrator, run_id: &str, turn_id: &str) {
-        use crate::agent_process::process::RunHandle;
-
-        let mut processes = orch.process_state.processes.lock().unwrap();
-        processes.register(
-            run_id.to_string(),
-            RunHandle::test_handle(Some("sess"), None),
-        );
-        drop(processes);
-        assert!(orch.process_state.begin_turn(run_id, turn_id));
-    }
-
-    /// A procedure's `@cairn/sdk` read shares the invoking turn's run but not
-    /// its context. Whatever the model already read, the program gets the body;
-    /// whatever the program reads, the model's own reads are judged on the
-    /// model's reads alone.
-    #[tokio::test]
-    async fn a_code_callers_read_neither_receives_nor_records_the_duplicate_stub() {
-        let orch = seeded_orch().await;
-        seed_project(&orch).await;
-        exec(
-            &orch,
-            "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-             VALUES ('issue-code-1', 'proj-rb', 1, 'Leaderboard', 'active', 1, 1),
-                    ('issue-code-2', 'proj-rb', 2, 'Standings', 'active', 1, 1)",
-        )
-        .await;
-        register_turn(&orch, "run-code", "turn-code");
-        let run = Some("run-code");
-        let one = || serde_json::json!(["cairn://p/RB/1"]);
-        let two = || serde_json::json!(["cairn://p/RB/2"]);
-
-        let model_first = read_batch_envelope_for_run(&orch, one(), run).await;
-        assert!(
-            model_first.text.contains("Leaderboard"),
-            "{}",
-            model_first.text
-        );
-
-        let program = read_batch_envelope_for_origin(&orch, one(), run, None).await;
-        assert_ne!(program.segments[0].kind, SegmentKind::Duplicate);
-        assert!(program.text.contains("Leaderboard"), "{}", program.text);
-        // The program's own unchanged repeat in the same turn is data too.
-        let program_repeat = read_batch_envelope_for_origin(&orch, one(), run, None).await;
-        assert_ne!(program_repeat.segments[0].kind, SegmentKind::Duplicate);
-        assert!(
-            program_repeat.text.contains("Leaderboard"),
-            "{}",
-            program_repeat.text
-        );
-
-        let model_repeat = read_batch_envelope_for_run(&orch, one(), run).await;
-        assert_eq!(model_repeat.segments[0].kind, SegmentKind::Duplicate);
-
-        // The program reads first this time; the model's first read is fresh.
-        read_batch_envelope_for_origin(&orch, two(), run, None).await;
-        let model_after = read_batch_envelope_for_run(&orch, two(), run).await;
-        assert_ne!(
-            model_after.segments[0].kind,
-            SegmentKind::Duplicate,
-            "{}",
-            model_after.text
-        );
-        assert!(
-            model_after.text.contains("Standings"),
-            "{}",
-            model_after.text
-        );
-    }
-
-    /// The specimen: a headless screenshot is its url/title header alone, so
-    /// two captures hash equal however much the page changed between them. The
-    /// home-relative form must reach the browser exemption anyway.
-    #[tokio::test]
-    async fn read_batch_does_not_dedupe_repeated_home_relative_browser_reads() {
-        let orch = seeded_orch().await;
-        seed_home_run(&orch).await;
-        register_turn(&orch, "run-rb", "turn-rb");
-
-        for target in ["cairn:~/browser?screenshot", "cairn:~/browser"] {
-            for attempt in 0..2 {
-                let envelope =
-                    read_batch_envelope_for_run(&orch, serde_json::json!([target]), Some("run-rb"))
-                        .await;
-                assert_ne!(
-                    envelope.segments[0].kind,
-                    SegmentKind::Duplicate,
-                    "{target} read {attempt}: {}",
-                    envelope.text
-                );
-            }
-        }
-    }
-
-    /// Whether a segment changed is a question about everything it returns. An
-    /// image-bearing read with an unchanged body and new pixels is fresh; the
-    /// same pixels again are a real duplicate.
-    #[tokio::test]
-    async fn flail_dedup_hashes_image_blocks_alongside_the_body() {
-        let orch = seeded_orch().await;
-        register_turn(&orch, "run-img", "turn-img");
-        let target = "cairn://p/RB/images/fixture";
-        let segment = |data: &str| {
-            let mut segment = ReadSegment::text(
-                "same header",
-                SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Line),
-            );
-            segment
-                .images
-                .push(cairn_common::read::ImageBlock::inline("image/png", data));
-            segment
-        };
-        let dedup = |data: &str| {
-            let mut segments = vec![segment(data)];
-            apply_flail_dedup(&orch, "run-img", None, &mut segments);
-            segments.remove(0)
-        };
-
-        let first = dedup("pixels-before");
-        assert_eq!(first.meta.kind, SegmentKind::Resource);
-        assert_eq!(first.images.len(), 1);
-
-        let changed = dedup("pixels-after");
-        assert_eq!(changed.meta.kind, SegmentKind::Resource, "{}", changed.body);
-        assert_eq!(changed.images[0].data, "pixels-after");
-
-        let repeated = dedup("pixels-after");
-        assert_eq!(repeated.meta.kind, SegmentKind::Duplicate);
-        assert!(repeated.images.is_empty());
     }
 
     #[tokio::test]
