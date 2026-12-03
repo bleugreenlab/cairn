@@ -148,6 +148,8 @@ const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and
 
 /// Every trigger in either lineage, private and team alike.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
+    trigger("branch_conflict_episode_consumed", "attention_pushes",
+        "updates the consumed or reverted conflict episode by its unique message_key index"),
     trigger("check_requests_number", "check_requests", ADDRESS_NUMBER),
     trigger("check_result_observations_number", "check_result_observations", ADDRESS_NUMBER),
     trigger("messages_number", "messages", ADDRESS_NUMBER),

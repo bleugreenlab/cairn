@@ -292,6 +292,7 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
                 })
         },
         is_draft: false,
+        conflict_wake: None,
         review_decision: row.opt_text(8)?.and_then(|s| s.parse().ok()),
         mergeable: row
             .opt_text(9)?
@@ -354,13 +355,26 @@ pub async fn get_by_action_run_id(
 
 async fn pr_cache_for_job(db: &LocalDb, job_id: &str) -> Result<Option<PrCache>, String> {
     let job_id = job_id.to_string();
-    db.query_opt(
-        format!("SELECT {PR_COLUMNS} FROM merge_requests WHERE job_id = ?1 LIMIT 1"),
-        params![job_id.as_str()],
-        pr_cache_from_row,
-    )
-    .await
-    .map_err(|e| format!("Failed to load PR details: {e}"))
+    let row = db
+        .query_opt(
+            format!(
+                "SELECT {PR_COLUMNS}, project_id FROM merge_requests WHERE job_id = ?1 LIMIT 1"
+            ),
+            params![job_id.as_str()],
+            |row| Ok((pr_cache_from_row(row)?, row.text(19)?)),
+        )
+        .await
+        .map_err(|e| format!("Failed to load PR details: {e}"))?;
+    let Some((mut cache, project_id)) = row else {
+        return Ok(None);
+    };
+    if matches!(cache.state, PrState::Open | PrState::Unpublished) {
+        if let Some(branch) = cache.source_branch.as_deref() {
+            cache.conflict_wake =
+                crate::orchestrator::conflict_wake::status(db, &project_id, branch).await?;
+        }
+    }
+    Ok(Some(cache))
 }
 
 async fn parent_job_id_for_action_run(

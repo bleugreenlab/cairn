@@ -19,6 +19,7 @@ pub(crate) mod catch_up;
 mod claude_credentials;
 pub mod config_resource;
 pub mod conflict_session;
+pub(crate) mod conflict_wake;
 pub mod custom_providers;
 mod decide;
 mod subscription_periods;

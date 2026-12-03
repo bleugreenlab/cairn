@@ -990,6 +990,14 @@ pub(crate) fn system_direct_once_message_id(idempotency_key: &str) -> String {
     format!("reconcile:{idempotency_key}")
 }
 
+/// The attention receipt key for an idempotent system direct.
+pub(crate) fn system_direct_once_push_key(idempotency_key: &str) -> String {
+    crate::orchestrator::attention_push::direct_push_key(
+        &system_direct_once_message_id(idempotency_key),
+        None,
+    )
+}
+
 pub(crate) async fn insert_system_direct_push_once_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
@@ -1025,7 +1033,7 @@ pub(crate) async fn insert_system_direct_push_once_conn(
         .await?
         .unwrap_or_else(|| recipient_job_id.to_string());
     let push_id = uuid::Uuid::new_v4().to_string();
-    let key = crate::orchestrator::attention_push::direct_push_key(&message_id, None);
+    let key = system_direct_once_push_key(idempotency_key);
     conn.execute(
         "INSERT INTO attention_pushes
            (id, recipient, content_ref, wake, boundary, key, created_at)
@@ -2069,6 +2077,16 @@ mod tests {
     use cairn_db::turso::params;
     use std::sync::Arc;
     use std::sync::Mutex;
+
+    #[test]
+    fn conflict_receipt_trigger_matches_canonical_push_key() {
+        let migration = include_str!("../../../../turso_migrations/0546_conflict_observations.sql");
+        let prefix = system_direct_once_push_key("");
+        let episode_key = system_direct_once_push_key("conflict-episode:example");
+        assert_eq!(episode_key, format!("{prefix}conflict-episode:example"));
+        assert!(migration.contains(&format!("NEW.key LIKE '{prefix}conflict-episode:%'")));
+        assert!(migration.contains(&format!("substr(NEW.key, length('{prefix}') + 1)")));
+    }
 
     async fn migrated_db() -> LocalDb {
         crate::storage::migrated_test_db("delivery-flush.db").await

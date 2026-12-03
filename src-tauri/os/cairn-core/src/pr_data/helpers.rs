@@ -26,6 +26,7 @@ pub(crate) struct ParsedPrDetails {
     pub(crate) additions: Option<i32>,
     pub(crate) deletions: Option<i32>,
     pub(crate) head_sha: String,
+    pub(crate) base_sha: Option<String>,
     /// The commit the merge wrote to the base, for a merged pull request only.
     pub(crate) merge_commit: Option<String>,
     /// When GitHub says the pull request merged (or, unmerged, closed), in
@@ -220,6 +221,7 @@ async fn fetch_pr_via_api_with_backoff(
         additions: Some(pr.additions),
         deletions: Some(pr.deletions),
         head_sha: pr.head.sha,
+        base_sha: pr.base.map(|base| base.sha).filter(|sha| !sha.is_empty()),
         merge_commit: pr.merge_commit_sha.filter(|_| pr.merged),
         resolved_at,
     })
@@ -490,20 +492,30 @@ fn run_git(
 
 /// Compute local mergeability without touching the working tree.
 pub(crate) fn compute_local_mergeable(
-    git: &dyn GitClient,
-    repo_path: &Path,
-    target_branch: &str,
-    source_branch: &str,
+    output: Result<crate::services::GitOutput, String>,
 ) -> MergeableState {
-    match run_git(
-        git,
-        repo_path,
-        &["merge-tree", "--write-tree", target_branch, source_branch],
-    ) {
+    match output {
         Ok(output) if output.success => MergeableState::Mergeable,
-        Ok(_) => MergeableState::Conflicting,
+        Ok(output) if merge_tree_conflict_paths(&output.stdout).is_some() => {
+            MergeableState::Conflicting
+        }
+        Ok(_) => MergeableState::Unknown,
         Err(_) => MergeableState::Unknown,
     }
+}
+
+/// A failed merge-tree is a conflict only when its machine-readable output
+/// contains a result tree and at least one unmerged path. GitClient deliberately
+/// exposes no exit code; fatal errors cannot supply this conflict record.
+pub(crate) fn merge_tree_conflict_paths(stdout: &str) -> Option<Vec<String>> {
+    let (unmerged, _) = stdout.split_once("\0\0")?;
+    let mut fields = unmerged.split('\0');
+    let tree = fields.next()?;
+    if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let paths: Vec<String> = fields.map(str::to_string).collect();
+    (!paths.is_empty() && paths.iter().all(|p| !p.is_empty())).then_some(paths)
 }
 
 /// Capture local changed files for a PR-equivalent using git diff --numstat.
@@ -544,6 +556,32 @@ pub(crate) fn local_pr_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_mergeability_requires_a_complete_conflict_record() {
+        let classify = |stdout: String| {
+            compute_local_mergeable(Ok(crate::services::GitOutput {
+                success: false,
+                stdout,
+                stderr: "fatal or conflict".into(),
+            }))
+        };
+        assert_eq!(
+            classify(format!("{}\0shared.rs\0\0", "a".repeat(40))),
+            MergeableState::Conflicting
+        );
+        for output in ["", "fatal: invalid object", "CONFLICT (content): shared.rs"] {
+            assert_eq!(classify(output.into()), MergeableState::Unknown);
+        }
+        assert_eq!(
+            classify(format!("{}\0shared.rs", "a".repeat(40))),
+            MergeableState::Unknown
+        );
+        assert_eq!(
+            compute_local_mergeable(Err("could not start git".into())),
+            MergeableState::Unknown
+        );
+    }
 
     fn git(path: &std::path::Path, args: &[&str]) {
         let output = crate::env::git()

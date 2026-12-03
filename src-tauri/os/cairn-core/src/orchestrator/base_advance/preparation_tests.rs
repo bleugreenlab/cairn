@@ -908,3 +908,717 @@ pub(super) fn replay_allowance(store: &Path, actual: Duration, compute: bool) ->
         .map(|&(guard, capture)| if compute { capture } else { guard })
         .unwrap_or(actual)
 }
+
+async fn episode_state(h: &Harness) -> String {
+    h.db.query_opt_text(
+        "SELECT delivery FROM branch_conflict_episodes WHERE closed_at IS NULL",
+        (),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+async fn episode_count(h: &Harness) -> i64 {
+    h.db.query_opt_i64("SELECT COUNT(*) FROM branch_conflict_episodes", ())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+macro_rules! conflict_episode_preparation {
+    ($name:ident, $purpose:expr, $explicit:expr) => {
+        #[tokio::test(flavor = "multi_thread")]
+        #[serial_test::serial(jj)]
+        async fn $name() {
+            let Some(bin) = crate::jj::tests::jj_bin() else {
+                return;
+            };
+            let h = harness(&bin, stringify!($name)).await;
+            h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nowner\n");
+            h.advance_main("shared.txt", "original\nbase\n");
+            let source = h.tip(BRANCH);
+            let request = || {
+                let mut request =
+                    PreparationRequest::new("proj-1", BRANCH, Some(JOB.into()), $purpose);
+                request.explicit_replay = $explicit;
+                request
+            };
+            let first = prepare_branch(&h.orch, request())
+                .await
+                .expect_err("the first preparation must record the conflict");
+            assert!(
+                matches!(first, PreparationRefusal::Conflict(_)),
+                "{first:?}"
+            );
+            let session = load_active_session(&h.db, BRANCH).await.unwrap();
+            let repeated = prepare_branch(&h.orch, request()).await;
+            if $purpose == PreparationPurpose::OwnerCommit && !$explicit {
+                let prepared =
+                    repeated.expect("an ordinary owner commit keeps its resolution session");
+                let bound = prepared
+                    .session
+                    .as_ref()
+                    .expect("the repeated commit must stay session-bound");
+                let session = session.expect("the first conflict opened the owner's session");
+                assert_eq!(bound.intent_id, session.intent_id);
+                assert_eq!(bound.fingerprint, session.fingerprint());
+                assert_eq!(bound.ours, source);
+                assert!(!prepared.advanced);
+                assert_eq!(prepared.head_before, source);
+                assert_eq!(prepared.head_after, source);
+            } else {
+                assert!(
+                    matches!(repeated, Err(PreparationRefusal::Conflict(_))),
+                    "{repeated:?}"
+                );
+            }
+            let messages = to(&directs(&h).await, RUN);
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert_eq!(messages[0].0, "steer");
+            assert!(messages[0].1.contains("shared.txt"));
+            assert_eq!(episode_count(&h).await, 1);
+            assert_eq!(h.tip(BRANCH), source);
+            assert_ne!(episode_state(&h).await, "delivered");
+            if !$purpose.actionable() {
+                assert!(load_active_session(&h.db, BRANCH).await.unwrap().is_none());
+                assert_eq!(
+                    std::fs::read_to_string(h.branch_ws.join("shared.txt")).unwrap(),
+                    "original\nowner\n"
+                );
+            } else {
+                assert!(load_active_session(&h.db, BRANCH).await.unwrap().is_some());
+            }
+        }
+    };
+}
+conflict_episode_preparation!(
+    conflict_episode_owner_commit,
+    PreparationPurpose::OwnerCommit,
+    false
+);
+conflict_episode_preparation!(
+    conflict_episode_owner_merge,
+    PreparationPurpose::OwnerMerge,
+    false
+);
+conflict_episode_preparation!(
+    conflict_episode_explicit_replay,
+    PreparationPurpose::OwnerCommit,
+    true
+);
+conflict_episode_preparation!(conflict_episode_check, PreparationPurpose::Check, false);
+conflict_episode_preparation!(conflict_episode_run, PreparationPurpose::Run, false);
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_failed_enqueue_retries_on_cached_session_return() {
+    let h = harness_or_skip!("episode_retry_cached");
+    h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nowner\n");
+    h.advance_main("shared.txt", "original\nbase\n");
+    h.db.execute_script(
+        "CREATE TRIGGER fail_episode_enqueue BEFORE INSERT ON messages
+         WHEN NEW.id LIKE 'reconcile:conflict-episode:%'
+         BEGIN SELECT RAISE(ABORT, 'injected enqueue failure'); END;",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.prepare(PreparationPurpose::OwnerCommit).await,
+        Err(PreparationRefusal::Conflict(_))
+    ));
+    assert_eq!(episode_state(&h).await, "pending");
+    assert!(load_active_session(&h.db, BRANCH).await.unwrap().is_some());
+    assert!(to(&directs(&h).await, RUN).is_empty());
+    h.db.execute_script("DROP TRIGGER fail_episode_enqueue;")
+        .await
+        .unwrap();
+    let prepared = h
+        .prepare(PreparationPurpose::OwnerCommit)
+        .await
+        .expect("the owner keeps its bound resolution session");
+    assert!(prepared.session.is_some());
+    assert_eq!(episode_state(&h).await, "queued");
+    assert_eq!(to(&directs(&h).await, RUN).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_lifecycle");
+    let paths = vec!["shared.txt".to_string()];
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source-1",
+            base_head: "base-1",
+            paths: &paths,
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source-2",
+            base_head: "base-2",
+            paths: &paths,
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(episode_count(&h).await, 1);
+    assert_eq!(to(&directs(&h).await, RUN).len(), 1);
+    assert_eq!(episode_state(&h).await, "queued");
+    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+        &h.db,
+        JOB,
+        crate::orchestrator::attention_push::Boundary::Event,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pushes.len(), 1);
+    crate::messages::transcript::insert_attention_push_events(
+        &h.orch,
+        RUN,
+        None,
+        &pushes,
+        "the conflict wake",
+    )
+    .await;
+    let event = h.db.query_opt_text(
+        "SELECT delivered_event_id FROM attention_pushes WHERE key LIKE 'direct:reconcile:conflict-episode:%'", (),
+    ).await.unwrap().unwrap();
+    assert_eq!(
+        h.db.query_opt_i64("SELECT COUNT(*) FROM events WHERE id=?1", (event.clone(),))
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(
+        crate::orchestrator::attention_push::pending_deliverable_live(
+            &h.db,
+            JOB,
+            crate::orchestrator::attention_push::Boundary::Event,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    crate::orchestrator::attention_push::revert_delivery(&h.db, &event)
+        .await
+        .unwrap();
+    assert_eq!(
+        episode_state(&h).await,
+        "queued",
+        "failed launch returns the episode too"
+    );
+    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+        &h.db,
+        JOB,
+        crate::orchestrator::attention_push::Boundary::Event,
+    )
+    .await
+    .unwrap();
+    crate::messages::transcript::insert_attention_push_events(
+        &h.orch,
+        RUN,
+        None,
+        &pushes,
+        "retried conflict wake",
+    )
+    .await;
+    assert_eq!(
+        episode_state(&h).await,
+        "delivered",
+        "durable consumption, not enqueue, proves delivery"
+    );
+    wake::clean(
+        &h.orch,
+        &h.db,
+        "proj-1",
+        BRANCH,
+        "resolved-source",
+        "base-2",
+    )
+    .await
+    .unwrap();
+    assert!(wake::status(&h.db, "proj-1", BRANCH)
+        .await
+        .unwrap()
+        .is_none());
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source-1",
+            base_head: "base-1",
+            paths: &paths,
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        episode_count(&h).await,
+        2,
+        "identical coordinates can recur"
+    );
+    assert_eq!(to(&directs(&h).await, RUN).len(), 2);
+    let old = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
+    wake::resolved(&h.db, "proj-1", BRANCH).await.unwrap();
+    wake::observe_ordered(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "stale",
+            base_head: "stale",
+            paths: &paths,
+            detail: None,
+        },
+        old,
+    )
+    .await
+    .unwrap();
+    assert!(
+        wake::status(&h.db, "proj-1", BRANCH)
+            .await
+            .unwrap()
+            .is_none(),
+        "terminal PR proof supersedes an in-flight observation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_order_rejects_stale_clean_and_stale_conflict() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_order");
+    let paths = vec!["shared.txt".to_string()];
+    let old = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
+    let current = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
+    wake::observe_ordered(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "current-source",
+            base_head: "current-base",
+            paths: &paths,
+            detail: None,
+        },
+        current,
+    )
+    .await
+    .unwrap();
+    wake::clean_ordered(
+        &h.orch,
+        &h.db,
+        "proj-1",
+        BRANCH,
+        "old-source",
+        "old-base",
+        old,
+    )
+    .await
+    .unwrap();
+    assert!(wake::status(&h.db, "proj-1", BRANCH)
+        .await
+        .unwrap()
+        .is_some());
+    let old_conflict = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
+    let clean = wake::begin(&h.db, "proj-1", BRANCH).await.unwrap();
+    wake::clean_ordered(
+        &h.orch,
+        &h.db,
+        "proj-1",
+        BRANCH,
+        "clean-source",
+        "clean-base",
+        clean,
+    )
+    .await
+    .unwrap();
+    wake::observe_ordered(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "old-source",
+            base_head: "old-base",
+            paths: &paths,
+            detail: None,
+        },
+        old_conflict,
+    )
+    .await
+    .unwrap();
+    assert!(wake::status(&h.db, "proj-1", BRANCH)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(episode_count(&h).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_finished_producer_and_closed_session_refusal() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_finished_producer");
+    h.db.execute_script(format!(
+        "INSERT INTO sessions(id,job_id,status,created_at,updated_at)
+         VALUES ('owner-session','{JOB}','open',1,1);
+         UPDATE jobs SET status='complete', current_session_id='owner-session' WHERE id='{JOB}';
+         INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+         VALUES ('pr-owner','{JOB}','proj-1','issue-1','PR','{BRANCH}','main','open',1,1);"
+    )).await.unwrap();
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: Some("The provider reports a conflict; paths could not be computed."),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.db.query_opt_text("SELECT owner_job_id FROM branch_conflict_episodes", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(JOB)
+    );
+    let all = to(&directs(&h).await, RUN);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].1.contains("provider reports"));
+    assert!(all[0].1.contains("paths could not be computed"));
+    assert_eq!(
+        h.db.query_opt_text("SELECT current_session_id FROM jobs WHERE id=?1", (JOB,))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner-session")
+    );
+    assert_ne!(episode_state(&h).await, "delivered");
+    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+        &h.db,
+        JOB,
+        crate::orchestrator::attention_push::Boundary::Event,
+    )
+    .await
+    .unwrap();
+    crate::messages::transcript::insert_attention_push_events(
+        &h.orch,
+        RUN,
+        Some("owner-session"),
+        &pushes,
+        &all[0].1,
+    )
+    .await;
+    assert_eq!(episode_state(&h).await, "delivered");
+    assert_eq!(
+        h.db.query_opt_i64(
+            "SELECT COUNT(*) FROM events WHERE session_id='owner-session'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(1)
+    );
+    wake::resolved(&h.db, "proj-1", BRANCH).await.unwrap();
+    h.db.execute("UPDATE sessions SET status='closed',terminal_reason='operator closed' WHERE id='owner-session'", ()).await.unwrap();
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    let status = wake::status(&h.db, "proj-1", BRANCH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        status.contains("cannot be resumed") && status.contains("session is closed"),
+        "{status}"
+    );
+    assert_eq!(
+        to(&directs(&h).await, RUN).len(),
+        1,
+        "a closed session never creates a replacement agent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
+    let h = harness_or_skip!("episode_stand_in");
+    add_tasks(&h).await;
+    h.db.execute("UPDATE jobs SET status='complete' WHERE id=?1", (JOB,))
+        .await
+        .unwrap();
+    crate::orchestrator::conflict_wake::observe(
+        &h.orch,
+        &h.db,
+        crate::orchestrator::conflict_wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &["shared.txt".to_string()],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    let owner =
+        h.db.query_opt_text("SELECT owner_job_id FROM branch_conflict_episodes", ())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_ne!(
+        owner, JOB,
+        "an ended owner without a PR retains the existing stand-in rule"
+    );
+    assert!([TASK, "job-prep-idle"].contains(&owner.as_str()), "{owner}");
+    assert_eq!(episode_state(&h).await, "queued");
+    assert_eq!(directs(&h).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
+    use crate::orchestrator::conflict_wake as wake;
+    use crate::services::testing::{CapturingEmitter, TestServicesBuilder};
+    let h = harness_or_skip!("episode_status_invalidation");
+    let emitter = Arc::new(CapturingEmitter::new());
+    let orch = Orchestrator::builder(
+        h.orch.db.clone(),
+        Arc::new(
+            TestServicesBuilder::new()
+                .with_emitter(emitter.clone())
+                .build(),
+        ),
+        h.orch.config_dir.clone(),
+    )
+    .jj_binary_path(&h.orch.jj_binary_path)
+    .build();
+    let notices = || {
+        emitter
+            .events_named("db-change")
+            .into_iter()
+            .filter(|event| event["table"] == "branch_conflict_episodes")
+            .collect::<Vec<_>>()
+    };
+    wake::observe(
+        &orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(notices().len(), 1);
+    wake::observe(
+        &orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "new-source",
+            base_head: "new-base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notices().len(),
+        1,
+        "an unchanged queued episode cannot create a refresh loop"
+    );
+    let pushes = crate::orchestrator::attention_push::pending_deliverable_live(
+        &h.db,
+        JOB,
+        crate::orchestrator::attention_push::Boundary::Event,
+    )
+    .await
+    .unwrap();
+    crate::messages::transcript::insert_attention_push_events(
+        &orch, RUN, None, &pushes, "conflict",
+    )
+    .await;
+    assert_eq!(notices().len(), 2, "consumption updates a mounted PR");
+    wake::observe(
+        &orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "new-source",
+            base_head: "new-base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(notices().len(), 2);
+    wake::clean(&orch, &h.db, "proj-1", BRANCH, "resolved", "base")
+        .await
+        .unwrap();
+    assert_eq!(notices().len(), 3);
+    assert!(notices()
+        .iter()
+        .all(|event| event["projectId"] == "proj-1" && event["branch"] == BRANCH));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue() {
+    use crate::orchestrator::attention_push::{pending_deliverable_live, Boundary};
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_retire_queued");
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (id, key) =
+        h.db.query_one(
+            "SELECT id,message_key FROM branch_conflict_episodes",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_deliverable_live(&h.db, JOB, Boundary::Event)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    wake::clean(&h.orch, &h.db, "proj-1", BRANCH, "resolved", "base")
+        .await
+        .unwrap();
+    assert!(pending_deliverable_live(&h.db, JOB, Boundary::Event)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        wake::enqueue_episode(&h.db, &id, JOB, "stale conflict", &key)
+            .await
+            .unwrap(),
+        None,
+        "a close that wins the transaction prevents a late enqueue"
+    );
+    assert_eq!(h.db.query_opt_i64(
+        "SELECT COUNT(*) FROM attention_pushes WHERE key=?1 AND retired_at IS NOT NULL AND delivered_event_id IS NULL",
+        (format!("direct:reconcile:{key}"),),
+    ).await.unwrap(), Some(1), "retirement never fabricates consumption");
+    wake::observe(
+        &h.orch,
+        &h.db,
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: None,
+        },
+    )
+    .await
+    .unwrap();
+    let pending = pending_deliverable_live(&h.db, JOB, Boundary::Event)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1, "recurrence carries only the new episode");
+    assert_ne!(pending[0].key, format!("direct:reconcile:{key}"));
+    wake::resolved(&h.db, "proj-1", BRANCH).await.unwrap();
+    assert!(
+        pending_deliverable_live(&h.db, JOB, Boundary::Event)
+            .await
+            .unwrap()
+            .is_empty(),
+        "terminal PR closure retires queued notices too"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn conflict_episode_cached_child_session_does_not_wake_through_parent_hold() {
+    let h = harness_or_skip!("episode_cached_parent_hold");
+    h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nowner\n");
+    h.advance_main("shared.txt", "original\nbase\n");
+    h.db.execute_script(
+        "CREATE TRIGGER fail_episode_enqueue BEFORE INSERT ON messages
+         WHEN NEW.id LIKE 'reconcile:conflict-episode:%'
+         BEGIN SELECT RAISE(ABORT, 'injected enqueue failure'); END;",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        h.prepare(PreparationPurpose::OwnerCommit).await,
+        Err(PreparationRefusal::Conflict(_))
+    ));
+    assert_eq!(episode_state(&h).await, "pending");
+    h.db.execute_script(format!(
+        "DROP TRIGGER fail_episode_enqueue;
+         INSERT INTO jj_reconcile_items(intent_id,bookmark,status,updated_at,resolution_state,diagnostic_version)
+         SELECT intent_id,'main','completed',2,'open',1 FROM jj_reconcile_items WHERE bookmark='{BRANCH}' LIMIT 1;"
+    )).await.unwrap();
+    assert!(matches!(
+        h.prepare(PreparationPurpose::OwnerMerge).await,
+        Err(PreparationRefusal::HeldByParentConflict(_))
+    ));
+    assert!(
+        to(&directs(&h).await, RUN).is_empty(),
+        "a cached child conflict cannot retry its wake while the parent holds it"
+    );
+    assert_eq!(episode_state(&h).await, "pending");
+}

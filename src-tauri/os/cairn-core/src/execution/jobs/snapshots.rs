@@ -659,6 +659,19 @@ fn store_transcript_event_with_turn(
         ),
     );
 
+    if !push_ids.is_empty() {
+        if let Err(error) = crate::storage::run_db_blocking({
+            let db = orch.db.local.clone();
+            let ids = push_ids.to_vec();
+            let event_id = event_id.clone();
+            move || async move {
+                crate::orchestrator::conflict_wake::consumed(orch, &db, &ids, &event_id).await;
+                Ok::<_, String>(())
+            }
+        }) {
+            log::warn!("notify consumed conflict wake after event {event_id}: {error}");
+        }
+    }
     Ok(event_id)
 }
 

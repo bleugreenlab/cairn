@@ -20,6 +20,9 @@ pub struct PrCache {
     pub is_draft: bool,
     pub review_decision: Option<ReviewDecision>,
     pub mergeable: MergeableState,
+    /// Delivery state of the branch owner's current conflict episode.
+    #[serde(default)]
+    pub conflict_wake: Option<String>,
     pub additions: Option<i32>,
     pub deletions: Option<i32>,
     pub checks_status: Option<ChecksStatus>,

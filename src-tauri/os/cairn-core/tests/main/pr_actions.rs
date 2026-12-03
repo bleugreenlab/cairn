@@ -640,7 +640,7 @@ fn token_response() -> HttpResponse {
 }
 
 fn pr_response(state: &str, merged: bool) -> HttpResponse {
-    pr_response_with_head(state, merged, "abc123")
+    pr_response_with_heads(state, merged, "abc123", None)
 }
 
 /// A PR response whose head SHA is chosen by the caller.
@@ -649,7 +649,12 @@ fn pr_response(state: &str, merged: bool) -> HttpResponse {
 /// GitHub's head against the branch's current commit, so a test that means to
 /// exercise something OTHER than head divergence has to hand GitHub the commit
 /// the branch actually holds.
-fn pr_response_with_head(state: &str, merged: bool, head_sha: &str) -> HttpResponse {
+fn pr_response_with_heads(
+    state: &str,
+    merged: bool,
+    head_sha: &str,
+    base_sha: Option<&str>,
+) -> HttpResponse {
     HttpResponse::new(
         200,
         serde_json::to_vec(&serde_json::json!({
@@ -662,7 +667,8 @@ fn pr_response_with_head(state: &str, merged: bool, head_sha: &str) -> HttpRespo
             "additions": 12,
             "deletions": 3,
             "merged": merged,
-            "head": { "sha": head_sha }
+            "head": { "sha": head_sha },
+            "base": base_sha.map(|sha| serde_json::json!({ "sha": sha }))
         }))
         .unwrap(),
     )
@@ -770,23 +776,33 @@ async fn refresh_pr_for_job_updates_cache() {
 
 #[tokio::test]
 async fn refresh_pr_for_job_populates_github_state_fields() {
-    // Refreshing after opening a PR must populate the display-only GitHub state
-    // fields (github_mergeable / github_review / checks_status) for the live PR
-    // section.
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
+    // A provider verdict describes the exact source and base under review.
     let (_temp, db) = common::migrated_db().await;
-    let repo = temp_git_repo();
+    let repo = temp_jj_project();
+    add_github_origin(repo.path());
     insert_github_app(&db).await;
     let project = create_project(&db, "rfs", repo.path().to_str().unwrap()).await;
     let issue = create_issue(&db, &project, 1).await;
     let job = create_job(&db, &project, &issue).await;
     let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
+    let cfg = tempfile::tempdir().unwrap();
+    let config_dir = cfg.path().join("config");
+    provision_jj_merge(&config_dir, repo.path());
+    let head = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
+    let base = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
 
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
-        .respond_to("/pulls/5", pr_response("open", false));
-    let (_cfg, orch) = orchestrator_with_http(db, http).await;
+        .respond_to(
+            "/pulls/5",
+            pr_response_with_heads("open", false, &head, Some(&base)),
+        );
+    let orch = orchestrator_with_http_in(db, http, &cfg).await;
 
     actions::refresh_pr_for_job(&orch, &job).await.unwrap();
 

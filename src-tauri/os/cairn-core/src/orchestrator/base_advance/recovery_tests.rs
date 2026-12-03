@@ -120,7 +120,10 @@ async fn a_recovery_that_cannot_be_persisted_keeps_the_store_refused() {
     .await
     .expect("a recovery was taken");
     fenced_refusal(&h, PreparationPurpose::Check).await;
-    assert!(h.wakes().await.is_empty(), "a check's refusal wakes nobody");
+    assert!(
+        h.wakes().await.is_empty(),
+        "a fence refusal is no conflict observation: it wakes nobody"
+    );
     branch_recovery::forget_process_state_for_test();
 }
 

@@ -285,9 +285,8 @@ enum TurnEndDisposition {
     Withdrawn(String),
     CacheCovered(&'static str),
     Cancelled(String),
-    /// The node's branch cannot take its base cleanly. Nothing was installed,
-    /// nothing ran, and nobody is woken: the owner meets the conflict at its
-    /// next commit or merge.
+    /// The node's branch cannot take its base cleanly. Nothing was installed
+    /// or run; the producing owner is notified through the conflict episode.
     ConflictsWithBase(String),
     /// Preparation refused for another stated reason (busy, cooldown, timed
     /// out, unresolved). No verdict, no wake.

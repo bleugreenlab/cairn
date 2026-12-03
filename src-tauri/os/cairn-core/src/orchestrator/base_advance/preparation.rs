@@ -34,12 +34,13 @@
 //! branch; it never resumes anyone. A conflict leaves the bookmark unchanged and
 //! is recorded according to [`PreparationPurpose`]:
 //!
-//! - `Check`/`Run` persist non-actionable evidence on the branch's item and send
-//!   nothing. They never open a conflict session or materialize markers.
-//! - `OwnerCommit`/`OwnerMerge` open (or keep) the existing conflict session and
-//!   steer the owner once per diagnostic fingerprint. The delivery keys live in
-//!   their own namespace, so no check-only record can suppress a later owner
-//!   wake.
+//! - `Check`/`Run` persist non-actionable evidence on the branch's item. They
+//!   never open a conflict session or materialize markers.
+//! - `OwnerCommit`/`OwnerMerge` open (or keep) the existing conflict session.
+//!
+//! Every confirmed conflict observation shares the durable branch episode in
+//! `conflict_wake`. Coordinates may change while it is open, but the owner receives
+//! one notice until a proven clean result or terminal PR closes the episode.
 //!
 //! A branch whose immediate parent has an open conflict session of its own is
 //! held wherever it would move, for every purpose
@@ -1075,6 +1076,7 @@ async fn prepare_branch_unobserved(
         orch,
         db: &db,
         shared_db: db.clone(),
+        observation_ticket: std::sync::atomic::AtomicI64::new(0),
         jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         store,
         repo_path,
@@ -2135,6 +2137,7 @@ struct Context<'a> {
     db: &'a LocalDb,
     /// The same database, owned, for a store-wide mutation's bracket.
     shared_db: Arc<LocalDb>,
+    observation_ticket: std::sync::atomic::AtomicI64,
     jj: crate::jj::JjEnv,
     store: PathBuf,
     repo_path: String,
@@ -2516,6 +2519,12 @@ impl Context<'_> {
         *self.pinned.lock().unwrap() = request.exact_destination.clone();
         // Phase 1: snapshot under the writer lock.
         let guard = self.lock("snapshot").await?;
+        let ticket =
+            crate::orchestrator::conflict_wake::begin(self.db, &request.project_id, branch)
+                .await
+                .map_err(PreparationRefusal::Repository)?;
+        self.observation_ticket
+            .store(ticket, std::sync::atomic::Ordering::SeqCst);
         self.refuse_published(&guard).await?;
         // Resolve mode even on the already-current and bound-session paths.
         // This read owns no connection once it returns; snapshot and jj work
@@ -2618,6 +2627,18 @@ impl Context<'_> {
         };
         if let Some(tree) = prepared {
             drop(guard);
+            crate::orchestrator::conflict_wake::clean_ordered(
+                self.orch,
+                self.db,
+                &request.project_id,
+                branch,
+                &coordinate.head,
+                &coordinate.base,
+                self.observation_ticket
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .await
+            .map_err(PreparationRefusal::Repository)?;
             // Reported only: the branch write permit is the one gate, and it
             // refuses every writer while the row is owed.
             let warnings = match &debt {
@@ -2690,8 +2711,33 @@ impl Context<'_> {
             if request.purpose == PreparationPurpose::OwnerCommit && !request.explicit_replay {
                 let (returned, bound) = self.bound_session(guard, &coordinate, false).await?;
                 if let Some(bound) = bound {
+                    let retry = if self.refuse_parent_conflict(&relationship).await.is_ok() {
+                        self.session_at(&coordinate).await?
+                    } else {
+                        None
+                    };
                     let (returned, tree) = self.tree_of(returned, &coordinate.head).await?;
                     drop(returned);
+                    if let Some(conflict) = retry {
+                        if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
+                            self.orch,
+                            self.db,
+                            crate::orchestrator::conflict_wake::Observation {
+                                project_id: &request.project_id,
+                                branch,
+                                source_head: &coordinate.head,
+                                base_head: &coordinate.base,
+                                paths: &conflict.paths,
+                                detail: None,
+                            },
+                            self.observation_ticket
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                        )
+                        .await
+                        {
+                            log::warn!("bound conflict wake for `{branch}`: {error}");
+                        }
+                    }
                     return Ok(Attempt::Prepared(Box::new(PreparedBranch {
                         project_id: request.project_id.clone(),
                         store: self.store.clone(),
@@ -2722,7 +2768,26 @@ impl Context<'_> {
         // replay recorded a session for (see [`Self::conflicted`]).
         if !request.explicit_replay && request.carry.is_none() && !settlement.applied() {
             if let Some(conflict) = self.session_at(&coordinate).await? {
+                self.refuse_parent_conflict(&relationship).await?;
                 drop(guard);
+                if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
+                    self.orch,
+                    self.db,
+                    crate::orchestrator::conflict_wake::Observation {
+                        project_id: &request.project_id,
+                        branch,
+                        source_head: &coordinate.head,
+                        base_head: &coordinate.base,
+                        paths: &conflict.paths,
+                        detail: None,
+                    },
+                    self.observation_ticket
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .await
+                {
+                    log::warn!("cached conflict wake for `{branch}`: {error}");
+                }
                 return Err(PreparationRefusal::Conflict(conflict));
             }
         }
@@ -3107,6 +3172,27 @@ impl Context<'_> {
                             return Ok(Attempt::Settle(settlement))
                         }
                         SettleOutcome::Pending => {
+                            let paths = diagnostic.conflicting_paths();
+                            // The owner hears of the conflict through its episode
+                            // before the regeneration it is about to get runs.
+                            if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
+                                self.orch,
+                                self.db,
+                                crate::orchestrator::conflict_wake::Observation {
+                                    project_id: &request.project_id,
+                                    branch,
+                                    source_head: &coordinate.head,
+                                    base_head: &coordinate.base,
+                                    paths: &paths,
+                                    detail: Some(REGENERABLE_CONFLICT_DETAIL),
+                                },
+                                self.observation_ticket
+                                    .load(std::sync::atomic::Ordering::SeqCst),
+                            )
+                            .await
+                            {
+                                log::warn!("regenerable conflict wake for `{branch}`: {error}");
+                            }
                             super::regenerate::request_owner_preparation(
                                 self.orch,
                                 &request.project_id,
@@ -3119,7 +3205,7 @@ impl Context<'_> {
                                     head: coordinate.head.clone(),
                                     base_branch: coordinate.base_branch.clone(),
                                     base_commit: coordinate.base.clone(),
-                                    paths: diagnostic.conflicting_paths(),
+                                    paths,
                                     record: ConflictRecord::CheckEvidence {
                                         intent_id: String::new(),
                                     },
@@ -3150,6 +3236,18 @@ impl Context<'_> {
         };
         let tree = candidate.tree().map_err(PreparationRefusal::Repository)?;
         if candidate.head() == coordinate.head {
+            crate::orchestrator::conflict_wake::clean_ordered(
+                self.orch,
+                self.db,
+                &request.project_id,
+                branch,
+                &coordinate.head,
+                &coordinate.base,
+                self.observation_ticket
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .await
+            .map_err(PreparationRefusal::Repository)?;
             // Already on its base with nothing to heal: the snapshot taken
             // under the lock is the coherent coordinate. Nothing replays.
             return Ok(Attempt::Prepared(Box::new(PreparedBranch {
@@ -5412,6 +5510,26 @@ impl Context<'_> {
             )
             .await?;
             drop(guard);
+            if diagnostic.heal_refusal.is_none() {
+                if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
+                    self.orch,
+                    self.db,
+                    crate::orchestrator::conflict_wake::Observation {
+                        project_id: &self.request.project_id,
+                        branch,
+                        source_head: &coordinate.head,
+                        base_head: &coordinate.base,
+                        paths: &paths,
+                        detail: None,
+                    },
+                    self.observation_ticket
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .await
+                {
+                    log::warn!("conflict wake for `{branch}`: {error}");
+                }
+            }
             ConflictRecord::CheckEvidence { intent_id }
         };
         Err(PreparationRefusal::Conflict(Box::new(BaseConflict {
@@ -5424,7 +5542,7 @@ impl Context<'_> {
         })))
     }
 
-    /// Non-actionable evidence: never a session, never markers, never a wake.
+    /// Non-actionable evidence: never a session or markers; wake delivery is separate.
     /// An item that already carries an owner's session keeps it untouched.
     async fn record_check_evidence(
         &self,
@@ -5480,7 +5598,7 @@ impl Context<'_> {
         .map_err(PreparationRefusal::Repository)
     }
 
-    /// Project markers and steer the owner, once per diagnostic fingerprint.
+    /// Project markers and route owner delivery through the durable conflict episode.
     /// Runs without the store lock: materialization talks to the executor.
     async fn steer_owner(
         &self,
@@ -5540,18 +5658,24 @@ impl Context<'_> {
             .await
             .map_err(PreparationRefusal::Repository)?;
         let owners = branch_owners(&jobs);
-        for job in &owners {
-            let Some(run_id) = latest_run_for_job(self.db, &job.id) else {
-                continue;
-            };
-            let notices =
-                crate::resource_notices::render_for_job(self.orch, self.db, &job.id).await;
-            let message = format!("{message}\n{notices}");
-            let key = conflict_delivery_key(&request.project_id, branch, &job.id, &fingerprint);
-            if let Err(error) =
-                queue_system_direct_once(self.orch, &run_id, &message, DeliveryUrgency::Steer, &key)
+        if diagnostic.heal_refusal.is_none() {
+            if let Err(error) = crate::orchestrator::conflict_wake::observe_ordered(
+                self.orch,
+                self.db,
+                crate::orchestrator::conflict_wake::Observation {
+                    project_id: &request.project_id,
+                    branch,
+                    source_head: &coordinate.head,
+                    base_head: &coordinate.base,
+                    paths: &diagnostic.conflicting_paths(),
+                    detail: Some(&message),
+                },
+                self.observation_ticket
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .await
             {
-                log::warn!("steer job {} about `{branch}`'s conflict: {error}", job.id);
+                log::warn!("steer owner about `{branch}`'s conflict: {error}");
             }
         }
         // A task sharing the branch whose own commit met the conflict learns
@@ -5585,7 +5709,8 @@ impl Context<'_> {
             request.purpose,
             &named.join(", "),
         );
-        let key = conflict_delivery_key(&request.project_id, branch, requester, &fingerprint);
+        let key =
+            sharer_conflict_delivery_key(&request.project_id, branch, requester, &fingerprint);
         if let Err(error) =
             queue_system_direct_once(self.orch, &run_id, &note, DeliveryUrgency::Passive, &key)
         {
@@ -5601,6 +5726,20 @@ impl Context<'_> {
         installed: &crate::jj::InstalledBranchAdvance,
     ) {
         let request = self.request;
+        if let Err(error) = crate::orchestrator::conflict_wake::clean_ordered(
+            self.orch,
+            self.db,
+            &request.project_id,
+            &request.branch,
+            &installed.head,
+            &installed.coordinate.base,
+            self.observation_ticket
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await
+        {
+            log::warn!("close clean episode for branch {}: {error}", request.branch);
+        }
         let note = build_preparation_clean_note(
             &request.branch,
             &relationship.base_branch,
@@ -6275,13 +6414,19 @@ fn clean_delivery_key(project_id: &str, branch: &str, job_id: &str, base_commit:
     format!("prepare:{project_id}:{branch}:{job_id}:clean:{base_commit}")
 }
 
-fn conflict_delivery_key(
+/// What a regenerable conflict's owner notice adds: the owner preparation the
+/// capture dispatches regenerates the paths, so there is nothing to merge by hand.
+const REGENERABLE_CONFLICT_DETAIL: &str = "All conflicting paths are declared regenerable. Cairn \
+     has started your branch's preparation, which regenerates them; no manual merge of these \
+     outputs is needed.";
+
+fn sharer_conflict_delivery_key(
     project_id: &str,
     branch: &str,
     job_id: &str,
     fingerprint: &str,
 ) -> String {
-    format!("prepare:{project_id}:{branch}:{job_id}:conflicted:{fingerprint}")
+    format!("prepare-sharer:{project_id}:{branch}:{job_id}:conflicted:{fingerprint}")
 }
 
 fn build_preparation_clean_note(

@@ -492,9 +492,9 @@ fn looks_like_commit_id(rev: &str) -> bool {
     (7..=64).contains(&rev.len()) && rev.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Why a capture is happening, which decides the preparation's budget and
-/// whether a conflict it meets is anyone's to act on. None is: a check, a
-/// review wave, or a branch-scoped run that meets a conflict wakes nobody.
+/// Why a capture is happening, which decides the preparation's budget.
+/// A confirmed conflict wakes the producing branch owner through the shared
+/// episode without opening a resolution session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CapturePurpose {
     Check,

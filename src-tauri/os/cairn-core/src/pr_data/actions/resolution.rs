@@ -1501,6 +1501,12 @@ async fn resolve_pr_node_in_context(
             return Ok((claimed, report));
         }
     }
+    crate::orchestrator::conflict_wake::resolved(
+        &db,
+        &merge_context.project_id,
+        &merge_context.source_branch,
+    )
+    .await?;
     let issue_to_resolve = match merge_context.issue_id.as_deref() {
         Some(issue_id) if performed && claimed => Some(issue_id),
         Some(issue_id) => observation_resolves_issue(&db, issue_id, &mr_id)
@@ -2325,6 +2331,52 @@ mod tests {
                 if muted { Wake::Passive } else { Wake::Wake },
                 "muted={muted}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolving_a_pull_request_closes_its_conflict_episode() {
+        for resolution in [PrNodeResolution::Merge, PrNodeResolution::Close] {
+            let db = migrated_db().await;
+            seed_pr_node_merge_request_for_artifact_job(&db).await;
+            db.execute(
+                "INSERT INTO branch_conflict_episodes
+                 (id,project_id,branch,source_head,base_head,paths_json,created_at)
+                 VALUES ('episode','proj-pr-node','agent/proj-3-builder','source','base','[]',1)",
+                (),
+            )
+            .await
+            .unwrap();
+            let orch = test_orchestrator(db, MockGitClient::new());
+            resolve_pr_node(
+                &orch,
+                "builder-job",
+                resolution,
+                Some(PrResolutionAttribution::operator_ui()),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                orch.db
+                    .local
+                    .query_opt_i64(
+                        "SELECT closed_at FROM branch_conflict_episodes WHERE id='episode'",
+                        (),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{resolution:?} closes the episode"
+            );
+            assert!(crate::orchestrator::conflict_wake::status(
+                &orch.db.local,
+                "proj-pr-node",
+                "agent/proj-3-builder",
+            )
+            .await
+            .unwrap()
+            .is_none());
         }
     }
 

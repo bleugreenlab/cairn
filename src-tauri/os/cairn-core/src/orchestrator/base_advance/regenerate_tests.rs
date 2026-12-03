@@ -554,6 +554,13 @@ async fn a_capture_never_takes_a_side_and_asks_for_the_owner_replay() {
         .to_string()
         .contains("waiting on regeneration of `out.gen`"));
     assert_eq!(pending.head, before, "the capture installed nothing");
+    assert_eq!(
+        h.db.query_opt_i64("SELECT COUNT(*) FROM branch_conflict_episodes", ())
+            .await
+            .unwrap(),
+        Some(1),
+        "the capture's regenerable conflict opened the owner's episode"
+    );
 
     // The owner preparation it asked for installs and regenerates.
     let row = tokio::time::timeout(SETTLE, async {

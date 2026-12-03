@@ -8,8 +8,7 @@ use crate::github::credentials::{get_owner_repo, get_owner_repo_for_pr};
 use crate::models::{Check, CheckState, MergeableState, PrCache, PrState};
 use crate::orchestrator::Orchestrator;
 use crate::pr_data::helpers::{
-    compute_checks_status, compute_local_mergeable, fetch_checks_via_api, fetch_pr_via_api,
-    local_pr_files, ParsedPrDetails,
+    compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, local_pr_files, ParsedPrDetails,
 };
 use crate::pr_data::publication::{
     classify_heads, probe_unbound_publication, publication_summary, DiscoveredPr, HeadComparison,
@@ -23,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::conflict::{
-    conflict_recovery_hint, format_conflicted_commits, source_conflict_report,
-    unknown_conflict_note, SourceConflicts, StoreView,
+    conflict_recovery_hint, format_conflicted_commits, unknown_conflict_note, SourceConflicts,
+    StoreView,
 };
 use super::context::{
     db_error, load_mr_branches, load_mr_issue_id, resolve_mr_context_for_job,
@@ -289,30 +288,6 @@ fn compare_heads(view: &StoreView, source_branch: &str, pr_head_sha: &str) -> He
     })
 }
 
-/// Every branch-store answer one refresh pass publishes, read through one view:
-/// the head comparison (for an open pull request) and the source's conflicts.
-/// The store is the branch authority, so these are what every claim about "the
-/// current version of this change" is measured against; a view that cannot be
-/// pinned leaves both unknown rather than licensing a measurement of something
-/// else.
-pub(super) fn probe_store(
-    view: &StoreView,
-    source_branch: &str,
-    target_branch: &str,
-    pr_head_sha: &str,
-    open: bool,
-) -> (HeadComparison, SourceConflicts) {
-    let heads = if open {
-        compare_heads(view, source_branch, pr_head_sha)
-    } else {
-        HeadComparison::Unknown
-    };
-    (
-        heads,
-        source_conflict_report(view, source_branch, Some(target_branch)),
-    )
-}
-
 /// Record a pull request discovered by head branch onto the merge request that
 /// had lost its binding.
 ///
@@ -403,6 +378,7 @@ pub(crate) struct UnboundFacts {
 /// probes to answer the same questions, so two readers of one pull request paid
 /// for it twice and could disagree about the answer.
 pub(crate) struct PrSnapshot {
+    conflict_observation: Option<ConflictObservation>,
     pub(crate) cache: PrCache,
     /// Present only for a change with no pull request bound to it.
     pub(crate) unbound: Option<UnboundFacts>,
@@ -432,6 +408,92 @@ pub(crate) struct PrSnapshot {
     observed: Option<ObservedResolution>,
     /// Work Cairn's own landing record still owes this pull request.
     landing_follow_up: Option<LandingFollowUp>,
+}
+
+struct ConflictObservation {
+    project_id: String,
+    repo_path: String,
+    branch: String,
+    target: String,
+    source: String,
+    base: String,
+    probe: super::conflict_probe::CachedProbe,
+    provider_conflicting: bool,
+    ticket: i64,
+    verified: tokio::sync::OnceCell<bool>,
+    #[cfg(test)]
+    verification_runs: std::sync::atomic::AtomicUsize,
+}
+
+impl ConflictObservation {
+    async fn settle(&self, orch: &Orchestrator, job_id: &str) {
+        if self.ticket == 0 {
+            return;
+        }
+        // Only accepted refresh generations settle observations. Recheck the
+        // authority before acting on cached evidence, especially a clean proof.
+        let verified = self
+            .verified
+            .get_or_init(|| async {
+                #[cfg(test)]
+                self.verification_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (binary, config, repo, branch, target, source, base) = (
+                    orch.jj_binary_path.clone(),
+                    orch.config_dir.clone(),
+                    self.repo_path.clone(),
+                    self.branch.clone(),
+                    self.target.clone(),
+                    self.source.clone(),
+                    self.base.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    let view = StoreView::capture(&binary, &config, &repo);
+                    view.bookmark_commit(&branch).as_deref() == Some(source.as_str())
+                        && view.bookmark_commit(&target).as_deref() == Some(base.as_str())
+                })
+                .await
+                .unwrap_or(false)
+            })
+            .await;
+        if !verified {
+            return;
+        }
+        let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+            return;
+        };
+        let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&self.repo_path));
+        match crate::orchestrator::base_advance::preparation::held_by_parent_conflict(
+            &db,
+            &store,
+            &self.branch,
+            &self.target,
+        )
+        .await
+        {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return,
+        }
+        if let Err(error) = super::conflict_probe::observe(
+            orch,
+            &db,
+            crate::orchestrator::conflict_wake::Observation {
+                project_id: &self.project_id,
+                branch: &self.branch,
+                source_head: &self.source,
+                base_head: &self.base,
+                paths: &self.probe.paths,
+                detail: self.probe.detail.as_deref(),
+            },
+            &self.probe,
+            self.provider_conflicting,
+            self.ticket,
+        )
+        .await
+        {
+            log::warn!("PR conflict observation failed: {error}");
+        }
+    }
 }
 
 /// What a refresh found Cairn's landing record still owes a pull request.
@@ -832,6 +894,9 @@ pub(crate) async fn pr_snapshot_for_job(
 
     match snapshot {
         Some(snapshot) => {
+            if let Some(observation) = &snapshot.conflict_observation {
+                observation.settle(orch, job_id).await;
+            }
             settle_observed_resolution(orch, &snapshot).await;
             // A local landing has no GitHub observation to replay. Its terminal
             // MR row can survive a crash before the issue cascade, too.
@@ -903,6 +968,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
                     return Ok(PrSnapshot {
                         expires_at: PrSnapshot::expiry(&unbound.cache, now),
                         branches,
+                        conflict_observation: unbound.conflict_observation,
                         cache: unbound.cache,
                         unbound: Some(UnboundFacts {
                             publication: unbound.publication,
@@ -934,18 +1000,80 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     // and the conflict probe feed one decision, so the two cannot overwrite each
     // other — see `published_mergeable`. Both read one pinned view of the store,
     // so they describe the same moment and neither can settle the store.
+    let observation_ticket = if let Some((source, _)) = &branches {
+        crate::orchestrator::conflict_wake::begin(&db, &mr_context.project_id, source)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let view = StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path);
+    let mut conflict_observation = None;
     let (heads, conflict) = match branches.as_ref() {
-        Some((source_branch, target_branch)) => probe_store(
-            &StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path),
-            source_branch,
-            target_branch,
-            &pr_details.head_sha,
-            matches!(pr_details.state, PrState::Open),
-        ),
-        None => (
+        Some((source_branch, target_branch)) if matches!(pr_details.state, PrState::Open) => {
+            let heads = compare_heads(&view, source_branch, &pr_details.head_sha);
+            let conflict = match (&heads, view.bookmark_commit(target_branch)) {
+                (HeadComparison::Equal(source), Some(base))
+                    if pr_details.base_sha.as_deref() == Some(base.as_str()) => {
+                    match super::conflict_probe::cached_probe(
+                        &db,
+                        &mr_context.project_id,
+                        source_branch,
+                        source,
+                        &base,
+                        &view,
+                    )
+                    .await
+                    {
+                        Ok(probe) => {
+                            conflict_observation = Some(ConflictObservation {
+                                project_id: mr_context.project_id.clone(),
+                                repo_path: repo_path.clone(),
+                                branch: source_branch.clone(),
+                                target: target_branch.clone(),
+                                source: source.clone(),
+                                base: base.clone(),
+                                probe: probe.clone(),
+                                provider_conflicting: pr_details.mergeable
+                                    == MergeableState::Conflicting,
+                                ticket: observation_ticket.unwrap_or(0),
+                                verified: tokio::sync::OnceCell::new(),
+                                #[cfg(test)]
+                                verification_runs: std::sync::atomic::AtomicUsize::new(0),
+                            });
+                            // Inconclusive prospective evidence cannot gate Merge.
+                            // Native unreadability is still downgraded below.
+                            if probe.outcome == super::conflict_probe::ProbeOutcome::Conflicting {
+                                pr_details.mergeable = MergeableState::Conflicting;
+                            }
+                            probe.source_conflicts()
+                        }
+                        Err(error) => SourceConflicts::Unknown(error),
+                    }
+                }
+                (HeadComparison::Divergent(divergence), Some(base)) => {
+                    // This report describes the local branch, not the stale PR.
+                    // Preserve its native-history detail without settling any
+                    // observation about a pull request with different subjects.
+                    match super::conflict_probe::cached_probe(
+                        &db, &mr_context.project_id, source_branch,
+                        &divergence.branch_head, &base, &view,
+                    ).await {
+                        Ok(probe) => probe.source_conflicts(),
+                        Err(error) => SourceConflicts::Unknown(error),
+                    }
+                }
+                _ => SourceConflicts::Unknown(
+                    "The exact source and base pair is not readable, the provider base is unknown, or the provider heads differ."
+                        .into(),
+                ),
+            };
+            (heads, conflict)
+        }
+        _ => (
             HeadComparison::Unknown,
             SourceConflicts::Unknown(
-                "the merge request records no source and target branch".to_string(),
+                "No open pull request with a recorded source and target branch.".into(),
             ),
         ),
     };
@@ -1028,6 +1156,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         is_local: mr_context.is_local,
         source_branch: branches.as_ref().map(|(source, _)| source.clone()),
         target_branch: branches.as_ref().map(|(_, target)| target.clone()),
+        conflict_wake: None,
     };
 
     // Owed landing work keeps the snapshot live, so a follow-up that failed is
@@ -1037,6 +1166,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         None => PrSnapshot::expiry(&cache, now),
     };
     Ok(PrSnapshot {
+        conflict_observation,
         expires_at,
         cache,
         unbound: None,
@@ -1050,9 +1180,27 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     })
 }
 
+async fn hydrate_conflict_wake(orch: &Orchestrator, job_id: &str, cache: &mut PrCache) {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+        return;
+    };
+    let Ok(context) = resolve_mr_context_for_job(&db, job_id).await else {
+        return;
+    };
+    if let Some(branch) = cache.source_branch.as_deref() {
+        cache.conflict_wake =
+            crate::orchestrator::conflict_wake::status(&db, &context.project_id, branch)
+                .await
+                .ok()
+                .flatten();
+    }
+}
+
 /// The PR projection for a job, served from the generation-fenced snapshot.
 pub async fn refresh_pr_for_job(orch: &Orchestrator, job_id: &str) -> Result<PrCache, String> {
-    Ok(pr_snapshot_for_job(orch, job_id, None).await?.cache.clone())
+    let mut cache = pr_snapshot_for_job(orch, job_id, None).await?.cache.clone();
+    hydrate_conflict_wake(orch, job_id, &mut cache).await;
+    Ok(cache)
 }
 
 /// Explicit operator refresh: a projection that had not yet settled when the
@@ -1066,16 +1214,19 @@ pub async fn refresh_pr_for_job_live(
     job_id: &str,
     demanded_at: Instant,
 ) -> Result<PrCache, String> {
-    Ok(pr_snapshot_for_job(orch, job_id, Some(demanded_at))
+    let mut cache = pr_snapshot_for_job(orch, job_id, Some(demanded_at))
         .await?
         .cache
-        .clone())
+        .clone();
+    hydrate_conflict_wake(orch, job_id, &mut cache).await;
+    Ok(cache)
 }
 
 /// The publication facts behind an artifact with no pull request bound to it,
 /// carried beside the cache row so the renderer states them instead of
 /// re-deriving them.
 struct UnboundPr {
+    conflict_observation: Option<ConflictObservation>,
     cache: PrCache,
     /// What one probe of the world established, or `None` for a change that is
     /// already merged or closed and has nothing left to publish.
@@ -1121,7 +1272,8 @@ fn measure_change(
         Ok(files) => Measurement {
             additions: Some(files.iter().map(|file| file.additions).sum()),
             deletions: Some(files.iter().map(|file| file.deletions).sum()),
-            mergeable: compute_local_mergeable(git, repo, target_commit, source_commit),
+            // Mergeability is supplied by the durable exact-pair probe below.
+            mergeable: MergeableState::Unknown,
         },
         Err(error) => {
             log::warn!(
@@ -1248,6 +1400,10 @@ async fn refresh_unbound_pr_for_job(
     // store, the branch authority. An open change whose branch the view cannot
     // resolve is one whose current version is unknown — which is an answer, not
     // a licence to measure whatever the checkout happens to hold.
+    let observation_ticket =
+        crate::orchestrator::conflict_wake::begin(db, &mr_context.project_id, &source_branch)
+            .await
+            .ok();
     let view = StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path);
     let source_commit = view.bookmark_commit(&source_branch);
     let target_commit = view.bookmark_commit(&target_branch);
@@ -1272,7 +1428,50 @@ async fn refresh_unbound_pr_for_job(
     } else {
         (additions, deletions)
     };
-    let mergeable = measured.mergeable;
+    let mut conflict_observation = None;
+    let mut mergeable = measured.mergeable;
+    if open && licensed {
+        if let (Some(source), Some(base)) = (source_commit.as_deref(), target_commit.as_deref()) {
+            match super::conflict_probe::cached_probe(
+                db,
+                &mr_context.project_id,
+                &source_branch,
+                source,
+                base,
+                &view,
+            )
+            .await
+            {
+                Ok(evidence) => {
+                    mergeable = match evidence.outcome {
+                        super::conflict_probe::ProbeOutcome::Clean => MergeableState::Mergeable,
+                        super::conflict_probe::ProbeOutcome::Conflicting => {
+                            MergeableState::Conflicting
+                        }
+                        super::conflict_probe::ProbeOutcome::Unknown => MergeableState::Unknown,
+                    };
+                    conflict_observation = Some(ConflictObservation {
+                        project_id: mr_context.project_id.clone(),
+                        repo_path: repo_path.clone(),
+                        branch: source_branch.clone(),
+                        target: target_branch.clone(),
+                        source: source.into(),
+                        base: base.into(),
+                        probe: evidence,
+                        provider_conflicting: false,
+                        ticket: observation_ticket.unwrap_or(0),
+                        verified: tokio::sync::OnceCell::new(),
+                        #[cfg(test)]
+                        verification_runs: std::sync::atomic::AtomicUsize::new(0),
+                    });
+                }
+                Err(error) => {
+                    log::warn!("Local PR conflict probe failed: {error}");
+                    mergeable = MergeableState::Unknown;
+                }
+            }
+        }
+    }
     let now = chrono::Utc::now().timestamp();
     let mergeable_str = mergeable.to_string();
     // Same no-op rule as the bound path: an unbound refresh that re-derives the
@@ -1336,6 +1535,7 @@ async fn refresh_unbound_pr_for_job(
     };
 
     Ok(UnboundPr {
+        conflict_observation,
         cache: PrCache {
             id: mr_id,
             job_id: Some(job_id.to_string()),
@@ -1356,6 +1556,7 @@ async fn refresh_unbound_pr_for_job(
             is_local: mr_context.is_local,
             source_branch: Some(source_branch.clone()),
             target_branch: Some(target_branch),
+            conflict_wake: None,
         },
         publication,
         source_branch,
@@ -1576,16 +1777,20 @@ pub async fn render_live_pr_section(
         Ok(snapshot) => snapshot,
         Err(e) => return Some(format!("## Pull Request\n\n(failed to refresh: {e})\n")),
     };
-    let cache = &snapshot.cache;
+    let mut hydrated_cache = snapshot.cache.clone();
+    hydrate_conflict_wake(orch, &mr_context.job_id, &mut hydrated_cache).await;
+    let cache = &hydrated_cache;
     let now = chrono::Utc::now().timestamp();
     if let Some(unbound) = snapshot.unbound.as_ref() {
-        return Some(render_unbound_section(
-            cache,
-            unbound,
-            snapshot.read_at,
-            now,
-            artifact_uri,
-        ));
+        let mut out = render_unbound_section(cache, unbound, snapshot.read_at, now, artifact_uri);
+        if let Some(note) = snapshot
+            .conflict_observation
+            .as_ref()
+            .and_then(|observation| observation.probe.inconclusive_note())
+        {
+            out.push_str(&format!("\n\n{note}\n"));
+        }
+        return Some(out);
     }
     let pr_number = cache.pr_number.unwrap_or_default();
     let header = format!("## Pull Request\n\nPR #{}: {}\n", pr_number, cache.pr_url);
@@ -1598,6 +1803,13 @@ pub async fn render_live_pr_section(
     let files = &snapshot.files;
 
     let mut out = header;
+    if let Some(note) = snapshot
+        .conflict_observation
+        .as_ref()
+        .and_then(|observation| observation.probe.inconclusive_note())
+    {
+        out.push_str(&format!("\n{note}\n"));
+    }
     out.push_str(&format!(
         "State: {}{}\n",
         cache.state,
@@ -1753,6 +1965,10 @@ pub async fn render_live_pr_section(
         out.push_str("\nFull patch: append `?diff=full` to this URI.\n");
     }
 
+    if let Some(note) = cache.conflict_wake.as_deref() {
+        out.push_str(&format!("\n{note}\n"));
+    }
+
     // Actions are valid only while the PR is open.
     if matches!(cache.state, PrState::Open) {
         out.push_str(&open_pr_actions(artifact_uri, divergence.is_some()));
@@ -1778,7 +1994,831 @@ fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::conflict::source_conflict_report;
     use super::*;
+
+    async fn conflict_refresh_fixture(
+        provider: bool,
+        native: bool,
+        overlap: bool,
+    ) -> (
+        tempfile::TempDir,
+        Orchestrator,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
+        conflict_refresh_fixture_with_provider_state(provider, native, overlap, true, false).await
+    }
+
+    async fn conflict_refresh_fixture_with_provider_state(
+        provider: bool,
+        native: bool,
+        overlap: bool,
+        provider_conflicting: bool,
+        base_conflicted: bool,
+    ) -> (
+        tempfile::TempDir,
+        Orchestrator,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
+        use crate::jj::testing::{git, git_stdout, init_project};
+        use crate::services::testing::{MockHttpClient, TestServicesBuilder};
+        use crate::services::HttpResponse;
+
+        let repo = tempfile::tempdir().unwrap();
+        init_project(repo.path());
+        git(
+            repo.path(),
+            &["checkout", "-q", "-b", "agent/proj-1-builder"],
+        );
+        std::fs::write(repo.path().join("shared.rs"), "source\n").unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "source"]);
+        git(repo.path(), &["checkout", "-q", "main"]);
+        std::fs::write(
+            repo.path()
+                .join(if overlap { "shared.rs" } else { "base.rs" }),
+            "target\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "target"]);
+
+        let checkout_base = git_stdout(repo.path(), &["rev-parse", "main"]);
+        let db = migrated_db().await;
+        seed_open_unbound_mr(&db, "job-u", provider.then_some(5)).await;
+        db.execute(
+            "UPDATE projects SET repo_path=?1 WHERE id='proj-u'",
+            params![repo.path().to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        db.execute("UPDATE merge_requests SET is_local=?1, github_pr_url='https://github.com/octo/widget/pull/5' WHERE id='mr-u'", params![i64::from(!provider)]).await.unwrap();
+        let config = tempfile::tempdir().unwrap().keep();
+        let jj_binary =
+            crate::jj::testing::jj_bin().expect("jj required for exact-head refresh tests");
+        let jj = crate::jj::environment(&jj_binary, &config);
+        let store = crate::jj::project_store_dir(&config, repo.path());
+        crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        if base_conflicted {
+            jj.run(
+                &store,
+                &[
+                    "new",
+                    "main",
+                    "agent/proj-1-builder",
+                    "--ignore-working-copy",
+                ],
+                "conflicted base fixture",
+            )
+            .unwrap();
+            jj.run(
+                &store,
+                &[
+                    "bookmark",
+                    "set",
+                    "main",
+                    "-r",
+                    "@",
+                    "--ignore-working-copy",
+                ],
+                "base bookmark",
+            )
+            .unwrap();
+        }
+        if native {
+            crate::jj::testing::rebase_recording_conflict(
+                &jj,
+                &store,
+                "agent/proj-1-builder",
+                "main",
+            );
+        }
+        let view = StoreView::capture(&jj_binary, &config, repo.path().to_str().unwrap());
+        let source = view.bookmark_commit("agent/proj-1-builder").unwrap();
+        let base = view.bookmark_commit("main").unwrap();
+        let mut http = MockHttpClient::new();
+        if provider {
+            db.execute("INSERT INTO github_app(id,app_id,private_key,installation_id) VALUES ('default',123,?1,999)",
+                params![include_str!("../../../tests/fixtures/test_rsa_key.pem")]).await.unwrap();
+            let response = |value: serde_json::Value| {
+                HttpResponse::new(200, serde_json::to_vec(&value).unwrap())
+            };
+            http = http
+                .respond_to(
+                    "access_tokens",
+                    response(
+                        serde_json::json!({"token":"test","expires_at":"2099-01-01T00:00:00Z"}),
+                    ),
+                )
+                .respond_to("/pulls/5/reviews", response(serde_json::json!([])))
+                .respond_to("/pulls/5/files", response(serde_json::json!([])))
+                .respond_to(
+                    "/check-runs",
+                    response(serde_json::json!({"check_runs":[]})),
+                )
+                .respond_to(
+                    "/pulls/5",
+                    response(serde_json::json!({
+                        "title":"Conflicting PR","body":"","state":"open","draft":false,
+                        "merged":false,"mergeable":!provider_conflicting,"mergeable_state":if provider_conflicting { "dirty" } else { "clean" },
+                        "additions":1,"deletions":1,"head":{"sha":source},"base":{"sha":base}
+                    })),
+                );
+        }
+        let mut git_mock = MockGitClient::new();
+        git_mock.expect_run().returning(|_, args| {
+            assert_eq!(args[0], "diff", "local refresh must not rerun merge-tree");
+            Ok(GitOutput {
+                success: true,
+                stdout: "1\t1\tshared.rs\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let search = crate::storage::SearchIndex::open_or_create(config.join("search")).unwrap();
+        let state = Arc::new(crate::db::DbState::new(Arc::new(db), Arc::new(search)));
+        let services = Arc::new(
+            TestServicesBuilder::new()
+                .with_git(git_mock)
+                .with_http(http)
+                .build(),
+        );
+        let orch = Orchestrator::builder(state, services, config)
+            .jj_binary_path(jj_binary)
+            .build();
+        assert_eq!(
+            git_stdout(repo.path(), &["rev-parse", "main"]),
+            checkout_base
+        );
+        if !base_conflicted {
+            assert_eq!(checkout_base, base);
+        }
+        (repo, orch, store, source, base)
+    }
+
+    async fn assert_conflict_refresh(provider: bool, native: bool, overlap: bool) {
+        let (_repo, orch, store, source, base) =
+            conflict_refresh_fixture(provider, native, overlap).await;
+        let before = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+            .pin_settled_read(&store)
+            .unwrap()
+            .run(
+                &store,
+                &["op", "log", "--no-graph", "--limit", "1", "-T", "id"],
+                "operation before",
+            )
+            .unwrap();
+        let first = refresh_pr_for_job(&orch, "job-u").await.unwrap();
+        assert_eq!(first.mergeable, MergeableState::Conflicting);
+        let snapshot = pr_snapshot_for_job(&orch, "job-u", None).await.unwrap();
+        for _ in 0..3 {
+            refresh_pr_for_job(&orch, "job-u").await.unwrap();
+        }
+        assert_eq!(
+            snapshot
+                .conflict_observation
+                .as_ref()
+                .unwrap()
+                .verification_runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a cached snapshot must not repeat store verification",
+        );
+        let row = orch.db.local.query_opt_text(
+            "SELECT paths_json FROM branch_conflict_episodes WHERE project_id='proj-u' AND closed_at IS NULL", (),
+        ).await.unwrap().expect("refresh records one episode");
+        if overlap {
+            assert!(row.contains("shared.rs"), "{row}");
+        } else {
+            assert_eq!(row, "[]");
+            assert!(orch
+                .db
+                .local
+                .query_opt_text(
+                    "SELECT detail FROM branch_conflict_episodes WHERE project_id='proj-u'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("could not be computed"));
+        }
+        let frozen = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT result_json FROM pr_conflict_probes WHERE project_id='proj-u'",
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // A cache hit must return even when no readable store is supplied.
+        let cached = super::super::conflict_probe::cached_probe(
+            &orch.db.local,
+            "proj-u",
+            "agent/proj-1-builder",
+            &source,
+            &base,
+            &StoreView::Unknown("must not read this store on cache hit".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cached.outcome,
+            if overlap {
+                super::super::conflict_probe::ProbeOutcome::Conflicting
+            } else {
+                super::super::conflict_probe::ProbeOutcome::Clean
+            }
+        );
+        for _ in 0..2 {
+            orch.invalidate_pr_refresh("job-u", "repeat-test");
+            assert_eq!(
+                refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+                first.mergeable
+            );
+        }
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT result_json FROM pr_conflict_probes WHERE project_id='proj-u'",
+                    ()
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            frozen
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64(
+                    "SELECT count(*) FROM branch_conflict_episodes WHERE project_id='proj-u'",
+                    ()
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM jj_reconcile_items", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let after = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+            .pin_settled_read(&store)
+            .unwrap()
+            .run(
+                &store,
+                &["op", "log", "--no-graph", "--limit", "1", "-T", "id"],
+                "operation after",
+            )
+            .unwrap();
+        assert_eq!(before, after, "refresh must not publish a jj operation");
+    }
+
+    #[tokio::test]
+    async fn provider_refresh_prospective_conflict_is_cached_without_preparation() {
+        assert_conflict_refresh(true, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn provider_refresh_without_paths_still_observes_a_conflict() {
+        assert_conflict_refresh(true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn local_refresh_prospective_conflict_is_cached_without_preparation() {
+        assert_conflict_refresh(false, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn native_tip_refresh_conflict_is_cached_without_preparation() {
+        assert_conflict_refresh(false, true, true).await;
+    }
+
+    #[tokio::test]
+    async fn provider_refresh_interrupted_prospective_probe_still_observes_without_paths() {
+        let (_repo, orch, _store, source, base) = conflict_refresh_fixture(true, false, true).await;
+        let interrupted = serde_json::json!({
+            "outcome":"Unknown", "paths":[], "detail":"The prospective probe was interrupted.",
+            "native":[], "tip_conflicted":false, "native_unknown":null,
+            "attempts":1, "next_retry_at":chrono::Utc::now().timestamp()+60,
+        })
+        .to_string();
+        orch.db.local.execute(
+            "INSERT INTO pr_conflict_probes(project_id,branch,source_head,base_head,result_json)
+             VALUES ('proj-u','agent/proj-1-builder',?1,?2,?3)",
+            params![source,base,interrupted],
+        ).await.unwrap();
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Conflicting
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text("SELECT paths_json FROM branch_conflict_episodes", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("[]")
+        );
+        assert!(orch
+            .db
+            .local
+            .query_opt_text("SELECT detail FROM branch_conflict_episodes", ())
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("could not be computed"));
+    }
+
+    #[tokio::test]
+    async fn provider_refresh_divergent_heads_does_not_observe_a_conflict() {
+        let (_repo, orch, store, _, _) = conflict_refresh_fixture(true, false, true).await;
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        jj.run(
+            &store,
+            &[
+                "bookmark",
+                "set",
+                "agent/proj-1-builder",
+                "-r",
+                "main",
+                "--allow-backwards",
+                "--ignore-working-copy",
+            ],
+            "move away from provider head",
+        )
+        .unwrap();
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Unknown
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        // Native branch detail still renders independently of the stale PR;
+        // it is cached, but never settled as a provider conflict observation.
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM pr_conflict_probes", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_refresh_divergent_base_does_not_observe_a_conflict() {
+        let (_repo, orch, store, source, _) = conflict_refresh_fixture(true, false, true).await;
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        jj.run(
+            &store,
+            &[
+                "bookmark",
+                "set",
+                "main",
+                "-r",
+                &source,
+                "--allow-backwards",
+                "--ignore-working-copy",
+            ],
+            "move store base away from provider",
+        )
+        .unwrap();
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Unknown
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM pr_conflict_probes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_tip_with_conflicted_intermediates_does_not_wake() {
+        let (_repo, orch, store, _, _) = conflict_refresh_fixture(false, true, true).await;
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        jj.run(
+            &store,
+            &["new", "agent/proj-1-builder", "--ignore-working-copy"],
+            "resolution descendant",
+        )
+        .unwrap();
+        jj.run(
+            &store,
+            &[
+                "restore",
+                "--from",
+                "main",
+                "--to",
+                "@",
+                "shared.rs",
+                "--ignore-working-copy",
+            ],
+            "resolve tip",
+        )
+        .unwrap();
+        jj.run(
+            &store,
+            &[
+                "bookmark",
+                "set",
+                "agent/proj-1-builder",
+                "-r",
+                "@",
+                "--ignore-working-copy",
+            ],
+            "resolved bookmark",
+        )
+        .unwrap();
+        let view = StoreView::capture(
+            &orch.jj_binary_path,
+            &orch.config_dir,
+            _repo.path().to_str().unwrap(),
+        );
+        let report = source_conflict_report(&view, "agent/proj-1-builder", Some("main"));
+        assert!(
+            report.report().is_some(),
+            "fixture retains the conflicted intermediate"
+        );
+        assert!(!report.tip_conflicted(), "fixture tip must be clean");
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Mergeable
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_wake_a_child_held_by_its_parent() {
+        let (_repo, orch, store, _, base) = conflict_refresh_fixture(false, false, true).await;
+        orch.db.local.execute(
+            "INSERT INTO jj_reconcile_intents(id,project_id,store_path,target_branch,destination_commit,created_at,updated_at)
+             VALUES ('parent-session','proj-u',?1,'grandparent',?2,1,1)",
+            params![store.to_string_lossy().as_ref(),base],
+        ).await.unwrap();
+        orch.db.local.execute(
+            "INSERT INTO jj_reconcile_items(intent_id,bookmark,updated_at,resolution_state,diagnostic_version)
+             VALUES ('parent-session','main',1,'open',1)", (),
+        ).await.unwrap();
+        // It may still render a prospective conflict, but this is not a child wake.
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Conflicting
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn inconclusive_probe_retries_then_refresh_observes_conflict_once() {
+        use super::super::conflict_probe::{
+            cached_probe_with, CachedProbe, ProbeOutcome, ProbeRequest,
+        };
+        let (repo, orch, _store, source, base) = conflict_refresh_fixture(false, false, true).await;
+        orch.db.local.execute_script(
+            "INSERT INTO sessions(id,job_id,status,created_at,updated_at) VALUES ('retry-owner-session','job-u','open',1,1);
+             UPDATE jobs SET current_session_id='retry-owner-session' WHERE id='job-u';
+             INSERT INTO runs(id,job_id,issue_id,project_id,status,created_at,updated_at)
+             VALUES ('retry-owner-run','job-u','issue-u','proj-u','live',1,1);",
+        ).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let view = StoreView::capture(
+            &orch.jj_binary_path,
+            &orch.config_dir,
+            repo.path().to_str().unwrap(),
+        );
+        let timed_out = cached_probe_with(
+            &orch.db.local,
+            ProbeRequest {
+                project_id: "proj-u",
+                branch: "agent/proj-1-builder",
+                source: &source,
+                base: &base,
+                view: &view,
+                now,
+            },
+            |_, _, _| CachedProbe::unknown("prospective PR conflict probe timed out".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(timed_out.outcome, ProbeOutcome::Unknown);
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Unknown
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        // Simulate a restart and a later poll without sleeping. A persisted
+        // reservation, not the lifetime of a runtime lock, controls the retry.
+        let mut persisted = serde_json::to_value(&timed_out).unwrap();
+        assert_eq!(persisted["attempts"], 1);
+        assert_eq!(persisted["next_retry_at"], now + 60);
+        let no_view = StoreView::Unknown("must not inspect inside backoff".into());
+        let during = cached_probe_with(
+            &orch.db.local,
+            ProbeRequest {
+                project_id: "proj-u",
+                branch: "agent/proj-1-builder",
+                source: &source,
+                base: &base,
+                view: &no_view,
+                now: now + 59,
+            },
+            |_, _, _| panic!("must not compute inside backoff"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::to_value(during).unwrap(), persisted);
+        persisted["next_retry_at"] = serde_json::json!(now - 1);
+        orch.db
+            .local
+            .execute(
+                "UPDATE pr_conflict_probes SET result_json=?1",
+                params![persisted.to_string()],
+            )
+            .await
+            .unwrap();
+        orch.invalidate_pr_refresh("job-u", "retry-due");
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Conflicting
+        );
+        for _ in 0..2 {
+            orch.invalidate_pr_refresh("job-u", "repeat-conclusive");
+            refresh_pr_for_job(&orch, "job-u").await.unwrap();
+        }
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        let final_result: serde_json::Value = serde_json::from_str(
+            &orch
+                .db
+                .local
+                .query_opt_text("SELECT result_json FROM pr_conflict_probes", ())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(orch.db.local.query_opt_i64(
+            "SELECT count(*) FROM attention_pushes WHERE key LIKE 'direct:reconcile:conflict-episode:%'", (),
+        ).await.unwrap(), Some(1), "a retry and repeated conclusive observations queue one owner notice");
+        assert_eq!(final_result["attempts"], 2);
+        assert_eq!(final_result["outcome"], "Conflicting");
+        assert!(final_result["next_retry_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn inconclusive_probe_backoff_and_exhaustion_survive_poll_restarts() {
+        use super::super::conflict_probe::{cached_probe_with, ProbeRequest};
+        let db = migrated_db().await;
+        seed_open_unbound_mr(&db, "job-u", None).await;
+        let mut last = None;
+        for (attempt, now) in [1000, 1060, 1180, 1420, 1900].into_iter().enumerate() {
+            let view = StoreView::Unknown(format!("native probe failed on attempt {attempt}"));
+            let result = cached_probe_with(
+                &db,
+                ProbeRequest {
+                    project_id: "proj-u",
+                    branch: "agent/proj-1-builder",
+                    source: "source",
+                    base: "base",
+                    view: &view,
+                    now,
+                },
+                |_, _, _| panic!("unreadable native state must not run prospective"),
+            )
+            .await
+            .unwrap();
+            let json = serde_json::to_value(&result).unwrap();
+            assert_eq!(json["attempts"], attempt + 1);
+            if attempt < 4 {
+                assert_eq!(json["next_retry_at"], now + (60_i64 << attempt));
+                let unreadable = StoreView::Unknown(
+                    "a different reason must not replace cached evidence during backoff".into(),
+                );
+                let repeat = cached_probe_with(
+                    &db,
+                    ProbeRequest {
+                        project_id: "proj-u",
+                        branch: "agent/proj-1-builder",
+                        source: "source",
+                        base: "base",
+                        view: &unreadable,
+                        now: now + (60_i64 << attempt) - 1,
+                    },
+                    |_, _, _| panic!("no prospective work in backoff"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(serde_json::to_value(repeat).unwrap(), json);
+            }
+            last = Some(json);
+        }
+        let late = cached_probe_with(
+            &db,
+            ProbeRequest {
+                project_id: "proj-u",
+                branch: "agent/proj-1-builder",
+                source: "source",
+                base: "base",
+                view: &StoreView::Absent,
+                now: 1_000_000,
+            },
+            |_, _, _| panic!("exhausted pair must not compute"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::to_value(&late).unwrap(), last.unwrap());
+        assert!(late
+            .inconclusive_note()
+            .unwrap()
+            .contains("retry budget exhausted"));
+    }
+
+    #[tokio::test]
+    async fn conflicted_base_is_an_exclusion_not_provider_merge_gating() {
+        let (_repo, orch, _store, source, base) =
+            conflict_refresh_fixture_with_provider_state(true, false, true, false, true).await;
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Mergeable
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let stored = orch
+            .db
+            .local
+            .query_opt_text("SELECT result_json FROM pr_conflict_probes", ())
+            .await
+            .unwrap()
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(record["base_conflicted"], true);
+        assert!(record["native_unknown"].is_null());
+        assert!(record["next_retry_at"].is_null());
+        super::super::conflict_probe::cached_probe(
+            &orch.db.local,
+            "proj-u",
+            "agent/proj-1-builder",
+            &source,
+            &base,
+            &StoreView::Unknown("excluded pair must not be reprobed".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text("SELECT result_json FROM pr_conflict_probes", ())
+                .await
+                .unwrap()
+                .unwrap(),
+            stored
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_mergeable_stays_mergeable_when_prospective_probe_is_inconclusive() {
+        use super::super::conflict_probe::{cached_probe_with, CachedProbe, ProbeRequest};
+        let (repo, orch, _store, source, base) =
+            conflict_refresh_fixture_with_provider_state(true, false, false, false, false).await;
+        let view = StoreView::capture(
+            &orch.jj_binary_path,
+            &orch.config_dir,
+            repo.path().to_str().unwrap(),
+        );
+        cached_probe_with(
+            &orch.db.local,
+            ProbeRequest {
+                project_id: "proj-u",
+                branch: "agent/proj-1-builder",
+                source: &source,
+                base: &base,
+                view: &view,
+                now: chrono::Utc::now().timestamp(),
+            },
+            |_, _, _| CachedProbe::unknown("prospective PR conflict probe timed out".into()),
+        )
+        .await
+        .unwrap();
+        let cache = refresh_pr_for_job(&orch, "job-u").await.unwrap();
+        assert_eq!(cache.mergeable, MergeableState::Mergeable);
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let section = render_live_pr_section(&orch, "job-u", "cairn://test/pr", false)
+            .await
+            .unwrap();
+        assert!(section.contains("Mergeable: MERGEABLE"), "{section}");
+        assert!(
+            section.contains("probe inconclusive") && section.contains("timed out"),
+            "{section}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_refresh_generic_probe_failure_does_not_fabricate_a_conflict() {
+        let (_repo, orch, _store, source, base) =
+            conflict_refresh_fixture(false, false, true).await;
+        let failed = serde_json::json!({
+            "outcome":"Unknown", "paths":[], "detail":"merge-tree failed: fatal: missing object",
+            "native":[], "tip_conflicted":false, "native_unknown":null,
+            "attempts":1, "next_retry_at":chrono::Utc::now().timestamp()+60,
+        })
+        .to_string();
+        orch.db.local.execute(
+            "INSERT INTO pr_conflict_probes(project_id,branch,source_head,base_head,result_json)
+             VALUES ('proj-u','agent/proj-1-builder',?1,?2,?3)",
+            params![source,base,failed],
+        ).await.unwrap();
+        assert_eq!(
+            refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
+            MergeableState::Unknown
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM branch_conflict_episodes", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64("SELECT count(*) FROM jj_reconcile_items", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
     use crate::models::PrState;
     use crate::pr_data::actions::test_support::{
         migrated_db, test_orchestrator, test_orchestrator_with_emitter,
@@ -2592,6 +3632,7 @@ mod tests {
             is_local: false,
             source_branch: None,
             target_branch: None,
+            conflict_wake: None,
         };
         assert_eq!(PrSnapshot::expiry(&settled, now), None);
 

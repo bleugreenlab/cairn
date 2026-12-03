@@ -193,6 +193,9 @@ const TESTING: &str = "cairn://p/cairn/testing";
 /// Every table either lineage creates, with its rule. Proven exhaustive and
 /// free of stale entries by `every_table_has_a_retention_rule`.
 pub const TABLE_RETENTION: &[TableRetention] = &[
+    owned("branch_conflict_clock", "projects"),
+    owned("branch_conflict_episodes", "projects"),
+    owned("pr_conflict_probes", "projects"),
     rule("resource_notices", Retention::Keep("authored standing notices, one row per project/resource/author; authors clear or replace")), 
     owned("main_incident_sources", "projects"),
     owned("main_incident_budget", "projects"),

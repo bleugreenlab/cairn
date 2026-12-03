@@ -390,6 +390,8 @@ pub struct PullRequest {
     /// `merged` is set.
     pub(crate) merge_commit_sha: Option<String>,
     pub(crate) head: PrHead,
+    #[serde(default)]
+    pub(crate) base: Option<PrHead>,
     /// RFC 3339; set once the pull request merged.
     #[serde(default)]
     pub(crate) merged_at: Option<String>,

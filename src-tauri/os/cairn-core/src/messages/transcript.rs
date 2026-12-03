@@ -85,6 +85,8 @@ pub(crate) async fn insert_attention_push_events(
     .await
     {
         log::warn!("Failed to insert attention push event: {}", error);
+    } else {
+        crate::orchestrator::conflict_wake::consumed(orch, &db, &push_ids, &event_id).await;
     }
 }
 

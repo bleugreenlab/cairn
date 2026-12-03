@@ -12,6 +12,7 @@ mod child_landing;
 mod close;
 mod config_preflight;
 mod conflict;
+pub(crate) mod conflict_probe;
 mod context;
 mod create_pr;
 mod default_landing;

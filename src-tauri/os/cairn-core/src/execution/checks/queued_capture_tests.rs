@@ -141,7 +141,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             "{revision:?}"
         );
         let check_orch = orch.clone();
-        let check = cairn_common::task::spawn(async move {
+        let mut check = cairn_common::task::spawn(async move {
             run_manual_configured_check_with_progress(
                 &check_orch,
                 "job",
@@ -157,7 +157,18 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             .await
         });
 
-        offered.await.expect("the captured check reaches the queue");
+        // A check that ends before it is queued would otherwise leave this
+        // test waiting on the offer forever; surface its outcome instead.
+        tokio::select! {
+            reached = offered => reached.expect("the captured check reaches the queue"),
+            ended = &mut check => match ended.unwrap() {
+                Ok(result) => panic!(
+                    "the check finished without being queued: passed={} commit={}",
+                    result.passed, result.commit_sha
+                ),
+                Err(error) => panic!("the check failed before it was queued: {error}"),
+            },
+        }
         let captured = cairn_vcs::resolve_coordinate(&store, FOREIGN)
             .await
             .unwrap();
