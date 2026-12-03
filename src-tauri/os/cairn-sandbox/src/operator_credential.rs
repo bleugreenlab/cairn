@@ -365,6 +365,14 @@ impl OperatorCredentialFloor {
     /// Final write-only rules for privileged rebuild state, including absent
     /// roots and existing roots relocated through a symlink. Home unlink rules
     /// below keep their ancestors from being renamed out of this boundary.
+    ///
+    /// A family member whose root resolves to `<os_home>/.cairn…/rebuilds`
+    /// itself adds nothing: the family regex denies every write beneath it
+    /// (unlinking the root included), [`Self::sbpl_rules`] refuses unlinking
+    /// the member, and the OS home's ancestors are refused here whatever the
+    /// family holds. Leaving such members out keeps the profile from naming
+    /// whichever ordinary `.cairn*` directories exist at the moment it is
+    /// built, so two builds on one machine agree unless a home actually moves.
     #[cfg(any(test, target_os = "macos"))]
     fn rebuild_sbpl_rules(&self) -> String {
         let mut roots = Vec::new();
@@ -372,9 +380,20 @@ impl OperatorCredentialFloor {
         if let Some(os_home) = &self.os_home {
             let base = regex_literal(&os_home.to_string_lossy());
             roots.push(format!(r#"(regex #"^{base}/\.cairn[^/]*/rebuilds(/|$)")"#));
+            // Renaming the OS home or an ancestor would carry every family
+            // root out from under the regex above.
+            ancestors.extend(
+                os_home
+                    .ancestors()
+                    .filter(|path| path.parent().is_some())
+                    .map(literal_rule),
+            );
         }
         for home in self.every_home() {
             let root = resolve(&home.join("rebuilds"));
+            if self.family_regex_covers_rebuild_root(&root) {
+                continue;
+            }
             // A pre-existing symlink can relocate this root outside its home.
             // Refuse renaming any ancestor of that target out of the rule.
             ancestors.extend(
@@ -401,6 +420,23 @@ impl OperatorCredentialFloor {
             };
             format!(";; rebuild state: non-grantable privileged act and evidence\n(deny file-write* {})\n{unlink}", roots.join(" "))
         }
+    }
+
+    /// Whether `root` is exactly a path the family's rebuild regex matches:
+    /// byte for byte `<os_home>/.cairn<name>/rebuilds`. Seatbelt regexes are
+    /// case-sensitive, so a case variant is not covered and keeps its own rule.
+    #[cfg(any(test, target_os = "macos"))]
+    fn family_regex_covers_rebuild_root(&self, root: &Path) -> bool {
+        let (Some(os_home), Some(member)) = (self.os_home.as_deref(), root.parent()) else {
+            return false;
+        };
+        os_home.to_str().is_some()
+            && member.parent() == Some(os_home)
+            && root.file_name() == Some(OsStr::new("rebuilds"))
+            && member
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with(HOME_FAMILY_PREFIX))
     }
 
     /// The Seatbelt rules that enforce this boundary, or an empty string when
@@ -1095,6 +1131,28 @@ mod tests {
             !rules.contains("(literal \"/\")"),
             "the root is never named"
         );
+    }
+
+    /// Probes and dev instances create and remove ordinary `.cairn*` homes
+    /// while profiles are being built; the profile must not depend on them,
+    /// or a check lane's measured outer profile drifts from the one it gets.
+    #[test]
+    fn an_ordinary_family_member_adds_nothing_to_the_rules() {
+        let os_home = tempfile::tempdir().unwrap();
+        let floor = floor_at(os_home.path());
+        let before = floor.sbpl_rules();
+        let member = os_home.path().join(".cairn-containment-probe-x");
+        std::fs::create_dir_all(member.join("rebuilds")).unwrap();
+        assert_eq!(floor.sbpl_rules(), before);
+
+        let resolved = os_home.path().canonicalize().unwrap();
+        for node in resolved.ancestors().filter(|path| path.parent().is_some()) {
+            assert!(
+                before.contains(&format!("(literal \"{}\")", node.display())),
+                "the OS home's ancestors refuse unlink: {}",
+                node.display()
+            );
+        }
     }
 
     #[cfg(unix)]
