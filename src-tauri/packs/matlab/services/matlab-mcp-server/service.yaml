@@ -1,0 +1,26 @@
+name: MATLAB MCP server
+description: MathWorks' MCP server for MATLAB, delivered to every machine and started when a session uses it.
+runtime: native
+placement: fleet
+callback: none
+transport: mcp-stdio
+args: [--matlab-session-mode=auto, --matlab-display-mode=nodesktop]
+artifacts:
+  version: 0.16.0
+  prove: [--version]
+  targets:
+    aarch64-apple-darwin:
+      url: https://github.com/matlab/matlab-mcp-server/releases/download/v0.16.0/matlab-mcp-server-macos-arm64
+      sha256: 0f81c23f190b3ea396c2cf841dbc9599dcc578015bcfaf2c3faf262225792ff8
+      size: 18655488
+      executable: matlab-mcp-server-macos-arm64
+    x86_64-unknown-linux-gnu:
+      url: https://github.com/matlab/matlab-mcp-server/releases/download/v0.16.0/matlab-mcp-server-linux-x64
+      sha256: 3af767ac99a542b5e98aa28ba32e0702200257a325c6fea049e81c4bd5f0cb1f
+      size: 19267744
+      executable: matlab-mcp-server-linux-x64
+    x86_64-pc-windows-msvc:
+      url: https://github.com/matlab/matlab-mcp-server/releases/download/v0.16.0/matlab-mcp-server-windows-x64.exe
+      sha256: 7c70fdc69e7e7d4762732fede64f348b18ecbc89c3de705f9dde89a86d1883ea
+      size: 19905376
+      executable: matlab-mcp-server-windows-x64.exe

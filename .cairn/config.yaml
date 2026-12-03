@@ -1,0 +1,1416 @@
+# Cairn Project Configuration
+setupCommands:
+- bun install --frozen-lockfile
+terminalCommands:
+- name: Dev
+  command: bun dev:instance --seed empty
+- name: Site
+  command: cd web && bun dev
+defaultBranch: main
+references:
+- name: ast-grep
+  git: https://github.com/ast-grep/ast-grep
+- name: codex
+  git: https://github.com/openai/codex
+- name: hermes-agent
+  git: https://github.com/nousresearch/hermes-agent
+- name: turso
+  git: https://github.com/tursodatabase/turso
+- name: fff
+  git: https://github.com/dmtrKovalenko/fff
+- name: openclaw
+  git: https://github.com/openclaw/openclaw
+- name: prime-agent
+  git: https://github.com/PrimeIntellect-ai/prime-agent
+- name: t3code
+  git: https://github.com/pingdotgg/t3code
+- name: bb
+  git: https://github.com/get-bb/bb
+- name: ctok
+  git: git@github.com:sanderland/ctok
+mcpServers:
+  turso:
+    type: stdio
+    command: tursodb
+    args:
+    - --mcp
+  cairn-bugs:
+    type: http
+    url: https://api.cairn.computer/bugs/mcp
+    headers:
+      Authorization: Bearer ${BUGS_TOKEN}
+checks:
+  # Each cadence has a time budget for all of its checks added together
+  # (cairn/7557, set 11-24): write under 30 s, review under 5 min, and the main
+  # cadence under 30 min across every platform. The write cadence therefore
+  # runs only compile-free checks. A check that compiles Rust, builds wasm,
+  # installs dependencies, or takes several seconds runs at review, and review
+  # holds exactly one Rust compile, rust-tests'. Its main full run includes the
+  # source scans, replacing separate scan and workspace checks; rust-lint's
+  # --all-targets pass retains bench and example compile coverage.
+  # Every other Rust compile runs on
+  # the main cadence. docs/checks.md ("This repository's checks") keeps the
+  # measured per-cadence table.
+  #
+  # At review because `npm ci` is a dependency install.
+  infra-stacks:
+    command: cd infra/aws && npm ci --ignore-scripts && node --test --import tsx test/stacks.test.ts && npm run build
+    when: review
+    executor:
+      requiredToolchains:
+      - bun
+      - node
+      - npm
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - infra/aws/**
+    - scripts/aws_deploy.sh
+    - scripts/deploy_field_guide.sh
+  field-guide:
+    command: bun run field-guide:check
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - field-guide/**
+    - scripts/field-guide.ts
+    - scripts/field-guide.test.ts
+    - package.json
+  # Both codex lanes compile cairn-models (the pin tests, the contract target)
+  # and run a script, so each declares the crate's closure as `scope` and the
+  # script and what it imports as `impact`; the key is their union. A key of pin
+  # globs alone reused a compile red on trees without the break (cairn/5268).
+  # `ensure-sidecar`'s sidecar build is not in the key: it runs only on a cell
+  # missing the sidecars, and its failure is a non-reusable `prerequisite` red.
+  #
+  # All four managed-CLI lanes run on the main cadence (cairn/7557). Each
+  # compiles cairn-models in its own `-p` feature universe, which shares nothing
+  # with the review wave's one workspace compile, and the four averaged about
+  # 450 s of lane time per review on 11-24. A head that changes a pin still gets
+  # each lane on each `pinBumps` platform at review, whatever its cadence
+  # (`launch_pin_bump_lanes` in execution/checks_turn_end.rs), so the bump gate
+  # still finds every verdict it requires. A branch that edits the managed-tool
+  # engine or a client can ask: `cairn check run codex-pin codex-contract`.
+  codex-pin:
+    command: bun run codex:pin:check
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    scope: rust:cairn-models
+    impact:
+    - scripts/tool-pin.ts
+    - scripts/lib/managed-tools.ts
+    - scripts/lib/codex-app-server-smoke.ts
+    - scripts/lib/pinned-download.ts
+    - package.json
+  codex-contract:
+    command: bun run codex:contract
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    timeout: 1800
+    scope: rust:cairn-models
+    # The two backends are not compiled by the contract target; they start the
+    # lane because they are the Codex client code the contract describes.
+    impact:
+    - src-tauri/os/cairn-session/src/backends/codex/**
+    - src-tauri/os/cairn-core/src/backends/codex/**
+    - scripts/tool-contract.ts
+    - scripts/tool-pin.ts
+    - scripts/lib/managed-tools.ts
+    - scripts/lib/codex-app-server-smoke.ts
+    - scripts/lib/pinned-download.ts
+    - package.json
+  # The Claude Code pin and its real-binary contract: the same shape as the
+  # Codex pair, over the same managed-tool engine.
+  claude-pin:
+    command: bun run claude:pin:check
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    scope: rust:cairn-models
+    impact:
+    - scripts/tool-pin.ts
+    - scripts/lib/managed-tools.ts
+    - scripts/lib/pinned-download.ts
+    - package.json
+  claude-contract:
+    command: bun run claude:contract
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    timeout: 1800
+    scope: rust:cairn-models
+    # The Claude client code outside cairn-models that the contract describes.
+    impact:
+    - src-tauri/os/cairn-session/src/backends/claude.rs
+    - src-tauri/os/cairn-session/src/agent_process/toolkits.rs
+    - src-tauri/os/cairn-core/src/backends/claude.rs
+    - scripts/tool-contract.ts
+    - scripts/tool-pin.ts
+    - scripts/lib/managed-tools.ts
+    - scripts/lib/claude-cli-smoke.ts
+    - scripts/lib/pinned-download.ts
+    - package.json
+  # The Antigravity CLI pin, over the same managed-tool engine. It has no
+  # contract lane and no `pinBumps` entry: agy-contract runs only on the
+  # operator's signed-in Mac and spends real quota, so no unattended lane can
+  # prove a bump, and an agy bump merges by review after the operator runs
+  # `bun run agy:contract`.
+  agy-pin:
+    command: bun run agy:pin:check
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    scope: rust:cairn-models
+    impact:
+    - scripts/tool-pin.ts
+    - scripts/lib/managed-tools.ts
+    - scripts/lib/pinned-download.ts
+    - package.json
+  # Verifies and never rewrites (cairn/4410): `rustfmt --check` over the Rust
+  # files the change touched, each piped on stdin so a `lib.rs` edit does not
+  # check its whole crate (scripts/check-fmt.ts). That is about 0.2 s where the
+  # whole-tree `cargo fmt` took 9 s. A rustfmt config or toolchain change checks
+  # the whole workspace instead. baseRelative because the verdict covers the
+  # change's files, not the tree. `bun run fmt` is the repair.
+  rust-fmt:
+    command: bun run fmt:check
+    baseRelative: true
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/**/*.rs
+    - src-tauri/rustfmt.toml
+    - src-tauri/**/rustfmt.toml
+    - src-tauri/**/.rustfmt.toml
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    - scripts/check-fmt.ts
+    - scripts/lib/check-base.ts
+  # Regenerates the tracked third-party notices and the docs inventory when an
+  # input moves, so a dependency bump folds its regenerated notices into the
+  # same commit; it also fails when the Acknowledgments page credits a package
+  # the inventory no longer has. Offline: with unchanged inputs it only compares
+  # digests, and a regeneration reads cargo metadata --offline and node_modules.
+  third-party-notices:
+    command: bun run third-party-notices
+    when: write
+    policy: advisory
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    fixes: true
+    impact:
+    - src-tauri/Cargo.lock
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    - bun.lock
+    - scripts/lib/pinned-tools.ts
+    - scripts/third-party-notices.ts
+    - scripts/third-party-texts/**
+    - src-tauri/os/cairn-toks/build.rs
+    - src-tauri/os/cairn-models-types/data/benchmarks/**
+    - web/src/pages/docs/acknowledgments-credits.ts
+    - src-tauri/THIRD-PARTY-NOTICES.md
+    - web/src/pages/docs/third-party-inventory.json
+  lockfile:
+    command: bun run check:lockfile
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+  # Off the main cadence: a license finding belongs to one crate version, and a
+  # version enters the lockfile only through a PR whose own review lane audits
+  # that lockfile, so merging two audited graphs adds no crate neither audited.
+  licenses:
+    command: bun run check:licenses
+    when: review
+    policy: advisory
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/Cargo.toml
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+    - src-tauri/deny.toml
+    - scripts/check-licenses.ts
+    - scripts/lib/cargo-build-retry.ts
+    - package.json
+    - bench/neighbours/sources.d/**
+    - bench/neighbours/sources.json
+    - src-tauri/os/cairn-models-types/data/benchmarks/**
+  # The benchmark fit and the neighbours loaders, offline: the additive fit's
+  # recovery, shrinkage, anchor stability, license wall and determinism
+  # (ladder.py), and every loader against its fixtures with the ship rules
+  # (ingest.py). uv is not a probed toolchain: it is executor-managed and leads
+  # every cell's PATH, so the lane needs only the bun that runs the script.
+  # At review: the fit's numpy/pandas self-test takes about 2 s warm, and fewer
+  # draws would weaken the test rather than speed it up.
+  benchmark-ladder:
+    command: bun run check:benchmark-ladder
+    executor:
+      requiredToolchains:
+      - bun
+    when: review
+    policy: advisory
+    verdictPlatforms:
+    - linux
+    impact:
+    - bench/neighbours/**
+    - src-tauri/os/cairn-models-types/data/identity/**
+    - package.json
+  migrations:
+    command: bun run check:migrations
+    tree: impact
+    baseRelative: true
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/turso_migrations/**
+    - src-tauri/os/cairn-db/src/storage/migrations.rs
+    - src-tauri/os/cairn-db/src/storage/migration_files.rs
+    - src-tauri/os/cairn-db/src/storage/retention.rs
+    - scripts/check-migrations.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - package.json
+  executor-protocol:
+    command: bun run check:executor-protocol
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - src-tauri/cairn-exec/**
+    - src-tauri/cairn-orch/src/remote_executor*.rs
+    - src-tauri/cairn-orch/src/executor_distribution.rs
+    - src-tauri/os/cairn-core/src/execution/**
+    - src-tauri/os/cairn-core/src/fleet/mod.rs
+    - src-tauri/os/cairn-core/src/fleet/listener.rs
+    - src-tauri/os/cairn-core/src/fleet/colocated.rs
+    - src-tauri/os/cairn-core/src/fleet/relay_authority.rs
+    - src-tauri/os/cairn-core/src/fleet/residency_routes.rs
+    - src-tauri/os/cairn-core/src/fleet/purpose.rs
+    - src-tauri/os/cairn-core/src/fleet/selection.rs
+    - src-tauri/os/cairn-core/src/fleet/dispatch.rs
+    - src-tauri/os/cairn-core/src/fleet/dispatcher.rs
+    - src-tauri/os/cairn-core/src/fleet/assignments.rs
+    - src-tauri/os/cairn-core/src/fleet/health.rs
+    - src-tauri/os/cairn-core/src/fleet/requirements.rs
+    - src-tauri/os/cairn-core/src/fleet/operator_act.rs
+    - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
+    - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
+    - src-tauri/os/cairn-core/src/fleet/inference.rs
+    - src-tauri/os/cairn-core/src/fleet/residency.rs
+    - src-tauri/os/cairn-core/src/fleet/resident_relay.rs
+    - src-tauri/os/cairn-core/src/fleet/service_placement.rs
+    - src-tauri/os/cairn-common/src/executor_protocol.rs
+    - src-tauri/os/cairn-common/src/wire_vocabulary.rs
+    - src-tauri/cairn-transport/src/routes/executor.rs
+    - src-tauri/cairn-transport/src/server.rs
+    - scripts/check-executor-protocol*
+    - scripts/executor-wire-paths.json
+    - scripts/lib/executor-protocol-headings.ts
+    - src-tauri/os/cairn-common/src/executor_protocol_ledger.rs
+    - fixtures/executor-protocol-ledger-cases.json
+  approvals-contract:
+    command: bun run approvals:contract:check
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    impact:
+    - api/src/lib/approvals.ts
+    - api/src/lib/approvals-companion.ts
+    - api/src/lib/app-attest.ts
+    - src-tauri/os/cairn-common/src/approvals.rs
+    - fixtures/approvals/**
+    - contracts/**
+    - scripts/approvals-*
+  containment-inventory:
+    command: bun run containment:inventory:check
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: write
+    impact:
+    - src-tauri/os/cairn-common/src/executor_protocol.rs
+    - docs/security/executor-containment.md
+    - scripts/containment-inventory-*
+    - package.json
+  # An unnamed `git init` takes the host's init.defaultBranch (`master` on the
+  # Linux executors, `main` on the Macs), so a fixture built that way can pass
+  # vacuously on one platform and fail on the other (cairn/5478). Its own lane
+  # because the scan covers every tracked source file, which no crate-scoped
+  # rust-tests selection would rerun for a diff in another crate.
+  git-init-branch:
+    command: bun run check:git-init-branch
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+    impact:
+    - src-tauri/**/*.rs
+    - scripts/**
+    - src/**
+    - packages/**
+    - api/**
+    - web/**
+    - package.json
+  # NTFS cannot hold a `:` (or the rest of the set the script names) in a file
+  # name, so git for Windows refuses the checkout and the executor quarantines
+  # every build slot that tries: one merged name took the fleet's only Windows
+  # executor offline for every later commit (cairn/5868). No `impact`, because
+  # an added or renamed path anywhere in the tree is an input.
+  portable-paths:
+    command: bun run check:portable-paths
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+  # The home retention contract's tests (tenet 1446, cairn/6761) had a write
+  # lane, home-coverage, until cairn/7557: it was a cargo test, so it broke the
+  # compile-free write rule (31 s average). They are cairn-common lib tests, and
+  # rust-tests' related selection runs them for every file that lane keyed on:
+  # home_retention.rs, home_retention/**, executor_paths.rs, paths.rs and
+  # runtime.rs each select `home_retention` (checked against the real planner
+  # on 11-24). The registry's source scan rides rust-tests' main full run.
+  # At review, still the one gate: 932 isolated bun tests take about 3 s warm.
+  api:
+    command: bun run test:api
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: gate
+    when: review
+    impact:
+    - api/**
+    - scripts/test-api.ts
+    - scripts/lib/bun-runtime-pin.ts
+    - scripts/lib/structured-test-result.ts
+    - package.json
+  typecheck:
+    command: bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    scope: ts:cairn
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-ui:
+    command: cd packages/ui && bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    scope: ts:@cairn/ui
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # Each package typecheck from here to typecheck-web reads its package's own
+  # tsconfig, so a green root `typecheck` implies none of them (web's sets
+  # noUncheckedIndexedAccess and the root's does not). Each is on the main
+  # cadence because otherwise its red on main is first seen from a stranger's
+  # branch (cairn/5846).
+  typecheck-page-kit:
+    command: cd packages/page-kit && bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: review
+    scope: ts:@cairn/page-kit
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-chat-stream:
+    command: bun run check:chat-stream
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: review
+    scope: ts:@cairn/chat-stream
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-sdk:
+    command: cd packages/sdk && bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    scope: ts:@cairn/sdk
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-scripts:
+    command: bunx --bun tsc --noEmit -p scripts/tsconfig.json
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: review
+    scope: ts:scripts
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-harness:
+    command: cd packages/harness && bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    scope: ts:@cairn/harness
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  typecheck-web:
+    command: cd web && bunx --bun tsc --noEmit
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    scope: ts:cairn-web
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # eslint over src/. On a branch the verdict is what the branch adds over its
+  # merge base's recorded findings, so a red main no longer makes every branch
+  # red (cairn/5851); on main it is the whole tree. The harness scripts are
+  # inputs because they decide the verdict.
+  lint:
+    command: bun run check:lint
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    impact:
+    - src/**
+    - eslint.config.*
+    - tsconfig*.json
+    - package.json
+    - bun.lock
+    - scripts/check-lint.ts
+    - scripts/lib/adapters/eslint.ts
+    - scripts/lib/eslint-lint-result.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/lint-report.ts
+    - scripts/lib/structured-test-result.ts
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # Off the main cadence: knip's findings are charged to the change (CAIRN-2096),
+  # and main measured against itself is an empty change, so a main row would be
+  # green having gated nothing; forcing full strictness instead would be red on
+  # the repository's standing knip findings, by construction.
+  dead-code:
+    command: bun run check:dead
+    baseRelative: true
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    impact:
+    - src/**
+    - packages/ui/**
+    - packages/sdk/**
+    - package.json
+    - bun.lock
+  # Main cadence only (cairn/7557). clippy cannot share the review wave's test
+  # build (it writes check-mode metadata, not test binaries), and a warm pass
+  # averaged 804 s on 11-24, more than the whole review budget. Scoping it to
+  # the touched crates' cone is its own `-p` feature universe per cone, which
+  # cairn/7557 measured at about 1,400 s the first time a cell meets a
+  # cairn-core cone. On main the command is full-strict (`check:rust:full`,
+  # CAIRN_CHECK_RAW=1): main measured against itself has no diff to attribute
+  # findings to, so every finding gates. Its first rows are red on the 9
+  # findings main carried on 11-24 until they are fixed. A check request on a
+  # branch runs the same full-strict command.
+  rust-lint:
+    command: bun run check:rust
+    fullCommand: bun run check:rust:full
+    baseRelative: true
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    when: main
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    impact:
+    - src-tauri/**/*.rs
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+    - src-tauri/.cargo/**
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    - src-tauri/turso_migrations/**
+    - src-tauri/os/cairn-core/tests/fixtures/**
+    - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
+    - recipes/**
+    - agents/thread.md
+    - scripts/**
+    - package.json
+    - bun.lock
+  # The public mirror's private-path and subscription-content guards on the
+  # branch, without assembling or building anything (about 0.4 s warm). A PR
+  # that adds or edits a subscription-marker line in a published file goes red
+  # here and carries its reviewed scripts/mirror-os.allow entry in its own diff,
+  # instead of stopping publication from main's external-host after the merge
+  # (cairn/7394). Removed with the allowlist and content guard once the
+  # release-time cutover lands (cairn/6109). The impact is what the guard reads:
+  # the published crates, MIRROR_ASSETS (scripts/mirror-os.ts), and the
+  # allowlist.
+  mirror-guard:
+    command: bun run check:mirror-guard
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+    impact:
+    - src-tauri/os/**
+    - fixtures/approvals/**
+    - fixtures/executor-protocol-ledger-cases.json
+    - packages/ui/src/actions/definitions.ts
+    - packages/ui/src/actions/types.ts
+    - scripts/cache-wrapper.sh
+    - scripts/lib/fence-violation-stream.sudoers-command
+    - src-tauri/packs/axon/services/**
+    - src-tauri/packs/core/recipes/**
+    - src-tauri/resources/schemas/**
+    - src-tauri/thread_migrations/**
+    - src-tauri/turso_migrations/**
+    - scripts/mirror-os.ts
+    - scripts/mirror-os.allow
+    - scripts/check-mirror-guard.ts
+    - scripts/lib/**
+    - .cairn/config.yaml
+    - .cairn/services/echo/main.ts
+    - .cairn/services/echo/service.yaml
+    - .cairn/services/judge/main.ts
+    - .cairn/services/judge/service.yaml
+    - src-tauri/packs/core/agents/build.md
+    - src-tauri/packs/core/agents/planner.md
+    - src-tauri/packs/core/agents/pr-review.md
+    - src-tauri/packs/core/responses/conveyor.md
+    - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
+    - src-tauri/search_migrations/**
+  # Main-only: no other lane builds the public mirror or the external host
+  # against it, so a mirror that no longer builds (a published crate an outside
+  # host can no longer use) has no other main row (cairn/5984). It runs the
+  # path and content guards too, but a branch sees those first from
+  # mirror-guard above. It is off review because it builds the mirror as a
+  # separate tree with its own target directory, so it can never share the
+  # review cell's build, and it costs 300 to 470 s on any src-tauri/os edit
+  # (cairn/6771). A mirror red is attributed to a range of coalesced merges and
+  # reaches testing the same day. A branch touching the mirror surface can ask
+  # for it on demand: `cairn check run external-host`.
+  external-host:
+    command: bun run check:external-host
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    - macos
+    when: main
+    policy: advisory
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    impact:
+    - examples/llm-host/**
+    # The check builds the whole public mirror, so any published crate or any
+    # file MIRROR_ASSETS (scripts/mirror-os.ts) carries can break it.
+    - src-tauri/os/**
+    - fixtures/approvals/**
+    - packages/ui/src/actions/definitions.ts
+    - packages/ui/src/actions/types.ts
+    - src-tauri/packs/core/recipes/**
+    - src-tauri/resources/schemas/**
+    - src-tauri/thread_migrations/**
+    - src-tauri/turso_migrations/**
+    - src-tauri/cairn-models-subscriptions/**
+    - src-tauri/Cargo.lock
+    - src-tauri/Cargo.toml
+    - scripts/mirror-os.ts
+    - scripts/mirror-os.allow
+    - scripts/check-external-host.ts
+    - scripts/lib/**
+    - .cairn/config.yaml
+    - .cairn/services/echo/main.ts
+    - .cairn/services/echo/service.yaml
+    - .cairn/services/judge/main.ts
+    - .cairn/services/judge/service.yaml
+    - src-tauri/packs/core/agents/build.md
+    - src-tauri/packs/core/agents/planner.md
+    - src-tauri/packs/core/agents/pr-review.md
+    - src-tauri/packs/core/responses/conveyor.md
+    - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
+    - src-tauri/search_migrations/**
+  # `--all-targets` compiles cairn-exec's dev-dependencies too, and through
+  # cairn-transport that is cairn-core and most of the workspace. A hand list of
+  # cairn-exec's direct crates left cairn-core out of the key, so a cairn-core
+  # compile red was reused on the head that fixed it (cairn/5268); `scope`
+  # derives the closure from the manifests, dev-dependencies included.
+  #
+  # Linux's rust-tests full run compiles the libraries and test targets of
+  # cairn-exec and
+  # cairn-common; macos-compile covers them on macOS.
+  # Main cadence only (cairn/6771): Windows is the one platform no other lane
+  # compiles, and a pass takes the fleet's one Windows machine about half an
+  # hour. The main cadence coalesces each lane to the newest tip, with at most
+  # one queued successor, and skips a tip whose inputs are unchanged; `scope`
+  # keys those inputs to the cairn-exec and cairn-common closure. One main lane
+  # therefore holds the machine less than a lane on every review did. The price
+  # is attribution: a red names a range of coalesced merges, not one PR.
+  # `cairn check run executor-windows-check --branch <ref>` answers a branch.
+  executor-windows-check:
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc --all-targets -p cairn-exec -p cairn-common
+    executor:
+      requiredToolchains:
+      - rust
+    verdictPlatforms:
+    - windows
+    when: main
+    scope:
+    - rust:cairn-exec
+    - rust:cairn-common
+    mainCadence:
+      platforms:
+      - windows
+      notify: testing
+  # Linux's rust-tests full run covers these crates' libraries and tests, and
+  # rust-lint covers every target. This covers
+  # every target of cairn-exec, cairn-common and cairn-core on macOS,
+  # cairn-core's under `test-utils` as the runner's `-p` supply spells it (a
+  # cairn-core test build without it is a compile_error! by design,
+  # cairn/6831). Since rust-tests' whole suite runs on Linux alone
+  # (cairn/7557), this is main's macOS compile, so the `cfg(target_os =
+  # "macos")` test modules (rebuilds/consumer among them) are red here in
+  # minutes. One command, not the former executor-macos-check and
+  # core-macos-check pair: each distinct `-p` set is its own feature universe,
+  # and on one bgsrv-mac slot (11-24) the merged command took 954 s where the
+  # two separate commands after it took 369 s and 1,182 s. `scope` derives the
+  # three crates' closures, dev-dependencies included (cairn/5268).
+  # `cairn check run macos-compile --branch <ref>` answers a branch.
+  macos-compile:
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-common -p cairn-core --features cairn-core/test-utils
+    executor:
+      requiredToolchains:
+      - rust
+    verdictPlatforms:
+    - macos
+    when: main
+    policy: advisory
+    scope:
+    - rust:cairn-exec
+    - rust:cairn-common
+    - rust:cairn-core
+    mainCadence:
+      platforms:
+      - macos
+      notify: testing
+  # The platform test selections (cairn/7557): the tests that exist because of
+  # `cfg(target_os = ...)` code, in crates whose dependency closures stop below
+  # cairn-core, so each lane compiles in seconds to minutes rather than the
+  # whole suite's half hour. cairn-exec's platform paths are compiled by
+  # macos-compile and executor-windows-check but not run: its test build pulls
+  # cairn-transport and cairn-core through its dev-dependencies. `test:rust
+  # suite` reports the fixed selection as the lane's whole suite, so a main row
+  # qualifies. Both lanes started red on 11-24 (cairn/7578).
+  #
+  # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
+  # (the Seatbelt profile) and cairn-common (launchd, process identity). 45 s
+  # on bgsrv-mac, 1,034 tests.
+  macos-tests:
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+      requiresMacosNestedSandboxWrite: true
+    verdictPlatforms:
+    - macos
+    when: main
+    policy: advisory
+    scope:
+    - rust:cairn-procmem
+    - rust:cairn-sandbox
+    - rust:cairn-common
+    impact:
+    - scripts/test-rust-nextest.ts
+    - scripts/lib/**
+    - src-tauri/.config/nextest.toml
+    - src-tauri/skip-manifest.toml
+    - src-tauri/os/cairn-db/plan-audit-allowlist.toml
+    - package.json
+    mainCadence:
+      platforms:
+      - macos
+      notify: testing
+  # Windows: cairn-procmem's native census and cairn-common's scheduled-task
+  # service and process identity (209 s on bgsrv-win for the three crates' whole
+  # lib suites). Not those whole suites: about 34 cairn-sandbox and cairn-common
+  # tests assume POSIX paths or LF checkouts, and cairn-sandbox has no Windows
+  # implementation, so they were never Windows-clean (cairn/7578).
+  windows-tests:
+    command: "bun run test:rust suite -p cairn-procmem -p cairn-common --lib --no-fail-fast -- platform::windows:: service::windows_task:: process_identity::"
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - windows
+    when: main
+    policy: advisory
+    scope:
+    - rust:cairn-procmem
+    - rust:cairn-common
+    impact:
+    - scripts/test-rust-nextest.ts
+    - scripts/lib/**
+    - src-tauri/.config/nextest.toml
+    - src-tauri/skip-manifest.toml
+    - src-tauri/os/cairn-db/plan-audit-allowlist.toml
+    - package.json
+    mainCadence:
+      platforms:
+      - windows
+      notify: testing
+  # The whole-surface Rust audits that had review lanes of their own
+  # (rust-write-pins, tls-sole-loader, plan-audit) ride rust-tests since
+  # cairn/7557. Each compiled its own `-p` feature universe, which shared
+  # nothing with the review wave's workspace compile (rust-write-pins alone
+  # averaged 1,745 s). Their tests are all in nextest's default profile, so
+  # main's Linux whole-suite rust-tests row runs and records each one per test,
+  # keyed on every path an audited name can enter by (src-tauri/**, every
+  # manifest, the declared out-of-tree inputs), and a branch's related selection
+  # runs them whenever it touches their crates. A cross-crate break (a TLS
+  # client added in another crate, a command registered without its
+  # classification) is therefore seen on main, attributed to a range of
+  # coalesced merges. One verdict on a branch, by hand:
+  #  - invoke admission: bun run test:rust -p cairn-core -p cairn-transport --lib -- routes::invoke::admission:: routes::invoke::tests::
+  #  - check-input graph: bun run test:rust -p cairn-core --lib -- execution::inputs::tests::
+  #  - pack skills: bun run test:rust -p cairn-core --lib -- config::skills::tests::bundled_skills_load_and_include_workflows
+  #  - TLS sole loader: bun run test:rust -p cairn-tls --test sole_loader -- --exact only_cairn_tls_loads_the_platform_root_store
+  #  - plan audit: bun run test:rust -p cairn-db --lib -- storage::plan_audit::
+  #
+  # A branch runs the changed files' related selection and nothing else; every
+  # other test runs in fullCommand on the main cadence below (docs/checks.md,
+  # "The branch lane runs the change's tests; the whole suite runs on main").
+  # Evidence that a budgeted pass over the rest catches no branch's red and
+  # re-reports main's: cairn/5488.
+  #
+  # The related run compiles every workspace test target in one feature
+  # universe (tenet 1285), the review wave's only Rust compile. cairn/7557
+  # re-measured the alternative on one warm fedora slot: `-p` wins low in the
+  # graph (a cairn-common edit 32 s the first time, then 7 s, against 108 s for
+  # the workspace build), but a cairn-core edit cost 1,419 s the first time a
+  # cell met that `-p` set and 123 s after, against 146 s.
+  #
+  # The whole suite runs on Linux only (cairn/7557): the macOS row averaged
+  # 2,918 s, and the platform-gated code it covered is held by macos-compile,
+  # macos-tests, executor-windows-check and windows-tests.
+  rust-tests:
+    command: bun run test:rust {changedFiles}
+    fullCommand: bun run test:rust:full
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+      requiresMacosNestedSandboxWrite: true
+    verdictPlatforms:
+    - linux
+    - macos
+    verdictEnvironment:
+    - CAIRN_SYNC_TESTS_OPTIONAL
+    - CAIRN_TEST_SYNC_URL
+    when: review
+    # This list is the lane's reuse key. It is a glob list, not a `scope`, so it
+    # folds no extraInputs on its own: every out-of-tree file a crate declares
+    # is restated here, and scripts/lib/rust-related.test.ts holds the two
+    # lists equal. The whole cargo workspace is one entry because every run
+    # compiles all of its test targets, and its crates' tests read packs,
+    # schemas, migrations and each other's fixtures.
+    #
+    # Apart from scan-only inputs, an entry outside src-tauri/ is one of three
+    # things, and the selection has
+    # to agree with each: an input a crate declares under extraInputs, which
+    # selects that crate; the repo-root toolchain pin, which selects
+    # everything; or the bun runner's own inputs (scripts/**, package.json,
+    # bun.lock), which key the lane so an older runner's verdict is never
+    # reused; a change to the runner's own closure selects its canary
+    # (RUNNER_CANARY in scripts/lib/rust-related.ts) so the changed runner runs.
+    # scripts/lib/input-reads.test.ts fails when a crate's source reads a file
+    # this list or the declarations miss. Source-scan inputs also key this lane:
+    # main's full run ignores the default filter and records scans per test,
+    # with failures notified to testing. Related review runs still exclude them.
+    # A branch can ask: `bun run test:rust --profile source-scans --no-fail-fast`.
+    impact:
+    - src-tauri/**
+    - rust-toolchain*
+    - .cairn/config.yaml
+    - .cairn/services/echo/**
+    - .cairn/services/judge/**
+    - fixtures/approvals/phone-contract-v1.json
+    - fixtures/approvals/runner-routes-v1.json
+    - fixtures/executor-protocol-ledger-cases.json
+    - fixtures/executor-wire-vocabulary-frames.json
+    - fixtures/substrate-health-snapshot.json
+    - packages/*/package.json
+    - packages/*/tsconfig.json
+    - packages/runtime-files.json
+    - packages/ui/src/actions/definitions.ts
+    - packages/ui/src/actions/types.ts
+    - docs/**
+    - .cairn/skills/**
+    # Node's path.matchesGlob excludes dotfiles; globset already includes them.
+    - .cairn/skills/**/.*
+    - packages/ui/src/**/*.ts
+    - packages/ui/src/**/*.tsx
+    - packages/ui/src/transport/desktopLocalCommands.json
+    - src/**/*.ts
+    - src/**/*.tsx
+    - src/test/fixtures/text-template.json
+    - tsconfig.json
+    - tsconfig.node.json
+    - web/package.json
+    - web/tsconfig.json
+    - scripts/**
+    - package.json
+    - bun.lock
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  frontend-tests:
+    command: bun run test:frontend:scoped
+    # What the main cadence and manual runs execute. The scoped form selects
+    # from the branch's changed files; on main's tip there are none, and its
+    # empty selection would never qualify as main's row.
+    fullCommand: bun run test:frontend
+    executor:
+      requiredToolchains:
+      - bun
+    timeout: 180
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    # Every workspace whose tests vitest.config.ts runs, so the key folds each
+    # one's sources and extraInputs (scripts/lib/input-reads.test.ts holds the
+    # two to each other).
+    scope:
+    - ts:cairn
+    - ts:@cairn/ui
+    - ts:@cairn/sdk
+    - ts:@cairn/harness
+    - ts:@cairn/page-kit
+    - ts:cairn-web
+    - ts:scripts
+  # The self-skip census audits every `.rs` under src-tauri against the skip
+  # manifest. Neither is a frontend-tests input, so there its verdict was reused
+  # across the very change that broke or fixed it (cairn/5645). `suite` reports
+  # the run as this lane's whole suite, which a main-cadence row needs.
+  skip-census:
+    command: bun run test:frontend suite scripts/lib/skip-ledger.test.ts
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+    timeout: 120
+    impact:
+    - src-tauri/**/*.rs
+    - src-tauri/skip-manifest.toml
+    # The runner and its import closure, and the vitest config and setup every
+    # test file loads.
+    - scripts/test-frontend.ts
+    - scripts/lib/**
+    - vitest.config.ts
+    - src/test/setup.ts
+    - src/test/browserPolyfills.ts
+    - package.json
+    - bun.lock
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # The input-read audit (cairn/4388): every file a crate or workspace can be
+  # seen to read is in its readers' lanes' keys and selects their tests. It
+  # reads every source in the tree, every manifest, this config and the files
+  # those sources name, so it declares no inputs and keys on the whole tree;
+  # any narrower key would reuse its verdict across the very change that adds
+  # an undeclared read.
+  input-reads:
+    command: bun run test:frontend suite scripts/lib/input-reads.test.ts
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: write
+    timeout: 120
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # The frontend's URI grammar module (tenet 1435): builds cairn-uri-wasm for
+  # wasm32 and holds it byte-for-byte to the native build on every sample.
+  # Placement has no name for the wasm32 target, so build-uri-wasm.ts adds it to
+  # the pinned toolchain itself (never via rust-toolchain.toml `targets`, which
+  # would put the wasm std on every build), and fetches the pinned wasm-bindgen
+  # through pinned-download with its digest. Measured on bginf-sp2: 22s with no
+  # wasm32 build cache, 1s warm. At review, because it is a wasm32 cargo build.
+  # The recorded write rows averaged 20 s.
+  # It also asserts the copy committed into packages/ui/src/uri-wasm (what the
+  # frontend imports, so frontend lanes need only bun) is what these inputs
+  # build: text files byte for byte, the module by input digest and, on the
+  # architecture that built it, byte for byte. A hand edit to the copy or a
+  # grammar change without `bun run build:uri-wasm` turns it red.
+  uri-wasm:
+    command: bun run test:uri-wasm
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    policy: advisory
+    when: review
+    scope: rust:cairn-uri-wasm
+    impact:
+    - src-tauri/os/cairn-uri/**
+    - src-tauri/os/cairn-uri-wasm/**
+    - packages/ui/src/uri-wasm/**
+    - scripts/build-uri-wasm.ts
+    - scripts/lib/json-schema-ts.ts
+    - scripts/lib/wasm-tools.ts
+    - scripts/lib/pinned-download.ts
+    - scripts/lib/sidecars.ts
+    - package.json
+    - rust-toolchain.toml
+    - src-tauri/Cargo.toml
+    - src-tauri/Cargo.lock
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+  # Service packages keep bun:test suites beside their code: the project's own
+  # (.cairn/services/<id>/*.test.ts) and the documented examples
+  # (docs/examples/services/<id>/*.test.ts). No vitest glob reaches either, so
+  # frontend-tests never runs them; this lane is the one that does.
+  project-services:
+    command: bun test ./.cairn/services ./docs/examples/services
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    policy: advisory
+    when: write
+    timeout: 120
+    impact:
+    - .cairn/services/**
+    - docs/examples/services/**
+    # What a service imports: the SDK, and the Bun pin and lockfile.
+    - packages/sdk/src/**
+    - package.json
+    - bun.lock
+  frontend-build:
+    command: bunx --bun vite build
+    executor:
+      requiredToolchains:
+      - bun
+    verdictPlatforms:
+    - linux
+    - macos
+    when: review
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    scope: ts:cairn
+# Files a node reads that no manifest edge reaches. Check invalidation and the
+# test selection (scripts/lib/extra-inputs.ts) both honour these, so a declared
+# file both starts a lane and selects the node's tests, whichever node owns it.
+# scripts/lib/input-reads.test.ts finds the reads a node's source makes visibly
+# (include_str!, CARGO_MANIFEST_DIR paths, relative imports, a test's
+# import.meta paths) and fails while one is undeclared; a read it cannot see
+# (a manifest list built in code, a build script's walk) is declared by hand.
+extraInputs:
+  # Fixture and contract generators compile API source outside the Bun workspace graph.
+  ts:scripts:
+  # Publication conflict grace and the Rust actor share one heartbeat interval.
+  - src-tauri/os/cairn-core/src/publications/heartbeat.json
+  # The fleet wire inventory pin checks the protocol lane's impact coverage.
+  - .cairn/config.yaml
+  - api/**
+  # Cross-language pin test reads the backend synthetic-workspace import list.
+  - src-tauri/os/cairn-core/src/execution/inputs.rs
+  # Tests that hold scripts to the Rust, workflow and doc files they mirror.
+  - .github/workflows/**
+  - docs/releases.md
+  # The Linux setup script installs the executor account's Rust at this pin.
+  - rust-toolchain.toml
+  - fixtures/executor-protocol-ledger-cases.json
+  - infra/sync-supervisor/**
+  - src-tauri/Cargo.lock
+  - src-tauri/Cargo.toml
+  - src-tauri/tauri.conf.json
+  - src-tauri/os/cairn-common/src/service/executor-task.xml
+  - src-tauri/os/cairn-common/src/service/windows_task.rs
+  - src-tauri/os/cairn-core/src/execution/checks.rs
+  - src-tauri/os/cairn-db/src/storage/migration_files.rs
+  - src-tauri/os/cairn-db/src/storage/migrations.rs
+  - src-tauri/os/cairn-db/src/storage/retention.rs
+  - src-tauri/os/cairn-uri-wasm/Cargo.toml
+  - src-tauri/.config/nextest.toml
+  ts:cairn:
+  - fixtures/substrate-health-snapshot.json
+  - logo-vec.svg
+  - scripts/**
+  # Imported by the app as its preset-name list; published by cairn-workflow.
+  - src-tauri/os/cairn-workflow/preset-schema-names.json
+  # The PackItemKind mirror test reads the Rust enum it mirrors.
+  - src-tauri/os/cairn-packs/src/manifest.rs
+  # Contract tests import the page shell and import map the backend serves,
+  # the bundle config, and the marketing site's hero fixture.
+  - src-tauri/cairn-transport/src/routes/pages_shell.js
+  - src-tauri/os/cairn-core/src/pages/page_imports.js
+  - src-tauri/tauri.conf.json
+  - web/src/components/scenes/heroFixture.ts
+  # Read through computed paths the input-read audit cannot follow: the
+  # QUERY_KEYS parity test (toolFormatters/read.test.tsx) rebuilds the backend's
+  # split-key set from these, and realPele.test.ts renders every docs page's
+  # mermaid blocks.
+  - src-tauri/os/cairn-common/src/query.rs
+  - src-tauri/os/cairn-common/src/contract/*.rs
+  - docs/**/*.md
+  ts:@cairn/page-kit:
+  # The headless host runs the app's own page bridge.
+  - src-tauri/os/cairn-core/src/pages/page_imports.js
+  - src/lib/pages/bridge.ts
+  - src/lib/pages/protocol.ts
+  ts:@cairn/ui:
+  - fixtures/substrate-health-snapshot.json
+  # models.test.ts imports the golden file cairn-core's catalog test writes.
+  - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
+  rust:cairn-config:
+  # project_settings.rs parses the live config.
+  - .cairn/config.yaml
+  rust:cairn-core:
+  - scripts/executor-wire-paths.json
+  # execution/checks.rs tests include the live config and package.json;
+  # build.rs generates its action table from the UI action manifest.
+  - .cairn/config.yaml
+  - package.json
+  - packages/ui/src/actions/definitions.ts
+  - packages/ui/src/actions/types.ts
+  # execution/inputs.rs derives the real project graph from these manifests,
+  # listed in code rather than read through a path the audit can follow.
+  - tsconfig.json
+  - tsconfig.node.json
+  - packages/*/package.json
+  - packages/*/tsconfig.json
+  - web/package.json
+  - web/tsconfig.json
+  # project_services tests embed the project's example services; approvals
+  # tests share the runner-route contract with the phone.
+  - .cairn/services/echo/**
+  - .cairn/services/judge/**
+  - fixtures/approvals/runner-routes-v1.json
+  # The text-template contract cases the frontend's renderer shares.
+  - src/test/fixtures/text-template.json
+  # The iOS wire generator example embeds the companion protocol it renders.
+  - src-tauri/os/cairn-common/src/companion_protocol.rs
+  # orchestrator/build_services.rs ships and installs the cache wrapper.
+  - scripts/cache-wrapper.sh
+  # runtime.rs embeds the Cairn runtime package file rule release staging reads,
+  # and its tests run that staging script to hold the two file sets equal.
+  - packages/runtime-files.json
+  - scripts/stage-workflow-runtime.ts
+  rust:cairn-common:
+  - fixtures/approvals/phone-contract-v1.json
+  - fixtures/approvals/runner-routes-v1.json
+  - fixtures/executor-protocol-ledger-cases.json
+  - fixtures/executor-wire-vocabulary-frames.json
+  - fixtures/substrate-health-snapshot.json
+  rust:cairn-db:
+  # The fleet plan audit reads the production query literals.
+  - src-tauri/os/cairn-core/src/fleet/runner_events.rs
+  - src-tauri/os/cairn-core/src/fleet/absence.rs
+  # render.rs pins its output to the read batch renderer's.
+  - src-tauri/os/cairn-core/src/mcp/handlers/read/batch.rs
+  rust:cairn-exec:
+  # build_prerequisites.rs include_str!s the runner setup scripts, and
+  # publish_isolation.rs the isolation script; build.rs embeds the libraries
+  # they source and the sudoers pins the isolation library reads.
+  - scripts/setup-self-hosted-runner-*
+  - scripts/check-runner-isolation.sh
+  - scripts/lib/*.sudoers-command
+  - scripts/lib/*.sh
+  - scripts/lib/volume-discard.sudoers-command
+  rust:cairn-llm-wire:
+  # The stream parser is pinned to cairn-models' captured init frames.
+  - src-tauri/os/cairn-models/tests/fixtures/claude_init_*.json
+  rust:cairn-models:
+  # The real-CLI interrupt-context cases pin the host suspension markers.
+  - src-tauri/os/cairn-core/src/mcp/handlers/owned_wait.rs
+  - src-tauri/os/cairn-core/src/mcp/handlers/run/mod.rs
+  rust:cairn-orch:
+  - scripts/install-orch.sh
+  rust:cairn-sandbox:
+  - scripts/lib/fence-violation-stream.sudoers-command
+  rust:cairn-voice:
+  # build.rs runs these to prepare the parakeet source.
+  - scripts/lib/pinned-sources.ts
+  - scripts/lib/pinned-download.ts
+  - scripts/prepare-parakeet-source.ts
+landing:
+  # Sequential identifiers a branch authors as NEXT and the store binds when
+  # the branch lands on main: NEXT_name.sql takes main's next migration number,
+  # and a `/// Version NEXT` heading takes the next protocol version. Neither
+  # is ever renumbered by hand. Read from the commit being landed onto.
+  identifiers:
+    migration:
+      kind: numbered-file
+      directory: src-tauri/turso_migrations
+      width: 4
+    executor-protocol:
+      kind: version-heading
+      file: src-tauri/os/cairn-common/src/executor_protocol.rs
+      anchor: EXECUTOR_PROTOCOL_VERSION
+  # Registries two branches append to independently. A conflict inside one of
+  # their lists is settled element-wise (both sides' entries kept, base order,
+  # the landed side's first) instead of handed to an agent; anything else in
+  # these files stays a line conflict. Read from the commit being landed onto.
+  merge:
+  - paths:
+    - src-tauri/os/cairn-db/src/storage/migrations.rs
+    - src-tauri/**/mod.rs
+    - src-tauri/**/lib.rs
+    kind: ordered-set
+  - paths:
+    - src-tauri/os/cairn-common/src/executor_protocol.rs
+    kind: version-paragraphs
+    anchor: EXECUTOR_PROTOCOL_VERSION
+  # Committed outputs a command derives from sources. When EVERY conflict of a
+  # replay falls inside these globs, the replay lands taking the branch's bytes,
+  # marks them stale, and a batch placed on a machine matching `executor` runs
+  # `regenerate` then `check` at the branch head and seals the result as its own
+  # commit (docs/jj-migration.md, "Declared regenerable paths"). Any other conflict
+  # stays a conflict. Read from the commit being landed onto.
+  regenerate:
+  # The URI grammar's generated wasm pair; uri-parity owns it and the uri-wasm
+  # lane. build-uri-wasm.ts provisions the wasm32 target and the pinned
+  # wasm-bindgen itself, so a machine needs only bun and rust.
+  - paths:
+    - packages/ui/src/uri-wasm/**
+    regenerate: bun run build:uri-wasm
+    check: bun run build:uri-wasm --check
+    executor:
+      requiredToolchains: [bun, rust]
+    timeout: 900
+    # The lane that proves the pair fresh at a head; its pass clears a failed
+    # regeneration. A check whose impact merely includes the pair does not.
+    lane: uri-wasm
+pinBumps:
+  codex:
+    pin: src-tauri/os/cairn-models/codex-pin.json
+    frozen: [integration]
+    checks: [codex-pin, codex-contract]
+    platforms: [linux, macos]
+  claude:
+    pin: src-tauri/os/cairn-models/claude-pin.json
+    frozen: [integration]
+    checks: [claude-pin, claude-contract]
+    platforms: [linux, macos]
+# Commands an operator may approve by name (docs/checks.md, "Approved
+# commands"). Read from main's tip, never a branch's.
+approvedCommands:
+  bump:
+    label: Bump Cairn's version
+    consequence: >-
+      Moves the unreleased changelog entries into changelog for {version}, sets {version} in
+      package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml and src-tauri/Cargo.lock,
+      lands that one commit on main, then rebuilds and reinstalls the desktop app
+      at exactly that commit. Does not push a release tag.
+    params:
+      version:
+        type: releaseVersion
+        current: {path: package.json, jsonKey: version}
+    command: bun run bumpver --files-only {version}
+    executor: {requiredToolchains: [bun, rust]}
+    timeout: 600
+    lands:
+      paths: [package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock, changelog/**]
+      message: "Bump version to {version}"
+    then: rebuild
+# Measured, never gating: the /checks header reports each review wave's wall
+# time against this, with the critical cell's queue/compile/test split.
+checkBudgets:
+  reviewWaveSeconds: 120
+# Executor-protocol targets Cairn's publication actor builds and uploads on a
+# publishOnly executor instead of GitHub Actions (docs/releases.md, "Publish as
+# placement"). The workflow's planner reads this same list
+# (--cairn-owned-targets-from-config) and leaves these targets alone.
+publish:
+  liveTargets:
+  - x86_64-unknown-linux-gnu
+  - aarch64-unknown-linux-gnu

@@ -1,0 +1,7 @@
+name: Echo
+description: Says back what it was sent and who sent it. The reference fixture for project services.
+start: on_demand
+limits:
+  memoryMb: 128
+  concurrency: 4
+  callTimeoutSeconds: 10

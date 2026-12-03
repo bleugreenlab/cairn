@@ -1,0 +1,7 @@
+name: Judge
+description: Runs a submission against its tests in a confined, verdict-only Cairn batch and returns the verdict.
+start: on_demand
+limits:
+  memoryMb: 256
+  concurrency: 4
+  callTimeoutSeconds: 60
