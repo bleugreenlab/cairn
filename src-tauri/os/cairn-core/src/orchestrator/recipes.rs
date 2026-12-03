@@ -55,6 +55,8 @@ impl ConfigResource for RecipeResource {
     const ENTITY_TYPE: &'static str = "recipe";
     const TABLE: &'static str = "recipes";
     const SUBDIR: &'static str = "recipes";
+    const LIBRARY_KIND: cairn_config::library::LibraryKind =
+        cairn_config::library::LibraryKind::Recipe;
     const GET_SEARCHES_ALL_PROJECTS: bool = false;
     const UPDATE_SEARCHES_ALL_PROJECTS: bool = false;
 

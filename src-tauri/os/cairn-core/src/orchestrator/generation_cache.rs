@@ -343,6 +343,7 @@ pub(crate) struct ProjectionInvalidatingEmitter {
     inner: Arc<dyn EventEmitter>,
     pending_deliveries: Arc<PendingDeliveriesCache>,
     gate_inputs: Arc<GateInputGenerations>,
+    context_lists: Arc<super::config_resource::ContextListCache>,
 }
 
 impl ProjectionInvalidatingEmitter {
@@ -350,11 +351,13 @@ impl ProjectionInvalidatingEmitter {
         inner: Arc<dyn EventEmitter>,
         pending_deliveries: Arc<PendingDeliveriesCache>,
         gate_inputs: Arc<GateInputGenerations>,
+        context_lists: Arc<super::config_resource::ContextListCache>,
     ) -> Self {
         Self {
             inner,
             pending_deliveries,
             gate_inputs,
+            context_lists,
         }
     }
 
@@ -363,6 +366,11 @@ impl ProjectionInvalidatingEmitter {
             return;
         };
         self.gate_inputs.note_table(table);
+        // A project's checkout path is the one database fact a context listing
+        // keeps; its file inputs are stamped, not announced.
+        if table == "projects" {
+            self.context_lists.forget_project_paths();
+        }
         self.note_pending_delivery_input(table, payload);
         let project_id = payload
             .get("projectId")
@@ -2734,6 +2742,7 @@ mod tests {
             frames.clone(),
             pending.clone(),
             gate_inputs.clone(),
+            Arc::default(),
         );
         Sidebar {
             emitter,

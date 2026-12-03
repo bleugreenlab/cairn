@@ -179,6 +179,7 @@ pub struct OrchestratorBuilder {
     notifier: Notifier,
     pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
     gate_inputs: Arc<generation_cache::GateInputGenerations>,
+    context_lists: Arc<config_resource::ContextListCache>,
     hold_sources: Arc<crate::notifications::HoldRegistry>,
     api_config: ApiConfig,
     effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
@@ -351,6 +352,7 @@ impl OrchestratorBuilder {
         );
         let _ = pending_deliveries_cache_slot.set(Arc::downgrade(&pending_deliveries_cache));
         let gate_inputs = Arc::new(generation_cache::GateInputGenerations::default());
+        let context_lists = Arc::new(config_resource::ContextListCache::default());
         // Stored status announces on the host's own emitter, as the caches'
         // publications do: an announcement is not a write.
         stored_status_announcements::install(&db, &services.emitter);
@@ -362,6 +364,7 @@ impl OrchestratorBuilder {
                 services.emitter.clone(),
                 pending_deliveries_cache.clone(),
                 gate_inputs.clone(),
+                context_lists.clone(),
             )),
             clock: services.clock.clone(),
             fs: services.fs.clone(),
@@ -401,6 +404,7 @@ impl OrchestratorBuilder {
             notifier,
             pending_deliveries_cache,
             gate_inputs,
+            context_lists,
             hold_sources,
             api_config: ApiConfig::default(),
             effect_tx: None,
@@ -892,6 +896,7 @@ impl OrchestratorBuilder {
             ),
             pending_deliveries_cache: self.pending_deliveries_cache,
             gate_inputs: self.gate_inputs,
+            context_lists: self.context_lists,
             hold_sources: self.hold_sources,
             operator_requests: Arc::new(
                 crate::operator_requests::registry::RequestRegistry::default(),
@@ -1668,6 +1673,10 @@ pub struct Orchestrator {
     /// What the channel router's gate sources key their staleness to, advanced
     /// by the same `db-change` decorator on each kind's input tables.
     pub(crate) gate_inputs: Arc<generation_cache::GateInputGenerations>,
+    /// The resolved agent, skill and recipe lists per project context; see
+    /// [`config_resource::ContextListCache`]. Its project paths are forgotten
+    /// by the same `db-change` decorator when a `projects` row changes.
+    pub(crate) context_lists: Arc<config_resource::ContextListCache>,
     /// The producers of hold entries in the notification center.
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
     /// Closed, runner-owned adapter slots; never populated from agent input.

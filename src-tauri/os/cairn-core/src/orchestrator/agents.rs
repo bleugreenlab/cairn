@@ -50,12 +50,19 @@ impl ConfigResource for AgentResource {
     const ENTITY_TYPE: &'static str = "agent";
     const TABLE: &'static str = "agent_configs";
     const SUBDIR: &'static str = "agents";
+    const LIBRARY_KIND: cairn_config::library::LibraryKind =
+        cairn_config::library::LibraryKind::Agent;
 
     fn list_files(
         config_dir: &Path,
         project_path: Option<&Path>,
     ) -> Result<Vec<ConfigResult<Self::File>>, String> {
         config_agents::list_agents(&LibraryRoots::at(config_dir, project_path))
+    }
+
+    /// Listing applies the user's pins over whichever layer an agent came from.
+    fn extra_list_inputs(config_dir: &Path) -> Vec<PathBuf> {
+        vec![cairn_config::agent_pins::pins_path(config_dir)]
     }
 
     fn get_file(

@@ -1,9 +1,14 @@
 //! Shared orchestration for workspace/project-scoped config resources.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use cairn_config::library::Origin;
+use cairn_config::file_memo::FileMemo;
+use cairn_config::library::{self, LibraryKind, Origin};
 
 use crate::config::ConfigResult;
 use crate::storage::{run_db_blocking, RowExt};
@@ -178,6 +183,9 @@ pub(crate) trait ConfigResource {
     const ENTITY_TYPE: &'static str;
     const TABLE: &'static str;
     const SUBDIR: &'static str;
+    /// The library kind `list_files` lists, which names the layer directories
+    /// a cached listing is stamped against.
+    const LIBRARY_KIND: LibraryKind;
     const GET_SEARCHES_ALL_PROJECTS: bool = true;
     const UPDATE_SEARCHES_ALL_PROJECTS: bool = true;
 
@@ -185,6 +193,11 @@ pub(crate) trait ConfigResource {
         config_dir: &Path,
         project_path: Option<&Path>,
     ) -> Result<Vec<ConfigResult<Self::File>>, String>;
+    /// Files outside the library layers that `list_files` also reads, so a
+    /// cached listing goes stale when one of them changes.
+    fn extra_list_inputs(_config_dir: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
     fn get_file(
         config_dir: &Path,
         id: &str,
@@ -303,6 +316,48 @@ pub struct InvalidConfig {
     pub(crate) error: String,
 }
 
+/// The parse error each invalid config file was last warned about.
+///
+/// Every listing re-reads every file, so without this a broken file in the
+/// workspace was warned about on every list call in every project (200 lines in
+/// 89 minutes for one agent). A file is warned about once per distinct error,
+/// and again only after it has loaded cleanly in between or its error changes.
+/// The file stays in every `InvalidConfig` result regardless; only the log line
+/// is deduplicated.
+fn warned_invalid() -> MutexGuard<'static, HashMap<PathBuf, String>> {
+    static WARNED: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    WARNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Warn that `path` was skipped for `error`, unless that was already said.
+/// Returns whether it logged.
+fn warn_invalid_once(entity_type: &str, path: &Path, error: &str) -> bool {
+    {
+        let mut warned = warned_invalid();
+        if warned.get(path).is_some_and(|said| said == error) {
+            return false;
+        }
+        warned.insert(path.to_path_buf(), error.to_string());
+    }
+    log::warn!("Skipping invalid {entity_type} config at {path:?}: {error}");
+    true
+}
+
+/// Forget the warnings of files that have since loaded cleanly, so breaking
+/// one again is warned about again.
+fn forget_warned(loaded: &[PathBuf]) {
+    let mut warned = warned_invalid();
+    if warned.is_empty() {
+        return;
+    }
+    for path in loaded {
+        warned.remove(path);
+    }
+}
+
 /// Log a dropped config file and record it as an `InvalidConfig`.
 fn record_invalid<R: ConfigResource>(
     path: &Path,
@@ -310,12 +365,7 @@ fn record_invalid<R: ConfigResource>(
     project_id: Option<String>,
     out: &mut Vec<InvalidConfig>,
 ) {
-    log::warn!(
-        "Skipping invalid {} config at {:?}: {}",
-        R::ENTITY_TYPE,
-        path,
-        error
-    );
+    warn_invalid_once(R::ENTITY_TYPE, path, &error);
     out.push(InvalidConfig {
         id: crate::config::id_from_path(path).unwrap_or_default(),
         entity_type: R::ENTITY_TYPE.to_string(),
@@ -722,73 +772,210 @@ pub(crate) fn delete_config<R: ConfigResource>(
     Ok(())
 }
 
+/// Move a project's legacy `config_disables` rows for agents, skills and
+/// recipes into its `contextualPackages` policy, once per project per process.
+///
+/// Nothing writes those rows any more (disabling an inherited agent, skill or
+/// recipe edits the project's settings), so once a project has migrated there
+/// is nothing left for a later call to find. Remembering that keeps the
+/// `config_disables` query off every context listing and session launch.
 pub(crate) fn migrate_contextual_disables_blocking(
     orch: &Orchestrator,
     project_id: &str,
     project_path: &Path,
 ) -> Result<usize, String> {
+    let cache = &orch.context_lists;
+    if cache.migrated_lock().contains(project_id) {
+        return Ok(0);
+    }
+    #[cfg(test)]
+    cache.migrations.fetch_add(1, Ordering::Relaxed);
     let db = orch.db.local.clone();
-    let project_id = project_id.to_string();
-    let project_path = project_path.to_path_buf();
-    run_db_blocking(move || async move {
-        crate::config_disables::migrate_contextual_disables(&db, &project_id, &project_path).await
-    })
+    let id = project_id.to_string();
+    let path = project_path.to_path_buf();
+    let moved = run_db_blocking(move || async move {
+        crate::config_disables::migrate_contextual_disables(&db, &id, &path).await
+    })?;
+    cache.migrated_lock().insert(project_id.to_string());
+    Ok(moved)
 }
 
-pub(crate) fn list_for_context<R: ConfigResource>(
+/// What a context listing is kept under: the resource kind, the project, and
+/// the project's trust and layer key as the resolver sees them. Trust lives in
+/// memory rather than in a file, so it is part of the key instead of a stamp.
+type ContextListKey = (&'static str, String, bool, String);
+
+/// A context listing that misses the cache and takes at least this long is
+/// logged at Info with its phases; a faster one at Debug.
+const SLOW_CONTEXT_LIST: Duration = Duration::from_millis(250);
+
+/// The resolved `list_*_for_context` answers, per resource kind and project.
+///
+/// A listing walks the project, workspace and every installed pack directory
+/// and parses every definition, which the pickers and trigger evaluation asked
+/// for many times a minute. Each answer is kept until a stat of one of the
+/// paths it was read from changes ([`library::list_inputs`], the resource's
+/// [`ConfigResource::extra_list_inputs`], the project's `.cairn/config.yaml`
+/// and the pack install records the contextual policy reads), or the
+/// project's trust changes. So every way a definition moves invalidates it by
+/// construction: a save through Cairn, a pin, a pack install, a trust grant,
+/// a hand edit, or a `git` merge into the checkout. A file modified within
+/// [`cairn_config::file_memo::STAMP_SETTLE`] is read afresh until it settles.
+///
+/// The project's checkout path is a database fact rather than a file. It is
+/// kept here too and forgotten whenever a `projects` row changes, which the
+/// post-commit `db-change` decorator
+/// (`generation_cache::ProjectionInvalidatingEmitter`) reports.
+#[derive(Default)]
+pub(crate) struct ContextListCache {
+    project_paths: Mutex<HashMap<String, PathBuf>>,
+    /// Advanced on every forget, so a lookup that raced one is not kept.
+    project_paths_generation: AtomicU64,
+    /// Projects whose legacy contextual disables this process has migrated.
+    migrated: Mutex<HashSet<String>>,
+    lists: FileMemo<ContextListKey, Arc<dyn Any + Send + Sync>>,
+    #[cfg(test)]
+    path_lookups: AtomicU64,
+    #[cfg(test)]
+    migrations: AtomicU64,
+}
+
+impl ContextListCache {
+    /// A `projects` row changed: a checkout may have moved, or a project gone.
+    pub(crate) fn forget_project_paths(&self) {
+        let mut paths = lock(&self.project_paths);
+        self.project_paths_generation.fetch_add(1, Ordering::AcqRel);
+        paths.clear();
+    }
+
+    fn project_path(&self, orch: &Orchestrator, project_id: &str) -> Result<PathBuf, String> {
+        let generation = {
+            let paths = lock(&self.project_paths);
+            if let Some(path) = paths.get(project_id) {
+                return Ok(path.clone());
+            }
+            self.project_paths_generation.load(Ordering::Acquire)
+        };
+        #[cfg(test)]
+        self.path_lookups.fetch_add(1, Ordering::Relaxed);
+        let path = orch.project_path(project_id)?;
+        let mut paths = lock(&self.project_paths);
+        if self.project_paths_generation.load(Ordering::Acquire) == generation {
+            paths.insert(project_id.to_string(), path.clone());
+        }
+        Ok(path)
+    }
+
+    fn migrated_lock(&self) -> MutexGuard<'_, HashSet<String>> {
+        lock(&self.migrated)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every definition of `R` in force for `project_id` (the project's own
+/// shadowing the workspace's and the packs'), narrowed by the project's
+/// contextual package policy and sorted by name. Served from
+/// [`ContextListCache`] while nothing it was read from has changed.
+pub(crate) fn list_for_context<R>(
     orch: &Orchestrator,
     project_id: &str,
-) -> Result<Vec<R::Config>, String> {
-    let project_path = orch.project_path(project_id)?;
+) -> Result<Vec<R::Config>, String>
+where
+    R: ConfigResource,
+    R::Config: Clone + Send + Sync + 'static,
+{
+    let started = Instant::now();
+    let cache = &orch.context_lists;
+    let project_path = cache.project_path(orch, project_id)?;
     migrate_contextual_disables_blocking(orch, project_id, &project_path)?;
-    let mut configs_map: HashMap<String, (R::Config, Vec<String>)> = HashMap::new();
+    let resolved = started.elapsed();
+
+    let layer = library::trust::project_layer(&project_path);
+    let mut inputs = library::list_inputs(&orch.config_dir, Some(&project_path), R::LIBRARY_KIND);
+    inputs.extend(R::extra_list_inputs(&orch.config_dir));
+    inputs.push(crate::config::project_settings::get_project_config_path(
+        &project_path,
+    ));
+    // The contextual policy names packs by the locks under the personal home
+    // (`load_contextual_packages`), which is `config_dir` outside tests.
+    inputs.extend(library::pack_install_inputs(
+        &cairn_common::paths::cairn_home(),
+    ));
+    let stamped = started.elapsed();
+
+    let key = (
+        R::ENTITY_TYPE,
+        project_id.to_string(),
+        layer.trust.is_trusted(),
+        layer.key,
+    );
+    let listed = cache.lists.get(key, &inputs, || {
+        let configs = compute_context_list::<R>(orch, project_id, &project_path)?;
+        let total = started.elapsed();
+        let level = if total >= SLOW_CONTEXT_LIST {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        log::log!(
+            level,
+            "context list computed kind={} project={project_id} configs={} inputs={} resolve_ms={} stamp_ms={} total_ms={}",
+            R::ENTITY_TYPE,
+            configs.len(),
+            inputs.len(),
+            resolved.as_millis(),
+            (stamped - resolved).as_millis(),
+            total.as_millis(),
+        );
+        Ok::<_, String>(Arc::new(configs) as Arc<dyn Any + Send + Sync>)
+    })?;
+    listed
+        .downcast_ref::<Vec<R::Config>>()
+        .cloned()
+        .ok_or_else(|| format!("cached {} context list has the wrong type", R::ENTITY_TYPE))
+}
+
+/// One walk over the project's roots: the project's definitions where it is
+/// trusted, else the workspace's and the packs'. Every definition carries the
+/// scope it came from, so the workspace layer needs no walk of its own.
+fn compute_context_list<R: ConfigResource>(
+    orch: &Orchestrator,
+    project_id: &str,
+    project_path: &Path,
+) -> Result<Vec<R::Config>, String> {
+    let walk = Instant::now();
+    let files = R::list_files(&orch.config_dir, Some(project_path))?;
+    let walk_ms = walk.elapsed().as_millis();
+
     let now = now_timestamp();
-
-    for result in R::list_files(&orch.config_dir, None)? {
+    let mut loaded = Vec::new();
+    let mut listed = Vec::new();
+    for result in files {
         match result {
             ConfigResult::Ok(file) => {
-                if !R::file_is_project_scoped(&file) {
-                    let bundles = R::file_bundles(&file).to_vec();
-                    let config = R::to_config(file, Some("default".to_string()), None, now);
-                    configs_map.insert(R::config_id(&config), (config, bundles));
-                }
+                loaded.push(R::primary_path(&file));
+                let bundles = R::file_bundles(&file).to_vec();
+                let config = if R::file_is_project_scoped(&file) {
+                    R::to_config(file, None, Some(project_id.to_string()), now)
+                } else {
+                    R::to_config(file, Some("default".to_string()), None, now)
+                };
+                listed.push((config, bundles));
             }
             ConfigResult::Err { path, error } => {
-                log::warn!(
-                    "Skipping invalid {} config at {:?}: {}",
-                    R::ENTITY_TYPE,
-                    path,
-                    error
-                );
+                warn_invalid_once(R::ENTITY_TYPE, &path, &error);
             }
         }
     }
+    forget_warned(&loaded);
 
-    for result in R::list_files(&orch.config_dir, Some(&project_path))? {
-        match result {
-            ConfigResult::Ok(file) => {
-                if R::file_is_project_scoped(&file) {
-                    let bundles = R::file_bundles(&file).to_vec();
-                    let config = R::to_config(file, None, Some(project_id.to_string()), now);
-                    configs_map.insert(R::config_id(&config), (config, bundles));
-                }
-            }
-            ConfigResult::Err { path, error } => {
-                if path.starts_with(&project_path) {
-                    log::warn!(
-                        "Skipping invalid {} config at {:?}: {}",
-                        R::ENTITY_TYPE,
-                        path,
-                        error
-                    );
-                }
-            }
-        }
-    }
-
-    let policy = crate::config::contextual_packages::load_contextual_packages(Some(&project_path));
-    let mut configs: Vec<R::Config> = configs_map
-        .into_values()
+    let policy_started = Instant::now();
+    let policy = crate::config::contextual_packages::load_contextual_packages(Some(project_path));
+    let mut configs: Vec<R::Config> = listed
+        .into_iter()
         .filter_map(|(config, bundles)| {
             policy
                 .is_selected(R::package_kind(), &R::config_id(&config), &bundles)
@@ -796,6 +983,11 @@ pub(crate) fn list_for_context<R: ConfigResource>(
         })
         .collect();
     sort_configs::<R>(&mut configs);
+    log::debug!(
+        "context list phases kind={} project={project_id} list_files_ms={walk_ms} policy_ms={}",
+        R::ENTITY_TYPE,
+        policy_started.elapsed().as_millis()
+    );
     Ok(configs)
 }
 
@@ -1293,5 +1485,307 @@ mod tests {
             origin_ref(&proj_origin, &proj_branch).is_none(),
             "project origin must not be pushed on a config scope change"
         );
+    }
+
+    mod context_lists {
+        use super::super::{forget_warned, warn_invalid_once};
+        use crate::config::library::{test_support, trust, LibraryKind, ProjectTrust};
+        use crate::db::DbState;
+        use crate::models::CreateAgentConfig;
+        use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::{LocalDb, SearchIndex};
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        const AGENT: &str = "---\nname: Planner\ndescription: plans\ntools: Read\n---\n\nprompt";
+
+        struct Fixture {
+            _temp: tempfile::TempDir,
+            config_dir: PathBuf,
+            project: PathBuf,
+            orch: Orchestrator,
+        }
+
+        impl Fixture {
+            /// A workspace agent and skill, a trusted project `p1` with its
+            /// own agent, and an orchestrator over them.
+            async fn new() -> Self {
+                let temp = tempfile::tempdir().unwrap();
+                let config_dir = temp.path().join("config");
+                let project = temp.path().join("project");
+                test_support::write_item(&config_dir, LibraryKind::Agent, "planner", AGENT);
+                test_support::write_item(
+                    &config_dir,
+                    LibraryKind::Skill,
+                    "writer",
+                    "---\nname: writer\ndescription: Writes\n---\n\nWrite.",
+                );
+                test_support::write_item(
+                    &test_support::project_root(&project),
+                    LibraryKind::Agent,
+                    "local",
+                    &AGENT.replace("Planner", "Local"),
+                );
+
+                let db = LocalDb::open_migrated_for_test(temp.path().join("test.db"))
+                    .await
+                    .unwrap();
+                let repo_path = project.to_string_lossy().into_owned();
+                db.write(move |conn| {
+                    let repo_path = repo_path.clone();
+                    Box::pin(async move {
+                        conn.execute(
+                            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at, is_workspace)
+                             VALUES ('p1', 'default', 'Proj', 'proj', ?1, 1, 1, 0)",
+                            (repo_path.as_str(),),
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+                crate::config::trust_for_test(&project, "proj");
+
+                let search =
+                    Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
+                let db = Arc::new(DbState::new(Arc::new(db), search));
+                let services = Arc::new(TestServicesBuilder::new().build());
+                let orch = OrchestratorBuilder::new(db, services, config_dir.clone()).build();
+                Self {
+                    _temp: temp,
+                    config_dir,
+                    project,
+                    orch,
+                }
+            }
+
+            /// Backdate everything past the stamp settle window, so what is
+            /// read next is kept rather than treated as racily clean.
+            fn settle(&self) {
+                let old = filetime::FileTime::from_system_time(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                );
+                for root in [&self.config_dir, &self.project] {
+                    for path in walk(root) {
+                        filetime::set_file_mtime(&path, old).unwrap();
+                    }
+                }
+            }
+
+            fn agent_ids(&self) -> Vec<String> {
+                self.orch
+                    .list_agents_for_context("p1")
+                    .unwrap()
+                    .into_iter()
+                    .map(|agent| agent.id)
+                    .collect()
+            }
+
+            fn fills(&self) -> u64 {
+                self.orch.context_lists.lists.fills()
+            }
+
+            /// Settle, then read the agents twice: the first read fills and the
+            /// second is served kept, so the change that follows has a kept
+            /// listing to invalidate.
+            fn warm(&self) {
+                self.settle();
+                self.agent_ids();
+                let filled = self.fills();
+                self.agent_ids();
+                assert_eq!(self.fills(), filled, "a settled listing is kept");
+            }
+        }
+
+        fn walk(root: &Path) -> Vec<PathBuf> {
+            let mut paths = vec![root.to_path_buf()];
+            if root.is_dir() {
+                for entry in std::fs::read_dir(root).unwrap().flatten() {
+                    paths.extend(walk(&entry.path()));
+                }
+            }
+            paths
+        }
+
+        /// Repeat listings are served without walking the library again,
+        /// without resolving the project's checkout again, and without
+        /// querying for legacy disables again.
+        #[tokio::test]
+        async fn repeat_listings_do_no_work_until_a_projects_row_changes() {
+            let f = Fixture::new().await;
+            f.settle();
+            for _ in 0..3 {
+                assert_eq!(f.agent_ids(), ["local", "planner"]);
+                assert_eq!(f.orch.list_skills_for_context("p1").unwrap().len(), 1);
+            }
+            let cache = &f.orch.context_lists;
+            assert_eq!(f.fills(), 2, "one walk per kind");
+            assert_eq!(cache.path_lookups.load(Ordering::Relaxed), 1);
+            assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
+
+            // A projects row may have moved the checkout, so the path is
+            // looked up again. Nothing the listing read changed, so it is not
+            // walked again, and the project stays migrated.
+            f.orch
+                .services
+                .emitter
+                .emit(
+                    "db-change",
+                    serde_json::json!({"table": "projects", "action": "update"}),
+                )
+                .unwrap();
+            assert_eq!(f.agent_ids(), ["local", "planner"]);
+            assert_eq!(cache.path_lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(f.fills(), 2);
+            assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
+        }
+
+        /// Every way a definition in a project's context can move reaches the
+        /// next listing, through Cairn or around it.
+        #[tokio::test]
+        async fn every_change_to_a_listing_input_reaches_the_next_listing() {
+            let f = Fixture::new().await;
+
+            f.warm();
+            f.orch
+                .create_agent_config(CreateAgentConfig {
+                    id: "helper".to_string(),
+                    name: "Helper".to_string(),
+                    description: "Helps".to_string(),
+                    prompt: "Help.".to_string(),
+                    models: Vec::new(),
+                    workspace_id: Some("default".to_string()),
+                    project_id: None,
+                    skills: None,
+                    fence: None,
+                    sandbox: None,
+                    on_escape: None,
+                    icon: None,
+                })
+                .unwrap();
+            assert!(f.agent_ids().contains(&"helper".to_string()), "created");
+
+            f.warm();
+            f.orch
+                .delete_agent_config("helper", None, Some("default"))
+                .unwrap();
+            assert!(!f.agent_ids().contains(&"helper".to_string()), "deleted");
+
+            f.warm();
+            std::fs::write(
+                cairn_config::agent_pins::pins_path(&f.config_dir),
+                "agents:\n  planner:\n    icon: rocket\n",
+            )
+            .unwrap();
+            let planner = f
+                .orch
+                .list_agents_for_context("p1")
+                .unwrap()
+                .into_iter()
+                .find(|agent| agent.id == "planner")
+                .unwrap();
+            assert_eq!(planner.icon.as_deref(), Some("rocket"), "pinned");
+
+            f.warm();
+            let mut settings =
+                crate::config::project_settings::load_project_settings_read_only(&f.project);
+            settings
+                .contextual_packages
+                .get_or_insert_default()
+                .disable(crate::config::contextual_packages::ContextualPackageRef {
+                    kind: crate::config::contextual_packages::ContextualPackageKind::Agent,
+                    id: "planner".to_string(),
+                });
+            crate::config::project_settings::save_project_settings(&f.project, &settings).unwrap();
+            assert_eq!(f.agent_ids(), ["local"], "disabled by the project");
+
+            f.warm();
+            test_support::install_pack_lock(&f.config_dir, "extras", &[]);
+            test_support::write_item(
+                &test_support::pack_root(&f.config_dir, "extras"),
+                LibraryKind::Agent,
+                "packer",
+                &AGENT.replace("Planner", "Packer"),
+            );
+            assert_eq!(f.agent_ids(), ["local", "packer"], "installed by a pack");
+
+            f.warm();
+            trust::set(&f.project, "proj", ProjectTrust::Untrusted);
+            assert_eq!(f.agent_ids(), ["packer"], "trust revoked");
+            trust::set(&f.project, "proj", ProjectTrust::Trusted);
+            assert_eq!(f.agent_ids(), ["local", "packer"], "trust granted");
+
+            f.warm();
+            test_support::write_item(
+                &test_support::project_root(&f.project),
+                LibraryKind::Agent,
+                "local",
+                &AGENT.replace("Planner", "Zeta"),
+            );
+            let names: Vec<String> = f
+                .orch
+                .list_agents_for_context("p1")
+                .unwrap()
+                .into_iter()
+                .map(|agent| agent.name)
+                .collect();
+            assert_eq!(names, ["Packer", "Zeta"], "edited by hand");
+        }
+
+        #[test]
+        fn an_invalid_config_is_warned_about_once_per_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("agents").join("broken.md");
+            assert!(warn_invalid_once("agent", &path, "bad frontmatter"));
+            assert!(!warn_invalid_once("agent", &path, "bad frontmatter"));
+            assert!(
+                warn_invalid_once("agent", &path, "another error"),
+                "a new error is news"
+            );
+            forget_warned(&[path.clone()]);
+            assert!(
+                warn_invalid_once("agent", &path, "another error"),
+                "breaking a file that loaded cleanly is news again"
+            );
+        }
+
+        /// A broken file is warned about once however often it is listed, and
+        /// stays in every invalid-config answer.
+        #[tokio::test]
+        async fn a_broken_agent_is_reported_every_time_and_warned_once() {
+            let f = Fixture::new().await;
+            let broken = test_support::write_item(
+                &f.config_dir,
+                LibraryKind::Agent,
+                "broken",
+                "---\nname: [unclosed\n---\n",
+            );
+            let mut errors = Vec::new();
+            for _ in 0..3 {
+                assert_eq!(f.agent_ids(), ["local", "planner"]);
+                let invalid = f
+                    .orch
+                    .list_invalid_configs(None, Some("p1"), Some("agent"))
+                    .unwrap();
+                let invalid = f
+                    .orch
+                    .list_invalid_configs(Some("default"), None, Some("agent"))
+                    .unwrap()
+                    .into_iter()
+                    .chain(invalid)
+                    .find(|config| Path::new(&config.path) == broken)
+                    .expect("the broken agent is reported");
+                errors.push(invalid.error);
+            }
+            errors.dedup();
+            assert_eq!(errors.len(), 1, "one error for one unchanged file");
+            assert!(
+                !warn_invalid_once("agent", &broken, &errors[0]),
+                "the listings already warned about it"
+            );
+        }
     }
 }

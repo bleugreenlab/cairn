@@ -971,6 +971,79 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
         .collect()
 }
 
+/// Every path whose metadata moves when what [`LibraryRoots::list`] would read
+/// for `kind` moves, under the roots `LibraryRoots::at(config_dir,
+/// project_path)` builds.
+///
+/// That is each layer's kind directory (project, workspace, and every pack
+/// directory present), its entries, and each entry directory's own entries (a
+/// skill's `SKILL.md`, a workflow's `workflow.yaml`), plus the pack install
+/// records that decide which pack layers exist ([`pack_install_inputs`]). A
+/// directory's own stamp moves when an entry is added, removed or renamed; an
+/// entry's moves when it is rewritten. So a value derived from a listing can be
+/// kept until one of these stamps changes (`crate::file_memo`) rather than
+/// reading and parsing every definition again, and an edit made outside the
+/// process, by hand or by `git`, is seen as surely as one made through it.
+///
+/// Project trust is not a file, so it is not among these: a cache of a listing
+/// keys by it instead. The list is sorted, so two calls over an unchanged tree
+/// return the same paths in the same order.
+pub fn list_inputs(
+    config_dir: &Path,
+    project_path: Option<&Path>,
+    kind: LibraryKind,
+) -> Vec<PathBuf> {
+    let (mut inputs, pack_dirs) = pack_inputs(config_dir);
+    let mut layers: Vec<PathBuf> = project_path
+        .map(|project| project.join(PROJECT_CONFIG_DIR).join(kind.dir()))
+        .into_iter()
+        .collect();
+    layers.push(config_dir.join(kind.dir()));
+    layers.extend(pack_dirs.iter().map(|dir| dir.join(kind.dir())));
+    for layer in layers {
+        inputs.push(layer.clone());
+        for entry in sorted_entries(&layer) {
+            let nested = entry.is_dir();
+            inputs.push(entry.clone());
+            if nested {
+                inputs.extend(sorted_entries(&entry));
+            }
+        }
+    }
+    inputs
+}
+
+/// The paths that decide which packs are installed in `config_dir` and what
+/// each one removed: the packs directory, and each pack's install lock and
+/// uninstall marker. What [`pack_layers`] and the pack ownership index read.
+pub fn pack_install_inputs(config_dir: &Path) -> Vec<PathBuf> {
+    pack_inputs(config_dir).0
+}
+
+fn pack_inputs(config_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let root = config_dir.join(pack::lock::PACKS_DIR);
+    let mut inputs = vec![root.clone()];
+    let mut pack_dirs = Vec::new();
+    for dir in sorted_entries(&root).into_iter().filter(|dir| dir.is_dir()) {
+        let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        inputs.push(pack::lock::lock_path(config_dir, id));
+        inputs.push(pack::lock::uninstall_marker_path(config_dir, id));
+        pack_dirs.push(dir);
+    }
+    (inputs, pack_dirs)
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    paths
+}
+
 /// The operator's trust decisions, keyed by project checkout path.
 ///
 /// cairn-core is the only writer: it loads every project's record at startup

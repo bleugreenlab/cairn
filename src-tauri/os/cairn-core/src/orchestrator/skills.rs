@@ -43,6 +43,8 @@ impl ConfigResource for SkillResource {
     const ENTITY_TYPE: &'static str = "skill";
     const TABLE: &'static str = "skill_configs";
     const SUBDIR: &'static str = "skills";
+    const LIBRARY_KIND: cairn_config::library::LibraryKind =
+        cairn_config::library::LibraryKind::Skill;
 
     fn list_files(
         config_dir: &Path,
