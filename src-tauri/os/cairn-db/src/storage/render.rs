@@ -695,9 +695,8 @@ fn header_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
 }
 
 fn label_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
-    match meta.kind {
-        SegmentKind::Error => return format!("{} [error]", meta.uri),
-        _ => {}
+    if matches!(meta.kind, SegmentKind::Error) {
+        return format!("{} [error]", meta.uri);
     }
     // The revision leads: which tree answered comes before how much of it is
     // shown, so a stale or mid-sync read cannot pass as a current one.
