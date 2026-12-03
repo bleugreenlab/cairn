@@ -340,7 +340,12 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::runs::queries::reconcile_stale_runs(&orch, orch.services.emitter.as_ref(), 0);
+        crate::runs::queries::reconcile_stale_runs(
+            &orch,
+            orch.services.emitter.as_ref(),
+            0,
+            &crate::agent_process::orphan::RecordingProcessTable::default(),
+        );
         let restart_state = db.query_all(
             "SELECT j.id,j.status,p.status FROM jobs j JOIN delegated_packets p ON p.result_artifact_job_id=j.id ORDER BY j.id", (),
             |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),

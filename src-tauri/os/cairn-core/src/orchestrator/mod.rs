@@ -3741,9 +3741,13 @@ impl Orchestrator {
     /// ceiling makes queuing reachable. Must run at startup BEFORE
     /// [`Self::redispatch_crashed_workflows`], so it only touches stale pre-crash
     /// runs and never a call the workflow replay just re-issued. Owned by the
-    /// always-on hosts (runner, non-inert server).
-    pub async fn fail_orphaned_calls_on_startup(&self) {
-        crate::execution::jobs::fail_orphaned_calls_on_startup(self).await;
+    /// always-on hosts (runner, non-inert server), which pass the real process
+    /// table as `orphans`.
+    pub async fn fail_orphaned_calls_on_startup(
+        &self,
+        orphans: std::sync::Arc<dyn crate::agent_process::orphan::ProcessTable>,
+    ) {
+        crate::execution::jobs::fail_orphaned_calls_on_startup(self, orphans).await;
     }
 
     /// Warn about open sessions whose provider launch never confirmed. Reads

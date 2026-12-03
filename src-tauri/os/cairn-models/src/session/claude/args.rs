@@ -8,6 +8,15 @@ use crate::wire::claude_stream::init::CORE_VERBS;
 use cairn_domain::Model;
 use std::path::PathBuf;
 
+/// The flag whose value names the session a Claude process is created as.
+/// The startup orphan sweep identifies a surviving process by this value, so
+/// it must stay the one place the flag is spelled.
+pub const SESSION_ID_FLAG: &str = "--session-id";
+
+/// The flag whose value names the session a Claude process resumes; read by
+/// the orphan sweep alongside [`SESSION_ID_FLAG`].
+pub const RESUME_FLAG: &str = "--resume";
+
 /// Configuration for building Claude CLI arguments.
 #[derive(Debug, Clone)]
 pub struct ClaudeArgsConfig {
@@ -134,20 +143,20 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
 
     match &config.session_start {
         SessionStart::New { session_id } => {
-            args.push("--session-id".to_string());
+            args.push(SESSION_ID_FLAG.to_string());
             args.push(session_id.clone());
         }
         SessionStart::Resume { backend_id, .. } => {
-            args.push("--resume".to_string());
+            args.push(RESUME_FLAG.to_string());
             args.push(backend_id.clone());
         }
         SessionStart::Fork {
             session_id,
             source_backend_id,
         } => {
-            args.push("--resume".to_string());
+            args.push(RESUME_FLAG.to_string());
             args.push(source_backend_id.clone());
-            args.push("--session-id".to_string());
+            args.push(SESSION_ID_FLAG.to_string());
             args.push(session_id.clone());
             args.push("--fork-session".to_string());
         }

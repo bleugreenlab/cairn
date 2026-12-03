@@ -358,7 +358,12 @@ async fn unblock_turns(orch: &Orchestrator) -> i64 {
 }
 
 fn reconcile(orch: &Orchestrator) {
-    crate::runs::queries::reconcile_stale_runs(orch, orch.services.emitter.as_ref(), STALE_BOOT_AT);
+    crate::runs::queries::reconcile_stale_runs(
+        orch,
+        orch.services.emitter.as_ref(),
+        STALE_BOOT_AT,
+        &crate::agent_process::orphan::RecordingProcessTable::default(),
+    );
 }
 
 /// The defect itself: a thread task whose turn ends with its artifact derived

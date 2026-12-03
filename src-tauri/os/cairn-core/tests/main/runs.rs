@@ -1085,7 +1085,12 @@ async fn reconcile_stale_runs_repairs_jobs_orphaned_by_a_previous_boot() {
     .await
     .unwrap();
 
-    queries::reconcile_stale_runs(&orch, &NoopEmitter, STALE_BOOT_AT);
+    queries::reconcile_stale_runs(
+        &orch,
+        &NoopEmitter,
+        STALE_BOOT_AT,
+        &RecordingProcessTable::default(),
+    );
 
     assert_eq!(
         common::scalar_text_by_id(
@@ -1175,7 +1180,12 @@ async fn reconcile_stale_runs_settles_jobs_left_on_resolved_issues() {
         .unwrap();
     }
 
-    queries::reconcile_stale_runs(&orch, &NoopEmitter, STALE_BOOT_AT);
+    queries::reconcile_stale_runs(
+        &orch,
+        &NoopEmitter,
+        STALE_BOOT_AT,
+        &RecordingProcessTable::default(),
+    );
 
     assert_eq!(
         common::scalar_text_by_id(db, "SELECT status FROM jobs WHERE id = ?1", "job-merged")
@@ -1254,7 +1264,12 @@ async fn reconcile_stale_runs_repairs_a_producer_pinned_by_a_warm_run() {
     .await
     .unwrap();
 
-    queries::reconcile_stale_runs(&orch, &NoopEmitter, STALE_BOOT_AT);
+    queries::reconcile_stale_runs(
+        &orch,
+        &NoopEmitter,
+        STALE_BOOT_AT,
+        &RecordingProcessTable::default(),
+    );
 
     assert_eq!(
         common::scalar_text_by_id(db, "SELECT status FROM jobs WHERE id = ?1", "job-warm")
@@ -1487,7 +1502,12 @@ async fn reconcile_stale_runs_leaves_a_durably_queued_launch_for_recovery() {
     .await
     .unwrap();
 
-    queries::reconcile_stale_runs(&orch, &NoopEmitter, STALE_BOOT_AT);
+    queries::reconcile_stale_runs(
+        &orch,
+        &NoopEmitter,
+        STALE_BOOT_AT,
+        &RecordingProcessTable::default(),
+    );
 
     let status = |id: &'static str| async move {
         common::scalar_text_by_id(db, "SELECT status FROM runs WHERE id = ?1", id).await

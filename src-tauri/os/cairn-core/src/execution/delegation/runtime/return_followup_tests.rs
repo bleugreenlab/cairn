@@ -470,7 +470,12 @@ async fn a_task_that_ignores_its_reprompt_fails_and_its_parent_is_told_so() {
     })
     .await;
     on_blocking_thread(&orch, |orch| {
-        crate::runs::queries::reconcile_stale_runs(orch, orch.services.emitter.as_ref(), 1_000_000);
+        crate::runs::queries::reconcile_stale_runs(
+            orch,
+            orch.services.emitter.as_ref(),
+            1_000_000,
+            &crate::agent_process::orphan::RecordingProcessTable::default(),
+        );
     })
     .await;
     let repair_child = child.clone();

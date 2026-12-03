@@ -1458,6 +1458,7 @@ pub(crate) mod tests {
                 &boot,
                 boot.services.emitter.as_ref(),
                 boot_at,
+                &crate::agent_process::orphan::RecordingProcessTable::default(),
             )
         })
         .await

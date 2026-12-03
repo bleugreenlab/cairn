@@ -34,10 +34,15 @@ pub fn get_job_todos_by_run(db: Arc<LocalDb>, job_id: &str) -> Result<Vec<RunTod
 /// required, not inferred: the transport is already serving when startup recovery
 /// runs, so "every non-terminal run is stale" is false, and acting on it would let
 /// this sweep signal an agent this host had just spawned.
+///
+/// `processes` is the table orphans are found in and stopped through. Only a
+/// host binary's `main` passes the real OS table (see
+/// [`crate::agent_process::orphan`]).
 pub fn reconcile_stale_runs(
     orch: &crate::orchestrator::Orchestrator,
     emitter: &dyn crate::services::EventEmitter,
     boot_at: i64,
+    processes: &dyn crate::agent_process::orphan::ProcessTable,
 ) {
     // Repair historical failed dependency projections before any ordinary
     // startup re-projection can announce their resolution as new work.
@@ -73,7 +78,7 @@ pub fn reconcile_stale_runs(
         orch.db.local.clone(),
         emitter,
         boot_at,
-        &crate::agent_process::orphan::OsProcessTable,
+        processes,
         &orch.claimed_launch_job_ids(),
         &admitted,
     );

@@ -10,10 +10,25 @@
 //!
 //! ## Identity is proven, not guessed
 //!
-//! A stale run is matched to a process by the **session UUID in the process's
-//! argv**: the Claude CLI is spawned with `--session-id <uuid>` (or `--resume
-//! <uuid>`), a UUID match is unambiguous, and unlike a stored pid it cannot be
-//! defeated by pid reuse. Deliberately no pid column exists for this reason.
+//! A stale run is matched to a process by the **session argument in the
+//! process's argv**: the Claude CLI is spawned with `--session-id <uuid>` (or
+//! `--resume <uuid>`), a UUID match is unambiguous, and unlike a stored pid it
+//! cannot be defeated by pid reuse. Deliberately no pid column exists for this
+//! reason.
+//!
+//! The match is the whole word following one of those flags, never a substring
+//! of the command line. The listing covers every process of every user on the
+//! machine, so a substring match lets a short id select an unrelated process
+//! whose path merely contains it (`s-j` inside `ws-j8`), and the sweep then
+//! kills it.
+//!
+//! ## Only a host binary reaches the real process table
+//!
+//! [`OsProcessTable`] is constructed only at the composition root of the
+//! binaries that run startup recovery, and every entry point that sweeps takes
+//! its table as a parameter. Test code passes a [`RecordingProcessTable`]; the
+//! `os_process_table_is_constructed_only_by_host_binaries` test below enforces
+//! this over the whole workspace.
 //!
 //! This runs only from startup recovery, where a match is by construction
 //! someone else's orphan: the stale-run reconcile matches sessions of runs that
@@ -27,6 +42,15 @@
 //! A Codex backend spawns `codex app-server` with no session id in its argv, so
 //! its processes are not reachable this way and are left to the fence. Closing
 //! that needs a durable process identity the app-server pool does not record.
+//! An Antigravity process carries only Antigravity's own conversation id
+//! (`--conversation`), never Cairn's session id, so it is left to the fence
+//! for the same reason.
+
+use cairn_models::session::claude::args::{RESUME_FLAG, SESSION_ID_FLAG};
+
+/// The flags whose following argument is the session id an agent process was
+/// launched with.
+const SESSION_ARGUMENT_FLAGS: [&str; 2] = [SESSION_ID_FLAG, RESUME_FLAG];
 
 /// A running process as the sweep sees it: its pid and its full command line.
 pub type ProcessEntry = (u32, String);
@@ -51,11 +75,11 @@ pub trait ProcessTable: Send + Sync {
     fn stop(&self, pid: u32) -> bool;
 }
 
-/// The `(pid, session_id)` pairs among `entries` whose command line names one of
-/// `session_ids`, excluding this process.
+/// The `(pid, session_id)` pairs among `entries` whose command line carries one
+/// of `session_ids` as its session argument, excluding this process.
 ///
 /// Pure, so the selection is testable without any process at all. An empty
-/// session id is skipped rather than matching every command line.
+/// session id is skipped rather than considered at all.
 pub fn orphans_naming_sessions(
     entries: &[ProcessEntry],
     session_ids: &[String],
@@ -65,11 +89,26 @@ pub fn orphans_naming_sessions(
         .iter()
         .filter(|(pid, _)| *pid != self_pid)
         .filter_map(|(pid, command)| {
+            let carried = session_arguments(command);
             session_ids
                 .iter()
-                .find(|session_id| !session_id.is_empty() && command.contains(session_id.as_str()))
+                .find(|session_id| !session_id.is_empty() && carried.contains(&session_id.as_str()))
                 .map(|session_id| (*pid, session_id.clone()))
         })
+        .collect()
+}
+
+/// Every word of `command` that directly follows a session flag.
+///
+/// `ps` reports argv joined by spaces, so words are whitespace-separated. A
+/// session id is a single word, and an argument containing spaces can at worst
+/// yield extra candidate words, each of which must still equal an id exactly.
+fn session_arguments(command: &str) -> Vec<&str> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|pair| SESSION_ARGUMENT_FLAGS.contains(&pair[0]))
+        .map(|pair| pair[1])
         .collect()
 }
 
@@ -105,6 +144,9 @@ pub fn reap_sessions(table: &dyn ProcessTable, session_ids: &[String]) -> Vec<St
 }
 
 /// Production table over the OS process list.
+///
+/// It signals real processes, so only a host binary's startup recovery
+/// constructs it; see the module docs.
 pub struct OsProcessTable;
 
 #[cfg(unix)]
@@ -247,14 +289,132 @@ mod tests {
 
     #[test]
     fn never_selects_this_process() {
-        let stale = vec!["3849".to_string()];
-        assert!(orphans_naming_sessions(&entries(), &stale, 13).is_empty());
+        let stale = vec!["934d794a".to_string()];
+        assert!(orphans_naming_sessions(&entries(), &stale, 10).is_empty());
+    }
+
+    #[test]
+    fn an_id_inside_a_longer_word_selects_nothing() {
+        let entries = vec![
+            (
+                20,
+                "/usr/bin/time -o /tmp/ws-j8/out sampler ws-j8".to_string(),
+            ),
+            (
+                21,
+                "/bin/claude --resume /work/s-j/state --print".to_string(),
+            ),
+            (22, "/bin/claude --session-id s-jh --print".to_string()),
+            (23, "/bin/claude --print s-j".to_string()),
+        ];
+        assert!(orphans_naming_sessions(&entries, &["s-j".to_string()], 99).is_empty());
+    }
+
+    #[test]
+    fn the_id_as_the_session_argument_selects_the_process() {
+        let entries = vec![
+            (30, "/bin/claude --session-id s-j --print".to_string()),
+            (31, "/bin/claude --print --resume s-j".to_string()),
+            (32, "/usr/bin/time -o /tmp/ws-j8/out sampler".to_string()),
+        ];
+        assert_eq!(
+            orphans_naming_sessions(&entries, &["s-j".to_string()], 99),
+            vec![(30, "s-j".to_string()), (31, "s-j".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_sweep_reads_the_flags_the_claude_launch_writes() {
+        use cairn_models::interface::session::SessionStart;
+        use cairn_models::session::claude::args::{build_claude_args, ClaudeArgsConfig};
+        let launch = |session_start| {
+            build_claude_args(&ClaudeArgsConfig {
+                mcp_config: "{}".to_string(),
+                skip_permissions: false,
+                model: None,
+                session_start,
+                effort: None,
+                system_prompt_file: None,
+                settings_path: None,
+                bidirectional: true,
+                json_schema: None,
+                tool_free: false,
+            })
+            .join(" ")
+        };
+        let entries = vec![
+            (
+                40,
+                launch(SessionStart::New {
+                    session_id: "new-uuid".to_string(),
+                }),
+            ),
+            (
+                41,
+                launch(SessionStart::Resume {
+                    session_id: "resumed-uuid".to_string(),
+                    backend_id: "resumed-uuid".to_string(),
+                }),
+            ),
+        ];
+        let ids = ["new-uuid".to_string(), "resumed-uuid".to_string()];
+        assert_eq!(
+            orphans_naming_sessions(&entries, &ids, 99),
+            vec![(40, ids[0].clone()), (41, ids[1].clone())]
+        );
+    }
+
+    /// Only a host binary may construct the table that signals real processes;
+    /// tests take a [`RecordingProcessTable`]. The name is assembled so this
+    /// test's own source does not contain it.
+    #[test]
+    fn os_process_table_is_constructed_only_by_host_binaries() {
+        const REAL_TABLE: &str = concat!("Os", "ProcessTable");
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut naming = Vec::new();
+        let mut pending = vec![workspace.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy();
+                if path.is_dir() {
+                    if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                        pending.push(path);
+                    }
+                } else if name.ends_with(".rs") {
+                    let source = std::fs::read_to_string(&path).unwrap_or_default();
+                    if source.contains(REAL_TABLE) {
+                        let relative = path.strip_prefix(&workspace).unwrap();
+                        naming.push((relative.to_string_lossy().replace('\\', "/"), source));
+                    }
+                }
+            }
+        }
+        naming.sort();
+        let files: Vec<&str> = naming.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            files,
+            [
+                "cairn-orch/src/main.rs",
+                "cairn-server/src/main.rs",
+                "os/cairn-session/src/agent_process/orphan.rs",
+            ],
+            "{REAL_TABLE} signals real processes; take a ProcessTable parameter instead"
+        );
+        for (path, source) in &naming {
+            let production = source.split("#[cfg(test)]").next().unwrap();
+            assert_eq!(
+                production.matches(REAL_TABLE).count(),
+                source.matches(REAL_TABLE).count(),
+                "{path} names {REAL_TABLE} in test code"
+            );
+        }
     }
 
     #[test]
     fn an_empty_session_id_matches_nothing() {
-        // `contains("")` is true for every string, so a NULL-ish session id must
-        // be skipped or the sweep would signal every process on the machine.
+        // A NULL-ish session id is skipped before any comparison, so it can
+        // never select a process whatever the command lines hold.
         assert!(orphans_naming_sessions(&entries(), &[String::new()], 99).is_empty());
     }
 

@@ -7,6 +7,7 @@
 //! A fix whose fixture had `execution_id` NULL once passed here and missed every
 //! real row.
 
+use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
 use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
@@ -292,7 +293,12 @@ async fn seed_turn(
 async fn reconcile(orch: &Orchestrator) {
     let boot = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::reconcile_stale_runs(&boot, boot.services.emitter.as_ref(), BOOT_AT)
+        super::reconcile_stale_runs(
+            &boot,
+            boot.services.emitter.as_ref(),
+            BOOT_AT,
+            &RecordingProcessTable::default(),
+        )
     })
     .await
     .unwrap();
@@ -2184,7 +2190,12 @@ async fn a_child_whose_orphaned_turn_was_never_resumed_wakes_its_parent_once() {
     let later_boot = chrono::Utc::now().timestamp() + 10;
     let boot = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::reconcile_stale_runs(&boot, boot.services.emitter.as_ref(), later_boot);
+        super::reconcile_stale_runs(
+            &boot,
+            boot.services.emitter.as_ref(),
+            later_boot,
+            &RecordingProcessTable::default(),
+        );
         super::resume_jobs_interrupted_by_restart(&boot, later_boot)
     })
     .await
@@ -2531,7 +2542,12 @@ async fn shutdown_abort_frames(operator_stop: bool) {
     let (orch, _restarted_backend) = reboot(&orch, prompts.clone());
     let boot_orch = orch.clone();
     tokio::task::spawn_blocking(move || {
-        super::reconcile_stale_runs(&boot_orch, boot_orch.services.emitter.as_ref(), boot);
+        super::reconcile_stale_runs(
+            &boot_orch,
+            boot_orch.services.emitter.as_ref(),
+            boot,
+            &RecordingProcessTable::default(),
+        );
     })
     .await
     .unwrap();
@@ -2639,7 +2655,12 @@ async fn shutdown_codex_terminal_frames_preserve_restart_and_resume_once() {
         let (orch, _restarted_backend) = reboot(&orch, prompts);
         let restarted = orch.clone();
         let summary = tokio::task::spawn_blocking(move || {
-            super::reconcile_stale_runs(&restarted, restarted.services.emitter.as_ref(), boot);
+            super::reconcile_stale_runs(
+                &restarted,
+                restarted.services.emitter.as_ref(),
+                boot,
+                &RecordingProcessTable::default(),
+            );
             super::resume_jobs_interrupted_by_restart(&restarted, boot)
         })
         .await

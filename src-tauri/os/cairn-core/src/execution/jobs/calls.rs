@@ -1116,22 +1116,16 @@ pub(crate) fn heal_settled_call_admissions(
 /// Runs at host startup BEFORE `redispatch_crashed_workflows` re-spawns the
 /// workflow scripts, so it only ever touches stale pre-crash runs, never a
 /// freshly re-issued call.
-pub(crate) async fn fail_orphaned_calls_on_startup(orch: &Orchestrator) {
-    recover_calls_on_startup(
-        orch,
-        std::sync::Arc::new(crate::agent_process::orphan::OsProcessTable),
-    )
-    .await;
-}
-
-/// [`fail_orphaned_calls_on_startup`] against an injected process table.
+///
+/// `orphans` is the table call processes left behind are stopped through; only
+/// a host binary passes the real one.
 ///
 /// Order matters. The heal runs first, while an `active` row still says a
 /// process stood behind its call: requeueing it would erase that and turn it
 /// into a launch to retry. Only this boot's leases are spared by the requeue.
 /// Promotion then drains the lanes, closing any requeued row whose run the
 /// boot reconcile already settled rather than launching it.
-async fn recover_calls_on_startup(
+pub(crate) async fn fail_orphaned_calls_on_startup(
     orch: &Orchestrator,
     orphans: std::sync::Arc<dyn crate::agent_process::orphan::ProcessTable>,
 ) {
@@ -1977,8 +1971,13 @@ mod restart_call_tests {
             &orch,
             orch.services.emitter.as_ref(),
             1_000_000,
+            &crate::agent_process::orphan::RecordingProcessTable::default(),
         );
-        fail_orphaned_calls_on_startup(&orch).await;
+        fail_orphaned_calls_on_startup(
+            &orch,
+            std::sync::Arc::new(crate::agent_process::orphan::RecordingProcessTable::default()),
+        )
+        .await;
 
         // Terminalized, not stranded.
         assert_eq!(
@@ -2012,7 +2011,11 @@ mod restart_call_tests {
         .await
         .unwrap();
 
-        fail_orphaned_calls_on_startup(&orch).await;
+        fail_orphaned_calls_on_startup(
+            &orch,
+            std::sync::Arc::new(crate::agent_process::orphan::RecordingProcessTable::default()),
+        )
+        .await;
 
         // No link -> not in the undelivered set -> left exactly as-is.
         assert_eq!(
@@ -2264,7 +2267,7 @@ mod restart_call_tests {
             (4343, "claude --print --session-id s-unrelated".to_string()),
         ]));
 
-        recover_calls_on_startup(&orch, table.clone()).await;
+        fail_orphaned_calls_on_startup(&orch, table.clone()).await;
 
         assert_eq!(admission_state(&db, "dead-queued").await, "cancelled");
         assert_eq!(admission_state(&db, "dead-warm").await, "released");
@@ -2371,13 +2374,14 @@ mod restart_call_tests {
                 &orch,
                 orch.services.emitter.as_ref(),
                 1_000_000,
+                &RecordingProcessTable::default(),
             );
             assert_eq!(
                 run_status_now(&db, "orphan").await.as_deref(),
                 Some("crashed"),
                 "the sweep settles a {run_status} run before call recovery sees it"
             );
-            recover_calls_on_startup(&orch, Arc::new(RecordingProcessTable::default())).await;
+            fail_orphaned_calls_on_startup(&orch, Arc::new(RecordingProcessTable::default())).await;
 
             assert_eq!(
                 admission_state(&db, "orphan").await,
@@ -2404,7 +2408,7 @@ mod restart_call_tests {
 
             // A second pass has nothing left to journal: the link was the only
             // thing that made the call recoverable, and it is gone.
-            recover_calls_on_startup(&orch, Arc::new(RecordingProcessTable::default())).await;
+            fail_orphaned_calls_on_startup(&orch, Arc::new(RecordingProcessTable::default())).await;
             assert!(workflow_journal::list_undelivered_call_run_ids(&db)
                 .await
                 .unwrap()
