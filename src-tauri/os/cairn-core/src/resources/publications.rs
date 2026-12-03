@@ -104,8 +104,10 @@ pub(super) async fn list_page(
     rows.truncate(limit);
     let shown = rows.len();
     let mut body = format!("# Publications\n\n{NOTICE}\n\n");
+    let mut unit_ends = Vec::with_capacity(shown);
     for row in &rows {
         body.push_str(&format!("- {}\n", headline(project, row)));
+        unit_ends.push(super::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("No publications recorded on this page.\n");
@@ -119,6 +121,7 @@ pub(super) async fn list_page(
         total: None,
         more,
         prelude_lines: None,
+        unit_ends: Some(unit_ends),
     })
 }
 

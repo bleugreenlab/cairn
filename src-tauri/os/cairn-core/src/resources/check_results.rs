@@ -511,6 +511,7 @@ pub(super) async fn read_project_check_results_page(
             total: None,
             more: false,
             prelude_lines: None,
+            unit_ends: None,
         }),
         Err(error) => Err(format!("Unable to read check observation: {error}")),
     }
@@ -995,6 +996,7 @@ fn render_observation_page(
         total: Some(observation.test_total),
         more: false,
         prelude_lines: Some(prelude_lines),
+        unit_ends: None,
     }
 }
 

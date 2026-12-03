@@ -639,7 +639,23 @@ pub(crate) async fn read_log(
     service: &str,
     params: &[QueryParam],
 ) -> String {
+    log_page(orch, project, thread, service, params)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// One page of a service's log, oldest first, which the read view continues
+/// in rows. Without `since` or `offset` it is the newest `limit` rows, and the
+/// page says where they sit among every row the service still keeps.
+pub(crate) async fn log_page(
+    orch: &Orchestrator,
+    project: &str,
+    thread: Option<&str>,
+    service: &str,
+    params: &[QueryParam],
+) -> Result<super::paging::RecordPage, String> {
     let mut since = None;
+    let mut offset = None;
     let mut limit = DEFAULT_LOG_LIMIT;
     let mut kind = None;
     for param in params {
@@ -647,56 +663,97 @@ pub(crate) async fn read_log(
             "since" => match param.value.parse::<i64>() {
                 Ok(value) => since = Some(value),
                 Err(_) => {
-                    return format!("`since` must be unix milliseconds, not `{}`", param.value)
+                    return Err(format!(
+                        "`since` must be unix milliseconds, not `{}`",
+                        param.value
+                    ))
+                }
+            },
+            "offset" => match param.value.parse::<usize>() {
+                Ok(value) => offset = Some(value),
+                Err(_) => {
+                    return Err(format!(
+                        "`offset` must be a non-negative integer, not `{}`",
+                        param.value
+                    ))
                 }
             },
             "limit" => match param.value.parse::<usize>() {
                 Ok(value) if value > 0 => limit = value.min(MAX_LOG_LIMIT),
-                _ => return format!("`limit` must be a positive integer, not `{}`", param.value),
+                _ => {
+                    return Err(format!(
+                        "`limit` must be a positive integer, not `{}`",
+                        param.value
+                    ))
+                }
             },
             "kind" => match LogKind::parse(&param.value) {
                 Some(value) => kind = Some(value),
                 None => {
-                    return format!(
+                    return Err(format!(
                         "`kind` must be lifecycle, stderr, or call, not `{}`",
                         param.value
-                    )
+                    ))
                 }
             },
-            other => return format!("Query parameter `{other}` is not supported on a service log"),
+            other => {
+                return Err(format!(
+                    "Query parameter `{other}` is not supported on a service log"
+                ))
+            }
         }
     }
-    let target = match resolve(orch, project, thread, service).await {
-        Ok(target) => target,
-        Err(error) => return error,
-    };
-    let db = match owning_db(orch, &target).await {
-        Ok(db) => db,
-        Err(error) => return error,
-    };
-    let rows = match log::list(
+    // `since` reads forward from its point, as the newer-rows pointer does.
+    let newest_window = since.is_none() && offset.is_none();
+    if since.is_some() && offset.is_none() {
+        offset = Some(0);
+    }
+    let target = resolve(orch, project, thread, service).await?;
+    let db = owning_db(orch, &target).await?;
+    let page = log::page(
         &db,
         &target.project_id,
         target.owner.key(),
         service,
         since,
         kind,
+        offset,
         limit,
     )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return error,
-    };
-    let mut out = format!(
-        "# Log — service `{service}`\n\n{} row(s), oldest first.\n\n",
-        rows.len()
-    );
-    for row in &rows {
+    .await?;
+    let rows = &page.rows;
+    let mut out = format!("# Log — service `{service}`\n\n");
+    if newest_window && page.offset > 0 {
+        out.push_str(&format!(
+            "{} row(s), the newest of {}, oldest first; `offset=0` reads from the oldest. The service keeps its newest {} rows.\n\n",
+            rows.len(),
+            page.total,
+            log::RETAINED_PER_SERVICE
+        ));
+    } else {
+        out.push_str(&format!(
+            "{} row(s), oldest first. The service keeps its newest {} rows.\n\n",
+            rows.len(),
+            log::RETAINED_PER_SERVICE
+        ));
+    }
+    let mut ends = Vec::with_capacity(rows.len());
+    for row in rows {
         out.push_str(&log_line(row));
+        ends.push(super::paging::record_end(&out));
     }
     if let Some(last) = rows.last() {
         out.push_str(&format!("\nNewer rows: `?since={}`\n", last.created_at + 1));
     }
-    out
+    Ok(super::paging::RecordPage {
+        body: out,
+        noun: "rows",
+        offset: page.offset,
+        limit,
+        shown: rows.len(),
+        total: Some(page.total),
+        more: false,
+        prelude_lines: None,
+        unit_ends: Some(ends),
+    })
 }

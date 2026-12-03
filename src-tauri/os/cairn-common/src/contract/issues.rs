@@ -473,8 +473,12 @@ pub(crate) const ISSUE_MESSAGES_CONTRACT: ResourceContract =
                 values: "EPOCH",
             },
             ProjectionSpec {
+                key: "offset",
+                values: "N messages skipped, oldest first (a page's footer names the next page)",
+            },
+            ProjectionSpec {
                 key: "limit",
-                values: "N",
+                values: "N (at most 200)",
             },
         ],
         related: ISSUE_MESSAGES_RELATED,

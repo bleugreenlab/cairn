@@ -8,6 +8,7 @@
 use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
+use super::paging::RecordPage;
 use crate::storage::LocalDb;
 use crate::tenets::{TenetFilter, TenetStatus, TenetView, Verdict};
 
@@ -99,21 +100,23 @@ pub(crate) async fn read_collection(
     project_key: &str,
     params: &[QueryParam],
 ) -> String {
-    match collection(db, project_key, params).await {
-        Ok(text) => text,
+    match collection_page(db, project_key, params).await {
+        Ok(page) => page.body,
         Err(error) => error,
     }
 }
 
-async fn collection(
+/// One page of `cairn://p/{project}/tenets`, counted, which the read view
+/// continues in tenets.
+pub(crate) async fn collection_page(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
-) -> Result<String, String> {
+) -> Result<RecordPage, String> {
     for param in params {
         if !matches!(
             param.key.as_str(),
-            "status" | "thread" | "slug" | "search" | "limit" | "format"
+            "status" | "thread" | "slug" | "search" | "offset" | "limit" | "format"
         ) {
             return Err(format!("Unsupported tenets query parameter: {}", param.key));
         }
@@ -128,6 +131,12 @@ async fn collection(
             .ok_or_else(|| "tenets limit must be a positive integer".to_string())?
             .min(MAX_LIMIT),
     };
+    let offset = match value(params, "offset") {
+        None => 0,
+        Some(offset) => offset
+            .parse::<usize>()
+            .map_err(|_| "tenets offset must be a whole number".to_string())?,
+    };
     let (statuses, oldest_first) = crate::tenets::status_filter(value(params, "status"))?;
     let project_id = project_id(db, project_key).await?;
     let thread_id = match value(params, "thread") {
@@ -140,11 +149,24 @@ async fn collection(
         slug: value(params, "slug").map(str::to_string),
         search: value(params, "search").map(str::to_string),
         oldest_first,
+        offset,
         limit: Some(limit),
     };
-    let views = crate::tenets::list(db, &project_id, &filter).await?;
+    let (views, total) = crate::tenets::list_counted(db, &project_id, &filter).await?;
+    let page = |body: String, unit_ends: Option<Vec<usize>>| RecordPage {
+        body,
+        noun: "tenets",
+        offset,
+        limit,
+        shown: views.len(),
+        total: Some(total),
+        more: false,
+        prelude_lines: None,
+        unit_ends,
+    };
     if json {
-        return serde_json::to_string(&views).map_err(|error| error.to_string());
+        let body = serde_json::to_string(&views).map_err(|error| error.to_string())?;
+        return Ok(page(body, None));
     }
     let policy = crate::tenets::load_policy(db, &project_id).await?;
     let pending = crate::tenets::pending_count(db, &project_id).await?;
@@ -156,10 +178,17 @@ async fn collection(
     );
     if views.is_empty() {
         out.push_str("No tenets match.\n");
-        return Ok(out);
+        return Ok(page(out, Some(Vec::new())));
     }
-    out.push_str(&views.iter().map(summary).collect::<Vec<_>>().join("\n"));
-    Ok(out)
+    let mut unit_ends = Vec::with_capacity(views.len());
+    for (index, view) in views.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&summary(view));
+        unit_ends.push(super::paging::record_end(&out));
+    }
+    Ok(page(out, Some(unit_ends)))
 }
 
 /// "N tenets awaiting a verdict", in the project's own words.

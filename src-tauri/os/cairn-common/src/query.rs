@@ -65,6 +65,7 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "-i",
     "-n",
     "head_limit",
+    "head_offset",
     "multiline",
     "only_matching",
     // Shared read-view continuation for a single line larger than the batch
@@ -179,9 +180,18 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
         .join("&")
 }
 
-/// Query keys whose value is an integer: a line or record window, a match cap,
-/// and grep context. `offset` may be negative (a tail).
-const INTEGER_READ_KEYS: &[&str] = &["offset", "limit", "head_limit", "context", "-A", "-B", "-C"];
+/// Query keys whose value is an integer: a line or record window, a match
+/// window, and grep context. `offset` may be negative (a tail).
+const INTEGER_READ_KEYS: &[&str] = &[
+    "offset",
+    "limit",
+    "head_limit",
+    "head_offset",
+    "context",
+    "-A",
+    "-B",
+    "-C",
+];
 
 const DEFAULT_APPLIES: &str = "not a whole number, so the key's default applies";
 const LITERAL_PERCENT: &str =

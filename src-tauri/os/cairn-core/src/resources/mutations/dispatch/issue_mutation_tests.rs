@@ -2882,7 +2882,7 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
 async fn corpus(orch: &Orchestrator) -> Vec<crate::models::Post> {
     orch.db
         .local
-        .list_posts(PostScope::Corpus, None, 10)
+        .list_posts(PostScope::Corpus, None, 0, 10)
         .await
         .unwrap()
 }
@@ -2981,7 +2981,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let posts = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, None, 10)
+        .list_posts(PostScope::Corpus, None, 0, 10)
         .await
         .unwrap();
     assert_eq!(posts.len(), 2);
@@ -3012,7 +3012,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let project_posts = orch
         .db
         .local
-        .list_posts(PostScope::Project("cairn"), None, 10)
+        .list_posts(PostScope::Project("cairn"), None, 0, 10)
         .await
         .unwrap();
     assert_eq!(project_posts.len(), 1);
@@ -3030,7 +3030,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     assert_eq!(
         orch.db
             .local
-            .list_posts(PostScope::Corpus, None, 10)
+            .list_posts(PostScope::Corpus, None, 0, 10)
             .await
             .unwrap()
             .len(),
@@ -3051,7 +3051,7 @@ async fn post_reads_are_complete_ordered_and_search_before_limit_without_mutatin
     let post = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, Some("needle"), 1)
+        .list_posts(PostScope::Corpus, Some("needle"), 0, 1)
         .await
         .unwrap()
         .remove(0);

@@ -42,15 +42,19 @@ pub(crate) const NODE_MESSAGES_CONTRACT: ResourceContract =
         kind: ResourceKind::NodeMessages,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/messages",
         name: "Node messages",
-        description: "Direct messages to and from a node agent. Canonical messaging target for a node, symmetric with project/issue /messages: append delivers a direct message (queued and steered if the recipient is mid-turn), to this node and any `cc` recipients as one stored message; read returns the node's direct-message stream across all of its runs, each line marked with its delivery urgency, its recipients when there are several, and its citable URI: the newest `limit` messages by default, or reading forward from `since`.",
+        description: "Direct messages to and from a node agent. Canonical messaging target for a node, symmetric with project/issue /messages: append delivers a direct message (queued and steered if the recipient is mid-turn), to this node and any `cc` recipients as one stored message; read returns the node's direct-message stream across all of its runs, each line marked with its delivery urgency, its recipients when there are several, and its citable URI: the newest `limit` messages by default (the page says where they sit in the whole stream), reading forward from `since`, or from the oldest with `offset`.",
         read_projections: &[
             ProjectionSpec {
                 key: "since",
                 values: "EPOCH",
             },
             ProjectionSpec {
+                key: "offset",
+                values: "N messages skipped, oldest first (a page's footer names the next page)",
+            },
+            ProjectionSpec {
                 key: "limit",
-                values: "N",
+                values: "N (at most 200)",
             },
         ],
         related: NODE_MESSAGES_RELATED,

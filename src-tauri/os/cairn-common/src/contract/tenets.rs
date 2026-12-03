@@ -52,6 +52,7 @@ pub(crate) const PROJECT_TENETS_CONTRACT: ResourceContract = ResourceContract {
         ProjectionSpec { key: "thread", values: "a thread name: only the tenets that thread proposed" },
         ProjectionSpec { key: "slug", values: "a migrated ruling's slug" },
         ProjectionSpec { key: "search", values: "case-insensitive statement substring" },
+        ProjectionSpec { key: "offset", values: "N matching tenets skipped (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 200)" },
         ProjectionSpec { key: "format", values: "json for the full projection" },
     ],

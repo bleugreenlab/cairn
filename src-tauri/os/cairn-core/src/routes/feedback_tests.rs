@@ -359,7 +359,7 @@ async fn routed(orch: &Orchestrator, n: i64, at: i64, outcome: &str, picks: &[(&
 }
 
 async fn rows(orch: &Orchestrator) -> Vec<RouteFeedbackRow> {
-    let mut rows = feedback::list(&orch.db.local, &Default::default(), 500)
+    let mut rows = feedback::list(&orch.db.local, &Default::default(), 0, 500)
         .await
         .unwrap();
     rows.sort_by(|a, b| (a.event_id, &a.recipient_thread).cmp(&(b.event_id, &b.recipient_thread)));

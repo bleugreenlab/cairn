@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use super::paging::RecordPage;
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{Post, PostComment};
 use crate::orchestrator::Orchestrator;
@@ -27,9 +28,18 @@ fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .map(|param| param.value.as_str())
 }
 
-fn options(params: &[QueryParam]) -> Result<(usize, Option<&str>, bool), String> {
+/// A posts read: its page (`offset` posts skipped, at most `limit` shown),
+/// `search`, and whether `format=json` was asked for.
+struct PostsQuery<'a> {
+    offset: usize,
+    limit: usize,
+    search: Option<&'a str>,
+    json: bool,
+}
+
+fn options(params: &[QueryParam]) -> Result<PostsQuery<'_>, String> {
     for param in params {
-        if !matches!(param.key.as_str(), "limit" | "search" | "format") {
+        if !matches!(param.key.as_str(), "offset" | "limit" | "search" | "format") {
             return Err(format!("Unsupported posts query parameter: {}", param.key));
         }
     }
@@ -41,16 +51,22 @@ fn options(params: &[QueryParam]) -> Result<(usize, Option<&str>, bool), String>
     if limit == 0 {
         return Err("posts limit must be a positive integer".into());
     }
+    let offset = value(params, "offset")
+        .map(str::parse::<usize>)
+        .transpose()
+        .map_err(|_| "posts offset must be a whole number".to_string())?
+        .unwrap_or(0);
     let json = match value(params, "format") {
         None => false,
         Some("json") => true,
         Some(_) => return Err("posts format must be json".into()),
     };
-    Ok((
-        limit.min(100),
-        value(params, "search").filter(|search| !search.is_empty()),
+    Ok(PostsQuery {
+        offset,
+        limit: limit.min(100),
+        search: value(params, "search").filter(|search| !search.is_empty()),
         json,
-    ))
+    })
 }
 
 /// What one rendering pass resolves before it renders anything: how principals
@@ -283,9 +299,20 @@ pub(super) async fn read_corpus(
     request: &McpCallbackRequest,
     params: &[QueryParam],
 ) -> String {
+    corpus_page(orch, request, params)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// [`read_corpus`] as a page of posts the read view continues in posts.
+pub(super) async fn corpus_page(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    params: &[QueryParam],
+) -> Result<RecordPage, String> {
     match corpus_window(orch, request).await {
         Ok(Some(project_id)) => {
-            read_posts(
+            posts_page(
                 &orch.db.local,
                 Some(orch),
                 PostScope::VisibleTo(&project_id),
@@ -293,12 +320,12 @@ pub(super) async fn read_corpus(
             )
             .await
         }
-        Ok(None) => read_posts(&orch.db.local, Some(orch), PostScope::Corpus, params).await,
-        Err(error) => format!(
+        Ok(None) => posts_page(&orch.db.local, Some(orch), PostScope::Corpus, params).await,
+        Err(error) => Err(format!(
             "Failed to read posts: this request carries a run identity Cairn cannot resolve to a \
              project, so the corpus window it may see is unknown. A read is not widened to the \
              whole workspace on an unknown window. ({error})"
-        ),
+        )),
     }
 }
 
@@ -308,30 +335,56 @@ pub(super) async fn read_posts(
     scope: PostScope<'_>,
     params: &[QueryParam],
 ) -> String {
-    let (limit, search, json) = match options(params) {
-        Ok(value) => value,
-        Err(error) => return error,
-    };
-    match db.list_posts(scope, search, limit).await {
-        Ok(posts) => {
-            if json {
-                return serde_json::to_string(&posts).unwrap_or_else(|error| error.to_string());
+    posts_page(db, orch, scope, params)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// One page of a posts collection, newest first. It reads one post past the
+/// page so the footer can say whether more follow, without counting the scope.
+pub(super) async fn posts_page(
+    db: &LocalDb,
+    orch: Option<&Orchestrator>,
+    scope: PostScope<'_>,
+    params: &[QueryParam],
+) -> Result<RecordPage, String> {
+    let query = options(params)?;
+    let mut posts = db
+        .list_posts(scope, query.search, query.offset, query.limit + 1)
+        .await
+        .map_err(|error| format!("Failed to read posts: {error}"))?;
+    let more = posts.len() > query.limit;
+    posts.truncate(query.limit);
+    let shown = posts.len();
+    let (body, unit_ends) = if query.json {
+        let body = serde_json::to_string(&posts).unwrap_or_else(|error| error.to_string());
+        (body, None)
+    } else if posts.is_empty() {
+        ("# Posts\n\nNo posts found.".to_string(), Some(Vec::new()))
+    } else {
+        let context = PostContext::resolve(db, orch, &posts).await;
+        let mut body = "# Posts\n\n".to_string();
+        let mut ends = Vec::with_capacity(shown);
+        for (index, post) in posts.iter().enumerate() {
+            if index > 0 {
+                body.push('\n');
             }
-            if posts.is_empty() {
-                return "# Posts\n\nNo posts found.".into();
-            }
-            let context = PostContext::resolve(db, orch, &posts).await;
-            format!(
-                "# Posts\n\n{}",
-                posts
-                    .iter()
-                    .map(|post| render_post(post, &context, PostForm::Read))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
+            body.push_str(&render_post(post, &context, PostForm::Read));
+            ends.push(super::paging::record_end(&body));
         }
-        Err(error) => format!("Failed to read posts: {error}"),
-    }
+        (body, Some(ends))
+    };
+    Ok(RecordPage {
+        body,
+        noun: "posts",
+        offset: query.offset,
+        limit: query.limit,
+        shown,
+        total: None,
+        more,
+        prelude_lines: None,
+        unit_ends,
+    })
 }
 
 pub(crate) async fn read_post(
@@ -340,7 +393,7 @@ pub(crate) async fn read_post(
     id: i64,
     params: &[QueryParam],
 ) -> String {
-    let (_, search, json) = match options(params) {
+    let PostsQuery { search, json, .. } = match options(params) {
         Ok(value) => value,
         Err(error) => return error,
     };

@@ -671,6 +671,7 @@ const VIEW_GRAMMAR_KEYS: &[&str] = &[
     "-C",
     "context",
     "head_limit",
+    "head_offset",
     "multiline",
     "only_matching",
     "output_mode",

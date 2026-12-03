@@ -4,70 +4,112 @@ use super::common::{
     find_query_value, lookup_project_by_key, parse_optional_i64_param, read_resource,
 };
 
+use super::paging::{record_end, RecordPage};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use cairn_common::query::QueryParam;
 
-type MessageQueryParams = (Option<String>, Option<String>, Option<i64>, Option<i64>);
+/// The default page of a message stream.
+const DEFAULT_MESSAGE_LIMIT: i64 = 50;
+/// The most messages one page of a model's read holds; a larger `limit` reads
+/// this many, and the page's footer names the next.
+pub(super) const MAX_MESSAGE_LIMIT: i64 = 200;
 
 // ============================================================================
 // Message Resource Readers
 // ============================================================================
 
-/// Parse query params from a message resource target.
-/// Returns (before, after, since, limit).
-fn parse_message_query_params(params: &[QueryParam]) -> Result<MessageQueryParams, String> {
+/// A message stream read: the cursors and `since` choose which messages, and
+/// `offset`/`limit` the page of them.
+struct MessageQuery {
+    before: Option<String>,
+    after: Option<String>,
+    since: Option<i64>,
+    offset: Option<usize>,
+    limit: Option<i64>,
+}
+
+impl MessageQuery {
+    /// The page size to read: the requested `limit` or the default, at most
+    /// `max` when one applies.
+    fn limit(&self, max: Option<i64>) -> i64 {
+        let limit = self.limit.unwrap_or(DEFAULT_MESSAGE_LIMIT).max(1);
+        max.map_or(limit, |max| limit.min(max))
+    }
+}
+
+/// Parse a message resource's query params. Channels take the `before` and
+/// `after` cursors; a node or task's direct stream does not.
+fn parse_message_query(params: &[QueryParam], cursors: bool) -> Result<MessageQuery, String> {
+    let accepted: &[&str] = if cursors {
+        &["before", "after", "since", "offset", "limit"]
+    } else {
+        &["since", "offset", "limit"]
+    };
     if let Some(unsupported) = params
         .iter()
-        .find(|param| !["before", "after", "since", "limit"].contains(&param.key.as_str()))
+        .find(|param| !accepted.contains(&param.key.as_str()))
     {
+        let resource = if cursors { "message" } else { "node message" };
         return Err(format!(
-            "Unsupported query parameter '{}' for message resource",
+            "Unsupported query parameter '{}' for {resource} resource",
             unsupported.key
         ));
     }
+    let offset = parse_optional_i64_param(params, "offset")?
+        .map(|offset| {
+            usize::try_from(offset)
+                .map_err(|_| format!("Invalid offset '{offset}' for a message resource"))
+        })
+        .transpose()?;
 
-    Ok((
-        find_query_value(params, "before").map(|value| value.to_string()),
-        find_query_value(params, "after").map(|value| value.to_string()),
-        parse_optional_i64_param(params, "since")?,
-        parse_optional_i64_param(params, "limit")?,
-    ))
+    Ok(MessageQuery {
+        before: find_query_value(params, "before").map(|value| value.to_string()),
+        after: find_query_value(params, "after").map(|value| value.to_string()),
+        since: parse_optional_i64_param(params, "since")?,
+        offset,
+        limit: parse_optional_i64_param(params, "limit")?,
+    })
 }
 
-/// Node/task message resources advertise only `since` + `limit` (the direct
-/// stream is small and chronological; cursor windows belong to channels).
-fn parse_node_message_query_params(
-    params: &[QueryParam],
-) -> Result<(Option<i64>, Option<i64>), String> {
-    if let Some(unsupported) = params
-        .iter()
-        .find(|param| !["since", "limit"].contains(&param.key.as_str()))
-    {
-        return Err(format!(
-            "Unsupported query parameter '{}' for node message resource",
-            unsupported.key
-        ));
+/// A page of messages read off one stream, for the read view to continue in
+/// messages.
+fn message_page(
+    body: String,
+    unit_ends: Vec<usize>,
+    offset: usize,
+    limit: i64,
+    total: usize,
+) -> RecordPage {
+    RecordPage {
+        body,
+        noun: "messages",
+        offset,
+        limit: usize::try_from(limit).unwrap_or(0),
+        shown: unit_ends.len(),
+        total: Some(total),
+        more: false,
+        prelude_lines: None,
+        unit_ends: Some(unit_ends),
     }
-
-    Ok((
-        parse_optional_i64_param(params, "since")?,
-        parse_optional_i64_param(params, "limit")?,
-    ))
 }
 
-fn format_messages(messages: &[crate::models::Message]) -> String {
+/// Append one line per message to `out`, returning where each ends (a
+/// message's content may span lines).
+fn push_messages(out: &mut String, messages: &[crate::models::Message]) -> Vec<usize> {
     if messages.is_empty() {
-        return "(no messages)".to_string();
+        out.push_str("(no messages)");
+        return Vec::new();
     }
 
-    let mut out = String::new();
+    let mut ends = Vec::with_capacity(messages.len());
     for msg in messages {
         let ts = crate::clock::stamp_with_seconds(msg.created_at)
             .unwrap_or_else(|| msg.created_at.to_string());
         out.push_str(&format!("[{}] {}: {}\n", ts, msg.sender_name, msg.content));
+        ends.push(record_end(out));
     }
-    out
+    ends
 }
 
 /// The references block for what a page of messages cites, after the page.
@@ -91,46 +133,52 @@ pub(super) async fn read_project_messages(
     project_key: &str,
     params: &[QueryParam],
 ) -> String {
+    project_messages_page(orch, db, project_key, params, None)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// One page of a project's board, oldest first. `max_limit` bounds the page a
+/// model's read asks for; the footer names the next page.
+pub(super) async fn project_messages_page(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    params: &[QueryParam],
+    max_limit: Option<i64>,
+) -> Result<RecordPage, String> {
     // Validate project exists. The lookup's read releases before the channel
     // query, which runs on a blocking worker of its own.
     let key = project_key.to_owned();
-    let project_ctx = match read_resource(db, move |conn| {
+    let project_ctx = read_resource(db, move |conn| {
         Box::pin(async move {
             lookup_project_by_key(conn, &key)
                 .await
                 .map_err(|_| format!("Project '{}' not found", key))
         })
     })
-    .await
-    {
-        Ok(ctx) => ctx,
-        Err(error) => return error,
-    };
+    .await?;
 
-    let (before, after, since, limit) = match parse_message_query_params(params) {
-        Ok(parsed) => parsed,
-        Err(error) => return error,
-    };
-
-    match crate::messages::db::query_channel(
+    let query = parse_message_query(params, true)?;
+    let limit = query.limit(max_limit);
+    let offset = query.offset.unwrap_or(0);
+    let (messages, total) = crate::messages::db::query_channel(
         db,
         &crate::models::ChannelType::Project,
         &project_ctx.project_key,
-        before.as_deref(),
-        after.as_deref(),
-        since,
-        limit,
-    ) {
-        Ok(messages) => {
-            let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
-            out.push_str(&project_board_purpose(&project_ctx.project_key));
-            out.push_str(&format!("{} message(s)\n\n", messages.len()));
-            out.push_str(&format_messages(&messages));
-            out.push_str(&references_after(orch, &messages).await);
-            out
-        }
-        Err(e) => format!("Failed to query messages: {}", e),
-    }
+        query.before.as_deref(),
+        query.after.as_deref(),
+        query.since,
+        offset,
+        Some(limit),
+    )
+    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
+    out.push_str(&project_board_purpose(&project_ctx.project_key));
+    out.push_str(&format!("{} message(s)\n\n", messages.len()));
+    let ends = push_messages(&mut out, &messages);
+    out.push_str(&references_after(orch, &messages).await);
+    Ok(message_page(out, ends, offset, limit, total))
 }
 
 /// What the project board is for, said on the board itself. Nothing routes a
@@ -156,12 +204,18 @@ fn cite_uri(msg: &crate::models::Message, project_key: &str) -> String {
 /// (whether it woke its recipient or rode along is part of what was said), and,
 /// when it went to several recipients, all of them in the order they were
 /// named. Rows written before system directs recorded urgency show none.
-fn format_direct_messages(messages: &[crate::models::Message], project_key: &str) -> String {
+/// Returns where each message ends in `out`.
+fn push_direct_messages(
+    out: &mut String,
+    messages: &[crate::models::Message],
+    project_key: &str,
+) -> Vec<usize> {
     if messages.is_empty() {
-        return "(no messages)".to_string();
+        out.push_str("(no messages)");
+        return Vec::new();
     }
 
-    let mut out = String::new();
+    let mut ends = Vec::with_capacity(messages.len());
     for msg in messages {
         let ts = crate::clock::stamp_with_seconds(msg.created_at)
             .unwrap_or_else(|| msg.created_at.to_string());
@@ -186,8 +240,9 @@ fn format_direct_messages(messages: &[crate::models::Message], project_key: &str
             msg.sender_name,
             msg.content
         ));
+        ends.push(record_end(out));
     }
-    out
+    ends
 }
 
 /// Whether a message belongs to `project_key`: a direct when one of its
@@ -331,12 +386,40 @@ pub(super) async fn read_node_messages(
     task_name: Option<&str>,
     params: &[QueryParam],
 ) -> String {
-    let (since, limit) = match parse_node_message_query_params(params) {
-        Ok(parsed) => parsed,
-        Err(error) => return error,
-    };
+    node_messages_page(
+        orch,
+        db,
+        project_key,
+        number,
+        exec_seq,
+        node_name,
+        task_name,
+        params,
+        None,
+    )
+    .await
+    .map_or_else(|error| error, |page| page.body)
+}
 
-    let job_id = match super::node::resolve_node_or_task_job_id_for_read(
+/// One page of a node or task's direct stream. Without `since` or `offset`
+/// it is the newest `limit` messages, and the page says where that window
+/// sits in the whole stream so the earlier messages stay in reach.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn node_messages_page(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+    exec_seq: i32,
+    node_name: &str,
+    task_name: Option<&str>,
+    params: &[QueryParam],
+    max_limit: Option<i64>,
+) -> Result<RecordPage, String> {
+    let query = parse_message_query(params, false)?;
+    let limit = query.limit(max_limit);
+
+    let job_id = super::node::resolve_node_or_task_job_id_for_read(
         db,
         project_key,
         number,
@@ -344,27 +427,34 @@ pub(super) async fn read_node_messages(
         node_name,
         task_name,
     )
-    .await
-    {
-        Ok(job_id) => job_id,
-        Err(error) => return error,
-    };
+    .await?;
 
-    match crate::messages::db::query_directs_for_job(db, &job_id, since, limit) {
-        Ok(messages) => {
-            let home = cairn_uri::build_node_uri(project_key, number, exec_seq, node_name);
-            let label = match task_name {
-                Some(task) => format!("{home}/task/{task}"),
-                None => home,
-            };
-            let mut out = format!("# Messages \u{2014} {}\n\n", label);
-            out.push_str(&format!("{} message(s)\n\n", messages.len()));
-            out.push_str(&format_direct_messages(&messages, project_key));
-            out.push_str(&references_after(orch, &messages).await);
-            out
-        }
-        Err(e) => format!("Failed to query messages: {}", e),
+    let page = crate::messages::db::query_directs_for_job(
+        db,
+        &job_id,
+        query.since,
+        query.offset,
+        Some(limit),
+    )
+    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    let home = cairn_uri::build_node_uri(project_key, number, exec_seq, node_name);
+    let label = match task_name {
+        Some(task) => format!("{home}/task/{task}"),
+        None => home,
+    };
+    let mut out = format!("# Messages \u{2014} {}\n\n", label);
+    if query.since.is_none() && query.offset.is_none() && page.offset > 0 {
+        out.push_str(&format!(
+            "{} message(s), the newest of {}; `offset=0` reads from the oldest\n\n",
+            page.messages.len(),
+            page.total
+        ));
+    } else {
+        out.push_str(&format!("{} message(s)\n\n", page.messages.len()));
     }
+    let ends = push_direct_messages(&mut out, &page.messages, project_key);
+    out.push_str(&references_after(orch, &page.messages).await);
+    Ok(message_page(out, ends, page.offset, limit, page.total))
 }
 
 pub(super) async fn read_issue_messages(
@@ -374,37 +464,47 @@ pub(super) async fn read_issue_messages(
     number: i32,
     params: &[QueryParam],
 ) -> String {
+    issue_messages_page(orch, db, project_key, number, params, None)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// One page of an issue's channel, oldest first.
+pub(super) async fn issue_messages_page(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+    params: &[QueryParam],
+    max_limit: Option<i64>,
+) -> Result<RecordPage, String> {
     // Use KEY/NUMBER as channel_id (matches how messages are stored)
     let issue_key = format!("{}/{}", project_key, number);
 
-    let (before, after, since, limit) = match parse_message_query_params(params) {
-        Ok(parsed) => parsed,
-        Err(error) => return error,
-    };
-
-    match crate::messages::db::query_channel(
+    let query = parse_message_query(params, true)?;
+    let limit = query.limit(max_limit);
+    let offset = query.offset.unwrap_or(0);
+    let (messages, total) = crate::messages::db::query_channel(
         db,
         &crate::models::ChannelType::Issue,
         &issue_key,
-        before.as_deref(),
-        after.as_deref(),
-        since,
-        limit,
-    ) {
-        Ok(messages) => {
-            let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
-            out.push_str(&format!("{} message(s)\n\n", messages.len()));
-            out.push_str(&format_messages(&messages));
-            out.push_str(&references_after(orch, &messages).await);
-            out
-        }
-        Err(e) => format!("Failed to query messages: {}", e),
-    }
+        query.before.as_deref(),
+        query.after.as_deref(),
+        query.since,
+        offset,
+        Some(limit),
+    )
+    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
+    out.push_str(&format!("{} message(s)\n\n", messages.len()));
+    let ends = push_messages(&mut out, &messages);
+    out.push_str(&references_after(orch, &messages).await);
+    Ok(message_page(out, ends, offset, limit, total))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_node_messages;
+    use super::{node_messages_page, read_node_messages, MAX_MESSAGE_LIMIT};
 
     /// A thread's `/messages` is its session's direct stream across every run
     /// the session has had, newest window first, each line with its urgency,
@@ -449,7 +549,29 @@ mod tests {
 
         let orch = crate::resources::references::test_orchestrator(db);
         let db = &orch.db.local;
-        let read = read_node_messages(&orch, db, "p", 0, 0, "ux", None, &[]).await;
+        let page = node_messages_page(
+            &orch,
+            db,
+            "p",
+            0,
+            0,
+            "ux",
+            None,
+            &[],
+            Some(MAX_MESSAGE_LIMIT),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (page.offset, page.shown, page.total),
+            (11, 50, Some(61)),
+            "the newest page says where it sits in the whole stream"
+        );
+        let read = page.body;
+        assert!(
+            read.contains("50 message(s), the newest of 61; `offset=0` reads from the oldest"),
+            "{read}"
+        );
 
         assert!(
             read.contains("system (passive): a passive verdict"),
@@ -484,5 +606,37 @@ mod tests {
             forward.contains("history 00"),
             "`since` reads forward: {forward}"
         );
+
+        // A model's page is held to the maximum, counted, so its footer can
+        // name the rest.
+        let oldest = node_messages_page(
+            &orch,
+            db,
+            "p",
+            0,
+            0,
+            "ux",
+            None,
+            &[
+                cairn_common::query::QueryParam {
+                    key: "offset".into(),
+                    value: "0".into(),
+                },
+                cairn_common::query::QueryParam {
+                    key: "limit".into(),
+                    value: "500".into(),
+                },
+            ],
+            Some(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (oldest.offset, oldest.limit, oldest.total),
+            (0, 3, Some(61))
+        );
+        assert_eq!(oldest.unit_ends.as_deref().map(<[usize]>::len), Some(3));
+        assert!(oldest.body.contains("history 02"), "{}", oldest.body);
+        assert!(!oldest.body.contains("history 03"), "{}", oldest.body);
     }
 }

@@ -1508,11 +1508,13 @@ pub(super) fn grep_transcript_content(
         cairn_tool_renderers(),
         clock,
         opts,
+        payload.offset.unwrap_or(0) as usize,
         payload.head_limit.map(|limit| limit as usize),
-        |text, remaining| -> Result<continuation::FieldMatches, String> {
+        |text, skip, remaining| -> Result<continuation::FieldMatches, String> {
             let mut field = payload.clone();
             // A field's line numbers count within that field, not the read.
             field.lines_unaddressable = true;
+            field.offset = Some(u32::try_from(skip).unwrap_or(u32::MAX));
             field.head_limit = remaining.map(|left| u32::try_from(left).unwrap_or(u32::MAX));
             let window = grep_materialized_body(text, &field)?;
             let matches = window.match_count.unwrap_or(0);
@@ -1523,9 +1525,18 @@ pub(super) fn grep_transcript_content(
                 shown: window.shown.unwrap_or(matches),
                 matches,
                 rendered: window.body,
+                unit_ends: window.unit_ends,
             })
         },
     )?;
+    // The body loses its leading newlines below, and every unit end moves up
+    // with it.
+    let trimmed = found.body.len() - found.body.trim_start_matches('\n').len();
+    let unit_ends = found
+        .unit_ends
+        .iter()
+        .map(|end| end.saturating_sub(trimmed))
+        .collect();
     let body = if found.matches == 0 {
         format!(
             "{} in message text, tool inputs, tool results, or errors.\n\
@@ -1543,6 +1554,7 @@ pub(super) fn grep_transcript_content(
         shown: (found.shown < found.matches).then_some(found.shown),
         unit_noun: "matches",
         total_units: found.matches,
+        unit_ends,
     })
 }
 

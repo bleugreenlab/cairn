@@ -60,7 +60,7 @@ Content search is built into `read` and is ripgrep-backed:
     read({paths:["file:src?grep=native_tool_map&glob=**/*.rs"]})
 
 Search results group by file: the path on its own line, then `line:text` rows
-beneath it (context lines as `line-text`). Add `-i` for case-insensitive search, `-C=N` for context, `output_mode=files_with_matches|content|count`, and `head_limit=N` to cap matches.
+beneath it (context lines as `line-text`). Add `-i` for case-insensitive search, `-C=N` for context, `output_mode=files_with_matches|content|count`, and `head_limit=N` to cap matches; a capped grep's `continue:` advances `head_offset=N` to the next matches.
 
 Filename search uses `glob`:
 

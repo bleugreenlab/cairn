@@ -46,8 +46,9 @@ pub use policy::{
     TenetRelease, OPERATOR_ONLY_POLICY_REFUSAL, RATIFIED_REFUSAL,
 };
 pub use read::{
-    for_thread, get, list, pending_count, resolve_number, status_filter, thread_named,
-    AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate, TenetView,
+    for_thread, get, list, list_counted, pending_count, resolve_number, status_filter,
+    thread_named, AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate,
+    TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};

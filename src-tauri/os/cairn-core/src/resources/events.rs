@@ -512,6 +512,7 @@ pub(crate) async fn list_page(
     if rows.is_empty() {
         out.push_str("\nNo events match.\n");
     }
+    let mut unit_ends = Vec::with_capacity(rows.len());
     for row in &rows {
         let firings = firings_for(orch, row).await;
         out.push_str(&format!(
@@ -525,6 +526,7 @@ pub(crate) async fn list_page(
             routes_segment(&keys, row, &firings),
             row.record_ref,
         ));
+        unit_ends.push(super::paging::record_end(&out));
     }
     if let Some(note) = scan_note {
         out.push_str(&note);
@@ -538,9 +540,8 @@ pub(crate) async fn list_page(
         total: None,
         // A full page is the only signal a further one may exist.
         more: !rows.is_empty() && rows.len() as i64 == query.limit,
-        // Each row renders as several lines, so a cut page cannot be
-        // recounted and continues from its own start under a smaller limit.
         prelude_lines: None,
+        unit_ends: Some(unit_ends),
     })
 }
 
@@ -692,7 +693,7 @@ pub(crate) async fn member(
         event_id: Some(row.id),
         ..Default::default()
     };
-    match crate::storage::route_feedback::list(&orch.db.local, &filter, i64::MAX).await {
+    match crate::storage::route_feedback::list(&orch.db.local, &filter, 0, i64::MAX).await {
         Ok(rows) if !rows.is_empty() => {
             out.push_str("\n### Feedback\n");
             for feedback in &rows {
@@ -759,17 +760,19 @@ const FEEDBACK_OUTCOMES: [&str; 6] = [
     crate::storage::route_feedback::OUTCOME_UNRECORDED,
 ];
 
-/// The read's filter and row limit, or the sentence refusing a query value.
+/// The read's filter and page, or the sentence refusing a query value.
 pub(crate) fn feedback_query(
     project: &str,
     params: &[QueryParam],
-) -> Result<(crate::storage::route_feedback::RouteFeedbackFilter, i64), String> {
+) -> Result<FeedbackQuery, String> {
     use crate::storage::route_feedback::{Engagement, RouteFeedbackFilter};
     let mut filter = RouteFeedbackFilter {
         project_key: Some(project.to_string()),
         ..Default::default()
     };
+    let mut offset = 0;
     let mut limit = FEEDBACK_DEFAULT_LIMIT;
+    let mut limit_note = None;
     for param in params {
         let value = param.value.trim();
         match param.key.as_str() {
@@ -781,10 +784,35 @@ pub(crate) fn feedback_query(
                 })?)
             }
             "limit" => {
-                let parsed: i64 = value.parse().map_err(|_| {
-                    format!("limit must be a positive number for {FEEDBACK_URI}; got '{value}'")
+                let asked = value.parse::<i64>().map_err(|_| {
+                    format!("limit must be a number for {FEEDBACK_URI}; got '{value}'")
                 })?;
-                limit = parsed.clamp(1, FEEDBACK_MAX_LIMIT);
+                (limit, limit_note) = if asked < 1 {
+                    (
+                        FEEDBACK_DEFAULT_LIMIT,
+                        Some(format!(
+                            "`limit={asked}` holds no rows, so this page shows the default {FEEDBACK_DEFAULT_LIMIT}."
+                        )),
+                    )
+                } else if asked > FEEDBACK_MAX_LIMIT {
+                    (
+                        FEEDBACK_MAX_LIMIT,
+                        Some(format!(
+                            "`limit={asked}` was held to {FEEDBACK_MAX_LIMIT} rows, the most one page holds; the footer names the next page."
+                        )),
+                    )
+                } else {
+                    (asked, None)
+                };
+            }
+            "offset" => {
+                offset = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|offset| *offset >= 0)
+                    .ok_or_else(|| {
+                        format!("offset must be a non-negative number for {FEEDBACK_URI}; got '{value}'")
+                    })?;
             }
             "verdict" if matches!(value, "not_mine" | "reroute") => {
                 filter.verdict = Some(value.to_string())
@@ -832,7 +860,21 @@ pub(crate) fn feedback_query(
             }
         }
     }
-    Ok((filter, limit))
+    Ok(FeedbackQuery {
+        filter,
+        offset,
+        limit,
+        limit_note,
+    })
+}
+
+/// A label-set read: its filter, its page, and why the page's `limit`
+/// differs from the one asked for, when it does.
+pub(crate) struct FeedbackQuery {
+    pub(crate) filter: crate::storage::route_feedback::RouteFeedbackFilter,
+    pub(crate) offset: i64,
+    pub(crate) limit: i64,
+    pub(crate) limit_note: Option<String>,
 }
 
 fn utc(seconds: i64) -> String {
@@ -912,18 +954,33 @@ pub(crate) fn render_feedback_row(
 /// `cairn://p/{project}/events/feedback`: the label set, newest event first,
 /// under a header counting the rows and the `unrecorded` ones among them.
 pub async fn render_feedback(orch: &Orchestrator, project: &str, params: &[QueryParam]) -> String {
-    let (filter, limit) = match feedback_query(project, params) {
-        Ok(query) => query,
-        Err(error) => return error,
-    };
+    feedback_page(orch, project, params)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// One counted page of the label set, which the read view continues in rows.
+pub(crate) async fn feedback_page(
+    orch: &Orchestrator,
+    project: &str,
+    params: &[QueryParam],
+) -> Result<super::paging::RecordPage, String> {
+    let FeedbackQuery {
+        filter,
+        offset,
+        limit,
+        limit_note,
+    } = feedback_query(project, params)?;
     let db = &orch.db.local;
     let (counts, rows) = match (
         crate::storage::route_feedback::counts(db, &filter).await,
-        crate::storage::route_feedback::list(db, &filter, limit).await,
+        crate::storage::route_feedback::list(db, &filter, offset, limit).await,
     ) {
         (Ok(counts), Ok(rows)) => (counts, rows),
         (Err(error), _) | (_, Err(error)) => {
-            return format!("Reading the decision-route label set failed: {error}")
+            return Err(format!(
+                "Reading the decision-route label set failed: {error}"
+            ))
         }
     };
     let (total, unrecorded) = counts;
@@ -931,12 +988,27 @@ pub async fn render_feedback(orch: &Orchestrator, project: &str, params: &[Query
         "# Decision-route feedback\n\n{total} rows; {unrecorded} historical unrecorded rows. Events whose firing identity was evicted are counted by the sweep, not fabricated as feedback rows (the durable decision record is cairn/6317). Showing {}.\n",
         rows.len()
     );
+    if let Some(note) = limit_note {
+        out.push_str(&format!("\n> {note}\n"));
+    }
+    let mut ends = Vec::with_capacity(rows.len());
     for row in &rows {
         out.push('\n');
         out.push_str(&render_feedback_row(row));
         out.push('\n');
+        ends.push(super::paging::record_end(&out));
     }
-    out
+    Ok(super::paging::RecordPage {
+        body: out,
+        noun: "rows",
+        offset: usize::try_from(offset).unwrap_or(0),
+        limit: usize::try_from(limit).unwrap_or(0),
+        shown: rows.len(),
+        total: usize::try_from(total).ok(),
+        more: false,
+        prelude_lines: None,
+        unit_ends: Some(ends),
+    })
 }
 
 #[cfg(test)]

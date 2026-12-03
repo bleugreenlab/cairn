@@ -119,8 +119,10 @@ pub(super) async fn list_page(
     requests.truncate(limit);
     let shown = requests.len();
     let mut body = COLLECTION_HEADING.to_string();
+    let mut unit_ends = Vec::with_capacity(shown);
     for request in requests {
         body.push_str(&format!("\n{}", render_request(&request)));
+        unit_ends.push(super::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("\nNo matching operator requests.\n");
@@ -134,6 +136,7 @@ pub(super) async fn list_page(
         total: None,
         more,
         prelude_lines: None,
+        unit_ends: Some(unit_ends),
     })
 }
 

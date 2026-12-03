@@ -75,6 +75,7 @@ pub(super) async fn list_page(db: &LocalDb, params: &[QueryParam]) -> Result<Rec
     rows.truncate(limit);
     let shown = rows.len();
     let mut body = format!("# Rebuild ledger\n\n{NOTICE}\n");
+    let mut unit_ends = Vec::with_capacity(shown);
     for row in rows {
         body.push_str(&format!(
             "\n- [{}]({})\n",
@@ -85,6 +86,7 @@ pub(super) async fn list_page(db: &LocalDb, params: &[QueryParam]) -> Result<Rec
             "status": row.status, "outcome": row.outcome, "summary": row.summary,
             "ingestion_faults": row.faults
         })));
+        unit_ends.push(super::paging::record_end(&body));
     }
     if shown == 0 {
         body.push_str("\nNo rebuilds recorded on this page.\n");
@@ -98,6 +100,7 @@ pub(super) async fn list_page(db: &LocalDb, params: &[QueryParam]) -> Result<Rec
         total: None,
         more,
         prelude_lines: None,
+        unit_ends: Some(unit_ends),
     })
 }
 

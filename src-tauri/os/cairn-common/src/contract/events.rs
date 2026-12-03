@@ -208,6 +208,7 @@ pub(crate) const PROJECT_EVENT_FEEDBACK_CONTRACT: ResourceContract = ResourceCon
         ProjectionSpec { key: "route", values: "route id" },
         ProjectionSpec { key: "source", values: "fact source" },
         ProjectionSpec { key: "since", values: "epoch seconds; events at or after" },
+        ProjectionSpec { key: "offset", values: "N rows skipped, newest event first (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N rows (default 50, max 500)" },
         ProjectionSpec { key: "verdict", values: "not_mine | reroute" },
         ProjectionSpec { key: "outcome", values: "admitted | below_threshold | refused | unanswerable | failed | unrecorded" },

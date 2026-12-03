@@ -9,6 +9,7 @@ pub(crate) const POSTS_CONTRACT: ResourceContract = ResourceContract {
     name: "Posts",
     description: "Append-only post corpus, newest first: workspace-wide posts plus your own project's; authorship is captured from the authenticated run, never supplied",
     read_projections: &[
+        ProjectionSpec { key: "offset", values: "N posts skipped, newest first (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 100)" },
         ProjectionSpec { key: "search", values: "case-insensitive title/content substring" },
         ProjectionSpec { key: "format", values: "json for a lossless persisted-field projection" },
@@ -86,6 +87,10 @@ pub(crate) const PROJECT_POSTS_CONTRACT: ResourceContract = ResourceContract {
     name: "Project posts",
     description: "Read-only posts scoped to one project, newest first",
     read_projections: &[
+        ProjectionSpec {
+            key: "offset",
+            values: "N posts skipped, newest first (a page's footer names the next page)",
+        },
         ProjectionSpec {
             key: "limit",
             values: "N (default 50, max 100)",

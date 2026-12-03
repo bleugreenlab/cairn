@@ -197,49 +197,107 @@ pub(crate) async fn list(
     kind: Option<LogKind>,
     limit: usize,
 ) -> Result<Vec<LogRow>, String> {
+    page(
+        db,
+        project_id,
+        owner_thread,
+        service,
+        since_ms,
+        kind,
+        None,
+        limit,
+    )
+    .await
+    .map(|page| page.rows)
+}
+
+/// One page of a service's matching log rows, oldest first.
+pub(crate) struct LogPage {
+    pub(crate) rows: Vec<LogRow>,
+    /// Matching rows before this page.
+    pub(crate) offset: usize,
+    /// Every matching row.
+    pub(crate) total: usize,
+}
+
+/// The page of a service's matching log rows that starts `offset` rows after
+/// the oldest, or, with no `offset`, the newest `limit` of them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn page(
+    db: &LocalDb,
+    project_id: &str,
+    owner_thread: &str,
+    service: &str,
+    since_ms: Option<i64>,
+    kind: Option<LogKind>,
+    offset: Option<usize>,
+    limit: usize,
+) -> Result<LogPage, String> {
     let project_id = stored_project(project_id);
     let owner = owner_thread.to_string();
     let service = service.to_string();
     let since = since_ms.unwrap_or(i64::MIN);
     let kind = kind.map(LogKind::as_str).unwrap_or("");
-    let limit = limit.max(1) as i64;
-    let mut rows = db
-        .read(move |conn| {
-            let (project_id, owner, service) = (project_id.clone(), owner.clone(), service.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT generation, kind, text, detail_json, created_at FROM service_log
-                         WHERE project_id IS ?1 AND service = ?2 AND owner_thread = ?3
-                           AND created_at >= ?4 AND (?5 = '' OR kind = ?5)
-                         ORDER BY id DESC LIMIT ?6",
-                        params![
-                            project_id.clone(),
-                            service.as_str(),
-                            owner.as_str(),
-                            since,
-                            kind,
-                            limit
-                        ],
-                    )
-                    .await?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    out.push(LogRow {
-                        generation: row.i64(0)?,
-                        kind: row.text(1)?,
-                        text: row.text(2)?,
-                        detail: serde_json::from_str(&row.text(3)?).unwrap_or(Value::Null),
-                        created_at: row.i64(4)?,
-                    });
-                }
-                Ok(out)
+    let limit = limit.max(1);
+    db.read(move |conn| {
+        let (project_id, owner, service) = (project_id.clone(), owner.clone(), service.clone());
+        Box::pin(async move {
+            const MATCHING: &str = "FROM service_log
+                 WHERE project_id IS ?1 AND service = ?2 AND owner_thread = ?3
+                   AND created_at >= ?4 AND (?5 = '' OR kind = ?5)";
+            let mut counted = conn
+                .query(
+                    &format!("SELECT COUNT(*) {MATCHING}"),
+                    params![
+                        project_id.clone(),
+                        service.as_str(),
+                        owner.as_str(),
+                        since,
+                        kind
+                    ],
+                )
+                .await?;
+            let total = match counted.next().await? {
+                Some(row) => usize::try_from(row.i64(0)?).unwrap_or(0),
+                None => 0,
+            };
+            let offset = offset.unwrap_or_else(|| total.saturating_sub(limit));
+            let mut rows = conn
+                .query(
+                    &format!(
+                        "SELECT generation, kind, text, detail_json, created_at {MATCHING}
+                         ORDER BY id ASC LIMIT ?6 OFFSET ?7"
+                    ),
+                    params![
+                        project_id.clone(),
+                        service.as_str(),
+                        owner.as_str(),
+                        since,
+                        kind,
+                        limit as i64,
+                        offset as i64
+                    ],
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push(LogRow {
+                    generation: row.i64(0)?,
+                    kind: row.text(1)?,
+                    text: row.text(2)?,
+                    detail: serde_json::from_str(&row.text(3)?).unwrap_or(Value::Null),
+                    created_at: row.i64(4)?,
+                });
+            }
+            Ok(LogPage {
+                rows: out,
+                offset,
+                total,
             })
         })
-        .await
-        .map_err(|error| format!("Failed to read service log: {error}"))?;
-    rows.reverse();
-    Ok(rows)
+    })
+    .await
+    .map_err(|error| format!("Failed to read service log: {error}"))
 }
 
 #[cfg(test)]
@@ -320,6 +378,18 @@ mod tests {
         assert_eq!(stderr.len(), 2);
         let newest = list(&db, "p", "", "echo", None, None, 1).await.unwrap();
         assert_eq!(newest[0].text, "row 3");
+        let oldest = page(&db, "p", "", "echo", None, None, Some(0), 2)
+            .await
+            .unwrap();
+        let texts: Vec<&str> = oldest.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(
+            (texts, oldest.offset, oldest.total),
+            (vec!["row 1", "row 2"], 0, 3)
+        );
+        let tail = page(&db, "p", "", "echo", None, None, None, 2)
+            .await
+            .unwrap();
+        assert_eq!((tail.offset, tail.rows[0].text.as_str()), (1, "row 2"));
         assert!(list(&db, "p", "", "other", None, None, 10)
             .await
             .unwrap()

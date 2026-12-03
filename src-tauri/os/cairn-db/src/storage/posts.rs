@@ -134,14 +134,17 @@ impl LocalDb {
     ///
     /// Search is applied inside the scope, never instead of it: a scoped read
     /// with a search term cannot surface a post the same read without one would
-    /// have withheld.
+    /// have withheld. `offset` posts are skipped and at most `limit` returned,
+    /// so a reader pages the scope newest first.
     pub async fn list_posts(
         &self,
         scope: PostScope<'_>,
         search: Option<&str>,
+        offset: usize,
         limit: usize,
     ) -> DbResult<Vec<Post>> {
-        let limit = i64::try_from(limit.min(100)).unwrap_or(100);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let search = search.map(|value| format!("%{}%", value.to_lowercase()));
         match (scope, search) {
             (PostScope::Project(project_key), Some(search)) => {
@@ -150,9 +153,9 @@ impl LocalDb {
                         "SELECT {POST_COLUMNS_P}
                      FROM posts p JOIN projects project ON project.id = p.project_id
                      WHERE project.key = ?1 AND (lower(p.title) LIKE ?2 OR lower(p.content) LIKE ?2)
-                     ORDER BY p.id DESC LIMIT ?3"
+                     ORDER BY p.id DESC LIMIT ?3 OFFSET ?4"
                     ),
-                    params![project_key.to_lowercase(), search, limit],
+                    params![project_key.to_lowercase(), search, limit, offset],
                     map_post,
                 )
                 .await
@@ -162,9 +165,9 @@ impl LocalDb {
                     format!(
                         "SELECT {POST_COLUMNS_P}
                      FROM posts p JOIN projects project ON project.id = p.project_id
-                     WHERE project.key = ?1 ORDER BY p.id DESC LIMIT ?2"
+                     WHERE project.key = ?1 ORDER BY p.id DESC LIMIT ?2 OFFSET ?3"
                     ),
-                    params![project_key.to_lowercase(), limit],
+                    params![project_key.to_lowercase(), limit, offset],
                     map_post,
                 )
                 .await
@@ -174,9 +177,9 @@ impl LocalDb {
                     format!(
                         "SELECT {POST_COLUMNS} FROM posts
                      WHERE camp_id = ?1 AND (lower(title) LIKE ?2 OR lower(content) LIKE ?2)
-                     ORDER BY id DESC LIMIT ?3"
+                     ORDER BY id DESC LIMIT ?3 OFFSET ?4"
                     ),
-                    params![camp_id.to_string(), search, limit],
+                    params![camp_id.to_string(), search, limit, offset],
                     map_post,
                 )
                 .await
@@ -185,9 +188,9 @@ impl LocalDb {
                 self.query_all(
                     format!(
                         "SELECT {POST_COLUMNS} FROM posts WHERE camp_id = ?1
-                     ORDER BY id DESC LIMIT ?2"
+                     ORDER BY id DESC LIMIT ?2 OFFSET ?3"
                     ),
-                    params![camp_id.to_string(), limit],
+                    params![camp_id.to_string(), limit, offset],
                     map_post,
                 )
                 .await
@@ -197,10 +200,10 @@ impl LocalDb {
                     format!(
                         "SELECT {POST_COLUMNS} FROM posts
                      WHERE {} AND (lower(title) LIKE ?2 OR lower(content) LIKE ?2)
-                     ORDER BY id DESC LIMIT ?3",
+                     ORDER BY id DESC LIMIT ?3 OFFSET ?4",
                         visible_to_project(1)
                     ),
-                    params![project_id.to_string(), search, limit],
+                    params![project_id.to_string(), search, limit, offset],
                     map_post,
                 )
                 .await
@@ -209,10 +212,10 @@ impl LocalDb {
                 self.query_all(
                     format!(
                         "SELECT {POST_COLUMNS} FROM posts WHERE {}
-                     ORDER BY id DESC LIMIT ?2",
+                     ORDER BY id DESC LIMIT ?2 OFFSET ?3",
                         visible_to_project(1)
                     ),
-                    params![project_id.to_string(), limit],
+                    params![project_id.to_string(), limit, offset],
                     map_post,
                 )
                 .await
@@ -222,17 +225,17 @@ impl LocalDb {
                     format!(
                         "SELECT {POST_COLUMNS} FROM posts
                      WHERE lower(title) LIKE ?1 OR lower(content) LIKE ?1
-                     ORDER BY id DESC LIMIT ?2"
+                     ORDER BY id DESC LIMIT ?2 OFFSET ?3"
                     ),
-                    params![search, limit],
+                    params![search, limit, offset],
                     map_post,
                 )
                 .await
             }
             (PostScope::Corpus, None) => {
                 self.query_all(
-                    format!("SELECT {POST_COLUMNS} FROM posts ORDER BY id DESC LIMIT ?1"),
-                    (limit,),
+                    format!("SELECT {POST_COLUMNS} FROM posts ORDER BY id DESC LIMIT ?1 OFFSET ?2"),
+                    (limit, offset),
                     map_post,
                 )
                 .await

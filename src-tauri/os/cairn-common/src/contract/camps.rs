@@ -102,6 +102,7 @@ pub(crate) const PROJECT_CAMP_POSTS_CONTRACT: ResourceContract = ResourceContrac
     name: "Camp posts",
     description: "A camp's posts, newest first; each is also one of its project's posts. Posting to base camp reaches every open thread passively; posting to a camp wakes every other member. Posting is open to threads and the operator; if base camp becomes noisy, the lever is to restrict its posting to the operator and the `general` thread",
     read_projections: &[
+        ProjectionSpec { key: "offset", values: "N posts skipped, newest first (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 100)" },
         ProjectionSpec { key: "search", values: "case-insensitive title/content substring" },
         ProjectionSpec { key: "format", values: "json for a lossless persisted-field projection" },

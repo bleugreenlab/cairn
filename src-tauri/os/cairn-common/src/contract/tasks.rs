@@ -122,15 +122,19 @@ pub(crate) const TASK_MESSAGES_CONTRACT: ResourceContract =
         kind: ResourceKind::TaskMessages,
         uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{name}/messages",
         name: "Task messages",
-        description: "Direct messages to and from a sub-agent task. The task analogue of node /messages: append delivers a direct message, read returns the task's direct-message stream.",
+        description: "Direct messages to and from a sub-agent task. The task analogue of node /messages: append delivers a direct message, read returns the task's direct-message stream, newest `limit` by default, or from the oldest with `offset`.",
         read_projections: &[
             ProjectionSpec {
                 key: "since",
                 values: "EPOCH",
             },
             ProjectionSpec {
+                key: "offset",
+                values: "N messages skipped, oldest first (a page's footer names the next page)",
+            },
+            ProjectionSpec {
                 key: "limit",
-                values: "N",
+                values: "N (at most 200)",
             },
         ],
         related: TASK_MESSAGES_RELATED,

@@ -394,18 +394,34 @@ fn target_without_query_param(uri: &str, key: &str) -> String {
     }
 }
 
-fn target_head_limit(uri: &str) -> usize {
-    split_target_query(uri)
-        .ok()
-        .and_then(|split| {
-            split
-                .params
-                .iter()
-                .rev()
-                .find(|param| param.key == "head_limit")
-                .and_then(|param| param.value.parse::<usize>().ok())
-        })
-        .unwrap_or(0)
+fn target_query_usize(uri: &str, key: &str) -> Option<usize> {
+    split_target_query(uri).ok().and_then(|split| {
+        split
+            .params
+            .iter()
+            .rev()
+            .find(|param| param.key == key)
+            .and_then(|param| param.value.parse::<usize>().ok())
+    })
+}
+
+/// The prefix of `text` holding its first `lines` lines.
+fn through_line(text: &str, lines: usize) -> &str {
+    match text.match_indices('\n').nth(lines.saturating_sub(1)) {
+        Some((newline, _)) if lines > 0 => &text[..newline],
+        _ if lines == 0 => "",
+        _ => text,
+    }
+}
+
+/// How many whole units a body cut keeps, from the ends its producer declared
+/// (`SegmentMeta::unit_ends`). A character-fallback cut keeps only a prefix
+/// of the first line, which completes no unit.
+fn units_kept(ends: &[usize], cut: &BodyCut<'_>) -> usize {
+    if cut.char_offset.is_some() {
+        return 0;
+    }
+    ends.partition_point(|end| *end <= cut.shown_lines)
 }
 
 /// Continue URI for a line/file-unit window. When `char_offset` is set, the
@@ -444,14 +460,22 @@ fn line_continue_target(
     }
 }
 
-fn grep_continue_target(uri: &str, shown_lines: usize) -> String {
-    let next_head_limit = target_head_limit(uri).max(shown_lines) + shown_lines.max(1);
-    target_with_query_param(uri, "head_limit", next_head_limit)
-}
-
 /// A rendered footer and the URI its `continue:` names, built from one
 /// computed target so [`SegmentMeta::continuation`] and the text a reader sees
 /// can never disagree.
+///
+/// Every footer this module builds keeps one invariant: starting from any
+/// first page and following each `continue:` until a page names none delivers
+/// every unit of the target (a line, a record, a turn, a grep match or file)
+/// exactly once, in order, with nothing skipped. A continuation therefore
+/// names the NEXT page, never a wider window over what was already shown
+/// and never the same start under a smaller limit; a page the budget cuts is
+/// recounted in whole units (`SegmentMeta::unit_ends`,
+/// `record_prelude_lines`) so its continuation resumes at the first unit it
+/// did not deliver. A cut that keeps no whole unit names no continuation and
+/// says how to narrow the read instead, because re-reading it would loop.
+/// The walk tests at the bottom of this file pin the invariant for grep,
+/// records and line windows.
 struct Footer {
     text: String,
     continuation: Option<String>,
@@ -512,22 +536,60 @@ fn record_footer(
     )
 }
 
-/// Continue footer for a grep whose `head_limit` window elided results. Shaped
-/// like the line-window footer because it answers the same question — what did
-/// I see, out of what, and how do I get the rest — and its continue widens the
-/// window to the true total, so one read completes the enumeration.
-fn grep_window_footer(uri: &str, shown: usize, total: usize, noun: &str) -> Footer {
-    Footer::continuing(
-        format!("[{noun} 1\u{2013}{shown} of {total} — "),
-        target_with_query_param(uri, "head_limit", total),
-    )
-}
-
-fn grep_footer(uri: &str, shown_lines: usize) -> Footer {
-    Footer::continuing(
-        format!("[first {shown_lines} matching lines shown — output truncated to fit budget; "),
-        grep_continue_target(uri, shown_lines),
-    )
+/// The footer of a grep body, when it carries less than the whole result.
+/// Shaped like the line-window footer because it answers the same question:
+/// what did I see, out of what, and how do I get the rest. A grep pages its
+/// results with `head_offset` (results skipped) beside `head_limit` (results
+/// shown), so the continuation advances `head_offset` past the results this
+/// page delivered and keeps `head_limit`: the next page holds the next
+/// results and none of these. A page the budget cut is recounted through the
+/// producer's `unit_ends`.
+fn grep_footer(meta: &SegmentMeta, cut: &BodyCut<'_>) -> Option<Footer> {
+    let noun = meta.unit_noun.as_deref().unwrap_or("matches");
+    let total = meta.total_units?;
+    let skipped = target_query_usize(&meta.uri, "head_offset").unwrap_or(0);
+    // The window's own size: `grep_shown` when it elided anything, otherwise
+    // the body is the whole result.
+    let produced = meta.grep_shown.unwrap_or(total);
+    let (shown, reason) = if cut.budget_truncated {
+        let kept = meta
+            .unit_ends
+            .as_deref()
+            .map_or(0, |ends| units_kept(ends, cut))
+            .min(produced);
+        if kept == 0 {
+            return Some(Footer {
+                text: format!(
+                    "[output truncated to fit budget before a single one of these {noun} fit whole; narrow the pattern, drop context, or add `only_matching`]"
+                ),
+                continuation: None,
+            });
+        }
+        (kept, "output truncated to fit budget; ")
+    } else if meta.grep_shown.is_some() {
+        (produced, "")
+    } else {
+        return None;
+    };
+    let next = skipped + shown;
+    if shown == 0 {
+        return Some(Footer {
+            text: format!("[no {noun} past the first {skipped} of {total}]"),
+            continuation: None,
+        });
+    }
+    let range = format!("[{noun} {}\u{2013}{next} of {total}", skipped + 1);
+    Some(if next < total {
+        Footer::continuing(
+            format!("{range} — {reason}"),
+            target_with_query_param(&meta.uri, "head_offset", next),
+        )
+    } else {
+        Footer {
+            text: format!("{range}; none follow]"),
+            continuation: None,
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -887,17 +949,7 @@ fn render_with<'t>(
         };
 
         let footer = match meta.natural_unit {
-            NaturalUnit::Match => {
-                match (meta.grep_shown, meta.total_units, meta.unit_noun.as_deref()) {
-                    // The budget cut the body below even the window's own size, so
-                    // its footer is the one that describes what is actually here.
-                    _ if cut.budget_truncated => Some(grep_footer(&meta.uri, cut.shown_lines)),
-                    (Some(shown), Some(total), Some(noun)) => {
-                        Some(grep_window_footer(&meta.uri, shown, total, noun))
-                    }
-                    _ => None,
-                }
-            }
+            NaturalUnit::Match => grep_footer(&meta, &cut),
             // Record/turn pages are rendered by render_record_segment, never here.
             NaturalUnit::Record | NaturalUnit::Turn => None,
             NaturalUnit::Line | NaturalUnit::File => {
@@ -983,6 +1035,9 @@ fn retained_records(meta: &SegmentMeta, cut: &BodyCut<'_>, produced_shown: usize
     if !cut.budget_truncated {
         return Some(produced_shown);
     }
+    if let Some(ends) = meta.unit_ends.as_deref() {
+        return Some(units_kept(ends, cut).min(produced_shown));
+    }
     let prelude_lines = meta.record_prelude_lines?;
     // A character-fallback cut keeps only a prefix of the first line, which
     // is never a complete record.
@@ -1018,14 +1073,16 @@ fn smaller_record_limit(
     Some((scaled as usize).clamp(1, window - 1))
 }
 
-/// Footer for a budget-cut page whose records could not be counted. Its
-/// continuation keeps the page's start and lowers `limit`, so following it can
-/// repeat records but never skip one.
+/// Footer for a budget-cut page whose records could not be counted (its
+/// producer declared no framing, as with a single JSON document). Such a page
+/// delivers none of its records, so its continuation keeps the page's start
+/// and lowers `limit`: following it delivers each record once, on the first
+/// page small enough to fit whole.
 fn uncounted_record_footer(uri: &str, noun: &str, smaller_limit: Option<usize>) -> Footer {
     match smaller_limit {
         Some(limit) => Footer::continuing(
             format!(
-                "[output truncated to fit budget partway through this page of {noun}, which cannot be counted; continue re-reads from the same start with a smaller limit — "
+                "[this page of {noun} does not fit the read budget and its {noun} cannot be counted apart, so none are shown; continue reads a smaller page from the same start — "
             ),
             target_with_query_param(uri, "limit", limit),
         ),
@@ -1036,6 +1093,57 @@ fn uncounted_record_footer(uri: &str, noun: &str, smaller_limit: Option<usize>) 
             continuation: None,
         },
     }
+}
+
+/// A framed page whose first unit alone exceeds the read budget: the part of
+/// that unit that fits, a footer naming it as partial, and a continuation
+/// from the unit after it.
+fn oversized_unit_segment(
+    mut meta: SegmentMeta,
+    kept: &str,
+    produced_shown: usize,
+    image_trailer: &ImageTrailer,
+    seg: &ReadSegment,
+    history_suffix: &str,
+) -> RenderedSegment {
+    let noun = meta.unit_noun.clone().unwrap_or_else(|| "records".into());
+    let next = meta.offset + 1;
+    let has_next = match meta.total_units {
+        Some(total) => next < total,
+        None => meta.more_records || produced_shown > 1,
+    };
+    meta.shown_units = 0;
+    meta.truncated = true;
+    let mut text = header(&meta, 0, true);
+    if !kept.is_empty() {
+        text.push('\n');
+        text.push_str(kept);
+    }
+    let position = match meta.total_units {
+        Some(total) => format!("{next} of {total}"),
+        None => next.to_string(),
+    };
+    let footer = if has_next {
+        Footer::continuing(
+            format!(
+                "[{noun} {position}: this one alone exceeds the read budget, so it is shown only in part; continue reads from the next — "
+            ),
+            target_with_query_param(&meta.uri, "offset", next),
+        )
+    } else {
+        Footer {
+            text: format!(
+                "[{noun} {position}: this one alone exceeds the read budget, so it is shown only in part; none follow]"
+            ),
+            continuation: None,
+        }
+    };
+    text.push('\n');
+    text.push_str(&footer.text);
+    meta.continuation = footer.continuation;
+    let images = image_trailer.push_onto(&mut text, &seg.images);
+    text.push_str(history_suffix);
+    RenderedSegment { text, meta, images }
 }
 
 /// Render a `Record` collection page. The body is already item-windowed by the
@@ -1082,7 +1190,10 @@ fn render_record_segment<'t>(
         meta.shown_units = 0;
         meta.truncated = true;
         let mut text = header_with_suffix(&meta, Some(suffix));
-        if !cut.body.is_empty() {
+        // A prefix of records that cannot be counted would be delivered again
+        // by the smaller page that follows; only a single record, which has
+        // no smaller page, shows the part of itself that fits.
+        if smaller_limit.is_none() && !cut.body.is_empty() {
             text.push('\n');
             text.push_str(cut.body);
         }
@@ -1090,10 +1201,31 @@ fn render_record_segment<'t>(
         text.push('\n');
         text.push_str(&footer.text);
         meta.continuation = footer.continuation;
+        meta.reread_smaller = smaller_limit.is_some();
         let images = image_trailer.push_onto(&mut text, &seg.images);
         text.push_str(&history_suffix);
         return RenderedSegment { text, meta, images };
     };
+    // A multi-line record the cut split is left out whole: the page ends at
+    // the last record it delivers entire, which is where its continuation
+    // resumes, so no record is shown in part and then again.
+    let kept_body = match meta.unit_ends.as_deref() {
+        Some(ends) if cut.budget_truncated && shown > 0 => through_line(cut.body, ends[shown - 1]),
+        _ => cut.body,
+    };
+    // A page whose first unit alone outgrows the budget shows what of it fits
+    // and says so; its continuation moves past that unit, which no page of
+    // this budget could deliver whole.
+    if cut.budget_truncated && shown == 0 && produced_shown > 0 && meta.unit_ends.is_some() {
+        return oversized_unit_segment(
+            meta,
+            cut.body,
+            produced_shown,
+            &image_trailer,
+            seg,
+            &history_suffix,
+        );
+    }
     let blocked_oversized_record =
         cut.budget_truncated && shown == 0 && (produced_shown > 0 || cut.char_offset.is_some());
     // A continuation advances `offset` by the units shown under the same
@@ -1119,7 +1251,7 @@ fn render_record_segment<'t>(
         })
         .to_string()
     } else {
-        cut.body.to_string()
+        kept_body.to_string()
     };
     let mut text = if rendered_body.is_empty() {
         head
@@ -1940,8 +2072,8 @@ mod tests {
     /// A `head_limit` window that elided matches must be visible in the
     /// composed text alone — header and footer — because that text is all an
     /// agent reading an enumeration ever sees. The counts stay the whole
-    /// result's; the window says how much of it is here; the continue widens
-    /// `head_limit` to the true total so one more read finishes the job.
+    /// result's; the window says how much of it is here; the continue advances
+    /// `head_offset` past it, so the next read holds the next matches only.
     #[test]
     fn a_windowed_grep_says_so_in_its_header_and_footer() {
         let uri = "file:src?grep=needle&head_limit=8";
@@ -1953,6 +2085,20 @@ mod tests {
         meta.grep_shown = Some(8);
         let r = render_segment(ReadSegment::text("src/a.rs:1:needle", meta), 10_000);
 
+        assert!(
+            r.text.starts_with(
+                "=== file:src?grep=needle&head_limit=8 [23 matches in 6 files; 8 of 23 matches shown] ==="
+            ),
+            "{}",
+            r.text
+        );
+        assert!(
+            r.text.ends_with(
+                "[matches 1\u{2013}8 of 23 \u{2014} continue: file:src?grep=needle&head_limit=8&head_offset=8]"
+            ),
+            "{}",
+            r.text
+        );
         // A partial read is a truncated read, for consumers that read metadata
         // rather than text.
         assert!(r.meta.truncated);
@@ -2031,23 +2177,22 @@ mod tests {
         let windowed = render_segment(ReadSegment::text("src/a.rs:1:needle", window), 10_000);
         assert_eq!(
             windowed.meta.continuation.as_deref(),
-            Some("file:src?grep=needle&head_limit=200")
+            Some("file:src?grep=needle&head_limit=8&head_offset=8")
         );
         assert_eq!(windowed.meta.continuation, continuation(&windowed.text));
 
         let matches: Vec<String> = (1..=200)
             .map(|n| format!("src/a.rs:{n}:needle {}", "x".repeat(40)))
             .collect();
-        let cut = render_segment(
-            ReadSegment::text(matches.join("\n"), grep_meta("file:src?grep=needle")),
-            400,
-        );
+        let mut cut_meta = grep_meta("file:src?grep=needle");
+        cut_meta.unit_ends = Some((1..=200).collect());
+        let cut = render_segment(ReadSegment::text(matches.join("\n"), cut_meta), 400);
         assert!(cut
             .meta
             .continuation
             .as_deref()
             .unwrap()
-            .contains("head_limit="));
+            .contains("head_offset="));
         assert_eq!(cut.meta.continuation, continuation(&cut.text));
 
         let whole = render_segment(file_seg("file:x.rs", "     1\ta", 1, 0), 10_000);
@@ -2481,28 +2626,24 @@ mod tests {
 
     /// A collection of `total` records behind a two-line prelude, paged the way
     /// a self-paging renderer pages it: `offset` skips records and `limit` caps
-    /// the page. `counted` reports the total or only whether more remain;
-    /// `framed` renders one line per record, otherwise each record spans two.
-    fn paged_records(uri: &str, total: usize, counted: bool, framed: bool) -> ReadSegment {
-        let split = split_target_query(uri).unwrap();
-        let value = |key: &str| {
-            split
-                .params
-                .iter()
-                .rev()
-                .find(|param| param.key == key)
-                .and_then(|param| param.value.parse::<usize>().ok())
-        };
-        let offset = value("offset").unwrap_or(0);
-        let limit = value("limit").unwrap_or(40);
+    /// the page. `counted` reports the total or only whether more remain.
+    /// `framing` is what the page declares: [`Framing::OneLine`] renders one
+    /// line per record behind a declared prelude, [`Framing::Ends`] renders
+    /// two lines per record and declares where each ends, and
+    /// [`Framing::Undeclared`] renders two lines per record and declares
+    /// nothing, like one JSON document.
+    fn paged_records(uri: &str, total: usize, counted: bool, framing: Framing) -> ReadSegment {
+        let framed = framing == Framing::OneLine;
+        let offset = target_query_usize(uri, "offset").unwrap_or(0);
+        let limit = target_query_usize(uri, "limit").unwrap_or(40);
         let end = (offset + limit).min(total);
         let records: Vec<String> = (offset..end)
             .map(|n| {
                 let filler = "x".repeat(60);
                 if framed {
-                    format!("record-{n:04} {filler}")
+                    format!("unit-{n:04} {filler}")
                 } else {
-                    format!("record-{n:04}\n  {filler}")
+                    format!("unit-{n:04}\n  {filler}")
                 }
             })
             .collect();
@@ -2514,8 +2655,73 @@ mod tests {
         meta.unit_noun = Some("records".to_string());
         meta.offset = offset;
         meta.limit = Some(limit);
-        meta.record_prelude_lines = framed.then_some(2);
+        match framing {
+            Framing::OneLine => meta.record_prelude_lines = Some(2),
+            Framing::Ends => {
+                meta.unit_ends = Some((1..=records.len()).map(|n| 2 + 2 * n).collect())
+            }
+            Framing::Undeclared => {}
+        }
         ReadSegment::text(body, meta)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Framing {
+        OneLine,
+        Ends,
+        Undeclared,
+    }
+
+    /// A grep over `total` matches, each under one context line with `--`
+    /// between groups, windowed the way the grep finalizer windows:
+    /// `head_offset` skips matches and `head_limit` caps the ones shown.
+    fn paged_grep(uri: &str, total: usize) -> ReadSegment {
+        let skipped = target_query_usize(uri, "head_offset")
+            .unwrap_or(0)
+            .min(total);
+        let end = target_query_usize(uri, "head_limit")
+            .map_or(total, |limit| (skipped + limit).min(total));
+        let mut rows: Vec<String> = Vec::new();
+        let mut ends = Vec::new();
+        for n in skipped..end {
+            if !rows.is_empty() {
+                rows.push("--".to_string());
+            }
+            rows.push(format!("{}-context {}", 10 * n + 1, "y".repeat(40)));
+            rows.push(format!(
+                "{}:needle unit-{n:04} {}",
+                10 * n + 2,
+                "x".repeat(40)
+            ));
+            ends.push(rows.len());
+        }
+        let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+        meta.match_count = Some(total);
+        meta.total_units = Some(total);
+        meta.unit_noun = Some("matches".to_string());
+        meta.grep_shown = (end - skipped < total).then_some(end - skipped);
+        meta.unit_ends = Some(ends);
+        ReadSegment::text(rows.join("\n"), meta)
+    }
+
+    /// A log of `total` lines, line-windowed by `offset`/`limit` the way the
+    /// read view windows a resource body.
+    fn paged_lines(uri: &str, total: usize) -> ReadSegment {
+        let raw: Vec<String> = (0..total)
+            .map(|n| format!("unit-{n:04} {}", "z".repeat(60)))
+            .collect();
+        let limit = target_query_usize(uri, "limit");
+        let window = window_text_lines(
+            &raw.join("\n"),
+            target_query_usize(uri, "offset").map(|offset| offset as i64),
+            limit,
+        );
+        let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Line);
+        meta.total_units = Some(window.total);
+        meta.shown_units = window.shown;
+        meta.offset = window.offset;
+        meta.limit = limit;
+        ReadSegment::text(window.body, meta)
     }
 
     fn continuation(text: &str) -> Option<String> {
@@ -2524,64 +2730,126 @@ mod tests {
         Some(text[start..end].to_string())
     }
 
-    /// Following every `continue:` a record page hands out, starting from a
-    /// read the budget cuts, delivers every record in order: never a gap, and
-    /// never a repeat when the page can be recounted through its framing. A
-    /// continuation that advanced `offset` by rendered lines instead of
-    /// records skips most of the collection here.
-    #[test]
-    fn following_every_record_continuation_delivers_every_record_in_order() {
-        const TOTAL: usize = 100;
-        for (counted, framed) in [(true, true), (false, true), (true, false), (false, false)] {
-            let mut uri = "cairn://p/X/vcs/log?to=main".to_string();
-            let mut seen: Vec<usize> = Vec::new();
-            let mut reads = 0;
-            loop {
-                reads += 1;
-                assert!(
-                    reads < 500,
-                    "continuations never converged ({counted}, {framed})"
-                );
-                let out = render_segment(paged_records(&uri, TOTAL, counted, framed), 1_200);
-                for line in out.text.lines() {
-                    let Some(number) = line
-                        .strip_prefix("record-")
-                        .and_then(|rest| rest.get(..4))
+    /// Follows every `continue:` from `first` until a page names none,
+    /// producing each page from the URI it was asked for, and returns the
+    /// units delivered (read off each body line's `unit-NNNN`) and the reads
+    /// it took.
+    fn walk(
+        first: &str,
+        budget: usize,
+        produce: &dyn Fn(&str) -> ReadSegment,
+    ) -> (Vec<usize>, usize) {
+        let mut uri = first.to_string();
+        let mut seen = Vec::new();
+        let mut reads = 0;
+        loop {
+            reads += 1;
+            assert!(reads < 500, "continuations from {first} never converged");
+            let out = render_segment(produce(&uri), budget);
+            for line in out.text.lines() {
+                let number = line.find("unit-").and_then(|at| {
+                    line.get(at + 5..at + 9)
                         .and_then(|digits| digits.parse::<usize>().ok())
-                    else {
-                        continue;
-                    };
-                    let next = seen.iter().max().map_or(0, |max| max + 1);
-                    assert!(
-                        number <= next,
-                        "record {number} delivered before record {next} ({counted}, {framed}): {}",
-                        out.text
-                    );
-                    seen.push(number);
-                }
-                assert_eq!(out.meta.continuation, continuation(&out.text));
-                match out.meta.continuation {
-                    Some(next) => uri = next,
-                    None => break,
-                }
+                });
+                seen.extend(number);
             }
-            let mut distinct = seen.clone();
-            distinct.dedup();
-            distinct.sort_unstable();
-            distinct.dedup();
             assert_eq!(
-                distinct,
-                (0..TOTAL).collect::<Vec<_>>(),
-                "({counted}, {framed}) did not deliver every record"
+                out.meta.continuation,
+                continuation(&out.text),
+                "{}",
+                out.text
             );
-            if framed {
-                assert_eq!(seen.len(), TOTAL, "a recountable page repeated records");
+            match out.meta.continuation {
+                Some(next) => uri = next,
+                None => break,
             }
-            assert!(
-                reads > 1,
-                "the first page was meant to be cut by the budget"
-            );
         }
+        (seen, reads)
+    }
+
+    /// The invariant every footer keeps (see [`Footer`]): following every
+    /// `continue:` from a first page the budget or a window cuts delivers
+    /// each unit exactly once, in order, with nothing missing. Records with
+    /// and without a countable total and with one-line or multi-line framing,
+    /// a grep paged by its `head_limit` window and one cut by the budget, and
+    /// a line-windowed log. A continuation that advanced `offset` by rendered
+    /// lines instead of records skips most of a collection here; one that
+    /// widened a grep's `head_limit`, or re-read a cut page from its own
+    /// start under a smaller limit, delivers units twice.
+    #[test]
+    fn following_every_continuation_delivers_every_unit_exactly_once() {
+        const TOTAL: usize = 100;
+        let mut cases: Vec<(String, &str, Box<dyn Fn(&str) -> ReadSegment>)> = Vec::new();
+        for counted in [true, false] {
+            for framing in [Framing::OneLine, Framing::Ends, Framing::Undeclared] {
+                cases.push((
+                    format!("records (counted {counted}, framing {framing:?})"),
+                    "cairn://p/X/vcs/log?to=main",
+                    Box::new(move |uri| paged_records(uri, TOTAL, counted, framing)),
+                ));
+            }
+        }
+        cases.push((
+            "grep paged by head_limit".into(),
+            "file:src?grep=needle&-B=1&head_limit=5",
+            Box::new(|uri| paged_grep(uri, TOTAL)),
+        ));
+        cases.push((
+            "grep cut by the budget".into(),
+            "file:src?grep=needle&-B=1",
+            Box::new(|uri| paged_grep(uri, TOTAL)),
+        ));
+        cases.push((
+            "log lines".into(),
+            "cairn://p/X/services/api/log",
+            Box::new(|uri| paged_lines(uri, TOTAL)),
+        ));
+        for (name, first, produce) in &cases {
+            let (seen, reads) = walk(first, 1_200, produce.as_ref());
+            assert_eq!(
+                seen,
+                (0..TOTAL).collect::<Vec<_>>(),
+                "{name} did not deliver every unit exactly once, in order"
+            );
+            assert!(reads > 1, "{name}: the first page was meant to be cut");
+        }
+    }
+
+    /// A unit larger than the whole budget is shown in part, named as
+    /// partial, and the page continues from the unit after it instead of
+    /// offering itself again.
+    #[test]
+    fn a_unit_larger_than_the_budget_is_shown_in_part_and_passed() {
+        let body = format!(
+            "# Messages\n\nunit-0000 begins\n{}\nunit-0001 short",
+            "word ".repeat(2_000)
+        );
+        let mut meta = SegmentMeta::new(
+            "cairn://p/X/messages",
+            SegmentKind::Resource,
+            NaturalUnit::Record,
+        );
+        meta.total_units = Some(2);
+        meta.shown_units = 2;
+        meta.unit_noun = Some("messages".to_string());
+        meta.limit = Some(50);
+        meta.unit_ends = Some(vec![4, 5]);
+
+        let out = render_segment(ReadSegment::text(body, meta), 300);
+
+        assert!(out.text.contains("unit-0000 begins"), "{}", out.text);
+        assert!(!out.text.contains("unit-0001"), "{}", out.text);
+        assert!(
+            out.text.ends_with(
+                "[messages 1 of 2: this one alone exceeds the read budget, so it is shown only in part; continue reads from the next — continue: cairn://p/X/messages?offset=1]"
+            ),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.meta.continuation.as_deref(),
+            Some("cairn://p/X/messages?offset=1")
+        );
     }
 
     #[test]

@@ -318,6 +318,8 @@ pub struct TenetFilter {
     pub search: Option<String>,
     /// Oldest first, the order an inbox is worked in. Newest first otherwise.
     pub oldest_first: bool,
+    /// Matching tenets skipped, in the order above, before `limit` applies.
+    pub offset: usize,
     pub limit: Option<usize>,
 }
 
@@ -624,6 +626,16 @@ pub async fn list(
     project_id: &str,
     filter: &TenetFilter,
 ) -> Result<Vec<TenetView>, String> {
+    Ok(list_counted(db, project_id, filter).await?.0)
+}
+
+/// [`list`], with how many tenets match `filter` before its `offset` and
+/// `limit` window.
+pub async fn list_counted(
+    db: &LocalDb,
+    project_id: &str,
+    filter: &TenetFilter,
+) -> Result<(Vec<TenetView>, usize), String> {
     let mut rows = load_rows(db, "t.project_id = ?1", project_id.to_string()).await?;
     let search = filter.search.as_deref().map(str::to_lowercase);
     rows.retain(|row| {
@@ -645,10 +657,12 @@ pub async fn list(
     } else {
         rows.sort_by_key(|row| std::cmp::Reverse(row.number));
     }
+    let total = rows.len();
+    rows.drain(..filter.offset.min(total));
     if let Some(limit) = filter.limit {
         rows.truncate(limit);
     }
-    project_views(db, project_id, rows).await
+    Ok((project_views(db, project_id, rows).await?, total))
 }
 
 /// Every tenet a thread proposed, oldest first.

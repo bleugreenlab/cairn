@@ -1285,6 +1285,7 @@ pub(crate) async fn apply_label(
             event_id: Some(fact.id),
             ..Default::default()
         },
+        0,
         i64::MAX,
     )
     .await

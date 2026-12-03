@@ -291,21 +291,25 @@ fn turn_heading(
 
 /// What a host's search found in one field of one entry: the matching lines
 /// with their context, already rendered, and how many matches the field holds
-/// against how many of them `rendered` carries.
+/// against how many of them `rendered` carries. `unit_ends` says where each
+/// shown match ends in `rendered`, in lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldMatches {
     pub rendered: String,
     pub matches: usize,
     pub shown: usize,
+    pub unit_ends: Vec<usize>,
 }
 
 /// [`render_digest_matches`]'s result: the rendered body and the counts of the
-/// whole result, of which the body carries `shown`.
+/// whole result, of which the body carries `shown`, each ending at the body
+/// line `unit_ends` names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DigestMatches {
     pub body: String,
     pub matches: usize,
     pub shown: usize,
+    pub unit_ends: Vec<usize>,
 }
 
 /// The digest's match projection: every entry with a field that matches, as
@@ -320,18 +324,20 @@ pub struct DigestMatches {
 /// zero reads as "the transcript never contained this".
 ///
 /// The host supplies the matcher: `search` is called once per non-empty field
-/// with how many more matches the body may still show (`None` is no cap), and
-/// reports how many matches the field holds in total. `head_limit` caps shown
-/// matches across the whole transcript; fields past it are still searched, so
-/// [`DigestMatches::matches`] is the complete count. Thinking has no field: no
-/// projection of a transcript carries it.
+/// with how many of the field's matches to skip and how many more the body may
+/// still show (`None` is no cap), and reports how many matches the field holds
+/// in total. `head_offset` skips that many matches across the whole transcript
+/// and `head_limit` caps the shown ones after them; fields outside the window
+/// are still searched, so [`DigestMatches::matches`] is the complete count.
+/// Thinking has no field: no projection of a transcript carries it.
 pub fn render_digest_matches<E>(
     transcript: &Transcript,
     tools: &ToolRenderers,
     clock: &HostClock,
     opts: &DigestOptions,
+    head_offset: usize,
     head_limit: Option<usize>,
-    mut search: impl FnMut(&str, Option<usize>) -> Result<FieldMatches, E>,
+    mut search: impl FnMut(&str, usize, Option<usize>) -> Result<FieldMatches, E>,
 ) -> Result<DigestMatches, E> {
     let mut result = DigestMatches::default();
     let mut previous_local_date = first_local_date(transcript, clock);
@@ -339,6 +345,7 @@ pub fn render_digest_matches<E>(
     for index in turn_window(transcript.turns.len(), opts) {
         let turn = &transcript.turns[index];
         let mut section = String::new();
+        let mut section_ends: Vec<usize> = Vec::new();
         let mut seen_user = false;
         for entry in &turn.entries {
             // Decided for every entry, matched or not: whether a user entry is
@@ -352,18 +359,22 @@ pub fn render_digest_matches<E>(
                 _ => false,
             };
             let mut blocks = String::new();
+            let mut block_ends: Vec<usize> = Vec::new();
             for (label, text) in searchable_fields(entry) {
                 if text.is_empty() {
                     continue;
                 }
+                let skip = head_offset.saturating_sub(result.matches);
                 let remaining = head_limit.map(|limit| limit.saturating_sub(result.shown));
-                let found = search(&text, remaining)?;
+                let found = search(&text, skip, remaining)?;
                 result.matches += found.matches;
                 result.shown += found.shown;
                 if found.shown == 0 {
                     continue;
                 }
                 blocks.push_str(&format!("  {label}:\n"));
+                let before = blocks.matches('\n').count();
+                block_ends.extend(found.unit_ends.iter().map(|end| before + end));
                 for line in found.rendered.lines() {
                     blocks.push_str("    ");
                     blocks.push_str(line);
@@ -374,6 +385,8 @@ pub fn render_digest_matches<E>(
                 continue;
             }
             section.push_str(&entry_summary(entry, injection, tools));
+            let before = section.matches('\n').count();
+            section_ends.extend(block_ends.iter().map(|end| before + end));
             section.push_str(&blocks);
         }
         if !section.is_empty() {
@@ -384,6 +397,10 @@ pub fn render_digest_matches<E>(
                 clock,
                 &mut previous_local_date,
             ));
+            let before = result.body.matches('\n').count();
+            result
+                .unit_ends
+                .extend(section_ends.iter().map(|end| before + end));
             result.body.push_str(&section);
         }
     }
@@ -1248,19 +1265,21 @@ mod tests {
     /// `needle`, rendering at most `remaining` of them.
     fn substring_search(
         needle: &'static str,
-    ) -> impl FnMut(&str, Option<usize>) -> Result<FieldMatches, ()> {
-        move |text, remaining| {
+    ) -> impl FnMut(&str, usize, Option<usize>) -> Result<FieldMatches, ()> {
+        move |text, skip, remaining| {
             let hits: Vec<String> = text
                 .lines()
                 .enumerate()
                 .filter(|(_, line)| line.contains(needle))
                 .map(|(index, line)| format!("{}:{line}", index + 1))
                 .collect();
-            let shown = remaining.map_or(hits.len(), |left| left.min(hits.len()));
+            let start = skip.min(hits.len());
+            let shown = remaining.map_or(hits.len() - start, |left| left.min(hits.len() - start));
             Ok(FieldMatches {
-                rendered: hits[..shown].join("\n"),
+                rendered: hits[start..start + shown].join("\n"),
                 matches: hits.len(),
                 shown,
+                unit_ends: (1..=shown).collect(),
             })
         }
     }
@@ -1309,6 +1328,7 @@ mod tests {
             &tools,
             &clock(),
             &DigestOptions::default(),
+            0,
             None,
             substring_search("HIDDEN"),
         )
@@ -1324,6 +1344,7 @@ mod tests {
             &tools,
             &clock(),
             &DigestOptions::default(),
+            0,
             None,
             substring_search("RESULT_ONLY"),
         )
@@ -1341,6 +1362,7 @@ mod tests {
             &ToolRenderers::new(),
             &clock(),
             &DigestOptions::default(),
+            0,
             None,
             substring_search("Run the"),
         )
@@ -1359,6 +1381,7 @@ mod tests {
             &ToolRenderers::new(),
             &clock(),
             &DigestOptions::default(),
+            0,
             Some(1),
             substring_search("e"),
         )
@@ -1367,6 +1390,27 @@ mod tests {
         assert_eq!(found.shown, 1);
         assert!(found.matches > 1, "{found:?}");
         assert_eq!(found.body.matches("\n    ").count(), 1, "{}", found.body);
+        let first_row = found
+            .body
+            .lines()
+            .position(|l| l.starts_with("    "))
+            .unwrap();
+        assert_eq!(found.unit_ends, vec![first_row + 1]);
+
+        // The next window starts at the second match: nothing shown twice.
+        let next = render_digest_matches(
+            &hidden_command_transcript(),
+            &ToolRenderers::new(),
+            &clock(),
+            &DigestOptions::default(),
+            1,
+            Some(1),
+            substring_search("e"),
+        )
+        .unwrap();
+        assert_eq!(next.shown, 1);
+        assert_eq!(next.matches, found.matches);
+        assert_ne!(next.body, found.body);
     }
 
     #[test]

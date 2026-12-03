@@ -16,27 +16,6 @@ fn db_error(context: &str, error: DbError) -> String {
     format!("{context}: {error}")
 }
 
-pub async fn query_for_thread(
-    db: &LocalDb,
-    thread_id: &str,
-    since: Option<i64>,
-) -> Result<Vec<Message>, String> {
-    let thread_id = thread_id.to_string();
-    db.read(move |conn| {
-        let thread_id = thread_id.clone();
-        Box::pin(async move {
-            let sql = format!(
-                "SELECT {} FROM messages WHERE channel_type = 'thread' AND channel_id = ?1 AND (?2 IS NULL OR created_at >= ?2) ORDER BY created_at ASC LIMIT 200",
-                MESSAGE_COLUMNS
-            );
-            let rows = conn.query(&sql, params![thread_id, since]).await?;
-            collect_messages(conn, rows).await
-        })
-    })
-    .await
-    .map_err(|error| db_error("Failed to query thread messages", error))
-}
-
 /// Canonical message column list. Every read path uses this so adding columns
 /// only needs one edit here and a matching row-index update in
 /// [`message_from_row`].
@@ -431,10 +410,13 @@ pub async fn insert_external_reply(
 /// - `before`: return messages older than this ID (paging backward)
 /// - `after`: return messages newer than this ID (catching up)
 /// - `since`: only messages created at or after this unix timestamp
+/// - `offset`: messages matching the above skipped, oldest first
 /// - `limit`: max results (default 50)
 ///
 /// Returns messages in chronological order (oldest first); messages written in
-/// the same second keep the order they were written in.
+/// the same second keep the order they were written in. The count is of every
+/// message the cursors and `since` admit, before `offset` and `limit`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn query_channel(
     db: &LocalDb,
     channel_type: &ChannelType,
@@ -442,8 +424,9 @@ pub(crate) fn query_channel(
     before: Option<&str>,
     after: Option<&str>,
     since: Option<i64>,
+    offset: usize,
     limit: Option<i64>,
-) -> Result<Vec<Message>, String> {
+) -> Result<(Vec<Message>, usize), String> {
     let channel_type = channel_type.clone();
     let channel_id = channel_id.to_string();
     let before = before.map(str::to_string);
@@ -457,11 +440,19 @@ pub(crate) fn query_channel(
             before.as_deref(),
             after.as_deref(),
             since,
+            offset,
             limit,
         )
         .await
     })
 }
+
+/// The messages of one channel the cursors (`?3`/`?4` before, `?5`/`?6`
+/// after) and `since` (`?7`) admit.
+const CHANNEL_WHERE: &str = "channel_type = ?1 AND channel_id = ?2
+            AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND rowid < ?4))
+            AND (?5 IS NULL OR created_at > ?5 OR (created_at = ?5 AND rowid > ?6))
+            AND (?7 IS NULL OR created_at >= ?7)";
 
 /// One page of a channel. `idx_messages_channel` holds a channel in
 /// `(created_at, rowid)` order, so the page walks its one channel in order and
@@ -472,15 +463,13 @@ pub(crate) fn query_channel(
 fn channel_page_sql() -> String {
     format!(
         "SELECT {MESSAGE_COLUMNS} FROM messages INDEXED BY idx_messages_channel
-          WHERE channel_type = ?1 AND channel_id = ?2
-            AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND rowid < ?4))
-            AND (?5 IS NULL OR created_at > ?5 OR (created_at = ?5 AND rowid > ?6))
-            AND (?7 IS NULL OR created_at >= ?7)
+          WHERE {CHANNEL_WHERE}
           ORDER BY created_at ASC, rowid ASC
-          LIMIT ?8"
+          LIMIT ?8 OFFSET ?9"
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_channel_async(
     db: &LocalDb,
     channel_type: &ChannelType,
@@ -488,9 +477,11 @@ async fn query_channel_async(
     before: Option<&str>,
     after: Option<&str>,
     since: Option<i64>,
+    offset: usize,
     limit: Option<i64>,
-) -> Result<Vec<Message>, String> {
-    let limit = limit.unwrap_or(50).min(200);
+) -> Result<(Vec<Message>, usize), String> {
+    let limit = limit.unwrap_or(50);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
     let channel_type = channel_type.to_string();
     let channel_id = channel_id.to_string();
     let before = before.map(str::to_string);
@@ -511,6 +502,29 @@ async fn query_channel_async(
                 None => None,
             };
 
+            let mut counted = conn
+                .query(
+                    &format!(
+                        "SELECT COUNT(*) FROM messages INDEXED BY idx_messages_channel
+                          WHERE {CHANNEL_WHERE}"
+                    ),
+                    params![
+                        channel_type.as_str(),
+                        channel_id.as_str(),
+                        before.map(|(at, _)| at),
+                        before.map(|(_, rowid)| rowid),
+                        after.map(|(at, _)| at),
+                        after.map(|(_, rowid)| rowid),
+                        since
+                    ],
+                )
+                .await?;
+            let total = match counted.next().await? {
+                Some(row) => usize::try_from(row.i64(0)?).unwrap_or(0),
+                None => 0,
+            };
+            drop(counted);
+
             let rows = conn
                 .query(
                     &channel_page_sql(),
@@ -522,12 +536,13 @@ async fn query_channel_async(
                         after.map(|(at, _)| at),
                         after.map(|(_, rowid)| rowid),
                         since,
-                        limit
+                        limit,
+                        offset
                     ],
                 )
                 .await?;
 
-            collect_messages(conn, rows).await
+            Ok((collect_messages(conn, rows).await?, total))
         })
     })
     .await
@@ -583,10 +598,12 @@ async fn query_for_issue_async(
 /// every run it crashes or rotates out of. Returned in chronological order,
 /// oldest first.
 ///
-/// Without `since` the window is the newest `limit` messages, because a
-/// long-lived recipient's history outgrows any page and an oldest-first window
-/// never reaches what was said recently. With `since` the window opens at that
-/// instant and reads forward, so a reader can page through older history.
+/// Without `since` or `offset` the window is the newest `limit` messages,
+/// because a long-lived recipient's history outgrows any page and an
+/// oldest-first window never reaches what was said recently. With `since` the
+/// window opens at that instant and reads forward, and `offset` skips that many
+/// of the stream's oldest messages (from `since` when it is given), so a
+/// reader can page through older history.
 ///
 /// The stream is read one side at a time ([`directs_for_job_sql`]) and merged
 /// here; a direct between two of the job's own runs comes back from both sides
@@ -595,33 +612,64 @@ pub(crate) fn query_directs_for_job(
     db: &LocalDb,
     job_id: &str,
     since: Option<i64>,
+    offset: Option<usize>,
     limit: Option<i64>,
-) -> Result<Vec<Message>, String> {
+) -> Result<DirectsPage, String> {
     let job_id = job_id.to_string();
-    run_db_blocking(
-        move || async move { query_directs_for_job_async(db, &job_id, since, limit).await },
-    )
+    run_db_blocking(move || async move {
+        query_directs_for_job_async(db, &job_id, since, offset, limit).await
+    })
+}
+
+/// One window of a job's direct stream, oldest first: `offset` messages of
+/// the stream (from `since` when given) precede it, out of `total`.
+pub(crate) struct DirectsPage {
+    pub messages: Vec<Message>,
+    pub offset: usize,
+    pub total: usize,
 }
 
 async fn query_directs_for_job_async(
     db: &LocalDb,
     job_id: &str,
     since: Option<i64>,
+    offset: Option<usize>,
     limit: Option<i64>,
-) -> Result<Vec<Message>, String> {
+) -> Result<DirectsPage, String> {
     let job_id = job_id.to_string();
-    let limit = limit.unwrap_or(50).min(200);
+    let limit = usize::try_from(limit.unwrap_or(50)).unwrap_or(0);
 
     db.read(|conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            let newest_first = since.is_none();
+            let mut counted = conn
+                .query(
+                    &directs_for_job_count_sql(),
+                    params![job_id.as_str(), since],
+                )
+                .await?;
+            let total = match counted.next().await? {
+                Some(row) => usize::try_from(row.i64(0)?).unwrap_or(0),
+                None => 0,
+            };
+            drop(counted);
+
+            // The newest window reads each side newest first; any other reads
+            // each side oldest first, as far as the window's end, since the
+            // merged stream's first `n` are among each side's first `n`.
+            let tail = since.is_none() && offset.is_none();
+            let fetch = if tail {
+                limit
+            } else {
+                offset.unwrap_or(0).saturating_add(limit)
+            };
+            let fetch = i64::try_from(fetch).unwrap_or(i64::MAX);
             let mut messages = Vec::new();
             for side in [DirectSide::Received, DirectSide::Sent] {
                 let mut rows = conn
                     .query(
-                        &directs_for_job_sql(side, newest_first),
-                        params![job_id.as_str(), since, limit],
+                        &directs_for_job_sql(side, tail),
+                        params![job_id.as_str(), since, fetch],
                     )
                     .await?;
                 while let Some(row) = rows.next().await? {
@@ -630,17 +678,45 @@ async fn query_directs_for_job_async(
             }
             messages.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
             messages.dedup_by(|a, b| a.id == b.id);
-            let window = usize::try_from(limit).unwrap_or(0);
-            if newest_first {
-                messages.drain(..messages.len().saturating_sub(window));
+            let start = if tail {
+                messages.len().saturating_sub(limit)
             } else {
-                messages.truncate(window);
-            }
-            with_recipients(conn, messages).await
+                offset.unwrap_or(0).min(messages.len())
+            };
+            messages.drain(..start);
+            messages.truncate(limit);
+            let offset = if tail {
+                total.saturating_sub(messages.len())
+            } else {
+                offset.unwrap_or(0)
+            };
+            Ok(DirectsPage {
+                messages: with_recipients(conn, messages).await?,
+                offset,
+                total,
+            })
         })
     })
     .await
     .map_err(|error| db_error("Failed to query node messages", error))
+}
+
+/// How many messages a job's direct stream holds from `?2` on: both sides,
+/// each message once.
+fn directs_for_job_count_sql() -> String {
+    "SELECT COUNT(*) FROM (
+        SELECT rr.message_id AS id
+          FROM message_recipients rr INDEXED BY idx_message_recipients_job
+         WHERE rr.recipient_job_id = ?1
+           AND (?2 IS NULL OR rr.created_at >= ?2)
+        UNION
+        SELECT m.id AS id FROM runs r
+          JOIN messages m INDEXED BY idx_messages_sender ON m.sender_run_id = r.id
+         WHERE r.job_id = ?1 AND m.sender_run_id IS NOT NULL
+           AND m.channel_type = 'direct'
+           AND (?2 IS NULL OR m.created_at >= ?2)
+     )"
+    .to_string()
 }
 
 /// The two halves of a job's direct stream: what its runs received and what
@@ -776,10 +852,19 @@ mod tests {
         assert_eq!(msg.content, "taking src/api/");
         assert!(matches!(msg.channel_type, ChannelType::Project));
 
-        let results =
-            query_channel_async(&db, &ChannelType::Project, "proj-1", None, None, None, None)
-                .await
-                .unwrap();
+        let (results, total) = query_channel_async(
+            &db,
+            &ChannelType::Project,
+            "proj-1",
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 1);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, msg.id);
     }
@@ -830,10 +915,12 @@ mod tests {
             None,
             Some(&msg1.id),
             None,
+            0,
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(after_first.len(), 2);
         assert_eq!(after_first[1].content, "third");
 
@@ -845,12 +932,32 @@ mod tests {
             Some(&msg3.id),
             None,
             None,
+            0,
             None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(before_last.len(), 2);
         assert_eq!(before_last[0].content, "first");
+
+        // An offset pages past what the cursors admit, and the count is of
+        // every admitted message, so a page can say how many it left out.
+        let (rest, total) = query_channel_async(
+            &db,
+            &ChannelType::Issue,
+            "CRN/1",
+            None,
+            None,
+            None,
+            1,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].content, "second");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -969,9 +1076,10 @@ mod tests {
         let page = |after: Option<&'static str>| {
             let db = &db;
             async move {
-                query_channel_async(db, &ChannelType::Issue, "CRN/1", None, after, None, None)
+                query_channel_async(db, &ChannelType::Issue, "CRN/1", None, after, None, 0, None)
                     .await
                     .unwrap()
+                    .0
                     .into_iter()
                     .map(|message| message.content)
                     .collect::<Vec<_>>()
@@ -1018,25 +1126,43 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let newest = query_directs_for_job_async(&db, "j", None, None)
+        let newest = query_directs_for_job_async(&db, "j", None, None, None)
             .await
             .unwrap();
+        assert_eq!((newest.offset, newest.total), (0, 4));
         assert_eq!(
-            newest[0].recipients.len(),
+            newest.messages[0].recipients.len(),
             2,
             "a cc'd message carries every recipient"
         );
-        assert_eq!(contents(newest), ["received", "sent", "to myself", "nudge"]);
+        assert_eq!(
+            contents(newest.messages),
+            ["received", "sent", "to myself", "nudge"]
+        );
 
-        let newest_two = query_directs_for_job_async(&db, "j", None, Some(2))
+        // The newest window says where it sits in the whole stream, so the
+        // two messages before it are never silently out of reach.
+        let newest_two = query_directs_for_job_async(&db, "j", None, None, Some(2))
             .await
             .unwrap();
-        assert_eq!(contents(newest_two), ["to myself", "nudge"]);
+        assert_eq!((newest_two.offset, newest_two.total), (2, 4));
+        assert_eq!(contents(newest_two.messages), ["to myself", "nudge"]);
 
-        let forward_two = query_directs_for_job_async(&db, "j", Some(101), Some(2))
+        let oldest_two = query_directs_for_job_async(&db, "j", None, Some(0), Some(2))
             .await
             .unwrap();
-        assert_eq!(contents(forward_two), ["sent", "to myself"]);
+        assert_eq!(contents(oldest_two.messages), ["received", "sent"]);
+
+        let forward_two = query_directs_for_job_async(&db, "j", Some(101), None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!((forward_two.offset, forward_two.total), (0, 3));
+        assert_eq!(contents(forward_two.messages), ["sent", "to myself"]);
+
+        let forward_next = query_directs_for_job_async(&db, "j", Some(101), Some(2), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(contents(forward_next.messages), ["nudge"]);
     }
 
     /// The channel page seeks its one channel through `idx_messages_channel`

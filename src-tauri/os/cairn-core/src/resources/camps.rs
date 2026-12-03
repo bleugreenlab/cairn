@@ -194,6 +194,7 @@ async fn camp(
             .list_posts(
                 crate::storage::PostScope::Camp(&row.id),
                 None,
+                0,
                 CONVERSATION_INLINE,
             )
             .await
@@ -300,16 +301,26 @@ pub(crate) async fn read_camp_posts(
     slug: &str,
     params: &[QueryParam],
 ) -> String {
-    let (project_id, project_key) = match project(db, project_key).await {
-        Ok(project) => project,
-        Err(error) => return error,
-    };
+    camp_posts_page(orch, db, project_key, slug, params)
+        .await
+        .map_or_else(|error| error, |page| page.body)
+}
+
+/// [`read_camp_posts`] as a page of posts the read view continues in posts.
+pub(crate) async fn camp_posts_page(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    slug: &str,
+    params: &[QueryParam],
+) -> Result<super::paging::RecordPage, String> {
+    let (project_id, project_key) = project(db, project_key).await?;
     let camp = match db.camp_by_slug(&project_id, slug).await {
         Ok(Some(camp)) => camp,
-        Ok(None) => return missing_camp(&project_key, slug),
-        Err(error) => return format!("Failed to load camp `{slug}`: {error}"),
+        Ok(None) => return Err(missing_camp(&project_key, slug)),
+        Err(error) => return Err(format!("Failed to load camp `{slug}`: {error}")),
     };
-    super::posts::read_posts(
+    super::posts::posts_page(
         &orch.db.local,
         Some(orch),
         crate::storage::PostScope::Camp(&camp.id),

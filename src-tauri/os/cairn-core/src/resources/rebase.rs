@@ -51,9 +51,9 @@ use crate::storage::RowExt;
 
 use super::paging::RecordPage;
 
-/// Hard ceiling on patch lines served in one read, regardless of `limit`. A
-/// merge side can be enormous; a resource that streams all of it into a context
-/// window is not more useful than one that pages.
+/// The most patch lines one page holds. A merge side can be enormous, so a
+/// larger `limit` is served as a page of this many, and the page says it was
+/// held to this number; its footer names the next page.
 const MAX_PATCH_LINES: usize = 400;
 const DEFAULT_PATCH_LINES: usize = 200;
 /// Hard ceiling on inventory rows in the summary. The counts stay exact.
@@ -86,6 +86,8 @@ struct RebaseRequest<'a> {
     file: Option<&'a str>,
     offset: usize,
     limit: usize,
+    /// Why `limit` differs from the one asked for, said on the page.
+    limit_note: Option<String>,
 }
 
 fn parse_rebase_request<'a>(params: &'a [QueryParam]) -> Result<RebaseRequest<'a>, String> {
@@ -126,24 +128,36 @@ fn parse_rebase_request<'a>(params: &'a [QueryParam]) -> Result<RebaseRequest<'a
         }
     };
     let offset = parse_number("offset")?.unwrap_or(0);
-    // The cap is applied here rather than trusted from the caller, so no request
-    // can ask the server for an unbounded read.
-    let limit = parse_number("limit")?
-        .unwrap_or(DEFAULT_PATCH_LINES)
-        .clamp(1, MAX_PATCH_LINES);
+    let (limit, limit_note) = match parse_number("limit")? {
+        None => (DEFAULT_PATCH_LINES, None),
+        Some(0) => (
+            DEFAULT_PATCH_LINES,
+            Some(format!(
+                "`limit=0` holds no lines, so this page shows the default {DEFAULT_PATCH_LINES}."
+            )),
+        ),
+        Some(asked) if asked > MAX_PATCH_LINES => (
+            MAX_PATCH_LINES,
+            Some(format!(
+                "`limit={asked}` was held to {MAX_PATCH_LINES} patch lines, the most one page holds; the footer names the next page."
+            )),
+        ),
+        Some(asked) => (asked, None),
+    };
     Ok(RebaseRequest {
         view,
         file,
         offset,
         limit,
+        limit_note,
     })
 }
 
 /// The views that page a file or patch themselves (`view=base-ours`,
 /// `view=base-theirs`, and `view=merged` scoped to one `file`) as a page the
 /// read view continues in those lines. The renderer writes its own exact
-/// continuation; a page the budget cuts re-reads from its own start under a
-/// smaller `limit`. `None` for the summary and the unscoped merged overview,
+/// continuation; a page the budget cuts delivers none of its lines and
+/// continues as a smaller page from its own start. `None` for the summary and the unscoped merged overview,
 /// which page nothing, so the universal line window applies to them.
 pub(super) async fn read_node_rebase_page(
     orch: &Orchestrator,
@@ -179,6 +193,7 @@ pub(super) async fn read_node_rebase_page(
         total: None,
         more: false,
         prelude_lines: None,
+        unit_ends: None,
     }))
 }
 
@@ -194,6 +209,22 @@ pub(crate) async fn read_node_rebase(
         Ok(request) => request,
         Err(error) => return error,
     };
+    let note = request.limit_note.clone();
+    let body = render_node_rebase(orch, project, number, exec_seq, node_id, request).await;
+    match note {
+        Some(note) => format!("> {note}\n\n{body}"),
+        None => body,
+    }
+}
+
+async fn render_node_rebase(
+    orch: &Orchestrator,
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    request: RebaseRequest<'_>,
+) -> String {
     let db = orch.db.for_project(project).await;
     let rows = match NodeRebaseRows::read(&db, project, number, exec_seq, node_id).await {
         Ok(rows) => rows,

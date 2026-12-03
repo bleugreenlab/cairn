@@ -8,7 +8,7 @@ use crate::orchestrator::Orchestrator;
 use cairn_common::query::QueryParam;
 use cairn_common::read::SegmentMeta;
 use cairn_symbols::search_util::{
-    build_glob_matcher, order_grep_lines, render_grep_lines, GrepLine,
+    build_glob_matcher, order_grep_lines, render_grep_lines, render_grep_rows, GrepLine,
 };
 use grep_searcher::SinkError;
 use serde::{Deserialize, Serialize};
@@ -277,6 +277,10 @@ pub struct GrepPayload {
     #[serde(rename = "-n")]
     pub line_numbers: Option<bool>,
     pub head_limit: Option<u32>,
+    /// Results skipped before the `head_limit` window, in its unit (matches,
+    /// or files under `files_with_matches`/`count`). A read sets it from
+    /// `head_offset`, so a capped grep's `continue:` delivers the next results
+    /// rather than a wider window over the ones already shown.
     pub offset: Option<u32>,
     pub multiline: Option<bool>,
     /// A line window `(offset, limit)` a single-body grep searches within:
@@ -845,6 +849,9 @@ pub struct GrepWindow {
     pub unit_noun: &'static str,
     /// Results in the complete set, in the window's own unit.
     pub total_units: usize,
+    /// Where each result the body carries ends, in body lines (see
+    /// [`render_grep_rows`]), so a budget cut can be recounted in results.
+    pub unit_ends: Vec<usize>,
 }
 
 impl GrepWindow {
@@ -861,6 +868,7 @@ impl GrepWindow {
         meta.total_units = Some(self.total_units);
         meta.unit_noun = Some(self.unit_noun.to_string());
         meta.grep_shown = self.shown;
+        meta.unit_ends = Some(self.unit_ends.clone());
     }
 }
 
@@ -950,7 +958,7 @@ fn window_grep_lines(
     } else {
         (kept, 0)
     };
-    let body = render_grep_lines(
+    let (body, unit_ends) = render_grep_rows(
         kept,
         output_mode,
         show_line_numbers,
@@ -977,6 +985,7 @@ fn window_grep_lines(
         shown: (shown < total_units).then_some(shown),
         unit_noun,
         total_units,
+        unit_ends,
     }
 }
 
@@ -1430,7 +1439,7 @@ fn grep_opt_bool(value: Option<&str>, key: &str) -> Result<Option<bool>, String>
 }
 
 /// Build a [`GrepPayload`] from the shared grep modifier params (`context`,
-/// `-A`/`-B`/`-C`, `-i`, `-n`, `head_limit`, `multiline`). The caller supplies
+/// `-A`/`-B`/`-C`, `-i`, `-n`, `head_limit`, `head_offset`, `multiline`). The caller supplies
 /// the target-specific fields (`pattern`, `glob`, `file_type`, `output_mode`,
 /// `offset`) and an optional `head_limit_fallback` (the `limit` alias). This is
 /// the single field-mapping shared by the filesystem projection parser and the
@@ -1458,7 +1467,10 @@ pub(crate) fn build_grep_payload(
         line_numbers: grep_opt_bool(grep_query_value(params, "-n"), "-n")?,
         head_limit: grep_opt_u32(grep_query_value(params, "head_limit"), "head_limit")?
             .or(head_limit_fallback),
-        offset,
+        offset: match offset {
+            Some(offset) => Some(offset),
+            None => grep_opt_u32(grep_query_value(params, "head_offset"), "head_offset")?,
+        },
         multiline: grep_opt_bool(grep_query_value(params, "multiline"), "multiline")?,
         line_window: None,
         only_matching: grep_bare_flag(grep_query_value(params, "only_matching"), "only_matching")?,

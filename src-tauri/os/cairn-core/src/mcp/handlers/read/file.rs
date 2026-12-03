@@ -1048,6 +1048,7 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
             "-i",
             "-n",
             "head_limit",
+            "head_offset",
             "offset",
             "limit",
             "multiline",

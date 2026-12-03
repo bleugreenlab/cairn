@@ -110,15 +110,40 @@ pub fn order_grep_lines(lines: &mut Vec<GrepLine>) {
 /// carrying its own path prefix, context as `path-N-text` — because that body
 /// is handed back as ripgrep's own output to a translated shell search.
 pub fn render_grep_lines(
-    mut lines: Vec<GrepLine>,
+    lines: Vec<GrepLine>,
     output_mode: &str,
     show_line_numbers: bool,
     native_output: bool,
     context_requested: bool,
 ) -> String {
+    render_grep_rows(
+        lines,
+        output_mode,
+        show_line_numbers,
+        native_output,
+        context_requested,
+    )
+    .0
+}
+
+/// [`render_grep_lines`], together with where each result unit ends in the
+/// rendered body: entry `i` is the number of body lines up to and including
+/// unit `i`'s row. A unit is a matched line in `content` mode (its context
+/// and the separators around it are not units) and a file row in the
+/// `files_with_matches` and `count` modes, the same units a `head_limit`
+/// window counts. A reader that keeps only a prefix of the body recounts the
+/// units it kept from these ends, so a continuation can resume at the first
+/// unit it did not deliver.
+pub fn render_grep_rows(
+    mut lines: Vec<GrepLine>,
+    output_mode: &str,
+    show_line_numbers: bool,
+    native_output: bool,
+    context_requested: bool,
+) -> (String, Vec<usize>) {
     order_grep_lines(&mut lines);
 
-    match output_mode {
+    let (rows, units): (Vec<String>, Vec<bool>) = match output_mode {
         "files_with_matches" => {
             let mut paths: Vec<&str> = lines
                 .iter()
@@ -126,7 +151,10 @@ pub fn render_grep_lines(
                 .map(|line| line.path.as_str())
                 .collect();
             paths.dedup();
-            paths.join("\n")
+            paths
+                .into_iter()
+                .map(|path| (path.to_string(), true))
+                .unzip()
         }
         "count" => {
             let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -140,14 +168,14 @@ pub fn render_grep_lines(
                 .into_iter()
                 .map(|(path, count)| {
                     // An in-memory body has no path: its count is the answer.
-                    if path.is_empty() {
+                    let row = if path.is_empty() {
                         count.to_string()
                     } else {
                         format!("{path}:{count}")
-                    }
+                    };
+                    (row, true)
                 })
-                .collect::<Vec<_>>()
-                .join("\n")
+                .unzip()
         }
         // "content" and any already-validated mode fall here.
         _ => {
@@ -159,6 +187,7 @@ pub fn render_grep_lines(
             // keeps the per-row prefix.
             let heading_style = !native_output;
             let mut rendered: Vec<String> = Vec::with_capacity(lines.len() + 2);
+            let mut units: Vec<bool> = Vec::with_capacity(lines.len() + 2);
             let mut previous: Option<(&str, u64)> = None;
             for line in &lines {
                 let headed = heading_style && !line.path.is_empty();
@@ -167,14 +196,17 @@ pub fn render_grep_lines(
                     // heading from reading as a row of the group above it.
                     if !rendered.is_empty() {
                         rendered.push(String::new());
+                        units.push(false);
                     }
                     rendered.push(line.path.clone());
+                    units.push(false);
                 } else if context_requested
                     && previous.is_some_and(|(path, number)| {
                         path != line.path || line.line_number > number + 1
                     })
                 {
                     rendered.push("--".to_string());
+                    units.push(false);
                 }
                 let separator = if line.is_match { ':' } else { '-' };
                 rendered.push(format_grep_line(
@@ -184,11 +216,24 @@ pub fn render_grep_lines(
                     &line.text,
                     native_output,
                 ));
+                units.push(line.is_match);
                 previous = Some((line.path.as_str(), line.line_number));
             }
-            rendered.join("\n")
+            (rendered, units)
+        }
+    };
+
+    // Ends are counted in physical lines, so a row whose text carries a
+    // newline still lands its unit where a line-boundary cut would see it.
+    let mut ends = Vec::new();
+    let mut lines_so_far = 0;
+    for (row, unit) in rows.iter().zip(units) {
+        lines_so_far += row.matches('\n').count() + 1;
+        if unit {
+            ends.push(lines_so_far);
         }
     }
+    (rows.join("\n"), ends)
 }
 
 /// Format one grep content row. An empty `relative` label drops the path prefix

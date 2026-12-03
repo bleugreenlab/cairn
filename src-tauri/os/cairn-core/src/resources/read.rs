@@ -185,6 +185,9 @@ pub(crate) struct RenderedResource {
     pub record_prelude_lines: Option<usize>,
     /// `Record` with no countable total: the producer saw another page.
     pub more_records: bool,
+    /// `Match`/`Record`/`Turn`: where each unit the body carries ends, in body
+    /// lines (see `SegmentMeta::unit_ends`).
+    pub unit_ends: Option<Vec<usize>>,
     pub affordance: Option<Affordance>,
     /// Image blocks (e.g. a browser screenshot) lifted into the read envelope
     /// alongside the text body. Empty for ordinary text resources.
@@ -262,6 +265,7 @@ impl RenderedResource {
             grep_shown: None,
             record_prelude_lines: None,
             more_records: false,
+            unit_ends: None,
             affordance,
             images: Vec::new(),
             failed: false,
@@ -296,6 +300,7 @@ impl RenderedResource {
             grep_shown: window.shown,
             record_prelude_lines: None,
             more_records: false,
+            unit_ends: Some(window.unit_ends),
             affordance,
             images: Vec::new(),
             failed: false,
@@ -317,6 +322,7 @@ impl RenderedResource {
             grep_shown: None,
             record_prelude_lines: page.prelude_lines,
             more_records: page.total.is_none() && page.more,
+            unit_ends: page.unit_ends,
             affordance,
             images: Vec::new(),
             failed: false,
@@ -333,7 +339,6 @@ impl RenderedResource {
         affordance: Option<Affordance>,
     ) -> Self {
         Self {
-            content,
             natural_unit: NaturalUnit::Turn,
             unit_noun: Some("turns"),
             total_units: Some(total_units),
@@ -344,11 +349,33 @@ impl RenderedResource {
             grep_shown: None,
             record_prelude_lines: None,
             more_records: false,
+            unit_ends: Some(rendered_chat_turn_ends(&content)),
+            content,
             affordance,
             images: Vec::new(),
             failed: false,
         }
     }
+}
+
+/// Where each rendered turn ends: the line before the next `## Turn ` header,
+/// and the last turn at the end of the body.
+fn rendered_chat_turn_ends(content: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut lines = 0;
+    for line in content.lines() {
+        if line.starts_with("## Turn ") {
+            if let Some(open) = ends.last_mut() {
+                *open = lines;
+            }
+            ends.push(0);
+        }
+        lines += 1;
+    }
+    if let Some(last) = ends.last_mut() {
+        *last = lines;
+    }
+    ends
 }
 
 fn rendered_chat_turn_count(content: &str) -> usize {
@@ -549,6 +576,7 @@ async fn produce_schema_overview(
         grep_shown: None,
         record_prelude_lines: None,
         more_records: false,
+        unit_ends: None,
         affordance,
         images: Vec::new(),
         failed: false,
@@ -586,6 +614,7 @@ async fn produce_sql_resource(
             grep_shown: None,
             record_prelude_lines: Some(page.prelude_lines),
             more_records: false,
+            unit_ends: None,
             affordance,
             images: Vec::new(),
             failed: false,
@@ -1138,9 +1167,10 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
 }
 
 /// Read up to [`LOGS_MAX_ENTRIES`] trailing lines from a JSONL log file, bounded
-/// to the last [`LOGS_TAIL_MAX_BYTES`]. A mid-file seek can land inside a line,
-/// so the first (possibly partial) line of a seeked read is dropped.
-fn read_log_tail_lines(path: &Path) -> std::io::Result<Vec<String>> {
+/// to the last [`LOGS_TAIL_MAX_BYTES`], and whether earlier lines were left
+/// unread. A mid-file seek can land inside a line, so the first (possibly
+/// partial) line of a seeked read is dropped.
+fn read_log_tail_lines(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -1154,7 +1184,10 @@ fn read_log_tail_lines(path: &Path) -> std::io::Result<Vec<String>> {
         lines.remove(0);
     }
     let take_from = lines.len().saturating_sub(LOGS_MAX_ENTRIES);
-    Ok(lines[take_from..].iter().map(|s| s.to_string()).collect())
+    Ok((
+        lines[take_from..].iter().map(|s| s.to_string()).collect(),
+        start > 0 || take_from > 0,
+    ))
 }
 
 /// Escape control characters so each rendered entry stays a single greppable
@@ -1259,10 +1292,19 @@ fn logs_resource_body(dir: &Path, params: &[QueryParam]) -> String {
 
     let mut rendered = Vec::new();
     for path in &paths {
-        let lines = match read_log_tail_lines(path) {
-            Ok(lines) => lines,
+        let (lines, earlier_unread) = match read_log_tail_lines(path) {
+            Ok(read) => read,
             Err(error) => return format!("Failed to read {}: {error}", path.display()),
         };
+        // The read pages within the tail it took; say so where a reader
+        // starting at the top would otherwise take this for the file's start.
+        if earlier_unread {
+            rendered.push(format!(
+                "(earlier entries of {} are not shown: a read takes at most the last {LOGS_MAX_ENTRIES} entries within the file's final {} MiB; read the file itself for the rest)",
+                path.display(),
+                LOGS_TAIL_MAX_BYTES / (1024 * 1024)
+            ));
+        }
         rendered.extend(lines.iter().filter_map(|line| render_log_entry(line)));
     }
 
@@ -1291,6 +1333,7 @@ const GREP_FAMILY_KEYS: &[&str] = &[
     "-C",
     "context",
     "head_limit",
+    "head_offset",
     "limit",
     "offset",
     "multiline",
@@ -1821,44 +1864,12 @@ pub(crate) async fn produce_cairn_resource(
                 grep_shown: None,
                 record_prelude_lines: None,
                 more_records: false,
+                unit_ends: None,
                 affordance,
                 images: Vec::new(),
                 failed: false,
             },
             Err(error) => RenderedResource::line(error, affordance, view_offset, view_limit),
-        };
-    }
-
-    // `/messages` (project/issue/node/task): unit = message. `limit` is the
-    // cursor query's pushdown window; `offset` is not meaningful on a
-    // reverse-cursor stream and is dropped. Total is not cheaply knowable, so
-    // the suffix is omitted (total_units = None).
-    let is_messages = matches!(
-        resource,
-        CairnResource::ProjectMessages { .. }
-            | CairnResource::IssueMessages { .. }
-            | CairnResource::NodeMessages { .. }
-            | CairnResource::TaskMessages { .. }
-    );
-    if is_messages {
-        let body_params = strip_params(&split.params, &["offset"]);
-        let content =
-            off_frame(|| render_resource_body(orch, request, &resource, body_params)).await;
-        return RenderedResource {
-            content,
-            natural_unit: NaturalUnit::Record,
-            unit_noun: Some("messages"),
-            total_units: None,
-            shown_units: None,
-            offset: None,
-            limit: view_limit,
-            match_count: None,
-            grep_shown: None,
-            record_prelude_lines: None,
-            more_records: false,
-            affordance,
-            images: Vec::new(),
-            failed: false,
         };
     }
 
@@ -1989,6 +2000,99 @@ async fn produce_record_page(
     params: &[QueryParam],
 ) -> Option<Result<RecordPage, String>> {
     Some(match resource {
+        CairnResource::Posts => super::posts::corpus_page(orch, request, params).await,
+        CairnResource::ProjectPosts { project } => {
+            super::posts::posts_page(
+                &orch.db.local,
+                Some(orch),
+                crate::storage::PostScope::Project(project),
+                params,
+            )
+            .await
+        }
+        CairnResource::ProjectCampPosts { project, slug } => {
+            let db = orch.db.for_project(project).await;
+            super::camps::camp_posts_page(orch, &db, project, slug, params).await
+        }
+        CairnResource::ProjectTenets { project } => {
+            let db = orch.db.for_project(project).await;
+            super::tenets::collection_page(&db, project, params).await
+        }
+        CairnResource::ProjectMessages { project } => {
+            let db = orch.db.for_project(project).await;
+            super::messages::project_messages_page(
+                orch,
+                &db,
+                project,
+                params,
+                Some(super::messages::MAX_MESSAGE_LIMIT),
+            )
+            .await
+        }
+        CairnResource::IssueMessages { project, number } => {
+            let db = orch.db.for_project(project).await;
+            super::messages::issue_messages_page(
+                orch,
+                &db,
+                project,
+                *number,
+                params,
+                Some(super::messages::MAX_MESSAGE_LIMIT),
+            )
+            .await
+        }
+        CairnResource::NodeMessages {
+            project,
+            number,
+            exec_seq,
+            node_id,
+        } => {
+            let db = orch.db.for_project(project).await;
+            super::messages::node_messages_page(
+                orch,
+                &db,
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                None,
+                params,
+                Some(super::messages::MAX_MESSAGE_LIMIT),
+            )
+            .await
+        }
+        CairnResource::TaskMessages {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+        } => {
+            let db = orch.db.for_project(project).await;
+            super::messages::node_messages_page(
+                orch,
+                &db,
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                Some(task_name),
+                params,
+                Some(super::messages::MAX_MESSAGE_LIMIT),
+            )
+            .await
+        }
+        CairnResource::ProjectServiceLog { project, service } => {
+            super::services::log_page(orch, project, None, service, params).await
+        }
+        CairnResource::ThreadServiceLog {
+            project,
+            name,
+            service,
+        } => super::services::log_page(orch, project, Some(name), service, params).await,
+        CairnResource::ProjectEventFeedback { project } => {
+            super::events::feedback_page(orch, project, params).await
+        }
         CairnResource::Requests => super::requests::list_page(orch, params).await,
         CairnResource::Rebuilds => super::rebuilds::list_page(&orch.db.local, params).await,
         CairnResource::ProjectPublish { project } => {
@@ -5244,6 +5348,22 @@ line2', X'0001020AFF', 2.5),
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("first"));
         assert!(lines[1].contains("second"));
+
+        // A file longer than the tail a read takes says that its start is
+        // not shown, rather than passing the tail off as the whole day.
+        let long: Vec<String> = (0..=LOGS_MAX_ENTRIES)
+            .map(|i| log_line("t", "INFO", "x", &format!("entry {i}")))
+            .collect();
+        write_log_file(dir.path(), "cairn-app.2026-06-13.jsonl", &long);
+        let body = logs_resource_body(dir.path(), &[]);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), LOGS_MAX_ENTRIES + 1);
+        assert!(
+            lines[0].starts_with("(earlier entries of ") && lines[0].contains("last 2000 entries"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].ends_with("entry 1"), "{}", lines[1]);
     }
 
     #[test]

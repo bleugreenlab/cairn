@@ -242,12 +242,48 @@ pub(crate) async fn compose_read(
             }
         }
     };
-    Composed::Envelope(if options.include_bodies {
-        view::assemble_with_bodies(segments, budget, meter)
-    } else {
-        view::assemble(segments, budget, meter)
-    })
+    let compose = |segments: Vec<ReadSegment>| {
+        if options.include_bodies {
+            view::assemble_with_bodies(segments, budget, meter)
+        } else {
+            view::assemble(segments, budget, meter)
+        }
+    };
+    // A page the budget cut whose records cannot be counted apart is shown
+    // empty, naming the same start under a smaller `limit`. Read that smaller
+    // page here instead of handing the round trip to the agent: each pass
+    // strictly lowers the page's `limit`, so the loop ends on a page that
+    // fits, and the bound only guards a producer that ignores `limit`.
+    let mut envelope = compose(segments.clone());
+    for _ in 0..UNCOUNTED_REREAD_PASSES {
+        let rereads: Vec<(usize, String)> = envelope
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.reread_smaller)
+            .filter_map(|(index, meta)| Some((index, meta.continuation.clone()?)))
+            .collect();
+        if rereads.is_empty() {
+            break;
+        }
+        for (index, target) in rereads {
+            let Produced::Segment(mut smaller) =
+                produce_segment(orch, request, read_cursors, &target, options.fence_ask).await
+            else {
+                return Composed::Envelope(envelope);
+            };
+            // The page's affordance was already collapsed or kept for this
+            // session; the smaller page of the same resource carries the same.
+            smaller.affordance = segments[index].affordance.clone();
+            segments[index] = smaller;
+        }
+        envelope = compose(segments.clone());
+    }
+    Composed::Envelope(envelope)
 }
+
+/// The most times one read re-reads an uncounted page at a smaller `limit`.
+const UNCOUNTED_REREAD_PASSES: usize = 8;
 
 /// What a request that speaks for no run is told when it names a host file, a
 /// web target, or a resource whose read leaves Cairn. Such a read would be served
@@ -480,6 +516,7 @@ const GREP_STRIP_KEYS: &[&str] = &[
     "-C",
     "context",
     "head_limit",
+    "head_offset",
     "multiline",
     "only_matching",
     "output_mode",
@@ -725,6 +762,7 @@ async fn produce_resource_segment(
             meta.total_units = rendered.total_units;
             meta.unit_noun = rendered.unit_noun.map(str::to_string);
             meta.grep_shown = rendered.grep_shown;
+            meta.unit_ends = rendered.unit_ends;
             ReadSegment {
                 body: rendered.content,
                 affordance,
@@ -745,6 +783,7 @@ async fn produce_resource_segment(
             meta.unit_noun = rendered.unit_noun.map(str::to_string);
             meta.record_prelude_lines = rendered.record_prelude_lines;
             meta.more_records = rendered.more_records;
+            meta.unit_ends = rendered.unit_ends;
             meta.offset = rendered.offset.unwrap_or(0).max(0) as usize;
             meta.limit = rendered.limit;
             ReadSegment {
@@ -763,6 +802,7 @@ async fn produce_resource_segment(
                 .unwrap_or_else(|| rendered.content.matches("\n## Turn ").count());
             meta.unit_noun = rendered.unit_noun.map(str::to_string);
             meta.record_prelude_lines = rendered.record_prelude_lines;
+            meta.unit_ends = rendered.unit_ends;
             meta.offset = rendered.offset.unwrap_or(0).max(0) as usize;
             meta.limit = rendered.limit;
             ReadSegment {

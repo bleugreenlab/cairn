@@ -523,6 +523,21 @@ pub struct SegmentMeta {
     /// and this is what earns such a page its continuation.
     #[serde(default)]
     pub more_records: bool,
+    /// Where each unit the body carries ends, in body lines: entry `i` is the
+    /// number of lines up to and including the end of unit `i` (a record, a
+    /// turn, or a grep match row). With it a page the budget cuts on a line
+    /// boundary is recounted in whole units, so its `continue:` resumes at the
+    /// first unit it did not deliver. It generalizes `record_prelude_lines`
+    /// to units that span several lines, and is never serialized: it is only
+    /// consulted while the live renderer cuts a body.
+    #[serde(skip)]
+    pub unit_ends: Option<Vec<usize>>,
+    /// Set by the renderer on a page it could not deliver: the budget cut it,
+    /// its records cannot be counted apart, and `continuation` names the same
+    /// start under a smaller `limit`. The read composer re-reads that page
+    /// itself rather than hand the agent an empty page; never serialized.
+    #[serde(skip)]
+    pub reread_smaller: bool,
     /// For a read served from a named revision (`?branch=`), the preformatted
     /// label naming what was read: the coordinate, its short commit, the
     /// commit's age, and for the default branch how fresh the store's copy of
@@ -573,6 +588,8 @@ impl SegmentMeta {
             grep_shown: None,
             record_prelude_lines: None,
             more_records: false,
+            unit_ends: None,
+            reread_smaller: false,
             revision: None,
             continuation: None,
             truncated: false,

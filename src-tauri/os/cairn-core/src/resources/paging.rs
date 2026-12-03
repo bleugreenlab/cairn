@@ -59,31 +59,31 @@ pub(crate) fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectEvents
         | K::WorkspaceEvents
         | K::NodeEras
-        | K::NodeRebase => Paging::Records,
-        K::Project
-        | K::Changed
+        | K::NodeRebase
         | K::Posts
         | K::ProjectPosts
         | K::ProjectCampPosts
-        | K::HomeFeed
         | K::ProjectTenets
+        | K::ProjectMessages
+        | K::IssueMessages
+        | K::NodeMessages
+        | K::TaskMessages
+        | K::ProjectServiceLog
+        | K::ThreadServiceLog
+        | K::ProjectEventFeedback => Paging::Records,
+        K::Project
+        | K::Changed
+        | K::HomeFeed
         | K::ProjectPages
         | K::NodePageLog
         | K::ProjectHome
         | K::ProjectHeadlines
-        | K::ProjectMessages
-        | K::ProjectEventFeedback
         | K::ChannelsProvider
         | K::ChannelsConversation
         | K::Operator
-        | K::IssueMessages
-        | K::NodeMessages
-        | K::TaskMessages
         | K::ModelsClientMessages
         | K::NodeProgress
-        | K::ProjectServiceLog
-        | K::ProjectPublicationLegLog
-        | K::ThreadServiceLog => Paging::Limit,
+        | K::ProjectPublicationLegLog => Paging::Limit,
         K::Logs
         | K::ProjectAttachment
         | K::NodeChatEvent
@@ -118,6 +118,16 @@ pub(crate) struct RecordPage {
     /// budget cuts be recounted in records; without it a cut page claims no
     /// count and continues from its own start under a smaller `limit`.
     pub prelude_lines: Option<usize>,
+    /// Where each record ends, in body lines (see `SegmentMeta::unit_ends`):
+    /// the framing for records that span several lines. A renderer builds it
+    /// with [`record_end`] after writing each record.
+    pub unit_ends: Option<Vec<usize>>,
+}
+
+/// The body line a record just written to the end of `body` ends on: call it
+/// after each record and collect the results into [`RecordPage::unit_ends`].
+pub(crate) fn record_end(body: &str) -> usize {
+    body.lines().count()
 }
 
 #[cfg(test)]

@@ -192,6 +192,7 @@ async fn render_node_eras_page(
         total: Some(total as usize),
         more: false,
         prelude_lines: Some(prelude_lines),
+        unit_ends: None,
     })
 }
 

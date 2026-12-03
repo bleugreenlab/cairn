@@ -875,6 +875,22 @@ fn render_diff(
         DiffView::Commits => {
             if let Some(commits) = &commits {
                 push_commit_table(&mut out, commits);
+                if commits.more {
+                    let mut keys = Vec::new();
+                    if let Some(to) = &query.to {
+                        keys.push(format!("to={to}"));
+                    }
+                    if let Some(from) = &query.from {
+                        keys.push(format!("from={from}"));
+                    }
+                    keys.push(format!("offset={}", commits.entries.len()));
+                    out.push_str(&format!(
+                        "\nThis range holds more than the {} commits listed. The rest: `cairn://p/{}/vcs/log?{}`\n",
+                        commits.entries.len(),
+                        header.project,
+                        keys.join("&")
+                    ));
+                }
             }
         }
     }
@@ -1036,6 +1052,7 @@ async fn log_record_page(
         total: None,
         more: page.more,
         prelude_lines,
+        unit_ends: None,
     };
     if query.json {
         let body = serde_json::to_string_pretty(&serde_json::json!({
@@ -1047,9 +1064,9 @@ async fn log_record_page(
             "commits": commits_json(&page),
         }))
         .unwrap_or_default();
-        // One document has no per-commit lines, so a page the budget cuts is
-        // re-read from its own start under a smaller `limit` until it fits
-        // whole, rather than continued as a prefix of unparseable JSON.
+        // One document has no per-commit lines, so a page the budget cuts
+        // delivers none of its commits and continues as a smaller page from
+        // the same start, rather than as a prefix of unparseable JSON.
         return Ok(record_page(body, None));
     }
     let mut out = format!("# Store log - {project}\n\n- To: `{}`\n", to.label);
