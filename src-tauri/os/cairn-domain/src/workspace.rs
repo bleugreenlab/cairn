@@ -347,8 +347,6 @@ pub struct Settings {
     /// Seats in this runner's ordered queue; only active work holds one
     /// (minimum 1).
     pub max_concurrent_executions: i32,
-    /// Seats per thread in this runner's ordered queue (minimum 1).
-    pub max_open_children_per_thread: i32,
     /// Fraction of the model's context window at which a WARM thread session
     /// rebuilds itself. A rebuild costs the thread its own reasoning and its
     /// sense of continuity, which no byte saving offsets, so while the cache is
@@ -448,8 +446,6 @@ pub struct UpdateSettings {
     pub transcript_density: Option<TranscriptDensity>,
     /// Executions in progress across this runner's fleet before new starts hold.
     pub max_concurrent_executions: Option<i32>,
-    /// Open started children per thread before the thread's new starts hold.
-    pub max_open_children_per_thread: Option<i32>,
     /// Fraction of the model's context window at which a warm thread session rebuilds.
     pub thread_compact_threshold: Option<f64>,
     /// Approximate token budget for thread seed context below its intent and

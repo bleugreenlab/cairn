@@ -85,6 +85,26 @@ pub async fn list_served_api_clients(
     .await
 }
 
+/// The client of `workspace_id` whose key hashes to `key_hash`, revoked or
+/// not, by the column's UNIQUE index.
+pub async fn find_served_api_client_by_hash(
+    db: &LocalDb,
+    workspace_id: &str,
+    key_hash: &str,
+) -> DbResult<Option<ServedApiClient>> {
+    Ok(db
+        .query_all(
+            format!(
+                "SELECT {CLIENT_COLUMNS} FROM served_api_clients WHERE key_hash = ?1 AND workspace_id = ?2"
+            ),
+            (key_hash.to_string(), workspace_id.to_string()),
+            client_from_row,
+        )
+        .await?
+        .into_iter()
+        .next())
+}
+
 /// Stamp `id` revoked. False when it was not live.
 pub async fn revoke_served_api_client(
     db: &LocalDb,

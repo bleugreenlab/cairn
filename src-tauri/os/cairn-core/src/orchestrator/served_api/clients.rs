@@ -37,11 +37,15 @@ use crate::storage::LocalDb;
 pub const API_ISSUER: &str = "cairn-api";
 /// The address service the models API appears through.
 pub const MODELS_SERVICE: &str = "models";
+/// The address service Cairn's MCP surface appears through: `/mcp`,
+/// `/api/mcp`, and the CLI and SDKs that post to it.
+pub const MCP_SERVICE: &str = "mcp";
 /// The prefix of a key Cairn mints.
 pub const KEY_PREFIX: &str = "cak-";
 /// Where the operator lists and revokes served-API clients. Named once so the
 /// refusal, the affordance and the page cannot drift apart.
-pub const OPERATOR_CLIENT_SURFACE: &str = "Settings → Served API in the Cairn desktop app";
+pub const OPERATOR_CLIENT_SURFACE: &str =
+    "Settings → Grants → API clients in the Cairn desktop app";
 
 fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
@@ -104,10 +108,14 @@ pub fn principal(client: &ServedApiClient) -> PrincipalRef {
     }
 }
 
-/// How the client appeared on one request: its principal, through the models
-/// API, verified by its own credential. The credential ref names the record,
-/// never the key or its hash.
-pub fn appearance(client: &ServedApiClient, at: i64) -> Result<AppearanceSnapshot, String> {
+/// How the client appeared on one request: its principal, through `service`
+/// ([`MODELS_SERVICE`] or [`MCP_SERVICE`]), verified by its own credential.
+/// The credential ref names the record, never the key or its hash.
+pub fn appearance(
+    client: &ServedApiClient,
+    service: &str,
+    at: i64,
+) -> Result<AppearanceSnapshot, String> {
     let verification = VerificationRecord::new(
         VerificationMethod::ApiClientCredential,
         VerificationStatus::Verified,
@@ -125,7 +133,7 @@ pub fn appearance(client: &ServedApiClient, at: i64) -> Result<AppearanceSnapsho
     let evidence = AppearanceEvidence::new(
         AppearanceTransport::ServedApi,
         Address::ServedApi {
-            service: MODELS_SERVICE.to_string(),
+            service: service.to_string(),
         },
         verification,
         at,
@@ -136,8 +144,9 @@ pub fn appearance(client: &ServedApiClient, at: i64) -> Result<AppearanceSnapsho
         .map_err(|error| error.to_string())
 }
 
-/// The live client a presented key belongs to. Every live hash is compared in
-/// constant time, so the lookup takes the same time whichever key matched.
+/// The live client a presented key belongs to, read afresh on every call so a
+/// revoke takes effect on the next one. The row is found by the hash's UNIQUE
+/// index and its stored hash compared again in constant time.
 pub async fn authenticate(
     db: &LocalDb,
     presented: &str,
@@ -147,17 +156,12 @@ pub async fn authenticate(
         return Ok(None);
     }
     let hash = key_hash(presented);
-    let clients = store::list_served_api_clients(db, WORKSPACE_ID)
+    let found = store::find_served_api_client_by_hash(db, WORKSPACE_ID, &hash)
         .await
         .map_err(|error| format!("could not read served-API clients: {error}"))?;
-    let mut found = None;
-    for client in clients {
-        let live = client.revoked_at.is_none();
-        if constant_time_eq(client.key_hash.as_bytes(), hash.as_bytes()) && live {
-            found = Some(client);
-        }
-    }
-    Ok(found)
+    Ok(found.filter(|client| {
+        constant_time_eq(client.key_hash.as_bytes(), hash.as_bytes()) && client.revoked_at.is_none()
+    }))
 }
 
 pub async fn list(db: &LocalDb) -> Result<Vec<ServedApiClient>, String> {
@@ -299,13 +303,13 @@ pub async fn revoke(db: &LocalDb, client: &ServedApiClient, by: &str) -> Result<
     if !revoked {
         return Ok(false);
     }
-    for grant in remote_grants(db, client).await? {
+    for grant in standing_grants(db, client).await? {
         authorization::revoke_grant(db, &grant.id, Some(by)).await?;
     }
     Ok(true)
 }
 
-/// One client as the operator's Settings → Served API page lists it. A key
+/// One client as the operator's [`OPERATOR_CLIENT_SURFACE`] lists it. A key
 /// hash is never part of it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -322,6 +326,11 @@ pub struct ClientSummary {
     /// The scope of each live grant that lets the client use a remote
     /// provider; empty when it is local-only.
     pub remote: Vec<String>,
+    /// Whether it holds the correspondent profile: read rendered resources,
+    /// watch, and post messages over Cairn's MCP surface.
+    pub correspond: bool,
+    /// The scope of every live grant bound to it.
+    pub grants: Vec<String>,
     /// Epoch seconds of its last request through the served API.
     pub last_request_at: Option<i64>,
 }
@@ -341,6 +350,7 @@ async fn summary(
     client: &ServedApiClient,
     last: &HashMap<String, i64>,
 ) -> Result<ClientSummary, String> {
+    let grants = standing_grants(db, client).await?;
     Ok(ClientSummary {
         id: client.id.clone(),
         name: client.name.clone(),
@@ -349,11 +359,13 @@ async fn summary(
         created_at: client.created_at,
         revoked_at: client.revoked_at,
         revoked_by: client.revoked_by.clone(),
-        remote: remote_grants(db, client)
-            .await?
+        remote: grants
             .iter()
+            .filter(|grant| is_remote(grant))
             .map(|grant| grant.scope.shorthand())
             .collect(),
+        correspond: holds_correspondence(&grants),
+        grants: grants.iter().map(|grant| grant.scope.shorthand()).collect(),
         last_request_at: last.get(&client.id).copied(),
     })
 }
@@ -383,7 +395,7 @@ impl std::fmt::Display for ClientRevokeRefusal {
             ClientRevokeRefusal::NotFound => write!(f, "No served-API client has that id."),
             ClientRevokeRefusal::AlreadyRevoked => write!(
                 f,
-                "That client is already revoked, so there is nothing to revoke."
+                "That client is already revoked; a revoked client holds no grants to change."
             ),
             ClientRevokeRefusal::Storage(error) => write!(f, "{error}"),
         }
@@ -425,6 +437,54 @@ pub async fn revoke_as_operator(
         .map_err(ClientRevokeRefusal::Storage)
 }
 
+/// The operator's grant or withdrawal of client `id`'s correspondent profile
+/// from [`OPERATOR_CLIENT_SURFACE`]. Granting is the operator's own decision, so it
+/// asks nobody; withdrawing revokes the grants as `operator`, the label the
+/// runner derived from the verified invoke identity.
+pub async fn set_correspondence_as_operator(
+    db: &LocalDb,
+    id: &str,
+    correspond: bool,
+    operator: &str,
+) -> Result<ClientSummary, ClientRevokeRefusal> {
+    let client = find(db, id)
+        .await
+        .map_err(ClientRevokeRefusal::Storage)?
+        .ok_or(ClientRevokeRefusal::NotFound)?;
+    if client.revoked_at.is_some() {
+        return Err(ClientRevokeRefusal::AlreadyRevoked);
+    }
+    if correspond {
+        grant_correspondence(
+            db,
+            &client,
+            AuthorityProvenance {
+                issuer: "operator_served_api".to_string(),
+                decision_actor: None,
+                appearance_snapshot: None,
+                approver: None,
+                request_uri: None,
+                node_uri: None,
+                rationale: Some(format!(
+                    "granted by {operator} at {OPERATOR_CLIENT_SURFACE}"
+                )),
+            },
+        )
+        .await
+        .map_err(ClientRevokeRefusal::Storage)?;
+    } else {
+        withdraw_correspondence(db, &client, operator)
+            .await
+            .map_err(ClientRevokeRefusal::Storage)?;
+    }
+    let last = last_requests(db)
+        .await
+        .map_err(ClientRevokeRefusal::Storage)?;
+    summary(db, &client, &last)
+        .await
+        .map_err(ClientRevokeRefusal::Storage)
+}
+
 /// The authority remote use spends: running on `provider`'s `account_id`.
 pub fn remote_scope(provider: &str, account_id: &str) -> AuthorityScope {
     AuthorityScope::new(
@@ -436,8 +496,69 @@ pub fn remote_scope(provider: &str, account_id: &str) -> AuthorityScope {
     )
 }
 
-/// The live standing grants bound to `client`.
+/// What an enrolled outside agent reads with: rendered `cairn://` resources
+/// across the workspace. For a client it never covers storage (`cairn://db`),
+/// files, the web, or MCP servers; admission refuses those whatever it holds.
+pub fn read_scope() -> AuthorityScope {
+    AuthorityScope::new(
+        AuthorityPlace::Workspace {
+            workspace_id: WORKSPACE_ID.to_string(),
+        },
+        AuthorityAction::Read,
+    )
+}
+
+/// What an enrolled outside agent posts messages with: an append of
+/// `{content}` to an issue's, node's, task's or thread's `/messages`.
+pub fn messages_scope() -> AuthorityScope {
+    AuthorityScope::new(
+        AuthorityPlace::Messages {
+            workspace_id: WORKSPACE_ID.to_string(),
+        },
+        AuthorityAction::Write,
+    )
+}
+
+fn is_remote(grant: &AuthorityGrant) -> bool {
+    matches!(grant.scope.place, AuthorityPlace::ExternalAccount { .. })
+}
+
+fn is_correspondence(grant: &AuthorityGrant) -> bool {
+    grant.scope == read_scope() || grant.scope == messages_scope()
+}
+
+fn holds_correspondence(grants: &[AuthorityGrant]) -> bool {
+    [read_scope(), messages_scope()]
+        .iter()
+        .all(|scope| grants.iter().any(|grant| grant.scope == *scope))
+}
+
+/// The live remote-use grants bound to `client`.
 pub async fn remote_grants(
+    db: &LocalDb,
+    client: &ServedApiClient,
+) -> Result<Vec<AuthorityGrant>, String> {
+    Ok(standing_grants(db, client)
+        .await?
+        .into_iter()
+        .filter(is_remote)
+        .collect())
+}
+
+/// The live correspondent grants bound to `client`.
+pub async fn correspondence_grants(
+    db: &LocalDb,
+    client: &ServedApiClient,
+) -> Result<Vec<AuthorityGrant>, String> {
+    Ok(standing_grants(db, client)
+        .await?
+        .into_iter()
+        .filter(is_correspondence)
+        .collect())
+}
+
+/// The live standing grants bound to `client`, whatever they cover.
+pub async fn standing_grants(
     db: &LocalDb,
     client: &ServedApiClient,
 ) -> Result<Vec<AuthorityGrant>, String> {
@@ -463,8 +584,65 @@ pub async fn grant_remote(
     account_id: &str,
     provenance: AuthorityProvenance,
 ) -> Result<AuthorityGrant, String> {
-    let scope = remote_scope(provider, account_id);
-    if let Some(existing) = remote_grants(db, client)
+    grant_standing(
+        db,
+        client,
+        remote_scope(provider, account_id),
+        format!("served-API client {} uses {provider}", client.name),
+        provenance,
+    )
+    .await
+}
+
+/// Grant `client` the correspondent profile: [`read_scope`] and
+/// [`messages_scope`], each a standing grant bound to its principal. A grant
+/// it already holds is kept, not issued twice.
+pub async fn grant_correspondence(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    provenance: AuthorityProvenance,
+) -> Result<Vec<AuthorityGrant>, String> {
+    let mut grants = Vec::new();
+    for (scope, what) in [
+        (read_scope(), "reads rendered resources"),
+        (messages_scope(), "posts messages"),
+    ] {
+        grants.push(
+            grant_standing(
+                db,
+                client,
+                scope,
+                format!("served-API client {} {what}", client.name),
+                provenance.clone(),
+            )
+            .await?,
+        );
+    }
+    Ok(grants)
+}
+
+/// Withdraw `client`'s correspondent profile, revoking each of its grants as
+/// `by`. Returns how many were revoked.
+pub async fn withdraw_correspondence(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    by: &str,
+) -> Result<usize, String> {
+    let grants = correspondence_grants(db, client).await?;
+    for grant in &grants {
+        authorization::revoke_grant(db, &grant.id, Some(by)).await?;
+    }
+    Ok(grants.len())
+}
+
+async fn grant_standing(
+    db: &LocalDb,
+    client: &ServedApiClient,
+    scope: AuthorityScope,
+    summary: String,
+    provenance: AuthorityProvenance,
+) -> Result<AuthorityGrant, String> {
+    if let Some(existing) = standing_grants(db, client)
         .await?
         .into_iter()
         .find(|grant| grant.scope == scope)
@@ -474,11 +652,7 @@ pub async fn grant_remote(
     authorization::issue_grant(
         db,
         authorization::GrantIssue {
-            request: AuthorityRequest::new(
-                scope,
-                AuthorityMutation::Update,
-                format!("served-API client {} uses {provider}", client.name),
-            ),
+            request: AuthorityRequest::new(scope, AuthorityMutation::Update, summary),
             principal: AuthorityPrincipal {
                 actor: Some(principal(client)),
                 ..Default::default()
@@ -667,6 +841,56 @@ mod tests {
         );
     }
 
+    /// The correspondent profile is exactly two standing grants bound to the
+    /// client, granted once however often it is asked for, answered by
+    /// `client_grant` for that client alone, and revoked with the client.
+    #[tokio::test]
+    async fn correspondence_is_two_standing_grants_revoked_with_the_client() {
+        use cairn_common::authorization::AuthorityReason;
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-correspond.db").await);
+        let (dig, _) = mint(&db, "dig").await.unwrap();
+        let (sitrep, _) = mint(&db, "sitrep").await.unwrap();
+        let reason = AuthorityReason::ApiClientCorrespondence;
+        assert!(
+            !authorization::client_grant(&actor(db.clone(), &dig), &messages_scope(), reason)
+                .await
+                .unwrap()
+                .is_allowed()
+        );
+        grant_correspondence(&db, &dig, provenance()).await.unwrap();
+        let grants = grant_correspondence(&db, &dig, provenance()).await.unwrap();
+        assert_eq!(correspondence_grants(&db, &dig).await.unwrap().len(), 2);
+        let shorthands: Vec<String> = grants.iter().map(|g| g.scope.shorthand()).collect();
+        assert_eq!(
+            shorthands,
+            ["workspace/default:read", "workspace/default/messages:write"]
+        );
+        for scope in [read_scope(), messages_scope()] {
+            assert!(
+                authorization::client_grant(&actor(db.clone(), &dig), &scope, reason)
+                    .await
+                    .unwrap()
+                    .is_allowed()
+            );
+            assert!(
+                !authorization::client_grant(&actor(db.clone(), &sitrep), &scope, reason)
+                    .await
+                    .unwrap()
+                    .is_allowed()
+            );
+        }
+        let listed = summaries(&db).await.unwrap();
+        let summary = listed.iter().find(|s| s.id == dig.id).unwrap();
+        assert!(summary.correspond);
+        assert!(
+            summary.remote.is_empty(),
+            "correspondence is not remote use"
+        );
+
+        revoke(&db, &dig, "operator").await.unwrap();
+        assert!(correspondence_grants(&db, &dig).await.unwrap().is_empty());
+    }
+
     /// A revoke that loses the race to another changes nothing: the grants are
     /// the winner's to revoke, under the winner's name.
     #[tokio::test]
@@ -721,9 +945,10 @@ mod tests {
             revoked_at: None,
             revoked_by: None,
         };
-        let snapshot = appearance(&client, 5).unwrap();
+        let snapshot = appearance(&client, MCP_SERVICE, 5).unwrap();
         let json = serde_json::to_string(&snapshot).unwrap();
         assert!(json.contains("served-api-client:cli_0011223344556677"));
+        assert!(json.contains("\"mcp\""), "{json}");
         assert!(!json.contains(&client.key_hash));
         assert!(!json.contains("dig"));
     }

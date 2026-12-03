@@ -35,6 +35,11 @@ struct Args {
     /// Subcommand. When omitted, opens the interactive Cairn shell.
     #[command(subcommand)]
     command: Option<Command>,
+    /// Call Cairn as an enrolled outside agent with the served-API client key
+    /// in this file (also `CAIRN_CLIENT_KEY_FILE`). Only the path is passed;
+    /// the key is read from the file. Outside a Cairn run only.
+    #[arg(long, global = true, value_name = "PATH")]
+    client_key_file: Option<std::path::PathBuf>,
 }
 
 /// The resource model, shown under `cairn --help`. A caller arriving with only
@@ -423,6 +428,9 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let args = Args::parse();
+    if let Some(path) = &args.client_key_file {
+        cli::set_client_key_file(path.clone());
+    }
 
     // CLI subcommands (read/write) keep stderr clean for piping — logs go to
     // the file only. The MCP server path also logs to stderr.
@@ -548,14 +556,11 @@ async fn async_main() -> Result<()> {
         #[cfg(unix)]
         Some(socket) => {
             tracing::info!("Callback socket: {}", socket.display());
+            cli::refuse_client_key_in_a_run();
             http_sink::fixed_server_on_socket(socket, cwd, run_id)
         }
         _ => {
-            let mcp_secret = cairn_common::auth::callback_token(
-                env::var("CAIRN_MCP_SECRET").ok(),
-                run_id.as_deref(),
-                cairn_common::auth::load_local_mcp_token,
-            );
+            let mcp_secret = cli::callback_credential(run_id.as_deref());
             http_sink::fixed_server(callback_url, cwd, run_id, mcp_secret)
         }
     };

@@ -279,7 +279,7 @@ pub fn bind_request(
 /// target). Adding a tool widens what a local process can do with no run to
 /// answer for it, so `the_run_less_allowlist_is_pinned` makes that a reviewed
 /// change.
-const RUN_LESS_TOOLS: &[&str] = &[
+pub(crate) const RUN_LESS_TOOLS: &[&str] = &[
     "read_batch",
     "read_resource",
     "read_issue_resource",
@@ -333,7 +333,7 @@ pub(crate) fn lone_content_append(
 
 /// A thread's, an issue's, a node's or a task's `/messages` collection. Exact, so
 /// a table a thread's database happens to name `messages` is not one.
-fn is_message_collection(target: &cairn_uri::CairnResource) -> bool {
+pub(crate) fn is_message_collection(target: &cairn_uri::CairnResource) -> bool {
     use cairn_uri::CairnResource as R;
     match target {
         R::IssueMessages { .. } | R::NodeMessages { .. } | R::TaskMessages { .. } => true,

@@ -442,7 +442,7 @@ fn nearest_payload_key(
     (cairn_common::adjustment::unique_nearest(key, &rivals) == Some(nearest)).then_some(*canonical)
 }
 
-fn normalize_payload_keys(
+pub(crate) fn normalize_payload_keys(
     index: usize,
     item: &mut ChangeItem,
     kind: ResourceKind,

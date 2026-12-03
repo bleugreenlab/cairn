@@ -41,7 +41,7 @@ pub async fn query_for_thread(
 /// only needs one edit here and a matching row-index update in
 /// [`message_from_row`].
 const MESSAGE_COLUMNS: &str = "id, channel_type, channel_id, sender_run_id, sender_name,
-        content, created_at, urgency, number";
+        content, created_at, urgency, number, sender_appearance_json, sender_label";
 
 /// Convert a database row to a domain Message. Its recipients are filled by
 /// [`with_recipients`].
@@ -66,6 +66,10 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<Message> {
             .opt_i64(8)?
             .and_then(|number| u64::try_from(number).ok())
             .unwrap_or_default(),
+        sender_client: cairn_attention::message_render::client_sender(
+            row.opt_text(9)?.as_deref(),
+            row.opt_text(10)?.as_deref(),
+        ),
     })
 }
 
@@ -168,14 +172,37 @@ pub fn insert_message(
     sender_name: &str,
     content: &str,
 ) -> Result<Message, String> {
+    insert_message_stamped(
+        db,
+        channel_type,
+        channel_id,
+        sender_run_id,
+        sender_name,
+        content,
+        None,
+    )
+}
+
+/// [`insert_message`], storing an enrolled outside agent's appearance and
+/// label with the row when `stamp` is set.
+pub fn insert_message_stamped(
+    db: &LocalDb,
+    channel_type: &ChannelType,
+    channel_id: Option<&str>,
+    sender_run_id: Option<&str>,
+    sender_name: &str,
+    content: &str,
+    stamp: Option<&cairn_attention::direct::ClientStamp>,
+) -> Result<Message, String> {
     let channel_type = channel_type.clone();
     let channel_id = channel_id.map(str::to_string);
     let sender_run_id = sender_run_id.map(str::to_string);
     let sender_name = sender_name.to_string();
     let content = content.to_string();
+    let stamp = stamp.cloned();
 
     run_db_blocking(move || async move {
-        insert_message_at_async(
+        insert_message_row(
             db,
             &channel_type,
             channel_id.as_deref(),
@@ -183,6 +210,7 @@ pub fn insert_message(
             &sender_name,
             &content,
             chrono::Utc::now().timestamp(),
+            stamp.as_ref(),
         )
         .await
     })
@@ -200,6 +228,30 @@ async fn insert_message_at_async(
     content: &str,
     created_at: i64,
 ) -> Result<Message, String> {
+    insert_message_row(
+        db,
+        channel_type,
+        channel_id,
+        sender_run_id,
+        sender_name,
+        content,
+        created_at,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_message_row(
+    db: &LocalDb,
+    channel_type: &ChannelType,
+    channel_id: Option<&str>,
+    sender_run_id: Option<&str>,
+    sender_name: &str,
+    content: &str,
+    created_at: i64,
+    stamp: Option<&cairn_attention::direct::ClientStamp>,
+) -> Result<Message, String> {
     if *channel_type == ChannelType::Direct {
         return Err("Failed to insert message: a direct message is written with its recipients by insert_direct_message".to_string());
     }
@@ -209,6 +261,8 @@ async fn insert_message_at_async(
     let sender_run_id = sender_run_id.map(str::to_string);
     let sender_name = sender_name.to_string();
     let content = content.to_string();
+    let appearance_json = stamp.map(|stamp| stamp.appearance_json.clone());
+    let label = stamp.map(|stamp| stamp.label.clone());
 
     db.write(|conn| {
         let id = id.clone();
@@ -217,13 +271,15 @@ async fn insert_message_at_async(
         let sender_run_id = sender_run_id.clone();
         let sender_name = sender_name.clone();
         let content = content.clone();
+        let appearance_json = appearance_json.clone();
+        let label = label.clone();
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO messages (
                     id, channel_type, channel_id, sender_run_id, sender_name,
-                    content, created_at
+                    content, created_at, sender_appearance_json, sender_label
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id.as_str(),
                     channel_type.as_str(),
@@ -231,7 +287,9 @@ async fn insert_message_at_async(
                     sender_run_id.as_deref(),
                     sender_name.as_str(),
                     content.as_str(),
-                    created_at
+                    created_at,
+                    appearance_json.as_deref(),
+                    label.as_deref()
                 ],
             )
             .await?;
@@ -255,6 +313,90 @@ pub async fn insert_direct_message(db: &LocalDb, direct: NewDirect) -> Result<Me
     })
     .await
     .map_err(|error| db_error("Failed to insert message", error))
+}
+
+/// Write a reply to served-API client `client_id` in its own transaction and
+/// return it as stored. Its one recipient row names the client, so it wakes
+/// nothing.
+pub async fn insert_client_reply(
+    db: &LocalDb,
+    direct: NewDirect,
+    client_id: &str,
+) -> Result<Message, String> {
+    let client_id = client_id.to_string();
+    db.write(|conn| {
+        let direct = direct.clone();
+        let client_id = client_id.clone();
+        Box::pin(async move {
+            cairn_attention::direct::insert_client_reply_conn(conn, &direct, &client_id).await?;
+            load_message_by_id(conn, &direct.id).await
+        })
+    })
+    .await
+    .map_err(|error| db_error("Failed to insert reply", error))
+}
+
+/// Which of a client's inbox messages a read wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InboxSide {
+    /// Replies to the client and the messages it sent.
+    Both,
+    /// Only replies to the client: what a watch waits for.
+    Replies,
+}
+
+/// Served-API client `client_id`'s inbox after cursor `after`, oldest first,
+/// at most `limit`, with the cursor to read past the last one. A message it
+/// sent is one stored under its address with its appearance.
+///
+/// The cursor is the message's rowid, the order rows were written in, as the
+/// channel cursor's tie-breaker is: timestamps are whole seconds, so a cursor
+/// on `created_at` would skip a second reply landing in the same second.
+pub(crate) async fn query_client_inbox(
+    db: &LocalDb,
+    client_id: &str,
+    side: InboxSide,
+    after: Option<i64>,
+    limit: i64,
+) -> Result<(Vec<Message>, Option<i64>), String> {
+    let sent = match side {
+        InboxSide::Both => "OR (sender_name = ?2 AND sender_appearance_json IS NOT NULL)",
+        InboxSide::Replies => "",
+    };
+    let sql = format!(
+        "SELECT {MESSAGE_COLUMNS}, rowid FROM messages
+          WHERE (id IN (SELECT message_id FROM message_recipients
+                         WHERE recipient_client_id = ?1) {sent})
+            AND rowid > ?3
+          ORDER BY rowid
+          LIMIT ?4"
+    );
+    let client_id = client_id.to_string();
+    let uri = cairn_attention::message_render::client_uri(&client_id);
+    let after = after.unwrap_or(0);
+    db.read(|conn| {
+        let sql = sql.clone();
+        let client_id = client_id.clone();
+        let uri = uri.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    &sql,
+                    params![client_id.as_str(), uri.as_str(), after, limit],
+                )
+                .await?;
+            let mut messages = Vec::new();
+            let mut last = None;
+            while let Some(row) = rows.next().await? {
+                messages.push(message_from_row(&row)?);
+                last = Some(row.i64(11)?);
+            }
+            drop(rows);
+            Ok((with_recipients(conn, messages).await?, last))
+        })
+    })
+    .await
+    .map_err(|error| db_error("Failed to read the client's inbox", error))
 }
 
 /// Insert an issue-channel external reply with an explicit `created_at`.
@@ -741,6 +883,7 @@ mod tests {
             content: "ready for handoff".to_string(),
             urgency: Some(DeliveryUrgency::Steer),
             created_at: 7,
+            sender_client: None,
             recipients: recipients
                 .iter()
                 .map(|(job, run)| cairn_attention::direct::NewRecipient {

@@ -4,6 +4,7 @@
 //! that pushes messages to per-process inboxes and (for direct messages)
 //! stdin of warm processes.
 
+pub mod client_inbox;
 pub mod db;
 pub mod delivery;
 pub mod pending;

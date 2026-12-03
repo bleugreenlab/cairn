@@ -195,7 +195,7 @@ fn verdict_message(
     tenet: &TenetRow,
     uri: &str,
     label: &str,
-    superseded: Option<i64>,
+    superseded: &[i64],
     gated: &[Gated],
 ) -> String {
     let number = tenet.number;
@@ -216,10 +216,18 @@ fn verdict_message(
         "Comment: {}",
         tenet.comment.as_deref().unwrap_or("none")
     ));
-    if let Some(previous) = superseded {
-        lines.push(format!(
+    match superseded {
+        [] => {}
+        [previous] => lines.push(format!(
             "It supersedes tenet #{previous}, which is no longer in force."
-        ));
+        )),
+        several => {
+            let numbers: Vec<String> = several.iter().map(|n| format!("#{n}")).collect();
+            lines.push(format!(
+                "It supersedes tenets {}, which are no longer in force.",
+                numbers.join(", ")
+            ));
+        }
     }
     if gated.is_empty() {
         lines.push("It gated no filing.".to_string());
@@ -254,7 +262,7 @@ fn verdict_message(
 pub(super) async fn deliver_conn(
     conn: &cairn_db::storage::TrackedConnection,
     tenet: &TenetRow,
-    superseded: Option<i64>,
+    superseded: &[i64],
     now: i64,
 ) -> DbResult<Delivered> {
     let mut delivered = Delivered::default();

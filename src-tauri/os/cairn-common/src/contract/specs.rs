@@ -1095,11 +1095,6 @@ pub(crate) const SETTINGS_MAX_CONCURRENT_EXECUTIONS: KeySpec = KeySpec::new(
     KeyType::Int,
     "seats in this runner's ordered queue (minimum 1): the first entries by position hold them, whatever each is waiting on; lowering it stops the lowest-placed running work at its next tool boundary, resumably",
 );
-pub(crate) const SETTINGS_MAX_OPEN_CHILDREN_PER_THREAD: KeySpec = KeySpec::new(
-    "maxOpenChildrenPerThread",
-    KeyType::Int,
-    "seats per thread in the runner queue (minimum 1), counted the same way as maxConcurrentExecutions",
-);
 pub(crate) const SETTINGS_THREAD_COMPACT_THRESHOLD: KeySpec = KeySpec::new(
     "threadCompactThreshold",
     KeyType::Float,

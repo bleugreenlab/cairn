@@ -28,6 +28,17 @@ pub struct NewDirect {
     pub urgency: Option<DeliveryUrgency>,
     pub created_at: i64,
     pub recipients: Vec<NewRecipient>,
+    /// Set when an enrolled outside agent sends it.
+    pub sender_client: Option<ClientStamp>,
+}
+
+/// What a message from an enrolled outside agent stores beside its sender
+/// name: the frozen appearance (JSON of an `AppearanceSnapshot`) and the
+/// client's name at send, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientStamp {
+    pub appearance_json: String,
+    pub label: String,
 }
 
 impl NewDirect {
@@ -53,6 +64,7 @@ impl NewDirect {
             content: content.to_string(),
             urgency: Some(urgency),
             created_at: now,
+            sender_client: None,
             recipients: vec![NewRecipient {
                 job_id: recipient_job_id.to_string(),
                 run_id_at_send: recipient_run_id.map(str::to_string),
@@ -92,8 +104,9 @@ pub async fn insert_direct_message_conn(
             &format!(
                 "{verb} INTO messages (
                     id, channel_type, channel_id, sender_run_id, sender_name,
-                    content, created_at, urgency, wake_cause
-                 ) VALUES (?1, 'direct', NULL, ?2, ?3, ?4, ?5, ?6, ?7)"
+                    content, created_at, urgency, wake_cause,
+                    sender_appearance_json, sender_label
+                 ) VALUES (?1, 'direct', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
             ),
             params![
                 direct.id.as_str(),
@@ -105,7 +118,15 @@ pub async fn insert_direct_message_conn(
                 match direct.cause {
                     cairn_domain::WakeCause::Addressed => "addressed",
                     cairn_domain::WakeCause::System => "system",
-                }
+                },
+                direct
+                    .sender_client
+                    .as_ref()
+                    .map(|client| client.appearance_json.as_str()),
+                direct
+                    .sender_client
+                    .as_ref()
+                    .map(|client| client.label.as_str())
             ],
         )
         .await?
@@ -133,6 +154,30 @@ pub async fn insert_direct_message_conn(
         .await?;
     }
     Ok(true)
+}
+
+/// Write a reply to served-API client `client_id`: the `messages` row and one
+/// recipient row naming the client instead of a job. It has no wake, because
+/// a client has no session; it reads or watches its inbox.
+pub async fn insert_client_reply_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    direct: &NewDirect,
+    client_id: &str,
+) -> Result<(), DbError> {
+    debug_assert!(
+        direct.recipients.is_empty(),
+        "a client reply names only the client"
+    );
+    insert_direct_message_conn(conn, direct, OnExisting::Fail).await?;
+    conn.execute(
+        "INSERT INTO message_recipients
+           (message_id, position, recipient_job_id, recipient_run_id, created_at, wake,
+            recipient_client_id)
+         VALUES (?1, 0, NULL, NULL, ?2, NULL, ?3)",
+        params![direct.id.as_str(), direct.created_at, client_id],
+    )
+    .await?;
+    Ok(())
 }
 
 async fn verify_existing_direct(
@@ -208,15 +253,16 @@ pub async fn load_recipients_conn(
                 row.opt_text(2)?,
                 row.opt_text(3)?,
                 row.opt_text(4)?,
+                row.opt_text(5)?,
             ));
         }
         drop(rows);
         // A page's few recipient rows are ordered here: an `ORDER BY` across
         // a bound id list costs the statement a sorter.
         chunk_rows.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        for (message_id, _, job_id, run_id, wake) in chunk_rows {
-            let address = match job_id.as_deref() {
-                Some(job) => match addresses.get(job) {
+        for (message_id, _, job_id, run_id, wake, client_id) in chunk_rows {
+            let address = match (job_id.as_deref(), client_id.as_deref()) {
+                (Some(job), _) => match addresses.get(job) {
                     Some(address) => address.clone(),
                     None => {
                         let address = node_uri_for_job_conn(conn, job).await?;
@@ -224,7 +270,9 @@ pub async fn load_recipients_conn(
                         address
                     }
                 },
-                None => None,
+                // A reply to an enrolled outside agent names the client.
+                (None, Some(client)) => Some(crate::message_render::client_uri(client)),
+                (None, None) => None,
             };
             by_message
                 .entry(message_id)
@@ -243,7 +291,8 @@ pub async fn load_recipients_conn(
 /// The recipient rows of `n` messages, each seeked by its primary key.
 fn recipients_sql(n: usize) -> String {
     format!(
-        "SELECT message_id, position, recipient_job_id, recipient_run_id, wake
+        "SELECT message_id, position, recipient_job_id, recipient_run_id, wake,
+                recipient_client_id
            FROM message_recipients
           WHERE message_id IN ({})",
         cairn_db::sql::placeholders(n)

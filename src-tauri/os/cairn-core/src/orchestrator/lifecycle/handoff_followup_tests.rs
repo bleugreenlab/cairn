@@ -141,15 +141,6 @@ async fn text(orch: &Orchestrator, sql: &str) -> Option<String> {
         .unwrap()
 }
 
-async fn count(orch: &Orchestrator, sql: &str) -> i64 {
-    orch.db
-        .local
-        .query_opt_i64(sql.to_string(), ())
-        .await
-        .unwrap()
-        .unwrap_or(0)
-}
-
 async fn on_blocking<T: Send + 'static>(
     orch: &Orchestrator,
     work: impl FnOnce(&Orchestrator) -> T + Send + 'static,

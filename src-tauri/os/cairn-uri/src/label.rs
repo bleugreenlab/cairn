@@ -297,6 +297,7 @@ impl CairnResource {
             Self::ModelsSession { id } => workspace("Models session", Some(id)),
             Self::ModelsClients => "Models clients".to_string(),
             Self::ModelsClient { id } => workspace("Models client", Some(id)),
+            Self::ModelsClientMessages { id } => workspace("Models client inbox", Some(id)),
             Self::Inference => "Inference".to_string(),
             Self::InferenceProfiles => "Inference profiles".to_string(),
             Self::InferenceProfile { id } => workspace("Inference profile", Some(id)),

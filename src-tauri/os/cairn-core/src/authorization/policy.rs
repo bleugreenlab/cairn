@@ -56,12 +56,11 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     "externalReplies",
     "gitIdentities",
     "bugReports",
-    // The execution queue's caps (tenets 1288, 1350) are rules written to
-    // constrain what agents start. An agent that could raise them would
-    // release its own way past them, which tenet 1319 forbids, so a write
-    // here is the operator's to approve.
+    // The execution queue's cap (tenet 1288) is a rule written to constrain
+    // what agents start. An agent that could raise it would release its own
+    // way past it, which tenet 1319 forbids, so a write here is the
+    // operator's to approve.
     "maxConcurrentExecutions",
-    "maxOpenChildrenPerThread",
 ];
 
 /// Sections that are cosmetic or account-local: they change how this install
@@ -180,6 +179,13 @@ pub fn classify(scope: &AuthorityScope, owned_by_actor: bool) -> AuthorityPolicy
             if names_stored_object(canonical_uri) =>
         {
             AuthorityPolicy::RequiresApproval(AuthorityReason::StoredContentRemoval)
+        }
+
+        // ── Message collections ──────────────────────────────────────
+        // Only an enrolled outside agent's grant names this place, and only a
+        // standing grant bound to that client answers for it.
+        (AuthorityPlace::Messages { .. }, _) => {
+            AuthorityPolicy::RequiresApproval(AuthorityReason::ApiClientCorrespondence)
         }
 
         // ── Everything else ─────────────────────────────────────────────
@@ -319,7 +325,6 @@ mod tests {
             "buildServices",
             "channels",
             "maxConcurrentExecutions",
-            "maxOpenChildrenPerThread",
         ] {
             assert_eq!(
                 classify(&settings(section), false),

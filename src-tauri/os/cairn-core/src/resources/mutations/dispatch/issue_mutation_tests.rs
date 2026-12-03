@@ -2491,6 +2491,7 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ModelsAccount => "cairn://models/accounts/acc_1",
         K::ModelsClients => "cairn://models/clients",
         K::ModelsClient => "cairn://models/clients/cli_0011223344556677",
+        K::ModelsClientMessages => "cairn://models/clients/cli_0011223344556677/messages",
         K::InferencePools => "cairn://inference/pools",
         K::InferenceRequests => "cairn://inference/requests",
         K::InferenceModels => "cairn://inference/models",

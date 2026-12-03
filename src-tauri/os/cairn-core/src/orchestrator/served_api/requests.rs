@@ -60,7 +60,7 @@ impl RequestLedger {
         let principal_json =
             client.and_then(|client| serde_json::to_string(&clients::principal(client)).ok());
         let appearance_json = client.and_then(|client| {
-            clients::appearance(client, ts / 1000)
+            clients::appearance(client, clients::MODELS_SERVICE, ts / 1000)
                 .ok()
                 .and_then(|snapshot| serde_json::to_string(&snapshot).ok())
         });

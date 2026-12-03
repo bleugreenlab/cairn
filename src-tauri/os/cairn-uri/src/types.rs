@@ -1227,6 +1227,11 @@ pub enum CairnResource {
     ModelsClient {
         id: String,
     },
+    /// A served-API client's inbox: the replies sent to it and the messages
+    /// it sent, which it reads or watches since it has no session to wake.
+    ModelsClientMessages {
+        id: String,
+    },
     /// The cairn-inference facet's index: the bginf link's status and one line
     /// per `cairn://inference/*` collection.
     Inference,
@@ -1475,6 +1480,7 @@ impl CairnResource {
             Self::ModelsSession { .. } => ResourceKind::ModelsSession,
             Self::ModelsClients => ResourceKind::ModelsClients,
             Self::ModelsClient { .. } => ResourceKind::ModelsClient,
+            Self::ModelsClientMessages { .. } => ResourceKind::ModelsClientMessages,
             Self::Inference => ResourceKind::Inference,
             Self::InferenceProfiles => ResourceKind::InferenceProfiles,
             Self::InferenceDeployments => ResourceKind::InferenceDeployments,

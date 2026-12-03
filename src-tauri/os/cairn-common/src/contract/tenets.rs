@@ -15,8 +15,8 @@ const TENET_RATIONALE: KeySpec = KeySpec::new(
 );
 const TENET_SUPERSEDES: KeySpec = KeySpec::new(
     "supersedes",
-    KeyType::Int,
-    "number of an approved tenet this one replaces once approved",
+    KeyType::Any,
+    "the approved tenets this one replaces once approved: one number, or a list such as [1355, 1431] naming every rule it ends, including one that existed only to work around what it replaces; each must be approved and still in force, and one that is not refuses the whole proposal",
 );
 const TENET_WITHDRAW: KeySpec = KeySpec::new(
     "withdraw",
@@ -70,7 +70,7 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectTenet,
     uri_template: "cairn://p/{project}/tenets/{number}",
     name: "Tenet",
-    description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. Immutable: withdraw and propose again, or propose a successor with supersedes; the proposing thread may dismiss an evidence row that misreads the work",
+    description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. Immutable: withdraw and propose again, or propose a successor with supersedes; the proposing thread may dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
     read_projections: &[ProjectionSpec { key: "format", values: "json for the full projection" }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

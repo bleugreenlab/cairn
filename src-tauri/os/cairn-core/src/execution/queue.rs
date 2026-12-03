@@ -8,12 +8,14 @@
 //! finishing its recipe, do not remove it.
 //!
 //! Seats go by position alone ([`cairn_workflow::queue::selection`]): the
-//! first entries of the list, as many as the global cap and each thread's cap
-//! allow, hold the seats, and that is the running line. Whatever an entry above
+//! first entries of the list, as many as the fleet cap
+//! (`maxConcurrentExecutions`) allows, hold the seats, and that is the running
+//! line. A thread has no cap of its own: it orders its children with `after:`
+//! gates, which keep an execution out of the list until they release. Whatever an entry above
 //! the line is doing, it keeps its seat: a turn in flight, its checks, a batch,
 //! a timer, a provider limit, a question, a plan awaiting confirmation, an open
 //! pull request. A seat frees only when an entry leaves the list (its issue
-//! resolved) or is parked, or a cap rises. No timer and no age enter it.
+//! resolved) or is parked, or the cap rises. No timer and no age enter it.
 //!
 //! What an entry is doing (its [`Activity`], the greatest among its jobs, a
 //! fixed `CASE` over facts each job row stores:
@@ -27,15 +29,15 @@
 //! its place and resumes by itself once the line reaches it again. A wanting
 //! entry below the line reads as queued.
 //!
-//! So anything that changes the order or the caps can displace: a move, a
+//! So anything that changes the order or the cap can displace: a move, a
 //! higher entry that wants its seat, a lowered cap. A new filing joins at the
 //! end and so displaces no one. A launch asks [`read`], the same decision, so
 //! no turn starts that its next boundary would cut. The operator's own message
 //! runs the addressed agent wherever it is, and that turn is not displaced.
 //!
 //! What a reader sees is never the stored rank: a seated entry shows its seat
-//! against the limit with less room left, whatever it waits on
-//! (`running 4/25`, `waiting on review 2/4`), a wanting entry below the line
+//! against the fleet cap, whatever it waits on (`running 4/25`,
+//! `waiting on review 2/25`), a wanting entry below the line
 //! its place in the one line (`queued 3`), and any other entry below the line
 //! only what it waits on ([`QueueItem::state`]).
 //!
@@ -52,7 +54,7 @@ use std::sync::{Arc, LazyLock};
 
 use cairn_db::turso::params;
 pub use cairn_workflow::queue::Activity;
-use cairn_workflow::queue::{selection, Place, QueueCaps, QueueEntry};
+use cairn_workflow::queue::{selection, Place, QueueEntry};
 use serde::Serialize;
 
 use crate::orchestrator::Orchestrator;
@@ -97,8 +99,7 @@ pub struct QueueItem {
     pub runs: bool,
     pub parked: bool,
     pub activity: Activity,
-    /// Its seat against the limit that binds it, or its place in line below
-    /// the line; `None` when parked, or below the line with no work due.
+    /// Its seat against the fleet cap, or its place in line below the line; `None` when parked, or below the line with no work due.
     pub place: Option<QueuePlace>,
 }
 
@@ -106,7 +107,7 @@ pub struct QueueItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum QueuePlace {
-    /// Seated: `place` of the binding limit's `of` seats.
+    /// Seated: `place` of the fleet cap's `of` seats.
     Seat { place: usize, of: usize },
     /// Below the line and wanting a seat: `place` in the one line.
     Line { place: usize },
@@ -139,7 +140,7 @@ impl QueueItem {
     }
 
     /// The one plain state every queue surface shows for this entry, given
-    /// what it waits on: `running 4/25`, `waiting on check 2/4`,
+    /// what it waits on: `running 4/25`, `waiting on check 2/25`,
     /// `queued 3`, `waiting on review`, `idle`, `parked`. Only an
     /// entry that takes room carries a number.
     pub fn state(&self, waiting: Option<&str>) -> String {
@@ -164,7 +165,6 @@ impl QueueItem {
 pub struct QueueState {
     pub items: Vec<QueueItem>,
     pub global_cap: usize,
-    pub thread_cap: usize,
 }
 
 impl QueueState {
@@ -278,7 +278,7 @@ pub fn plan_membership(
 pub fn decide(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
-    caps: QueueCaps,
+    cap: usize,
 ) -> QueueState {
     let activity = |id: &str| {
         facts
@@ -291,13 +291,12 @@ pub fn decide(
         .filter(|row| facts.contains_key(&row.execution_id))
         .map(|row| QueueEntry {
             execution_id: row.execution_id.clone(),
-            thread_id: facts[&row.execution_id].thread_id.clone(),
             activity: activity(&row.execution_id),
         })
         .collect();
     let decisions: HashMap<&str, cairn_workflow::queue::QueueDecision> = entries
         .iter()
-        .zip(selection(&entries, caps))
+        .zip(selection(&entries, cap))
         .map(|(entry, decision)| (entry.execution_id.as_str(), decision))
         .collect();
     let mut items: Vec<QueueItem> = listed
@@ -337,8 +336,7 @@ pub fn decide(
     }));
     QueueState {
         items,
-        global_cap: caps.global,
-        thread_cap: caps.per_thread,
+        global_cap: cap,
     }
 }
 
@@ -380,13 +378,9 @@ fn renumber(rows: &mut [StoredRow]) {
     }
 }
 
-/// The caps as settings hold them. Zero is not a setting: both clamp to one.
-pub fn caps(orch: &Orchestrator) -> QueueCaps {
-    let settings = orch.get_settings();
-    QueueCaps {
-        global: settings.max_concurrent_executions.max(1) as usize,
-        per_thread: settings.max_open_children_per_thread.max(1) as usize,
-    }
+/// The fleet cap as settings hold it. Zero is not a setting: it clamps to one.
+pub fn cap(orch: &Orchestrator) -> usize {
+    orch.get_settings().max_concurrent_executions.max(1) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -739,7 +733,7 @@ async fn under_lock(
             .await
             .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    let state = decide(&rows, &facts, caps(orch));
+    let state = decide(&rows, &facts, cap(orch));
     let lock_ms = elapsed_ms(locked);
     log::debug!(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",

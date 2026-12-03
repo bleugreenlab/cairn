@@ -42,6 +42,7 @@ async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &s
             content: content.to_string(),
             urgency: None,
             created_at: chrono::Utc::now().timestamp(),
+            sender_client: None,
             recipients: vec![cairn_attention::direct::NewRecipient {
                 job_id: job,
                 run_id_at_send: Some(recipient.to_string()),

@@ -31,8 +31,6 @@ pub const DEFAULT_THREAD_COMPACT_THRESHOLD: f64 = 0.8;
 pub const DEFAULT_SEED_BUDGET_TOKENS: i32 = 12_000;
 /// Seats in this runner's ordered queue; only active work holds one.
 pub const DEFAULT_MAX_CONCURRENT_EXECUTIONS: i32 = 6;
-/// Seats per thread in this runner's ordered queue.
-pub const DEFAULT_MAX_OPEN_CHILDREN_PER_THREAD: i32 = 4;
 pub const DEFAULT_SEED_ERAS: i32 = 3;
 
 pub fn clamp_seed_budget_tokens(value: i32) -> i32 {
@@ -441,9 +439,6 @@ pub struct SettingsFile {
     /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
-    /// Seats per thread in this runner's ordered queue.
-    #[serde(default)]
-    max_open_children_per_thread: Option<i32>,
     /// Fraction of the model's context window at which a warm thread session rebuilds.
     #[serde(default)]
     thread_compact_threshold: Option<f64>,
@@ -938,10 +933,6 @@ impl SettingsFile {
                 .max_concurrent_executions
                 .unwrap_or(DEFAULT_MAX_CONCURRENT_EXECUTIONS)
                 .max(1),
-            max_open_children_per_thread: self
-                .max_open_children_per_thread
-                .unwrap_or(DEFAULT_MAX_OPEN_CHILDREN_PER_THREAD)
-                .max(1),
             thread_compact_threshold: clamp_compact_threshold(
                 self.thread_compact_threshold
                     .unwrap_or(DEFAULT_THREAD_COMPACT_THRESHOLD),
@@ -1005,7 +996,6 @@ impl SettingsFile {
             log_level: Some(settings.log_level),
             log_retention_days: Some(settings.log_retention_days.max(1)),
             max_concurrent_executions: Some(settings.max_concurrent_executions.max(1)),
-            max_open_children_per_thread: Some(settings.max_open_children_per_thread.max(1)),
             thread_compact_threshold: Some(clamp_compact_threshold(
                 settings.thread_compact_threshold,
             )),
@@ -1597,8 +1587,8 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "logLevel",
     "logRetentionDays",
     "maxConcurrentExecutions",
+    // Retired: remove the obsolete per-thread bounds from existing YAML on save.
     "maxOpenChildrenPerThread",
-    // Retired: remove the obsolete open-PR bound from existing YAML on save.
     "maxOpenPrsPerThread",
     "threadCompactThreshold",
     "seedBudgetTokens",
@@ -2232,9 +2222,6 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.max_concurrent_executions {
         current.max_concurrent_executions = value.max(1);
     }
-    if let Some(value) = input.max_open_children_per_thread {
-        current.max_open_children_per_thread = value.max(1);
-    }
     if let Some(value) = input.thread_compact_threshold {
         current.thread_compact_threshold = clamp_compact_threshold(value);
     }
@@ -2485,40 +2472,34 @@ mod tests {
     }
 
     #[test]
-    fn execution_queue_caps_default_and_clamp_to_one() {
+    fn execution_queue_cap_defaults_and_clamps_to_one() {
         let empty: SettingsFile = serde_yaml::from_str("{}").unwrap();
         let settings = empty.to_settings();
         assert_eq!(settings.max_concurrent_executions, 6);
-        assert_eq!(settings.max_open_children_per_thread, 4);
 
-        let zeroed: SettingsFile =
-            serde_yaml::from_str("maxConcurrentExecutions: 0\nmaxOpenChildrenPerThread: -3\n")
-                .unwrap();
+        let zeroed: SettingsFile = serde_yaml::from_str("maxConcurrentExecutions: 0\n").unwrap();
         let settings = zeroed.to_settings();
         assert_eq!(
             settings.max_concurrent_executions, 1,
             "there is no off value"
         );
-        assert_eq!(settings.max_open_children_per_thread, 1);
-
         let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
         assert!(serialized.contains("maxConcurrentExecutions: 1"));
-        assert!(serialized.contains("maxOpenChildrenPerThread: 1"));
 
+        // The retired per-thread cap still loads, and the next save drops it.
         let dir = tempfile::tempdir().unwrap();
-        let updated = update_settings(
-            dir.path(),
-            UpdateSettings {
-                max_open_children_per_thread: Some(2),
-                ..Default::default()
-            },
-            &ProviderNames::default(),
+        let path = get_settings_path(dir.path());
+        std::fs::write(
+            &path,
+            "maxConcurrentExecutions: 3\nmaxOpenChildrenPerThread: 25\n",
         )
         .unwrap();
-        assert_eq!(updated.max_open_children_per_thread, 2);
-        assert_eq!(load_settings(dir.path()).max_open_children_per_thread, 2);
-        save_settings(dir.path(), &updated).unwrap();
-        assert_eq!(load_settings(dir.path()).max_open_children_per_thread, 2);
+        let loaded = load_settings(dir.path());
+        assert_eq!(loaded.max_concurrent_executions, 3);
+        save_settings(dir.path(), &loaded).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("maxOpenChildrenPerThread"), "{saved}");
+        assert!(saved.contains("maxConcurrentExecutions: 3"), "{saved}");
     }
 
     #[test]
@@ -4539,7 +4520,7 @@ mod owned_drain_tests {
 
         // A real general change rewrites the document; the block survives as
         // a value (the whole-root rewrite does not promise its formatting).
-        settings.max_open_children_per_thread = 3;
+        settings.log_retention_days = 3;
         save_settings(dir.path(), &settings).unwrap();
         update_settings(
             dir.path(),
@@ -4554,7 +4535,7 @@ mod owned_drain_tests {
         assert_eq!(raw_slots(&saved), original_slots);
         let reloaded = load_settings(dir.path());
         assert_eq!(reloaded.max_concurrent_executions, 2);
-        assert_eq!(reloaded.max_open_children_per_thread, 3);
+        assert_eq!(reloaded.log_retention_days, 3);
         assert!(!reloaded.bug_reports);
         assert!(read_fleet_strict(dir.path()).is_err());
 

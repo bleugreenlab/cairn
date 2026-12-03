@@ -319,6 +319,7 @@ async fn a_coalesced_camp_wake_shows_each_fact_s_camp_line() {
         created_at: 1,
         urgency: None,
         number: 1,
+        sender_client: None,
     };
     assert_eq!(
         cairn_attention::message_render::render_direct_message(&message, "n0"),

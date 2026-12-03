@@ -1,5 +1,6 @@
 //! Write-verb MCP handler.
 
+mod client;
 pub(crate) mod file_mutations;
 mod home_targets;
 mod logical_snapshot;
@@ -326,6 +327,8 @@ fn apply_snapshot_mutations(
         );
     }
 }
+
+pub(crate) use client::serve_client_write;
 
 /// Serve one `write` call.
 ///
@@ -2866,7 +2869,7 @@ async fn seal_stopped_before_commit(
         String,
         crate::pr_data::actions::DeferredPrSync,
     )],
-    applied: &mut Vec<AppliedChange>,
+    applied: &mut [AppliedChange],
     failures: &[ChangeFailure],
 ) -> String {
     for (index, ..) in deferred_pr_syncs {
@@ -2891,7 +2894,7 @@ fn stop_unclaimed(
         String,
         crate::pr_data::actions::DeferredPrSync,
     )],
-    applied: &mut Vec<AppliedChange>,
+    applied: &mut [AppliedChange],
     failures: &[ChangeFailure],
     atomic: bool,
 ) -> String {

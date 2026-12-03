@@ -390,7 +390,11 @@ fn journal(
     summary: &str,
     decision: AuthorityDecision,
 ) {
-    let Ok(appearance) = clients::appearance(client, chrono::Utc::now().timestamp()) else {
+    let Ok(appearance) = clients::appearance(
+        client,
+        clients::MODELS_SERVICE,
+        chrono::Utc::now().timestamp(),
+    ) else {
         return;
     };
     let actor = clients::actor(orch.db.local.clone(), client);

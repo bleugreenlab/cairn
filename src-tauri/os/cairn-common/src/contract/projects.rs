@@ -310,7 +310,6 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_LOG_LEVEL,
                 SETTINGS_LOG_RETENTION_DAYS,
                 SETTINGS_MAX_CONCURRENT_EXECUTIONS,
-                SETTINGS_MAX_OPEN_CHILDREN_PER_THREAD,
                 SETTINGS_THREAD_COMPACT_THRESHOLD,
                 SETTINGS_SEED_BUDGET_TOKENS,
                 SETTINGS_SEED_ERAS,

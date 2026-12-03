@@ -255,6 +255,16 @@ pub async fn dispatch_tool(
     request: &crate::mcp::types::McpCallbackRequest,
     read_cursors: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> ObservedSafe<DispatchOutput> {
+    // An enrolled outside agent is judged first, before anything reads a run
+    // or a thread it may have claimed: a refusal here costs no side effects
+    // and answers both endpoints alike.
+    if let Some(refusal) = crate::mcp::api_client::refuse_call(orch, request).await {
+        return ObservedSafe::observe(
+            DispatchOutput::refused(refusal, cairn_common::protocol::RefusalClass::OutOfScope),
+            Crossing::FinalResponse,
+        );
+    }
+
     // Pooled Codex call (CAIRN-2549): one app-server hosts N call threads sharing
     // ONE `cairn-cmd` MCP subprocess, so the process-global `CAIRN_RUN_ID`
     // cannot attribute a tool call to the right run. Codex injects the
@@ -1050,6 +1060,15 @@ async fn execute_tool(
         // Windows (deeper `mio` types) it overflowed the trait solver's
         // recursion limit. A `dyn Future + Send` here proves the write subtree
         // once, from this shallower root.
+        // An enrolled outside agent's write is judged item by item; each item
+        // it may make is then served alone by the ordinary write.
+        "write" if request.api_client().is_some() => {
+            let write: std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> =
+                Box::pin(crate::mcp::handlers::write::serve_client_write(
+                    orch, request,
+                ));
+            write.await
+        }
         "write" => {
             let write: std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> =
                 off_frame(|| crate::mcp::handlers::write::handle_write(orch, request));

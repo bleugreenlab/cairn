@@ -19,13 +19,17 @@ pub trait CallbackSink: Send + Sync + 'static {
     fn describe(&self) -> &str;
 }
 
-/// The run an HTTP request was authenticated as.
+/// Who an HTTP request was authenticated as.
 ///
 /// The orchestrator's `/mcp` route inserts this into the request's HTTP
-/// extensions after verifying the request's bearer token. A
+/// extensions after verifying the request's credential. A
 /// [`Caller::PerRequest`](crate::Caller::PerRequest) server reads it on every
 /// call and refuses a request that lacks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunPrincipal {
-    pub run_id: String,
+pub enum RequestCaller {
+    /// A Cairn run, by its run bearer.
+    Run { run_id: String },
+    /// An enrolled outside agent, by its client key. It speaks for no run;
+    /// the host judges every call it makes against the client profile.
+    ApiClient(Box<cairn_common::protocol::ApiClientOrigin>),
 }

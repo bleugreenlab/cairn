@@ -2507,6 +2507,29 @@ async fn render_resource_body(
                 None => crate::resources::models::render_clients(orch, None).await,
             }
         }
+        CairnResource::ModelsClientMessages { id } => {
+            let unknown: Vec<&str> = params
+                .iter()
+                .map(|param| param.key.as_str())
+                .filter(|key| *key != "since" && *key != "limit")
+                .collect();
+            let unknown = (!unknown.is_empty()).then(|| {
+                format!(
+                    "cairn://models/clients/{{id}}/messages takes since and limit, not: {}",
+                    unknown.join(", ")
+                )
+            });
+            match (
+                unknown,
+                super::common::parse_optional_i64_param(&params, "since"),
+                super::common::parse_optional_i64_param(&params, "limit"),
+            ) {
+                (Some(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => error,
+                (None, Ok(since), Ok(limit)) => {
+                    crate::messages::client_inbox::render(orch, &id, since, limit).await
+                }
+            }
+        }
         CairnResource::ModelsClient { id } => {
             match reject_query_params("cairn://models/clients/{id}", &params) {
                 Some(error) => error,
@@ -3011,15 +3034,7 @@ async fn render_resource_body(
             let mut overview =
                 match crate::execution::jobs::liveness::WorkObserver::read(orch).await {
                     Ok(observer) => {
-                        super::threads::read_thread(
-                            db,
-                            &project,
-                            &name,
-                            &path,
-                            i64::from(orch.get_settings().max_open_children_per_thread),
-                            &observer,
-                        )
-                        .await
+                        super::threads::read_thread(db, &project, &name, &path, &observer).await
                     }
                     Err(error) => format!("Failed to read thread '{name}': {error}"),
                 };

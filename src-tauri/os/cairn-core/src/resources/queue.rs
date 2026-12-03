@@ -24,7 +24,6 @@ pub struct QueueRow {
 pub struct QueueView {
     pub items: Vec<QueueRow>,
     pub global_cap: usize,
-    pub thread_cap: usize,
 }
 
 /// Metadata and plain states are presentation only; membership, order and
@@ -156,7 +155,6 @@ pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     Ok(QueueView {
         items,
         global_cap: state.global_cap,
-        thread_cap: state.thread_cap,
     })
 }
 
@@ -197,8 +195,8 @@ pub(super) fn render(view: &QueueView) -> String {
         .filter(|row| !row.item.runs && !row.item.parked && row.item.activity == Activity::Wanting)
         .count();
     let mut out = format!(
-        "# Queue\n\nRunning {running} of {}; per thread {}; {queued} queued\n",
-        view.global_cap, view.thread_cap
+        "# Queue\n\nRunning {running} of {}; {queued} queued\n",
+        view.global_cap
     );
     // Each group keeps the authority's order; only a row's state carries a
     // number, and only when the row takes room.
@@ -302,10 +300,9 @@ mod tests {
                 row("e", None, false, Activity::Dormant),
             ],
             global_cap: 2,
-            thread_cap: 1,
         };
         let text = render(&view);
-        assert!(text.contains("Running 2 of 2; per thread 1; 1 queued"));
+        assert!(text.contains("Running 2 of 2; 1 queued"));
         assert!(text.contains(
             "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · execution a"
         ));
@@ -340,7 +337,6 @@ mod tests {
                 row("run", Some(50), true, Activity::Active),
             ],
             global_cap: 25,
-            thread_cap: 4,
         };
         let text = render(&view);
         assert!(text.contains("0 queued"));

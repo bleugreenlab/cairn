@@ -631,7 +631,7 @@ pub(crate) async fn check_issue_text_edit(
 }
 
 enum IssueRowUpdate {
-    Updated(Issue, Vec<Label>),
+    Updated(Box<Issue>, Vec<Label>),
     NotFound,
     /// The in-place text edit did not apply; nothing was written.
     Refused(String),
@@ -763,7 +763,7 @@ async fn update_issue_row(
 
             crate::issues::crud::load_conn(conn, &issue_id)
                 .await
-                .map(|issue| IssueRowUpdate::Updated(issue, created_labels))
+                .map(|issue| IssueRowUpdate::Updated(Box::new(issue), created_labels))
         })
     })
     .await
@@ -845,7 +845,7 @@ pub(crate) async fn update_issue_by_project_number(
             .await
             .map_err(|e| format!("Failed to update issue: {e}"))?
         {
-            IssueRowUpdate::Updated(issue, created_labels) => (issue, created_labels),
+            IssueRowUpdate::Updated(issue, created_labels) => (*issue, created_labels),
             IssueRowUpdate::NotFound => {
                 return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
             }

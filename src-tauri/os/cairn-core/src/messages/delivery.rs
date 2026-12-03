@@ -37,6 +37,13 @@ pub enum ThreadSender<'a> {
     Route { route_id: &'a str, uri: &'a str },
     /// A known Cairn reporter, independently muted by its canonical peer URI.
     System { name: &'a str, uri: &'a str },
+    /// An enrolled outside agent, verified by its client key: never the
+    /// operator, whatever it is named. Its wake is a peer wake referenced by
+    /// its address, so a thread can mute that one client.
+    Client {
+        uri: &'a str,
+        stamp: &'a cairn_attention::direct::ClientStamp,
+    },
 }
 
 impl<'a> ThreadSender<'a> {
@@ -56,11 +63,19 @@ impl<'a> ThreadSender<'a> {
         }
     }
 
+    fn client_stamp(self) -> Option<&'a cairn_attention::direct::ClientStamp> {
+        match self {
+            Self::Client { stamp, .. } => Some(stamp),
+            _ => None,
+        }
+    }
+
     fn name(self) -> String {
         match self {
             Self::Operator { name } | Self::Peer { name, .. } | Self::System { name, .. } => {
                 name.to_string()
             }
+            Self::Client { uri, .. } => uri.to_string(),
             Self::Unverified => crate::messages::render::UNVERIFIED_LOCAL_SENDER.to_string(),
             Self::Route { route_id, .. } => format!("route:{route_id}"),
         }
@@ -96,13 +111,14 @@ pub async fn append_thread_message(
         ));
     }
     let job_id = crate::threads::ensure_thread_session(db, thread_id).await?;
-    let message = crate::messages::db::insert_message(
+    let message = crate::messages::db::insert_message_stamped(
         db,
         &crate::models::ChannelType::Thread,
         Some(thread_id),
         sender.run_id(),
         sender_name,
         content,
+        sender.client_stamp(),
     )?;
     use crate::orchestrator::wakes::{WakeDelivery, WakeEvent, WakeSource};
     // Only the operator's own word gets a user wake, which marks its turn as
@@ -116,6 +132,12 @@ pub async fn append_thread_message(
             None,
         ),
         ThreadSender::Unverified => (WakeSource::Peer { reference: None }, None),
+        ThreadSender::Client { uri, .. } => (
+            WakeSource::Peer {
+                reference: Some(uri.to_string()),
+            },
+            None,
+        ),
         ThreadSender::Route { uri, .. } | ThreadSender::System { uri, .. } => (
             WakeSource::Peer {
                 reference: Some(uri.to_string()),

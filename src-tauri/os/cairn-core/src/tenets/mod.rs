@@ -12,8 +12,10 @@
 //!
 //! A tenet is immutable once proposed. The only transitions are the proposing
 //! thread withdrawing an unanswered proposal, the operator answering one, and a
-//! later approved tenet superseding an earlier approved one. There is no
+//! later approved tenet superseding earlier approved ones. There is no
 //! revise: a changed mind is a withdrawal and a new proposal, or a successor.
+//! A successor names every tenet it ends in `supersedes`; when it missed one,
+//! the operator may add it to the approved successor (`add_supersedes`).
 //! The proposing thread may also dismiss an evidence row that misreads the work
 //! (`evidence::dismissal`), which records its judgment beside the row and
 //! leaves the tenet itself untouched.
@@ -45,14 +47,14 @@ pub use policy::{
 };
 pub use read::{
     for_thread, get, list, pending_count, resolve_number, status_filter, thread_named,
-    EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate, TenetView,
+    AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate, TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};
 pub(crate) use verdict::ensure_decision_comment;
 pub(crate) use write::release_deleted_thread_conn;
+pub use write::{add_supersedes, answer, propose, withdraw, Answer, Answered, Proposal, Proposer};
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
-pub use write::{answer, propose, withdraw, Answer, Answered, Proposal, Proposer};
 
 /// The table this module owns, as `db-change` names it.
 pub const TABLE: &str = "tenets";
@@ -327,7 +329,9 @@ pub struct TenetRow {
     pub answered_by: Option<PrincipalRef>,
     pub answer_source: Option<AnswerSource>,
     pub answered_at: Option<i64>,
-    pub supersedes: Option<i64>,
+    /// The tenets this one replaces, ascending: one `tenet_supersessions` row
+    /// each, in effect once this tenet is approved.
+    pub supersedes: Vec<i64>,
     pub origin: TenetOrigin,
     /// A migrated ruling's import record: its provenance and the `legacy_key`
     /// the import is idempotent by. Rulings imported before their rationale

@@ -33,7 +33,6 @@ pub(crate) const PREF_KEYS: &[&str] = &[
     "logLevel",
     "logRetentionDays",
     "maxConcurrentExecutions",
-    "maxOpenChildrenPerThread",
     "threadCompactThreshold",
     "seedBudgetTokens",
     "seedEras",

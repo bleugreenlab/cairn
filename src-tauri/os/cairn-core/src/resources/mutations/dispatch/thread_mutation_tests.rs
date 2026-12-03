@@ -697,7 +697,6 @@ async fn thread_overview(orch: &Orchestrator) -> String {
         "prj",
         "roadmap",
         &[],
-        3,
         &crate::execution::jobs::liveness::WorkObserver::read(orch)
             .await
             .unwrap(),

@@ -368,7 +368,7 @@ async fn propose(orch: &Orchestrator, n: usize) -> i64 {
         crate::tenets::Proposal {
             statement: format!("Tenet number {n} holds."),
             rationale: None,
-            supersedes: None,
+            supersedes: Vec::new(),
             origin: crate::tenets::TenetOrigin::Standing,
         },
     )

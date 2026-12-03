@@ -157,7 +157,6 @@ pub(super) async fn read_thread(
     project_key: &str,
     name: &str,
     path: &[String],
-    _default_open_children: i64,
     _observer: &WorkObserver,
 ) -> String {
     let project_key = project_key.to_owned();
@@ -357,15 +356,8 @@ mod tests {
             "a closed thread is not offered as somewhere to address: {collection}"
         );
 
-        let overview = read_thread(
-            &db,
-            "thr",
-            "retired-topic",
-            &[],
-            4,
-            &WorkObserver::nothing(),
-        )
-        .await;
+        let overview =
+            read_thread(&db, "thr", "retired-topic", &[], &WorkObserver::nothing()).await;
         assert!(
             overview.contains("[44 — Still open child](cairn://p/thr/44)"),
             "closing routes attention, it does not disown children: {overview}"

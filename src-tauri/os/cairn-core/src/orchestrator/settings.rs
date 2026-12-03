@@ -297,10 +297,8 @@ impl Orchestrator {
             );
         }
 
-        // Either cap can free seats for held queue entries.
-        if current.max_concurrent_executions != before.max_concurrent_executions
-            || current.max_open_children_per_thread != before.max_open_children_per_thread
-        {
+        // A changed cap seats held queue entries or unseats the lowest ones.
+        if current.max_concurrent_executions != before.max_concurrent_executions {
             let orch = self.clone();
             super::spawn_onto(
                 self.runtime.as_ref(),

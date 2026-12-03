@@ -521,6 +521,7 @@ resource_samples! {
     ModelsSession { id: "954588b6-c77d-47e6-b466-b48841cc52cb".to_string() } => Parser,
     ModelsClients {} => Parser,
     ModelsClient { id: "cli_0011223344556677".to_string() } => Parser,
+    ModelsClientMessages { id: "cli_0011223344556677".to_string() } => Parser,
     Inference {} => Parser,
     InferenceProfiles {} => Parser,
     InferenceDeployments {} => Parser,

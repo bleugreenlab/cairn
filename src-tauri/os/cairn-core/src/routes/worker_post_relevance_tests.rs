@@ -918,3 +918,451 @@ async fn with_no_decide_offer_the_route_is_incomplete_and_the_feed_still_carries
         woke(&published.row)
     );
 }
+
+/// An enrolled outside agent, holding the correspondent profile and named
+/// "operator" to try to pass as one, writes through the real dispatcher.
+async fn client_request(
+    orch: &Orchestrator,
+    name: &str,
+    correspond: bool,
+    tool: &str,
+    payload: Value,
+) -> (McpCallbackRequest, String) {
+    use crate::orchestrator::served_api::clients;
+    let (client, _key) = clients::mint(&orch.db.local, name).await.unwrap();
+    if correspond {
+        clients::grant_correspondence(
+            &orch.db.local,
+            &client,
+            cairn_common::authorization::AuthorityProvenance {
+                issuer: "served_api_client".into(),
+                decision_actor: None,
+                appearance_snapshot: None,
+                approver: None,
+                request_uri: None,
+                node_uri: None,
+                rationale: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut request = McpCallbackRequest {
+        tool: tool.into(),
+        payload,
+        ..Default::default()
+    };
+    crate::mcp::api_client::bind(
+        &mut request,
+        crate::mcp::api_client::origin(&client).unwrap(),
+    );
+    (
+        request,
+        cairn_attention::message_render::client_uri(&client.id),
+    )
+}
+
+async fn dispatch(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> crate::dispatch::DispatchOutput {
+    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
+    crate::dispatch::dispatch_tool(orch, request, &cursors)
+        .await
+        .into_inner()
+}
+
+/// The acceptance criterion for enrolled outside agents: a client's message
+/// to a live thread is stored under the client's address with its verified
+/// appearance, wakes the thread as a peer (never as the operator, whatever
+/// the client calls itself), and the write reports it item by item; an item
+/// outside the profile fails alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_message_wakes_the_thread_as_a_client_and_a_stray_item_fails_alone() {
+    let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    install(&orch, false).await;
+    let thread = "cairn://p/cairn/devops/messages";
+    let (request, uri) = client_request(
+        &orch,
+        "operator",
+        true,
+        "write",
+        json!({"changes": [
+            {"target": thread, "mode": "append", "payload": {"content": "Is the release blocked?"}},
+            {"target": "cairn://p/cairn/issues", "mode": "create", "payload": {"title": "x"}},
+            {"target": thread, "mode": "append", "payload": {"content": "Second question."}},
+        ]}),
+    )
+    .await;
+    let output = dispatch(&orch, &request).await;
+    assert_eq!(output.refusal, None, "{}", output.content);
+    let report: Value = serde_json::from_str(&output.content).unwrap();
+    let applied: Vec<u64> = report["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(applied, [0, 2], "{report}");
+    let failure = &report["failures"][0];
+    assert_eq!(failure["index"], 1);
+    let error = failure["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(&format!(
+            "Refused: client operator ({uri}) is an enrolled outside agent."
+        )) && error.contains("This item did not apply."),
+        "{error}"
+    );
+
+    // A thread's /messages is its session's inbox: each append is a direct
+    // message to the session, as an agent's would be.
+    assert!(thread_messages(&orch).await.is_empty());
+    assert_eq!(
+        directs_from(&orch, &uri).await.len(),
+        2,
+        "each message wakes the thread's session"
+    );
+    assert!(directs_from(&orch, &uri)
+        .await
+        .iter()
+        .all(|(job, _)| *job == session("devops")));
+    assert_eq!(
+        operator_pushes(&orch).await,
+        0,
+        "a client is never the operator"
+    );
+
+    let stored: Vec<(Option<String>, Option<String>, Option<String>)> = orch
+        .db
+        .local
+        .query_all(
+            "SELECT sender_run_id, sender_appearance_json, sender_label FROM messages
+              WHERE channel_type = 'direct' AND sender_name = ?1",
+            (uri.clone(),),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    let (run, appearance, label) = &stored[0];
+    assert_eq!(*run, None);
+    assert_eq!(label.as_deref(), Some("operator"));
+    let appearance = appearance.as_deref().unwrap();
+    let client_id = uri.rsplit('/').next().unwrap();
+    assert!(appearance.contains(&format!("served-api-client:{client_id}")));
+    assert!(appearance.contains("\"mcp\""), "{appearance}");
+    assert!(!appearance.contains("cak-"), "no key material");
+}
+
+/// A reply to a client lands in its inbox without waking anything; the
+/// client reads it there and a watch on the inbox returns it. Neither a
+/// client nor any cc may ride on an inbox append.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_to_a_client_is_read_and_watched_from_its_inbox() {
+    let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    install(&orch, false).await;
+    let (read, uri) = client_request(&orch, "dig", true, "read_batch", json!({})).await;
+    let inbox = format!("{uri}/messages");
+
+    let reply = |payload: Value| McpCallbackRequest {
+        tool: "write".into(),
+        payload: json!({"changes": [{"target": inbox, "mode": "append", "payload": payload}]}),
+        ..Default::default()
+    };
+    let output = dispatch(
+        &orch,
+        &reply(json!({"content": "x", "cc": ["cairn://p/cairn/devops"]})),
+    )
+    .await;
+    assert!(
+        output.content.contains("`cc` has no known meaning"),
+        "a reply reaches only the client: {}",
+        output.content
+    );
+    let output = dispatch(&orch, &reply(json!({"content": "Not blocked; ship it."}))).await;
+    let report: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(report["applied"].as_array().unwrap().len(), 1, "{report}");
+    let recipients: Vec<(Option<String>, Option<String>, Option<String>)> = orch
+        .db
+        .local
+        .query_all(
+            "SELECT recipient_job_id, wake, recipient_client_id FROM message_recipients",
+            (),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recipients,
+        [(
+            None,
+            None,
+            Some(uri.rsplit('/').next().unwrap().to_string())
+        )],
+        "a reply to a client names the client and wakes no job"
+    );
+
+    let mut read = read;
+    read.payload = json!({"paths": [inbox]});
+    let output = dispatch(&orch, &read).await;
+    assert!(
+        output.content.contains("Not blocked; ship it."),
+        "{}",
+        output.content
+    );
+
+    let mut watch = read.clone();
+    watch.tool = "watch".into();
+    watch.payload = json!({"issue_uri": inbox});
+    let output = dispatch(&orch, &watch).await;
+    let event: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(event["status"], "message", "{event}");
+    assert_eq!(event["messages"][0]["content"], "Not blocked; ship it.");
+    let cursor = event["updated_at"].as_i64().unwrap();
+    assert!(
+        crate::messages::db::query_client_inbox(
+            &orch.db.local,
+            uri.rsplit('/').next().unwrap(),
+            crate::messages::db::InboxSide::Replies,
+            Some(cursor),
+            10,
+        )
+        .await
+        .unwrap()
+        .0
+        .is_empty(),
+        "the cursor reads past the reply"
+    );
+
+    let mut own = read.clone();
+    own.tool = "write".into();
+    own.payload = json!({"changes": [
+        {"target": inbox, "mode": "append", "payload": {"content": "talking to myself"}},
+    ]});
+    let output = dispatch(&orch, &own).await;
+    assert!(
+        output.content.contains("is an enrolled outside agent"),
+        "a client may not write to an inbox: {}",
+        output.content
+    );
+}
+
+/// Replies written in the same second are each read once, in write order,
+/// across pages: the inbox cursor is write order, not the timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn same_second_replies_are_each_read_once_across_pages() {
+    let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    install(&orch, false).await;
+    let (_, uri) = client_request(&orch, "dig", true, "read_batch", json!({})).await;
+    let client_id = uri.rsplit('/').next().unwrap().to_string();
+    // Ids that sort against write order, so the order cannot come from them.
+    for (id, content) in [("c", "first"), ("b", "second"), ("a", "third")] {
+        let direct = cairn_attention::direct::NewDirect {
+            cause: crate::models::WakeCause::Addressed,
+            id: id.into(),
+            sender_run_id: None,
+            sender_name: "devops".into(),
+            content: content.into(),
+            urgency: None,
+            created_at: 100,
+            recipients: Vec::new(),
+            sender_client: None,
+        };
+        crate::messages::db::insert_client_reply(&orch.db.local, direct, &client_id)
+            .await
+            .unwrap();
+    }
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let (page, last) = crate::messages::db::query_client_inbox(
+            &orch.db.local,
+            &client_id,
+            crate::messages::db::InboxSide::Replies,
+            cursor,
+            1,
+        )
+        .await
+        .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        seen.extend(page.into_iter().map(|message| message.content));
+        cursor = last;
+    }
+    assert_eq!(seen, ["first", "second", "third"]);
+}
+
+/// Whatever spelling a client gives `cc`, `urgency` or `escalate`, no variant
+/// reaches delivery: the item fails and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_spelling_of_a_forbidden_message_key_reaches_delivery() {
+    let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    install(&orch, false).await;
+    let thread = "cairn://p/cairn/devops/messages";
+    let variants = [
+        ("URGENCY", json!("interrupt")),
+        ("Urgency", json!("interrupt")),
+        ("urgancy", json!("interrupt")),
+        ("CC", json!(["cairn://p/cairn/general"])),
+        ("Cc", json!(["cairn://p/cairn/general"])),
+        ("ESCALATE", json!(true)),
+        ("escalat", json!(true)),
+    ];
+    for (n, (written, value)) in variants.into_iter().enumerate() {
+        let (request, uri) = client_request(
+            &orch,
+            &format!("variant{n}"),
+            true,
+            "write",
+            json!({"changes": [{"target": thread, "mode": "append",
+                                "payload": {"content": "hi", written: value}}]}),
+        )
+        .await;
+        let output = dispatch(&orch, &request).await;
+        let report: Value = serde_json::from_str(&output.content).unwrap_or(Value::Null);
+        assert!(
+            report["applied"].as_array().is_none_or(Vec::is_empty),
+            "{written}: {}",
+            output.content
+        );
+        assert!(directs_from(&orch, &uri).await.is_empty(), "{written}");
+    }
+}
+
+/// A client that holds only what it was minted with cannot post, and no
+/// client may run, claim a run, or read storage; each is told why as a tool
+/// result, not a 401.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
+    let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+    install(&orch, false).await;
+    let thread = "cairn://p/cairn/devops/messages";
+
+    let (request, uri) = client_request(
+        &orch,
+        "dig",
+        false,
+        "write",
+        json!({"changes": [{"target": thread, "mode": "append", "payload": {"content": "hi"}}]}),
+    )
+    .await;
+    let output = dispatch(&orch, &request).await;
+    assert!(
+        output.content.contains(&format!(
+            "Refused: client dig ({uri}) holds no grant for workspace/default/messages:write"
+        )),
+        "{}",
+        output.content
+    );
+    assert!(directs_from(&orch, &uri).await.is_empty());
+
+    let (run, uri) = client_request(
+        &orch,
+        "runner",
+        true,
+        "run",
+        json!({"commands": [{"waitFor": {"duration": "1s"}}]}),
+    )
+    .await;
+    let output = dispatch(&orch, &run).await;
+    assert_eq!(
+        output.refusal,
+        Some(cairn_common::protocol::RefusalClass::OutOfScope)
+    );
+    assert!(
+        output.content.starts_with(&format!(
+            "Refused: client runner ({uri}) is an enrolled outside agent. Its grants \
+             (workspace/default:read, workspace/default/messages:write)"
+        )) && output.content.contains("this `run` call is none of those")
+            && output.content.contains("Nothing ran."),
+        "{}",
+        output.content
+    );
+
+    let (mut claim, _) = client_request(
+        &orch,
+        "claimer",
+        true,
+        "read_batch",
+        json!({"paths": ["cairn://p/cairn/devops"]}),
+    )
+    .await;
+    claim.run_id = Some("r-devops".into());
+    let output = dispatch(&orch, &claim).await;
+    assert_eq!(
+        output.content,
+        "Refused: client claimer speaks for no run, and the request claims run r-devops. \
+         Nothing ran. Send without the run id; a client key speaks only for the client."
+    );
+
+    let (read, reader) = client_request(
+        &orch,
+        "reader2",
+        true,
+        "read_batch",
+        json!({"paths": ["cairn://db?sql=SELECT 1", "file:README.md", "cairn:~/todos"]}),
+    )
+    .await;
+    let output = dispatch(&orch, &read).await;
+    assert_eq!(output.refusal, None);
+    assert!(
+        output
+            .content
+            .contains("cairn://db is outside a client's read grant"),
+        "{}",
+        output.content
+    );
+    assert!(output.content.contains("speaks for no run, so it reads"));
+    assert!(output.content.contains("has no home node"));
+    let reader_id = reader.rsplit('/').next().unwrap();
+    let attributed = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM authorization_events
+              WHERE reason = 'api_client_correspondence'
+                AND appearance_snapshot_json LIKE ?1",
+            (format!("%served-api-client:{reader_id}%"),),
+        )
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(
+        attributed, 3,
+        "each refused read target is journaled with the client's appearance"
+    );
+
+    // The single-resource read is held to the same targets as the batch read.
+    for (n, target) in ["cairn://mcp/turso/tables", "cairn://websearch?q=cairn"]
+        .into_iter()
+        .enumerate()
+    {
+        let (single, _) = client_request(
+            &orch,
+            &format!("single{n}"),
+            true,
+            "read_issue_resource",
+            json!({ "uri": target }),
+        )
+        .await;
+        let output = dispatch(&orch, &single).await;
+        assert!(
+            output.content.contains("speaks for no run, so it reads"),
+            "{target}: {}",
+            output.content
+        );
+    }
+
+    let journaled = orch
+        .db
+        .local
+        .query_opt_i64(
+            "SELECT COUNT(*) FROM authorization_events WHERE reason = 'api_client_correspondence'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert!(journaled >= 3, "refusals are journaled: {journaled}");
+}

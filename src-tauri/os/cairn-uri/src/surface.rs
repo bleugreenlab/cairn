@@ -256,6 +256,7 @@ impl CairnResource {
             | Self::ModelsSession { .. }
             | Self::ModelsClients
             | Self::ModelsClient { .. }
+            | Self::ModelsClientMessages { .. }
             | Self::InferenceProfiles
             | Self::InferenceProfile { .. }
             | Self::InferenceDeployments

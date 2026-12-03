@@ -79,6 +79,7 @@ pub(crate) fn paging(kind: ResourceKind) -> Paging {
         | K::IssueMessages
         | K::NodeMessages
         | K::TaskMessages
+        | K::ModelsClientMessages
         | K::NodeProgress
         | K::ProjectServiceLog
         | K::ProjectPublicationLegLog

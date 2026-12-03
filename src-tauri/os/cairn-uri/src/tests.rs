@@ -1307,10 +1307,13 @@ fn project_check_results_uri_parses_and_round_trips() {
 /// image's content-hash permalink is its content-store key. cairn/7650 moved
 /// check requests, observations, messages, operator requests and run batches
 /// to numbers; cairn/7693 owns these. This list only shrinks: a new kind
-/// declares a short handle (docs/agent-facing-identifiers.md).
+/// declares a short handle (docs/agent-facing-identifiers.md). A client's
+/// inbox is its client's address plus `/messages`, so it carries the same
+/// debt and leaves with it.
 const STORAGE_ID_SEGMENT_DEBT: &[ResourceKind] = &[
     ResourceKind::ModelsSession,
     ResourceKind::ModelsClient,
+    ResourceKind::ModelsClientMessages,
     ResourceKind::InferenceVerification,
     ResourceKind::InferenceGeneration,
     ResourceKind::ProjectImage,

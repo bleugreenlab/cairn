@@ -223,7 +223,7 @@ async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
         Proposal {
             statement: "Plan the migration now, not after the release.".into(),
             rationale: rationale.map(str::to_string),
-            supersedes: None,
+            supersedes: Vec::new(),
             origin: TenetOrigin::Standing,
         },
     )

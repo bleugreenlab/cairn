@@ -74,11 +74,14 @@ impl SideChannelNotice {
             }
             SideChannelOrigin::IssueMessage { source } => {
                 let who = match source.as_str() {
-                    "user" => "the user",
                     crate::messages::render::UNVERIFIED_LOCAL_SENDER => {
-                        "an unverified local process (not the operator or an agent)"
+                        "an unverified local process (not the operator or an agent)".to_string()
                     }
-                    _ => "an agent",
+                    client if client.starts_with("cairn://models/clients/") => format!(
+                        "the outside agent enrolled as {client} (not the operator or a Cairn agent)"
+                    ),
+                    "user" => "the user".to_string(),
+                    _ => "an agent".to_string(),
                 };
                 format!(
                     "[Side-channel] {who} posted a message on this issue {}:\n{}",

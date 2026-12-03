@@ -345,6 +345,7 @@ impl CairnResource {
             | Self::ModelsSession { .. }
             | Self::ModelsClients
             | Self::ModelsClient { .. }
+            | Self::ModelsClientMessages { .. }
             | Self::Inference
             | Self::InferenceProfiles
             | Self::InferenceDeployments
@@ -573,6 +574,7 @@ impl CairnResource {
             | Self::ModelsSession { .. }
             | Self::ModelsClients
             | Self::ModelsClient { .. }
+            | Self::ModelsClientMessages { .. }
             | Self::Inference
             | Self::InferenceProfiles
             | Self::InferenceDeployments

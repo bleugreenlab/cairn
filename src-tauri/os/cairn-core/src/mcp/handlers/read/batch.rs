@@ -247,7 +247,8 @@ pub(crate) async fn compose_read(
 /// web target, or a resource whose read leaves Cairn. Such a read would be served
 /// by the runner's own process, past every fence, for whoever holds a credential
 /// that proves nothing about them.
-const RUN_LESS_HOST_READ_REFUSAL: &str = "Refused: this request speaks for no run, so it reads \
+pub(crate) const RUN_LESS_HOST_READ_REFUSAL: &str =
+    "Refused: this request speaks for no run, so it reads \
      cairn:// resources only, and none that reach outside Cairn (a web search, an MCP server). \
      Read host files directly from your own process.";
 
@@ -255,7 +256,7 @@ const RUN_LESS_HOST_READ_REFUSAL: &str = "Refused: this request speaks for no ru
 /// resource that the runner answers from its own state. A web search spends the
 /// provider's budget, and reading an MCP server connects to it, starting its
 /// process when it is a stdio one.
-fn is_run_less_readable(target: &str) -> bool {
+pub(crate) fn is_run_less_readable(target: &str) -> bool {
     let base = target.split('?').next().unwrap_or(target);
     is_cairn_resource_target(target)
         && base != "cairn://websearch"
@@ -270,7 +271,24 @@ async fn produce_segment(
     target: &str,
     fence_ask: FenceAsk,
 ) -> Produced {
-    if request.is_unverified_local() && !is_run_less_readable(target) {
+    if let Some(origin) = request.api_client() {
+        if let Some(refusal) = crate::mcp::api_client::read_target_refusal(origin, target) {
+            crate::mcp::api_client::journal_refusal(
+                orch,
+                origin,
+                &crate::orchestrator::served_api::clients::read_scope(),
+                &format!(
+                    "client {} ({}): read {target}",
+                    origin.label,
+                    crate::mcp::api_client::uri(origin)
+                ),
+                false,
+            )
+            .await;
+            return Produced::Segment(error_segment(target, refusal));
+        }
+    }
+    if request.speaks_for_no_run() && !is_run_less_readable(target) {
         return Produced::Segment(error_segment(
             target,
             RUN_LESS_HOST_READ_REFUSAL.to_string(),

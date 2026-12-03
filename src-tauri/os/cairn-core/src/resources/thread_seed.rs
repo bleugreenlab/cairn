@@ -1814,8 +1814,9 @@ fn render_tenet_entry(view: &TenetView, from_thread: Option<&str>) -> String {
     if let Some(comment) = &row.comment {
         entry.push_str(&format!("  comment: {comment}\n"));
     }
-    if let Some(previous) = row.supersedes {
-        entry.push_str(&format!("  supersedes #{previous}\n"));
+    if !row.supersedes.is_empty() {
+        let previous: Vec<String> = row.supersedes.iter().map(|n| format!("#{n}")).collect();
+        entry.push_str(&format!("  supersedes {}\n", previous.join(", ")));
     }
     if row.origin == TenetOrigin::MigratedRuling {
         if let Some(slug) = &row.slug {
@@ -3446,7 +3447,7 @@ mod tests {
             answered_by: None,
             answer_source: answered.then_some(AnswerSource::Device),
             answered_at: answered.then_some(1_700_000_000 + number),
-            supersedes: None,
+            supersedes: Vec::new(),
             origin: TenetOrigin::Standing,
             legacy: None,
             contradiction_alerted_at: None,
@@ -3463,6 +3464,7 @@ mod tests {
             proposing_thread: "prj/topic".into(),
             proposing_thread_name: Some("topic".into()),
             superseded_by: None,
+            supersedes_added: Vec::new(),
             answerer_label: answered.then(|| "anonymous device d-1".to_string()),
             policy_label: "Releases on: answered".into(),
             gates: Vec::new(),
@@ -3513,7 +3515,7 @@ mod tests {
         let mut successor = tenet(4, TenetStatus::Approved, "Ship the lease change");
         successor.row.rationale = Some("Leases expire; tokens do not.".into());
         successor.row.comment = Some("Do it this week".into());
-        successor.row.supersedes = Some(2);
+        successor.row.supersedes = vec![2];
         let rendered = render_tenets(vec![successor]);
         assert!(
             rendered.contains(

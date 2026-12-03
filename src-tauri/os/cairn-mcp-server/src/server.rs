@@ -36,7 +36,7 @@ use crate::output::{
     run_transport_error_result, tool_result_blocks, CallbackOutcome,
 };
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
-use crate::sink::{CallbackSink, RunPrincipal};
+use crate::sink::{CallbackSink, RequestCaller};
 
 /// The `run` tool's `_meta`: the client carries its results inline up to
 /// [`AGENT_TOOL_RESULT_CHAR_CEILING`] rather than moving a long one to a file.
@@ -60,9 +60,10 @@ pub enum Caller {
     /// `_meta.threadId`, which the host maps back to that thread's run; a per-run
     /// Codex session sends one too, and the host drops it.
     Fixed { run_id: Option<String>, cwd: String },
-    /// Every request names its own run through the [`RunPrincipal`] the HTTP
-    /// layer attached after verifying that request's bearer. The server holds
-    /// no run of its own, and a request without a principal is refused.
+    /// Every request names its own caller through the [`RequestCaller`] the
+    /// HTTP layer attached after verifying that request's credential: a run,
+    /// or an enrolled outside agent. The server holds no caller of its own,
+    /// and a request without one is refused.
     /// `_meta.threadId` is ignored: honoring a client-chosen thread would let
     /// one run's bearer act as another run.
     PerRequest,
@@ -77,6 +78,9 @@ pub struct CairnMcpServer {
     cwd: Arc<String>,
     /// Authenticated run identity for project-scoped agent operations.
     run_id: Option<Arc<String>>,
+    /// The enrolled outside agent this request was authenticated as, stamped
+    /// on every callback it makes. Set only per request, from the HTTP layer.
+    client: Option<Arc<cairn_common::protocol::ApiClientOrigin>>,
     tool_router: Arc<ToolRouter<Self>>,
     /// How often a held call that carried a progress token reports progress.
     heartbeat_every: Duration,
@@ -96,9 +100,18 @@ impl CairnMcpServer {
             per_request,
             cwd: Arc::new(cwd),
             run_id: run_id.map(Arc::new),
+            client: None,
             tool_router: Arc::new(Self::tool_router()),
             heartbeat_every: HEARTBEAT_INTERVAL,
         }
+    }
+
+    /// The origin every callback this server builds carries: the enrolled
+    /// outside agent it answers as, if any.
+    fn origin(&self) -> Option<cairn_common::protocol::DispatchOrigin> {
+        self.client.as_ref().map(|client| {
+            cairn_common::protocol::DispatchOrigin::ApiClient(Box::new((**client).clone()))
+        })
     }
 
     #[cfg(test)]
@@ -195,7 +208,7 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             payload,
             tool_use_id: None,
             thread_id,
-            origin: None,
+            origin: self.origin(),
         };
 
         let outcome = self.callback(&request).await;
@@ -320,7 +333,7 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             payload,
             tool_use_id: None,
             thread_id,
-            origin: None,
+            origin: self.origin(),
         };
         self.callback(&request).await
     }
@@ -391,10 +404,15 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             payload,
             tool_use_id: None,
             thread_id,
-            origin: None,
+            origin: self.origin(),
         };
 
         let outcome = self.callback(&request).await;
+        // A call the host refused before any handler ran is an error carrying
+        // its class, as `read` and `write` answer one: nothing ran.
+        if let Some(class) = outcome.refusal {
+            return Ok(crate::output::refused_callback_result(outcome, class));
+        }
         // The run handler returns a RunBatchEnvelope (composed text + image
         // content blocks) like read_batch; parse it and lift each image into its
         // own content block at its place in the text, so an image-bearing MCP
@@ -552,23 +570,29 @@ impl CairnMcpServer {
     }
 
     /// The server that answers one request. A fixed server answers as itself. A
-    /// per-request server answers as the run the HTTP layer authenticated for
-    /// this request, and refuses a request that carries no such run.
+    /// per-request server answers as the caller the HTTP layer authenticated
+    /// for this request, and refuses a request that carries none.
     fn for_request(&self, extensions: &Extensions) -> Result<Cow<'_, Self>, ErrorData> {
         if !self.per_request {
             return Ok(Cow::Borrowed(self));
         }
-        let principal = extensions
+        let caller = extensions
             .get::<http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<RunPrincipal>())
+            .and_then(|parts| parts.extensions.get::<RequestCaller>())
             .ok_or_else(|| {
                 ErrorData::invalid_request(
-                    "this request carries no authenticated Cairn run; present the run's bearer token",
+                    "this request carries no authenticated Cairn caller; present a run's bearer token or a client key",
                     None,
                 )
             })?;
         let mut server = self.clone();
-        server.run_id = Some(Arc::new(principal.run_id.clone()));
+        match caller {
+            RequestCaller::Run { run_id } => server.run_id = Some(Arc::new(run_id.clone())),
+            RequestCaller::ApiClient(origin) => {
+                server.run_id = None;
+                server.client = Some(Arc::new((**origin).clone()));
+            }
+        }
         Ok(Cow::Owned(server))
     }
 }
@@ -689,7 +713,7 @@ impl ServerHandler for CairnMcpServer {
             payload,
             tool_use_id: None,
             thread_id,
-            origin: None,
+            origin: server.origin(),
         };
 
         let response = server.callback(&callback_request).await;

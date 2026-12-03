@@ -197,7 +197,7 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
         answered_by: None,
         answer_source: Some(AnswerSource::Migrated),
         answered_at: Some(1_700_000_000),
-        supersedes: None,
+        supersedes: Vec::new(),
         origin: TenetOrigin::MigratedRuling,
         legacy: Some(json!({
             "rationale": rationale,

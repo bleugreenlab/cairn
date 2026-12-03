@@ -143,6 +143,11 @@ async fn sender_context(
     // run. It has no node URI, so it is recorded under the shared external-sender
     // name that `messages::render` renders a no-address reply hint for.
     let Some(_) = request.run_id.as_ref() else {
+        // An enrolled outside agent is recorded under its own address, which
+        // is also where it reads replies.
+        if let Some(client) = request.api_client() {
+            return Ok((None, crate::mcp::api_client::uri(client)));
+        }
         let sender = if request.is_unverified_local() {
             crate::messages::render::UNVERIFIED_LOCAL_SENDER
         } else {
@@ -155,6 +160,70 @@ async fn sender_context(
     let sender_name = sender_name_for_run(db, &run_ctx).await?;
 
     Ok((Some(run_ctx.run_id), sender_name))
+}
+
+/// Reply to served-API client `client_id` from whoever `request` speaks for.
+/// The reply is a direct naming the client and wakes nothing; the client
+/// reads or watches its inbox. A client may not write to an inbox, its own
+/// included: admission refuses it before here.
+pub async fn append_client_inbox_message(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    client_id: &str,
+    content: &str,
+) -> Result<String, String> {
+    if request.api_client().is_some() {
+        return Err("A client may not write to a client's inbox.".to_string());
+    }
+    if content.trim().is_empty() {
+        return Err("Message content cannot be empty".to_string());
+    }
+    let client = match crate::orchestrator::served_api::clients::find(&orch.db.local, client_id)
+        .await?
+    {
+        Some(client) if client.revoked_at.is_none() => client,
+        Some(client) => {
+            return Err(format!(
+                "Client {} ({client_id}) is revoked: its key no longer works, so a reply would never be read.",
+                client.name
+            ))
+        }
+        None => {
+            return Err(format!(
+                "No served-API client {client_id}; clients are listed at cairn://models/clients"
+            ))
+        }
+    };
+    let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
+    let direct = cairn_attention::direct::NewDirect {
+        cause: crate::models::WakeCause::Addressed,
+        id: uuid::Uuid::new_v4().to_string(),
+        sender_run_id,
+        sender_name,
+        content: content.to_string(),
+        urgency: None,
+        created_at: chrono::Utc::now().timestamp(),
+        recipients: Vec::new(),
+        sender_client: None,
+    };
+    crate::messages::db::insert_client_reply(&orch.db.local, direct, &client.id).await?;
+    crate::messages::client_inbox::announce(&client.id);
+    let uri = cairn_attention::message_render::client_uri(&client.id);
+    Ok(format!(
+        "Sent to client {} ({uri}). A client has no session to wake: it reads replies at {uri}/messages or watches it.",
+        client.name
+    ))
+}
+
+/// What a message from an enrolled outside agent stores beside its sender:
+/// the appearance its key was verified with on this request, and its name
+/// then. `None` for every other sender.
+fn client_stamp(request: &McpCallbackRequest) -> Option<cairn_attention::direct::ClientStamp> {
+    let client = request.api_client()?;
+    Some(cairn_attention::direct::ClientStamp {
+        appearance_json: serde_json::to_string(&client.appearance).ok()?,
+        label: client.label.clone(),
+    })
 }
 
 async fn resolve_channel_id(
@@ -370,11 +439,22 @@ pub async fn append_thread_message(
     let content =
         crate::durable_content::normalize_text(orch, request, project_key, content).await?;
     let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
+    let stamp = client_stamp(request);
+    let sender = match &stamp {
+        Some(stamp) => crate::messages::delivery::ThreadSender::Client {
+            uri: &sender_name,
+            stamp,
+        },
+        None => crate::messages::delivery::ThreadSender::from_parts(
+            sender_run_id.as_deref(),
+            &sender_name,
+        ),
+    };
     crate::messages::delivery::append_thread_message(
         orch,
         &owning_db,
         thread_id,
-        crate::messages::delivery::ThreadSender::from_parts(sender_run_id.as_deref(), &sender_name),
+        sender,
         &content,
         crate::messages::queued::DeliveryUrgency::Steer,
     )
@@ -416,6 +496,10 @@ async fn append_project_or_issue_message_inner(
         Some(number) => resolved_issue(&owning_db, project_key, number).await?,
         None => None,
     };
+    let stamp = match author {
+        MessageAuthor::Mcp(request) => client_stamp(request),
+        MessageAuthor::Route(_) => None,
+    };
     let (content, sender_run_id, sender_name, exclude_job_id) = match author {
         MessageAuthor::Mcp(request) => {
             let content =
@@ -448,13 +532,14 @@ async fn append_project_or_issue_message_inner(
         ),
     };
 
-    msg_db::insert_message(
+    msg_db::insert_message_stamped(
         &owning_db,
         &channel_type,
         Some(channel_id.as_str()),
         sender_run_id.as_deref(),
         &sender_name,
         &content,
+        stamp.as_ref(),
     )
     .map_err(|e| format!("Failed to send message: {e}"))?;
 
@@ -477,6 +562,8 @@ async fn append_project_or_issue_message_inner(
     if let Some(number) = issue_number {
         let source = if sender_run_id.is_some() {
             "agent"
+        } else if stamp.is_some() {
+            sender_name.as_str()
         } else if sender_name == crate::messages::render::UNVERIFIED_LOCAL_SENDER {
             crate::messages::render::UNVERIFIED_LOCAL_SENDER
         } else {
@@ -1081,8 +1168,8 @@ pub async fn send_direct_message(
     // the push key, so the shared `mute_downgrade` rule is applied here rather
     // than in the central issue-mute path inside `push`. A user sender is the
     // `user` source; an agent sender is a `peer` keyed by sender name. An
-    // unverified sender is no user.
-    let (source_kind, source_ref) = if request.run_id.is_none() && !request.is_unverified_local() {
+    // unverified sender and an enrolled outside agent are no user.
+    let (source_kind, source_ref) = if request.run_id.is_none() && !request.speaks_for_no_run() {
         ("user", None)
     } else {
         ("peer", Some(sender_name.as_str()))
@@ -1115,6 +1202,7 @@ pub async fn send_direct_message(
         content: content.clone(),
         urgency: Some(urgency),
         created_at: chrono::Utc::now().timestamp(),
+        sender_client: client_stamp(request),
         recipients: planned
             .iter()
             .map(|plan| cairn_attention::direct::NewRecipient {

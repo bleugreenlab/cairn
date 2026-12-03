@@ -53,7 +53,7 @@ fn proposal(statement: &str) -> Proposal {
     Proposal {
         statement: statement.into(),
         rationale: None,
-        supersedes: None,
+        supersedes: Vec::new(),
         origin: TenetOrigin::Standing,
     }
 }
@@ -66,8 +66,12 @@ fn with_rationale(statement: &str, rationale: &str) -> Proposal {
 }
 
 fn successor(statement: &str, supersedes: i64) -> Proposal {
+    successors(statement, &[supersedes])
+}
+
+fn successors(statement: &str, supersedes: &[i64]) -> Proposal {
     Proposal {
-        supersedes: Some(supersedes),
+        supersedes: supersedes.to_vec(),
         ..proposal(statement)
     }
 }
@@ -554,7 +558,7 @@ async fn supersession_applies_only_on_approval() {
     let answered = answer_with(&db, approved.number, by(Verdict::Yes, human()))
         .await
         .unwrap();
-    assert_eq!(answered.superseded, Some(original.number));
+    assert_eq!(answered.superseded, vec![original.number]);
     let replaced = view(&db, original.number).await;
     assert_eq!(replaced.row.status, TenetStatus::Superseded);
     assert_eq!(
@@ -565,7 +569,7 @@ async fn supersession_applies_only_on_approval() {
     assert_eq!(replaced.superseded_by, Some(approved.number));
     assert_eq!(
         view(&db, approved.number).await.row.supersedes,
-        Some(original.number)
+        vec![original.number]
     );
 }
 
@@ -611,6 +615,91 @@ async fn supersedes_must_name_an_approved_tenet_and_a_tenet_is_superseded_once()
     propose(&db, &emitter, 10, &who, successor("Again?", base.number))
         .await
         .unwrap_err();
+
+    // A list is checked whole before anything is written: one refusal names
+    // every number not in force, and the approved one it also named stands.
+    let other = propose_ok(&db, &who, proposal("Other?")).await;
+    answer_with(&db, other.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let refusal = propose(
+        &db,
+        &emitter,
+        10,
+        &who,
+        successors("Bad?", &[other.number, pending.number, 404]),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal.contains(&format!("#{}", pending.number)) && refusal.contains("404"),
+        "{refusal}"
+    );
+    assert_eq!(
+        view(&db, other.number).await.row.status,
+        TenetStatus::Approved
+    );
+
+    // One successor retires every tenet it names, each pointing back at it.
+    let third = propose_ok(&db, &who, proposal("Third?")).await;
+    answer_with(&db, third.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let both = propose_ok(
+        &db,
+        &who,
+        successors("Both?", &[third.number, other.number, other.number]),
+    )
+    .await;
+    assert_eq!(both.supersedes, vec![other.number, third.number]);
+    let answered = answer_with(&db, both.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    assert_eq!(answered.superseded, vec![other.number, third.number]);
+    for number in [other.number, third.number] {
+        let retired = view(&db, number).await;
+        assert_eq!(retired.row.status, TenetStatus::Superseded);
+        assert_eq!(retired.superseded_by, Some(both.number));
+    }
+
+    // A rule the successor ended without naming is added by the operator
+    // alone, under the same rules, and records who added it.
+    let missed = propose_ok(&db, &who, proposal("Missed?")).await;
+    answer_with(&db, missed.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let add = |numbers: Vec<i64>, principal: PrincipalRef| {
+        let db = &db;
+        let emitter = &emitter;
+        let number = both.number;
+        async move { add_supersedes(db, emitter, 30, PROJECT, number, &numbers, &principal).await }
+    };
+    add(vec![missed.number], who.principal.clone())
+        .await
+        .unwrap_err();
+    add(vec![missed.number, base.number], human())
+        .await
+        .unwrap_err();
+    add(vec![both.number], human()).await.unwrap_err();
+    assert_eq!(
+        view(&db, missed.number).await.row.status,
+        TenetStatus::Approved
+    );
+    let amended = add(vec![missed.number], human()).await.unwrap();
+    assert_eq!(
+        amended.supersedes,
+        vec![other.number, third.number, missed.number]
+    );
+    let retired = view(&db, missed.number).await;
+    assert_eq!(retired.row.status, TenetStatus::Superseded);
+    assert_eq!(retired.superseded_by, Some(both.number));
+    let added = view(&db, both.number).await.supersedes_added;
+    assert_eq!(added.len(), 1);
+    assert_eq!((added[0].number, added[0].added_at), (missed.number, 30));
+    assert!(added[0]
+        .added_by
+        .as_deref()
+        .is_some_and(|label| label.starts_with("signed in as")));
 }
 
 #[tokio::test]
@@ -669,7 +758,7 @@ async fn a_migrated_slug_resolves_to_its_canonical_number() {
         answered_by: None,
         answer_source: Some(AnswerSource::Migrated),
         answered_at: Some(5),
-        supersedes: None,
+        supersedes: Vec::new(),
         origin: TenetOrigin::MigratedRuling,
         legacy: Some(serde_json::json!({"provenance": "cairn://p/prj/1"})),
         proposer: design().principal,

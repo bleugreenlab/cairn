@@ -329,6 +329,13 @@ pub async fn handle_watch(orch: &Orchestrator, request: &McpCallbackRequest) -> 
     };
     let since = request.payload.get("since").and_then(|v| v.as_i64());
 
+    // A client's inbox: an enrolled outside agent waits here for a reply.
+    if let Some(cairn_uri::CairnResource::ModelsClientMessages { id }) =
+        cairn_uri::parse_uri(issue_uri)
+    {
+        return crate::messages::client_inbox::watch(orch, &id, since).await;
+    }
+
     let parsed = cairn_uri::parse_uri(issue_uri).and_then(|resource| {
         match (
             resource.project().map(str::to_string),

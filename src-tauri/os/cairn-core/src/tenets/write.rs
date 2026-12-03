@@ -24,8 +24,8 @@ pub struct Proposal {
     pub statement: String,
     /// Why, the alternatives ruled out, and where it was argued.
     pub rationale: Option<String>,
-    /// An approved tenet this one replaces once it is itself approved.
-    pub supersedes: Option<i64>,
+    /// The approved tenets this one replaces once it is itself approved.
+    pub supersedes: Vec<i64>,
     pub origin: TenetOrigin,
 }
 
@@ -91,7 +91,8 @@ pub struct NewTenet {
     pub answered_by: Option<PrincipalRef>,
     pub answer_source: Option<AnswerSource>,
     pub answered_at: Option<i64>,
-    pub supersedes: Option<i64>,
+    /// One `tenet_supersessions` row each, honored once this tenet is approved.
+    pub supersedes: Vec<i64>,
     pub origin: TenetOrigin,
     pub legacy: Option<serde_json::Value>,
     pub proposer: PrincipalRef,
@@ -136,10 +137,10 @@ pub async fn insert_conn(
     conn.execute(
         "INSERT INTO tenets (
             id, project_id, number, proposing_thread_id, slug, statement, status, verdict,
-            comment, answered_by_json, answer_source, answered_at, supersedes, origin,
+            comment, answered_by_json, answer_source, answered_at, origin,
             legacy_json, proposer_principal_json, created_at, updated_at, rationale
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                   ?17, ?17, ?18)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                   ?16, ?16, ?17)",
         params![
             id.as_str(),
             tenet.project_id.as_str(),
@@ -153,7 +154,6 @@ pub async fn insert_conn(
             tenet.answered_by.as_ref().map(encode).transpose()?,
             tenet.answer_source.map(AnswerSource::as_str),
             tenet.answered_at,
-            tenet.supersedes,
             tenet.origin.as_str(),
             tenet.legacy.as_ref().map(encode).transpose()?,
             encode(&tenet.proposer)?,
@@ -162,6 +162,14 @@ pub async fn insert_conn(
         ],
     )
     .await?;
+    for &superseded in &tenet.supersedes {
+        conn.execute(
+            "INSERT INTO tenet_supersessions (tenet_id, project_id, superseded_number)
+             VALUES (?1, ?2, ?3)",
+            params![id.as_str(), tenet.project_id.as_str(), superseded],
+        )
+        .await?;
+    }
     if tenet.status.as_str() == "proposed" {
         let _ = cairn_db::stored_status::notifications::tenet_proposed(
             conn,
@@ -190,10 +198,13 @@ fn encode<T: serde::Serialize>(value: &T) -> DbResult<String> {
 pub(super) struct Validated {
     pub statement: String,
     pub rationale: Option<String>,
+    /// Ascending, each number once.
+    pub supersedes: Vec<i64>,
 }
 
 /// The proposal's statement and rationale, trimmed (a blank rationale is
-/// none), or the refusal naming what is wrong with them.
+/// none), and what it supersedes, sorted and each named once; or the refusal
+/// naming what is wrong with them.
 pub(super) fn validate(proposal: &Proposal) -> Result<Validated, String> {
     let statement = proposal.statement.trim().to_string();
     if statement.is_empty() {
@@ -225,11 +236,64 @@ pub(super) fn validate(proposal: &Proposal) -> Result<Validated, String> {
     Ok(Validated {
         statement,
         rationale,
+        supersedes: normalized(&proposal.supersedes),
     })
+}
+
+fn normalized(numbers: &[i64]) -> Vec<i64> {
+    let mut numbers = numbers.to_vec();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
 }
 
 fn not_found(number: i64) -> String {
     format!("no tenet #{number} in this project")
+}
+
+/// `#3, #5` for a list of tenet numbers.
+fn numbered(numbers: &[i64]) -> String {
+    numbers
+        .iter()
+        .map(|number| format!("#{number}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One refusal for each of `numbers` that is not an approved tenet still in
+/// force; empty when every one is. Every number is checked, so one refusal
+/// names all of them rather than the first.
+async fn supersede_refusals_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    numbers: &[i64],
+) -> DbResult<Vec<String>> {
+    let mut refusals = Vec::new();
+    for &number in numbers {
+        let target = row_conn(conn, project_id, number).await?;
+        if let Some(refusal) = supersede_refusal(target.as_ref(), number) {
+            refusals.push(refusal);
+        }
+    }
+    Ok(refusals)
+}
+
+/// Retire `numbers`, which the caller validated in the same transaction.
+async fn mark_superseded_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    numbers: &[i64],
+    now: i64,
+) -> DbResult<()> {
+    for &number in numbers {
+        conn.execute(
+            "UPDATE tenets SET status = 'superseded', updated_at = ?1
+             WHERE project_id = ?2 AND number = ?3 AND status = 'approved'",
+            params![now, project_id, number],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Why `supersedes: m` cannot be honored, or `None` when #m is an approved
@@ -261,6 +325,7 @@ pub async fn propose(
     let Validated {
         statement,
         rationale,
+        supersedes,
     } = validate(&proposal)?;
     let new = NewTenet {
         project_id: proposer.project_id.clone(),
@@ -274,7 +339,7 @@ pub async fn propose(
         answered_by: None,
         answer_source: None,
         answered_at: None,
-        supersedes: proposal.supersedes,
+        supersedes,
         origin: proposal.origin,
         legacy: None,
         proposer: proposer.principal.clone(),
@@ -284,11 +349,10 @@ pub async fn propose(
         .write(|conn| {
             let new = new.clone();
             Box::pin(async move {
-                if let Some(number) = new.supersedes {
-                    let target = row_conn(conn, &new.project_id, number).await?;
-                    if let Some(refusal) = supersede_refusal(target.as_ref(), number) {
-                        return Ok(Err(refusal));
-                    }
+                let refusals =
+                    supersede_refusals_conn(conn, &new.project_id, &new.supersedes).await?;
+                if !refusals.is_empty() {
+                    return Ok(Err(refusals.join("; ")));
                 }
                 let (_, number) = insert_conn(conn, &new).await?;
                 Ok(row_conn(conn, &new.project_id, number)
@@ -366,8 +430,8 @@ pub struct Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answered {
     pub tenet: TenetRow,
-    /// The tenet this approval superseded, when it named one.
-    pub superseded: Option<i64>,
+    /// The tenets this approval superseded, ascending.
+    pub superseded: Vec<i64>,
     /// The proposing thread's session, when the verdict message reached it
     /// with an urgency that wants an idle session roused (a decline).
     /// [`super::answer_and_wake`] rouses it.
@@ -376,8 +440,9 @@ pub struct Answered {
 
 /// Record the operator's verdict on proposal `number`.
 ///
-/// `yes` or `your_call` approves; `no` declines. Approving a tenet that
-/// names `supersedes: m` marks #m superseded in the same transaction. The
+/// `yes` or `your_call` approves; `no` declines. Approving a tenet marks
+/// every tenet it supersedes superseded in the same transaction, or refuses
+/// the approval, naming each one no longer in force. The
 /// verdict is delivered in that transaction too (`super::verdict`): one
 /// message to the proposing thread and, on approval, a comment on every issue
 /// the tenet gates. A caller holding an orchestrator answers through
@@ -424,23 +489,20 @@ pub async fn answer(
                     }
                 }
                 let status = verdict.status();
-                let superseded = match (status, row.supersedes) {
-                    (TenetStatus::Approved, Some(target)) => {
-                        let target_row = row_conn(conn, &project_id, target).await?;
-                        if let Some(refusal) = supersede_refusal(target_row.as_ref(), target) {
-                            return Ok(Err(format!(
-                                "tenet #{number} supersedes #{target}, but approving it now would supersede nothing: {refusal}. Answer no, or ask the thread to withdraw it and propose again"
-                            )));
-                        }
-                        conn.execute(
-                            "UPDATE tenets SET status = 'superseded', updated_at = ?1
-                             WHERE project_id = ?2 AND number = ?3 AND status = 'approved'",
-                            params![now, project_id.as_str(), target],
-                        )
-                        .await?;
-                        Some(target)
+                let superseded = if status == TenetStatus::Approved {
+                    let refusals =
+                        supersede_refusals_conn(conn, &project_id, &row.supersedes).await?;
+                    if !refusals.is_empty() {
+                        return Ok(Err(format!(
+                            "tenet #{number} supersedes {}, but approving it now cannot: {}. Answer no, or ask the thread to withdraw it and propose again",
+                            numbered(&row.supersedes),
+                            refusals.join("; ")
+                        )));
                     }
-                    _ => None,
+                    mark_superseded_conn(conn, &project_id, &row.supersedes, now).await?;
+                    row.supersedes.clone()
+                } else {
+                    Vec::new()
                 };
                 conn.execute(
                     "UPDATE tenets
@@ -464,7 +526,7 @@ pub async fn answer(
                     .await?
                     .ok_or_else(|| DbError::Row(not_found(number)))?;
                 let delivered =
-                    super::verdict::deliver_conn(conn, &tenet, superseded, now).await?;
+                    super::verdict::deliver_conn(conn, &tenet, &superseded, now).await?;
                 Ok(Ok((
                     Answered {
                         tenet,
@@ -487,6 +549,81 @@ pub async fn answer(
             tracing::warn!(%error, "failed to emit comments db-change notification");
         }
     }
+    notify_gate_evidence_changed();
+    Ok(outcome)
+}
+
+/// The operator's record that approved tenet `number` also supersedes
+/// `numbers`, which its proposal did not name.
+///
+/// A replacement can end a rule its proposal missed, such as one that existed
+/// only to work around the mechanism the replacement removed. Each of
+/// `numbers` meets the rules a proposal's `supersedes` meets, all checked
+/// before anything is written, and becomes superseded at once, because the
+/// successor is already in force. Only the operator adds one, exactly as only
+/// the operator approves; each added row records who added it and when.
+pub async fn add_supersedes(
+    db: &LocalDb,
+    emitter: &dyn EventEmitter,
+    now: i64,
+    project_id: &str,
+    number: i64,
+    numbers: &[i64],
+    principal: &PrincipalRef,
+) -> Result<TenetRow, String> {
+    AnswerSource::for_answerer(principal)?;
+    let added_by = encode(principal).map_err(|error| error.to_string())?;
+    let numbers = normalized(numbers);
+    if numbers.is_empty() {
+        return Err("name at least one tenet for this one to supersede".into());
+    }
+    if numbers.contains(&number) {
+        return Err(format!("tenet #{number} cannot supersede itself"));
+    }
+    let project_id = project_id.to_string();
+    let outcome = db
+        .write(|conn| {
+            let project_id = project_id.clone();
+            let added_by = added_by.clone();
+            let numbers = numbers.clone();
+            Box::pin(async move {
+                let Some(row) = row_conn(conn, &project_id, number).await? else {
+                    return Ok(Err(not_found(number)));
+                };
+                if row.status != TenetStatus::Approved {
+                    return Ok(Err(format!(
+                        "tenet #{number} is {}; only an approved tenet in force takes on more tenets to supersede. A proposal names every tenet it replaces in `supersedes`",
+                        row.status.as_str()
+                    )));
+                }
+                let refusals = supersede_refusals_conn(conn, &project_id, &numbers).await?;
+                if !refusals.is_empty() {
+                    return Ok(Err(refusals.join("; ")));
+                }
+                for &superseded in &numbers {
+                    conn.execute(
+                        "INSERT INTO tenet_supersessions
+                           (tenet_id, project_id, superseded_number, added_by_json, added_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            row.id.as_str(),
+                            project_id.as_str(),
+                            superseded,
+                            added_by.as_str(),
+                            now
+                        ],
+                    )
+                    .await?;
+                }
+                mark_superseded_conn(conn, &project_id, &numbers, now).await?;
+                Ok(row_conn(conn, &project_id, number)
+                    .await?
+                    .ok_or_else(|| not_found(number)))
+            })
+        })
+        .await
+        .map_err(|error| format!("Failed to record the supersession: {error}"))??;
+    emit_changed(emitter, &project_id, "update");
     notify_gate_evidence_changed();
     Ok(outcome)
 }
@@ -531,6 +668,12 @@ pub(crate) async fn release_deleted_thread_conn(
             held.join(", ")
         )));
     }
+    conn.execute(
+        "DELETE FROM tenet_supersessions
+         WHERE tenet_id IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)",
+        params![thread_id],
+    )
+    .await?;
     conn.execute(
         "DELETE FROM tenets WHERE proposing_thread_id = ?1",
         params![thread_id],

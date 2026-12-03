@@ -5,6 +5,7 @@
 //! Both Tauri and cairn-server dispatch to handlers in this module.
 
 pub mod answer_timeline;
+pub mod api_client;
 pub mod auth;
 pub mod diff;
 pub mod file_targets;

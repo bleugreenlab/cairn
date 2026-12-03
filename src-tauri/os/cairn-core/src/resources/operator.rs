@@ -36,7 +36,7 @@ pub(crate) async fn reader(
     if request.is_desktop_operator() {
         return Ok(Reader::Operator);
     }
-    if request.run_id.as_deref().is_none_or(str::is_empty) || request.is_unverified_local() {
+    if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
     let agent = crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request)

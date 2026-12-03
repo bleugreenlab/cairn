@@ -362,7 +362,7 @@ async fn send(
 ) -> Result<String, String> {
     if request.is_desktop_operator()
         || request.run_id.as_deref().is_none_or(str::is_empty)
-        || request.is_unverified_local()
+        || request.speaks_for_no_run()
     {
         return Err("Refused: a message to the operator is sent by a live thread or issue node, and this request speaks for no run.".to_string());
     }

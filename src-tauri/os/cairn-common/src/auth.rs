@@ -163,6 +163,53 @@ pub fn callback_token(
     }
 }
 
+/// The variable naming the file that holds an enrolled outside agent's client
+/// key. Only the path travels; the key is read from the file when a call is
+/// made, and never put in an environment or an argument list (tenet 1381).
+pub const CLIENT_KEY_FILE_ENV: &str = "CAIRN_CLIENT_KEY_FILE";
+
+/// The prefix of a key Cairn mints for a served-API client.
+pub const CLIENT_KEY_PREFIX: &str = "cak-";
+
+/// The callback credential an outside client presents: the client key in
+/// `client_key_file` when one is named, else [`callback_token`].
+///
+/// A client key speaks for an enrolled outside agent and never for a run, so a
+/// process inside a run that names a key file is refused rather than served
+/// as the client.
+pub fn client_callback_token(
+    client_key_file: Option<&std::path::Path>,
+    explicit: Option<String>,
+    run_id: Option<&str>,
+    load_local: impl FnOnce() -> Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(path) = client_key_file else {
+        return Ok(callback_token(explicit, run_id, load_local));
+    };
+    if let Some(run_id) = run_id.filter(|run_id| !run_id.is_empty()) {
+        return Err(format!(
+            "this process belongs to run {run_id}, and a client key is never used inside a run: \
+             unset {CLIENT_KEY_FILE_ENV} and --client-key-file"
+        ));
+    }
+    read_client_key(path).map(Some)
+}
+
+/// The client key held in `path`: the file Cairn wrote when it minted the key,
+/// or any file holding just the key.
+pub fn read_client_key(path: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read client key file {}: {error}", path.display()))?;
+    let key = text.trim();
+    if !key.starts_with(CLIENT_KEY_PREFIX) || key.contains(char::is_whitespace) {
+        return Err(format!(
+            "{} does not hold a Cairn client key ({CLIENT_KEY_PREFIX}…)",
+            path.display()
+        ));
+    }
+    Ok(key.to_string())
+}
+
 /// The variable a callback credential travels in where one still sits in a
 /// launch environment: Windows, which has no lineage socket. `cairn-cmd` and
 /// the SDKs read it there.

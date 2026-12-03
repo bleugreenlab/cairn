@@ -606,6 +606,11 @@ const MODELS_CLIENT_REMOTE: KeySpec = KeySpec::new(
     KeyType::Bool,
     "true grants the client use of the workspace's OpenRouter account (a standing grant bound to the client); false, the default, keeps it to Cairn's own inference deployments. On a client, false revokes the grants the client holds, so only the client itself may write it; the operator revokes them at Settings → Grants",
 );
+const MODELS_CLIENT_CORRESPOND: KeySpec = KeySpec::new(
+    "correspond",
+    KeyType::Bool,
+    "true grants the correspondent profile: with its key the client may read rendered cairn:// resources, watch, and append {content} to an issue, node, task or thread /messages over /api/mcp or /mcp, and nothing else (a standing workspace/default:read grant and a workspace/default/messages:write grant, bound to the client). On a client, false revokes those grants, so only the client itself may write it; the operator switches it at Settings → Grants",
+);
 const MODELS_CLIENT_IMPORT: KeySpec = KeySpec::new(
     "import",
     KeyType::Array,
@@ -619,7 +624,7 @@ const MODELS_CLIENT_ORIGIN: KeySpec = KeySpec::new(
 const MODELS_CLIENT_REVOKE: KeySpec = KeySpec::new(
     "revoke",
     KeyType::Bool,
-    "the operator's alone, and refused here for every caller: revoking cuts off the key and every grant bound to it, and a write here cannot prove it comes from the operator, who revokes a client at Settings → Served API in the Cairn desktop app",
+    "the operator's alone, and refused here for every caller: revoking cuts off the key and every grant bound to it, and a write here cannot prove it comes from the operator, who revokes a client at Settings → Grants → API clients in the Cairn desktop app",
 );
 
 pub(crate) const MODELS_CLIENTS_CONTRACT: ResourceContract = ResourceContract {
@@ -634,7 +639,7 @@ pub(crate) const MODELS_CLIENTS_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Append,
             required: &[],
-            optional: &[MODELS_CLIENT_NAME, MODELS_CLIENT_REMOTE, MODELS_CLIENT_IMPORT, MODELS_CLIENT_ORIGIN],
+            optional: &[MODELS_CLIENT_NAME, MODELS_CLIENT_REMOTE, MODELS_CLIENT_CORRESPOND, MODELS_CLIENT_IMPORT, MODELS_CLIENT_ORIGIN],
             label: "mint a client key (name), or import existing keys by hash (import)",
             example: r#"write({changes:[{target:"cairn://models/clients",mode:"append",payload:{name:"dig"}}]})"#,
         },
@@ -645,15 +650,38 @@ pub(crate) const MODELS_CLIENT_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ModelsClient,
     uri_template: "cairn://models/clients/{id}",
     name: "Served API client",
-    description: "One outside client of the served API, by its immutable id: its name, key provenance and hint, whether it is live, its remote grants, and its recent requests. Patch {remote:true} to grant use of the workspace's OpenRouter account (it asks the operator when an agent writes it). Withdrawing remote use revokes grants the client holds, and revoking the client cuts it off, so they are not an agent's to do: the operator revokes a client at Settings → Served API and a client's grants at Settings → Grants in the Cairn desktop app.",
+    description: "One outside client of the served API, by its immutable id: its name, key provenance and hint, whether it is live, its grants, and its recent requests. Patch {remote:true} to grant use of the workspace's OpenRouter account, or {correspond:true} to let it read Cairn and post messages as an enrolled outside agent (each asks the operator when an agent writes it). Its inbox, where replies to it land, is /messages beneath it. Withdrawing remote use revokes grants the client holds, and revoking the client cuts it off, so they are not an agent's to do: the operator revokes a client, and switches its correspondence, at Settings → Grants → API clients in the Cairn desktop app.",
     read_projections: NO_PROJECTIONS,
-    related: &[RelatedSpec { label: "every served-API client", kind: ResourceKind::ModelsClients, actions: false }],
+    related: &[
+        RelatedSpec { label: "every served-API client", kind: ResourceKind::ModelsClients, actions: false },
+        RelatedSpec { label: "its inbox: replies to it and messages it sent", kind: ResourceKind::ModelsClientMessages, actions: true },
+    ],
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
         required: &[],
-        optional: &[MODELS_CLIENT_REMOTE, MODELS_CLIENT_REVOKE],
-        label: "grant remote use (withdrawing it, and revoking the key, are refused to all but the client and the operator)",
-        example: r#"write({changes:[{target:"cairn://models/clients/CLIENT_ID",mode:"patch",payload:{remote:true}}]})"#,
+        optional: &[MODELS_CLIENT_REMOTE, MODELS_CLIENT_CORRESPOND, MODELS_CLIENT_REVOKE],
+        label: "grant remote use or correspondence (withdrawing either, and revoking the key, are refused to all but the client and the operator)",
+        example: r#"write({changes:[{target:"cairn://models/clients/CLIENT_ID",mode:"patch",payload:{correspond:true}}]})"#,
+    }],
+};
+
+pub(crate) const MODELS_CLIENT_MESSAGES_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ModelsClientMessages,
+    uri_template: "cairn://models/clients/{id}/messages",
+    name: "Served API client inbox",
+    description: "An enrolled outside agent's inbox: the direct messages sent to the client and the messages it sent, oldest first. A client has no session to wake, so a reply here wakes nothing; the client reads this or watches it (watch long-polls for a reply after since). Append {content} to reply. Any reader in the workspace may read it, another client included: visibility is a known property of a shared workspace, not a privacy guarantee. A client may not append to an inbox.",
+    read_projections: &[
+        ProjectionSpec { key: "since", values: "CURSOR — the cursor the previous read or watch returned (a message's place in write order, not a time); messages after it" },
+        ProjectionSpec { key: "limit", values: "N oldest messages after since (default 50, max 500)" },
+    ],
+    related: &[RelatedSpec { label: "the client", kind: ResourceKind::ModelsClient, actions: false }],
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: &[MutationSpec {
+        mode: ChangeMode::Append,
+        required: &[super::specs::CONTENT],
+        optional: &[],
+        label: "reply to the client",
+        example: r#"write({changes:[{target:"cairn://models/clients/CLIENT_ID/messages",mode:"append",payload:{content:"..."}}]})"#,
     }],
 };

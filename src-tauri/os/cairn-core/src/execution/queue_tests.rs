@@ -2,7 +2,7 @@
 //! entries by position hold the seats whatever each is doing; an active wait
 //! keeps its seat and is displaced only when the order puts it below the
 //! line; a move above a full line seats the moved entry and displaces exactly
-//! the lowest seated one under the binding cap; a lowered cap displaces from
+//! the lowest seated one; a lowered cap displaces from
 //! the bottom; a displaced entry resumes unaided when a seat frees; a launch
 //! with no seat is held, not started; an operator-message turn is never
 //! displaced; park removes an entry and unpark restores it; the same stored
@@ -10,14 +10,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cairn_workflow::queue::QueueCaps;
-
 use super::*;
 
-const CAPS: QueueCaps = QueueCaps {
-    global: 2,
-    per_thread: 1,
-};
+const CAP: usize = 2;
 
 fn fact(issue: &str, thread: Option<&str>, joinable: bool, since: i64) -> ExecutionFact {
     ExecutionFact {
@@ -51,15 +46,15 @@ fn joined(facts: &HashMap<String, ExecutionFact>) -> Vec<StoredRow> {
 }
 
 fn seated(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>) -> Vec<String> {
-    seated_under(rows, facts, CAPS)
+    seated_under(rows, facts, CAP)
 }
 
 fn seated_under(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
-    caps: QueueCaps,
+    cap: usize,
 ) -> Vec<String> {
-    decide(rows, facts, caps)
+    decide(rows, facts, cap)
         .items
         .into_iter()
         .filter(|item| item.runs)
@@ -88,7 +83,7 @@ fn every_entry_above_the_line_holds_its_seat_whatever_it_waits_on() {
     ]);
     let rows = joined(&facts);
     assert_eq!(seated(&rows, &facts), ["review", "question"]);
-    let state = decide(&rows, &facts, CAPS);
+    let state = decide(&rows, &facts, CAP);
     let held = state.item("cairn-a").unwrap();
     assert_eq!(held.queued_label(), "Queued 1");
     assert_eq!(recorded_state(held), Some("queued"));
@@ -128,32 +123,16 @@ fn an_active_wait_keeps_its_seat_and_is_displaced_only_below_the_line() {
 
 #[test]
 fn a_move_above_the_full_line_seats_it_and_unseats_exactly_the_lowest_seated_one() {
-    // The fleet cap binds: the lowest seated entry overall goes.
-    let facts_global = facts(&[
+    let facts = facts(&[
         ("a1", Some("A"), Active),
         ("b1", Some("B"), Active),
         ("c1", Some("C"), Wanting),
     ]);
-    let mut rows = joined(&facts_global);
-    assert_eq!(seated(&rows, &facts_global), ["a1", "b1"]);
+    let mut rows = joined(&facts);
+    assert_eq!(seated(&rows, &facts), ["a1", "b1"]);
     assert!(plan_move(&mut rows, "c1", 1));
     assert_eq!(order(&rows), ["c1", "a1", "b1"]);
-    assert_eq!(seated(&rows, &facts_global), ["c1", "a1"]);
-    // The thread cap binds: only the moved entry's thread-mate goes, though a
-    // lower entry of another thread sits below it.
-    let caps = QueueCaps {
-        global: 3,
-        per_thread: 1,
-    };
-    let facts_thread = facts(&[
-        ("a-old", Some("A"), Active),
-        ("b1", Some("B"), Active),
-        ("a-new", Some("A"), Wanting),
-    ]);
-    let mut rows = joined(&facts_thread);
-    assert_eq!(seated_under(&rows, &facts_thread, caps), ["a-old", "b1"]);
-    assert!(plan_move(&mut rows, "a-new", 1));
-    assert_eq!(seated_under(&rows, &facts_thread, caps), ["a-new", "b1"]);
+    assert_eq!(seated(&rows, &facts), ["c1", "a1"]);
 }
 
 #[test]
@@ -164,40 +143,28 @@ fn lowering_the_cap_unseats_from_the_bottom() {
         ("c", None, Active),
     ]);
     let rows = joined(&facts);
-    let wide = QueueCaps {
-        global: 3,
-        per_thread: 3,
-    };
-    assert_eq!(seated_under(&rows, &facts, wide), ["a", "b", "c"]);
-    let narrow = QueueCaps {
-        global: 1,
-        per_thread: 3,
-    };
-    assert_eq!(seated_under(&rows, &facts, narrow), ["a"]);
+    assert_eq!(seated_under(&rows, &facts, 3), ["a", "b", "c"]);
+    assert_eq!(seated_under(&rows, &facts, 1), ["a"]);
 }
 
 /// What any surface says comes from [`QueueItem::state`]: every seated entry,
-/// whatever it waits on, carries its seat against the limit with less room
-/// left, and the wanting entries below the line share one line.
+/// whatever it waits on, carries its seat against the fleet cap, and the
+/// wanting entries below the line share one line.
 #[test]
 fn the_state_shown_numbers_every_seat_and_one_line() {
-    let caps = QueueCaps {
-        global: 25,
-        per_thread: 4,
-    };
     let filed_facts = facts(&[
         ("review-0", Some("T"), Dormant),
         ("review-1", Some("T"), Dormant),
         ("filed", Some("T"), Wanting),
     ]);
-    let started = decide(&joined(&filed_facts), &filed_facts, caps);
+    let started = decide(&joined(&filed_facts), &filed_facts, 25);
     let filed = started.item("filed").unwrap();
     assert_eq!(filed.rank, Some(3));
     assert_eq!(filed.in_line(), None);
-    assert_eq!(filed.state(None), "running 3/4");
+    assert_eq!(filed.state(None), "running 3/25");
     assert_eq!(
         started.item("review-0").unwrap().state(Some("review")),
-        "waiting on review 1/4"
+        "waiting on review 1/25"
     );
 
     let full = facts(&[
@@ -208,7 +175,7 @@ fn the_state_shown_numbers_every_seat_and_one_line() {
         ("h2", Some("A"), Wanting),
         ("h3", Some("D"), Wanting),
     ]);
-    let held = decide(&joined(&full), &full, CAPS);
+    let held = decide(&joined(&full), &full, CAP);
     let state = |id: &str, waiting| held.item(id).unwrap().state(waiting);
     assert_eq!(state("r1", Some("review")), "waiting on review 1/2");
     assert_eq!(state("a1", Some("check")), "waiting on check 2/2");
@@ -233,7 +200,7 @@ fn park_removes_an_entry_and_unpark_returns_it_to_the_end() {
     assert!(plan_park(&mut rows, "a1", true));
     assert_eq!(order(&rows), ["b1", "c1"]);
     assert_eq!(seated(&rows, &facts), ["b1", "c1"], "its seat goes to c1");
-    let state = decide(&rows, &facts, CAPS);
+    let state = decide(&rows, &facts, CAP);
     let a1 = state.item("a1").unwrap();
     assert!(a1.parked && a1.rank.is_none() && a1.place.is_none() && !a1.runs);
     // A parked execution is never added back by membership.
@@ -1557,8 +1524,8 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
             "run-released"
         ]
     );
-    let state = decide(&ours.rows, &facts, CAPS);
-    assert_eq!(state, decide(&theirs.rows, &old_facts, CAPS));
+    let state = decide(&ours.rows, &facts, CAP);
+    assert_eq!(state, decide(&theirs.rows, &old_facts, CAP));
     for item in &state.items {
         assert_eq!(
             located

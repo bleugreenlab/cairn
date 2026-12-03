@@ -21,5 +21,12 @@ pub async fn handle_read_issue_resource(
         Err(error) => return error,
     };
 
+    // The batch read's rule for a request that speaks for no run holds here
+    // too: this entry point resolves an MCP server or a web search directly.
+    if request.speaks_for_no_run()
+        && !crate::mcp::handlers::read::batch::is_run_less_readable(&payload.uri)
+    {
+        return crate::mcp::handlers::read::batch::RUN_LESS_HOST_READ_REFUSAL.to_string();
+    }
     crate::resources::read_cairn_resource(orch, request, &payload.uri).await
 }

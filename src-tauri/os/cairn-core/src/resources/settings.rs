@@ -104,10 +104,6 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> String {
         settings.max_concurrent_executions
     ));
     out.push_str(&format!(
-        "- maxOpenChildrenPerThread: {}\n",
-        settings.max_open_children_per_thread
-    ));
-    out.push_str(&format!(
         "- threadCompactThreshold: {}\n",
         settings.thread_compact_threshold
     ));

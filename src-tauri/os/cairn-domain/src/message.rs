@@ -170,4 +170,20 @@ pub struct Message {
     /// `cairn://p/{project}/messages/{number}`. The `id` stays internal.
     #[serde(default)]
     pub number: u64,
+    /// The enrolled outside agent that sent it, when one did. Decided from
+    /// the appearance stored with the message, never from `sender_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_client: Option<ClientSender>,
+}
+
+/// An enrolled outside agent (a served-API client) as the sender of a
+/// message: its immutable id, its address, and the name it had when it sent,
+/// which is display text and never identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSender {
+    pub id: String,
+    /// `cairn://models/clients/<id>`, which is also where it reads replies.
+    pub uri: String,
+    pub label: String,
 }

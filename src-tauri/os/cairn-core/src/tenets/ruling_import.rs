@@ -428,7 +428,7 @@ fn new_tenet(
         answered_by: None,
         answer_source: Some(AnswerSource::Migrated),
         answered_at: Some(candidate.updated_at),
-        supersedes: None,
+        supersedes: Vec::new(),
         origin: TenetOrigin::MigratedRuling,
         legacy: Some(json!({
             "provenance": candidate.provenance,

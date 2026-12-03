@@ -163,6 +163,11 @@ pub enum AuthorityPlace {
         project_id: String,
         bookmark: String,
     },
+    /// The workspace's message collections: an issue's, a node's, a task's
+    /// or a thread's `/messages`. `Write` is appending a message to one. Only
+    /// an enrolled outside agent's grant names it: Cairn's own runs post
+    /// messages under the authority of the run they are.
+    Messages { workspace_id: String },
 }
 
 /// What operation is performed at a place.
@@ -284,6 +289,9 @@ impl AuthorityScope {
                 shorthand_segment(project_id),
                 shorthand_segment(bookmark)
             ),
+            AuthorityPlace::Messages { workspace_id } => {
+                format!("workspace/{}/messages", shorthand_segment(workspace_id))
+            }
         };
         format!("{place}:{}", self.action.as_str())
     }
@@ -302,6 +310,7 @@ impl AuthorityScope {
             AuthorityPlace::Resource { .. } => "resource",
             AuthorityPlace::ExecutionQueue { .. } => "execution_queue",
             AuthorityPlace::BranchCatchUp { .. } => "branch_catch_up",
+            AuthorityPlace::Messages { .. } => "messages",
         }
     }
 }
@@ -1403,6 +1412,9 @@ pub enum AuthorityReason {
     /// An outside client of Cairn's served API spending a remote provider's
     /// account. Only a standing grant bound to that client allows it.
     ServedApiRemoteUse,
+    /// An enrolled outside agent reading rendered resources or posting a
+    /// message. Only a standing grant bound to that client allows it.
+    ApiClientCorrespondence,
     /// A thread changing its executions' positions or park state in the shared
     /// queue, affecting when other threads' work is admitted.
     QueueReorderAcrossThreads,
@@ -1442,6 +1454,7 @@ impl AuthorityReason {
             AuthorityReason::WorkspaceToolCapability => "workspace_tool_capability",
             AuthorityReason::ExternalAccountWrite => "external_account_write",
             AuthorityReason::ServedApiRemoteUse => "served_api_remote_use",
+            AuthorityReason::ApiClientCorrespondence => "api_client_correspondence",
             AuthorityReason::QueueReorderAcrossThreads => "queue_reorder_across_threads",
             AuthorityReason::StoredContentRemoval => "stored_content_removal",
             AuthorityReason::BranchCatchUpMode => "branch_catch_up_mode",
@@ -2385,6 +2398,18 @@ mod thread_constraint_tests {
                 thread_id: thread.to_string(),
             },
         ])
+    }
+
+    #[test]
+    fn the_messages_place_has_its_own_shorthand_and_kind() {
+        let scope = AuthorityScope::new(
+            AuthorityPlace::Messages {
+                workspace_id: "default".to_string(),
+            },
+            AuthorityAction::Write,
+        );
+        assert_eq!(scope.shorthand(), "workspace/default/messages:write");
+        assert_eq!(scope.place_kind(), "messages");
     }
 
     #[test]

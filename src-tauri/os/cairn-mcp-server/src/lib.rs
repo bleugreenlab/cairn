@@ -27,4 +27,4 @@ mod transport_tests;
 pub use lifecycle::classic_stdio_transport;
 pub use output::CallbackOutcome;
 pub use server::{CairnMcpServer, Caller};
-pub use sink::{CallbackSink, RunPrincipal};
+pub use sink::{CallbackSink, RequestCaller};

@@ -81,6 +81,24 @@ pub enum DispatchOrigin {
     /// fence, and refuses once the job has ended. Set only by the resident
     /// relay after the process presented the capability it was started with.
     RelayedJobProcess(RelayedJobProcess),
+    /// An enrolled outside agent: a served-API client whose key the endpoint
+    /// verified on this very request. It speaks for no run, and reaches only
+    /// what the client profile and its own standing grants admit. Boxed for
+    /// the same reason as [`Self::RowWrite`].
+    ApiClient(Box<ApiClientOrigin>),
+}
+
+/// The served-API client a request was authenticated as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiClientOrigin {
+    /// The client record's immutable id (`cli_…`), which its principal names.
+    pub client_id: String,
+    /// The client's name when this request arrived: display text for refusals
+    /// and message headers, never identity.
+    pub label: String,
+    /// How it appeared: its External principal through Cairn's MCP surface,
+    /// verified by its client key.
+    pub appearance: crate::identity::AppearanceSnapshot,
 }
 
 /// The resident process a relay verified a call came from.
@@ -185,7 +203,8 @@ impl CallbackRequest {
                 DispatchOrigin::UnverifiedLocal
                 | DispatchOrigin::RelayedRunLessProcess(_)
                 | DispatchOrigin::RelayedJobProcess(_)
-                | DispatchOrigin::DesktopOperator,
+                | DispatchOrigin::DesktopOperator
+                | DispatchOrigin::ApiClient(_),
             )
             | None => None,
         }
@@ -218,6 +237,22 @@ impl CallbackRequest {
             self.origin,
             Some(DispatchOrigin::UnverifiedLocal | DispatchOrigin::RelayedRunLessProcess(_))
         )
+    }
+
+    /// The enrolled outside agent this request was authenticated as.
+    pub fn api_client(&self) -> Option<&ApiClientOrigin> {
+        match &self.origin {
+            Some(DispatchOrigin::ApiClient(origin)) => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// Whether a credential put this request in the hands of a caller that
+    /// speaks for no run: an unverified local process or an enrolled outside
+    /// agent. Such a request reads `cairn://` resources only and is never
+    /// mistaken for the operator.
+    pub fn speaks_for_no_run(&self) -> bool {
+        self.is_unverified_local() || self.api_client().is_some()
     }
 
     /// Whether this call's result is composed into a model's context (see

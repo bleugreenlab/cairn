@@ -198,8 +198,19 @@ pub async fn served_api_use(
     actor: &AuthorityActor,
     scope: &AuthorityScope,
 ) -> Result<AuthorityDecision, String> {
+    client_grant(actor, scope, AuthorityReason::ServedApiRemoteUse).await
+}
+
+/// Whether a live standing grant bound to `actor`'s principal covers `scope`,
+/// answered under `reason`. The one question every served-API client check
+/// asks: a client holds exactly what the operator granted it, and policy is
+/// not consulted, since no client act is ordinary work.
+pub async fn client_grant(
+    actor: &AuthorityActor,
+    scope: &AuthorityScope,
+    reason: AuthorityReason,
+) -> Result<AuthorityDecision, String> {
     let request = AuthorityRequest::new(scope.clone(), AuthorityMutation::Update, String::new());
-    let reason = AuthorityReason::ServedApiRemoteUse;
     let at = now();
     let candidates =
         store::candidate_grants(&actor.db, &actor.audience.workspace_id, &scope.shorthand())

@@ -108,10 +108,48 @@ fn select_callback_url(explicit: Option<String>) -> String {
     explicit.unwrap_or_else(default_callback_url)
 }
 
+/// The client key file `--client-key-file` named, set once at startup.
+static CLIENT_KEY_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Record the `--client-key-file` this invocation was given.
+pub(crate) fn set_client_key_file(path: std::path::PathBuf) {
+    let _ = CLIENT_KEY_FILE.set(path);
+}
+
+/// The client key file to present, if any: `--client-key-file`, else
+/// `CAIRN_CLIENT_KEY_FILE`. A path only; the key stays in the file.
+pub(crate) fn client_key_file() -> Option<std::path::PathBuf> {
+    CLIENT_KEY_FILE.get().cloned().or_else(|| {
+        env::var_os(cairn_common::auth::CLIENT_KEY_FILE_ENV)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+}
+
+/// The credential this process presents at the callback: a client key when
+/// one is named (outside a run only), else the run's bearer or this home's
+/// machine credential. A refusal is printed and the process exits, since no
+/// call can be made as what it asked to be.
+pub(crate) fn callback_credential(run_id: Option<&str>) -> Option<String> {
+    match cairn_common::auth::client_callback_token(
+        client_key_file().as_deref(),
+        env::var("CAIRN_MCP_SECRET").ok(),
+        run_id,
+        cairn_common::auth::load_local_mcp_token,
+    ) {
+        Ok(token) => token,
+        Err(refusal) => {
+            eprintln!("cairn: {refusal}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Build a thin server client from the environment for CLI forwarding.
 ///
 /// A process named a lineage callback socket calls it, with no credential: it
-/// never reads `CAIRN_MCP_SECRET` or the machine credential on disk.
+/// never reads `CAIRN_MCP_SECRET` or the machine credential on disk. Such a
+/// process is inside a run, so a client key it names is refused.
 pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
@@ -119,14 +157,25 @@ pub(crate) fn build_cli_client(callback_url: String) -> CairnMcpServer {
     let run_id = env::var("CAIRN_RUN_ID").ok();
     #[cfg(unix)]
     if let Some(socket) = crate::http_sink::callback_socket() {
+        refuse_client_key_in_a_run();
         return crate::http_sink::fixed_server_on_socket(socket, cwd, run_id);
     }
-    let mcp_secret = cairn_common::auth::callback_token(
-        env::var("CAIRN_MCP_SECRET").ok(),
-        run_id.as_deref(),
-        cairn_common::auth::load_local_mcp_token,
-    );
+    let mcp_secret = callback_credential(run_id.as_deref());
     fixed_server(callback_url, cwd, run_id, mcp_secret)
+}
+
+/// A process on a lineage callback socket is inside a run, where a client key
+/// is never used.
+#[cfg(unix)]
+pub(crate) fn refuse_client_key_in_a_run() {
+    if client_key_file().is_some() {
+        eprintln!(
+            "cairn: this process is inside a Cairn run, and a client key is never used inside a run: \
+             unset {} and --client-key-file",
+            cairn_common::auth::CLIENT_KEY_FILE_ENV
+        );
+        std::process::exit(2);
+    }
 }
 
 /// Extract printable text and the error flag from a tool result

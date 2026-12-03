@@ -86,11 +86,20 @@ fn proposal(
                 .to_string(),
         ),
     };
+    const SUPERSEDES_SHAPE: &str =
+        "payload.supersedes must be a tenet number or a list of tenet numbers";
+    let number = |value: &serde_json::Value| {
+        value
+            .as_i64()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| build_failure(index, item, SUPERSEDES_SHAPE))
+    };
     let supersedes = match payload.get("supersedes") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(value.as_i64().filter(|number| *number > 0).ok_or_else(|| {
-            build_failure(index, item, "payload.supersedes must be a tenet number")
-        })?),
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(values)) => {
+            values.iter().map(number).collect::<Result<Vec<_>, _>>()?
+        }
+        Some(value) => vec![number(value)?],
     };
     Ok(Proposal {
         statement: statement.to_string(),

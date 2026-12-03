@@ -24,7 +24,7 @@ use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, ServiceExt};
 use crate::heartbeat::HEARTBEAT_INTERVAL;
 use crate::output::CallbackOutcome;
 use crate::server::{CairnMcpServer, Caller};
-use crate::sink::RunPrincipal;
+use crate::sink::RequestCaller;
 use crate::test_support::RecordingSink;
 
 const RUN: &str = "run-parity";
@@ -44,13 +44,13 @@ type Client = RunningService<RoleClient, VersionedClient>;
 
 /// Serve a per-request server at `/mcp`, attaching `principal` to every request
 /// the way the orchestrator's bearer middleware does.
-async fn serve_http(sink: Arc<RecordingSink>, principal: Option<RunPrincipal>) -> String {
+async fn serve_http(sink: Arc<RecordingSink>, principal: Option<RequestCaller>) -> String {
     serve_http_beating(sink, principal, HEARTBEAT_INTERVAL).await
 }
 
 async fn serve_http_beating(
     sink: Arc<RecordingSink>,
-    principal: Option<RunPrincipal>,
+    principal: Option<RequestCaller>,
     every: Duration,
 ) -> String {
     let service =
@@ -148,7 +148,7 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
     let stdio = stdio_client(stdio_sink.clone()).await;
     let url = serve_http(
         http_sink.clone(),
-        Some(RunPrincipal {
+        Some(RequestCaller::Run {
             run_id: RUN.to_string(),
         }),
     )
@@ -228,7 +228,7 @@ async fn http_initializes_at_the_protocol_versions_the_clis_use() {
     let sink = RecordingSink::answering(host_answer());
     let url = serve_http(
         sink.clone(),
-        Some(RunPrincipal {
+        Some(RequestCaller::Run {
             run_id: RUN.to_string(),
         }),
     )
@@ -288,7 +288,7 @@ async fn a_request_without_an_authenticated_run_is_refused() {
         .await
         .expect_err("a call with no principal must fail closed");
     let text = error.to_string();
-    assert!(text.contains("no authenticated Cairn run"), "{text}");
+    assert!(text.contains("no authenticated Cairn caller"), "{text}");
     assert!(sink.requests().is_empty(), "nothing reached the host");
     client.cancel().await.unwrap();
 }
@@ -298,7 +298,7 @@ async fn a_client_chosen_thread_id_never_reaches_the_host_over_http() {
     let sink = RecordingSink::answering(host_answer());
     let url = serve_http(
         sink.clone(),
-        Some(RunPrincipal {
+        Some(RequestCaller::Run {
             run_id: RUN.to_string(),
         }),
     )
@@ -617,7 +617,7 @@ async fn a_held_http_call_reports_progress_on_its_own_stream() {
     let sink = RecordingSink::answering_after(host_answer(), every * 10);
     let url = serve_http_beating(
         sink,
-        Some(RunPrincipal {
+        Some(RequestCaller::Run {
             run_id: RUN.to_string(),
         }),
         every,

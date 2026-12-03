@@ -269,10 +269,26 @@ fn render_entity(view: &TenetView) -> String {
         ));
     }
     let tenets = build_project_tenets_uri(&view.project_key);
-    if let Some(previous) = row.supersedes {
+    if !row.supersedes.is_empty() {
+        let previous: Vec<String> = row
+            .supersedes
+            .iter()
+            .map(|number| format!("[#{number}]({tenets}/{number})"))
+            .collect();
         out.push_str(&format!(
             "- {}\n",
-            supersedes_line(row.status, &format!("[#{previous}]({tenets}/{previous})"))
+            supersedes_line(row.status, &previous.join(", "))
+        ));
+    }
+    for added in &view.supersedes_added {
+        out.push_str(&format!(
+            "- #{} was added after approval by {}, {}\n",
+            added.number,
+            added
+                .added_by
+                .as_deref()
+                .unwrap_or("an unattributed operator"),
+            crate::clock::age(added.added_at)
         ));
     }
     if let Some(successor) = view.superseded_by {

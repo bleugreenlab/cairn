@@ -165,6 +165,20 @@ pub(super) async fn dispatch(
             )
             .await?
         }
+        (CairnResource::ModelsClientMessages { id }, ChangeMode::Append) => {
+            let payload = append_payload(index, item)?;
+            let content = payload_non_empty_str(payload, "content", &[])
+                .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
+            // The contract admits {content} alone, so cc, urgency and escalate
+            // are refused before here: a reply reaches only the client.
+            if dry_run {
+                format!("Would reply {} chars to client {id}", content.len())
+            } else {
+                messages::append_client_inbox_message(orch, request, id, content)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(summary))
@@ -239,6 +253,13 @@ async fn append_node_or_task_message(
     let payload = append_payload(index, item)?;
     let content = payload_non_empty_str(payload, "content", &[])
         .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
+    // The keys read below are the ones that execute, after every correction
+    // the write made on the way in, so a client's limits are held here.
+    if let Some(origin) = request.api_client() {
+        if let Some(refusal) = crate::mcp::api_client::message_key_refusal(origin, payload) {
+            return Err(build_failure(index, item, refusal));
+        }
+    }
     let options = direct_options(payload).map_err(|error| build_failure(index, item, error))?;
     let address = messages::DirectAddress::new(
         target.project,

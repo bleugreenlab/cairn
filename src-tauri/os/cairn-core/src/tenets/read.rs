@@ -1,7 +1,7 @@
 //! The read projection: a stored tenet plus what it means.
 //!
 //! Derived fields are computed here rather than stored: the successor from the
-//! other rows' `supersedes`, the gated executions from `execution_gates`, and
+//! project's `tenet_supersessions` rows, the gated executions from `execution_gates`, and
 //! the labels a surface prints beside a verdict.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.slug, t.statement,
     t.status, t.verdict, t.comment, t.answered_by_json, t.answer_source, t.answered_at,
-    t.supersedes, t.origin, t.legacy_json, t.contradiction_alerted_at,
+    t.origin, t.legacy_json, t.contradiction_alerted_at,
     t.proposer_principal_json, t.created_at, t.updated_at, t.rationale";
 
 /// A `SELECT` of every stored column from `tenets t` under `filter`.
@@ -38,10 +38,11 @@ fn json_column<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-/// Decode one row selected with [`select_sql`].
+/// Decode one row selected with [`select_sql`]. `supersedes` lives in its own
+/// table, so it is left empty here: [`row_conn`] and the views fill it.
 pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
     let status = row.text(6)?;
-    let origin = row.text(13)?;
+    let origin = row.text(12)?;
     let answer_source = row.opt_text(10)?;
     Ok(TenetRow {
         id: row.text(0)?,
@@ -50,7 +51,7 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
         proposing_thread_id: row.text(3)?,
         slug: row.opt_text(4)?,
         statement: row.text(5)?,
-        rationale: row.opt_text(19)?,
+        rationale: row.opt_text(18)?,
         status: TenetStatus::parse(&status)
             .ok_or_else(|| DbError::Row(format!("tenets.status: unknown {status}")))?,
         verdict: match row.opt_text(7)? {
@@ -71,15 +72,15 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
             None => None,
         },
         answered_at: row.opt_i64(11)?,
-        supersedes: row.opt_i64(12)?,
+        supersedes: Vec::new(),
         origin: TenetOrigin::parse(&origin)
             .ok_or_else(|| DbError::Row(format!("tenets.origin: unknown {origin}")))?,
-        legacy: json_column(row.opt_text(14)?, "legacy_json")?,
-        contradiction_alerted_at: row.opt_i64(15)?,
-        proposer: json_column(Some(row.text(16)?), "proposer_principal_json")?
+        legacy: json_column(row.opt_text(13)?, "legacy_json")?,
+        contradiction_alerted_at: row.opt_i64(14)?,
+        proposer: json_column(Some(row.text(15)?), "proposer_principal_json")?
             .ok_or_else(|| DbError::Row("tenets.proposer_principal_json: missing".into()))?,
-        created_at: row.i64(17)?,
-        updated_at: row.i64(18)?,
+        created_at: row.i64(16)?,
+        updated_at: row.i64(17)?,
     })
 }
 
@@ -95,7 +96,21 @@ pub(crate) async fn row_conn(
             cairn_db::turso::params![project_id, number],
         )
         .await?;
-    rows.next().await?.map(|row| decode(&row)).transpose()
+    let Some(mut tenet) = rows.next().await?.map(|row| decode(&row)).transpose()? else {
+        return Ok(None);
+    };
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT superseded_number FROM tenet_supersessions
+             WHERE tenet_id = ?1 ORDER BY superseded_number",
+            cairn_db::turso::params![tenet.id.as_str()],
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        tenet.supersedes.push(row.i64(0)?);
+    }
+    Ok(Some(tenet))
 }
 
 /// What a tenet address finds in one database.
@@ -196,6 +211,17 @@ impl TenetEvidence {
     }
 }
 
+/// A tenet the operator recorded as superseded by an already-approved one,
+/// after its verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddedSupersession {
+    pub number: i64,
+    /// Who added it, printed the way an answerer is.
+    pub added_by: Option<String>,
+    pub added_at: i64,
+}
+
 /// A tenet as every surface reads it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,6 +237,9 @@ pub struct TenetView {
     pub proposing_thread_name: Option<String>,
     /// The approved tenet that replaced this one.
     pub superseded_by: Option<i64>,
+    /// The entries of `supersedes` the operator added after this tenet was
+    /// approved, rather than ones its proposal named.
+    pub supersedes_added: Vec<AddedSupersession>,
     /// Who answered, as it is always printed beside the verdict.
     pub answerer_label: Option<String>,
     /// What this project's tenet gates release on.
@@ -342,40 +371,72 @@ async fn project_views(
     // Who replaced whom, and how often each thread was trusted, read across
     // the whole project rather than only the rows being projected.
     struct Link {
-        number: i64,
-        supersedes: Option<i64>,
-        status: String,
-        verdict: Option<String>,
-        thread: String,
+        successor: i64,
+        successor_status: String,
+        superseded: i64,
+        added_by: Option<PrincipalRef>,
+        added_at: Option<i64>,
     }
     let links = db
         .query_all(
-            "SELECT number, supersedes, status, verdict, proposing_thread_id
-             FROM tenets WHERE project_id = ?1",
+            "SELECT t.number, t.status, s.superseded_number, s.added_by_json, s.added_at
+             FROM tenet_supersessions s JOIN tenets t ON t.id = s.tenet_id
+             WHERE s.project_id = ?1
+             ORDER BY s.superseded_number",
             (pid.clone(),),
             |row| {
                 Ok(Link {
-                    number: row.i64(0)?,
-                    supersedes: row.opt_i64(1)?,
-                    status: row.text(2)?,
-                    verdict: row.opt_text(3)?,
-                    thread: row.text(4)?,
+                    successor: row.i64(0)?,
+                    successor_status: row.text(1)?,
+                    superseded: row.i64(2)?,
+                    added_by: json_column(row.opt_text(3)?, "tenet_supersessions.added_by_json")?,
+                    added_at: row.opt_i64(4)?,
                 })
             },
         )
         .await
-        .map_err(|error| format!("Failed to read tenets: {error}"))?;
+        .map_err(|error| format!("Failed to read tenet supersessions: {error}"))?;
+    let mut supersedes: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut added: HashMap<i64, Vec<AddedSupersession>> = HashMap::new();
     let mut superseded_by: HashMap<i64, i64> = HashMap::new();
+    for link in links {
+        supersedes
+            .entry(link.successor)
+            .or_default()
+            .push(link.superseded);
+        if matches!(link.successor_status.as_str(), "approved" | "superseded") {
+            superseded_by
+                .entry(link.superseded)
+                .or_insert(link.successor);
+        }
+        if let Some(added_at) = link.added_at {
+            let added_by = link.added_by.as_ref().and_then(|principal| {
+                AnswerSource::for_answerer(principal)
+                    .ok()
+                    .and_then(|source| answerer_label(Some(source), Some(principal)))
+            });
+            added
+                .entry(link.successor)
+                .or_default()
+                .push(AddedSupersession {
+                    number: link.superseded,
+                    added_by,
+                    added_at,
+                });
+        }
+    }
     let mut your_calls: HashMap<String, i64> = HashMap::new();
-    for link in &links {
-        if let Some(target) = link.supersedes {
-            if matches!(link.status.as_str(), "approved" | "superseded") {
-                superseded_by.entry(target).or_insert(link.number);
-            }
-        }
-        if link.verdict.as_deref() == Some("your_call") {
-            *your_calls.entry(link.thread.clone()).or_default() += 1;
-        }
+    for thread in db
+        .query_all(
+            "SELECT proposing_thread_id FROM tenets
+             WHERE project_id = ?1 AND verdict = 'your_call'",
+            (pid.clone(),),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| format!("Failed to read tenets: {error}"))?
+    {
+        *your_calls.entry(thread).or_default() += 1;
     }
     let gates = gates_by_tenet(db, project_id).await?;
     let mut evidence =
@@ -388,7 +449,8 @@ async fn project_views(
 
     Ok(rows
         .into_iter()
-        .map(|row| {
+        .map(|mut row| {
+            row.supersedes = supersedes.remove(&row.number).unwrap_or_default();
             let uri = tenet_uri(&facts.key, row.number);
             let name = threads.get(&row.proposing_thread_id).cloned();
             TenetView {
@@ -400,6 +462,7 @@ async fn project_views(
                 },
                 proposing_thread_name: name,
                 superseded_by: superseded_by.get(&row.number).copied(),
+                supersedes_added: added.remove(&row.number).unwrap_or_default(),
                 answerer_label: answerer_label(row.answer_source, row.answered_by.as_ref()),
                 policy_label: policy_label.clone(),
                 gates: gates.get(&uri).cloned().unwrap_or_default(),

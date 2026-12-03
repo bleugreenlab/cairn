@@ -1859,6 +1859,7 @@ impl CairnResource {
             Self::ModelsSession { id } => format!("cairn://models/sessions/{id}"),
             Self::ModelsClients => "cairn://models/clients".to_string(),
             Self::ModelsClient { id } => format!("cairn://models/clients/{id}"),
+            Self::ModelsClientMessages { id } => format!("cairn://models/clients/{id}/messages"),
             Self::Inference => "cairn://inference".to_string(),
             Self::InferenceProfiles => "cairn://inference/profiles".to_string(),
             Self::InferenceDeployments => "cairn://inference/deployments".to_string(),

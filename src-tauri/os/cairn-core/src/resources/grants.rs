@@ -206,6 +206,10 @@ fn scope_label(scope: &AuthorityScope) -> String {
             "Start held work past the queue's caps".to_string()
         }
         (AuthorityPlace::ExecutionQueue { .. }, _) => format!("{verb} the execution queue"),
+        (AuthorityPlace::Messages { .. }, AuthorityAction::Write) => {
+            "Post messages to /messages collections".to_string()
+        }
+        (AuthorityPlace::Messages { .. }, _) => format!("{verb} messages"),
         (
             AuthorityPlace::BranchCatchUp {
                 project_id,
