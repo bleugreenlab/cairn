@@ -378,9 +378,10 @@ pub(crate) struct ResolvedSide {
     pub(crate) theirs: String,
     /// What earned this side. `None` is content evidence: the path changed
     /// while a session was open, or its content holds both sides. `Some` is the
-    /// requester's `drop_incoming_reason` for a path the tip DELETES, which no
-    /// content can ever show holding the incoming side, so the statement is the
-    /// only evidence there is. A later content change to the path replaces it.
+    /// requester's `drop_incoming_reason` for a path content cannot speak for:
+    /// one the tip DELETES, or one both sides ADDED after the fork whose tip
+    /// version edits the incoming file in place. The statement is the only
+    /// evidence there is. A later content change to the path replaces it.
     pub(crate) attested: Option<String>,
 }
 
@@ -545,19 +546,20 @@ impl ConflictSession {
     }
 
     /// `basis` with the requester's statement entered as the resolution of
-    /// every replay path in `deleted` not already attested against this
+    /// every replay path in `attestable` not already attested against this
     /// session's own sides, and which paths that newly covered.
     ///
-    /// `deleted` is the paths present at this session's `theirs` and absent at
-    /// the assessed tip — see [`Self::deleted_at`]. A path both sides deleted
-    /// is not among them, so it is never attested. A path attested against an
-    /// older side is re-attested; one already attested against these sides
-    /// keeps the statement it was attested with. Pure, so the per-path rule is
-    /// provable without a store.
-    pub(crate) fn attest_deletions(
+    /// `attestable` is what content cannot resolve: the paths the tip deletes
+    /// ([`Self::deleted_at`]; a path both sides deleted is not among them), and
+    /// the paths both sides added after the fork that no other evidence placed
+    /// ([`Self::added_on_both_sides_at`]). A path attested against an older
+    /// side is re-attested; one already attested against these sides keeps the
+    /// statement it was attested with. Pure, so the per-path rule is provable
+    /// without a store.
+    pub(crate) fn attest(
         &self,
         mut basis: ResolutionBasis,
-        deleted: &BTreeSet<String>,
+        attestable: &BTreeSet<String>,
         reason: &str,
         scope: ReplayScope,
     ) -> (ResolutionBasis, Vec<String>) {
@@ -573,7 +575,7 @@ impl ConflictSession {
             let covered = basis
                 .get(&path)
                 .is_some_and(|side| side.attested.is_some() && side.is_against(base, theirs));
-            if !deleted.contains(&path) || covered {
+            if !attestable.contains(&path) || covered {
                 continue;
             }
             basis.insert(
@@ -605,6 +607,35 @@ impl ConflictSession {
         let at_theirs = crate::jj::paths_present_at(jj, store, theirs, paths)?;
         let at_tip = crate::jj::paths_present_at(jj, store, tip, paths)?;
         Ok(at_theirs.difference(&at_tip).cloned().collect())
+    }
+
+    /// Which of `paths` the tip and this session's `theirs` both have while
+    /// its merge base does not: added on both sides after the fork.
+    ///
+    /// Merged against an absent base, such a file is one whole-file conflict,
+    /// so content resolves it only when the tip keeps every line of the
+    /// incoming file in order. A tip made from the incoming file with a line
+    /// edited in place never does, and nothing in the content tells it apart
+    /// from a file of the branch's own; the requester's statement is what
+    /// resolves it then. A failed probe is an error, as in [`Self::deleted_at`].
+    pub(crate) fn added_on_both_sides_at(
+        &self,
+        jj: &JjEnv,
+        store: &Path,
+        tip: &str,
+        paths: &[String],
+    ) -> Result<BTreeSet<String>, String> {
+        let (Some(base), Some(theirs)) = (self.base.as_deref(), self.theirs.as_deref()) else {
+            return Ok(BTreeSet::new());
+        };
+        let at_base = crate::jj::paths_present_at(jj, store, base, paths)?;
+        let at_theirs = crate::jj::paths_present_at(jj, store, theirs, paths)?;
+        let at_tip = crate::jj::paths_present_at(jj, store, tip, paths)?;
+        Ok(at_theirs
+            .intersection(&at_tip)
+            .filter(|path| !at_base.contains(*path))
+            .cloned()
+            .collect())
     }
 
     /// What each path of `tip` was resolved against.
@@ -778,6 +809,11 @@ pub(crate) struct TipAssessment {
     /// How many of this session's conflicting paths are deletions no basis
     /// entry covers at all — neither resolved nor unresolved.
     pub(crate) uncovered_deletions: usize,
+    /// Every replay path both sides added after the fork, and whether a
+    /// statement covers it against this session's sides. Unlike a deletion,
+    /// an unattested one is still judged by its verdict, and is in
+    /// [`Self::unresolved`] when nothing placed it.
+    pub(crate) additions: BTreeMap<String, AdditionStanding>,
     /// Every attested entry of the basis this assessment used, so a request
     /// can persist exactly those and the page can name them.
     pub(crate) attested: BTreeMap<String, ResolvedSide>,
@@ -793,6 +829,31 @@ pub(crate) enum DeletionStanding {
     /// Nothing covers what the base did to the file since the deletion was
     /// last measured.
     Outpaced(OutpacedDeletion),
+}
+
+/// Whether a file both sides added after the fork is resolved by a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdditionStanding {
+    /// A statement covers it against this session's own sides: the tip's file
+    /// was made from the incoming one, so restoring it whole drops nothing
+    /// the requester has not accounted for.
+    Attested,
+    /// Only content or an earlier resolution can place it.
+    Unattested,
+}
+
+/// What resolves a file both sides added after `theirs`'s fork, worded once
+/// for the rebase page, the replay guard and the carry's refusal.
+pub(crate) fn both_added_remedy(theirs: &str) -> String {
+    format!(
+        "your branch and `{theirs}` both added this file after your branch forked, so there is \
+         no earlier version to merge from: a merged view can only set the two whole files \
+         against each other, and your file counts as resolved by content only if it keeps \
+         every line of `{theirs}`'s in order. If yours was made from `{theirs}`'s (its lines \
+         plus your edits), request the replay with `drop_incoming_reason:\"…\"` saying so: the \
+         statement is recorded as this file's resolution against `{theirs}`, and the replay \
+         carries your file forward from there"
+    )
 }
 
 /// A branch's deletion of a file the base has edited since `from`.
@@ -909,6 +970,9 @@ impl TipAssessment {
         self.paths
             .iter()
             .filter_map(|assessment| {
+                if self.additions.get(&assessment.path) == Some(&AdditionStanding::Attested) {
+                    return None;
+                }
                 let reason = match (self.deletions.get(&assessment.path), &assessment.verdict) {
                     (Some(DeletionStanding::Attested), _) => return None,
                     (Some(DeletionStanding::Outpaced(deletion)), _) => {
@@ -981,6 +1045,13 @@ impl TipAssessment {
             theirs = self.recorded.theirs,
         );
         for path in &self.unresolved {
+            if self.additions.contains_key(path) {
+                out.push_str(&format!(
+                    "- `{path}` — {}.\n",
+                    both_added_remedy(&self.recorded.theirs)
+                ));
+                continue;
+            }
             out.push_str(&format!(
                 "- `{path}` — commit `{rebase}?view=merged&file={path}`, the complete merged \
                  file, or your own resolution of it.\n"
@@ -1076,7 +1147,8 @@ pub(crate) fn assess_session_tip_exhaustively(
             ))
         }
     };
-    let deleted = match session.deleted_at(jj, store, &tip, &session.replay_paths(&basis, scope)) {
+    let replay_paths = session.replay_paths(&basis, scope);
+    let deleted = match session.deleted_at(jj, store, &tip, &replay_paths) {
         Ok(deleted) => deleted,
         Err(error) => {
             return RestoreProof::Unavailable(format!(
@@ -1084,12 +1156,30 @@ pub(crate) fn assess_session_tip_exhaustively(
             ))
         }
     };
+    let added = match session.added_on_both_sides_at(jj, store, &tip, &replay_paths) {
+        Ok(added) => added,
+        Err(error) => {
+            return RestoreProof::Unavailable(format!(
+                "which files both your branch and the base added could not be read ({error})"
+            ))
+        }
+    };
     let (basis, newly_attested) = match attestation {
-        Some(reason) => session.attest_deletions(basis, &deleted, reason, scope),
+        Some(reason) => {
+            // An addition content or an earlier resolution already placed is
+            // measured from that; the statement is for the ones nothing did.
+            let attestable: BTreeSet<String> = deleted
+                .iter()
+                .chain(added.iter().filter(|path| !basis.contains_key(*path)))
+                .cloned()
+                .collect();
+            session.attest(basis, &attestable, reason, scope)
+        }
         None => (basis, Vec::new()),
     };
-    let mut assessment =
-        assess_against_basis(jj, store, session, base, &basis, &deleted, tip, scope, None);
+    let mut assessment = assess_against_basis(
+        jj, store, session, base, &basis, &deleted, &added, tip, scope, None,
+    );
     assessment.newly_attested = newly_attested;
     RestoreProof::Assessed(assessment)
 }
@@ -1114,11 +1204,17 @@ fn assess_session_tip_within(
         .unwrap_or_else(|_| session.resolution_basis.clone());
     // A store that cannot say which files are deleted leaves each such path
     // with its own verdict, which reports it as not assessed.
+    let replay_paths = session.replay_paths(&basis, scope);
     let deleted = session
-        .deleted_at(jj, store, &tip, &session.replay_paths(&basis, scope))
+        .deleted_at(jj, store, &tip, &replay_paths)
+        .unwrap_or_default();
+    // Unknown additions read as ordinary conflicts: the page words them
+    // generically rather than not at all.
+    let added = session
+        .added_on_both_sides_at(jj, store, &tip, &replay_paths)
         .unwrap_or_default();
     Some(assess_against_basis(
-        jj, store, session, base, &basis, &deleted, tip, scope, limit,
+        jj, store, session, base, &basis, &deleted, &added, tip, scope, limit,
     ))
 }
 
@@ -1129,7 +1225,8 @@ fn assess_session_tip_within(
 /// `deleted` is [`ConflictSession::deleted_at`] for the replay paths. Each
 /// such path is resolved only when a statement covers it against this
 /// session's sides; otherwise the commits that edited it since whatever it was
-/// last measured from are named.
+/// last measured from are named. `added` is
+/// [`ConflictSession::added_on_both_sides_at`] for the same paths.
 #[allow(clippy::too_many_arguments)]
 fn assess_against_basis(
     jj: &JjEnv,
@@ -1138,6 +1235,7 @@ fn assess_against_basis(
     session_base: &str,
     basis: &ResolutionBasis,
     deleted: &BTreeSet<String>,
+    added: &BTreeSet<String>,
     tip: String,
     scope: ReplayScope,
     limit: Option<usize>,
@@ -1183,6 +1281,20 @@ fn assess_against_basis(
         .conflicting()
         .filter(|file| !basis.contains_key(&file.path) && deleted.contains(&file.path))
         .count();
+    let additions = added
+        .iter()
+        .map(|path| {
+            let attested = basis.get(path).is_some_and(|side| {
+                side.attested.is_some() && side.is_against(session_base, &session_theirs)
+            });
+            let standing = if attested {
+                AdditionStanding::Attested
+            } else {
+                AdditionStanding::Unattested
+            };
+            (path.clone(), standing)
+        })
+        .collect();
     TipAssessment {
         paths: all
             .iter()
@@ -1200,6 +1312,7 @@ fn assess_against_basis(
         },
         deletions,
         uncovered_deletions,
+        additions,
         attested: basis
             .iter()
             .filter(|(_, side)| side.attested.is_some())
@@ -2653,6 +2766,7 @@ mod tests {
                 .collect(),
             deletions: BTreeMap::new(),
             uncovered_deletions: 0,
+            additions: BTreeMap::new(),
             attested: BTreeMap::new(),
             newly_attested: Vec::new(),
         }
@@ -2955,7 +3069,7 @@ mod tests {
             .insert("moved.rs".to_string(), side("d1"));
         let deleted = changed(&["fence.rs", "auth.rs", "kept.rs", "moved.rs", "elsewhere.rs"]);
 
-        let (basis, newly) = open.attest_deletions(
+        let (basis, newly) = open.attest(
             open.resolution_basis.clone(),
             &deleted,
             "ported #4372",
@@ -2979,7 +3093,7 @@ mod tests {
 
         let mut drift = open.clone();
         drift.condition = ConflictCondition::BaseDrift.as_str().to_string();
-        let (unchanged, none) = drift.attest_deletions(
+        let (unchanged, none) = drift.attest(
             drift.resolution_basis.clone(),
             &deleted,
             "ported #4372",
@@ -3238,7 +3352,7 @@ mod tests {
             retried.replay_paths(&retried.resolution_basis, ReplayScope::CatchUpMerge),
             vec!["g.txt".to_string()]
         );
-        let (_, attested) = retried.attest_deletions(
+        let (_, attested) = retried.attest(
             retried.resolution_basis.clone(),
             &changed(&["f.txt"]),
             "moved",

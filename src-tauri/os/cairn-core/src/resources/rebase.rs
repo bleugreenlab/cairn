@@ -1312,8 +1312,9 @@ struct LiveStanding {
     /// Each distinct incoming side the tip's resolved files were resolved
     /// against, with the files resolved against it.
     resolved_against: BTreeMap<String, Vec<String>>,
-    /// Deletions resolved by the requester's statement rather than by
-    /// content: path, the side it covered, and the statement.
+    /// Deletions and both-sides additions resolved by the requester's
+    /// statement rather than by content: path, the side it covered, and the
+    /// statement.
     attested: Vec<(String, String, String)>,
     /// When the base moved past the session's recorded base: the files the
     /// base's newer commits change that the branch also changes since its
@@ -1485,7 +1486,10 @@ fn standing_section(session: &ConflictSession, standing: &Result<LiveStanding, S
             ));
         }
         if !standing.attested.is_empty() {
-            out.push_str("\nDeletions you attested with `drop_incoming_reason`:\n\n");
+            out.push_str(
+                "\nFiles you deleted, or that both sides added, resolved by your \
+                 `drop_incoming_reason`:\n\n",
+            );
             for (path, theirs, reason) in &standing.attested {
                 out.push_str(&format!("- `{path}` against `{theirs}` — \"{reason}\"\n"));
             }

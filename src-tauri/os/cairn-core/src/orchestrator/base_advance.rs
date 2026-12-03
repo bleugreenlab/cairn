@@ -935,14 +935,65 @@ fn prepare_structural_merge(
     }))
 }
 
-fn text_at_revision(
+/// One path whose carry conflicted: the destination's declared structural
+/// merge of it, or why it is refused. `sides` are the revision it was
+/// resolved against, the committed tip, and the destination.
+///
+/// What one path's sides hold is never a reason to abandon the others: a side
+/// that is absent or unreadable refuses this path alone (`Ok(Err(why))`). Only
+/// a store timeout is an error, since the remaining paths would meet it too.
+fn settle_conflicted_carry(
     jj: &crate::jj::JjEnv,
     store: &Path,
-    revision: &str,
+    rules: &crate::orchestrator::landing::MergeRules,
+    session: &crate::orchestrator::conflict_session::ConflictSession,
+    baseline: &ReplayBaseline,
+    sides: [&str; 3],
     path: &str,
-) -> Result<String, String> {
-    crate::jj::text_at_revision(jj, store, revision, path)?
-        .ok_or_else(|| format!("`{path}` is absent at revision `{revision}`"))
+) -> Result<Result<String, String>, String> {
+    let destination = sides[2];
+    let mut texts = Vec::with_capacity(3);
+    for (index, revision) in sides.into_iter().enumerate() {
+        match crate::jj::text_at_revision(jj, store, revision, path) {
+            Ok(Some(text)) => texts.push(text),
+            // Measured from the fork, a file the fork lacks was added on both
+            // sides: a statement, not a merge, is what places it.
+            Ok(None) if index == 0 && baseline.resolved_against(path).is_none() => {
+                let theirs = session.theirs.as_deref().unwrap_or(destination);
+                return Ok(Err(
+                    crate::orchestrator::conflict_session::both_added_remedy(theirs),
+                ));
+            }
+            Ok(None) => {
+                return Ok(Err(format!(
+                    "this file is absent at `{revision}`, so there is no version there to carry \
+                     your resolution through"
+                )))
+            }
+            Err(error) if crate::jj::is_jj_timeout_error(&error) => return Err(error),
+            Err(error) => {
+                return Ok(Err(format!(
+                    "its version at `{revision}` could not be read ({error})"
+                )))
+            }
+        }
+    }
+    if rules.kind_for(path).is_none() {
+        return Ok(Err(match baseline.resolved_against(path) {
+            Some(theirs) => {
+                format!("`{destination}` changed the region you resolved against `{theirs}`")
+            }
+            None => "your branch has not resolved this file against any base yet".to_string(),
+        }));
+    }
+    Ok(rules
+        .proven_merge(path, &texts[0], &texts[1], &texts[2])
+        .ok_or_else(|| {
+            format!(
+                "`{destination}` changed the region you resolved in a way its declared \
+                 structural merge could not settle"
+            )
+        }))
 }
 
 /// Where `pre_tip` left `dest`: their live merge-base, and nothing else.
@@ -1126,35 +1177,18 @@ fn plan_resolution_carry(
             match outcome {
                 Ok(Carried::Unchanged) => carried.push((path, CarriedContent::FromTip)),
                 Ok(Carried::Merged(text)) => carried.push((path, CarriedContent::Text(text))),
-                Ok(Carried::Conflicted { .. }) if rules.kind_for(&path).is_some() => {
-                    let read = |revision: &str| text_at_revision(jj, store, revision, &path);
-                    let merged = rules.proven_merge(
-                        &path,
-                        &read(&resolved_against)?,
-                        &read(&committed)?,
-                        &read(destination)?,
-                    );
-                    match merged {
-                        Some(merged) => carried.push((path, CarriedContent::Text(merged))),
-                        None => refused.push((
-                            path,
-                            format!(
-                                "`{destination}` changed the region you resolved in a way its \
-                                 declared structural merge could not settle"
-                            ),
-                        )),
-                    }
-                }
-                Ok(Carried::Conflicted { .. }) => {
-                    let why = match baseline.resolved_against(&path) {
-                        Some(theirs) => format!(
-                            "`{destination}` changed the region you resolved against `{theirs}`"
-                        ),
-                        None => "your branch has not resolved this file against any base yet"
-                            .to_string(),
-                    };
-                    refused.push((path, why));
-                }
+                Ok(Carried::Conflicted { .. }) => match settle_conflicted_carry(
+                    jj,
+                    store,
+                    &rules,
+                    session,
+                    &baseline,
+                    [&resolved_against, &committed, destination],
+                    &path,
+                )? {
+                    Ok(merged) => carried.push((path, CarriedContent::Text(merged))),
+                    Err(why) => refused.push((path, why)),
+                },
                 Ok(Carried::DeletionOutpaced) => {
                     let attested = baseline
                         .basis
@@ -6558,7 +6592,7 @@ mod real_store_collision_tests {
         // `main` reads at `main`.
         std::fs::write(
             repo.path().join(".cairn/config.yaml"),
-            "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs]\n      kind: ordered-set\n",
+            "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs, src-tauri/**/mod.rs]\n      kind: ordered-set\n",
         )
         .unwrap();
         std::fs::write(
@@ -6765,6 +6799,165 @@ mod real_store_collision_tests {
             Some(pre_tip.as_str())
         );
         assert_eq!(text_at(&fx, branch, "outside.txt"), "branch\n");
+    }
+
+    /// cairn/8097: the branch resolved, in the very commit its session records
+    /// as `ours`, a module both sides added after the fork, taking main's file
+    /// and editing a line in place. Content cannot show that holds main's file,
+    /// and the path has a declared structural merge. Without a statement the
+    /// replay refuses that path alone and still carries the rest, rather than
+    /// abandoning the plan on the fork's missing version; with one, the replay
+    /// lands the tip's file.
+    #[test]
+    #[serial_test::serial(jj)]
+    fn a_module_both_sides_added_is_placed_by_a_statement_and_never_aborts_the_carry() {
+        use crate::orchestrator::conflict_session::{
+            assess_session_tip_exhaustively, decide_replay, ReplayDecision, ReplayScope,
+            RestoreProof,
+        };
+        let Some(bin) = crate::jj::tests::jj_bin() else {
+            return;
+        };
+        let fx = fixture(&bin);
+        let added = "src-tauri/os/search/mod.rs";
+        let edited = "src-tauri/turso_migrations/0227_before.sql";
+        let main_module =
+            "pub mod resource;\npub mod sql;\n\npub fn limit() -> usize {\n    10\n}\n";
+        let branch_module = main_module.replace("    10", "    limits.read");
+        let write = |workspace: &Path, path: &str, content: &str| {
+            let file = workspace.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        };
+        let fork = crate::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+        let (branch, incoming) = ("agent/added-branch", "agent/added-main");
+        let branch_ws = fx.workspaces.path().join("added-branch");
+        let main_ws = fx.workspaces.path().join("added-main");
+        crate::jj::add_workspace(&fx.jj, &fx.store, &branch_ws, branch, "main", None).unwrap();
+        crate::jj::add_workspace(&fx.jj, &fx.store, &main_ws, incoming, "main", None).unwrap();
+        write(&main_ws, added, main_module);
+        write(&main_ws, edited, "-- 0227_before\n-- main\n");
+        crate::jj::seal(&fx.jj, &main_ws, "main adds the module", None).unwrap();
+        let theirs = crate::jj::bookmark_commit(&fx.jj, &fx.store, incoming).unwrap();
+        set_main(&fx, &theirs);
+        write(&branch_ws, added, &branch_module);
+        write(&branch_ws, edited, "-- 0227_before\n-- main\n-- branch\n");
+        crate::jj::seal(&fx.jj, &branch_ws, "resolve against main", None).unwrap();
+        let tip = crate::jj::bookmark_commit(&fx.jj, &fx.store, branch).unwrap();
+
+        let mut session = crate::orchestrator::conflict_session::ConflictSession {
+            intent_id: "intent".to_string(),
+            bookmark: branch.to_string(),
+            project_id: "project".to_string(),
+            store_path: fx.store.to_string_lossy().into_owned(),
+            target_branch: "main".to_string(),
+            destination_commit: theirs.clone(),
+            diagnostic_version: crate::orchestrator::conflict_session::CONFLICT_DIAGNOSTIC_VERSION,
+            condition: crate::jj::ConflictCondition::ContentConflict
+                .as_str()
+                .to_string(),
+            base: Some(fork),
+            ours: Some(tip.clone()),
+            theirs: Some(theirs.clone()),
+            conflicted_tip: None,
+            incoming: Default::default(),
+            marker_state: MarkerState::NotMaterialized,
+            marker_diagnostic: None,
+            resolution_state: Some("open".to_string()),
+            updated_at: 0,
+            replay_requested_at: None,
+            files: [added, edited]
+                .into_iter()
+                .map(|path| crate::orchestrator::conflict_session::SessionFile {
+                    path: path.to_string(),
+                    status: "M".to_string(),
+                    classification: crate::jj::IncomingClassification::Conflicting
+                        .as_str()
+                        .to_string(),
+                    marker_disposition: None,
+                })
+                .collect(),
+            resolution_basis: Default::default(),
+            replay_requested_tip: Some(tip.clone()),
+            replay_requested_destination: Some(theirs.clone()),
+            heal_refusal: None,
+        };
+
+        // No statement: the page names the route, and the carry refuses the
+        // module alone while the content-resolved file still carries.
+        let RestoreProof::Assessed(unstated) =
+            assess_session_tip_exhaustively(&fx.jj, &fx.store, &session, None, ReplayScope::Carry)
+        else {
+            panic!("the tip is assessable")
+        };
+        assert_eq!(unstated.unresolved, vec![added.to_string()]);
+        let route = unstated.what_resolves("cairn:~/rebase");
+        assert!(
+            route.contains("both added this file") && route.contains("drop_incoming_reason"),
+            "{route}"
+        );
+        assert!(
+            !route.contains(&format!("view=merged&file={added}")),
+            "{route}"
+        );
+        let plan = plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip)
+            .expect("one path's missing fork version never aborts the plan");
+        assert_eq!(
+            plan.refused
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            vec![added]
+        );
+        assert!(
+            plan.refused[0].1.contains("drop_incoming_reason"),
+            "{}",
+            plan.refused[0].1
+        );
+        assert_eq!(
+            plan.carry.paths,
+            vec![(edited.to_string(), crate::jj::CarriedContent::FromTip)]
+        );
+
+        // The statement resolves the module against `theirs`, and the replay lands.
+        let reason = "search/mod.rs is main's module with ReadLimits threaded through";
+        let proof = assess_session_tip_exhaustively(
+            &fx.jj,
+            &fx.store,
+            &session,
+            Some(reason),
+            ReplayScope::Carry,
+        );
+        assert_eq!(decide_replay(&proof, Some(reason)), ReplayDecision::Proceed);
+        let RestoreProof::Assessed(stated) = proof else {
+            panic!("the tip is assessable")
+        };
+        assert_eq!(stated.newly_attested, vec![added.to_string()]);
+        session.resolution_basis.extend(stated.attested);
+        let plan = plan_resolution_carry(&fx.jj, &fx.store, &session, &theirs, &tip).unwrap();
+        assert!(plan.refused.is_empty(), "{}", plan.describe_refusals());
+        let snapshot = crate::jj::capture_branch_advance(&fx.store, branch, "main").unwrap();
+        let candidate = crate::jj::compute_branch_advance(
+            &fx.jj,
+            snapshot,
+            Some(&plan.carry),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        crate::jj::install_branch_advance_exported(&fx.jj, candidate)
+            .unwrap()
+            .export
+            .unwrap();
+        assert_eq!(text_at(&fx, branch, added), branch_module);
+        assert_eq!(text_at(&fx, branch, edited), text_at(&fx, &tip, edited));
+        assert!(crate::jj::commits_contained_in(
+            &fx.jj,
+            &fx.store,
+            &[theirs.clone()],
+            &crate::jj::bookmark_commit(&fx.jj, &fx.store, branch).unwrap()
+        )
+        .unwrap()
+        .contains(&theirs));
     }
 }
 

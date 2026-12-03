@@ -1728,9 +1728,9 @@ async fn plan_take_committed_tip(
                 .map(|path| format!("`{path}`"))
                 .collect();
             caveats.push(format!(
-                "Recorded your statement (\"{}\") as the resolution of {} deleted file(s) \
-                 against `{}`: {}. A replay carries each deletion as long as the base has \
-                 not changed the file since; cairn:~/rebase lists them.",
+                "Recorded your statement (\"{}\") as the resolution of {} file(s) your branch \
+                 deletes or that both sides added, against `{}`: {}. A replay carries each \
+                 from that side; cairn:~/rebase lists them.",
                 ask.drop_incoming_reason.unwrap_or_default(),
                 paths.len(),
                 assessment.recorded.theirs,
