@@ -775,7 +775,17 @@ fn launches_agy_cannot_honour_are_refused() {
     assert!(refused(
         &|spec| spec.output_schema = Some(serde_json::json!({}))
     ));
-    assert!(refused(&|spec| spec.effort = Some("high".to_string())));
+    assert!(
+        refused(&|spec| {
+            spec.model = Some("gemini-4-carbon".to_string());
+            spec.effort = Some("xhigh".to_string());
+        }),
+        "carbon has no xhigh"
+    );
+    assert!(
+        refused(&|spec| spec.effort = Some("turbo".to_string())),
+        "unknown effort"
+    );
     assert!(refused(&|spec| spec.model = None), "no default model");
     assert!(refused(
         &|spec| spec.secrets = SecretEnv::new().with("GEMINI_API_KEY", "k")
@@ -798,6 +808,46 @@ fn launches_agy_cannot_honour_are_refused() {
         };
         agy.home.private = " ".to_string();
     }));
+}
+
+#[test]
+fn base_models_and_separate_effort_resolve_to_headless_slugs() {
+    let model_flag = |model: &str, effort: Option<&str>| {
+        let mut s = spec(new_start());
+        s.model = Some(model.to_string());
+        s.effort = effort.map(str::to_string);
+        let launch = AgyCli::plan("/opt/agy", &s).unwrap();
+        let args = &launch.config.args;
+        assert!(
+            !args.iter().any(|arg| arg == "--effort"),
+            "family effort composes into --model, not --effort: {args:?}"
+        );
+        args.windows(2)
+            .find_map(|pair| (pair[0] == "--model").then(|| pair[1].clone()))
+            .unwrap()
+    };
+
+    assert_eq!(model_flag("gemini-4-neon", None), "gemini-4-neon-high");
+    assert_eq!(
+        model_flag("gemini-4-neon", Some("xhigh")),
+        "gemini-4-neon-xhigh"
+    );
+    assert_eq!(model_flag("gemini-4-carbon", None), "gemini-4-carbon-high");
+    assert_eq!(
+        model_flag("gemini-4-carbon", Some("low")),
+        "gemini-4-carbon-low"
+    );
+    assert_eq!(
+        model_flag("gemini-4-hydrogen", Some("medium")),
+        "gemini-4-hydrogen-medium"
+    );
+    // Legacy suffixed slugs keep their suffix when effort is omitted, and let
+    // an explicit effort override it.
+    assert_eq!(model_flag("gemini-4-neon-low", None), "gemini-4-neon-low");
+    assert_eq!(
+        model_flag("gemini-4-neon-low", Some("xhigh")),
+        "gemini-4-neon-xhigh"
+    );
 }
 
 /// A host that is not the operator's machine cannot run agy at all.

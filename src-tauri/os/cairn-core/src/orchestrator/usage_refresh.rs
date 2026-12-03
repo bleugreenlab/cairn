@@ -19,6 +19,7 @@ use cairn_models::types::usage::{ProviderUsageResetResult, ProviderUsageSnapshot
 
 use super::identity::ProviderUsageCaptureReservation;
 use super::Orchestrator;
+use crate::backends::agy::{collect_agy_usage_snapshot, AGY_BACKEND_KEY};
 use crate::backends::opencode::collect_opencode_usage_snapshot;
 use crate::backends::openrouter::collect_openrouter_usage_snapshot;
 use crate::credentials::RoutedProvider;
@@ -206,6 +207,13 @@ impl Orchestrator {
             }];
         }
 
+        // Antigravity holds a single ambient CLI sign-in (`account_id: None`),
+        // probed via `agy usage --output-format stream-json` under the same
+        // freshness floor and single-flight reservation as Claude and Codex.
+        if backend == AGY_BACKEND_KEY {
+            return vec![self.refresh_agy_usage().await];
+        }
+
         let Some(provider) = RoutedProvider::for_backend(backend) else {
             let snapshot = unsupported_usage_snapshot(backend);
             let accounts = if accounts.is_empty() {
@@ -234,6 +242,62 @@ impl Orchestrator {
             .into_iter()
             .map(|account_id| self.refresh_subscription_account(provider, account_id, deadline));
         futures_util::future::join_all(refreshes).await
+    }
+
+    async fn refresh_agy_usage(&self) -> UsageRefresh {
+        let now = chrono::Utc::now().timestamp();
+        let existing = self
+            .provider_usage_snapshots
+            .read()
+            .ok()
+            .and_then(|snapshots| snapshots.get(&(AGY_BACKEND_KEY.to_string(), None)).cloned());
+        if let Some(snapshot) = existing.as_ref().filter(|snapshot| {
+            snapshot.error.is_none()
+                && !snapshot.windows.is_empty()
+                && snapshot.captured_at > 0
+                && now.saturating_sub(snapshot.captured_at) < USAGE_FRESHNESS_FLOOR_SECS
+        }) {
+            return UsageRefresh {
+                account_id: None,
+                snapshot: snapshot.clone(),
+                measurement: UsageMeasurement::Fresh {
+                    age_secs: now.saturating_sub(snapshot.captured_at),
+                },
+            };
+        }
+        let Some(reservation) = ProviderUsageCaptureReservation::acquire_backend(
+            self.provider_usage_captures.clone(),
+            AGY_BACKEND_KEY,
+            AGY_BACKEND_KEY,
+        ) else {
+            let snapshot = existing.unwrap_or_else(|| {
+                ProviderUsageSnapshot::error(
+                    AGY_BACKEND_KEY,
+                    "provider_usage",
+                    "Antigravity usage is already being measured; its result arrives shortly.",
+                    None,
+                )
+            });
+            return UsageRefresh {
+                account_id: None,
+                snapshot,
+                measurement: UsageMeasurement::AlreadyMeasuring,
+            };
+        };
+        let snapshot =
+            match tokio::time::timeout(USAGE_REFRESH_TIMEOUT, collect_agy_usage_snapshot(self))
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => timed_out(AGY_BACKEND_KEY),
+            };
+        drop(reservation);
+        self.store_provider_account_usage_snapshot(None, snapshot.clone());
+        UsageRefresh {
+            account_id: None,
+            snapshot,
+            measurement: UsageMeasurement::Probed,
+        }
     }
 
     async fn refresh_subscription_account(

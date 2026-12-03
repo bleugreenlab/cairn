@@ -21,7 +21,15 @@ impl ProviderUsageCaptureReservation {
         provider: RoutedProvider,
         account_id: &str,
     ) -> Option<Self> {
-        let key = (provider.backend().to_string(), account_id.to_string());
+        Self::acquire_backend(captures, provider.backend(), account_id)
+    }
+
+    pub(super) fn acquire_backend(
+        captures: super::ProviderUsageCaptures,
+        backend: &str,
+        account_id: &str,
+    ) -> Option<Self> {
+        let key = (backend.to_string(), account_id.to_string());
         let inserted = captures.lock().ok()?.insert(key.clone());
         inserted.then_some(Self { captures, key })
     }
@@ -651,6 +659,59 @@ impl Orchestrator {
         if should_probe {
             self.capture_account_usage(RoutedProvider::Claude, account_id);
         }
+    }
+
+    /// Re-probe Antigravity's quota windows in the background after a session
+    /// starts or settles, throttled so active sessions keep model-pool supply
+    /// fresh without hammering `agy usage`.
+    pub(crate) fn capture_agy_usage_after_launch(&self) {
+        const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
+        let backend = crate::backends::agy::AGY_BACKEND_KEY;
+        let now = chrono::Utc::now().timestamp();
+        let snapshot = self
+            .provider_usage_snapshots
+            .read()
+            .ok()
+            .and_then(|snapshots| snapshots.get(&(backend.to_string(), None)).cloned());
+        let should_probe = match snapshot {
+            None => true,
+            Some(snapshot)
+                if snapshot.error_kind
+                    == Some(
+                        cairn_models::types::usage::ProviderUsageErrorKind::UsageProbeAuthentication,
+                    ) =>
+            {
+                true
+            }
+            Some(snapshot) if !snapshot.windows.is_empty() => {
+                now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS)
+            }
+            Some(snapshot) => now >= snapshot.captured_at.saturating_add(REPROBE_INTERVAL_SECS),
+        };
+        if !should_probe {
+            return;
+        }
+        let Some(reservation) = ProviderUsageCaptureReservation::acquire_backend(
+            self.provider_usage_captures.clone(),
+            backend,
+            backend,
+        ) else {
+            return;
+        };
+        let orch = self.clone();
+        cairn_common::task::spawn(async move {
+            let _reservation = reservation;
+            let snapshot = match tokio::time::timeout(
+                super::usage_refresh::USAGE_REFRESH_TIMEOUT,
+                crate::backends::agy::collect_agy_usage_snapshot(&orch),
+            )
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => return,
+            };
+            orch.store_provider_account_usage_snapshot(None, snapshot);
+        });
     }
 
     fn apply_captured_account_usage(

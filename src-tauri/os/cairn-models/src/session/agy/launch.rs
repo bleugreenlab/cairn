@@ -127,9 +127,20 @@ impl AgyStart {
     }
 }
 
-/// The model a launch runs: the selected slug, unchanged. A missing or
-/// malformed selection is an error, never a reason to pick one.
-pub fn selected_model(model: Option<&str>) -> Result<String, SessionError> {
+/// Resolve a session's `(model, effort)` into the exact `--model` slug (and
+/// optional `--effort` flag for non-family custom slugs) that headless `agy`
+/// accepts.
+///
+/// For declared Gemini 4 families (`gemini-4-neon`, `gemini-4-carbon`,
+/// `gemini-4-hydrogen`), effort is validated against that family's scale and
+/// composed into `<family>-<effort>` (defaulting to the family's default effort
+/// when omitted). Legacy suffixed slugs such as `gemini-4-neon-high` continue
+/// to work: an explicit `effort` overrides the suffix, and `None` keeps it.
+/// A missing or malformed selection is an error, never a reason to pick one.
+pub fn resolve_launch_model(
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(String, Option<String>), SessionError> {
     let model = model.map(str::trim).unwrap_or_default();
     if model.is_empty() {
         return Err(SessionError::Setup(
@@ -141,7 +152,41 @@ pub fn selected_model(model: Option<&str>) -> Result<String, SessionError> {
             "{model:?} is not an Antigravity model slug"
         )));
     }
-    Ok(model.to_string())
+    let effort = effort.map(str::trim).filter(|level| !level.is_empty());
+    if let Some((spec, embedded)) = cairn_models_types::catalog::split_agy_slug(model) {
+        let level = match effort {
+            Some(requested) => {
+                let normalized = requested.to_ascii_lowercase();
+                let Some(&matched) = spec.efforts.iter().find(|&&known| known == normalized) else {
+                    return Err(SessionError::Setup(format!(
+                        "{} does not support reasoning effort {:?} (supported: {})",
+                        spec.id,
+                        requested,
+                        spec.efforts.join(", ")
+                    )));
+                };
+                matched
+            }
+            None => embedded.unwrap_or(spec.default_effort),
+        };
+        return Ok((format!("{}-{level}", spec.id), None));
+    }
+    if let Some(requested) = effort {
+        let normalized = requested.to_ascii_lowercase();
+        if normalized.starts_with('-') || normalized.chars().any(char::is_whitespace) {
+            return Err(SessionError::Setup(format!(
+                "{requested:?} is not a valid Antigravity effort level"
+            )));
+        }
+        return Ok((model.to_string(), Some(normalized)));
+    }
+    Ok((model.to_string(), None))
+}
+
+/// The model a launch runs when no separate effort is given. A missing or
+/// malformed selection is an error, never a reason to pick one.
+pub fn selected_model(model: Option<&str>) -> Result<String, SessionError> {
+    resolve_launch_model(model, None).map(|(slug, _)| slug)
 }
 
 /// The `--settings` value: the deny rules and an allow rule for each attached
@@ -156,6 +201,17 @@ pub fn permission_settings(servers: &McpServers) -> String {
 
 /// The arguments for one process.
 pub fn build_agy_args(model: &str, start: &AgyStart, settings: &str) -> Vec<String> {
+    build_agy_args_with_effort(model, None, start, settings)
+}
+
+/// The arguments for one process, including `--effort` when the effort was not
+/// already encoded into `model`.
+pub fn build_agy_args_with_effort(
+    model: &str,
+    effort: Option<&str>,
+    start: &AgyStart,
+    settings: &str,
+) -> Vec<String> {
     let mut args = vec![
         "--input-format".to_string(),
         "stream-json".to_string(),
@@ -168,6 +224,10 @@ pub fn build_agy_args(model: &str, start: &AgyStart, settings: &str) -> Vec<Stri
         "--settings".to_string(),
         settings.to_string(),
     ];
+    if let Some(level) = effort {
+        args.push("--effort".to_string());
+        args.push(level.to_string());
+    }
     if let AgyStart::Resume { conversation_id } = start {
         args.push("--conversation".to_string());
         args.push(conversation_id.clone());

@@ -235,6 +235,22 @@ pub fn supply_for(
             account: None,
         });
     }
+    // A CLI-owned subscription provider (such as Antigravity, api_provider: None)
+    // is a subscription rather than a per-token metered API. Before its first
+    // `agy usage` probe completes, compete as an unmeasured subscription
+    // allowance instead of falling to the bottom as "metered, unpriced".
+    if provider.descriptor.api_provider.is_none()
+        && provider.descriptor.category
+            == cairn_models_types::catalog::ProviderCategory::Subscription
+        && provider.pricing(model).is_none()
+    {
+        return Ok(Supply {
+            cost: Cost::HeadroomUnknown {
+                measured_before: false,
+            },
+            account: None,
+        });
+    }
     Ok(Supply {
         cost: metered_cost(provider.pricing(model)),
         account: None,
@@ -360,5 +376,126 @@ mod tests {
             compare(&key(&headroom, 0, "b"), &key(&same, 0, "a")),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn antigravity_uses_subscription_windows_and_never_falls_to_metered_unpriced() {
+        use cairn_models_types::catalog::{descriptor, AGY_BACKEND_KEY};
+        use cairn_models_types::supply::CostClass;
+        use cairn_models_types::usage::ProviderUsageScope;
+
+        let provider = CatalogProvider {
+            descriptor: descriptor(AGY_BACKEND_KEY).expect("agy shipped").clone(),
+            installed: true,
+            models: None,
+            serves: Vec::new(),
+            unable: Vec::new(),
+            alias_resolutions: Default::default(),
+        };
+        let now = 1_796_322_000;
+
+        // Before the first `agy usage` probe completes, compete as an
+        // unmeasured subscription allowance rather than metered unpriced.
+        let no_windows = |_key: &str| None;
+        let inputs = SupplyInputs {
+            store: None,
+            project_id: None,
+            assignments: &[],
+            provider_windows: &no_windows,
+            now,
+        };
+        let unmeasured = supply_for(&provider, "gemini-4-neon", &inputs).unwrap();
+        assert_eq!(
+            unmeasured.cost,
+            Cost::HeadroomUnknown {
+                measured_before: false
+            }
+        );
+        assert_eq!(unmeasured.cost.class(), CostClass::Headroom);
+
+        // Live 5h + weekly windows rank as subscription headroom/expiring.
+        let live_windows = |key: &str| {
+            (key == AGY_BACKEND_KEY).then(|| {
+                (
+                    vec![
+                        ProviderUsageWindow {
+                            id: "gemini-5h".into(),
+                            label: "5-hour".into(),
+                            scope: ProviderUsageScope::RollingWindow,
+                            scope_target: None,
+                            used_percent: 3.0,
+                            remaining_percent: 97.0,
+                            resets_at: Some(now + 4 * 3600),
+                            reset_at_text: None,
+                            window_duration_mins: Some(300),
+                        },
+                        ProviderUsageWindow {
+                            id: "gemini-weekly".into(),
+                            label: "Week".into(),
+                            scope: ProviderUsageScope::Weekly,
+                            scope_target: None,
+                            used_percent: 14.0,
+                            remaining_percent: 86.0,
+                            resets_at: Some(now + 5 * 86_400),
+                            reset_at_text: None,
+                            window_duration_mins: Some(7 * 24 * 60),
+                        },
+                    ],
+                    now - 10,
+                )
+            })
+        };
+        let measured = supply_for(
+            &provider,
+            "gemini-4-neon",
+            &SupplyInputs {
+                store: None,
+                project_id: None,
+                assignments: &[],
+                provider_windows: &live_windows,
+                now,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            measured.cost.class(),
+            CostClass::Expiring | CostClass::Headroom
+        ));
+
+        // An exhausted bucket refuses supply with its declared reset time so
+        // pools route around Antigravity instead of spawning into a hold.
+        let reset_at = now + 3600;
+        let empty_windows = |key: &str| {
+            (key == AGY_BACKEND_KEY).then(|| {
+                (
+                    vec![ProviderUsageWindow {
+                        id: "gemini-5h".into(),
+                        label: "5-hour".into(),
+                        scope: ProviderUsageScope::RollingWindow,
+                        scope_target: None,
+                        used_percent: 100.0,
+                        remaining_percent: 0.0,
+                        resets_at: Some(reset_at),
+                        reset_at_text: None,
+                        window_duration_mins: Some(300),
+                    }],
+                    now - 10,
+                )
+            })
+        };
+        let shortfall = supply_for(
+            &provider,
+            "gemini-4-neon",
+            &SupplyInputs {
+                store: None,
+                project_id: None,
+                assignments: &[],
+                provider_windows: &empty_windows,
+                now,
+            },
+        )
+        .unwrap_err();
+        assert!(shortfall.supply);
+        assert_eq!(shortfall.resets_at, Some(reset_at));
     }
 }

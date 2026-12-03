@@ -181,6 +181,15 @@ pub const OPENCODE_EFFORT: EffortVocabulary = EffortVocabulary {
     modes: &[],
 };
 
+/// Antigravity publishes each model family's effort scale per model (for
+/// example Neon and Hydrogen take `low`/`medium`/`high`/`xhigh`, while Carbon
+/// takes `low`/`medium`/`high`).
+pub const AGY_EFFORT: EffortVocabulary = EffortVocabulary {
+    per_model: true,
+    levels: &["low", "medium", "high", "xhigh"],
+    modes: &[],
+};
+
 /// The lab that trained an OpenRouter model, from its id's prefix
 /// (`anthropic/claude-sonnet-4.5` and its `~anthropic/...` alias are
 /// Anthropic's). OpenRouter's own routers (`openrouter/auto`) have none: they
@@ -242,11 +251,9 @@ pub const PROVIDER_CATALOG: &[ProviderDescriptor] = &[
         supports_mcp_install: false,
         built_in: false,
         opt_in: true,
-        keywords: &["antigravity", "agy", "gemini", "google", "neon"],
+        keywords: &["antigravity", "agy", "gemini", "google", "neon", "carbon", "hydrogen"],
         maker: Some(Cow::Borrowed("google")),
-        // The model slug names its level (gemini-4-neon-high); the CLI takes
-        // no separate effort.
-        effort: EffortVocabulary::NONE,
+        effort: AGY_EFFORT,
     },
     ProviderDescriptor {
         key: Cow::Borrowed("openrouter"),
@@ -562,15 +569,85 @@ where
 
 /// The backend key of Antigravity, Google's agent CLI (`agy`).
 pub const AGY_BACKEND_KEY: &str = "agy";
-/// The models Antigravity runs headless, as its CLI names them. Each slug
-/// names its level; none is a default, so a session runs only the one
-/// selected.
-pub const AGY_MODELS: [&str; 4] = [
-    "gemini-4-neon-low",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-high",
-    "gemini-4-neon-xhigh",
+
+/// Known context window for Antigravity's direct Gemini 4 models (1M tokens).
+pub const AGY_GEMINI_4_CONTEXT_WINDOW: i64 = 1_048_576;
+
+/// One direct Gemini 4 model family Antigravity serves, its display name,
+/// default effort, ordered effort levels (mapped to `<id>-<level>` headless CLI
+/// slugs at launch), and context window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgyModelSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub default_effort: &'static str,
+    pub efforts: &'static [&'static str],
+    pub context_window: i64,
+}
+
+/// The direct Gemini 4 models Antigravity runs headless. Each model exposes
+/// its effort levels separately in Cairn and resolves to `<id>-<level>` when
+/// launching `agy`.
+pub const AGY_MODEL_SPECS: [AgyModelSpec; 3] = [
+    AgyModelSpec {
+        id: "gemini-4-neon",
+        display_name: "Gemini 4 Neon",
+        default_effort: "high",
+        efforts: &["low", "medium", "high", "xhigh"],
+        context_window: AGY_GEMINI_4_CONTEXT_WINDOW,
+    },
+    AgyModelSpec {
+        id: "gemini-4-carbon",
+        display_name: "Gemini 4 Carbon",
+        default_effort: "high",
+        efforts: &["low", "medium", "high"],
+        context_window: AGY_GEMINI_4_CONTEXT_WINDOW,
+    },
+    AgyModelSpec {
+        id: "gemini-4-hydrogen",
+        display_name: "Gemini 4 Hydrogen",
+        default_effort: "high",
+        efforts: &["low", "medium", "high", "xhigh"],
+        context_window: AGY_GEMINI_4_CONTEXT_WINDOW,
+    },
 ];
+
+/// The canonical Antigravity model IDs Cairn declares (one per model family;
+/// reasoning effort is selected separately).
+pub const AGY_MODELS: [&str; 3] = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+
+/// Split an Antigravity model name into its declared family spec and optional
+/// embedded effort level (for legacy or headless `<family>-<level>` slugs such
+/// as `gemini-4-neon-high`).
+pub fn split_agy_slug(model: &str) -> Option<(&'static AgyModelSpec, Option<&'static str>)> {
+    let trimmed = model.trim();
+    for spec in &AGY_MODEL_SPECS {
+        if trimmed == spec.id {
+            return Some((spec, None));
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(spec.id)
+            .and_then(|s| s.strip_prefix('-'))
+        {
+            if let Some(&effort) = spec.efforts.iter().find(|&&level| level == rest) {
+                return Some((spec, Some(effort)));
+            }
+        }
+    }
+    None
+}
+
+/// The declared Antigravity model spec for either a base family id
+/// (`gemini-4-neon`) or a headless suffixed slug (`gemini-4-neon-high`).
+pub fn agy_model_spec(model: &str) -> Option<&'static AgyModelSpec> {
+    split_agy_slug(model).map(|(spec, _)| spec)
+}
+
+/// Whether `model` names a known Antigravity model (either base family id or
+/// suffixed headless slug).
+pub fn is_agy_model(model: &str) -> bool {
+    agy_model_spec(model).is_some()
+}
 pub const OPENCODE_BACKEND_KEY: &str = "opencode-go";
 pub const TYPESAFE_BACKEND_KEY: &str = "typesafe";
 pub const ACTUAL_BACKEND_KEY: &str = "actual";
@@ -1319,6 +1396,14 @@ pub fn context_window(
     if provider.eq_ignore_ascii_case(CLAUDE_FAMILY_BACKEND) {
         return model.map(claude_context_window);
     }
+    if provider.eq_ignore_ascii_case(AGY_BACKEND_KEY) {
+        if let Some(window) = model
+            .and_then(agy_model_spec)
+            .map(|spec| spec.context_window)
+        {
+            return Some(window);
+        }
+    }
     if !is_supported(&provider.to_ascii_lowercase()) {
         return None;
     }
@@ -1591,14 +1676,32 @@ mod tests {
         assert_eq!(agy.display_name, "Antigravity");
         assert_eq!(agy.api_provider, None);
         assert!(agy.opt_in && !agy.built_in && !agy.supports_mcp_install);
+        assert_eq!(agy.effort, AGY_EFFORT);
         for slug in [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
             "gemini-4-neon-low",
             "gemini-4-neon-medium",
             "gemini-4-neon-high",
             "gemini-4-neon-xhigh",
+            "gemini-4-carbon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
         ] {
             assert_eq!(backend_for_model(slug), None, "{slug}");
+            assert!(is_agy_model(slug), "{slug}");
+            assert_eq!(
+                context_window(AGY_BACKEND_KEY, Some(slug), &[]),
+                Some(AGY_GEMINI_4_CONTEXT_WINDOW),
+                "{slug}"
+            );
         }
+        assert!(!is_agy_model("gemini-4-carbon-xhigh"));
         // Every other shipped provider holds its credentials in Cairn.
         assert!(PROVIDER_CATALOG
             .iter()

@@ -394,7 +394,7 @@ impl ProviderUsageSnapshot {
             return 0;
         }
         match self.source.as_str() {
-            "claude_usage_oauth" | "codex_rate_limits" => 2,
+            "claude_usage_oauth" | "codex_rate_limits" | "agy_usage" => 2,
             _ => 1,
         }
     }

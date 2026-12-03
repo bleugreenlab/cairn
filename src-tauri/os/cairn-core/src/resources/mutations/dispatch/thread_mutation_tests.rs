@@ -155,7 +155,9 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     .unwrap();
 
     for bare in [
+        serde_json::json!("gemini-4-neon"),
         serde_json::json!("gemini-4-neon-high"),
+        serde_json::json!({"backend": "claude", "model": "gemini-4-neon"}),
         serde_json::json!({"backend": "claude", "model": "gemini-4-neon-high"}),
     ] {
         let refused = apply(
@@ -164,11 +166,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         )
         .await
         .unwrap_err();
-        assert!(
-            refused.error.contains("gemini-4-neon-high"),
-            "{}",
-            refused.error
-        );
+        assert!(refused.error.contains("gemini-4-neon"), "{}", refused.error);
     }
     assert!(
         crate::threads::crud::list(&orch.db.local, "p")
@@ -182,7 +180,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         &orch,
         &thread_creation(serde_json::json!({
             "name": "neon",
-            "model": {"backend": "agy", "model": "gemini-4-neon-high"},
+            "model": {"backend": "agy", "model": "gemini-4-neon"},
         })),
     )
     .await
@@ -203,7 +201,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         )
         .await
         .unwrap();
-    assert_eq!(job_model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(job_model.as_deref(), Some("gemini-4-neon"));
     assert_eq!(backend, "agy");
 
     // Exercise an edit on an already established host, including a bare id
@@ -242,7 +240,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         .query_text("SELECT model FROM jobs WHERE id = ?1", (job_id.clone(),))
         .await
         .unwrap();
-    assert_eq!(job_model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(job_model.as_deref(), Some("gemini-4-neon"));
     // What every turn asks: the host snapshot's selection beside jobs.model,
     // before and after the per-turn tracking refresh.
     for refresh in [false, true] {
@@ -465,9 +463,9 @@ async fn cross_provider_thread_model_edits_rotate_at_edit_time() {
 
     for (index, (snapshot_edit, backend, model)) in [
         (false, "claude", "fable"),
-        (false, "agy", "gemini-4-neon-high"),
+        (false, "agy", "gemini-4-neon"),
         (true, "claude", "fable"),
-        (true, "agy", "gemini-4-neon-high"),
+        (true, "agy", "gemini-4-neon"),
     ]
     .into_iter()
     .enumerate()

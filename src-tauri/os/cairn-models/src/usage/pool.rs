@@ -30,9 +30,14 @@ pub fn provider_usage_pool(
     let shared = snapshots.get(&(backend.to_string(), None)).cloned();
 
     let Some(store) = store else {
+        let inputs = shared
+            .as_ref()
+            .and_then(|snapshot| ambient_cli_input(backend, snapshot))
+            .into_iter()
+            .collect();
         return build_provider_pool(
             backend,
-            Vec::new(),
+            inputs,
             shared.as_ref().and_then(|s| s.credits.clone()),
             shared.as_ref().and_then(|s| s.model_breakdown.clone()),
             shared.and_then(|s| s.unsupported_reason),
@@ -41,6 +46,21 @@ pub fn provider_usage_pool(
     };
 
     let roster = store.pool_roster(backend, project_id);
+    if roster.is_empty() {
+        let inputs = shared
+            .as_ref()
+            .and_then(|snapshot| ambient_cli_input(backend, snapshot))
+            .into_iter()
+            .collect();
+        return build_provider_pool(
+            backend,
+            inputs,
+            shared.as_ref().and_then(|s| s.credits.clone()),
+            shared.as_ref().and_then(|s| s.model_breakdown.clone()),
+            shared.and_then(|s| s.unsupported_reason),
+            now,
+        );
+    }
     let single_credential = roster.len() == 1;
     let mut inputs: Vec<PoolAccountInput> = Vec::with_capacity(roster.len());
     let mut credits = None;
@@ -119,6 +139,31 @@ pub fn provider_usage_pool(
         unsupported_reason.or_else(|| shared.as_ref().and_then(|s| s.unsupported_reason.clone())),
         now,
     )
+}
+
+/// A provider with no Cairn-stored accounts (such as Antigravity, whose CLI
+/// owns its single sign-in) records its live windows under `(backend, None)`.
+/// Represent that single sign-in as one pool account so pooled families,
+/// `cairn://models/usage`, and Settings render it through the same path.
+fn ambient_cli_input(backend: &str, snapshot: &ProviderUsageSnapshot) -> Option<PoolAccountInput> {
+    if snapshot.windows.is_empty() && snapshot.error.is_none() {
+        return None;
+    }
+    let label = cairn_models_types::catalog::descriptor(backend)
+        .map(|descriptor| descriptor.display_name.to_string())
+        .unwrap_or_else(|| backend.to_string());
+    Some(PoolAccountInput {
+        account_id: backend.to_string(),
+        label,
+        source: Some(snapshot.source.clone()),
+        windows: snapshot.windows.clone(),
+        windows_captured_at: Some(snapshot.captured_at).filter(|at| *at > 0),
+        blocked_until: None,
+        held: None,
+        error: snapshot.error.clone(),
+        error_kind: snapshot.error_kind,
+        reset_credits: snapshot.reset_credits.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -204,5 +249,56 @@ mod tests {
         assert_eq!(segment.state, ProviderPoolSegmentState::Blocked);
         // 90% headroom on each account, and only the open one's is capacity.
         assert_eq!(session.remaining_percent, 90.0);
+    }
+
+    #[test]
+    fn rosterless_cli_provider_surfaces_shared_snapshot_windows_in_pool() {
+        let book = UsageBook::new();
+        book.record(
+            None,
+            ProviderUsageSnapshot {
+                backend: "agy".to_string(),
+                source: "agy_usage".to_string(),
+                captured_at: NOW - 5,
+                windows: vec![
+                    ProviderUsageWindow {
+                        id: "gemini-5h".to_string(),
+                        label: "5-hour".to_string(),
+                        scope: ProviderUsageScope::RollingWindow,
+                        scope_target: None,
+                        used_percent: 4.0,
+                        remaining_percent: 96.0,
+                        resets_at: Some(NOW + 4 * 3600),
+                        reset_at_text: None,
+                        window_duration_mins: Some(300),
+                    },
+                    ProviderUsageWindow {
+                        id: "gemini-weekly".to_string(),
+                        label: "Week".to_string(),
+                        scope: ProviderUsageScope::Weekly,
+                        scope_target: None,
+                        used_percent: 15.0,
+                        remaining_percent: 85.0,
+                        resets_at: Some(NOW + 5 * 86_400),
+                        reset_at_text: None,
+                        window_duration_mins: Some(7 * 24 * 60),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let store = CredentialStore {
+            user_id: "u".to_string(),
+            accounts: Vec::new(),
+            git_identities: Vec::new(),
+            project_overrides: Default::default(),
+            retired_logins: Vec::new(),
+            config_dir: std::path::PathBuf::from("/test-config-root"),
+        };
+        let pool = provider_usage_pool(&book, Some(&store), "agy", None, NOW);
+        assert_eq!(pool.accounts.len(), 1);
+        assert_eq!(pool.accounts[0].account_id, "agy");
+        assert_eq!(pool.accounts[0].label, "Antigravity");
+        assert_eq!(pool.families.len(), 2);
     }
 }

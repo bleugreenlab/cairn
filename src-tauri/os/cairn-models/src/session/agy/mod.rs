@@ -127,12 +127,6 @@ impl AgyCli {
                 "Antigravity cannot constrain a session's output to a schema".to_string(),
             ));
         }
-        if spec.effort.is_some() {
-            return Err(SessionError::Setup(
-                "Antigravity takes no effort setting; the selected model slug names its level"
-                    .to_string(),
-            ));
-        }
         if !spec.secrets.is_empty() {
             return Err(SessionError::Setup(
                 "Cairn gives Antigravity no credential: it runs only as the operator's own sign-in"
@@ -140,7 +134,8 @@ impl AgyCli {
             ));
         }
         let start = AgyStart::from_session(&spec.start)?;
-        let model = launch::selected_model(spec.model.as_deref())?;
+        let (model, cli_effort) =
+            launch::resolve_launch_model(spec.model.as_deref(), spec.effort.as_deref())?;
         if agy.home.private.trim().is_empty() {
             return Err(SessionError::Setup(
                 "An Antigravity session needs Cairn's private agy home, and none was given"
@@ -151,7 +146,12 @@ impl AgyCli {
             launch::residence_files(&spec.cwd, &agy.instructions, servers, &spec.env, &agy.home)?;
         let settings = launch::permission_settings(servers);
         let mut config = SpawnConfig::new(cli_path)
-            .args(launch::build_agy_args(&model, &start, &settings))
+            .args(launch::build_agy_args_with_effort(
+                &model,
+                cli_effort.as_deref(),
+                &start,
+                &settings,
+            ))
             .cwd(&spec.cwd)
             .stdin(true);
         for (name, value) in &spec.env {

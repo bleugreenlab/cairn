@@ -34,7 +34,7 @@ fn thread_model_selection(
                 ));
             }
             let backend = non_empty(selection.get("backend")).ok_or(
-                "payload.model.backend must name the provider, e.g. {backend: \"agy\", model: \"gemini-4-neon-high\"}",
+                "payload.model.backend must name the provider, e.g. {backend: \"agy\", model: \"gemini-4-neon\"}",
             )?;
             (backend, non_empty(selection.get("model")))
         }

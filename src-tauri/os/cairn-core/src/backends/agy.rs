@@ -47,7 +47,10 @@ use crate::storage::{DbError, RowExt};
 use cairn_models::interface::session::{
     AgyHome, AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
-use cairn_models::types::catalog::{DiscoveredModel, ServedVerb, Verb, Wire, AGY_MODELS};
+use cairn_models::types::catalog::{
+    is_agy_model, DiscoveredModel, DiscoveredReasoningEffort, ServedVerb, Verb, Wire,
+    AGY_MODEL_SPECS,
+};
 use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
 use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd};
@@ -86,21 +89,27 @@ impl AgentBackend for AgyBackend {
     }
 
     fn declared_models(&self) -> Vec<DiscoveredModel> {
-        AGY_MODELS
+        AGY_MODEL_SPECS
             .iter()
-            .map(|slug| DiscoveredModel {
+            .map(|spec| DiscoveredModel {
                 availability: None,
                 availability_by_verb: Default::default(),
-                id: slug.to_string(),
-                model: slug.to_string(),
-                display_name: neon_display_name(slug),
+                id: spec.id.to_string(),
+                model: spec.id.to_string(),
+                display_name: spec.display_name.to_string(),
                 description: None,
                 hidden: false,
                 is_default: false,
-                default_reasoning_effort: None,
-                supported_reasoning_efforts: Vec::new(),
-                // agy reports no window; the context gauge shows an estimate.
-                context_window: None,
+                default_reasoning_effort: Some(spec.default_effort.to_string()),
+                supported_reasoning_efforts: spec
+                    .efforts
+                    .iter()
+                    .map(|level| DiscoveredReasoningEffort {
+                        reasoning_effort: (*level).to_string(),
+                        description: None,
+                    })
+                    .collect(),
+                context_window: Some(spec.context_window),
                 canonical_slug: None,
                 serving_account_ids: Vec::new(),
                 pricing: None,
@@ -266,6 +275,7 @@ impl AgentBackend for AgyBackend {
         }
 
         let confirm_conversation = matches!(config.session_start, SessionStart::New { .. });
+        orch.capture_agy_usage_after_launch();
         let orch = orch.clone();
         let emitter = orch.services.emitter.clone();
         crate::execution::jobs::spawn_reports_first_output(&orch, &run_id);
@@ -317,20 +327,12 @@ fn refuse_account_pin(account_id: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// "gemini-4-neon-high" as "Gemini 4 Neon (high)".
-fn neon_display_name(slug: &str) -> String {
-    match slug.strip_prefix("gemini-4-neon-") {
-        Some(level) => format!("Gemini 4 Neon ({level})"),
-        None => slug.to_string(),
-    }
-}
-
 /// Refuse to start a model only Antigravity serves on any other provider.
 /// Its selection names the provider; a launch that lost it would otherwise
 /// infer Claude from the bare name and hand Claude a Gemini slug.
 pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<(), String> {
     match model {
-        Some(model) if backend != AGY_BACKEND_KEY && AGY_MODELS.contains(&model) => Err(format!(
+        Some(model) if backend != AGY_BACKEND_KEY && is_agy_model(model) => Err(format!(
             "{model} runs only on Antigravity, but this session resolved to {backend}. Select it with its provider (agy) in the agent's model selection; Cairn never infers a provider from a Gemini model's name."
         )),
         _ => Ok(()),
@@ -593,17 +595,20 @@ impl AgyHost for AgyReaderHost {
 
     fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool) {
         match end {
-            AgyTurnEnd::Completed => apply_claude_turn_completion(
-                &self.orch,
-                &self.emitter,
-                &self.run_id,
-                self.session_id.as_deref(),
-                ClaudeTurnOutcome::Completed,
-                ClaudeTurnContext {
-                    terminal_tool_completed: terminal_tool_called,
-                    terminal_interrupt_ack_pending: false,
-                },
-            ),
+            AgyTurnEnd::Completed => {
+                self.orch.capture_agy_usage_after_launch();
+                apply_claude_turn_completion(
+                    &self.orch,
+                    &self.emitter,
+                    &self.run_id,
+                    self.session_id.as_deref(),
+                    ClaudeTurnOutcome::Completed,
+                    ClaudeTurnContext {
+                        terminal_tool_completed: terminal_tool_called,
+                        terminal_interrupt_ack_pending: false,
+                    },
+                )
+            }
             // The work was handed off before the process was stopped.
             AgyTurnEnd::Interrupted { .. } if terminal_tool_called => {
                 apply_claude_artifact_handoff(&self.orch, &self.emitter, &self.run_id);
@@ -639,14 +644,18 @@ impl AgyHost for AgyReaderHost {
     }
 
     fn context_estimate(&self, last_model_call_tokens: u64) {
+        let model = self.orch.process_state.effective_model(&self.run_id);
+        let context_window = self
+            .orch
+            .context_window_for_context_tokens(AGY_BACKEND_KEY, model.as_deref());
         self.orch
             .store_context_token_snapshot(crate::models::ContextTokenState {
                 run_id: self.run_id.clone(),
                 session_id: self.session_id.clone(),
                 backend: AGY_BACKEND_KEY.to_string(),
-                model: self.orch.process_state.effective_model(&self.run_id),
+                model,
                 used_tokens: i64::try_from(last_model_call_tokens).unwrap_or(i64::MAX),
-                context_window: None,
+                context_window,
                 auto_compact_limit: None,
                 reasoning_tokens: None,
                 last_output_tokens: None,
@@ -757,6 +766,96 @@ fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
             boundary_source: "unknown",
             gate: Some(HoldGate::AuthenticationRequired),
         },
+    }
+}
+
+/// Collect Antigravity's live Gemini quota windows by running the unmodified
+/// managed `agy usage --output-format stream-json` inside Cairn's private agy
+/// home (tenet 1472: Cairn never reads agy's credentials or calls Google's
+/// endpoints).
+pub async fn collect_agy_usage_snapshot(
+    orch: &Orchestrator,
+) -> cairn_models::types::usage::ProviderUsageSnapshot {
+    use cairn_models::session::agy::{AGY_LAUNCH_ENV, FOREIGN_IDENTITY_ENV};
+    use cairn_models::types::usage::{ProviderUsageErrorKind, ProviderUsageSnapshot};
+    use cairn_models::usage::agy::{
+        parse_agy_usage_stream, AgyUsageError, AGY_USAGE_ARGS, AGY_USAGE_SOURCE,
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let host = orch.models_runtime().host.clone();
+    let agy_path = match tokio::task::spawn_blocking(move || host.resolve_agy()).await {
+        Ok(Ok(path)) => path,
+        Ok(Err(error)) => {
+            return ProviderUsageSnapshot::error(
+                AGY_BACKEND_KEY,
+                AGY_USAGE_SOURCE,
+                error.to_string(),
+                None,
+            );
+        }
+        Err(error) => {
+            return ProviderUsageSnapshot::error(
+                AGY_BACKEND_KEY,
+                AGY_USAGE_SOURCE,
+                format!("Failed to resolve agy binary: {error}"),
+                None,
+            );
+        }
+    };
+
+    let home = cairn_common::paths::agy_home();
+    if let Err(error) = cairn_models::session::agy::launch::prepare_private_home(&home) {
+        return ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, error, None);
+    }
+
+    let mut command = tokio::process::Command::new(&agy_path);
+    command
+        .args(AGY_USAGE_ARGS)
+        .current_dir(&home)
+        .env("HOME", &home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (name, value) in AGY_LAUNCH_ENV {
+        command.env(name, value);
+    }
+    for name in FOREIGN_IDENTITY_ENV {
+        command.env_remove(name);
+    }
+
+    let output = match command.output().await {
+        Ok(output) => output,
+        Err(error) => {
+            return ProviderUsageSnapshot::error(
+                AGY_BACKEND_KEY,
+                AGY_USAGE_SOURCE,
+                format!("Failed to run agy usage: {error}"),
+                None,
+            );
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match parse_agy_usage_stream(&stdout, &stderr, output.status.code()) {
+        Ok(windows) => ProviderUsageSnapshot {
+            backend: AGY_BACKEND_KEY.to_string(),
+            source: AGY_USAGE_SOURCE.to_string(),
+            captured_at: now,
+            windows,
+            ..Default::default()
+        },
+        Err(AgyUsageError::AuthenticationRequired(message)) => {
+            let mut snapshot =
+                ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, message, None);
+            snapshot.error_kind = Some(ProviderUsageErrorKind::UsageProbeAuthentication);
+            snapshot
+        }
+        Err(AgyUsageError::Failed(message)) => {
+            ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, message, None)
+        }
     }
 }
 
@@ -1019,10 +1118,13 @@ mod tests {
         let declared = backend.declared_models();
         assert_eq!(
             declared.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            AGY_MODELS
+            cairn_models::types::catalog::AGY_MODELS
         );
         assert!(declared.iter().all(|model| !model.is_default
-            && model.context_window.is_none()
+            && model.context_window
+                == Some(cairn_models::types::catalog::AGY_GEMINI_4_CONTEXT_WINDOW)
+            && !model.supported_reasoning_efforts.is_empty()
+            && model.default_reasoning_effort.as_deref() == Some("high")
             && model.serves
                 == Some(vec![ServedVerb {
                     verb: Verb::Session,
@@ -1035,7 +1137,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_explicit_antigravity_model_is_offered_only_for_a_session() {
         use cairn_models::interface::{ModelScope, Models, OfferQuery};
-        use cairn_models::types::catalog::VerbKind;
+        use cairn_models::types::catalog::{VerbKind, AGY_MODELS};
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
         let mut enabled = orch.enabled_providers();
         enabled.push(AGY_BACKEND_KEY.to_string());
@@ -1045,7 +1147,7 @@ mod tests {
         })
         .unwrap();
         let catalog = orch.catalog(&ModelScope::default()).unwrap();
-        for slug in AGY_MODELS {
+        for slug in AGY_MODELS.iter().copied().chain(["gemini-4-neon-high"]) {
             let requested = format!("{AGY_BACKEND_KEY}/{slug}");
             assert!(
                 catalog
@@ -1079,7 +1181,11 @@ mod tests {
     #[test]
     fn a_gemini_model_selected_under_antigravity_never_lands_on_claude() {
         use crate::models::{Model, ModelSelection};
-        for slug in AGY_MODELS {
+        for slug in cairn_models::types::catalog::AGY_MODELS
+            .iter()
+            .copied()
+            .chain(["gemini-4-neon-high", "gemini-4-carbon-medium"])
+        {
             let selected = ModelSelection::new(AGY_BACKEND_KEY, Model::new(slug));
             assert_eq!(
                 super::super::effective_backend_name(Some(&selected), Some(slug)).as_deref(),

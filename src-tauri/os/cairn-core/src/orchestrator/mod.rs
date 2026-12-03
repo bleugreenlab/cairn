@@ -4338,11 +4338,17 @@ impl Orchestrator {
         let Some(snapshot) = snapshot else {
             // A provider that records no measured counts on its turns' rows
             // (Antigravity) may have recorded an estimate on its results.
-            let estimate = cairn_db::storage::get_latest_context_estimate(db, session_id)
+            let mut estimate = cairn_db::storage::get_latest_context_estimate(db, session_id)
                 .await
                 .inspect_err(|error| log::warn!("Failed to read a context estimate: {error}"))
                 .ok()
                 .flatten()?;
+            if estimate.context_window.is_none() {
+                estimate.context_window = self.context_window_for_context_tokens(
+                    &estimate.backend,
+                    estimate.model.as_deref(),
+                );
+            }
             if let Ok(mut guard) = self.context_token_snapshots.write() {
                 guard.insert(session_id.to_string(), estimate.clone());
             }

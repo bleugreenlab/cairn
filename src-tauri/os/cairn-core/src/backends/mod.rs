@@ -407,11 +407,11 @@ pub trait AgentBackend: Send + Sync {
     /// Whether this backend supports warm process retention
     fn supports_warm_processes(&self) -> bool;
 
-    /// Whether a live process takes a message only between turns. Such a
-    /// process is never written to while a turn runs: steering, notices and
-    /// pushes wait in Cairn's durable queue and reach it at the turn's end,
-    /// rather than being claimed at a tool boundary into a turn the model
-    /// cannot change.
+    /// Whether a live process takes direct stdin input only between turns.
+    /// Such a process is never written to on stdin while a turn runs (for
+    /// example a terminal-update push), because the CLI queues mid-turn stdin
+    /// as a separate turn instead of merging it. Queued messages piggybacked
+    /// onto Cairn's own MCP tool responses still deliver at tool boundaries.
     fn takes_input_only_between_turns(&self) -> bool {
         false
     }

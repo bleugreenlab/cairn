@@ -219,11 +219,19 @@ impl CatalogProvider {
     }
 
     fn discovered(&self, model: &str) -> Option<&DiscoveredModel> {
-        self.models
-            .as_ref()?
-            .models
+        let models = &self.models.as_ref()?.models;
+        models
             .iter()
             .find(|discovered| discovered.model == model || discovered.id == model)
+            .or_else(|| {
+                if self.descriptor.key != cairn_models_types::catalog::AGY_BACKEND_KEY {
+                    return None;
+                }
+                let base_id = cairn_models_types::catalog::agy_model_spec(model)?.id;
+                models
+                    .iter()
+                    .find(|discovered| discovered.model == base_id || discovered.id == base_id)
+            })
     }
 }
 
@@ -535,6 +543,13 @@ enum Tier {
     Canonical,
 }
 
+fn offer_matches_native(offer: &CatalogOffer, native: &str) -> bool {
+    offer.model == native
+        || (offer.provider == cairn_models_types::catalog::AGY_BACKEND_KEY
+            && cairn_models_types::catalog::agy_model_spec(native)
+                .is_some_and(|spec| spec.id == offer.model))
+}
+
 /// Resolve the most specific spelling before applying any capability or grant
 /// filters: a qualified native id, a provider's native id or slug, then a
 /// canonical id. A spelling reaches only the offers spelled that way.
@@ -545,7 +560,7 @@ fn matching_offers(
     native: &str,
 ) -> (Tier, Vec<CatalogOffer>) {
     let names_offer = |offer: &CatalogOffer| {
-        qualifier.is_some_and(|key| offer.provider == key && offer.model == native)
+        qualifier.is_some_and(|key| offer.provider == key && offer_matches_native(offer, native))
     };
     let spells =
         |offer: &CatalogOffer| offer.model == requested || offer.slug.as_deref() == Some(requested);
@@ -857,10 +872,9 @@ impl Catalog {
             requested: Some(requested),
             provider: match qualifier {
                 Some(key)
-                    if models
-                        .iter()
-                        .flat_map(|model| &model.offers)
-                        .any(|offer| offer.provider == key && offer.model == native) =>
+                    if models.iter().flat_map(|model| &model.offers).any(|offer| {
+                        offer.provider == key && offer_matches_native(offer, native)
+                    }) =>
                 {
                     Some(key)
                 }
