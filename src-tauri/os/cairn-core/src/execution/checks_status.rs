@@ -925,6 +925,86 @@ impl LaneProgress {
             }
         }
     }
+
+    /// [`Self::describe`] cut to what a reader acts on: the state, how long the
+    /// lane has been in it, and the reason the placement account leads with,
+    /// in at most [`LANE_SUMMARY_CHARS`] characters. Only a dispatching lane
+    /// carries a placement account; every other progress reads as described. Request and attempt ids,
+    /// the parked-since clock and refusals the fleet has since superseded are
+    /// left to the full account, which a surface rendering this must say where
+    /// to read.
+    pub(crate) fn summary(&self, now_unix_ms: u64) -> String {
+        let Self::Dispatching {
+            dispatch_phase,
+            label,
+            diagnostic,
+            since_unix_ms,
+        } = self
+        else {
+            return self.describe(now_unix_ms);
+        };
+        let label = label.as_deref().unwrap_or(dispatch_phase);
+        let head = match since_unix_ms {
+            Some(since) => format!(
+                "{label} for {}",
+                human_duration(now_unix_ms.saturating_sub(*since))
+            ),
+            None => label.to_string(),
+        };
+        let reasons: Vec<&str> = diagnostic
+            .as_deref()
+            .unwrap_or_default()
+            .split("; ")
+            .map(|clause| match clause.split_once("): ") {
+                Some((account, rest)) if account.starts_with("placement of request ") => rest,
+                _ => clause,
+            })
+            .map(str::trim)
+            .filter(|clause| {
+                !clause.is_empty()
+                    && !clause.starts_with("placement of request ")
+                    && !clause.starts_with("parked since ")
+                    && !clause.starts_with("superseded refusals: ")
+                    && !clause.starts_with("earlier declined by ")
+            })
+            .collect();
+        if reasons.is_empty() {
+            return clip_summary(&head, LANE_SUMMARY_CHARS);
+        }
+        let budget = LANE_SUMMARY_CHARS.saturating_sub(head.chars().count() + 2);
+        let mut reason = String::new();
+        for clause in &reasons {
+            let joined = if reason.is_empty() {
+                clause.to_string()
+            } else {
+                format!("{reason}; {clause}")
+            };
+            // A clause that would overrun is left out whole; only a first
+            // clause too long to fit alone is cut mid-sentence.
+            if joined.chars().count() > budget.saturating_sub(3) {
+                reason = if reason.is_empty() {
+                    clip_summary(clause, budget)
+                } else {
+                    format!("{reason}; \u{2026}")
+                };
+                break;
+            }
+            reason = joined;
+        }
+        // A head too long to leave the reason any room still keeps the bound.
+        clip_summary(&format!("{head}: {reason}"), LANE_SUMMARY_CHARS)
+    }
+}
+
+/// The most characters [`LaneProgress::summary`] spends on one lane.
+pub(crate) const LANE_SUMMARY_CHARS: usize = 300;
+
+fn clip_summary(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
+    format!("{}\u{2026}", kept.trim_end())
 }
 
 /// A review lane's progress from its wave's board, or `None` when the board

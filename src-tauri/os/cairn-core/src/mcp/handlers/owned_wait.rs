@@ -1718,10 +1718,13 @@ mod tests {
             "{value}"
         );
 
-        let section =
-            crate::execution::checks_turn_end::render_turn_end_checks_section(&orch, "child")
-                .await
-                .expect("a merged node's /checks is never blank");
+        let section = crate::execution::checks_turn_end::render_turn_end_checks_section(
+            &orch,
+            "child",
+            crate::execution::checks_turn_end::PlacementDetail::Full,
+        )
+        .await
+        .expect("a merged node's /checks is never blank");
         assert!(section.contains("rust-tests"), "{section}");
     }
 
@@ -1764,10 +1767,13 @@ mod tests {
                 .contains("no verdict recorded at this head"),
             "{value}"
         );
-        let section =
-            crate::execution::checks_turn_end::render_turn_end_checks_section(&orch, "child")
-                .await
-                .unwrap();
+        let section = crate::execution::checks_turn_end::render_turn_end_checks_section(
+            &orch,
+            "child",
+            crate::execution::checks_turn_end::PlacementDetail::Full,
+        )
+        .await
+        .unwrap();
         assert!(
             section.contains("lint: no verdict recorded at this head"),
             "{section}"
@@ -1812,9 +1818,13 @@ mod tests {
         assert_eq!(value["verdict"], "incomplete", "{value}");
         assert!(value["retired"]["head"].is_null(), "{value}");
 
-        crate::execution::checks_turn_end::render_turn_end_checks_section(&orch, "child")
-            .await
-            .unwrap();
+        crate::execution::checks_turn_end::render_turn_end_checks_section(
+            &orch,
+            "child",
+            crate::execution::checks_turn_end::PlacementDetail::Full,
+        )
+        .await
+        .unwrap();
     }
 
     /// Retirement is not a way around the arming refusal: a node that never had

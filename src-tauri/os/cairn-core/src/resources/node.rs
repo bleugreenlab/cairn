@@ -1258,7 +1258,13 @@ pub(super) async fn read_node_checks(
         out.push_str(&thread_checks_body(orch, project_key, name, &job.id).await);
         return out;
     }
-    match crate::execution::checks_turn_end::render_turn_end_checks_section(orch, &job.id).await {
+    match crate::execution::checks_turn_end::render_turn_end_checks_section(
+        orch,
+        &job.id,
+        crate::execution::checks_turn_end::PlacementDetail::Full,
+    )
+    .await
+    {
         Some(section) => {
             out.push('\n');
             out.push_str(section.trim_start_matches('\n'));
@@ -1328,8 +1334,12 @@ pub(super) async fn read_task_checks(
     };
     let uri = build_task_checks_uri(project_key, number, exec_seq, node_name, task_name);
     let mut out = format!("# Checks — {task_name}\n\n{uri}\n");
-    match crate::execution::checks_turn_end::render_turn_end_checks_section(orch, &task_job.id)
-        .await
+    match crate::execution::checks_turn_end::render_turn_end_checks_section(
+        orch,
+        &task_job.id,
+        crate::execution::checks_turn_end::PlacementDetail::Full,
+    )
+    .await
     {
         Some(section) => {
             out.push('\n');
@@ -3175,6 +3185,7 @@ async fn render_action_node(
         &action_run.id,
         &node_uri,
         diff_full,
+        None,
     )
     .await
     {
@@ -4069,9 +4080,21 @@ pub(super) async fn read_node_artifact(
     // section: body/state/review/mergeable/CI + per-file stats, plus a
     // merge/close/refresh actions block while the PR is open. Non-PR artifacts
     // (no merge_requests row) get nothing extra.
-    if let Some(section) =
-        crate::pr_data::actions::render_live_pr_section(orch, &job.id, &artifact_uri, diff_full)
-            .await
+    let artifact_data = artifact
+        .as_ref()
+        .and_then(|artifact| serde_json::from_str::<serde_json::Value>(&artifact.data).ok());
+    let artifact_body = artifact_data
+        .as_ref()
+        .and_then(|data| data.get("body"))
+        .and_then(serde_json::Value::as_str);
+    if let Some(section) = crate::pr_data::actions::render_live_pr_section(
+        orch,
+        &job.id,
+        &artifact_uri,
+        diff_full,
+        artifact_body,
+    )
+    .await
     {
         output.push_str("\n\n");
         output.push_str(&section);

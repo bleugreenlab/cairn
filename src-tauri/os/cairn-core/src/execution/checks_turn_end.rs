@@ -3326,10 +3326,12 @@ fn short_id(job_id: &str) -> &str {
 /// node's current sealed tree. Returns `None` when there is nothing to show (no
 /// resolvable worktree/tree, and neither a running suite nor any cached verdict) —
 /// callers omit the section entirely. Shared by the PR-node view and the `/checks`
-/// read projection.
+/// read projection; `detail` is how much of a queued lane's placement account
+/// each inlines.
 pub(crate) async fn render_turn_end_checks_section(
     orch: &Orchestrator,
     job_id: &str,
+    detail: PlacementDetail,
 ) -> Option<String> {
     if let Some(retired) = crate::execution::checks_status::node_retirement(orch, job_id).await {
         let statuses = crate::execution::checks_status::node_check_statuses(orch, job_id).await;
@@ -3365,10 +3367,26 @@ pub(crate) async fn render_turn_end_checks_section(
             "\n### Systematic checks\n\n{header}\n\nCurrent lanes could not be read.\n"
         ));
     };
+    // A summary needs somewhere the full account can be read; a node whose
+    // `/checks` cannot be addressed keeps the account inline instead.
+    let full_account = match detail {
+        PlacementDetail::Full => None,
+        PlacementDetail::Summary => {
+            match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
+                Ok(db) => crate::jobs::queries::home_uri_for_job(&db, job_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|home| format!("{home}/checks")),
+                Err(_) => None,
+            }
+        }
+    };
     let mut section = format_checks_section_under(
         Some(&header),
         &statuses,
         crate::execution::checks_status::WaveCadence::of(orch, job_id),
+        full_account.as_deref(),
     )?;
     // A red lane over declared outputs a replay left stale says so: the
     // regeneration failed, and the lane is red for that reason.
@@ -3405,26 +3423,15 @@ fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64
                 .and_then(CheckStatusBoard::executor)
                 .map(|machine| format!(", on {machine}"))
                 .unwrap_or_default();
-            let waits = status
-                .board
-                .as_ref()
-                .map(|board| {
-                    fleet_waits_line(
-                        board.snapshot().into_iter().filter_map(|entry| {
-                            crate::execution::checks_status::grouped_lane_progress(
-                                board,
-                                &entry.name,
-                                status.request_ids.get(&entry.name),
-                            )
-                        }),
-                        now,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    "Fleet dispatch progress has not yet been reported.".to_string()
-                });
+            // Each lane's own line carries its capacity or cell wait, so the
+            // header names none of them.
+            let unreported = if status.board.is_some() {
+                ""
+            } else {
+                "\n\nFleet dispatch progress has not yet been reported."
+            };
             format!(
-                "Review wave for `{head}`: submitted {} ago (attempt `{attempt}`){machine}\n\n{waits}",
+                "Review wave for `{head}`: submitted {} ago (attempt `{attempt}`){machine}{unreported}",
                 human_duration(now.saturating_sub(at))
             )
         }
@@ -3432,29 +3439,6 @@ fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64
             "Review wave for `{head}`: planned {} ago, not yet submitted (attempt `{attempt}`)",
             human_duration(now.saturating_sub(status.planned_at_unix_ms))
         ),
-    }
-}
-
-/// Use the lane projection's own dispatch facts, without conflating one placement
-/// group's wait with another group's execution. Equal group reports appear once.
-fn fleet_waits_line(
-    progress: impl IntoIterator<Item = crate::execution::checks_status::LaneProgress>,
-    now: u64,
-) -> String {
-    use crate::execution::checks_status::LaneProgress;
-    let waits: BTreeSet<String> = progress
-        .into_iter()
-        .filter(|progress| matches!(progress, LaneProgress::Dispatching { dispatch_phase, .. } if dispatch_phase != "running"))
-        .map(|progress| progress.describe(now))
-        .collect();
-    if waits.is_empty() {
-        "No fleet capacity or cell-preparation wait is currently reported; see lane progress below."
-            .to_string()
-    } else {
-        format!(
-            "Fleet/cell waits now: {}.",
-            waits.into_iter().collect::<Vec<_>>().join("; ")
-        )
     }
 }
 
@@ -3604,14 +3588,30 @@ pub(crate) fn format_checks_section(
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
     cadence: crate::execution::checks_status::WaveCadence,
 ) -> Option<String> {
-    format_checks_section_under(None, statuses, cadence)
+    format_checks_section_under(None, statuses, cadence, None)
+}
+
+/// How much of a queued lane's placement account a checks section inlines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementDetail {
+    /// Every lane's account whole: the `/checks` read, which is where the
+    /// summaries point.
+    Full,
+    /// Each lane's [`LaneProgress::summary`], with the node's `/checks` named
+    /// as where the full account is read.
+    ///
+    /// [`LaneProgress::summary`]: crate::execution::checks_status::LaneProgress::summary
+    Summary,
 }
 
 /// [`format_checks_section`] with a running wave's header line above its lanes.
+/// `full_account` is the `/checks` address of a section that summarizes its
+/// lanes' placement waits; `None` renders them whole.
 fn format_checks_section_under(
     header: Option<&str>,
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
     cadence: crate::execution::checks_status::WaveCadence,
+    full_account: Option<&str>,
 ) -> Option<String> {
     if statuses.is_empty() && header.is_none() {
         return None;
@@ -3624,7 +3624,7 @@ fn format_checks_section_under(
     if statuses.is_empty() {
         out.push_str("No lanes are present in this projection.\n");
     } else {
-        push_check_lines(&mut out, statuses, Some(cadence));
+        push_check_lines(&mut out, statuses, Some(cadence), full_account);
     }
     Some(out)
 }
@@ -3653,7 +3653,7 @@ fn format_retired_checks_section(
     ));
     match statuses {
         Some([]) => out.push_str("That head configured no checks.\n"),
-        Some(statuses) => push_check_lines(&mut out, statuses, None),
+        Some(statuses) => push_check_lines(&mut out, statuses, None, None),
         None => out.push_str("Its recorded lanes could not be read just now.\n"),
     }
     out
@@ -3667,15 +3667,28 @@ fn format_retired_checks_section(
 /// `pending` while a wave of its cadence is in flight and `absent` when none
 /// is, and a run that ended without a verdict reads as `died` or `breaker`,
 /// never as a red. `cadence` is `None` for a retired node, whose rowless lanes
-/// will never get a verdict.
+/// will never get a verdict. With `full_account`, an in-flight lane reads as
+/// its progress summary, and the section names that address once beneath
+/// any lane whose summary left part of its account out.
 fn push_check_lines(
     out: &mut String,
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
     cadence: Option<crate::execution::checks_status::WaveCadence>,
+    full_account: Option<&str>,
 ) {
     use crate::execution::checks_status::{
         format_status_annotation, formatted_failure_names, lane_existence, LaneExistence,
-        NodeCheckState,
+        LaneProgress, NodeCheckState,
+    };
+    let now = now_unix_ms();
+    let mut summarized = false;
+    let mut progress_line = |progress: &LaneProgress| match full_account {
+        Some(_) => {
+            let summary = progress.summary(now);
+            summarized |= summary != progress.describe(now);
+            summary
+        }
+        None => progress.describe(now),
     };
     for status in statuses {
         let existence = lane_existence(status, cadence.unwrap_or_default());
@@ -3753,11 +3766,9 @@ fn push_check_lines(
             }
             NodeCheckState::Running => {
                 match &status.progress {
-                    Some(progress) => out.push_str(&format!(
-                        "- {}: {}\n",
-                        status.name,
-                        progress.describe(now_unix_ms())
-                    )),
+                    Some(progress) => {
+                        out.push_str(&format!("- {}: {}\n", status.name, progress_line(progress)))
+                    }
                     None => out.push_str(&format!("- {}: _running\u{2026}_\n", status.name)),
                 }
                 if let Some(tail) = status
@@ -3781,11 +3792,9 @@ fn push_check_lines(
                     status.name
                 )),
                 (Some(_), _) => match &status.progress {
-                    Some(progress) => out.push_str(&format!(
-                        "- {}: {}\n",
-                        status.name,
-                        progress.describe(now_unix_ms())
-                    )),
+                    Some(progress) => {
+                        out.push_str(&format!("- {}: {}\n", status.name, progress_line(progress)))
+                    }
                     None => out.push_str(&format!("- {}: pending\n", status.name)),
                 },
             },
@@ -3815,6 +3824,11 @@ fn push_check_lines(
                 out.push_str(&format!("- {}: {notice}\n", status.name));
             }
         }
+    }
+    if let (true, Some(uri)) = (summarized, full_account) {
+        out.push_str(&format!(
+            "\nPlacement waits are summarized; each lane's full placement account is at {uri}.\n"
+        ));
     }
 }
 
@@ -5737,10 +5751,70 @@ mod tests {
 
     use crate::execution::checks_status::WaveCadence;
 
+    /// A dispatching lane's line keeps the machine and slot it runs on, and a
+    /// queued lane's placement account appears once: whole on `/checks`, and
+    /// as a bounded summary naming `/checks` where the PR read inlines it.
     #[test]
     fn checks_and_pr_lane_lines_keep_machine_and_slot() {
         use crate::execution::checks_settlement::{ChecksSnapshot, Moving, Settlement};
-        use crate::execution::checks_status::LaneProgress;
+        use crate::execution::checks_status::{LaneProgress, LANE_SUMMARY_CHARS};
+        let reason = "every eligible machine is provisioning another cell for this project";
+        let refusals = (0..10)
+            .map(|n| format!("linux-{n}: no announced room fits: needs 39 GiB (room #{n})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let account = format!(
+            "{reason}; parked since 09:12:03Z; placement of request \
+             8f0c2e9a-5b1d-4c3e-9f00-0000000000a1 (attempt 3c7d): {refusals}; \
+             superseded refusals: linux-2 declined, room #3 announced since"
+        );
+        let mut queued = status("rust-tests", NodeCheckState::Running);
+        queued.progress = Some(LaneProgress::Dispatching {
+            dispatch_phase: "queued".into(),
+            label: Some("queued".into()),
+            diagnostic: Some(account.clone()),
+            since_unix_ms: Some(now_unix_ms() - 12 * 60_000 - 30_000),
+        });
+        let checks = "cairn://p/cairn/1/1/builder/checks";
+        let section = |full_account| {
+            format_checks_section_under(
+                Some("Review wave for `abc`: submitted 13m ago (attempt `a`)"),
+                std::slice::from_ref(&queued),
+                WaveCadence::default(),
+                full_account,
+            )
+            .unwrap()
+        };
+        let full = section(None);
+        assert_eq!(full.matches(&account).count(), 1, "{full}");
+        let summarized = section(Some(checks));
+        let summary = summarized
+            .lines()
+            .find_map(|line| line.strip_prefix("- rust-tests: "))
+            .unwrap();
+        assert!(summary.chars().count() <= LANE_SUMMARY_CHARS, "{summary}");
+        assert!(
+            summary.starts_with("queued for 12m 3") && summary.contains(reason),
+            "{summary}"
+        );
+        for left_out in ["8f0c2e9a", "parked since", "superseded", "linux-9"] {
+            assert!(!summarized.contains(left_out), "{left_out}: {summarized}");
+        }
+        assert_eq!(summarized.matches(checks).count(), 1, "{summarized}");
+        // The bound holds whatever the head; other progress is never cut.
+        let long_label = LaneProgress::Dispatching {
+            dispatch_phase: "queued".into(),
+            label: Some("q".repeat(400)),
+            diagnostic: Some(account.clone()),
+            since_unix_ms: None,
+        };
+        assert!(long_label.summary(0).chars().count() <= LANE_SUMMARY_CHARS);
+        let finished = LaneProgress::Finished {
+            since_unix_ms: None,
+            annotation: Some("f".repeat(400)),
+        };
+        assert_eq!(finished.summary(0), finished.describe(0));
+
         for slot in ["cell-2", "pending"] {
             let mut lane = status("rust", NodeCheckState::Running);
             lane.progress = Some(LaneProgress::Dispatching {

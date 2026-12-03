@@ -2022,10 +2022,15 @@ mod tests {
         );
         assert_eq!(fx.mr().await, ("merged".into(), Some(landing.to_string())));
         assert_eq!(fx.issue().await, "merged");
-        let section =
-            super::super::render_live_pr_section(orch, fx.action_run, "cairn://p/gh/1/1/pr", false)
-                .await
-                .unwrap();
+        let section = super::super::render_live_pr_section(
+            orch,
+            fx.action_run,
+            "cairn://p/gh/1/1/pr",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(section.contains("State: MERGED"), "{section}");
         let cached = crate::merge_requests::queries::get_by_action_run_id(&fx.db, fx.action_run)
             .await

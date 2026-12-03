@@ -724,7 +724,7 @@ async fn try_resolve_and_render_are_none_for_non_pr_job() {
     // No merge_requests row for this job.
     let (_cfg, orch) = orchestrator_with_http(db, MockHttpClient::new()).await;
 
-    let section = actions::render_live_pr_section(&orch, &job, "cairn://x", false).await;
+    let section = actions::render_live_pr_section(&orch, &job, "cairn://x", false, None).await;
     assert!(
         section.is_none(),
         "non-PR artifact should get no live PR section"
@@ -856,18 +856,35 @@ async fn render_live_pr_section_includes_actions_and_honors_diff_full() {
     let (_cfg, orch) = orchestrator_with_http(db, http).await;
 
     let uri = "cairn://p/rv/1/1/builder/pr";
-    let default = actions::render_live_pr_section(&orch, &job, uri, false)
+    let default = actions::render_live_pr_section(&orch, &job, uri, false, None)
         .await
         .expect("PR artifact should yield a section");
     assert!(default.contains("src/lib.rs"));
     // Default omits patch text.
     assert!(!default.contains("```diff"));
 
-    let full = actions::render_live_pr_section(&orch, &job, uri, true)
+    let full = actions::render_live_pr_section(&orch, &job, uri, true, None)
         .await
         .unwrap();
     assert!(full.contains("```diff"));
     assert!(full.contains("+new"));
+    assert!(default.contains("### Live PR description\n\nA description"));
+    for (artifact_body, visible) in [
+        (Some(" \nA description\n "), false),
+        (Some("A different description"), true),
+        (Some(""), true),
+    ] {
+        let section = actions::render_live_pr_section(&orch, &job, uri, false, artifact_body)
+            .await
+            .unwrap();
+        assert_eq!(
+            section.contains("### Live PR description"),
+            visible,
+            "{section}"
+        );
+        assert_eq!(section.contains("A description"), visible, "{section}");
+        assert!(section.contains("src/lib.rs"), "{section}");
+    }
 }
 
 /// A merged pull request as GitHub reports it, carrying the merge commit.
@@ -941,9 +958,10 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
     let (_cfg, orch) = orchestrator_with_http(db, http).await;
     let db = &orch.db.local;
 
-    let section = actions::render_live_pr_section(&orch, &action_run, "cairn://p/gh/1/1/pr", false)
-        .await
-        .expect("the pr node renders its pull request");
+    let section =
+        actions::render_live_pr_section(&orch, &action_run, "cairn://p/gh/1/1/pr", false, None)
+            .await
+            .expect("the pr node renders its pull request");
     assert!(!section.contains("failed to refresh"), "{section}");
     assert!(section.contains("State: MERGED"), "{section}");
     assert!(
@@ -1524,7 +1542,7 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
     provision_jj_conflict(&bin, &config_dir, repo.path());
 
     let section =
-        actions::render_live_pr_section(&orch, &job, "cairn://p/rvcs/1/1/builder/pr", false)
+        actions::render_live_pr_section(&orch, &job, "cairn://p/rvcs/1/1/builder/pr", false, None)
             .await
             .expect("PR artifact should yield a section");
 
@@ -1594,10 +1612,15 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
     provision_jj_merge(&config_dir, repo.path());
     let branch_head = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
 
-    let section =
-        actions::render_live_pr_section(&orch, &job, "cairn://p/rvstale/1/1/builder/pr", false)
-            .await
-            .expect("PR artifact should yield a section");
+    let section = actions::render_live_pr_section(
+        &orch,
+        &job,
+        "cairn://p/rvstale/1/1/builder/pr",
+        false,
+        None,
+    )
+    .await
+    .expect("PR artifact should yield a section");
 
     assert!(
         section.contains("Mergeable: UNKNOWN"),

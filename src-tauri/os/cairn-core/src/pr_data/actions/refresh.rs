@@ -1675,6 +1675,7 @@ fn render_unbound_section(
     read_at: i64,
     now: i64,
     artifact_uri: &str,
+    artifact_body: Option<&str>,
 ) -> String {
     let local_only = matches!(unbound.publication, Some(Publication::LocalOnly));
     let mut out = if local_only {
@@ -1707,8 +1708,11 @@ fn render_unbound_section(
             failure.trim()
         ));
     }
-    if let Some(body) = cache.body.as_deref().filter(|b| !b.is_empty()) {
-        out.push_str("\n### Description\n\n");
+    if let Some(body) = cache.body.as_deref().filter(|body| {
+        !body.trim().is_empty()
+            && artifact_body.is_none_or(|artifact| body.trim() != artifact.trim())
+    }) {
+        out.push_str("\n### Live PR description\n\n");
         out.push_str(body);
         out.push('\n');
     }
@@ -1749,12 +1753,14 @@ fn check_icon(state: &CheckState) -> &'static str {
 /// same unchanged pull request — including this one — gets it for free. When the
 /// PR is open, an `## actions` block advertising merge/close/refresh is appended.
 /// `artifact_uri` is the `/pr` URI used in the action examples; `diff_full`
-/// inlines the full patch text per file.
+/// inlines the full patch text per file. `artifact_body` is the stored description
+/// already rendered above this section, not the artifact's full rendered markdown.
 pub async fn render_live_pr_section(
     orch: &Orchestrator,
     job_id: &str,
     artifact_uri: &str,
     diff_full: bool,
+    artifact_body: Option<&str>,
 ) -> Option<String> {
     // Route to the owning database (team replica or private DB). A team node's
     // `merge_requests` row lives in its replica; a closed replica yields no PR
@@ -1782,7 +1788,14 @@ pub async fn render_live_pr_section(
     let cache = &hydrated_cache;
     let now = chrono::Utc::now().timestamp();
     if let Some(unbound) = snapshot.unbound.as_ref() {
-        let mut out = render_unbound_section(cache, unbound, snapshot.read_at, now, artifact_uri);
+        let mut out = render_unbound_section(
+            cache,
+            unbound,
+            snapshot.read_at,
+            now,
+            artifact_uri,
+            artifact_body,
+        );
         if let Some(note) = snapshot
             .conflict_observation
             .as_ref()
@@ -1920,8 +1933,11 @@ pub async fn render_live_pr_section(
         }
     }
 
-    if let Some(body) = cache.body.as_deref().filter(|b| !b.is_empty()) {
-        out.push_str("\n### Description\n\n");
+    if let Some(body) = cache.body.as_deref().filter(|body| {
+        !body.trim().is_empty()
+            && artifact_body.is_none_or(|artifact| body.trim() != artifact.trim())
+    }) {
+        out.push_str("\n### Live PR description\n\n");
         out.push_str(body);
         out.push('\n');
     }
@@ -1935,8 +1951,13 @@ pub async fn render_live_pr_section(
 
     // Turn-end (when:idle/when:review) project checks: live log tail while a suite
     // is in flight, else the cached per-check verdicts for this node's sealed tree.
-    if let Some(section) =
-        crate::execution::checks_turn_end::render_turn_end_checks_section(orch, job_id).await
+    // Queued lanes' placement accounts are summarized here; `/checks` has them whole.
+    if let Some(section) = crate::execution::checks_turn_end::render_turn_end_checks_section(
+        orch,
+        job_id,
+        crate::execution::checks_turn_end::PlacementDetail::Summary,
+    )
+    .await
     {
         out.push_str(&section);
     }
@@ -2773,7 +2794,7 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        let section = render_live_pr_section(&orch, "job-u", "cairn://test/pr", false)
+        let section = render_live_pr_section(&orch, "job-u", "cairn://test/pr", false, None)
             .await
             .unwrap();
         assert!(section.contains("Mergeable: MERGEABLE"), "{section}");
@@ -3162,10 +3183,15 @@ mod tests {
                         .get_or_compute("builder-job", || async { Some(snapshot.clone()) })
                         .await
                         .unwrap();
-                    let section =
-                        render_live_pr_section(&orch, "builder-job", "cairn://test/pr", false)
-                            .await
-                            .unwrap();
+                    let section = render_live_pr_section(
+                        &orch,
+                        "builder-job",
+                        "cairn://test/pr",
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap();
                     assert!(
                         section.contains(if merged { "MERGED" } else { "CLOSED" }),
                         "{section}"
@@ -3246,11 +3272,27 @@ mod tests {
             .await
             .unwrap();
 
-        let section = render_live_pr_section(&orch, "job-u", "cairn://x/pr", false)
+        let section = render_live_pr_section(&orch, "job-u", "cairn://x/pr", false, None)
             .await
             .expect("a job with a merge request yields a section");
 
         assert!(section.contains("No commits between"), "{section}");
+        assert!(
+            section.contains("### Live PR description\n\nBody"),
+            "{section}"
+        );
+        for (artifact_body, visible) in [(Some(" \nBody\n "), false), (Some("Other"), true)] {
+            let section =
+                render_live_pr_section(&orch, "job-u", "cairn://x/pr", false, artifact_body)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                section.contains("### Live PR description"),
+                visible,
+                "{section}"
+            );
+            assert!(section.contains("No commits between"), "{section}");
+        }
     }
 
     /// A project with no GitHub remote is not "unpublished": its branch IS the
