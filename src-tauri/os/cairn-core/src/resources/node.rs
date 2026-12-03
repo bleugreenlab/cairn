@@ -473,17 +473,32 @@ async fn load_work_standing(
 
 /// The sentence beneath a node's header when its turn ended without the output
 /// it owes (`execution::missing_output`). A mark, not an alert: the summary
-/// says why the node stopped, for how long, and that it will not resume by
-/// itself (only a delegated task is re-prompted for a missing output).
+/// says why the node stopped, for how long, whether Cairn has asked it for the
+/// output (`execution::handoff_followup`), and that it will not resume by
+/// itself once that one steer is spent.
 fn missing_output_line(
     missing: &crate::execution::missing_output::BlockedOnOutput,
     now: i64,
 ) -> String {
-    format!(
-        "Blocked: its turn ended without `{}` {} ago. Nothing resumes it until someone messages it.\n\n",
-        missing.what(),
-        crate::clock::format_elapsed(now.saturating_sub(missing.since).max(0))
-    )
+    let what = missing.what();
+    let ago = crate::clock::format_elapsed(now.saturating_sub(missing.since).max(0));
+    if missing.unhanded_since.is_some() {
+        format!(
+            "Idle without handoff: its turn ended without `{what}` {ago} ago, after Cairn had asked \
+             it once to write it. Nothing has been handed off, and nothing resumes it until \
+             someone messages it.\n\n"
+        )
+    } else if missing.steered {
+        format!(
+            "Blocked: its turn ended without `{what}` {ago} ago. Cairn has asked it once to write \
+             it.\n\n"
+        )
+    } else {
+        format!(
+            "Blocked: its turn ended without `{what}` {ago} ago. Nothing resumes it until someone \
+             messages it.\n\n"
+        )
+    }
 }
 
 /// The missing-output line for a top-level job, or nothing. Best-effort: a

@@ -83,19 +83,29 @@ fn reprompt_text(artifact_name: &str) -> String {
 }
 
 /// A job's latest turn, as the job-status derivation orders it.
-struct WorkTurn {
-    id: String,
-    state: String,
+pub(crate) struct WorkTurn {
+    pub(crate) id: String,
+    pub(crate) state: String,
     /// The turn, or the run it ran on, was stopped by the operator.
-    user_stopped: bool,
-    created_at: i64,
-    sequence: i64,
+    pub(crate) user_stopped: bool,
+    pub(crate) created_at: i64,
+    pub(crate) sequence: i64,
     /// Cut off mid-work by the watchdog or the provider rather than ended by
     /// anyone's decision: it owes its `return` as a completed turn does.
-    truncated: bool,
+    pub(crate) truncated: bool,
 }
 
-async fn latest_work_turn(
+impl WorkTurn {
+    /// The turn ended its work by itself: completed, or cut off mid-work. A
+    /// turn that yielded on a wait, failed, or was stopped by the operator did
+    /// not, and owes nothing yet.
+    pub(crate) fn ended_owing_output(&self) -> bool {
+        let ended = self.state == "complete" || (self.state == "interrupted" && self.truncated);
+        ended && !self.user_stopped
+    }
+}
+
+pub(crate) async fn latest_work_turn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkTurn>> {
@@ -142,9 +152,10 @@ where
     async move { Ok(row.await?.is_some()) }
 }
 
-/// Whether the latest work turn saw the re-prompt: it is the turn the
-/// re-prompt's push was delivered into, or a later one. An undelivered push
-/// was never seen, whatever turns have ended since it was queued.
+/// Whether the latest work turn saw the system direct sent under
+/// `idempotency_key`: it is the turn that direct's push was delivered into, or
+/// a later one. An undelivered push was never seen, whatever turns have ended
+/// since it was queued.
 ///
 /// A delivery stamp whose event is gone was archived with its execution
 /// ([`cairn_db::storage::history_pack::evict`]): a stamp and its carrying event
@@ -152,13 +163,13 @@ where
 /// (`cairn_attention::push::revert_delivery`), so the evictor is what removes
 /// one alone. Its scope had no live run when archived, so the delivery precedes
 /// every turn that can end now, and it was seen.
-async fn reprompt_seen_by(
+pub(crate) async fn system_direct_seen_by(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
+    idempotency_key: &str,
     latest: &WorkTurn,
 ) -> DbResult<bool> {
-    let message_id =
-        crate::messages::delivery::system_direct_once_message_id(&reprompt_idempotency_key(job_id));
+    let message_id = crate::messages::delivery::system_direct_once_message_id(idempotency_key);
     let key = crate::orchestrator::attention_push::direct_push_key(&message_id, None);
     let mut rows = conn
         .query(
@@ -238,13 +249,10 @@ async fn settle_conn(
     {
         return Ok(MissingReturn::NotOwed);
     }
-    // A turn that yielded on a wait, failed, or was stopped by the operator did
-    // not end normally, and owes nothing yet.
     let Some(latest) = latest_work_turn(conn, job_id).await? else {
         return Ok(MissingReturn::NotOwed);
     };
-    let ended = latest.state == "complete" || (latest.state == "interrupted" && latest.truncated);
-    if !ended || latest.user_stopped {
+    if !latest.ended_owing_output() {
         return Ok(MissingReturn::NotOwed);
     }
     // A task whose own delegated children are still live is waiting on them,
@@ -286,7 +294,9 @@ async fn settle_conn(
         }
         Some(asked_at) if asked_at == latest.id => Ok(MissingReturn::AwaitingReply),
         Some(_) => {
-            if !reprompt_seen_by(conn, job_id, &latest).await? {
+            if !system_direct_seen_by(conn, job_id, &reprompt_idempotency_key(job_id), &latest)
+                .await?
+            {
                 return Ok(MissingReturn::AwaitingReply);
             }
             let marked = conn
@@ -331,7 +341,9 @@ mod tests {
             sequence: 9,
             truncated: false,
         };
-        assert!(!reprompt_seen_by(&conn, "task", &latest).await.unwrap());
+        let key = reprompt_idempotency_key("task");
+        let seen = || system_direct_seen_by(&conn, "task", &key, &latest);
+        assert!(!seen().await.unwrap());
 
         let message_id = crate::messages::delivery::system_direct_once_message_id(
             &reprompt_idempotency_key("task"),
@@ -344,10 +356,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            !reprompt_seen_by(&conn, "task", &latest).await.unwrap(),
-            "queued, never delivered"
-        );
+        assert!(!seen().await.unwrap(), "queued, never delivered");
 
         conn.execute(
             "UPDATE attention_pushes SET delivered_event_id = 'archived-delivery'",
@@ -355,9 +364,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            reprompt_seen_by(&conn, "task", &latest).await.unwrap(),
-            "delivered by an event no longer hot"
-        );
+        assert!(seen().await.unwrap(), "delivered by an event no longer hot");
     }
 }

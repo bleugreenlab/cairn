@@ -9,10 +9,12 @@
 //! stored, so the mark can never drift from the status, and a job that was
 //! blocked before this read existed is marked the first time it is read.
 //!
-//! It is a mark and never a send. The census and the node summary read it; no
-//! message, push, wake or re-prompt follows from it. The notification center
-//! does not list it: the job waits on its own agent, not the operator
-//! (tenet 1314).
+//! Reading it is never a send. The census and the node summary read it, and the
+//! notification center does not list it: the job waits on its own agent, not
+//! the operator (tenet 1314). The one send on this fact happens at the node's
+//! own turn end, in [`crate::execution::handoff_followup`]: one steer to the
+//! node, then, if the steered turn also ends without the output, the
+//! idle-without-handoff mark this read reports and a push to the node's parent.
 //!
 //! ## Exclusive with approvals
 //!
@@ -54,6 +56,11 @@ pub struct BlockedOnOutput {
     /// When the work turn that owed the output ended (the job's last update
     /// when no turn records an end).
     pub since: i64,
+    /// Cairn has sent the node its one steer for the output.
+    pub steered: bool,
+    /// When a turn that saw the steer also ended without the output, marking
+    /// the node idle without handoff.
+    pub unhanded_since: Option<i64>,
 }
 
 impl BlockedOnOutput {
@@ -70,7 +77,8 @@ impl BlockedOnOutput {
 /// plan.
 const CANDIDATES_SQL: &str =
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
-        e.seq, i.number, p.key, j.execution_id, j.recipe_node_id, j.updated_at
+        e.seq, i.number, p.key, j.execution_id, j.recipe_node_id, j.updated_at,
+        j.handoff_followup_turn_id IS NOT NULL, j.handoff_unwritten_at
    FROM jobs j
    CROSS JOIN executions e INDEXED BY idx_executions_hold_facts ON e.id = j.execution_id
    CROSS JOIN issues i ON i.id = j.issue_id
@@ -147,6 +155,8 @@ pub async fn blocked_on_output_conn(
                     node_uri,
                     output_name: None,
                     since: 0,
+                    steered: row.i64(10)? != 0,
+                    unhanded_since: row.opt_i64(11)?,
                 },
                 execution_id: row.text(7)?,
                 node_id: row.text(8)?,
@@ -314,6 +324,8 @@ pub(crate) mod tests {
                 node_uri: "cairn://p/prj/4/1/planner".into(),
                 output_name: Some("plan".into()),
                 since: 500,
+                steered: false,
+                unhanded_since: None,
             }]
         );
         for scope in [

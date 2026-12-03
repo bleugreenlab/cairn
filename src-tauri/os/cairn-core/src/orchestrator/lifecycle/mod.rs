@@ -22,6 +22,7 @@
 mod backend_turn;
 mod child_attention;
 mod child_stall;
+mod child_unhanded;
 mod child_unresumed;
 mod common;
 mod finalize;
@@ -45,6 +46,7 @@ pub(crate) use backend_turn::{
 
 pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
 pub(crate) use child_stall::{render_stall_push_body, sweep_stalled_children};
+pub(crate) use child_unhanded::render_unhanded_push_body;
 pub(crate) use child_unresumed::{render_unresumed_push_body, sweep_unresumed_children};
 #[cfg(test)]
 pub(crate) use common::interrupt_turn;
@@ -130,6 +132,11 @@ mod child_stall_tests;
 /// is one wake however many ticks and boots observe it.
 #[cfg(test)]
 mod child_unresumed_tests;
+/// cairn/8038: a recipe node whose turn ends without its terminal artifact is
+/// steered once, then marked idle without handoff with its parent told, and
+/// self-suspended or finished nodes are left alone.
+#[cfg(test)]
+mod handoff_followup_tests;
 #[cfg(test)]
 mod watchdog_recovery_tests;
 

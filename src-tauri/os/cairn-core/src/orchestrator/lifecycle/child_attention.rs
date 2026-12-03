@@ -67,14 +67,17 @@ pub(crate) async fn tell_child_watchers(
 /// narrow their fact kinds.
 fn child_fact_kind(key: &str) -> &'static str {
     use cairn_attention::push::{
-        CHILD_STALL_PUSH_PREFIX, CHILD_UNOWNED_PUSH_PREFIX, CHILD_UNRESUMED_PUSH_PREFIX,
+        CHILD_STALL_PUSH_PREFIX, CHILD_UNHANDED_PUSH_PREFIX, CHILD_UNOWNED_PUSH_PREFIX,
+        CHILD_UNRESUMED_PUSH_PREFIX,
     };
     use cairn_attention::wakes::{
-        FACT_KIND_CHILD_STALLED, FACT_KIND_CHILD_UNOWNED, FACT_KIND_CHILD_UNRESUMED,
+        FACT_KIND_CHILD_STALLED, FACT_KIND_CHILD_UNHANDED, FACT_KIND_CHILD_UNOWNED,
+        FACT_KIND_CHILD_UNRESUMED,
     };
     match key.split_once(':').map_or(key, |(prefix, _)| prefix) {
         CHILD_UNRESUMED_PUSH_PREFIX => FACT_KIND_CHILD_UNRESUMED,
         CHILD_UNOWNED_PUSH_PREFIX => FACT_KIND_CHILD_UNOWNED,
+        CHILD_UNHANDED_PUSH_PREFIX => FACT_KIND_CHILD_UNHANDED,
         CHILD_STALL_PUSH_PREFIX => FACT_KIND_CHILD_STALLED,
         _ => FACT_KIND_CHILD_STALLED,
     }

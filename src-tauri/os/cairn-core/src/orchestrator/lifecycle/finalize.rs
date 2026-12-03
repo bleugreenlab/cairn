@@ -172,6 +172,7 @@ fn finish_warm_transition(orch: &Orchestrator, run_id: &str) -> bool {
         }
         reduce_nodeless_delegated_child(orch, &job_id);
         settle_missing_return(orch, &job_id, run_id);
+        settle_missing_handoff(orch, &job_id, run_id);
         reconcile_warm_codex_goal_from_job(orch, run_id, &job_id);
         // Turn-end: the agent went idle. Emit a fact-driven event so any
         // in-flight `watch` learns the issue is actionable (or resolved)
@@ -486,6 +487,35 @@ fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) {
         }
         Ok(MissingReturn::NotOwed | MissingReturn::AwaitingReply) => {}
         Err(error) => log::warn!("Failed to settle task {short}'s missing `return`: {error}"),
+    }
+}
+
+/// A recipe node owes its declared terminal artifact: settle a turn end that
+/// left it unwritten (`execution::handoff_followup`). Same placement as
+/// [`settle_missing_return`]: after the recompute that derives the missing
+/// output Blocked, before the idle flush that delivers the steer it queues.
+fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) {
+    use crate::execution::handoff_followup::MissingHandoff;
+    let short = &job_id[..job_id.len().min(8)];
+    match crate::execution::handoff_followup::settle_missing_handoff(orch, job_id, run_id) {
+        Ok(MissingHandoff::Asked) => {
+            log::info!("Node {short} ended its turn without its handoff artifact; steered it once");
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "messages", "action": "insert"}),
+            );
+            orch.notifier.emit_change("attention_pushes");
+        }
+        Ok(MissingHandoff::Unhanded(node)) => {
+            log::info!("Node {short} ended without its handoff artifact after its steer; idle without handoff");
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "jobs", "action": "update"}),
+            );
+            super::child_unhanded::tell_parent_unhanded(orch, job_id, &node);
+        }
+        Ok(MissingHandoff::NotOwed | MissingHandoff::AwaitingReply) => {}
+        Err(error) => log::warn!("Failed to settle node {short}'s missing handoff: {error}"),
     }
 }
 

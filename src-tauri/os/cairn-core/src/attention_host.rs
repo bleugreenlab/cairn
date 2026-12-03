@@ -147,6 +147,15 @@ impl AttentionHost for CoreAttentionHost {
                 )
                 .await
             }
+            ContentRequest::ChildUnhanded {
+                recipient,
+                reference,
+            } => {
+                crate::orchestrator::lifecycle::render_unhanded_push_body(
+                    &self.0, recipient, reference,
+                )
+                .await
+            }
         }
     }
     async fn reference(&self, uri: &str) -> Option<cairn_common::references::ReferenceEntry> {

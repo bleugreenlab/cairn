@@ -55,6 +55,10 @@ pub const FACT_KIND_CHILD_UNRESUMED: &str = "child_unresumed";
 /// could not continue it on its own: its automatic continuations are spent, the
 /// one it dispatched did not start, or its provider's liveness is unknown.
 pub const FACT_KIND_CHILD_UNOWNED: &str = "child_unowned";
+/// A child recipe node is idle without handoff: it ended a work turn without
+/// its terminal artifact, was steered once, and ended the next one without it
+/// too. Nothing resumes it automatically after that, so its parent decides.
+pub const FACT_KIND_CHILD_UNHANDED: &str = "child_unhanded";
 
 /// Whether a job status is one the projection will never move again on its own.
 ///
@@ -81,6 +85,7 @@ pub const DEFAULT_CHILD_FACT_KINDS: &[&str] = &[
     FACT_KIND_CHILD_STALLED,
     FACT_KIND_CHILD_UNRESUMED,
     FACT_KIND_CHILD_UNOWNED,
+    FACT_KIND_CHILD_UNHANDED,
 ];
 pub const REVIEW_LEGACY_FACT_KINDS: &[&str] = &["agent_idle_with_work", "pr_state_change"];
 

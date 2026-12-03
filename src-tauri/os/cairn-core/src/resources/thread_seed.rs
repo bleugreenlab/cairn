@@ -2516,6 +2516,9 @@ struct CensusMissingOutput {
     what: String,
     /// When the turn that owed it ended.
     since: i64,
+    /// The node was steered once for it and ended another turn without it
+    /// (`execution::handoff_followup`): nothing will resume it automatically.
+    unhanded: bool,
 }
 
 impl CensusMissingOutput {
@@ -2523,6 +2526,9 @@ impl CensusMissingOutput {
     /// anyone, so the age alone says how long the node has been stopped.
     fn facet(&self, now: i64) -> String {
         let age = crate::clock::format_elapsed(now.saturating_sub(self.since).max(0));
+        if self.unhanded {
+            return format!("idle without handoff: no {} · {age}", self.what);
+        }
         format!("no {} · {age}", self.what)
     }
 }
@@ -2601,7 +2607,13 @@ impl ChildStatus {
         let blocked = self
             .missing_outputs
             .first()
-            .map(|missing| format!(" · blocked: no {}", missing.what))
+            .map(|missing| {
+                if missing.unhanded {
+                    format!(" · idle without handoff: no {}", missing.what)
+                } else {
+                    format!(" · blocked: no {}", missing.what)
+                }
+            })
             .unwrap_or_default();
         let failure = if self.failures.is_empty() {
             String::new()
@@ -2859,6 +2871,7 @@ async fn load_children(
                     node: missing.node_name.clone(),
                     what: missing.what().to_string(),
                     since: missing.since,
+                    unhanded: missing.unhanded_since.is_some(),
                 });
             }
         }
