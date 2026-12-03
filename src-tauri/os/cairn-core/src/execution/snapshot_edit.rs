@@ -112,7 +112,7 @@ pub async fn update_execution_agent(
         for job_id in &job_ids {
             let is_thread_session = db
                 .query_text(
-                    &format!(
+                    format!(
                         "SELECT id FROM jobs j WHERE id = ?1 AND j.thread_id IS NOT NULL AND {}",
                         crate::threads::SESSION_JOB_SHAPE
                     ),
