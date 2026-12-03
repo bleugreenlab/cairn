@@ -523,7 +523,7 @@ mod tests {
             "cairn://p/thr/design-review/eras",
             "cairn://p/thr/design-review/chat",
             &job_id,
-            50,
+            Some(50),
             0,
         )
         .await;

@@ -1458,51 +1458,61 @@ async fn archived_turns(db: &LocalDb, turn_ids: &[String]) -> DbResult<HashSet<S
     if turn_ids.is_empty() || !db.has_evicted_history() {
         return Ok(HashSet::new());
     }
-    let placeholders = (1..=turn_ids.len())
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rows = db
-        .query_all(
-            format!(
-                "SELECT t.id FROM turns t WHERE t.id IN ({placeholders}) AND {}",
-                archived_turn_sql(db)
-            ),
-            turn_ids
-                .iter()
-                .map(|id| Value::Text(id.clone()))
-                .collect::<Vec<_>>(),
-            |row| row.text(0),
-        )
-        .await?;
-    Ok(rows.into_iter().collect())
+    let mut archived = HashSet::new();
+    for chunk in turn_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = db
+            .query_all(
+                format!(
+                    "SELECT t.id FROM turns t WHERE t.id IN ({placeholders}) AND {}",
+                    archived_turn_sql(db)
+                ),
+                chunk
+                    .iter()
+                    .map(|id| Value::Text(id.clone()))
+                    .collect::<Vec<_>>(),
+                |row| row.text(0),
+            )
+            .await?;
+        archived.extend(rows);
+    }
+    Ok(archived)
 }
 
 /// Load the content events of each turn in sequence order, paired with the turn
-/// they belong to.
+/// they belong to. Turns bind [`cairn_db::sql::IN_LIST_CHUNK`] at a time; a
+/// turn's events all come from one chunk, so each turn stays in order.
 async fn load_turn_events(
     db: &LocalDb,
     turn_ids: &[String],
 ) -> DbResult<Vec<(String, crate::models::Event)>> {
     use crate::runs::queries::{event_from_row, EVENT_COLUMN_COUNT};
 
-    let sql = turn_events_sql(turn_ids.len());
-    let values: Vec<Value> = turn_ids
-        .iter()
-        .map(|id| Value::Text(id.clone()))
-        .chain(
-            CONTENT_EVENT_TYPES
-                .iter()
-                .map(|kind| Value::Text((*kind).to_string())),
-        )
-        .collect();
-
-    db.query_all(&sql, values, move |row| {
-        let event = event_from_row(row)?;
-        let turn_id = row.text(EVENT_COLUMN_COUNT)?;
-        Ok((turn_id, event))
-    })
-    .await
+    let mut events = Vec::new();
+    for chunk in turn_ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
+        let sql = turn_events_sql(chunk.len());
+        let values: Vec<Value> = chunk
+            .iter()
+            .map(|id| Value::Text(id.clone()))
+            .chain(
+                CONTENT_EVENT_TYPES
+                    .iter()
+                    .map(|kind| Value::Text((*kind).to_string())),
+            )
+            .collect();
+        events.extend(
+            db.query_all(&sql, values, move |row| {
+                let event = event_from_row(row)?;
+                let turn_id = row.text(EVENT_COLUMN_COUNT)?;
+                Ok((turn_id, event))
+            })
+            .await?,
+        );
+    }
+    Ok(events)
 }
 
 /// The statement [`load_turn_events`] runs for `turn_count` turns: turn ids
@@ -1752,15 +1762,17 @@ impl SemanticSearch {
     ///
     /// It does NOT judge whether its answer is any good; it cannot. See the
     /// note on that above.
+    ///
+    /// `top_k: None` returns every turn with a positive similarity.
     pub async fn rank_turns(
         &self,
         embedder: &dyn Embed,
         db: &LocalDb,
         project_id: Option<&str>,
         query: &str,
-        top_k: usize,
+        top_k: Option<usize>,
     ) -> Option<Vec<ScoredTurn>> {
-        if query.trim().is_empty() || top_k == 0 {
+        if query.trim().is_empty() || top_k == Some(0) {
             return None;
         }
         // Nothing to compare against in the active space: answer without
@@ -1821,7 +1833,9 @@ impl SemanticSearch {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.turn_id.cmp(&b.turn_id))
         });
-        scored.truncate(top_k);
+        if let Some(top_k) = top_k {
+            scored.truncate(top_k);
+        }
         Some(scored)
     }
 
@@ -2869,7 +2883,7 @@ mod tests {
         // The ranker compares only within the query's space.
         let embedder = StubEmbed::new("m2", 3);
         let ranked = SemanticSearch::new()
-            .rank_turns(&embedder, &db, None, "anything", 5)
+            .rank_turns(&embedder, &db, None, "anything", Some(5))
             .await
             .unwrap();
         assert_eq!(
@@ -2878,7 +2892,7 @@ mod tests {
         );
         // And the resident copy is per space: m1's search sees only m1.
         let ranked = SemanticSearch::new()
-            .rank_turns(&StubEmbed::new("m1", 3), &db, None, "anything", 5)
+            .rank_turns(&StubEmbed::new("m1", 3), &db, None, "anything", Some(5))
             .await
             .unwrap();
         assert_eq!(

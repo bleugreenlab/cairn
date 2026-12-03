@@ -10327,6 +10327,13 @@ pub struct LearnedResourceEstimate {
 /// wrong read rather than a refusal, so the number moves. The completion
 /// record and the new field are additive: an older record's
 /// `warmCommandClasses` decodes as undated completions.
+///
+/// cairn/8051 does not move the number. The runner's refusal of a relay
+/// response past `RELAY_RESPONSE_BYTE_BUDGET` now names the link's frame
+/// limit and how to read the same target in parts, in the diagnostic of the
+/// existing `McpRelayResult::Rejected`. No frame, variant, field or threshold
+/// changes. What a runner gets wrong talking to an older executor: nothing;
+/// that executor hands the longer diagnostic to its caller as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 184;
 
 /// The version `build.rs` derived from the paragraphs above

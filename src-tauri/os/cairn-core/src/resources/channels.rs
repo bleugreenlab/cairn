@@ -1,3 +1,4 @@
+use super::paging::ReadLimits;
 use crate::{
     channels::{
         bindings::{
@@ -1099,19 +1100,20 @@ fn channels_target(target: &str) -> Result<(CairnResource, Vec<QueryParam>), Str
 pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, String> {
     let (resource, params) = channels_target(target)?;
     let request = operator_request("read_batch");
+    let limits = ReadLimits::for_request(&request);
     Ok(match resource {
         CairnResource::Channels => render_channels(orch, &request, &params).await,
         CairnResource::ChannelsProvider { provider } => {
-            render_provider(orch, &request, &provider, &params).await
+            render_provider(orch, &request, &provider, &params, limits).await
         }
         CairnResource::ChannelsConversation { provider, path } => {
-            render_conversation(orch, &request, &provider, &path, &params).await
+            render_conversation(orch, &request, &provider, &path, &params, limits).await
         }
         CairnResource::ProjectEventFeedback { project } => {
-            super::events::render_feedback(orch, &project, &params).await
+            super::events::render_feedback(orch, &project, &params, limits).await
         }
         CairnResource::Operator => {
-            crate::resources::operator::render_operator(orch, &request, &params).await
+            crate::resources::operator::render_operator(orch, &request, &params, limits).await
         }
         CairnResource::OperatorMessage { id } => {
             crate::resources::operator::render_message(orch, &request, &id).await
@@ -1147,26 +1149,33 @@ pub async fn operator_write(
     .map_err(|failure| failure.error)
 }
 
+/// The row limit a listing applies: a requested `limit` below one counts as
+/// one, and [`ReadLimits`] decides the default and the maximum. `None` is
+/// every row.
 pub(crate) fn bounded_limit(
     params: &[QueryParam],
     uri: &str,
-    default: i64,
-    max: i64,
-) -> Result<i64, String> {
-    match params.iter().find(|param| param.key == "limit") {
-        Some(param) => param
-            .value
-            .trim()
-            .parse::<i64>()
-            .map(|limit| limit.clamp(1, max))
-            .map_err(|_| {
-                format!(
-                    "limit must be a positive number for {uri}; got '{}'",
-                    param.value
-                )
-            }),
-        None => Ok(default),
-    }
+    limits: ReadLimits,
+    default: usize,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    let requested = match params.iter().find(|param| param.key == "limit") {
+        Some(param) => Some(
+            param
+                .value
+                .trim()
+                .parse::<i64>()
+                .map(|limit| usize::try_from(limit.max(1)).unwrap_or(usize::MAX))
+                .map_err(|_| {
+                    format!(
+                        "limit must be a positive number for {uri}; got '{}'",
+                        param.value
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    Ok(limits.limit(requested, default, Some(max)))
 }
 
 /// The canonical form of a conversation string an outbound or inbound row
@@ -1187,9 +1196,10 @@ pub async fn render_provider(
     request: &McpCallbackRequest,
     provider: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     let listing = match channel_reader(orch, request).await {
-        Ok(reader) => provider_listing(orch, &reader, provider, params).await,
+        Ok(reader) => provider_listing(orch, &reader, provider, params, limits).await,
         Err(refusal) => Err(refusal),
     };
     match listing {
@@ -1202,6 +1212,7 @@ async fn provider_listing(
     reader: &ChannelReader,
     provider: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<String, String> {
     if provider == APP_PROVIDER {
         return Ok(render_app_provider(orch).await);
@@ -1217,7 +1228,7 @@ async fn provider_listing(
             param.key
         ));
     }
-    let limit = bounded_limit(params, &uri, 100, 1000)?;
+    let limit = bounded_limit(params, &uri, limits, 100, 1000)?;
     let project = params
         .iter()
         .find(|param| param.key == "project")
@@ -1252,7 +1263,9 @@ async fn provider_listing(
             .then_with(|| a.label.cmp(&b.label))
     });
     let total = rows.len();
-    rows.truncate(limit as usize);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
     let status = runtime_status(orch, provider.id()).await;
     let mut out = format!(
         "# {} conversations\n\n{total} conversation{} {} can reach{}. Provider health: {}.\n",
@@ -1301,9 +1314,10 @@ pub async fn render_conversation(
     provider: &str,
     path: &[String],
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     let view = match channel_reader(orch, request).await {
-        Ok(reader) => conversation_view(orch, &reader, provider, path, params).await,
+        Ok(reader) => conversation_view(orch, &reader, provider, path, params, limits).await,
         Err(refusal) => Err(refusal),
     };
     match view {
@@ -1610,6 +1624,7 @@ async fn conversation_view(
     provider: &str,
     path: &[String],
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<String, String> {
     let reached = reach_conversation(orch, reader, provider, path).await?;
     let uri = reached.uri.clone();
@@ -1622,7 +1637,7 @@ async fn conversation_view(
             param.key
         ));
     }
-    let limit = bounded_limit(params, &uri, 50, 500)?;
+    let limit = bounded_limit(params, &uri, limits, 50, 500)?;
     let since_ms = match params.iter().find(|param| param.key == "since") {
         Some(param) => param
             .value
@@ -1716,10 +1731,11 @@ async fn conversation_view(
     out.push_str(&format!(
         "\n## Messages\n\n{} shown, oldest first{}.\n",
         messages.len(),
-        if messages.len() as i64 == limit {
-            format!(" (the newest {limit}; raise ?limit= or set ?since= for others)")
-        } else {
-            String::new()
+        match limit {
+            Some(limit) if messages.len() == limit => {
+                format!(" (the newest {limit}; raise ?limit= or set ?since= for others)")
+            }
+            _ => String::new(),
         }
     ));
     for message in &messages {
@@ -2308,9 +2324,16 @@ mod tests {
                 value: value.to_string(),
             })
             .collect::<Vec<_>>();
-        conversation_view(orch, &channels_thread(), "discord", &path, &params)
-            .await
-            .unwrap()
+        conversation_view(
+            orch,
+            &channels_thread(),
+            "discord",
+            &path,
+            &params,
+            ReadLimits::Paged,
+        )
+        .await
+        .unwrap()
     }
 
     /// A request that speaks for no run (the machine credential, a resident
@@ -2327,9 +2350,17 @@ mod tests {
         assert!(machine.is_unverified_local());
         for request in [run_less_request(None), machine] {
             let root = render_channels(&orch, &request, &[]).await;
-            let listing = render_provider(&orch, &request, "discord", &[]).await;
-            let history =
-                render_conversation(&orch, &request, "discord", &["prj".to_string()], &[]).await;
+            let limits = ReadLimits::for_request(&request);
+            let listing = render_provider(&orch, &request, "discord", &[], limits).await;
+            let history = render_conversation(
+                &orch,
+                &request,
+                "discord",
+                &["prj".to_string()],
+                &[],
+                limits,
+            )
+            .await;
             for body in [root, listing, history] {
                 assert!(
                     body.starts_with("Refused: this request speaks for no run")
@@ -2369,7 +2400,7 @@ mod tests {
             "telegram:1555123456",
             0,
             ledger::DirectionFilter::All,
-            50,
+            Some(50),
         )
         .await
         .unwrap()

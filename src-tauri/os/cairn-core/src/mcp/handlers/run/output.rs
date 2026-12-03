@@ -50,7 +50,7 @@ pub(super) enum RunOutputBudget {
 /// backend) composes under it. Every other caller hands the text to code that parses it: an
 /// `@cairn/sdk` script, a service's `ctx.cairn`, a `@cairn/harness` workflow,
 /// a custom shell action. Those receive every item whole, up to
-/// [`view::WHOLE_READ_BYTE_CEILING`] per item and [`WHOLE_RUN_BATCH_WIRE_BYTES`]
+/// [`view::WHOLE_RUN_ITEM_BYTE_CEILING`] per item and [`WHOLE_RUN_BATCH_WIRE_BYTES`]
 /// for the batch. An agent that runs one of them
 /// inside its own `run` still sees only what that outer batch's cap lets
 /// through, so the guard sits where text enters a model's context.
@@ -65,7 +65,7 @@ pub(super) fn run_budget_for(orch: &Orchestrator, request: &McpCallbackRequest) 
         }
     } else {
         RunOutputBudget::Whole {
-            byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
+            byte_ceiling: view::WHOLE_RUN_ITEM_BYTE_CEILING,
             batch_wire_ceiling: WHOLE_RUN_BATCH_WIRE_BYTES,
         }
     }
@@ -911,7 +911,7 @@ mod tests {
         for budget in [
             CONTEXT,
             RunOutputBudget::Whole {
-                byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
+                byte_ceiling: view::WHOLE_RUN_ITEM_BYTE_CEILING,
                 batch_wire_ceiling: WHOLE_RUN_BATCH_WIRE_BYTES,
             },
         ] {
@@ -1145,7 +1145,7 @@ mod tests {
         compose_run_output(
             outcomes,
             RunOutputBudget::Whole {
-                byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
+                byte_ceiling: view::WHOLE_RUN_ITEM_BYTE_CEILING,
                 batch_wire_ceiling: WHOLE_RUN_BATCH_WIRE_BYTES,
             },
         )

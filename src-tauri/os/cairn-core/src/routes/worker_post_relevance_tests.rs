@@ -1125,7 +1125,7 @@ async fn a_reply_to_a_client_is_read_and_watched_from_its_inbox() {
             uri.rsplit('/').next().unwrap(),
             crate::messages::db::InboxSide::Replies,
             Some(cursor),
-            10,
+            Some(10),
         )
         .await
         .unwrap()
@@ -1180,7 +1180,7 @@ async fn same_second_replies_are_each_read_once_across_pages() {
             &client_id,
             crate::messages::db::InboxSide::Replies,
             cursor,
-            1,
+            Some(1),
         )
         .await
         .unwrap();

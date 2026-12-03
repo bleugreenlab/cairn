@@ -2882,7 +2882,7 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
 async fn corpus(orch: &Orchestrator) -> Vec<crate::models::Post> {
     orch.db
         .local
-        .list_posts(PostScope::Corpus, 0, 10)
+        .list_posts(PostScope::Corpus, 0, Some(10))
         .await
         .unwrap()
 }
@@ -2981,7 +2981,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let posts = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, 0, 10)
+        .list_posts(PostScope::Corpus, 0, Some(10))
         .await
         .unwrap();
     assert_eq!(posts.len(), 2);
@@ -3012,7 +3012,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let project_posts = orch
         .db
         .local
-        .list_posts(PostScope::Project("cairn"), 0, 10)
+        .list_posts(PostScope::Project("cairn"), 0, Some(10))
         .await
         .unwrap();
     assert_eq!(project_posts.len(), 1);
@@ -3030,7 +3030,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     assert_eq!(
         orch.db
             .local
-            .list_posts(PostScope::Corpus, 0, 10)
+            .list_posts(PostScope::Corpus, 0, Some(10))
             .await
             .unwrap()
             .len(),
@@ -3051,7 +3051,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     let post = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, 0, 1)
+        .list_posts(PostScope::Corpus, 0, Some(1))
         .await
         .unwrap()
         .remove(0);
@@ -3069,8 +3069,14 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
         value: "1".into(),
     }];
     let original = params.clone();
-    let rendered =
-        crate::resources::posts::read_posts(&orch.db.local, None, PostScope::Corpus, &params).await;
+    let rendered = crate::resources::posts::read_posts(
+        &orch.db.local,
+        None,
+        PostScope::Corpus,
+        &params,
+        crate::resources::paging::ReadLimits::Paged,
+    )
+    .await;
     assert!(rendered.contains("Newer two"), "{rendered}");
     assert!(!rendered.contains("Newer one") && !rendered.contains("Needle"));
     assert_eq!(
@@ -3086,6 +3092,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
             key: "search".into(),
             value: "needle".into(),
         }],
+        crate::resources::paging::ReadLimits::Paged,
     )
     .await;
     assert!(searched.contains("/search?q="), "{searched}");

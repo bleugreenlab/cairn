@@ -336,8 +336,9 @@ pub(crate) async fn query_client_inbox(
     client_id: &str,
     side: InboxSide,
     after: Option<i64>,
-    limit: i64,
+    limit: Option<usize>,
 ) -> Result<(Vec<Message>, Option<i64>), String> {
+    let limit = crate::storage::sql_limit(limit);
     let sent = match side {
         InboxSide::Both => "OR (sender_name = ?2 AND sender_appearance_json IS NOT NULL)",
         InboxSide::Replies => "",
@@ -411,7 +412,7 @@ pub async fn insert_external_reply(
 /// - `after`: return messages newer than this ID (catching up)
 /// - `since`: only messages created at or after this unix timestamp
 /// - `offset`: messages matching the above skipped, oldest first
-/// - `limit`: max results (default 50)
+/// - `limit`: max results, or every message when absent
 ///
 /// Returns messages in chronological order (oldest first); messages written in
 /// the same second keep the order they were written in. The count is of every
@@ -480,7 +481,7 @@ async fn query_channel_async(
     offset: usize,
     limit: Option<i64>,
 ) -> Result<(Vec<Message>, usize), String> {
-    let limit = limit.unwrap_or(50);
+    let limit = limit.unwrap_or(-1);
     let offset = i64::try_from(offset).unwrap_or(i64::MAX);
     let channel_type = channel_type.to_string();
     let channel_id = channel_id.to_string();
@@ -637,7 +638,8 @@ async fn query_directs_for_job_async(
     limit: Option<i64>,
 ) -> Result<DirectsPage, String> {
     let job_id = job_id.to_string();
-    let limit = usize::try_from(limit.unwrap_or(50)).unwrap_or(0);
+    // No `limit` is the whole stream past `offset`.
+    let limit = limit.map(|limit| usize::try_from(limit).unwrap_or(0));
 
     db.read(|conn| {
         let job_id = job_id.clone();
@@ -658,12 +660,13 @@ async fn query_directs_for_job_async(
             // each side oldest first, as far as the window's end, since the
             // merged stream's first `n` are among each side's first `n`.
             let tail = since.is_none() && offset.is_none();
-            let fetch = if tail {
-                limit
-            } else {
-                offset.unwrap_or(0).saturating_add(limit)
+            let fetch = match limit {
+                Some(limit) if tail => i64::try_from(limit).unwrap_or(i64::MAX),
+                Some(limit) => {
+                    i64::try_from(offset.unwrap_or(0).saturating_add(limit)).unwrap_or(i64::MAX)
+                }
+                None => -1,
             };
-            let fetch = i64::try_from(fetch).unwrap_or(i64::MAX);
             let mut messages = Vec::new();
             for side in [DirectSide::Received, DirectSide::Sent] {
                 let mut rows = conn
@@ -678,13 +681,15 @@ async fn query_directs_for_job_async(
             }
             messages.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
             messages.dedup_by(|a, b| a.id == b.id);
-            let start = if tail {
-                messages.len().saturating_sub(limit)
-            } else {
-                offset.unwrap_or(0).min(messages.len())
+            let start = match (tail, limit) {
+                (true, Some(limit)) => messages.len().saturating_sub(limit),
+                (true, None) => 0,
+                (false, _) => offset.unwrap_or(0).min(messages.len()),
             };
             messages.drain(..start);
-            messages.truncate(limit);
+            if let Some(limit) = limit {
+                messages.truncate(limit);
+            }
             let offset = if tail {
                 total.saturating_sub(messages.len())
             } else {

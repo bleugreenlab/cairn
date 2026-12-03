@@ -22,7 +22,7 @@ use super::{candidate_limit, merge_adjacent_turns, SemanticLane, SPAN_ACCRUAL};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::orchestrator::Orchestrator;
-use crate::resources::paging::{record_end, RecordPage};
+use crate::resources::paging::{record_end, ReadLimits, RecordPage};
 use crate::storage::{LocalDb, RowExt};
 
 /// Hits a ranked read returns by default, and at most.
@@ -33,8 +33,9 @@ const MAX_HITS: usize = 100;
 pub(super) const FILTER_KEYS: &[&str] =
     &["kind", "since", "until", "issue", "thread", "role", "in"];
 
-/// The deepest a ranked read pages: each page re-ranks from the top, so the
-/// candidates it reads grow with `offset`.
+/// The deepest a model-facing ranked read pages: each page re-ranks from the
+/// top, so the candidates it reads grow with `offset`. A read from code may
+/// page as deep as it asks.
 const MAX_RANKED_OFFSET: usize = 900;
 
 const RANKED_KEYS: &[&str] = &[
@@ -202,11 +203,12 @@ pub(crate) async fn page(
     }
 
     let scope = resolve_scope(orch, resource, params).await?;
+    let limits = ReadLimits::for_request(request);
     match (query, sql) {
         (_, Some(sql)) => {
-            super::sql::run(orch, request, &scope, &grant, sql, params, started).await
+            super::sql::run(orch, request, &scope, &grant, sql, params, limits, started).await
         }
-        (Some(query), None) => ranked(orch, &scope, &grant, query, params, started).await,
+        (Some(query), None) => ranked(orch, &scope, &grant, query, params, limits, started).await,
         (None, None) => unreachable!("refused above"),
     }
 }
@@ -218,32 +220,53 @@ fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .map(|p| p.value.as_str())
 }
 
-/// `offset` (records to skip), 0 when absent, refused past `max` with `why`.
-pub(super) fn parse_offset(params: &[QueryParam], max: usize, why: &str) -> Result<usize, String> {
+/// `offset` (records to skip), 0 when absent. A model-facing read passes its
+/// `max` and is refused past it with `why`; a read from code passes `None`
+/// and may skip any number.
+pub(super) fn parse_offset(
+    params: &[QueryParam],
+    max: Option<usize>,
+    why: &str,
+) -> Result<usize, String> {
     let Some(raw) = param(params, "offset") else {
         return Ok(0);
     };
-    match raw.trim().parse::<usize>() {
-        Ok(offset) if offset <= max => Ok(offset),
-        _ => Err(format!(
+    match (raw.trim().parse::<usize>(), max) {
+        (Ok(offset), None) => Ok(offset),
+        (Ok(offset), Some(max)) if offset <= max => Ok(offset),
+        (_, Some(max)) => Err(format!(
             "offset must be a whole number from 0 to {max}: {why}"
         )),
+        (Err(_), None) => Err("offset must be a whole number".to_string()),
     }
 }
 
-/// `limit` within `[1, max]`, `default` when absent. A larger one is refused
-/// naming the maximum, never quietly clamped.
+/// `limit` for a read made for `limits`; `None` is every record. A
+/// model-facing read takes `default` when it names none and is refused past
+/// `max`, naming the maximum, never quietly clamped. A read from code takes
+/// every record unless it names a limit, which is then honored exactly.
 pub(super) fn parse_limit(
     params: &[QueryParam],
+    limits: ReadLimits,
     default: usize,
     max: usize,
-) -> Result<usize, String> {
-    match param(params, "limit") {
-        None => Ok(default),
-        Some(raw) => match raw.trim().parse::<usize>() {
-            Ok(limit) if (1..=max).contains(&limit) => Ok(limit),
-            _ => Err(format!("limit must be a whole number from 1 to {max}")),
-        },
+) -> Result<Option<usize>, String> {
+    let Some(raw) = param(params, "limit") else {
+        return Ok(match limits {
+            ReadLimits::Paged => Some(default),
+            ReadLimits::Whole => None,
+        });
+    };
+    let ceiling = match limits {
+        ReadLimits::Paged => max,
+        ReadLimits::Whole => usize::MAX,
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(limit) if (1..=ceiling).contains(&limit) => Ok(Some(limit)),
+        _ => Err(match limits {
+            ReadLimits::Paged => format!("limit must be a whole number from 1 to {max}"),
+            ReadLimits::Whole => "limit must be a positive whole number".to_string(),
+        }),
     }
 }
 
@@ -698,21 +721,23 @@ async fn ranked(
     grant: &SearchGrant,
     query: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
     started: Instant,
 ) -> Result<RecordPage, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("q= is empty; give the words to search for".to_string());
     }
-    let limit = parse_limit(params, DEFAULT_HITS, MAX_HITS)?;
+    let limit = parse_limit(params, limits, DEFAULT_HITS, MAX_HITS)?;
     let offset = parse_offset(
         params,
-        MAX_RANKED_OFFSET,
+        (limits == ReadLimits::Paged).then_some(MAX_RANKED_OFFSET),
         "a ranked read re-ranks from the top for every page, so narrow the search (kind=, \
          since=, issue=, thread=) instead of paging deeper",
     )?;
-    // One place past the page says whether more follow.
-    let wanted = offset + limit + 1;
+    // One place past the page says whether more follow; a read with no limit
+    // wants every place.
+    let wanted = limit.map(|limit| offset.saturating_add(limit).saturating_add(1));
     let semantic = params.iter().any(|p| p.key == "semantic");
     let args = FilterArgs::parse(
         params
@@ -726,13 +751,14 @@ async fn ranked(
     let mut filters = index_filters(db, scope, &args, grant).await?;
 
     let places = if semantic {
-        filters.limit = Some(wanted);
+        filters.limit = wanted;
         let embedder = orch.embedder();
         let results = super::search_content_scoped(
             db,
             index,
             query,
             Some(filters),
+            limits,
             Some(SemanticLane {
                 search: orch.semantic_search(),
                 embedder: embedder.as_ref(),
@@ -743,7 +769,7 @@ async fn ranked(
         .await?;
         results.into_iter().map(semantic_place).collect()
     } else {
-        filters.limit = Some(candidate_limit(&filters, wanted));
+        filters.limit = candidate_limit(&filters, wanted, limits);
         let hits = index
             .search_in_projects(query, Some(filters), &scope.project_ids)
             .map_err(|error| format!("Search failed: {error}"))?;
@@ -755,8 +781,11 @@ async fn ranked(
         let names = Names::load(db).await?;
         places(hits, &rows, &names)
     };
-    let more = places.len() > offset + limit;
-    let page = &places[offset.min(places.len())..(offset + limit).min(places.len())];
+    let end = limit
+        .map_or(places.len(), |limit| offset.saturating_add(limit))
+        .min(places.len());
+    let more = places.len() > end;
+    let page = &places[offset.min(places.len())..end];
     let (body, unit_ends) = render_places(query, scope, page, offset, semantic, started);
     Ok(RecordPage {
         body,

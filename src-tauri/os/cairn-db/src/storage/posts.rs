@@ -131,14 +131,15 @@ impl LocalDb {
 
     /// The newest posts one [`PostScope`] admits: `offset` posts are skipped
     /// and at most `limit` returned, so a reader pages the scope newest first.
+    /// `limit: None` lists every post the scope admits past `offset`.
     /// Searching posts is the search resources' (`kind=post`).
     pub async fn list_posts(
         &self,
         scope: PostScope<'_>,
         offset: usize,
-        limit: usize,
+        limit: Option<usize>,
     ) -> DbResult<Vec<Post>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let limit = super::sql_limit(limit);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         match scope {
             PostScope::Project(project_key) => {

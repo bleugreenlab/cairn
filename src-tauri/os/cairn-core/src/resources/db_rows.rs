@@ -24,6 +24,7 @@ use cairn_uri::{
 };
 
 use super::common::{affordance_spec_for_kind, find_query_value, render_affordance};
+use super::paging::{sql_limit, sql_offset, ReadLimits};
 use super::read::{
     enter_query_only, render_sql_value, sql_value_to_json, RenderedResource, DB_SQL_DEFAULT_LIMIT,
     DB_SQL_MAX_LIMIT,
@@ -32,7 +33,9 @@ use super::sql_schema::quote_identifier;
 use crate::mcp::text_replacement::TextReplacement;
 use crate::storage::{DbResult, LocalDb};
 
-/// Markdown cells longer than this are cut; `format=json` carries full values.
+/// Markdown cells longer than this are cut on a model's read; `format=json`
+/// carries full values. A read from code has no context to protect, so its
+/// cells are whole.
 const CELL_MAX_CHARS: usize = 120;
 
 /// One column, as `PRAGMA table_info` reports it.
@@ -694,7 +697,10 @@ impl Filter {
     fn describe(&self) -> String {
         // The last candidate is always the text as given.
         let shown = |candidates: &[Value]| {
-            render_sql_value(candidates.last().cloned().unwrap_or(Value::Null))
+            render_sql_value(
+                candidates.last().cloned().unwrap_or(Value::Null),
+                ReadLimits::Whole,
+            )
         };
         match self {
             Self::Eq(column, candidates) => format!("{column} = {}", shown(candidates)),
@@ -838,7 +844,8 @@ pub(crate) struct RowQuery {
     /// `(column, descending)`.
     pub order: Option<(String, bool)>,
     pub offset: usize,
-    pub limit: usize,
+    /// `None`: every matching row past `offset`.
+    pub limit: Option<usize>,
     pub format: RowFormat,
 }
 
@@ -850,6 +857,7 @@ impl RowQuery {
         params: &[QueryParam],
         shape: &TableShape,
         collection_uri: &str,
+        limits: ReadLimits,
     ) -> Result<Self, String> {
         if let Some(unsupported) = params.iter().find(|param| {
             !matches!(
@@ -874,18 +882,16 @@ impl RowQuery {
                 Some((column.name.clone(), descending))
             }
         };
-        let parse_usize = |key: &str, default: usize| -> Result<usize, String> {
-            find_query_value(params, key).map_or(Ok(default), |value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid integer for query parameter '{key}': {value}"))
-            })
-        };
+        let offset = find_query_value(params, "offset").map_or(Ok(0), |value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid integer for query parameter 'offset': {value}"))
+        })?;
         Ok(Self {
             filters,
             order,
-            offset: parse_usize("offset", 0)?,
-            limit: parse_usize("limit", DB_SQL_DEFAULT_LIMIT)?.min(DB_SQL_MAX_LIMIT),
+            offset,
+            limit: limits.parse_limit(params, DB_SQL_DEFAULT_LIMIT, Some(DB_SQL_MAX_LIMIT))?,
             format: parse_format(params)?,
         })
     }
@@ -930,8 +936,8 @@ impl RowQuery {
             quote_identifier(&shape.table),
             self.order_clause(shape)
         );
-        values.push(Value::Integer(self.limit as i64));
-        values.push(Value::Integer(self.offset as i64));
+        values.push(Value::Integer(sql_limit(self.limit)));
+        values.push(Value::Integer(sql_offset(self.offset)));
         (sql, values)
     }
 
@@ -1674,6 +1680,7 @@ pub(crate) async fn produce(
     params: &[QueryParam],
     current: &CairnResource,
     affordance: Option<Affordance>,
+    limits: ReadLimits,
 ) -> RenderedResource {
     let line = |content: String, affordance: Option<Affordance>| RenderedResource {
         content,
@@ -1714,14 +1721,14 @@ pub(crate) async fn produce(
         }
     });
     match pk {
-        None => match read_collection(store, &shape, params).await {
+        None => match read_collection(store, &shape, params, limits).await {
             Ok(rendered) => RenderedResource {
                 affordance,
                 ..rendered
             },
             Err(error) => line(error, affordance),
         },
-        Some(pk) => match read_row(store, &shape, pk, params).await {
+        Some(pk) => match read_row(store, &shape, pk, params, limits).await {
             Ok(body) => line(body, affordance),
             Err(error) => line(error, affordance),
         },
@@ -1732,9 +1739,10 @@ async fn read_collection(
     store: &Store<'_>,
     shape: &TableShape,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RenderedResource, String> {
     let collection = store.table_uri(&shape.table);
-    let query = RowQuery::parse(params, shape, &collection)?;
+    let query = RowQuery::parse(params, shape, &collection, limits)?;
     let (page_sql, page_values) = query.select_page_sql(shape);
     let (count_sql, count_values) = query.count_sql(shape);
     let (fetched, total) = store
@@ -1775,6 +1783,10 @@ async fn read_collection(
             (document.to_string(), None)
         }
         RowFormat::Markdown => {
+            let cell_max = match limits {
+                ReadLimits::Paged => Some(CELL_MAX_CHARS),
+                ReadLimits::Whole => None,
+            };
             let mut truncated = false;
             let mut lines = Vec::with_capacity(shown);
             for values in &fetched.rows {
@@ -1787,7 +1799,7 @@ async fn read_collection(
                     );
                 }
                 for value in values {
-                    let (cell, cut) = markdown_cell(value.clone(), Some(CELL_MAX_CHARS));
+                    let (cell, cut) = markdown_cell(value.clone(), limits, cell_max);
                     truncated |= cut;
                     cells.push(cell);
                 }
@@ -1802,12 +1814,14 @@ async fn read_collection(
                     query.offset
                 )
             } else {
+                let window = match query.limit {
+                    Some(limit) => format!("offset {}, limit {limit}", query.offset),
+                    None => format!("offset {}", query.offset),
+                };
                 format!(
-                    "rows {}–{} of {total} in {collection}{filters} (offset {}, limit {})",
+                    "rows {}–{} of {total} in {collection}{filters} ({window})",
                     query.offset + 1,
                     query.offset + shown,
-                    query.offset,
-                    query.limit
                 )
             };
             if truncated {
@@ -1842,7 +1856,7 @@ async fn read_collection(
         total_units: Some(total),
         shown_units: Some(shown),
         offset: Some(query.offset as i64),
-        limit: Some(query.limit),
+        limit: query.limit,
         match_count: None,
         grep_shown: None,
         record_prelude_lines: prelude,
@@ -1859,6 +1873,7 @@ async fn read_row(
     shape: &TableShape,
     pk_text: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<String, String> {
     let row_uri = store.row_uri(&shape.table, pk_text);
     if let Some(unsupported) = params.iter().find(|param| param.key != "format") {
@@ -1903,7 +1918,7 @@ async fn read_row(
                     format!(
                         "| {} | {} |",
                         escape_cell(name),
-                        markdown_cell(value.clone(), None).0
+                        markdown_cell(value.clone(), limits, None).0
                     )
                 })
                 .collect();
@@ -1935,8 +1950,8 @@ fn escape_cell(text: &str) -> String {
 /// A value as a markdown table cell: the SQL projection's rendering (newlines
 /// and tabs already escaped) with pipes escaped, optionally cut to `max`
 /// characters. Returns whether it was cut.
-fn markdown_cell(value: Value, max: Option<usize>) -> (String, bool) {
-    let rendered = render_sql_value(value);
+fn markdown_cell(value: Value, limits: ReadLimits, max: Option<usize>) -> (String, bool) {
+    let rendered = render_sql_value(value, limits);
     match max {
         Some(max) if rendered.chars().count() > max => {
             let cut: String = rendered.chars().take(max).collect();
@@ -2342,13 +2357,25 @@ mod tests {
 
     #[test]
     fn a_where_value_may_itself_contain_equals() {
-        let query = RowQuery::parse(&params("where=problem=a=b"), &attempts(), URI).unwrap();
+        let query = RowQuery::parse(
+            &params("where=problem=a=b"),
+            &attempts(),
+            URI,
+            ReadLimits::Paged,
+        )
+        .unwrap();
         assert_eq!(
             query.filters[0],
             Filter::Eq("problem".to_string(), vec![Value::Text("a=b".to_string())])
         );
         // A `!=` inside the value is data, not negation.
-        let query = RowQuery::parse(&params("where=problem=a!=b"), &attempts(), URI).unwrap();
+        let query = RowQuery::parse(
+            &params("where=problem=a!=b"),
+            &attempts(),
+            URI,
+            ReadLimits::Paged,
+        )
+        .unwrap();
         assert_eq!(
             query.filters[0],
             Filter::Eq("problem".to_string(), vec![Value::Text("a!=b".to_string())])
@@ -2364,7 +2391,8 @@ mod tests {
                 column("score", "", false, None, 0),
             ],
         };
-        let query = RowQuery::parse(&params("where=score!=5"), &shape, URI).unwrap();
+        let query =
+            RowQuery::parse(&params("where=score!=5"), &shape, URI, ReadLimits::Paged).unwrap();
         let (sql, values) = query.count_sql(&shape);
         assert!(
             sql.ends_with("WHERE (\"score\" IS NULL OR NOT (\"score\" IN (?, ?)))"),
@@ -2434,26 +2462,55 @@ mod tests {
 
     #[test]
     fn unknown_columns_and_keys_are_refused_by_name() {
-        RowQuery::parse(&params("where=nope=1"), &attempts(), URI).unwrap_err();
-        RowQuery::parse(&params("order=-nope"), &attempts(), URI).unwrap_err();
-        RowQuery::parse(&params("sql=SELECT 1"), &attempts(), URI).unwrap_err();
-        RowQuery::parse(&params("where=problem"), &attempts(), URI).unwrap_err();
-        RowQuery::parse(&params("format=csv"), &attempts(), URI).unwrap_err();
+        RowQuery::parse(&params("where=nope=1"), &attempts(), URI, ReadLimits::Paged).unwrap_err();
+        RowQuery::parse(&params("order=-nope"), &attempts(), URI, ReadLimits::Paged).unwrap_err();
+        RowQuery::parse(&params("sql=SELECT 1"), &attempts(), URI, ReadLimits::Paged).unwrap_err();
+        RowQuery::parse(
+            &params("where=problem"),
+            &attempts(),
+            URI,
+            ReadLimits::Paged,
+        )
+        .unwrap_err();
+        RowQuery::parse(&params("format=csv"), &attempts(), URI, ReadLimits::Paged).unwrap_err();
     }
 
     #[test]
     fn descending_order_keeps_the_primary_key_as_tie_breaker() {
-        let query = RowQuery::parse(&params("order=-created_at"), &attempts(), URI).unwrap();
+        let query = RowQuery::parse(
+            &params("order=-created_at"),
+            &attempts(),
+            URI,
+            ReadLimits::Paged,
+        )
+        .unwrap();
         assert!(query
             .select_page_sql(&attempts())
             .0
             .contains("ORDER BY \"created_at\" DESC, \"id\" ASC"));
     }
 
+    /// A model's page is defaulted and capped; code gets every row unless it
+    /// asks for fewer, and exactly what it asks for when it does.
     #[test]
-    fn limit_is_capped_and_defaults() {
-        let query = RowQuery::parse(&params("limit=5000"), &attempts(), URI).unwrap();
-        assert_eq!(query.limit, DB_SQL_MAX_LIMIT);
+    fn limit_is_capped_and_defaults_only_for_a_model() {
+        let parse = |query: &str, limits| RowQuery::parse(&params(query), &attempts(), URI, limits);
+        let query = parse("limit=5000", ReadLimits::Paged).unwrap();
+        assert_eq!(query.limit, Some(DB_SQL_MAX_LIMIT));
+        assert_eq!(
+            parse("", ReadLimits::Paged).unwrap().limit,
+            Some(DB_SQL_DEFAULT_LIMIT)
+        );
+        let whole = parse("offset=2", ReadLimits::Whole).unwrap();
+        assert_eq!(whole.limit, None);
+        assert!(whole
+            .select_page_sql(&attempts())
+            .1
+            .ends_with(&[Value::Integer(-1), Value::Integer(2)]));
+        assert_eq!(
+            parse("limit=5000", ReadLimits::Whole).unwrap().limit,
+            Some(5000)
+        );
     }
 
     #[test]
@@ -2484,7 +2541,8 @@ mod tests {
             table: "we\"ird".to_string(),
             columns: vec![column("k\"ey", "TEXT", false, None, 1)],
         };
-        let query = RowQuery::parse(&params("where=k\"ey=x"), &shape, URI).unwrap();
+        let query =
+            RowQuery::parse(&params("where=k\"ey=x"), &shape, URI, ReadLimits::Paged).unwrap();
         assert_eq!(
             query.count_sql(&shape).0,
             "SELECT COUNT(*) FROM \"we\"\"ird\" WHERE \"k\"\"ey\" = ?"
@@ -2684,11 +2742,52 @@ mod tests {
             &params("where=problem=two-sum&order=-created_at&format=json"),
             &table_resource("attempts"),
             None,
+            ReadLimits::Paged,
         )
         .await;
         assert_eq!(rendered.total_units, Some(2));
 
-        let keyed = produce(&store, "keyed", None, &[], &table_resource("keyed"), None).await;
+        // Past the model's 100-row default page: code with no limit gets every
+        // row, and an explicit limit is exact for either reader.
+        let values = (1..=150)
+            .map(|id| format!("({id})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute_batch(&format!(
+            "CREATE TABLE many(id INTEGER PRIMARY KEY); INSERT INTO many VALUES {values};"
+        ))
+        .await
+        .unwrap();
+        for (query, limits, shown) in [
+            ("", ReadLimits::Whole, 150),
+            ("", ReadLimits::Paged, 100),
+            ("limit=5", ReadLimits::Whole, 5),
+            ("limit=5", ReadLimits::Paged, 5),
+        ] {
+            let many = produce(
+                &store,
+                "many",
+                None,
+                &params(query),
+                &table_resource("many"),
+                None,
+                limits,
+            )
+            .await;
+            assert_eq!(many.total_units, Some(150), "{query} {limits:?}");
+            assert_eq!(many.shown_units, Some(shown), "{query} {limits:?}");
+        }
+
+        let keyed = produce(
+            &store,
+            "keyed",
+            None,
+            &[],
+            &table_resource("keyed"),
+            None,
+            ReadLimits::Paged,
+        )
+        .await;
         assert!(
             keyed
                 .content
@@ -2716,6 +2815,7 @@ mod tests {
                 pk: "a b/c".into(),
             },
             None,
+            ReadLimits::Paged,
         )
         .await;
         assert!(

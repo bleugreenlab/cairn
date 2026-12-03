@@ -231,9 +231,9 @@ pub async fn list_model_requests(
     db: &LocalDb,
     since_ms: i64,
     client_id: Option<&str>,
-    limit: i64,
+    limit: Option<usize>,
 ) -> DbResult<Vec<ModelRequestRow>> {
-    let limit = limit.clamp(1, 10_000);
+    let limit = super::sql_limit(limit);
     match client_id {
         Some(client) => {
             db.query_all(
@@ -347,12 +347,12 @@ mod tests {
         insert_model_request(&db, row("r2", now, Some("cli_b")))
             .await
             .unwrap();
-        let all = list_model_requests(&db, 0, None, 100).await.unwrap();
+        let all = list_model_requests(&db, 0, None, Some(100)).await.unwrap();
         assert_eq!(
             all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["r2", "r1"]
         );
-        let a = list_model_requests(&db, 0, Some("cli_a"), 100)
+        let a = list_model_requests(&db, 0, Some("cli_a"), Some(100))
             .await
             .unwrap();
         assert_eq!(a.len(), 1);

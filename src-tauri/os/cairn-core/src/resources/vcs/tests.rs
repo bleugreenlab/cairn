@@ -207,6 +207,7 @@ fn the_diff_summary_names_both_endpoints_and_the_base_it_rendered_against() {
     let patch_query = parse_query(
         VcsOp::Diff,
         &parse_query_params("view=patch&glob=src/**").unwrap(),
+        ReadLimits::Paged,
     )
     .unwrap();
     let patch = render_diff(&header, Some(answer()), None, &patch_query, Some(&glob));
@@ -228,7 +229,12 @@ fn the_diff_summary_names_both_endpoints_and_the_base_it_rendered_against() {
 }
 
 fn query_json() -> VcsQuery {
-    parse_query(VcsOp::Diff, &parse_query_params("format=json").unwrap()).unwrap()
+    parse_query(
+        VcsOp::Diff,
+        &parse_query_params("format=json").unwrap(),
+        ReadLimits::Paged,
+    )
+    .unwrap()
 }
 
 /// The production path of this family may not take the store lock, spawn a

@@ -72,20 +72,24 @@ pub struct NameStatus {
 }
 
 /// Cooperative bounds shared by all object-read operations.
+///
+/// The deadline and cancellation always apply. Path depth, entry count, and
+/// blob size bound only when set: `None` reads a path at any depth, every
+/// entry a walk reaches, and a blob of any size.
 #[derive(Debug, Clone)]
 pub struct ObjectReadLimits {
-    pub max_path_depth: usize,
-    pub max_entries: usize,
-    pub max_blob_bytes: usize,
+    pub max_path_depth: Option<usize>,
+    pub max_entries: Option<usize>,
+    pub max_blob_bytes: Option<usize>,
     pub deadline: Instant,
     pub cancellation: Arc<AtomicBool>,
 }
 
 impl ObjectReadLimits {
     pub fn new(
-        max_path_depth: usize,
-        max_entries: usize,
-        max_blob_bytes: usize,
+        max_path_depth: Option<usize>,
+        max_entries: Option<usize>,
+        max_blob_bytes: Option<usize>,
         timeout: Duration,
     ) -> Self {
         Self {
@@ -96,11 +100,23 @@ impl ObjectReadLimits {
             cancellation: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn check_depth(&self, depth: usize) -> Result<(), ObjectReadError> {
+        match self.max_path_depth {
+            Some(limit) if depth > limit => Err(ObjectReadError::PathDepthExceeded { limit }),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Default for ObjectReadLimits {
     fn default() -> Self {
-        Self::new(128, 100_000, 16 * 1024 * 1024, Duration::from_secs(30))
+        Self::new(
+            Some(128),
+            Some(100_000),
+            Some(16 * 1024 * 1024),
+            Duration::from_secs(30),
+        )
     }
 }
 
@@ -171,13 +187,48 @@ impl ReadBudget<'_> {
     fn entry(&mut self) -> Result<(), ObjectReadError> {
         self.check()?;
         self.entries += 1;
-        if self.entries > self.limits.max_entries {
-            return Err(ObjectReadError::EntryLimitExceeded {
-                limit: self.limits.max_entries,
-            });
+        if let Some(limit) = self
+            .limits
+            .max_entries
+            .filter(|limit| self.entries > *limit)
+        {
+            return Err(ObjectReadError::EntryLimitExceeded { limit });
         }
         Ok(())
     }
+}
+
+/// One open tree of a depth-first walk. Walks keep these frames on an explicit
+/// stack instead of the call stack because unbounded limits admit any depth.
+struct WalkFrame {
+    entries: std::vec::IntoIter<TreeEntry>,
+    prefix: String,
+    depth: usize,
+}
+
+/// One pending step of a depth-first name-status diff, kept on an explicit
+/// stack for the same reason as [`WalkFrame`].
+enum DiffFrame {
+    /// Name-paired entries of two differing trees still to compare.
+    Diff {
+        pairs: std::vec::IntoIter<(String, Option<TreeEntry>, Option<TreeEntry>)>,
+        prefix: String,
+        depth: usize,
+    },
+    /// Entries of a tree present on one side only, all reported as `kind`.
+    Collect {
+        entries: std::vec::IntoIter<TreeEntry>,
+        prefix: String,
+        depth: usize,
+        kind: NameStatusKind,
+    },
+    /// A status that follows the subtree frame pushed above it.
+    Emit {
+        path: String,
+        kind: NameStatusKind,
+        before: Option<TreeEntry>,
+        after: Option<TreeEntry>,
+    },
 }
 
 fn parse_oid(value: &str) -> Result<ObjectId, ObjectReadError> {
@@ -200,11 +251,7 @@ fn path_components<'a>(
         .split('/')
         .filter(|component| !component.is_empty())
         .collect();
-    if components.len() > limits.max_path_depth {
-        return Err(ObjectReadError::PathDepthExceeded {
-            limit: limits.max_path_depth,
-        });
-    }
+    limits.check_depth(components.len())?;
     limits_check(limits)?;
     Ok(components)
 }
@@ -386,10 +433,10 @@ impl ObjectStore {
                 expected: "blob",
             });
         }
-        if bytes.len() > limits.max_blob_bytes {
+        if let Some(limit) = limits.max_blob_bytes.filter(|limit| bytes.len() > *limit) {
             return Err(ObjectReadError::BlobLimitExceeded {
                 size: bytes.len(),
-                limit: limits.max_blob_bytes,
+                limit,
             });
         }
         budget.check()?;
@@ -461,177 +508,258 @@ impl ObjectStore {
         budget: &mut ReadBudget<'_>,
         out: &mut Vec<NameStatus>,
     ) -> Result<(), ObjectReadError> {
-        budget.check()?;
-        if old_tree == new_tree {
-            return Ok(());
-        }
-        if depth > budget.limits.max_path_depth {
-            return Err(ObjectReadError::PathDepthExceeded {
-                limit: budget.limits.max_path_depth,
-            });
-        }
-
-        let old = self.read_tree(old_tree, budget)?;
-        let new = self.read_tree(new_tree, budget)?;
-        let old: std::collections::BTreeMap<_, _> = old
-            .into_iter()
-            .map(|entry| (entry.name.clone(), entry))
-            .collect();
-        let new: std::collections::BTreeMap<_, _> = new
-            .into_iter()
-            .map(|entry| (entry.name.clone(), entry))
-            .collect();
-        let names: std::collections::BTreeSet<_> =
-            old.keys().chain(new.keys()).map(String::as_str).collect();
-
-        for name in names {
-            budget.check()?;
-            let path = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            match (old.get(name), new.get(name)) {
-                (Some(before), Some(after))
-                    if before.oid == after.oid && before.mode == after.mode => {}
-                (Some(before), Some(after))
-                    if before.kind == TreeEntryKind::Tree && after.kind == TreeEntryKind::Tree =>
-                {
-                    let old_oid = parse_oid(&before.oid)?;
-                    let new_oid = parse_oid(&after.oid)?;
-                    self.diff_tree_ids(&old_oid, &new_oid, &path, depth + 1, budget, out)?;
+        let mut stack = Vec::new();
+        self.push_diff_frame(
+            old_tree,
+            new_tree,
+            prefix.to_string(),
+            depth,
+            budget,
+            &mut stack,
+        )?;
+        while let Some(frame) = stack.pop() {
+            match frame {
+                DiffFrame::Diff {
+                    mut pairs,
+                    prefix,
+                    depth,
+                } => {
+                    let Some((name, before, after)) = pairs.next() else {
+                        continue;
+                    };
+                    budget.check()?;
+                    let path = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    stack.push(DiffFrame::Diff {
+                        pairs,
+                        prefix,
+                        depth,
+                    });
+                    self.diff_entry(path, depth, (before, after), budget, out, &mut stack)?;
                 }
-                (Some(before), Some(after)) => {
-                    if before.kind == TreeEntryKind::Tree {
-                        let oid = parse_oid(&before.oid)?;
-                        self.collect_tree_statuses(
-                            &oid,
-                            &path,
-                            depth + 1,
-                            NameStatusKind::Deleted,
-                            budget,
-                            out,
-                        )?;
-                    } else if after.kind == TreeEntryKind::Tree {
-                        self.emit_status(
-                            &path,
-                            NameStatusKind::Deleted,
-                            Some(before),
-                            None,
-                            budget,
-                            out,
-                        )?;
-                    }
-                    if after.kind == TreeEntryKind::Tree {
-                        let oid = parse_oid(&after.oid)?;
-                        self.collect_tree_statuses(
-                            &oid,
-                            &path,
-                            depth + 1,
-                            NameStatusKind::Added,
-                            budget,
-                            out,
-                        )?;
-                    } else if before.kind == TreeEntryKind::Tree {
-                        self.emit_status(
-                            &path,
-                            NameStatusKind::Added,
-                            None,
-                            Some(after),
-                            budget,
-                            out,
-                        )?;
+                DiffFrame::Collect {
+                    mut entries,
+                    prefix,
+                    depth,
+                    kind,
+                } => {
+                    let Some(entry) = entries.next() else {
+                        continue;
+                    };
+                    let path = format!("{prefix}/{}", entry.name);
+                    stack.push(DiffFrame::Collect {
+                        entries,
+                        prefix,
+                        depth,
+                        kind,
+                    });
+                    if entry.kind == TreeEntryKind::Tree {
+                        let oid = parse_oid(&entry.oid)?;
+                        self.push_collect_frame(&oid, path, depth + 1, kind, budget, &mut stack)?;
                     } else {
                         self.emit_status(
                             &path,
-                            NameStatusKind::Modified,
-                            Some(before),
-                            Some(after),
+                            kind,
+                            (kind == NameStatusKind::Deleted).then_some(&entry),
+                            (kind == NameStatusKind::Added).then_some(&entry),
                             budget,
                             out,
                         )?;
                     }
                 }
-                (Some(before), None) => {
-                    if before.kind == TreeEntryKind::Tree {
-                        let oid = parse_oid(&before.oid)?;
-                        self.collect_tree_statuses(
-                            &oid,
-                            &path,
-                            depth + 1,
-                            NameStatusKind::Deleted,
-                            budget,
-                            out,
-                        )?;
-                    } else {
-                        self.emit_status(
-                            &path,
-                            NameStatusKind::Deleted,
-                            Some(before),
-                            None,
-                            budget,
-                            out,
-                        )?;
-                    }
+                DiffFrame::Emit {
+                    path,
+                    kind,
+                    before,
+                    after,
+                } => {
+                    self.emit_status(&path, kind, before.as_ref(), after.as_ref(), budget, out)?;
                 }
-                (None, Some(after)) => {
-                    if after.kind == TreeEntryKind::Tree {
-                        let oid = parse_oid(&after.oid)?;
-                        self.collect_tree_statuses(
-                            &oid,
-                            &path,
-                            depth + 1,
-                            NameStatusKind::Added,
-                            budget,
-                            out,
-                        )?;
-                    } else {
-                        self.emit_status(
-                            &path,
-                            NameStatusKind::Added,
-                            None,
-                            Some(after),
-                            budget,
-                            out,
-                        )?;
-                    }
-                }
-                (None, None) => {}
             }
         }
         Ok(())
     }
 
-    fn collect_tree_statuses(
+    fn push_diff_frame(
+        &self,
+        old_tree: &oid,
+        new_tree: &oid,
+        prefix: String,
+        depth: usize,
+        budget: &mut ReadBudget<'_>,
+        stack: &mut Vec<DiffFrame>,
+    ) -> Result<(), ObjectReadError> {
+        budget.check()?;
+        if old_tree == new_tree {
+            return Ok(());
+        }
+        budget.limits.check_depth(depth)?;
+
+        let old = self.read_tree(old_tree, budget)?;
+        let new = self.read_tree(new_tree, budget)?;
+        let mut old: std::collections::BTreeMap<_, _> = old
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let mut new: std::collections::BTreeMap<_, _> = new
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let names: std::collections::BTreeSet<String> =
+            old.keys().chain(new.keys()).cloned().collect();
+        let pairs: Vec<_> = names
+            .into_iter()
+            .map(|name| {
+                let before = old.remove(&name);
+                let after = new.remove(&name);
+                (name, before, after)
+            })
+            .collect();
+        stack.push(DiffFrame::Diff {
+            pairs: pairs.into_iter(),
+            prefix,
+            depth,
+        });
+        Ok(())
+    }
+
+    /// Compare one name present in either tree at `depth`. Subtrees become
+    /// frames on `stack`; a status that must follow a subtree is pushed beneath
+    /// that subtree's frame.
+    fn diff_entry(
+        &self,
+        path: String,
+        depth: usize,
+        (before, after): (Option<TreeEntry>, Option<TreeEntry>),
+        budget: &mut ReadBudget<'_>,
+        out: &mut Vec<NameStatus>,
+        stack: &mut Vec<DiffFrame>,
+    ) -> Result<(), ObjectReadError> {
+        match (before, after) {
+            (Some(before), Some(after)) if before.oid == after.oid && before.mode == after.mode => {
+            }
+            (Some(before), Some(after))
+                if before.kind == TreeEntryKind::Tree && after.kind == TreeEntryKind::Tree =>
+            {
+                let old_oid = parse_oid(&before.oid)?;
+                let new_oid = parse_oid(&after.oid)?;
+                self.push_diff_frame(&old_oid, &new_oid, path, depth + 1, budget, stack)?;
+            }
+            (Some(before), Some(after)) => {
+                if before.kind == TreeEntryKind::Tree {
+                    let oid = parse_oid(&before.oid)?;
+                    stack.push(DiffFrame::Emit {
+                        path: path.clone(),
+                        kind: NameStatusKind::Added,
+                        before: None,
+                        after: Some(after),
+                    });
+                    self.push_collect_frame(
+                        &oid,
+                        path,
+                        depth + 1,
+                        NameStatusKind::Deleted,
+                        budget,
+                        stack,
+                    )?;
+                } else if after.kind == TreeEntryKind::Tree {
+                    self.emit_status(
+                        &path,
+                        NameStatusKind::Deleted,
+                        Some(&before),
+                        None,
+                        budget,
+                        out,
+                    )?;
+                    let oid = parse_oid(&after.oid)?;
+                    self.push_collect_frame(
+                        &oid,
+                        path,
+                        depth + 1,
+                        NameStatusKind::Added,
+                        budget,
+                        stack,
+                    )?;
+                } else {
+                    self.emit_status(
+                        &path,
+                        NameStatusKind::Modified,
+                        Some(&before),
+                        Some(&after),
+                        budget,
+                        out,
+                    )?;
+                }
+            }
+            (Some(before), None) => {
+                if before.kind == TreeEntryKind::Tree {
+                    let oid = parse_oid(&before.oid)?;
+                    self.push_collect_frame(
+                        &oid,
+                        path,
+                        depth + 1,
+                        NameStatusKind::Deleted,
+                        budget,
+                        stack,
+                    )?;
+                } else {
+                    self.emit_status(
+                        &path,
+                        NameStatusKind::Deleted,
+                        Some(&before),
+                        None,
+                        budget,
+                        out,
+                    )?;
+                }
+            }
+            (None, Some(after)) => {
+                if after.kind == TreeEntryKind::Tree {
+                    let oid = parse_oid(&after.oid)?;
+                    self.push_collect_frame(
+                        &oid,
+                        path,
+                        depth + 1,
+                        NameStatusKind::Added,
+                        budget,
+                        stack,
+                    )?;
+                } else {
+                    self.emit_status(
+                        &path,
+                        NameStatusKind::Added,
+                        None,
+                        Some(&after),
+                        budget,
+                        out,
+                    )?;
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    fn push_collect_frame(
         &self,
         tree: &oid,
-        prefix: &str,
+        prefix: String,
         depth: usize,
         kind: NameStatusKind,
         budget: &mut ReadBudget<'_>,
-        out: &mut Vec<NameStatus>,
+        stack: &mut Vec<DiffFrame>,
     ) -> Result<(), ObjectReadError> {
-        if depth > budget.limits.max_path_depth {
-            return Err(ObjectReadError::PathDepthExceeded {
-                limit: budget.limits.max_path_depth,
-            });
-        }
-        for entry in self.read_tree(tree, budget)? {
-            let path = format!("{prefix}/{}", entry.name);
-            if entry.kind == TreeEntryKind::Tree {
-                let oid = parse_oid(&entry.oid)?;
-                self.collect_tree_statuses(&oid, &path, depth + 1, kind, budget, out)?;
-            } else {
-                self.emit_status(
-                    &path,
-                    kind,
-                    (kind == NameStatusKind::Deleted).then_some(&entry),
-                    (kind == NameStatusKind::Added).then_some(&entry),
-                    budget,
-                    out,
-                )?;
-            }
-        }
+        budget.limits.check_depth(depth)?;
+        let entries = self.read_tree(tree, budget)?;
+        stack.push(DiffFrame::Collect {
+            entries: entries.into_iter(),
+            prefix,
+            depth,
+            kind,
+        });
         Ok(())
     }
 
@@ -754,39 +882,50 @@ impl ObjectStore {
         budget: &mut ReadBudget<'_>,
         out: &mut Vec<TreeItem>,
     ) -> Result<(), ObjectReadError> {
-        budget.check()?;
-        if depth > budget.limits.max_path_depth {
-            return Err(ObjectReadError::PathDepthExceeded {
-                limit: budget.limits.max_path_depth,
-            });
-        }
-        for entry in self.read_tree(tree, budget)? {
+        let mut stack = vec![self.walk_frame(tree, prefix.to_string(), depth, budget)?];
+        while let Some(mut frame) = stack.pop() {
+            let Some(entry) = frame.entries.next() else {
+                continue;
+            };
             budget.check()?;
-            let entry_depth = depth + 1;
-            if entry_depth > budget.limits.max_path_depth {
-                return Err(ObjectReadError::PathDepthExceeded {
-                    limit: budget.limits.max_path_depth,
-                });
-            }
-            let path = if prefix.is_empty() {
+            let entry_depth = frame.depth + 1;
+            budget.limits.check_depth(entry_depth)?;
+            let path = if frame.prefix.is_empty() {
                 entry.name.clone()
             } else {
-                format!("{prefix}/{}", entry.name)
+                format!("{}/{}", frame.prefix, entry.name)
             };
-            let oid = entry.oid.clone();
+            stack.push(frame);
             out.push(TreeItem {
                 path: path.clone(),
                 kind: entry.kind,
                 mode: entry.mode,
-                oid: oid.clone(),
+                oid: entry.oid.clone(),
             });
             if entry.kind == TreeEntryKind::Tree {
-                let child = parse_oid(&oid)?;
-                self.walk_tree(&child, &path, entry_depth, budget, out)?;
+                let child = parse_oid(&entry.oid)?;
+                stack.push(self.walk_frame(&child, path, entry_depth, budget)?);
             }
         }
         Ok(())
     }
+
+    fn walk_frame(
+        &self,
+        tree: &oid,
+        prefix: String,
+        depth: usize,
+        budget: &mut ReadBudget<'_>,
+    ) -> Result<WalkFrame, ObjectReadError> {
+        budget.check()?;
+        budget.limits.check_depth(depth)?;
+        Ok(WalkFrame {
+            entries: self.read_tree(tree, budget)?.into_iter(),
+            prefix,
+            depth,
+        })
+    }
+
     /// Resolve the blob bytes at `path` as of `commit_oid`, walking commit → root
     /// tree → nested trees → blob, each hop through the layered lookup. The
     /// typed error tells legitimate absence apart from drift/corruption (see
@@ -1091,25 +1230,34 @@ mod tests {
         init_repo(repo);
         write_file(repo, "dir/a.txt", b"oversized");
         write_file(repo, "dir/b.txt", b"B");
+        // Deeper than the default 128-component bound: bounded reads refuse it,
+        // unbounded reads walk and diff it on explicit stacks.
+        let deep_dir = vec!["d"; 200].join("/");
+        let deep_leaf = format!("{deep_dir}/leaf.txt");
+        let deep_added = format!("{deep_dir}/added/new.txt");
+        write_file(repo, &deep_leaf, b"deep");
         let commit = commit_all(repo, "limits");
+        write_file(repo, &deep_leaf, b"deeper");
+        write_file(repo, &deep_added, b"new");
+        let deeper = commit_all(repo, "deeper");
         let store = ObjectStore::new(repo, None).unwrap();
 
         let mut limits = ObjectReadLimits {
-            max_blob_bytes: 2,
+            max_blob_bytes: Some(2),
             ..ObjectReadLimits::default()
         };
         assert!(matches!(
             store.read_path_at_commit(&commit, "dir/a.txt", &limits),
             Err(ObjectReadError::BlobLimitExceeded { .. })
         ));
-        limits.max_blob_bytes = usize::MAX;
-        limits.max_entries = 1;
+        limits.max_blob_bytes = None;
+        limits.max_entries = Some(1);
         assert!(matches!(
             store.walk_commit(&commit, "", &limits),
             Err(ObjectReadError::EntryLimitExceeded { .. })
         ));
-        limits.max_entries = usize::MAX;
-        limits.max_path_depth = 1;
+        limits.max_entries = None;
+        limits.max_path_depth = Some(1);
         assert!(matches!(
             store.read_path_at_commit(&commit, "dir/a.txt", &limits),
             Err(ObjectReadError::PathDepthExceeded { .. })
@@ -1118,9 +1266,45 @@ mod tests {
             store.walk_commit(&commit, "dir", &limits),
             Err(ObjectReadError::PathDepthExceeded { .. })
         ));
-        limits.max_path_depth = 2;
+        limits.max_path_depth = Some(2);
         assert!(store.walk_commit(&commit, "dir", &limits).is_ok());
-        limits.max_path_depth = usize::MAX;
+        let bounded = ObjectReadLimits::default();
+        assert_eq!(
+            store.walk_commit(&commit, "", &bounded).unwrap_err(),
+            ObjectReadError::PathDepthExceeded { limit: 128 }
+        );
+        assert!(matches!(
+            store.read_path_at_commit(&commit, &deep_leaf, &bounded),
+            Err(ObjectReadError::PathDepthExceeded { .. })
+        ));
+        assert_eq!(
+            store.name_status(&commit, &deeper, &bounded).unwrap_err(),
+            ObjectReadError::PathDepthExceeded { limit: 128 }
+        );
+        limits.max_path_depth = None;
+        let walked = store.walk_commit(&commit, "", &limits).unwrap();
+        assert_eq!(walked.len(), 204);
+        assert_eq!(walked[199].path, deep_dir);
+        assert_eq!(walked[200].path, deep_leaf);
+        assert_eq!(walked[201].path, "dir");
+        assert_eq!(walked[203].path, "dir/b.txt");
+        assert_eq!(
+            store
+                .read_path_at_commit(&commit, &deep_leaf, &limits)
+                .unwrap(),
+            b"deep"
+        );
+        let statuses = store.name_status(&commit, &deeper, &limits).unwrap();
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|status| (status.path.as_str(), status.kind))
+                .collect::<Vec<_>>(),
+            [
+                (deep_added.as_str(), NameStatusKind::Added),
+                (deep_leaf.as_str(), NameStatusKind::Modified),
+            ]
+        );
         limits.deadline = Instant::now() - Duration::from_millis(1);
         assert_eq!(
             store.walk_commit(&commit, "", &limits).unwrap_err(),
@@ -1155,7 +1339,7 @@ mod tests {
         // Two entries in each root tree plus one emitted change fit exactly. A
         // dual full-tree walk would also visit all 20 entries below unchanged.
         let mut limits = ObjectReadLimits {
-            max_entries: 5,
+            max_entries: Some(5),
             ..ObjectReadLimits::default()
         };
         let statuses = store.name_status(&old, &new, &limits).unwrap();
@@ -1163,12 +1347,12 @@ mod tests {
         assert_eq!(statuses[0].path, "changed.txt");
         assert_eq!(statuses[0].kind, NameStatusKind::Modified);
 
-        limits.max_entries = 4;
+        limits.max_entries = Some(4);
         assert!(matches!(
             store.name_status(&old, &new, &limits),
             Err(ObjectReadError::EntryLimitExceeded { limit: 4 })
         ));
-        limits.max_entries = usize::MAX;
+        limits.max_entries = None;
         limits.deadline = Instant::now() - Duration::from_millis(1);
         assert_eq!(
             store.name_status(&old, &new, &limits).unwrap_err(),

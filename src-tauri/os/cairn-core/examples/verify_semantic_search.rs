@@ -25,6 +25,7 @@ use cairn_core::internal::embeddings::turns::{
 };
 use cairn_core::internal::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 use cairn_core::search::{search_content, SemanticLane};
+use cairn_core::ReadLimits;
 
 /// Register a user-less device token, the same account-free path a fresh
 /// install takes to reach the embed gateway.
@@ -127,7 +128,7 @@ async fn main() {
         println!("=== {query} ===");
         let started = std::time::Instant::now();
         let Some(scored) = semantic
-            .rank_turns(embedder.as_ref(), &db, None, query, 15)
+            .rank_turns(embedder.as_ref(), &db, None, query, Some(15))
             .await
         else {
             println!("  (no semantic match)\n");
@@ -149,7 +150,7 @@ async fn main() {
             println!();
             continue;
         };
-        let text_only = search_content(&db, index, query, None, None)
+        let text_only = search_content(&db, index, query, None, ReadLimits::Paged, None)
             .await
             .expect("text-only search");
         let started = std::time::Instant::now();
@@ -158,6 +159,7 @@ async fn main() {
             index,
             query,
             None,
+            ReadLimits::Paged,
             Some(SemanticLane {
                 search: &semantic,
                 embedder: embedder.as_ref(),

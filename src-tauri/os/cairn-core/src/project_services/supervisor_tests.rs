@@ -542,7 +542,7 @@ fn status(h: &Harness, service: &str) -> ServiceStatus {
 }
 
 async fn log_texts(h: &Harness, service: &str) -> Vec<String> {
-    crate::project_services::log::list(&h.orch.db.local, "p", "", service, None, None, 200)
+    crate::project_services::log::list(&h.orch.db.local, "p", "", service, None, None, Some(200))
         .await
         .unwrap()
         .into_iter()
@@ -1381,7 +1381,7 @@ fn tutor_request(method: &str, caller: CallerFrame) -> CallRequest {
 }
 
 async fn tutor_log(h: &Harness) -> Vec<String> {
-    crate::project_services::log::list(&h.orch.db.local, "p", "t-1", "tutor", None, None, 200)
+    crate::project_services::log::list(&h.orch.db.local, "p", "t-1", "tutor", None, None, Some(200))
         .await
         .unwrap()
         .into_iter()

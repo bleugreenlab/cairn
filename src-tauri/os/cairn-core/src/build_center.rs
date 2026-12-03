@@ -97,7 +97,7 @@ fn view(row: RebuildRecord) -> RebuildView {
 /// The newest rebuilds first.
 pub async fn list(db: &LocalDb, limit: usize) -> Result<Vec<RebuildView>, String> {
     let rows = db
-        .list_rebuilds(limit.clamp(1, MAX_LISTED), 0)
+        .list_rebuilds(Some(limit.clamp(1, MAX_LISTED)), 0)
         .await
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().map(view).collect())

@@ -31,7 +31,7 @@ use tracing::Instrument;
 
 use super::diff::{diff_data_between, escape_table, filter_patch, short, RangeDiff};
 use super::files::{dedupe_file_changes_by_path, push_file_change_table, FileChangeRow};
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::mcp::handlers::branch::{
     resolve_current_for_read, resolve_for_project_read, BranchResolution,
 };
@@ -44,13 +44,20 @@ use crate::orchestrator::Orchestrator;
 const ANSWER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// The longest any one operation may run; the same bound object reads use.
 const QUERY_LIMIT: Duration = Duration::from_secs(30);
-/// Ahead/behind walks stop here and render as `≥N`.
+/// A model-facing read's ahead/behind walks stop here and render as `≥N`.
 const COUNT_CAP: usize = 10_000;
+/// The largest file a model-facing blame serves.
 const BLAME_MAX_BYTES: usize = 1024 * 1024;
 const LOG_DEFAULT_LIMIT: usize = 30;
 const LOG_MAX_LIMIT: usize = 500;
-/// How many commits a diff's `view=commits` lists.
+/// How many commits a model-facing diff's `view=commits` lists.
 const DIFF_COMMITS_LIMIT: usize = 500;
+
+/// A model-facing bound, or no bound at all for a read from code. The store
+/// walks take a plain count, so "no bound" is the largest one.
+fn bound(limits: ReadLimits, model_facing: usize) -> usize {
+    limits.limit(None, model_facing, None).unwrap_or(usize::MAX)
+}
 
 fn answer_cache() -> &'static ByteLru {
     static CACHE: OnceLock<ByteLru> = OnceLock::new();
@@ -88,7 +95,7 @@ impl VcsOp {
 }
 
 /// One query's parameters, validated before anything is resolved.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VcsQuery {
     from: Option<String>,
     to: Option<String>,
@@ -100,9 +107,11 @@ struct VcsQuery {
     path: Option<String>,
     rev: Option<String>,
     lines: Option<(usize, usize)>,
-    limit: usize,
+    /// The log page size; `None` is every commit in the range.
+    limit: Option<usize>,
     offset: usize,
     json: bool,
+    limits: ReadLimits,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -122,11 +131,24 @@ enum DiffView {
     Commits,
 }
 
-fn parse_query(op: VcsOp, params: &[QueryParam]) -> Result<VcsQuery, String> {
+fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<VcsQuery, String> {
     let mut query = VcsQuery {
-        limit: LOG_DEFAULT_LIMIT,
-        ..VcsQuery::default()
+        from: None,
+        to: None,
+        commit: None,
+        base: DiffBase::default(),
+        view: DiffView::default(),
+        file: None,
+        glob: None,
+        path: None,
+        rev: None,
+        lines: None,
+        limit: None,
+        offset: 0,
+        json: false,
+        limits,
     };
+    let mut requested_limit = None;
     let mut view = None;
     for param in params {
         if !op.allowed_keys().contains(&param.key.as_str()) {
@@ -174,10 +196,15 @@ fn parse_query(op: VcsOp, params: &[QueryParam]) -> Result<VcsQuery, String> {
                 let limit: usize = value
                     .parse()
                     .map_err(|_| format!("Invalid limit '{value}'"))?;
-                if limit == 0 || limit > LOG_MAX_LIMIT {
-                    return Err(format!("limit must be between 1 and {LOG_MAX_LIMIT}"));
+                match limits {
+                    ReadLimits::Paged if limit == 0 || limit > LOG_MAX_LIMIT => {
+                        return Err(format!("limit must be between 1 and {LOG_MAX_LIMIT}"));
+                    }
+                    ReadLimits::Whole if limit == 0 => {
+                        return Err("limit must be at least 1".to_string());
+                    }
+                    _ => requested_limit = Some(limit),
                 }
-                query.limit = limit;
             }
             "offset" => {
                 query.offset = value
@@ -191,6 +218,7 @@ fn parse_query(op: VcsOp, params: &[QueryParam]) -> Result<VcsQuery, String> {
             _ => unreachable!("allowed_keys covers every arm"),
         }
     }
+    query.limit = limits.limit(requested_limit, LOG_DEFAULT_LIMIT, Some(LOG_MAX_LIMIT));
     if op == VcsOp::Diff {
         if query.commit.is_some() && (query.from.is_some() || query.to.is_some()) {
             return Err("vcs/diff takes commit=REF or from/to, not both".to_string());
@@ -364,8 +392,9 @@ pub(super) async fn read_vcs(
     project: &str,
     op: VcsOp,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    let query = match parse_query(op, params) {
+    let query = match parse_query(op, params, limits) {
         Ok(query) => query,
         Err(error) => return error,
     };
@@ -648,7 +677,7 @@ async fn read_diff(
                     None,
                     endpoint.commit(),
                     None,
-                    1,
+                    Some(1),
                     0,
                 )
                 .await?,
@@ -680,7 +709,7 @@ async fn read_diff(
             Some(&from_id),
             &to_id,
             None,
-            DIFF_COMMITS_LIMIT,
+            query.limits.limit(None, DIFF_COMMITS_LIMIT, None),
             0,
         )
         .await?;
@@ -947,9 +976,10 @@ async fn log_page(
     from: Option<&str>,
     to: &str,
     path: Option<&str>,
-    limit: usize,
+    limit: Option<usize>,
     offset: usize,
 ) -> Result<LogAnswer, String> {
+    let limit = limit.unwrap_or(usize::MAX);
     let key = format!(
         "log|{project_id}|{}|{to}|{}|{limit}|{offset}",
         from.unwrap_or(""),
@@ -983,8 +1013,9 @@ pub(super) async fn read_log_page(
     request: &McpCallbackRequest,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let query = parse_query(VcsOp::Log, params)?;
+    let query = parse_query(VcsOp::Log, params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
     log_record_page(orch, request, project, &project_id, &query).await
@@ -999,7 +1030,8 @@ async fn read_log(
 ) -> Result<String, String> {
     let page = log_record_page(orch, request, project, project_id, query).await?;
     let mut out = page.body;
-    if page.more && !query.json {
+    // A read with no limit takes the whole range, so only a page has a next one.
+    if let (true, false, Some(limit)) = (page.more, query.json, query.limit) {
         let mut next = format!("cairn://p/{project}/vcs/log?");
         let mut keys = Vec::new();
         if let Some(to) = &query.to {
@@ -1011,8 +1043,8 @@ async fn read_log(
         if let Some(path) = &query.path {
             keys.push(format!("path={path}"));
         }
-        keys.push(format!("limit={}", query.limit));
-        keys.push(format!("offset={}", query.offset + query.limit));
+        keys.push(format!("limit={limit}"));
+        keys.push(format!("offset={}", query.offset + limit));
         next.push_str(&keys.join("&"));
         out.push_str(&format!("\nMore commits match. Next page: `{next}`\n"));
     }
@@ -1175,7 +1207,8 @@ async fn read_ancestry(
     let to = resolve_or_default(orch, request, project_id, "to", query.to.as_deref()).await?;
     let store = to.resolution.repository_path.clone();
     let (from_id, to_id) = (from.commit().to_string(), to.commit().to_string());
-    let answer = ancestry_answer(project_id, store, from_id, to_id).await?;
+    let cap = bound(query.limits, COUNT_CAP);
+    let answer = ancestry_answer(project_id, store, from_id, to_id, cap).await?;
     render_ancestry(project, query, from, to, answer)
 }
 
@@ -1184,10 +1217,11 @@ async fn ancestry_answer(
     store: std::path::PathBuf,
     from_id: String,
     to_id: String,
+    cap: usize,
 ) -> Result<AncestryAnswer, String> {
-    let key = format!("ancestry|{project_id}|{from_id}|{to_id}");
+    let key = format!("ancestry|{project_id}|{from_id}|{to_id}|{cap}");
     cached("ancestry", &key, async move {
-        let ancestry = history::ancestry(&store, &from_id, &to_id, COUNT_CAP, QUERY_LIMIT)
+        let ancestry = history::ancestry(&store, &from_id, &to_id, cap, QUERY_LIMIT)
             .await
             .map_err(|error| history_error("ancestry", error))?;
         Ok(AncestryAnswer {
@@ -1278,13 +1312,13 @@ async fn read_blame(
     let rev = resolve_or_default(orch, request, project_id, "rev", query.rev.as_deref()).await?;
     let store = rev.resolution.repository_path.clone();
     let commit = rev.commit().to_string();
-    let key = format!("blame|{project_id}|{commit}|{path}");
+    let max_bytes = bound(query.limits, BLAME_MAX_BYTES);
+    let key = format!("blame|{project_id}|{commit}|{path}|{max_bytes}");
     let blame_path = path.clone();
     let answer = cached("blame", &key, async move {
-        let annotation =
-            history::annotate(&store, &commit, &blame_path, BLAME_MAX_BYTES, QUERY_LIMIT)
-                .await
-                .map_err(|error| history_error("blame", error))?;
+        let annotation = history::annotate(&store, &commit, &blame_path, max_bytes, QUERY_LIMIT)
+            .await
+            .map_err(|error| history_error("blame", error))?;
         Ok(BlameAnswer {
             lines: annotation
                 .lines

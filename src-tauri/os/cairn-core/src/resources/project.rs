@@ -3,6 +3,7 @@
 use cairn_db::turso::params;
 
 use super::common::{find_query_value, lookup_project_by_key, read_resource, storage_error};
+use super::paging::{sql_limit, sql_offset, ReadLimits};
 
 use crate::attachments::{AttachmentKind, AttachmentRow};
 use crate::orchestrator::Orchestrator;
@@ -124,7 +125,8 @@ enum ProjectIssuesSortDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectIssuesQuery {
     statuses: Option<Vec<String>>,
-    limit: i64,
+    /// `None`: every matching issue past `offset`.
+    limit: Option<usize>,
     offset: i64,
     sort_field: ProjectIssuesSortField,
     sort_dir: ProjectIssuesSortDir,
@@ -164,11 +166,14 @@ const PROJECT_ISSUES_ALLOWED_STATUSES: &[&str] = &[
     "backlog", "active", "waiting", "merged", "closed", "failed", "complete",
 ];
 
+/// A model's `/issues` page when it names no `limit`.
+const PROJECT_ISSUES_DEFAULT_LIMIT: usize = 20;
+
 impl Default for ProjectIssuesQuery {
     fn default() -> Self {
         Self {
             statuses: None,
-            limit: 20,
+            limit: Some(PROJECT_ISSUES_DEFAULT_LIMIT),
             offset: 0,
             sort_field: ProjectIssuesSortField::Updated,
             sort_dir: ProjectIssuesSortDir::Desc,
@@ -179,7 +184,7 @@ impl Default for ProjectIssuesQuery {
 }
 
 impl ProjectIssuesQuery {
-    fn parse(params: &[QueryParam]) -> Result<Self, String> {
+    fn parse(params: &[QueryParam], limits: ReadLimits) -> Result<Self, String> {
         if let Some((_, refusal)) = PROJECT_ISSUES_RETIRED_PARAMS
             .iter()
             .find(|(key, _)| params.iter().any(|param| param.key == *key))
@@ -203,9 +208,10 @@ impl ProjectIssuesQuery {
         if let Some(value) = find_query_value(params, "status") {
             query.statuses = Some(parse_project_issue_statuses(value)?);
         }
-        if let Some(value) = find_query_value(params, "limit") {
-            query.limit = parse_project_issues_limit(value)?;
-        }
+        let requested = find_query_value(params, "limit")
+            .map(parse_project_issues_limit)
+            .transpose()?;
+        query.limit = limits.limit(requested, PROJECT_ISSUES_DEFAULT_LIMIT, None);
         if let Some(value) = find_query_value(params, "offset") {
             query.offset = parse_project_issues_offset(value)?;
         }
@@ -260,11 +266,11 @@ fn parse_project_issue_statuses(value: &str) -> Result<Vec<String>, String> {
     Ok(statuses)
 }
 
-fn parse_project_issues_limit(value: &str) -> Result<i64, String> {
-    let limit = value.parse::<i64>().map_err(|_| {
+fn parse_project_issues_limit(value: &str) -> Result<usize, String> {
+    let limit = value.parse::<usize>().map_err(|_| {
         format!("Invalid limit query parameter: {value}; expected a positive integer")
     })?;
-    if limit <= 0 {
+    if limit == 0 {
         return Err(format!(
             "Invalid limit query parameter: {value}; expected a positive integer"
         ));
@@ -374,7 +380,14 @@ async fn load_project_issue_summaries(
     );
 
     let mut rows = conn
-        .query(&sql, params![project_id, query.limit, query.offset])
+        .query(
+            &sql,
+            params![
+                project_id,
+                sql_limit(query.limit),
+                sql_offset(query.offset.max(0) as usize)
+            ],
+        )
         .await
         .map_err(|error| storage_error("Failed to load project issues", error.into()))?;
 
@@ -527,8 +540,9 @@ pub(super) async fn produce_project_issues(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<ProjectIssuesPage, String> {
-    let query = ProjectIssuesQuery::parse(params)?;
+    let query = ProjectIssuesQuery::parse(params, limits)?;
     let project_key = project_key.to_owned();
     let (project_ctx, (project_issues, total), query) = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -571,8 +585,9 @@ pub(super) async fn read_project_issues(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    match produce_project_issues(db, project_key, params).await {
+    match produce_project_issues(db, project_key, params, limits).await {
         Ok(page) => page.body,
         Err(error) => error,
     }
@@ -2065,11 +2080,14 @@ mod project_issues_query_tests {
 
     #[test]
     fn parses_status_limit_and_sort() {
-        let query = ProjectIssuesQuery::parse(&[
-            param("status", "backlog,active"),
-            param("limit", "10"),
-            param("sort", "updated_desc"),
-        ])
+        let query = ProjectIssuesQuery::parse(
+            &[
+                param("status", "backlog,active"),
+                param("limit", "10"),
+                param("sort", "updated_desc"),
+            ],
+            ReadLimits::Paged,
+        )
         .unwrap();
 
         assert_eq!(
@@ -2082,20 +2100,26 @@ mod project_issues_query_tests {
 
     #[test]
     fn rejects_invalid_values() {
-        assert!(ProjectIssuesQuery::parse(&[param("sort", "number_desc")])
-            .unwrap_err()
-            .contains("Invalid sort query parameter"));
-        assert!(ProjectIssuesQuery::parse(&[param("limit", "0")])
-            .unwrap_err()
-            .contains("Invalid limit query parameter"));
-        assert!(ProjectIssuesQuery::parse(&[param("status", "open")])
-            .unwrap_err()
-            .contains("Invalid status query parameter"));
+        assert!(
+            ProjectIssuesQuery::parse(&[param("sort", "number_desc")], ReadLimits::Paged)
+                .unwrap_err()
+                .contains("Invalid sort query parameter")
+        );
+        assert!(
+            ProjectIssuesQuery::parse(&[param("limit", "0")], ReadLimits::Whole)
+                .unwrap_err()
+                .contains("Invalid limit query parameter")
+        );
+        assert!(
+            ProjectIssuesQuery::parse(&[param("status", "open")], ReadLimits::Paged)
+                .unwrap_err()
+                .contains("Invalid status query parameter")
+        );
     }
 
     #[test]
     fn rejects_unknown_params_with_supported_list() {
-        ProjectIssuesQuery::parse(&[param("foo", "bar")]).unwrap_err();
+        ProjectIssuesQuery::parse(&[param("foo", "bar")], ReadLimits::Paged).unwrap_err();
     }
 
     /// Every filter the affordance block advertises must be accepted by this
@@ -2126,7 +2150,7 @@ mod project_issues_query_tests {
         );
 
         for (key, value) in samples {
-            let query = ProjectIssuesQuery::parse(&[param(key, value)])
+            let query = ProjectIssuesQuery::parse(&[param(key, value)], ReadLimits::Paged)
                 .unwrap_or_else(|error| panic!("advertised filter `{key}` refused: {error}"));
             assert_ne!(
                 query,
@@ -2215,7 +2239,10 @@ mod project_issues_query_tests {
         .unwrap();
         hold_execution(&db, "e-held").await;
 
-        let issues = produce_project_issues(&db, "lbl", &[]).await.unwrap().body;
+        let issues = produce_project_issues(&db, "lbl", &[], ReadLimits::Paged)
+            .await
+            .unwrap()
+            .body;
         assert!(
             issues.contains(&format!(
                 "Rerun after the fix\n  - exec 1 — {HELD_SUMMARY}\n"
@@ -2313,7 +2340,8 @@ mod project_issues_query_tests {
                     .await
                     .unwrap();
 
-                let query = ProjectIssuesQuery::parse(&[param("label", "Bug")]).unwrap();
+                let query =
+                    ProjectIssuesQuery::parse(&[param("label", "Bug")], ReadLimits::Paged).unwrap();
                 let (issues, total) = load_project_issue_summaries(conn, "p-labels", &query)
                     .await
                     .unwrap();
@@ -2345,7 +2373,9 @@ mod project_issues_query_tests {
                     .await
                     .unwrap();
 
-                let query = ProjectIssuesQuery::parse(&[param("labels", "bug,ui")]).unwrap();
+                let query =
+                    ProjectIssuesQuery::parse(&[param("labels", "bug,ui")], ReadLimits::Paged)
+                        .unwrap();
                 let (issues, total) = load_project_issue_summaries(conn, "p-labels", &query)
                     .await
                     .unwrap();
@@ -2366,18 +2396,33 @@ mod project_issues_query_tests {
         db.write(|conn| {
             Box::pin(async move {
                 seed_project(conn).await;
-                seed_issue(conn, "i-1", 1, "One").await;
-                seed_issue(conn, "i-2", 2, "Two").await;
-                seed_issue(conn, "i-3", 3, "Three").await;
+                let seeded = PROJECT_ISSUES_DEFAULT_LIMIT + 5;
+                for number in 1..=seeded {
+                    seed_issue(conn, &format!("i-{number}"), number as i32, "Issue").await;
+                }
+                let page = |query: &[QueryParam], limits| {
+                    let query = ProjectIssuesQuery::parse(query, limits).unwrap();
+                    async move {
+                        load_project_issue_summaries(conn, "p-labels", &query)
+                            .await
+                            .unwrap()
+                    }
+                };
 
-                let query = ProjectIssuesQuery::parse(&[param("limit", "1"), param("offset", "1")])
-                    .unwrap();
-                let (issues, total) = load_project_issue_summaries(conn, "p-labels", &query)
-                    .await
-                    .unwrap();
-                // The window is one issue but the total counts all three.
-                assert_eq!(total, 3);
-                assert_eq!(issues.len(), 1);
+                // The window is one issue but the total counts them all.
+                let windowed = [param("limit", "1"), param("offset", "1")];
+                for limits in [ReadLimits::Paged, ReadLimits::Whole] {
+                    let (issues, total) = page(&windowed, limits).await;
+                    assert_eq!((issues.len(), total), (1, seeded));
+                }
+                // Unwindowed, a model gets its default page and code gets
+                // every issue; a code caller's own limit is exact.
+                let (issues, _) = page(&[], ReadLimits::Paged).await;
+                assert_eq!(issues.len(), PROJECT_ISSUES_DEFAULT_LIMIT);
+                let (issues, _) = page(&[], ReadLimits::Whole).await;
+                assert_eq!(issues.len(), seeded);
+                let (issues, _) = page(&[param("limit", "5")], ReadLimits::Whole).await;
+                assert_eq!(issues.len(), 5);
                 Ok(())
             })
         })
@@ -2397,7 +2442,9 @@ mod project_issues_query_tests {
                     .await
                     .unwrap();
 
-                let query = ProjectIssuesQuery::parse(&[param("label", "missing")]).unwrap();
+                let query =
+                    ProjectIssuesQuery::parse(&[param("label", "missing")], ReadLimits::Paged)
+                        .unwrap();
                 let (issues, total) = load_project_issue_summaries(conn, "p-labels", &query)
                     .await
                     .unwrap();

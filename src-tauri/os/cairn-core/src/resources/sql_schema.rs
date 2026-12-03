@@ -40,7 +40,24 @@ pub(crate) fn is_cairn_owned(name: &str) -> bool {
 pub(crate) struct OverviewParams {
     pub table: Option<String>,
     pub offset: usize,
-    pub limit: usize,
+    /// `None`: every table past `offset`.
+    pub limit: Option<usize>,
+}
+
+impl OverviewParams {
+    /// The tables this overview lists: the one `table` names, or the window.
+    fn select(&self, tables: Vec<String>) -> Vec<String> {
+        match &self.table {
+            Some(table) => tables.into_iter().filter(|name| name == table).collect(),
+            None => {
+                let mut selected: Vec<String> = tables.into_iter().skip(self.offset).collect();
+                if let Some(limit) = self.limit {
+                    selected.truncate(limit);
+                }
+                selected
+            }
+        }
+    }
 }
 
 /// Render the database catalog as recreatable SQL. SQLite's catalog retains the
@@ -107,20 +124,7 @@ pub(crate) async fn render_overview(
 ) -> DbResult<SchemaOverview> {
     let mut catalog = read_catalog(db).await?;
     let total_tables = catalog.tables.len();
-    let selected: Vec<String> = if let Some(table) = &params.table {
-        catalog
-            .tables
-            .into_iter()
-            .filter(|name| name == table)
-            .collect()
-    } else {
-        catalog
-            .tables
-            .into_iter()
-            .skip(params.offset)
-            .take(params.limit)
-            .collect()
-    };
+    let selected = params.select(catalog.tables);
 
     let detail = params.table.is_some();
     // The newest storage census's live-row estimates, from one stored row; a
@@ -339,19 +343,7 @@ pub(crate) async fn overview_document(
     let mut catalog = read_catalog(db).await?;
     let total_tables = catalog.tables.len();
     let detail = params.table.is_some();
-    let selected: Vec<String> = match &params.table {
-        Some(table) => catalog
-            .tables
-            .into_iter()
-            .filter(|name| name == table)
-            .collect(),
-        None => catalog
-            .tables
-            .into_iter()
-            .skip(params.offset)
-            .take(params.limit)
-            .collect(),
-    };
+    let selected = params.select(catalog.tables);
     let mut tables = Vec::with_capacity(selected.len());
     for table in &selected {
         let indexes = catalog.indexes.remove(table).unwrap_or_default();
@@ -609,7 +601,7 @@ mod tests {
             &OverviewParams {
                 table: Some("wide".into()),
                 offset: 0,
-                limit: 1,
+                limit: Some(1),
             },
         )
         .await
@@ -621,7 +613,7 @@ mod tests {
         OverviewParams {
             table: Some(table.to_string()),
             offset: 0,
-            limit: 1,
+            limit: Some(1),
         }
     }
 
@@ -674,7 +666,7 @@ mod tests {
             &OverviewParams {
                 table: None,
                 offset: 0,
-                limit: OVERVIEW_DEFAULT_TABLES,
+                limit: Some(OVERVIEW_DEFAULT_TABLES),
             },
         )
         .await
@@ -793,7 +785,7 @@ mod tests {
         let params = |table: Option<&str>| OverviewParams {
             table: table.map(str::to_string),
             offset: 0,
-            limit: OVERVIEW_DEFAULT_TABLES,
+            limit: Some(OVERVIEW_DEFAULT_TABLES),
         };
         let root = "cairn://p/cairn/t/db";
 
@@ -886,7 +878,7 @@ mod tests {
             &OverviewParams {
                 table: None,
                 offset: 0,
-                limit: OVERVIEW_DEFAULT_TABLES,
+                limit: Some(OVERVIEW_DEFAULT_TABLES),
             },
         )
         .await
@@ -908,7 +900,7 @@ mod tests {
                 &OverviewParams {
                     table: None,
                     offset,
-                    limit: 1,
+                    limit: Some(1),
                 },
             )
             .await
@@ -926,7 +918,7 @@ mod tests {
                 &OverviewParams {
                     table: Some(table.to_string()),
                     offset: 0,
-                    limit: 1,
+                    limit: Some(1),
                 },
             )
             .await

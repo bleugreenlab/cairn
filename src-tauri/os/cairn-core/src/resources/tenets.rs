@@ -8,7 +8,7 @@
 use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::storage::LocalDb;
 use crate::tenets::{TenetFilter, TenetStatus, TenetView, Verdict};
 
@@ -99,8 +99,9 @@ pub(crate) async fn read_collection(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    match collection_page(db, project_key, params).await {
+    match collection_page(db, project_key, params, limits).await {
         Ok(page) => page.body,
         Err(error) => error,
     }
@@ -112,6 +113,7 @@ pub(crate) async fn collection_page(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     for param in params {
         if !matches!(
@@ -122,15 +124,17 @@ pub(crate) async fn collection_page(
         }
     }
     let json = wants_json(params)?;
-    let limit = match value(params, "limit") {
-        None => DEFAULT_LIMIT,
-        Some(limit) => limit
-            .parse::<usize>()
-            .ok()
-            .filter(|limit| *limit > 0)
-            .ok_or_else(|| "tenets limit must be a positive integer".to_string())?
-            .min(MAX_LIMIT),
+    let requested = match value(params, "limit") {
+        None => None,
+        Some(limit) => Some(
+            limit
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| *limit > 0)
+                .ok_or_else(|| "tenets limit must be a positive integer".to_string())?,
+        ),
     };
+    let limit = limits.limit(requested, DEFAULT_LIMIT, Some(MAX_LIMIT));
     let offset = match value(params, "offset") {
         None => 0,
         Some(offset) => offset
@@ -150,7 +154,7 @@ pub(crate) async fn collection_page(
         search: value(params, "search").map(str::to_string),
         oldest_first,
         offset,
-        limit: Some(limit),
+        limit,
     };
     let (views, total) = crate::tenets::list_counted(db, &project_id, &filter).await?;
     let page = |body: String, unit_ends: Option<Vec<usize>>| RecordPage {

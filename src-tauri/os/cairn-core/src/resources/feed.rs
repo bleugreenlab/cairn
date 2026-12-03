@@ -4,6 +4,7 @@
 //! addresses, and what a read of it renders. How a position moves lives entirely
 //! in the storage layer, so nothing in this module can advance one.
 
+use super::paging::ReadLimits;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{FeedHome, FeedHomeKind, FeedPage, LocalDb, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
 use cairn_common::query::QueryParam;
@@ -62,7 +63,7 @@ pub(crate) async fn resolve_feed_home(
 
 /// `limit` and `format` — the established keys, and the only ones. A feed needs
 /// no key of its own: a caller who could name a position could skip a post.
-fn options(params: &[QueryParam]) -> Result<(usize, bool), String> {
+fn options(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, bool), String> {
     for param in params {
         if !matches!(param.key.as_str(), "limit" | "format") {
             return Err(format!(
@@ -81,9 +82,8 @@ fn options(params: &[QueryParam]) -> Result<(usize, bool), String> {
     let limit = value("limit")
         .map(str::parse::<usize>)
         .transpose()
-        .map_err(|_| "feed limit must be a positive integer".to_string())?
-        .unwrap_or(FEED_PAGE_DEFAULT);
-    if limit == 0 {
+        .map_err(|_| "feed limit must be a positive integer".to_string())?;
+    if limit == Some(0) {
         return Err("feed limit must be a positive integer".into());
     }
     let json = match value("format") {
@@ -91,7 +91,10 @@ fn options(params: &[QueryParam]) -> Result<(usize, bool), String> {
         Some("json") => true,
         Some(_) => return Err("feed format must be json".into()),
     };
-    Ok((limit.min(FEED_PAGE_MAX), json))
+    Ok((
+        limits.limit(limit, FEED_PAGE_DEFAULT, Some(FEED_PAGE_MAX)),
+        json,
+    ))
 }
 
 /// The acknowledgement instruction, carrying the token this page was issued
@@ -146,8 +149,9 @@ pub(super) async fn read_home_feed(
     node_id: &str,
     task_name: Option<&str>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    let (limit, json) = match options(params) {
+    let (limit, json) = match options(params, limits) {
         Ok(options) => options,
         Err(error) => return error,
     };
@@ -277,7 +281,7 @@ mod tests {
 
         // Read a page, then rotate the session out from under it without
         // acknowledging: the token was issued to the thread, not the session.
-        let page = db.issue_feed_page(&before, 10).await.unwrap();
+        let page = db.issue_feed_page(&before, Some(10)).await.unwrap();
         let token = page.token.clone().unwrap();
         crate::threads::ensure_thread_session(&db, "t-design")
             .await
@@ -302,7 +306,7 @@ mod tests {
             "a token outlives the session that read it"
         );
         assert!(db
-            .issue_feed_page(&after, 10)
+            .issue_feed_page(&after, Some(10))
             .await
             .unwrap()
             .posts
@@ -330,19 +334,23 @@ mod tests {
         assert_ne!(thread.id, node.id);
         assert_ne!(node.id, task.id);
 
-        let page = db.issue_feed_page(&node, 10).await.unwrap();
+        let page = db.issue_feed_page(&node, Some(10)).await.unwrap();
         db.acknowledge_feed(&node, page.token.as_deref().unwrap())
             .await
             .unwrap();
         assert!(db
-            .issue_feed_page(&node, 10)
+            .issue_feed_page(&node, Some(10))
             .await
             .unwrap()
             .posts
             .is_empty());
         for other in [&thread, &task] {
             assert_eq!(
-                db.issue_feed_page(other, 10).await.unwrap().posts.len(),
+                db.issue_feed_page(other, Some(10))
+                    .await
+                    .unwrap()
+                    .posts
+                    .len(),
                 1,
                 "only the addressed home advances"
             );
@@ -367,7 +375,7 @@ mod tests {
 
         let thread = home(&db, "design-review", None).await;
         assert_eq!(thread.project_id, "p-feed");
-        let page = db.issue_feed_page(&thread, 10).await.unwrap();
+        let page = db.issue_feed_page(&thread, Some(10)).await.unwrap();
         assert_eq!(
             page.posts.iter().map(|post| post.id).collect::<Vec<_>>(),
             vec![workspace, own]
@@ -401,7 +409,7 @@ mod tests {
         post(&db, None, "second").await;
         let thread = home(&db, "design-review", None).await;
 
-        let page = db.issue_feed_page(&thread, 1).await.unwrap();
+        let page = db.issue_feed_page(&thread, Some(1)).await.unwrap();
         let uri = "cairn://p/fed/design-review/feed";
         let token = page.token.clone().unwrap();
 
@@ -423,18 +431,27 @@ mod tests {
             }
         }
         assert_eq!(
-            options(&[param("limit", "5"), param("format", "json")]).unwrap(),
-            (5, true)
+            options(
+                &[param("limit", "5"), param("format", "json")],
+                ReadLimits::Paged
+            )
+            .unwrap(),
+            (Some(5), true)
         );
         assert_eq!(
-            options(&[param("limit", "10000")]).unwrap(),
-            (FEED_PAGE_MAX, false)
+            options(&[param("limit", "10000")], ReadLimits::Paged).unwrap(),
+            (Some(FEED_PAGE_MAX), false)
         );
-        assert!(options(&[param("limit", "0")]).is_err());
-        assert!(options(&[param("format", "yaml")]).is_err());
+        assert_eq!(
+            options(&[param("limit", "10000")], ReadLimits::Whole).unwrap(),
+            (Some(10000), false)
+        );
+        assert_eq!(options(&[], ReadLimits::Whole).unwrap(), (None, false));
+        assert!(options(&[param("limit", "0")], ReadLimits::Paged).is_err());
+        assert!(options(&[param("format", "yaml")], ReadLimits::Paged).is_err());
         for forbidden in ["after", "since", "position", "cursor"] {
             assert!(
-                options(&[param(forbidden, "12")]).is_err(),
+                options(&[param(forbidden, "12")], ReadLimits::Paged).is_err(),
                 "{forbidden} must not be accepted"
             );
         }

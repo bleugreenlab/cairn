@@ -2,7 +2,7 @@
 //! publications newest first, one publication's grid of targets by legs, and
 //! one leg's log. The ledger is private to this install and read-only here;
 //! appending a start is the write dispatch's.
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::orchestrator::Orchestrator;
 use crate::publications::{leg_log_path, Publication, PublicationLeg};
 use cairn_common::query::QueryParam;
@@ -12,7 +12,10 @@ use cairn_uri::{
 
 const NOTICE: &str = "Private to this install. A target its commit lists in publish.liveTargets is live: built and uploaded in one batch on a publishOnly executor whose isolation measured PASS, then verified. Every other target is a shadow: its build leg leaves evidence (asset hashes, a manifest-shape comparison with the live release) and never uploads. Each leg says which it is. Append {action:\"start\"} to start one.";
 
-fn page_bounds(params: &[QueryParam]) -> Result<(usize, usize), String> {
+fn page_bounds(
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<(usize, Option<usize>), String> {
     let mut offset = None;
     let mut limit = None;
     for param in params {
@@ -36,11 +39,16 @@ fn page_bounds(params: &[QueryParam]) -> Result<(usize, usize), String> {
             ));
         }
     }
-    let limit = limit.unwrap_or(25);
-    if !(1..=199).contains(&limit) {
-        return Err("Publication ledger limit must be between 1 and 199".into());
+    match limits {
+        ReadLimits::Paged if limit.is_some_and(|limit| !(1..=199).contains(&limit)) => {
+            return Err("Publication ledger limit must be between 1 and 199".into())
+        }
+        ReadLimits::Whole if limit == Some(0) => {
+            return Err("Publication ledger limit must be at least 1".into())
+        }
+        _ => {}
     }
-    Ok((offset.unwrap_or(0), limit))
+    Ok((offset.unwrap_or(0), limits.limit(limit, 25, None)))
 }
 
 fn when(ms: Option<i64>) -> String {
@@ -91,17 +99,22 @@ pub(super) async fn list_page(
     orch: &Orchestrator,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let (offset, limit) = page_bounds(params)?;
+    let (offset, limit) = page_bounds(params, limits)?;
     let project_id = project_id(orch, project).await?;
+    // One lookahead row says whether a page has more after it.
+    let probe = limit.and_then(|limit| limit.checked_add(1));
     let mut rows = orch
         .db
         .local
-        .list_publications(&project_id, limit + 1, offset)
+        .list_publications(&project_id, probe, offset)
         .await
         .map_err(|error| error.to_string())?;
-    let more = rows.len() > limit;
-    rows.truncate(limit);
+    let more = limit.is_some_and(|limit| rows.len() > limit);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
     let shown = rows.len();
     let mut body = format!("# Publications\n\n{NOTICE}\n\n");
     let mut unit_ends = Vec::with_capacity(shown);
@@ -129,8 +142,9 @@ pub(super) async fn read_collection(
     orch: &Orchestrator,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    match list_page(orch, project, params).await {
+    match list_page(orch, project, params, limits).await {
         Ok(page) => page.body,
         Err(error) => format!(
             "Unable to read {}: {error}",
@@ -248,14 +262,18 @@ pub(super) async fn read_publication(
     }
 }
 
-/// The lines of a log after `since` (a 1-based line number), at most `limit`.
-pub(crate) fn window(text: &str, since: usize, limit: usize) -> (Vec<(usize, &str)>, bool) {
+/// The lines of a log after `since` (a 1-based line number), at most `limit`
+/// (every remaining line when `None`).
+pub(crate) fn window(text: &str, since: usize, limit: Option<usize>) -> (Vec<(usize, &str)>, bool) {
     let mut lines = text
         .lines()
         .enumerate()
         .map(|(index, line)| (index + 1, line))
         .skip(since);
-    let shown: Vec<_> = lines.by_ref().take(limit).collect();
+    let shown: Vec<_> = match limit {
+        Some(limit) => lines.by_ref().take(limit).collect(),
+        None => lines.by_ref().collect(),
+    };
     (shown, lines.next().is_some())
 }
 
@@ -266,14 +284,15 @@ pub(super) async fn read_leg_log(
     target: &str,
     leg: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> String {
     let mut since = 0usize;
-    let mut limit = 2_000usize;
+    let mut limit = None;
     for param in params {
         let value = param.value.parse::<usize>();
         match (param.key.as_str(), value) {
             ("since", Ok(value)) => since = value,
-            ("limit", Ok(value)) if value > 0 => limit = value.min(20_000),
+            ("limit", Ok(value)) if value > 0 => limit = Some(value),
             ("since" | "limit", _) => {
                 return format!(
                     "`{}` must be a positive integer, not `{}`",
@@ -285,6 +304,7 @@ pub(super) async fn read_leg_log(
             }
         }
     }
+    let limit = limits.limit(limit, 2_000, Some(20_000));
     let uri = build_project_publication_leg_log_uri(project, id, target, leg);
     let project_id = match project_id(orch, project).await {
         Ok(id) => id,
@@ -315,7 +335,7 @@ pub(super) async fn read_leg_log(
         out.push('\n');
     }
     out.push_str("```\n");
-    if more {
+    if let Some(limit) = limit.filter(|_| more) {
         let next = lines.last().map_or(since, |(number, _)| *number);
         out.push_str(&format!("\ncontinue: {uri}?since={next}&limit={limit}\n"));
     }
@@ -334,7 +354,10 @@ mod tests {
 
     #[test]
     fn pagination_is_bounded_and_typed() {
-        assert_eq!(page_bounds(&params("offset=3&limit=1")).unwrap(), (3, 1));
+        assert_eq!(
+            page_bounds(&params("offset=3&limit=1"), ReadLimits::Paged).unwrap(),
+            (3, Some(1))
+        );
         for query in [
             "limit=0",
             "limit=200",
@@ -342,17 +365,20 @@ mod tests {
             "offset=1&offset=2",
             "state=queued",
         ] {
-            assert!(page_bounds(&params(query)).is_err(), "{query}");
+            assert!(
+                page_bounds(&params(query), ReadLimits::Paged).is_err(),
+                "{query}"
+            );
         }
     }
 
     #[test]
     fn a_log_window_continues_where_it_stopped() {
         let text = "a\nb\nc\nd\n";
-        let (lines, more) = window(text, 1, 2);
+        let (lines, more) = window(text, 1, Some(2));
         assert_eq!(lines, [(2, "b"), (3, "c")]);
         assert!(more);
-        let (lines, more) = window(text, 3, 2);
+        let (lines, more) = window(text, 3, Some(2));
         assert_eq!(lines, [(4, "d")]);
         assert!(!more);
     }

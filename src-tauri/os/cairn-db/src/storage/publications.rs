@@ -427,17 +427,19 @@ pub async fn get(db: &LocalDb, id: &str) -> DbResult<Option<Publication>> {
     .await
 }
 
+/// A project's publications newest first; `limit: None` lists every row
+/// past `offset`.
 pub async fn list(
     db: &LocalDb,
     project_id: &str,
-    limit: usize,
+    limit: Option<usize>,
     offset: usize,
 ) -> DbResult<Vec<Publication>> {
     db.query_all(
         format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE project_id=?1 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"),
         (
             project_id.to_string(),
-            limit.min(500) as i64,
+            super::sql_limit(limit),
             offset.min(i64::MAX as usize) as i64,
         ),
         decode_publication,
@@ -582,7 +584,7 @@ impl LocalDb {
     pub async fn list_publications(
         &self,
         project_id: &str,
-        limit: usize,
+        limit: Option<usize>,
         offset: usize,
     ) -> DbResult<Vec<Publication>> {
         list(self, project_id, limit, offset).await

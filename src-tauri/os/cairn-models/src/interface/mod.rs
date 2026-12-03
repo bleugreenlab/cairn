@@ -1373,7 +1373,8 @@ pub struct RequestsQuery {
     pub client: Option<String>,
     /// How far back, in hours.
     pub hours: u32,
-    pub limit: usize,
+    /// The newest rows to read; `None` reads every row in the window.
+    pub limit: Option<usize>,
 }
 
 impl Default for RequestsQuery {
@@ -1381,7 +1382,7 @@ impl Default for RequestsQuery {
         Self {
             client: None,
             hours: 24,
-            limit: 200,
+            limit: Some(200),
         }
     }
 }

@@ -242,18 +242,23 @@ pub async fn get_request(db: &LocalDb, request: &str) -> DbResult<Option<Operato
     })
     .await
 }
+/// The request cards `filter` matches, at most `limit` of them; `None` lists
+/// every matching card past the offset. `filter.limit` is the caller's to
+/// resolve into `limit`.
 pub async fn list_requests(
     db: &LocalDb,
     workspace: &str,
     filter: &RequestFilter,
+    limit: Option<usize>,
 ) -> DbResult<Vec<OperatorRequest>> {
+    let limit = super::sql_limit(limit);
     let workspace_owned = workspace.to_string();
     let filter_owned = filter.clone();
 
     db.read(move |conn| { let workspace=workspace_owned.clone(); let filter=filter_owned.clone(); Box::pin(async move {let workspace=workspace.as_str(); let filter=&filter;
         let mut rows=conn.query("SELECT (SELECT MIN(rep.id) FROM requests rep WHERE rep.cohort_id=c.id AND rep.state=c.state) FROM requests r JOIN request_cohorts c ON c.id=r.cohort_id WHERE r.workspace_id=?1 AND (?2 IS NULL OR c.state=?2) AND (?3 IS NULL OR r.kind=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x WHERE x.request_id=r.id AND x.origin_uri=?4)) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM request_requesters x JOIN request_waiting w ON w.contribution_id=x.id WHERE x.request_id=r.id AND w.uri=?5)) GROUP BY r.cohort_id ORDER BY MAX(r.updated_at) DESC,r.cohort_id LIMIT ?6 OFFSET ?7",
             params![workspace,filter.status.map(|s|s.as_str().to_string()),filter.kind.map(|k|k.as_str().to_string()),
-                filter.requester.clone(),filter.waiting.clone(),filter.limit.unwrap_or(50).clamp(1,200),filter.offset.unwrap_or(0).max(0)]).await?;
+                filter.requester.clone(),filter.waiting.clone(),limit,filter.offset.unwrap_or(0).max(0)]).await?;
         let mut ids=vec![]; while let Some(r)=rows.next().await? {ids.push(r.text(0)?);}
         drop(rows);
         let mut out=vec![]; for id in ids {if let Some(r)=get_conn(conn,&id).await? {out.push(r);}}
@@ -2850,6 +2855,7 @@ mod tests {
                 requester: Some("a".into()),
                 ..Default::default()
             },
+            Some(50),
         )
         .await
         .unwrap();
@@ -4114,7 +4120,7 @@ mod tests {
             read.fulfilled_by_attempt.as_deref(),
             Some(a.attempt_id.as_str())
         );
-        let listed = list_requests(&db, "default", &RequestFilter::default())
+        let listed = list_requests(&db, "default", &RequestFilter::default(), Some(50))
             .await
             .unwrap();
         assert_eq!(

@@ -113,7 +113,14 @@ pub(in crate::resources) async fn branch_summaries(
         async move {
             match (coordinates.get(&base), coordinates.get(&branch), store) {
                 (Some(Ok(from)), Some(Ok(to)), Some(store)) => {
-                    ancestry_answer(project_id, store, from.clone(), to.clone()).await
+                    ancestry_answer(
+                        project_id,
+                        store,
+                        from.clone(),
+                        to.clone(),
+                        super::COUNT_CAP,
+                    )
+                    .await
                 }
                 _ => Err("head or base is unresolved".to_string()),
             }

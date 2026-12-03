@@ -80,14 +80,21 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
     request
 }
 
+/// The requests `filter` matches, at most `limit` of them; `None` lists every
+/// matching request.
 pub async fn list(
     orch: &Orchestrator,
     filter: RequestFilter,
+    limit: Option<usize>,
 ) -> Result<Vec<OperatorRequest>, String> {
-    let requests =
-        store::list_requests(&orch.db.local, crate::authorization::WORKSPACE_ID, &filter)
-            .await
-            .map_err(|error| error.to_string())?;
+    let requests = store::list_requests(
+        &orch.db.local,
+        crate::authorization::WORKSPACE_ID,
+        &filter,
+        limit,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let mut out = Vec::with_capacity(requests.len());
     for request in requests {
         out.push(decorate(orch, request).await);
@@ -338,10 +345,10 @@ async fn identical_open_filing(
                 status: Some(RequestState::Open),
                 kind: Some(kind),
                 requester: Some(origin.into()),
-                limit: Some(200),
                 offset: Some(offset),
                 ..Default::default()
             },
+            Some(200),
         )
         .await
         .map_err(|error| error.to_string())?;

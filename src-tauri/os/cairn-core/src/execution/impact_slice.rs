@@ -219,9 +219,9 @@ pub(crate) fn materialize(
 ) -> Result<usize, SliceError> {
     let store = ObjectStore::new(repository, None).map_err(SliceError::Read)?;
     let limits = ObjectReadLimits::new(
-        256,
-        2_000_000,
-        MAX_SLICE_BYTES as usize,
+        Some(256),
+        Some(2_000_000),
+        Some(MAX_SLICE_BYTES as usize),
         Duration::from_secs(60),
     );
     let items = store

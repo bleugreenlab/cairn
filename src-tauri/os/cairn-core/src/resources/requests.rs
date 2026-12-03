@@ -1,5 +1,5 @@
 //! Rendering operator requests and the facts their actors report.
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::operator_requests;
 use crate::orchestrator::Orchestrator;
 use cairn_common::query::QueryParam;
@@ -21,7 +21,11 @@ fn quoted_json(value: &impl serde::Serialize) -> String {
     format!("> {fence}json\n{quoted}> {fence}\n")
 }
 
-fn parse_filter(params: &[QueryParam]) -> Result<RequestFilter, String> {
+/// A model's page when it names no `limit`, and the largest it may name.
+const DEFAULT_LIMIT: usize = 25;
+const MAX_LIMIT: i64 = 199;
+
+fn parse_filter(params: &[QueryParam], limits: ReadLimits) -> Result<RequestFilter, String> {
     let mut input = serde_json::Map::new();
     for param in params {
         if !matches!(
@@ -50,12 +54,19 @@ fn parse_filter(params: &[QueryParam]) -> Result<RequestFilter, String> {
     }
     let filter: RequestFilter =
         serde_json::from_value(input.into()).map_err(|error| error.to_string())?;
+    let over_max =
+        limits == ReadLimits::Paged && filter.limit.is_some_and(|limit| limit > MAX_LIMIT);
     if filter.offset.is_some_and(|offset| offset < 0)
-        || filter
-            .limit
-            .is_some_and(|limit| !(1..=199).contains(&limit))
+        || filter.limit.is_some_and(|limit| limit < 1)
+        || over_max
     {
-        return Err("Request pagination requires offset >= 0 and limit between 1 and 199".into());
+        return Err(match limits {
+            ReadLimits::Paged => {
+                "Request pagination requires offset >= 0 and limit between 1 and 199"
+            }
+            ReadLimits::Whole => "Request pagination requires offset >= 0 and limit >= 1",
+        }
+        .into());
     }
     Ok(filter)
 }
@@ -108,15 +119,22 @@ fn render_request(request: &OperatorRequest) -> String {
 pub(super) async fn list_page(
     orch: &Orchestrator,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let mut filter = parse_filter(params)?;
+    let filter = parse_filter(params, limits)?;
     let offset = filter.offset.unwrap_or(0) as usize;
-    let limit = filter.limit.unwrap_or(25) as usize;
-    // Storage caps at 200, leaving one lookahead row at the largest page size.
-    filter.limit = Some((limit + 1) as i64);
-    let mut requests = operator_requests::list(orch, filter).await?;
-    let more = requests.len() > limit;
-    requests.truncate(limit);
+    let limit = limits.limit(
+        filter.limit.map(|limit| limit as usize),
+        DEFAULT_LIMIT,
+        None,
+    );
+    // One lookahead row says whether a page has more after it.
+    let probe = limit.and_then(|limit| limit.checked_add(1));
+    let mut requests = operator_requests::list(orch, filter, probe).await?;
+    let more = limit.is_some_and(|limit| requests.len() > limit);
+    if let Some(limit) = limit {
+        requests.truncate(limit);
+    }
     let shown = requests.len();
     let mut body = COLLECTION_HEADING.to_string();
     let mut unit_ends = Vec::with_capacity(shown);
@@ -140,8 +158,12 @@ pub(super) async fn list_page(
     })
 }
 
-pub(super) async fn read_requests(orch: &Orchestrator, params: &[QueryParam]) -> String {
-    match list_page(orch, params).await {
+pub(super) async fn read_requests(
+    orch: &Orchestrator,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> String {
+    match list_page(orch, params, limits).await {
         Ok(page) => page.body,
         Err(error) => format!("Unable to read operator requests: {error}"),
     }

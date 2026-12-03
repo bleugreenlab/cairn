@@ -1293,9 +1293,9 @@ impl RebuildConsumer {
             &RequestFilter {
                 status: Some(RequestState::Acting),
                 kind: Some(RequestKind::Rebuild),
-                limit: Some(199),
                 ..Default::default()
             },
+            Some(199),
         )
         .await
         .map_err(|error| error.to_string())?;

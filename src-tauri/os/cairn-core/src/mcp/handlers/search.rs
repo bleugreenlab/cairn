@@ -158,6 +158,21 @@ pub struct GrepPayload {
     /// whole by its number. Only changes what the windowing note advises.
     #[serde(skip)]
     pub lines_unaddressable: bool,
+    /// Render every kept line whole. A grep composed into a model's context
+    /// windows a line past [`LONG_LINE_CAP`] around its matches so one minified
+    /// line cannot spend the read's budget; a grep from code returns each line
+    /// as it is. Set from the read's audience; never part of the tool payload.
+    #[serde(skip)]
+    pub whole_lines: bool,
+}
+
+impl GrepPayload {
+    /// This grep shaped for the audience `request` reads for: whole lines for
+    /// code, windowed long lines for a model's context.
+    pub(crate) fn for_reader(mut self, request: &McpCallbackRequest) -> Self {
+        self.whole_lines = !request.is_model_facing();
+        self
+    }
 }
 
 /// Resolve the search directory from the payload path and the agent cwd.
@@ -334,17 +349,17 @@ pub(crate) fn glob_no_matches_body(pattern: &str, location: impl std::fmt::Displ
     format!("No files matched pattern '{pattern}' in {location}")
 }
 
-/// Grep a filesystem tree — in-process ripgrep over the host filesystem.
+/// Grep a filesystem tree — in-process ripgrep over the host filesystem —
+/// resolving `payload.path` against `cwd`.
 ///
 /// `Err` is a failed search (unusable payload/pattern/mode, a timeout, a worker
 /// failure), never a body — see [`render_tree_grep`].
 pub(crate) async fn handle_grep(
     orch: &Orchestrator,
-    request: &McpCallbackRequest,
+    cwd: &str,
+    payload: GrepPayload,
 ) -> Result<GrepWindow, String> {
-    let payload: GrepPayload = super::parse_payload(request)?;
-
-    let search_path = resolve_search_dir(&request.cwd, payload.path.as_deref());
+    let search_path = resolve_search_dir(cwd, payload.path.as_deref());
     log::info!(
         "grep called: pattern={}, path={}",
         payload.pattern,
@@ -872,6 +887,7 @@ pub(crate) struct LineShape {
     matcher: grep_regex::RegexMatcher,
     only_matching: bool,
     lines_addressable: bool,
+    whole_lines: bool,
 }
 
 impl LineShape {
@@ -880,6 +896,7 @@ impl LineShape {
             matcher: build_grep_matcher(payload)?,
             only_matching: payload.only_matching.unwrap_or(false),
             lines_addressable: !payload.lines_unaddressable,
+            whole_lines: payload.whole_lines,
         })
     }
 }
@@ -998,7 +1015,7 @@ fn window_long_line(
 /// - A line (match or context) over [`LONG_LINE_CAP`] characters is windowed
 ///   around its occurrences, or cut to its head when it has none to centre
 ///   on. Shorter lines are untouched, so a grep over ordinary source renders
-///   exactly as before.
+///   exactly as before. Under `whole_lines` nothing is windowed.
 /// - Under `only_matching` context rows are dropped and each match line
 ///   becomes its matched substrings, one row each. Rows sharing a line number
 ///   would collapse in [`render_grep_lines`]'s coordinate dedupe, so the
@@ -1029,7 +1046,7 @@ fn shape_grep_lines(
                 .map(|(start, end)| {
                     let fragment = &line.text[start..end];
                     let chars = fragment.chars().count();
-                    if chars > LONG_LINE_CAP {
+                    if !shape.whole_lines && chars > LONG_LINE_CAP {
                         windowed += 1;
                         head_window(
                             fragment,
@@ -1047,7 +1064,7 @@ fn shape_grep_lines(
             continue;
         }
         // Bytes bound characters from above: most lines skip the count.
-        if line.text.len() <= LONG_LINE_CAP {
+        if shape.whole_lines || line.text.len() <= LONG_LINE_CAP {
             continue;
         }
         let chars = line.text.chars().count();
@@ -1335,6 +1352,7 @@ pub(crate) fn build_grep_payload(
         line_window: None,
         only_matching: grep_bare_flag(grep_query_value(params, "only_matching"), "only_matching")?,
         lines_unaddressable: false,
+        whole_lines: false,
     })
 }
 
@@ -1669,6 +1687,7 @@ mod tests {
             line_window: None,
             only_matching: None,
             lines_unaddressable: false,
+            whole_lines: false,
         };
 
         let result = grep_search_with_limits(
@@ -1740,6 +1759,7 @@ mod tests {
                 line_window: None,
                 only_matching: None,
                 lines_unaddressable: false,
+                whole_lines: false,
             };
             let result = grep_search_with_limits(
                 payload,
@@ -1964,6 +1984,13 @@ mod tests {
             rendered.contains(&format!("… [line 2: {chars} chars, windowed]")),
             "{rendered}"
         );
+        // A grep from code returns the long lines whole, with no note.
+        let mut whole = payload.clone();
+        whole.whole_lines = true;
+        assert_eq!(
+            grep_materialized_body(&body, &whole).unwrap().body,
+            format!("1:preamble\n2-{json}")
+        );
 
         // `only_matching` prints each matched text on its own numbered row.
         let mut extract = license.to_vec();
@@ -2023,6 +2050,7 @@ mod tests {
             line_window: None,
             only_matching: None,
             lines_unaddressable: false,
+            whole_lines: false,
         };
 
         let output = grep_search(payload, dir.path(), mode, true, Vec::new()).unwrap();
@@ -2048,6 +2076,7 @@ mod tests {
             line_window: None,
             only_matching: None,
             lines_unaddressable: false,
+            whole_lines: false,
         }
     }
 

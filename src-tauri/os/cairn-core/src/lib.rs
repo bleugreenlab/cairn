@@ -72,6 +72,7 @@ pub mod workflow_progress;
 
 // ── Stable public operations ───────────────────────────
 pub use backends::SessionStart;
+pub use resources::paging::ReadLimits;
 
 pub mod condition;
 pub mod dispatch;

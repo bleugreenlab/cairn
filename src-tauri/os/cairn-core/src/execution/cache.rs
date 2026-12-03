@@ -2568,7 +2568,7 @@ async fn observation_test_page(
     id: &str,
     status: Option<&str>,
     name: Option<&str>,
-    limit: usize,
+    limit: Option<usize>,
     offset: usize,
 ) -> DbResult<(Vec<CheckTestResultRow>, usize)> {
     let matching: Vec<CheckTestResultRow> = observation_outcomes(conn, id)
@@ -2578,10 +2578,11 @@ async fn observation_test_page(
         .filter(|test| name.is_none_or(|name| test.test_id.contains(name)))
         .collect();
     let total = matching.len();
-    Ok((
-        matching.into_iter().skip(offset).take(limit).collect(),
-        total,
-    ))
+    let mut page: Vec<CheckTestResultRow> = matching.into_iter().skip(offset).collect();
+    if let Some(limit) = limit {
+        page.truncate(limit);
+    }
+    Ok((page, total))
 }
 
 /// Status counts over the whole observation, before any page/name/status filter.
@@ -3605,6 +3606,8 @@ pub(crate) fn record_cached_check_observation(
     Ok(attachment)
 }
 
+/// One observation with a page of its tests; a `None` limit carries every
+/// test past `offset`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_check_result_observation(
     db: Arc<LocalDb>,
@@ -3615,7 +3618,7 @@ pub(crate) fn get_check_result_observation(
     result_schema_version: i64,
     status: Option<&str>,
     name: Option<&str>,
-    limit: usize,
+    limit: Option<usize>,
     offset: usize,
 ) -> Result<Option<CheckResultObservationProjection>, String> {
     let keys = (
@@ -4776,7 +4779,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            10,
+            Some(10),
             0,
         )
         .unwrap()
@@ -4954,7 +4957,7 @@ pub(crate) mod tests {
             write.result_schema_version,
             Some("passed"),
             Some("pass_1"),
-            5,
+            Some(5),
             2,
         )
         .unwrap()
@@ -5052,7 +5055,7 @@ pub(crate) mod tests {
             1,
             Some("deferred"),
             None,
-            10,
+            Some(10),
             0,
         )
         .unwrap()
@@ -6967,7 +6970,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -7002,7 +7005,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -7136,7 +7139,7 @@ pub(crate) mod tests {
             1,
             Some("passed"),
             None,
-            1,
+            Some(1),
             100,
         )
         .unwrap()
@@ -7185,7 +7188,7 @@ pub(crate) mod tests {
                 1,
                 None,
                 None,
-                100,
+                Some(100),
                 offset,
             )
             .unwrap()
@@ -7211,7 +7214,7 @@ pub(crate) mod tests {
             1,
             Some("failed"),
             Some("case::00"),
-            10,
+            Some(10),
             10,
         )
         .unwrap()
@@ -7705,7 +7708,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -7751,7 +7754,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -7771,7 +7774,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -8100,7 +8103,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -8148,7 +8151,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()
@@ -8538,7 +8541,7 @@ pub(crate) mod tests {
             1,
             None,
             None,
-            100,
+            Some(100),
             0,
         )
         .unwrap()

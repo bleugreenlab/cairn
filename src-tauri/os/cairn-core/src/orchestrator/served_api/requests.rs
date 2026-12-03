@@ -214,7 +214,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let rows = store::list_model_requests(&db, 0, None, 10).await.unwrap();
+        let rows = store::list_model_requests(&db, 0, None, Some(10))
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.outcome, "answered");
@@ -239,7 +241,9 @@ mod tests {
             None,
         ));
         for _ in 0..100 {
-            let rows = store::list_model_requests(&db, 0, None, 10).await.unwrap();
+            let rows = store::list_model_requests(&db, 0, None, Some(10))
+                .await
+                .unwrap();
             if let Some(row) = rows.first() {
                 assert_eq!(row.outcome, "client_closed");
                 return;

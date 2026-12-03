@@ -1862,7 +1862,7 @@ pub async fn conversation_messages(
     conversation: &str,
     since_ms: i64,
     direction: DirectionFilter,
-    limit: i64,
+    limit: Option<usize>,
 ) -> Result<Vec<ConversationMessage>, String> {
     let mut rows = db
         .query_all(
@@ -1893,7 +1893,7 @@ pub async fn conversation_messages(
                 bare_alias(conversation).to_string(),
                 since_ms,
                 direction.as_str().to_string(),
-                limit.max(0),
+                crate::storage::sql_limit(limit),
                 provider.to_string()
             ],
             conversation_message,

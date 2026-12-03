@@ -31,7 +31,7 @@ use super::node::{
     read_task_chat_event, read_task_chat_raw, read_task_chat_turn, read_task_checks,
     read_task_permission, read_task_permissions,
 };
-use super::paging::{paging, RecordPage};
+use super::paging::{paging, ReadLimits, RecordPage};
 use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
@@ -218,8 +218,9 @@ pub(crate) async fn run_condition_sql(
         &DbSqlProjection {
             sql: sql.to_string(),
             offset: 0,
-            limit: 3,
+            limit: Some(3),
             format: DbSqlFormat::Text,
+            limits: ReadLimits::Paged,
         },
         AdHocRead {
             bound: DB_SQL_READ_BOUND,
@@ -317,7 +318,7 @@ impl RenderedResource {
             total_units: page.total,
             shown_units: Some(page.shown),
             offset: Some(page.offset as i64),
-            limit: Some(page.limit),
+            limit: page.limit,
             match_count: None,
             grep_shown: None,
             record_prelude_lines: page.prelude_lines,
@@ -422,15 +423,21 @@ enum DbSqlFormat {
 struct DbSqlProjection {
     sql: String,
     offset: usize,
-    limit: usize,
+    /// `None`: every row past `offset`.
+    limit: Option<usize>,
     format: DbSqlFormat,
+    /// Whose read this is, which decides how much of a blob a cell shows.
+    limits: ReadLimits,
 }
 
 /// The bare `cairn://db` case, which every production caller reaches through
 /// [`parse_db_sql_projection_with`]; only the tests still want the short form.
 #[cfg(test)]
-fn parse_db_sql_projection(params: &[QueryParam]) -> Result<DbSqlProjection, String> {
-    parse_db_sql_projection_with(params, &[], "cairn://db")
+fn parse_db_sql_projection(
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<DbSqlProjection, String> {
+    parse_db_sql_projection_with(params, &[], "cairn://db", limits)
 }
 
 /// Shared parser for the `cairn://db` / `cairn://dev/db` SQL projections.
@@ -440,6 +447,7 @@ fn parse_db_sql_projection_with(
     params: &[QueryParam],
     allowed_extra: &[&str],
     resource: &str,
+    limits: ReadLimits,
 ) -> Result<DbSqlProjection, String> {
     let sql = find_query_value(params, "sql")
         .ok_or_else(|| format!("{resource} requires a 'sql' query parameter"))?
@@ -450,13 +458,7 @@ fn parse_db_sql_projection_with(
             .map_err(|_| format!("Invalid integer for query parameter 'offset': {value}"))?,
         None => 0,
     };
-    let requested_limit = match find_query_value(params, "limit") {
-        Some(value) => value
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid integer for query parameter 'limit': {value}"))?,
-        None => DB_SQL_DEFAULT_LIMIT,
-    };
-    let limit = requested_limit.min(DB_SQL_MAX_LIMIT);
+    let limit = limits.parse_limit(params, DB_SQL_DEFAULT_LIMIT, Some(DB_SQL_MAX_LIMIT))?;
     let format = match find_query_value(params, "format") {
         None => DbSqlFormat::Text,
         Some("json") => DbSqlFormat::Json,
@@ -482,6 +484,7 @@ fn parse_db_sql_projection_with(
         offset,
         limit,
         format,
+        limits,
     })
 }
 
@@ -499,6 +502,7 @@ async fn produce_schema_overview(
     affordance: Option<Affordance>,
     resource: &str,
     writable: bool,
+    limits: ReadLimits,
 ) -> RenderedResource {
     if let Some(unsupported) = params
         .iter()
@@ -514,19 +518,20 @@ async fn produce_schema_overview(
             None,
         );
     }
-    let parse_usize = |key: &str, default: usize| -> Result<usize, String> {
-        find_query_value(params, key).map_or(Ok(default), |value| {
-            value
-                .parse::<usize>()
-                .map_err(|_| format!("Invalid integer for query parameter '{key}': {value}"))
-        })
-    };
-    let offset = match parse_usize("offset", 0) {
+    let offset = match find_query_value(params, "offset").map_or(Ok(0), |value| {
+        value
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid integer for query parameter 'offset': {value}"))
+    }) {
         Ok(value) => value,
         Err(error) => return RenderedResource::line(error, affordance, None, None),
     };
-    let limit = match parse_usize("limit", super::sql_schema::OVERVIEW_DEFAULT_TABLES) {
-        Ok(value) => value.min(super::sql_schema::OVERVIEW_MAX_TABLES),
+    let limit = match limits.parse_limit(
+        params,
+        super::sql_schema::OVERVIEW_DEFAULT_TABLES,
+        Some(super::sql_schema::OVERVIEW_MAX_TABLES),
+    ) {
+        Ok(value) => value,
         Err(error) => return RenderedResource::line(error, affordance, None, None),
     };
     let json = match find_query_value(params, "format") {
@@ -571,7 +576,7 @@ async fn produce_schema_overview(
         total_units: Some(overview.total_tables),
         shown_units: Some(overview.shown_tables),
         offset: Some(offset as i64),
-        limit: Some(limit),
+        limit,
         match_count: None,
         grep_shown: None,
         record_prelude_lines: None,
@@ -593,11 +598,12 @@ async fn produce_sql_resource(
     resource: &str,
     writable: bool,
     read: AdHocRead,
+    limits: ReadLimits,
 ) -> RenderedResource {
     if find_query_value(params, "sql").is_none() {
-        return produce_schema_overview(db, params, affordance, resource, writable).await;
+        return produce_schema_overview(db, params, affordance, resource, writable, limits).await;
     }
-    let projection = match parse_db_sql_projection_with(params, &[], resource) {
+    let projection = match parse_db_sql_projection_with(params, &[], resource, limits) {
         Ok(projection) => projection,
         Err(error) => return RenderedResource::line(error, affordance, None, None),
     };
@@ -609,7 +615,7 @@ async fn produce_sql_resource(
             total_units: page.total,
             shown_units: Some(page.shown),
             offset: Some(projection.offset as i64),
-            limit: Some(projection.limit),
+            limit: projection.limit,
             match_count: None,
             grep_shown: None,
             record_prelude_lines: Some(page.prelude_lines),
@@ -698,6 +704,7 @@ async fn produce_db_sql_resource(
         "cairn://db",
         false,
         read,
+        ReadLimits::for_request(request),
     )
     .await
 }
@@ -752,6 +759,7 @@ async fn produce_thread_db_resource(
         &format!("cairn://p/{project}/{name}/db"),
         true,
         read,
+        ReadLimits::for_request(request),
     )
     .await
 }
@@ -797,6 +805,7 @@ async fn produce_db_rows_resource(
     pk: Option<&str>,
     params: &[QueryParam],
     affordance: Option<Affordance>,
+    limits: ReadLimits,
 ) -> RenderedResource {
     use super::db_rows::{produce, Store};
     match resource {
@@ -820,7 +829,7 @@ async fn produce_db_rows_resource(
                 root,
                 writable: true,
             };
-            produce(&store, table, pk, params, resource, affordance).await
+            produce(&store, table, pk, params, resource, affordance, limits).await
         }
         _ => {
             let store = Store {
@@ -828,7 +837,7 @@ async fn produce_db_rows_resource(
                 root: "cairn://db".to_string(),
                 writable: false,
             };
-            produce(&store, table, pk, params, resource, affordance).await
+            produce(&store, table, pk, params, resource, affordance, limits).await
         }
     }
 }
@@ -841,6 +850,7 @@ async fn produce_db_rows_resource(
 async fn produce_dev_db_sql_resource(
     params: &[QueryParam],
     affordance: Option<Affordance>,
+    limits: ReadLimits,
 ) -> RenderedResource {
     use super::dev_instances;
 
@@ -852,7 +862,7 @@ async fn produce_dev_db_sql_resource(
             None,
         );
     }
-    let projection = match parse_db_sql_projection_with(params, &["at"], "cairn://dev/db") {
+    let projection = match parse_db_sql_projection_with(params, &["at"], "cairn://dev/db", limits) {
         Ok(projection) => projection,
         Err(error) => return RenderedResource::line(error, affordance, None, None),
     };
@@ -933,6 +943,7 @@ async fn run_sql_projection(
     let offset = projection.offset;
     let limit = projection.limit;
     let format = projection.format;
+    let limits = projection.limits;
     db.read_ad_hoc(read, move |conn| {
         Box::pin(async move {
             enter_query_only(conn).await;
@@ -950,7 +961,7 @@ async fn run_sql_projection(
                     seen += 1;
                     continue;
                 }
-                if rendered_rows.len() >= limit {
+                if limit.is_some_and(|limit| rendered_rows.len() >= limit) {
                     has_more = true;
                     break;
                 }
@@ -958,7 +969,7 @@ async fn run_sql_projection(
                     DbSqlFormat::Text => {
                         let mut rendered = Vec::with_capacity(row.column_count());
                         for idx in 0..row.column_count() {
-                            rendered.push(render_sql_value(row.get_value(idx)?));
+                            rendered.push(render_sql_value(row.get_value(idx)?, limits));
                         }
                         rendered_rows.push(rendered.join("\t"));
                     }
@@ -1031,7 +1042,7 @@ fn render_sql_json_lines(
     columns: Vec<String>,
     rendered_rows: &[String],
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
     has_more: bool,
 ) -> String {
     let mut lines = Vec::with_capacity(rendered_rows.len() + 1);
@@ -1073,16 +1084,24 @@ pub(crate) fn sql_value_to_json(value: Value) -> serde_json::Value {
     }
 }
 
-pub(crate) fn render_sql_value(value: Value) -> String {
+/// How many leading bytes of a blob a model's text cell shows as hex.
+const BLOB_HEX_PREFIX_BYTES: usize = 8;
+
+/// A value as one escaped text cell. A model sees a blob's length and its
+/// first [`BLOB_HEX_PREFIX_BYTES`] bytes; any other reader sees every byte.
+pub(crate) fn render_sql_value(value: Value, limits: ReadLimits) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Integer(value) => value.to_string(),
         Value::Real(value) => value.to_string(),
         Value::Text(value) => escape_sql_text(&value),
         Value::Blob(bytes) => {
-            let prefix = bytes
+            let shown = match limits {
+                ReadLimits::Paged => bytes.len().min(BLOB_HEX_PREFIX_BYTES),
+                ReadLimits::Whole => bytes.len(),
+            };
+            let prefix = bytes[..shown]
                 .iter()
-                .take(8)
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
             if prefix.is_empty() {
@@ -1106,13 +1125,12 @@ fn escape_sql_text(value: &str) -> String {
 // cairn://logs — read-only projection of the app's JSONL log entries
 // ============================================================================
 
-/// Max bytes read from the tail of a daily log file before rendering. Daily
-/// files can grow to tens of MB; a diagnostic read only needs the recent tail,
-/// and the shared line-window view pages within it.
+/// The model-facing tail window of a daily log file. Code reads start at the
+/// beginning; the shared view applies any line window the caller requested.
 const LOGS_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Max log entries rendered from the tail window. `?offset=-N` tails the most
-/// recent N of these via the shared line-window view.
+/// The model-facing entry window within the byte tail. Code reads retain all
+/// entries before the shared view applies the caller's explicit window.
 const LOGS_MAX_ENTRIES: usize = 2_000;
 
 /// Map the `process` selector to the log file prefixes written by
@@ -1166,15 +1184,19 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Read up to [`LOGS_MAX_ENTRIES`] trailing lines from a JSONL log file, bounded
-/// to the last [`LOGS_TAIL_MAX_BYTES`], and whether earlier lines were left
-/// unread. A mid-file seek can land inside a line, so the first (possibly
-/// partial) line of a seeked read is dropped.
-fn read_log_tail_lines(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
+/// Read a daily log whole for code, or for a model up to [`LOGS_MAX_ENTRIES`]
+/// trailing lines bounded to the last [`LOGS_TAIL_MAX_BYTES`], and whether
+/// earlier lines were left unread. A mid-file seek can land inside a line, so
+/// the first (possibly partial) line of a seeked read is dropped.
+fn read_log_tail_lines(path: &Path, limits: ReadLimits) -> std::io::Result<(Vec<String>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
-    let start = size.saturating_sub(LOGS_TAIL_MAX_BYTES);
+    let start = if limits == ReadLimits::Paged {
+        size.saturating_sub(LOGS_TAIL_MAX_BYTES)
+    } else {
+        0
+    };
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -1183,7 +1205,11 @@ fn read_log_tail_lines(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
     if start > 0 && !lines.is_empty() {
         lines.remove(0);
     }
-    let take_from = lines.len().saturating_sub(LOGS_MAX_ENTRIES);
+    let take_from = if limits == ReadLimits::Paged {
+        lines.len().saturating_sub(LOGS_MAX_ENTRIES)
+    } else {
+        0
+    };
     Ok((
         lines[take_from..].iter().map(|s| s.to_string()).collect(),
         start > 0 || take_from > 0,
@@ -1257,7 +1283,7 @@ fn render_log_entry(line: &str) -> Option<String> {
 /// resolve the daily file under `dir`, and render its recent entries as plain
 /// lines (most recent last). `offset`/`limit`/grep are consumed by the shared
 /// view layer before this is called, so only `process`/`date` reach here.
-fn logs_resource_body(dir: &Path, params: &[QueryParam]) -> String {
+fn logs_resource_body(dir: &Path, params: &[QueryParam], limits: ReadLimits) -> String {
     for param in params {
         if param.key != "process" && param.key != "date" {
             return format!(
@@ -1292,7 +1318,7 @@ fn logs_resource_body(dir: &Path, params: &[QueryParam]) -> String {
 
     let mut rendered = Vec::new();
     for path in &paths {
-        let (lines, earlier_unread) = match read_log_tail_lines(path) {
+        let (lines, earlier_unread) = match read_log_tail_lines(path, limits) {
             Ok(read) => read,
             Err(error) => return format!("Failed to read {}: {error}", path.display()),
         };
@@ -1731,6 +1757,7 @@ pub(crate) async fn produce_cairn_resource(
     ) {
         Err(error) => return RenderedResource::line(error, affordance, None, None),
         Ok(Some(payload)) => {
+            let payload = payload.for_reader(request);
             // Record collections page by SQL/cursor; under grep the entire
             // filtered set must be rendered before grep, so force an unbounded
             // limit in place of the default page, unless the caller paged the
@@ -1752,7 +1779,12 @@ pub(crate) async fn produce_cairn_resource(
                 .filter(|key| !renderer_pages || !matches!(*key, "offset" | "limit"))
                 .collect();
             let mut body_params = strip_params(&split.params, &grep_keys);
-            if record_collection && !caller_pages {
+            // A model's grep keeps the large finite page it always had; code
+            // names no limit at all and the renderer takes every record.
+            if record_collection
+                && !caller_pages
+                && ReadLimits::for_request(request) == ReadLimits::Paged
+            {
                 body_params.push(QueryParam {
                     key: "limit".to_string(),
                     value: GREP_RECORD_RENDER_LIMIT.to_string(),
@@ -1770,7 +1802,14 @@ pub(crate) async fn produce_cairn_resource(
             let rendered_body = if let CairnResource::ProjectIssues { project } = &resource {
                 let issues_db = orch.db.for_project(project).await;
                 let issues_db = &*issues_db;
-                match produce_project_issues(issues_db, project, &body_params).await {
+                // grep searches every issue the filters match, unless the
+                // caller paged the collection itself.
+                let limits = if caller_pages {
+                    ReadLimits::for_request(request)
+                } else {
+                    ReadLimits::Whole
+                };
+                match produce_project_issues(issues_db, project, &body_params, limits).await {
                     Ok(page) => page.body,
                     Err(error) => return RenderedResource::line(error, affordance, None, None),
                 }
@@ -1815,6 +1854,7 @@ pub(crate) async fn produce_cairn_resource(
                 None,
                 &split.params,
                 affordance,
+                ReadLimits::for_request(request),
             )
             .await;
         }
@@ -1826,6 +1866,7 @@ pub(crate) async fn produce_cairn_resource(
                 Some(pk),
                 &split.params,
                 affordance,
+                ReadLimits::for_request(request),
             )
             .await;
         }
@@ -1833,7 +1874,12 @@ pub(crate) async fn produce_cairn_resource(
     }
 
     if matches!(resource, CairnResource::DevDb) {
-        return produce_dev_db_sql_resource(&split.params, affordance).await;
+        return produce_dev_db_sql_resource(
+            &split.params,
+            affordance,
+            ReadLimits::for_request(request),
+        )
+        .await;
     }
 
     if matches!(resource, CairnResource::Dev) {
@@ -1875,7 +1921,14 @@ pub(crate) async fn produce_cairn_resource(
     if let CairnResource::ProjectIssues { project } = &resource {
         let issues_db = orch.db.for_project(project).await;
         let issues_db = &*issues_db;
-        return match produce_project_issues(issues_db, project, &split.params).await {
+        return match produce_project_issues(
+            issues_db,
+            project,
+            &split.params,
+            ReadLimits::for_request(request),
+        )
+        .await
+        {
             Ok(page) => RenderedResource {
                 content: page.body,
                 natural_unit: NaturalUnit::Record,
@@ -2025,47 +2078,34 @@ async fn produce_record_page(
     resource: &CairnResource,
     params: &[QueryParam],
 ) -> Option<Result<RecordPage, String>> {
+    let limits = ReadLimits::for_request(request);
     Some(match resource {
-        CairnResource::Posts => super::posts::corpus_page(orch, request, params).await,
+        CairnResource::Posts => super::posts::corpus_page(orch, request, params, limits).await,
         CairnResource::ProjectPosts { project } => {
             super::posts::posts_page(
                 &orch.db.local,
                 Some(orch),
                 crate::storage::PostScope::Project(project),
                 params,
+                limits,
             )
             .await
         }
         CairnResource::ProjectCampPosts { project, slug } => {
             let db = orch.db.for_project(project).await;
-            super::camps::camp_posts_page(orch, &db, project, slug, params).await
+            super::camps::camp_posts_page(orch, &db, project, slug, params, limits).await
         }
         CairnResource::ProjectTenets { project } => {
             let db = orch.db.for_project(project).await;
-            super::tenets::collection_page(&db, project, params).await
+            super::tenets::collection_page(&db, project, params, limits).await
         }
         CairnResource::ProjectMessages { project } => {
             let db = orch.db.for_project(project).await;
-            super::messages::project_messages_page(
-                orch,
-                &db,
-                project,
-                params,
-                Some(super::messages::MAX_MESSAGE_LIMIT),
-            )
-            .await
+            super::messages::project_messages_page(orch, &db, project, params, limits).await
         }
         CairnResource::IssueMessages { project, number } => {
             let db = orch.db.for_project(project).await;
-            super::messages::issue_messages_page(
-                orch,
-                &db,
-                project,
-                *number,
-                params,
-                Some(super::messages::MAX_MESSAGE_LIMIT),
-            )
-            .await
+            super::messages::issue_messages_page(orch, &db, project, *number, params, limits).await
         }
         CairnResource::NodeMessages {
             project,
@@ -2075,15 +2115,7 @@ async fn produce_record_page(
         } => {
             let db = orch.db.for_project(project).await;
             super::messages::node_messages_page(
-                orch,
-                &db,
-                project,
-                *number,
-                *exec_seq,
-                node_id,
-                None,
-                params,
-                Some(super::messages::MAX_MESSAGE_LIMIT),
+                orch, &db, project, *number, *exec_seq, node_id, None, params, limits,
             )
             .await
         }
@@ -2104,45 +2136,56 @@ async fn produce_record_page(
                 node_id,
                 Some(task_name),
                 params,
-                Some(super::messages::MAX_MESSAGE_LIMIT),
+                limits,
             )
             .await
         }
         CairnResource::ProjectServiceLog { project, service } => {
-            super::services::log_page(orch, project, None, service, params).await
+            super::services::log_page(orch, project, None, service, params, limits).await
         }
         CairnResource::ThreadServiceLog {
             project,
             name,
             service,
-        } => super::services::log_page(orch, project, Some(name), service, params).await,
+        } => super::services::log_page(orch, project, Some(name), service, params, limits).await,
         CairnResource::ProjectEventFeedback { project } => {
-            super::events::feedback_page(orch, project, params).await
+            super::events::feedback_page(orch, project, params, limits).await
         }
-        CairnResource::Requests => super::requests::list_page(orch, params).await,
-        CairnResource::Rebuilds => super::rebuilds::list_page(&orch.db.local, params).await,
+        CairnResource::Requests => super::requests::list_page(orch, params, limits).await,
+        CairnResource::Rebuilds => super::rebuilds::list_page(&orch.db.local, params, limits).await,
         CairnResource::ProjectPublish { project } => {
-            super::publications::list_page(orch, project, params).await
+            super::publications::list_page(orch, project, params, limits).await
         }
         CairnResource::ProjectVcsLog { project } => {
-            super::vcs::read_log_page(orch, request, project, params).await
+            super::vcs::read_log_page(
+                orch,
+                request,
+                project,
+                params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectEvents { project } => {
-            super::events::list_page(orch, Some(project), params).await
+            super::events::list_page(orch, Some(project), params, limits).await
         }
-        CairnResource::WorkspaceEvents => super::events::list_page(orch, None, params).await,
+        CairnResource::WorkspaceEvents => {
+            super::events::list_page(orch, None, params, limits).await
+        }
         CairnResource::NodeEras {
             project,
             number,
             exec_seq,
             node_id,
         } => {
-            super::eras::read_node_eras_page(orch, project, *number, *exec_seq, node_id, params)
-                .await
+            super::eras::read_node_eras_page(
+                orch, project, *number, *exec_seq, node_id, params, limits,
+            )
+            .await
         }
         CairnResource::ProjectCheckResults { project, revision } => {
             super::check_results::read_project_check_results_page(
-                orch, request, project, revision, params,
+                orch, request, project, revision, params, limits,
             )
             .await
         }
@@ -2153,7 +2196,13 @@ async fn produce_record_page(
             node_id,
         } => {
             return super::rebase::read_node_rebase_page(
-                orch, project, *number, *exec_seq, node_id, params,
+                orch,
+                project,
+                *number,
+                *exec_seq,
+                node_id,
+                params,
+                ReadLimits::for_request(request),
             )
             .await
         }
@@ -2384,39 +2433,87 @@ async fn render_resource_body(
                 .content
         }
         CairnResource::ThreadDbTable { ref table, .. } | CairnResource::DbTable { ref table } => {
-            produce_db_rows_resource(orch, resource, table, None, &params, None)
-                .await
-                .content
+            produce_db_rows_resource(
+                orch,
+                resource,
+                table,
+                None,
+                &params,
+                None,
+                ReadLimits::for_request(request),
+            )
+            .await
+            .content
         }
         CairnResource::ThreadDbRow {
             ref table, ref pk, ..
         }
         | CairnResource::DbRow { ref table, ref pk } => {
-            produce_db_rows_resource(orch, resource, table, Some(pk), &params, None)
+            produce_db_rows_resource(
+                orch,
+                resource,
+                table,
+                Some(pk),
+                &params,
+                None,
+                ReadLimits::for_request(request),
+            )
+            .await
+            .content
+        }
+        CairnResource::Dev => produce_dev_collection_resource(None).await.content,
+        CairnResource::DevDb => {
+            produce_dev_db_sql_resource(&params, None, ReadLimits::for_request(request))
                 .await
                 .content
         }
-        CairnResource::Dev => produce_dev_collection_resource(None).await.content,
-        CairnResource::DevDb => produce_dev_db_sql_resource(&params, None).await.content,
         CairnResource::DevPid => produce_dev_pid_resource(&params, None).await.content,
-        CairnResource::Logs => logs_resource_body(&cairn_common::paths::cairn_log_dir(), &params),
+        CairnResource::Logs => logs_resource_body(
+            &cairn_common::paths::cairn_log_dir(),
+            &params,
+            ReadLimits::for_request(request),
+        ),
         CairnResource::Channels => {
             crate::resources::channels::render_channels(orch, request, &params).await
         }
         CairnResource::ChannelsProvider { provider } => {
-            crate::resources::channels::render_provider(orch, request, &provider, &params).await
+            crate::resources::channels::render_provider(
+                orch,
+                request,
+                &provider,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ChannelsConversation { provider, path } => {
             crate::resources::channels::render_conversation(
-                orch, request, &provider, &path, &params,
+                orch,
+                request,
+                &provider,
+                &path,
+                &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
         CairnResource::ProjectEventFeedback { project } => {
-            crate::resources::events::render_feedback(orch, &project, &params).await
+            crate::resources::events::render_feedback(
+                orch,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::Operator => {
-            crate::resources::operator::render_operator(orch, request, &params).await
+            crate::resources::operator::render_operator(
+                orch,
+                request,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::OperatorMessage { id } => {
             crate::resources::operator::render_message(orch, request, &id).await
@@ -2428,7 +2525,14 @@ async fn render_resource_body(
         // private database: a team run's grants live in its own replica, but
         // the workspace-level listing is the operator's own view of the
         // authority they have handed out from this install.
-        CairnResource::Requests => crate::resources::requests::read_requests(orch, &params).await,
+        CairnResource::Requests => {
+            crate::resources::requests::read_requests(
+                orch,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::Request { id } => crate::resources::requests::read_request(orch, &id).await,
         CairnResource::Grants => match find_query_value(&params, "view") {
             Some("decisions") => crate::resources::grants::read_decisions(&orch.db.local).await,
@@ -2595,7 +2699,11 @@ async fn render_resource_body(
                     crate::resources::usage_capacity::read_capacity(orch, &query).await
                 }
                 None => match crate::resources::models::usage_history_query(&params) {
-                    None => crate::resources::models::render_usage(orch, &params),
+                    None => crate::resources::models::render_usage(
+                        orch,
+                        &params,
+                        ReadLimits::for_request(request),
+                    ),
                     Some(Err(error)) => error,
                     Some(Ok(query)) => {
                         match cairn_db::storage::usage_readings::list_usage_readings(
@@ -2606,9 +2714,11 @@ async fn render_resource_body(
                         )
                         .await
                         {
-                            Ok(rows) => {
-                                crate::resources::models::render_usage_history(&query, &rows)
-                            }
+                            Ok(rows) => crate::resources::models::render_usage_history(
+                                &query,
+                                &rows,
+                                ReadLimits::for_request(request),
+                            ),
                             Err(error) => format!("Usage history is unavailable: {error}"),
                         }
                     }
@@ -2658,7 +2768,14 @@ async fn render_resource_body(
             ) {
                 (Some(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => error,
                 (None, Ok(since), Ok(limit)) => {
-                    crate::messages::client_inbox::render(orch, &id, since, limit).await
+                    crate::messages::client_inbox::render(
+                        orch,
+                        &id,
+                        since,
+                        limit,
+                        ReadLimits::for_request(request),
+                    )
+                    .await
                 }
             }
         }
@@ -3092,7 +3209,7 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectIssues { project } => {
-            read_project_issues(db, &project, &params).await
+            read_project_issues(db, &project, &params, ReadLimits::for_request(request)).await
         }
         // The unaddressed corpus is the one posts surface narrowed by who is
         // asking, because it is the one that answers "what is there" rather than
@@ -3100,7 +3217,10 @@ async fn render_resource_body(
         // naming another project's posts collection, or a post by id, is a
         // deliberate read and reaches across projects exactly as reading another
         // project's issues does.
-        CairnResource::Posts => super::posts::read_corpus(orch, request, &params).await,
+        CairnResource::Posts => {
+            super::posts::read_corpus(orch, request, &params, ReadLimits::for_request(request))
+                .await
+        }
         CairnResource::Post { id } => {
             super::posts::read_post(&orch.db.local, Some(orch), id, &params).await
         }
@@ -3114,14 +3234,24 @@ async fn render_resource_body(
                 Some(orch),
                 crate::storage::PostScope::Project(&project),
                 &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
         CairnResource::ProjectCampPosts { project, slug } => {
-            super::camps::read_camp_posts(orch, db, &project, &slug, &params).await
+            super::camps::read_camp_posts(
+                orch,
+                db,
+                &project,
+                &slug,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectTenets { project } => {
-            super::tenets::read_collection(db, &project, &params).await
+            super::tenets::read_collection(db, &project, &params, ReadLimits::for_request(request))
+                .await
         }
         CairnResource::ProjectTenet { project, key } => {
             super::tenets::read_entity(db, &project, &key, &params).await
@@ -3139,7 +3269,14 @@ async fn render_resource_body(
             super::codemap::read_codemap(orch, db, &project, &params).await
         }
         CairnResource::ProjectMap { project } => {
-            super::project_map::read_project_map(orch, db, &project, &params).await
+            super::project_map::read_project_map(
+                orch,
+                db,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectQueue { project } => {
             if let Some(error) = reject_query_params("execution queue", &params) {
@@ -3149,10 +3286,17 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectHome { project } => {
-            super::home::read_project_home(db, &project, &params).await
+            super::home::read_project_home(db, &project, &params, ReadLimits::for_request(request))
+                .await
         }
         CairnResource::ProjectHeadlines { project } => {
-            super::headlines::read_project_headlines(db, &project, &params).await
+            super::headlines::read_project_headlines(
+                db,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectThreads { project } => {
             if let Some(error) = reject_query_params("project threads", &params) {
@@ -3194,10 +3338,26 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectCheckResults { project, revision } => {
-            read_project_check_results(orch, request, &project, &revision, &params).await
+            read_project_check_results(
+                orch,
+                request,
+                &project,
+                &revision,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectVcsDiff { project } => {
-            super::vcs::read_vcs(orch, request, &project, super::vcs::VcsOp::Diff, &params).await
+            super::vcs::read_vcs(
+                orch,
+                request,
+                &project,
+                super::vcs::VcsOp::Diff,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectVcsAncestry { project } => {
             super::vcs::read_vcs(
@@ -3206,14 +3366,31 @@ async fn render_resource_body(
                 &project,
                 super::vcs::VcsOp::Ancestry,
                 &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
         CairnResource::ProjectVcsLog { project } => {
-            super::vcs::read_vcs(orch, request, &project, super::vcs::VcsOp::Log, &params).await
+            super::vcs::read_vcs(
+                orch,
+                request,
+                &project,
+                super::vcs::VcsOp::Log,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectVcsBlame { project } => {
-            super::vcs::read_vcs(orch, request, &project, super::vcs::VcsOp::Blame, &params).await
+            super::vcs::read_vcs(
+                orch,
+                request,
+                &project,
+                super::vcs::VcsOp::Blame,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectCheckRequest { project, id } => {
             match params.iter().find(|param| param.key != "format") {
@@ -3557,6 +3734,7 @@ async fn render_resource_body(
                 &node_id,
                 task_name.as_deref(),
                 &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
@@ -3884,21 +4062,58 @@ async fn render_resource_body(
             number,
             exec_seq,
             node_id,
-        } => read_node_diff(orch, &project, number, exec_seq, &node_id, &params).await,
+        } => {
+            read_node_diff(
+                orch,
+                &project,
+                number,
+                exec_seq,
+                &node_id,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::NodeRebase {
             project,
             number,
             exec_seq,
             node_id,
-        } => read_node_rebase(orch, &project, number, exec_seq, &node_id, &params).await,
+        } => {
+            read_node_rebase(
+                orch,
+                &project,
+                number,
+                exec_seq,
+                &node_id,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::ProjectMessages { project } => {
-            read_project_messages(orch, db, &project, &params).await
+            read_project_messages(
+                orch,
+                db,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectMessage { project, id } => {
             read_project_message(orch, db, &project, &id, &params).await
         }
         CairnResource::IssueMessages { project, number } => {
-            read_issue_messages(orch, db, &project, number, &params).await
+            read_issue_messages(
+                orch,
+                db,
+                &project,
+                number,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::IssueComments { project, number } => {
             if let Some(error) = reject_query_params("issue comments", &params) {
@@ -3926,7 +4141,15 @@ async fn render_resource_body(
             node_id,
         } => {
             read_node_messages(
-                orch, db, &project, number, exec_seq, &node_id, None, &params,
+                orch,
+                db,
+                &project,
+                number,
+                exec_seq,
+                &node_id,
+                None,
+                &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
@@ -3952,6 +4175,7 @@ async fn render_resource_body(
                 &node_id,
                 Some(&task_name),
                 &params,
+                ReadLimits::for_request(request),
             )
             .await
         }
@@ -4069,6 +4293,7 @@ async fn render_resource_body(
                 &node_id,
                 symbol.as_deref(),
                 &params,
+                request,
             )
             .await
         }
@@ -4080,7 +4305,18 @@ async fn render_resource_body(
             number,
             exec_seq,
             node_id,
-        } => read_node_eras_collection(orch, &project, number, exec_seq, &node_id, &params).await,
+        } => {
+            read_node_eras_collection(
+                orch,
+                &project,
+                number,
+                exec_seq,
+                &node_id,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::NodeEra {
             project,
             number,
@@ -4095,7 +4331,15 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectPages { project } => {
-            crate::pages::read_project_pages(orch, request, db, &project, &params).await
+            crate::pages::read_project_pages(
+                orch,
+                request,
+                db,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::NodePages {
             project,
@@ -4118,7 +4362,14 @@ async fn render_resource_body(
         log @ CairnResource::NodePageLog { .. } => {
             let address =
                 crate::pages::PageAddress::from_resource(&log).expect("a NodePageLog names a page");
-            crate::pages::read_page_log(&orch.db.local, db, &address, &params).await
+            crate::pages::read_page_log(
+                &orch.db.local,
+                db,
+                &address,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::Recipes => {
             if let Some(error) = reject_query_params("recipes", &params) {
@@ -4201,10 +4452,24 @@ async fn render_resource_body(
             }
         }
         CairnResource::ProjectServiceLog { project, service } => {
-            super::services::read_log(orch, &project, None, &service, &params).await
+            super::services::read_log(
+                orch,
+                &project,
+                None,
+                &service,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectPublish { project } => {
-            super::publications::read_collection(orch, &project, &params).await
+            super::publications::read_collection(
+                orch,
+                &project,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectPublication { project, id } => {
             super::publications::read_publication(orch, &project, &id, &params).await
@@ -4214,7 +4479,18 @@ async fn render_resource_body(
             id,
             target,
             leg,
-        } => super::publications::read_leg_log(orch, &project, &id, &target, &leg, &params).await,
+        } => {
+            super::publications::read_leg_log(
+                orch,
+                &project,
+                &id,
+                &target,
+                &leg,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::ThreadServices { project, name } => {
             if let Some(error) = reject_query_params("thread services", &params) {
                 error
@@ -4242,7 +4518,17 @@ async fn render_resource_body(
             project,
             name,
             service,
-        } => super::services::read_log(orch, &project, Some(&name), &service, &params).await,
+        } => {
+            super::services::read_log(
+                orch,
+                &project,
+                Some(&name),
+                &service,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::Reporters | CairnResource::Reporter { .. } => {
             unreachable!("reporter bodies are materialized before grep and window projections")
         }
@@ -4271,7 +4557,13 @@ async fn render_resource_body(
             seq,
         } => super::routes::entry(orch, &route_id, seq, Some(&project)).await,
         CairnResource::ProjectEvents { project } => {
-            super::events::list(orch, Some(&project), &params).await
+            super::events::list(
+                orch,
+                Some(&project),
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
         }
         CairnResource::ProjectEvent { project, id } => {
             super::events::member(orch, Some(&project), id, &params).await
@@ -4285,7 +4577,9 @@ async fn render_resource_body(
         CairnResource::ProjectEventDelivery { project, name, id } => {
             super::event_endpoints::delivery(orch, &project, &name, id, &params).await
         }
-        CairnResource::WorkspaceEvents => super::events::list(orch, None, &params).await,
+        CairnResource::WorkspaceEvents => {
+            super::events::list(orch, None, &params, ReadLimits::for_request(request)).await
+        }
         CairnResource::WorkspaceEvent { id } => {
             super::events::member(orch, None, id, &params).await
         }
@@ -4484,7 +4778,14 @@ async fn render_resource_body(
             "cairn://dev/launch-ticket is write-only; `bun dev:instance` appends to it from a run"
                 .to_string()
         }
-        CairnResource::Rebuilds => super::rebuilds::read_collection(&orch.db.local, &params).await,
+        CairnResource::Rebuilds => {
+            super::rebuilds::read_collection(
+                &orch.db.local,
+                &params,
+                ReadLimits::for_request(request),
+            )
+            .await
+        }
         CairnResource::Rebuild { id } => super::rebuilds::read_rebuild(&orch.db.local, &id).await,
         CairnResource::Help => render_help(&params),
         // `produce_cairn_resource` runs the search before dispatch so a failure
@@ -4830,29 +5131,50 @@ mod tests {
 
     #[test]
     fn db_sql_projection_params_require_sql_and_cap_limit() {
-        parse_db_sql_projection(&db_params("limit=5")).unwrap_err();
+        parse_db_sql_projection(&db_params("limit=5"), ReadLimits::Paged).unwrap_err();
 
+        let parsed = parse_db_sql_projection(
+            &db_params("sql=SELECT 1&offset=2&limit=5001"),
+            ReadLimits::Paged,
+        )
+        .unwrap();
+        assert_eq!(parsed.limit, Some(DB_SQL_MAX_LIMIT));
+        // A code reader's explicit limit is exact, and an absent one is none.
+        let parsed = parse_db_sql_projection(
+            &db_params("sql=SELECT 1&offset=2&limit=5001"),
+            ReadLimits::Whole,
+        )
+        .unwrap();
+        assert_eq!(parsed.limit, Some(5001));
         let parsed =
-            parse_db_sql_projection(&db_params("sql=SELECT 1&offset=2&limit=5001")).unwrap();
-        assert_eq!(parsed.limit, DB_SQL_MAX_LIMIT);
+            parse_db_sql_projection(&db_params("sql=SELECT 1"), ReadLimits::Whole).unwrap();
+        assert_eq!(parsed.limit, None);
 
-        parse_db_sql_projection(&db_params("sql=SELECT 1&format=csv")).unwrap_err();
+        parse_db_sql_projection(&db_params("sql=SELECT 1&format=csv"), ReadLimits::Paged)
+            .unwrap_err();
     }
 
     #[test]
     fn dev_db_projection_allows_at_and_keeps_db_unchanged() {
         // dev/db requires sql like db, but labels the error with its own URI and
         // accepts the `at` selector alongside sql/offset/limit.
-        parse_db_sql_projection_with(&db_params("at=foo"), &["at"], "cairn://dev/db").unwrap_err();
+        parse_db_sql_projection_with(
+            &db_params("at=foo"),
+            &["at"],
+            "cairn://dev/db",
+            ReadLimits::Paged,
+        )
+        .unwrap_err();
 
         let parsed = parse_db_sql_projection_with(
             &db_params("sql=SELECT 1&at=main&offset=1&limit=10"),
             &["at"],
             "cairn://dev/db",
+            ReadLimits::Paged,
         )
         .unwrap();
         assert_eq!(parsed.offset, 1);
-        assert_eq!(parsed.limit, 10);
+        assert_eq!(parsed.limit, Some(10));
 
         // An unknown param is still rejected, and the read-only policy holds.
         let unknown = vec![
@@ -4865,15 +5187,19 @@ mod tests {
                 value: "1".to_string(),
             },
         ];
-        assert!(
-            parse_db_sql_projection_with(&unknown, &["at"], "cairn://dev/db")
-                .unwrap_err()
-                .contains("bogus")
-        );
+        assert!(parse_db_sql_projection_with(
+            &unknown,
+            &["at"],
+            "cairn://dev/db",
+            ReadLimits::Paged
+        )
+        .unwrap_err()
+        .contains("bogus"));
         assert!(parse_db_sql_projection_with(
             &db_params("sql=DELETE FROM issues"),
             &["at"],
-            "cairn://dev/db"
+            "cairn://dev/db",
+            ReadLimits::Paged
         )
         .is_err());
 
@@ -4888,7 +5214,7 @@ mod tests {
                 value: "x".to_string(),
             },
         ];
-        assert!(parse_db_sql_projection(&db_with_at)
+        assert!(parse_db_sql_projection(&db_with_at, ReadLimits::Paged)
             .unwrap_err()
             .contains("at"));
     }
@@ -4896,8 +5222,18 @@ mod tests {
     #[test]
     fn sql_value_rendering_escapes_model_hostile_values() {
         assert_eq!(
-            render_sql_value(Value::Text("a\tb\nc\\d".to_string())),
+            render_sql_value(Value::Text("a\tb\nc\\d".to_string()), ReadLimits::Paged),
             "a\\tb\\nc\\\\d"
+        );
+        // A model sees a blob's first eight bytes; code sees all of them.
+        let blob = Value::Blob((0u8..10).collect());
+        assert_eq!(
+            render_sql_value(blob.clone(), ReadLimits::Paged),
+            "<blob 10 bytes hex=0001020304050607>"
+        );
+        assert_eq!(
+            render_sql_value(blob, ReadLimits::Whole),
+            "<blob 10 bytes hex=00010203040506070809>"
         );
     }
 
@@ -4986,8 +5322,9 @@ line2', X'0001020AFF', 2.5),
         let projection = DbSqlProjection {
             sql: "SELECT 1".to_string(),
             offset: 0,
-            limit: 10,
+            limit: Some(10),
             format: DbSqlFormat::Text,
+            limits: ReadLimits::Paged,
         };
         run_sql_projection(
             &db,
@@ -5034,6 +5371,7 @@ line2', X'0001020AFF', 2.5),
                 bound,
                 on_behalf_of: Some("cairn://p/proj/1/1/builder".into()),
             },
+            ReadLimits::Paged,
         )
         .await;
 
@@ -5050,6 +5388,7 @@ line2', X'0001020AFF', 2.5),
                 bound,
                 on_behalf_of: None,
             },
+            ReadLimits::Paged,
         )
         .await;
         assert_eq!(overview.unit_noun, Some("tables"), "{}", overview.content);
@@ -5104,7 +5443,7 @@ line2', X'0001020AFF', 2.5),
                 "type": "columns",
                 "columns": ["id", "id", "note", "'null'", "'NULL'", "amount", "data"],
                 "offset": 0,
-                "limit": 100,
+                "limit": null,
                 "hasMore": false,
             })
         );
@@ -5382,19 +5721,20 @@ line2', X'0001020AFF', 2.5),
                 log_line("2026-06-13T02:00:00Z", "ERROR", "x", "second"),
             ],
         );
-        let body = logs_resource_body(dir.path(), &[]);
+        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("first"));
         assert!(lines[1].contains("second"));
 
-        // A file longer than the tail a read takes says that its start is
-        // not shown, rather than passing the tail off as the whole day.
+        // A model's read takes the file's tail and says that its start is not
+        // shown, rather than passing the tail off as the whole day; a read from
+        // code takes the whole file.
         let long: Vec<String> = (0..=LOGS_MAX_ENTRIES)
             .map(|i| log_line("t", "INFO", "x", &format!("entry {i}")))
             .collect();
         write_log_file(dir.path(), "cairn-app.2026-06-13.jsonl", &long);
-        let body = logs_resource_body(dir.path(), &[]);
+        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged);
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), LOGS_MAX_ENTRIES + 1);
         assert!(
@@ -5403,6 +5743,13 @@ line2', X'0001020AFF', 2.5),
             lines[0]
         );
         assert!(lines[1].ends_with("entry 1"), "{}", lines[1]);
+        let whole = logs_resource_body(dir.path(), &[], ReadLimits::Whole);
+        assert_eq!(whole.lines().count(), LOGS_MAX_ENTRIES + 1);
+        assert!(
+            whole.lines().next().unwrap().ends_with("entry 0"),
+            "{whole}"
+        );
+        assert!(!whole.contains("(earlier entries of "), "{whole}");
     }
 
     #[test]
@@ -5424,10 +5771,10 @@ line2', X'0001020AFF', 2.5),
             &[log_line("t", "INFO", "x", "old-mcp-entry")],
         );
 
-        let app = logs_resource_body(dir.path(), &db_params("process=app"));
+        let app = logs_resource_body(dir.path(), &db_params("process=app"), ReadLimits::Paged);
         assert!(app.contains("app-entry") && !app.contains("mcp-entry"));
 
-        let mcp = logs_resource_body(dir.path(), &db_params("process=mcp"));
+        let mcp = logs_resource_body(dir.path(), &db_params("process=mcp"), ReadLimits::Paged);
         assert!(mcp.contains("mcp-entry") && mcp.contains("old-mcp-entry"));
         assert!(!mcp.contains("app-entry"));
     }
@@ -5445,10 +5792,11 @@ line2', X'0001020AFF', 2.5),
             "cairn-app.2026-06-13.jsonl",
             &[log_line("t", "INFO", "x", "newer")],
         );
-        let body = logs_resource_body(dir.path(), &[]);
+        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged);
         assert!(body.contains("newer") && !body.contains("older"));
 
-        let pinned = logs_resource_body(dir.path(), &db_params("date=2026-06-12"));
+        let pinned =
+            logs_resource_body(dir.path(), &db_params("date=2026-06-12"), ReadLimits::Paged);
         assert!(pinned.contains("older") && !pinned.contains("newer"));
     }
 

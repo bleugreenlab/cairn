@@ -1,5 +1,5 @@
 //! Portable read-only views of the runner-ingested, private rebuild ledger.
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::storage::LocalDb;
 use cairn_common::query::QueryParam;
 use cairn_db::storage::rebuilds::RebuildRecord;
@@ -15,7 +15,10 @@ fn quoted_json(value: &impl serde::Serialize) -> String {
     format!("> {fence}json\n{quoted}> {fence}\n")
 }
 
-fn page_bounds(params: &[QueryParam]) -> Result<(usize, usize), String> {
+fn page_bounds(
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<(usize, Option<usize>), String> {
     let mut offset = None;
     let mut limit = None;
     for param in params {
@@ -40,11 +43,16 @@ fn page_bounds(params: &[QueryParam]) -> Result<(usize, usize), String> {
             ));
         }
     }
-    let limit = limit.unwrap_or(25);
-    if !(1..=199).contains(&limit) {
-        return Err("Rebuild ledger limit must be between 1 and 199".into());
+    match limits {
+        ReadLimits::Paged if limit.is_some_and(|limit| !(1..=199).contains(&limit)) => {
+            return Err("Rebuild ledger limit must be between 1 and 199".into())
+        }
+        ReadLimits::Whole if limit == Some(0) => {
+            return Err("Rebuild ledger limit must be at least 1".into())
+        }
+        _ => {}
     }
-    Ok((offset.unwrap_or(0), limit))
+    Ok((offset.unwrap_or(0), limits.limit(limit, 25, None)))
 }
 
 fn render_record(row: &RebuildRecord) -> String {
@@ -65,14 +73,22 @@ fn render_record(row: &RebuildRecord) -> String {
     out
 }
 
-pub(super) async fn list_page(db: &LocalDb, params: &[QueryParam]) -> Result<RecordPage, String> {
-    let (offset, limit) = page_bounds(params)?;
+pub(super) async fn list_page(
+    db: &LocalDb,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<RecordPage, String> {
+    let (offset, limit) = page_bounds(params, limits)?;
+    // One lookahead row says whether a page has more after it.
+    let probe = limit.and_then(|limit| limit.checked_add(1));
     let mut rows = db
-        .list_rebuilds(limit + 1, offset)
+        .list_rebuilds(probe, offset)
         .await
         .map_err(|e| e.to_string())?;
-    let more = rows.len() > limit;
-    rows.truncate(limit);
+    let more = limit.is_some_and(|limit| rows.len() > limit);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
     let shown = rows.len();
     let mut body = format!("# Rebuild ledger\n\n{NOTICE}\n");
     let mut unit_ends = Vec::with_capacity(shown);
@@ -104,8 +120,12 @@ pub(super) async fn list_page(db: &LocalDb, params: &[QueryParam]) -> Result<Rec
     })
 }
 
-pub(super) async fn read_collection(db: &LocalDb, params: &[QueryParam]) -> String {
-    match list_page(db, params).await {
+pub(super) async fn read_collection(
+    db: &LocalDb,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> String {
+    match list_page(db, params, limits).await {
         Ok(page) => page.body,
         Err(error) => format!("Unable to read rebuild ledger: {error}"),
     }
@@ -137,7 +157,10 @@ mod tests {
 
     #[test]
     fn rebuild_pagination_is_bounded_and_typed() {
-        assert_eq!(page_bounds(&params("offset=3&limit=1")).unwrap(), (3, 1));
+        assert_eq!(
+            page_bounds(&params("offset=3&limit=1"), ReadLimits::Paged).unwrap(),
+            (3, Some(1))
+        );
         for query in [
             "offset=-1",
             "limit=0",
@@ -146,7 +169,10 @@ mod tests {
             "limit=1&limit=2",
             "status=done",
         ] {
-            assert!(page_bounds(&params(query)).is_err(), "{query}");
+            assert!(
+                page_bounds(&params(query), ReadLimits::Paged).is_err(),
+                "{query}"
+            );
         }
     }
 
@@ -174,7 +200,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let page = list_page(&db, &[]).await.unwrap();
+        let page = list_page(&db, &[], ReadLimits::Paged).await.unwrap();
         assert_eq!(page.shown, 1);
         assert!(page.body.contains("cairn://rebuilds/rebuild-1"));
         assert!(page.body.contains("malformed_line"));
@@ -202,8 +228,12 @@ mod tests {
         for id in ["a", "b", "c"] {
             ingest(&db, id, vec![], vec![], false).await.unwrap();
         }
-        let first = list_page(&db, &params("limit=2")).await.unwrap();
-        let second = list_page(&db, &params("limit=2&offset=2")).await.unwrap();
+        let first = list_page(&db, &params("limit=2"), ReadLimits::Paged)
+            .await
+            .unwrap();
+        let second = list_page(&db, &params("limit=2&offset=2"), ReadLimits::Paged)
+            .await
+            .unwrap();
         assert_eq!((first.shown, first.more), (2, true));
         assert_eq!((second.shown, second.more), (1, false));
         for id in ["a", "b", "c"] {

@@ -535,7 +535,7 @@ where
     // A deleted/unreadable journal must not silently vanish from the ledger.
     let mut offset = 0;
     loop {
-        let rows = ledger::list(db, 256, offset)
+        let rows = ledger::list(db, Some(256), offset)
             .await
             .map_err(|e| e.to_string())?;
         let count = rows.len();

@@ -145,6 +145,15 @@ pub async fn migrated_test_db(name: &str) -> LocalDb {
     LocalDb::open_migrated_for_test(path).await.unwrap()
 }
 
+/// A row limit as a SQL `LIMIT` binding. `None` binds `-1`, which SQLite and
+/// Turso read as no limit, so an absent limit is unbounded rather than a
+/// large finite number; a limit past `i64::MAX` is no limit either.
+pub fn sql_limit(limit: Option<usize>) -> i64 {
+    limit
+        .and_then(|limit| i64::try_from(limit).ok())
+        .unwrap_or(-1)
+}
+
 /// Runs every racer at once, each on its own OS thread, released together from
 /// one barrier, and returns their results in racer order. A racer's panic
 /// resumes on the caller, so an assertion inside a racer fails the test.

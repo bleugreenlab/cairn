@@ -2,9 +2,12 @@ use std::path::PathBuf;
 
 use cairn_codec::objects::{ObjectReadError, ObjectReadLimits, ObjectStore, TreeEntry};
 
+use crate::mcp::types::McpCallbackRequest;
+
 const SERVE_MAX_DEPTH: usize = 128;
 const SERVE_MAX_ENTRIES: usize = 100_000;
 const SERVE_MAX_BLOB_BYTES: usize = 32 * 1024 * 1024;
+const SERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct ObjectReadService {
     commit_id: String,
@@ -19,11 +22,23 @@ pub(crate) struct ObjectReadService {
 /// [`ObjectReadService`] read would have been.
 pub(crate) fn serve_limits() -> ObjectReadLimits {
     ObjectReadLimits::new(
-        SERVE_MAX_DEPTH,
-        SERVE_MAX_ENTRIES,
-        SERVE_MAX_BLOB_BYTES,
-        std::time::Duration::from_secs(30),
+        Some(SERVE_MAX_DEPTH),
+        Some(SERVE_MAX_ENTRIES),
+        Some(SERVE_MAX_BLOB_BYTES),
+        SERVE_TIMEOUT,
     )
+}
+
+/// The limits a read on behalf of `request` runs under. A read composed into a
+/// model's context keeps [`serve_limits`]; a read from code (the CLI, an SDK
+/// script, a service, a page) is bounded only by the wall clock, so it gets
+/// the tree and blobs it named rather than a refusal.
+pub(crate) fn read_limits_for(request: &McpCallbackRequest) -> ObjectReadLimits {
+    if request.is_model_facing() {
+        serve_limits()
+    } else {
+        ObjectReadLimits::new(None, None, None, SERVE_TIMEOUT)
+    }
 }
 
 impl ObjectReadService {
@@ -32,9 +47,27 @@ impl ObjectReadService {
         commit_id: String,
         prefix: String,
     ) -> Result<Self, String> {
+        Self::with_limits(repository_path, commit_id, prefix, serve_limits())
+    }
+
+    /// A service reading under [`read_limits_for`] `request`.
+    pub fn for_request(
+        repository_path: PathBuf,
+        commit_id: String,
+        prefix: String,
+        request: &McpCallbackRequest,
+    ) -> Result<Self, String> {
+        Self::with_limits(repository_path, commit_id, prefix, read_limits_for(request))
+    }
+
+    fn with_limits(
+        repository_path: PathBuf,
+        commit_id: String,
+        prefix: String,
+        limits: ObjectReadLimits,
+    ) -> Result<Self, String> {
         let store = ObjectStore::new(&repository_path, None)
             .map_err(|error| format!("open repository object store: {error}"))?;
-        let limits = serve_limits();
         Ok(Self {
             commit_id,
             prefix,

@@ -408,15 +408,15 @@ fn filter_sql(filter: &RouteFeedbackFilter) -> (String, Vec<crate::turso::Value>
     (sql, binds)
 }
 
-/// The filtered rows, newest event first.
+/// The filtered rows, newest event first; `limit: None` is every row.
 pub async fn list(
     db: &LocalDb,
     filter: &RouteFeedbackFilter,
     offset: i64,
-    limit: i64,
+    limit: Option<usize>,
 ) -> DbResult<Vec<RouteFeedbackRow>> {
     let (clause, mut binds) = filter_sql(filter);
-    binds.push(crate::turso::Value::Integer(limit));
+    binds.push(crate::turso::Value::Integer(super::sql_limit(limit)));
     binds.push(crate::turso::Value::Integer(offset));
     let n = binds.len();
     db.query_all(
@@ -566,8 +566,8 @@ mod tests {
             source: Some("post_created".into()),
             ..Default::default()
         };
-        assert_eq!(list(&db, &filter, 0, 20).await.unwrap().len(), 2);
-        assert_eq!(list(&db, &filter, 1, 20).await.unwrap().len(), 1);
+        assert_eq!(list(&db, &filter, 0, Some(20)).await.unwrap().len(), 2);
+        assert_eq!(list(&db, &filter, 1, Some(20)).await.unwrap().len(), 1);
         assert_eq!(counts(&db, &filter).await.unwrap(), (2, 0));
     }
 
@@ -707,11 +707,11 @@ mod tests {
             thread: Some("cairn://p/cairn/devops".into()),
             ..Default::default()
         };
-        assert_eq!(list(&db, &filter, 0, 10).await.unwrap().len(), 1);
+        assert_eq!(list(&db, &filter, 0, Some(10)).await.unwrap().len(), 1);
         let filter = RouteFeedbackFilter {
             engaged: Some(Engagement::Unchecked),
             ..Default::default()
         };
-        assert!(list(&db, &filter, 0, 10).await.unwrap().is_empty());
+        assert!(list(&db, &filter, 0, Some(10)).await.unwrap().is_empty());
     }
 }

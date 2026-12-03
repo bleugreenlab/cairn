@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{Post, PostComment};
 use crate::orchestrator::Orchestrator;
@@ -20,6 +20,11 @@ use cairn_common::identity::display::PrincipalAliases;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::query::QueryParam;
 use cairn_uri::build_project_posts_uri;
+
+/// The page a model-facing read of a posts collection gets without `limit`,
+/// and the most it gets with one.
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 100;
 
 fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
     params
@@ -32,7 +37,9 @@ fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
 /// and whether `format=json` was asked for.
 struct PostsQuery {
     offset: usize,
-    limit: usize,
+    /// The requested `limit` (never zero); the read's [`ReadLimits`] decide
+    /// what an absent one means.
+    limit: Option<usize>,
     json: bool,
 }
 
@@ -53,9 +60,8 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
     let limit = value(params, "limit")
         .map(str::parse::<usize>)
         .transpose()
-        .map_err(|_| "posts limit must be a positive integer".to_string())?
-        .unwrap_or(50);
-    if limit == 0 {
+        .map_err(|_| "posts limit must be a positive integer".to_string())?;
+    if limit == Some(0) {
         return Err("posts limit must be a positive integer".into());
     }
     let offset = value(params, "offset")
@@ -70,7 +76,7 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
     };
     Ok(PostsQuery {
         offset,
-        limit: limit.min(100),
+        limit,
         json,
     })
 }
@@ -304,8 +310,9 @@ pub(super) async fn read_corpus(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    corpus_page(orch, request, params)
+    corpus_page(orch, request, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
@@ -315,6 +322,7 @@ pub(super) async fn corpus_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     match corpus_window(orch, request).await {
         Ok(Some(project_id)) => {
@@ -323,10 +331,20 @@ pub(super) async fn corpus_page(
                 Some(orch),
                 PostScope::VisibleTo(&project_id),
                 params,
+                limits,
             )
             .await
         }
-        Ok(None) => posts_page(&orch.db.local, Some(orch), PostScope::Corpus, params).await,
+        Ok(None) => {
+            posts_page(
+                &orch.db.local,
+                Some(orch),
+                PostScope::Corpus,
+                params,
+                limits,
+            )
+            .await
+        }
         Err(error) => Err(format!(
             "Failed to read posts: this request carries a run identity Cairn cannot resolve to a \
              project, so the corpus window it may see is unknown. A read is not widened to the \
@@ -340,27 +358,37 @@ pub(super) async fn read_posts(
     orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    posts_page(db, orch, scope, params)
+    posts_page(db, orch, scope, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
 
-/// One page of a posts collection, newest first. It reads one post past the
-/// page so the footer can say whether more follow, without counting the scope.
+/// One page of a posts collection, newest first. A limited page reads one post
+/// past itself so the footer can say whether more follow, without counting the
+/// scope; an unlimited one is every post past `offset`.
 pub(super) async fn posts_page(
     db: &LocalDb,
     orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     let query = options(params)?;
+    let limit = limits.limit(query.limit, DEFAULT_LIMIT, Some(MAX_LIMIT));
     let mut posts = db
-        .list_posts(scope, query.offset, query.limit + 1)
+        .list_posts(
+            scope,
+            query.offset,
+            limit.and_then(|limit| limit.checked_add(1)),
+        )
         .await
         .map_err(|error| format!("Failed to read posts: {error}"))?;
-    let more = posts.len() > query.limit;
-    posts.truncate(query.limit);
+    let more = limit.is_some_and(|limit| posts.len() > limit);
+    if let Some(limit) = limit {
+        posts.truncate(limit);
+    }
     let shown = posts.len();
     let (body, unit_ends) = if query.json {
         let body = serde_json::to_string(&posts).unwrap_or_else(|error| error.to_string());
@@ -384,7 +412,7 @@ pub(super) async fn posts_page(
         body,
         noun: "posts",
         offset: query.offset,
-        limit: query.limit,
+        limit,
         shown,
         total: None,
         more,

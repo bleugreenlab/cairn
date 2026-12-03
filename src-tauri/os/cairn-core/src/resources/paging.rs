@@ -15,7 +15,70 @@
 //! contract advertises, so a resource cannot start declaring `offset` or
 //! `limit` without deciding which of the two meanings it takes.
 
+use crate::mcp::types::McpCallbackRequest;
+use cairn_common::query::QueryParam;
 use cairn_uri::ResourceKind;
+
+/// What an absent record window means on one read.
+///
+/// A renderer's default page exists to keep a read from flooding a model's
+/// context. Code that reads (`@cairn/sdk`, the CLI, a service's `ctx.cairn`)
+/// has no context to protect, and a default page there is a silent truncation
+/// the program cannot see, so the same renderer returns every record unless
+/// the caller asked for fewer. The choice follows the caller, never the
+/// payload: a read's audience is a fact about who made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadLimits {
+    /// A model-facing read: an absent `limit` is the renderer's default page,
+    /// and a requested one is clamped to the renderer's maximum.
+    Paged,
+    /// A read from code, or a body rendered whole for grep to search: an
+    /// absent `limit` is every record, and a requested one is honored exactly.
+    Whole,
+}
+
+impl ReadLimits {
+    pub(crate) fn for_request(request: &McpCallbackRequest) -> Self {
+        if request.is_model_facing() {
+            Self::Paged
+        } else {
+            Self::Whole
+        }
+    }
+
+    /// The record limit a renderer applies; `None` is no limit at all.
+    pub(crate) fn limit(
+        self,
+        requested: Option<usize>,
+        default: usize,
+        max: Option<usize>,
+    ) -> Option<usize> {
+        match self {
+            Self::Paged => {
+                let limit = requested.unwrap_or(default);
+                Some(max.map_or(limit, |max| limit.min(max)))
+            }
+            Self::Whole => requested,
+        }
+    }
+
+    /// [`Self::limit`] over the `limit` query parameter.
+    pub(crate) fn parse_limit(
+        self,
+        params: &[QueryParam],
+        default: usize,
+        max: Option<usize>,
+    ) -> Result<Option<usize>, String> {
+        let requested = super::common::find_query_value(params, "limit")
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid integer for query parameter 'limit': {value}"))
+            })
+            .transpose()?;
+        Ok(self.limit(requested, default, max))
+    }
+}
 
 /// How a resource kind's `offset`/`limit` query keys are interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +102,14 @@ impl Paging {
     pub(crate) fn renderer_owns_offset(self) -> bool {
         self == Paging::Records
     }
+}
+
+pub(crate) use crate::storage::sql_limit;
+
+/// A record offset as a SQL `OFFSET` binding; one past `i64::MAX` skips
+/// every row, as the requested offset would.
+pub(crate) fn sql_offset(offset: usize) -> i64 {
+    i64::try_from(offset).unwrap_or(i64::MAX)
 }
 
 /// Who interprets `offset`/`limit` on a read of `kind`.
@@ -106,8 +177,9 @@ pub(crate) struct RecordPage {
     /// Records skipped before this page.
     pub offset: usize,
     /// The page size the renderer applied: the requested `limit`, or its
-    /// default when none was requested.
-    pub limit: usize,
+    /// default when none was requested. `None` when the read took every
+    /// record ([`ReadLimits::Whole`] with no requested `limit`).
+    pub limit: Option<usize>,
     /// Records this page carries.
     pub shown: usize,
     /// Records in the whole filtered result, when the renderer can count them.

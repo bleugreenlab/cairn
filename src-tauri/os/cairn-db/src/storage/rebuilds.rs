@@ -392,12 +392,20 @@ pub async fn get(db: &LocalDb, id: &str) -> DbResult<Option<RebuildRecord>> {
     .await
 }
 
-pub async fn list(db: &LocalDb, limit: usize, offset: usize) -> DbResult<Vec<RebuildRecord>> {
+/// The ledger newest first; `limit: None` lists every row past `offset`.
+pub async fn list(
+    db: &LocalDb,
+    limit: Option<usize>,
+    offset: usize,
+) -> DbResult<Vec<RebuildRecord>> {
     db.query_all(
         format!(
             "SELECT {COLUMNS} FROM rebuilds ORDER BY created_at DESC,id DESC LIMIT ?1 OFFSET ?2"
         ),
-        (limit.min(500) as i64, offset.min(i64::MAX as usize) as i64),
+        (
+            super::sql_limit(limit),
+            offset.min(i64::MAX as usize) as i64,
+        ),
         |row| Ok(decode(row)?.row),
     )
     .await
@@ -591,7 +599,7 @@ pub const RELEASE_TREE_GENERATION: i64 = 2;
 /// Completed `build` phase durations of rebuilds at the current release-tree
 /// generation, newest rebuilds first, in seconds.
 pub async fn build_durations(db: &LocalDb, limit: usize) -> DbResult<Vec<i64>> {
-    let rows = list(db, limit, 0).await?;
+    let rows = list(db, Some(limit.min(500)), 0).await?;
     Ok(rows
         .iter()
         .filter(|row| {
@@ -617,7 +625,11 @@ impl LocalDb {
         get(self, id).await
     }
 
-    pub async fn list_rebuilds(&self, limit: usize, offset: usize) -> DbResult<Vec<RebuildRecord>> {
+    pub async fn list_rebuilds(
+        &self,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> DbResult<Vec<RebuildRecord>> {
         list(self, limit, offset).await
     }
 }
@@ -805,7 +817,10 @@ mod tests {
             .await
             .unwrap();
         assert!(replay.new_faults.is_empty());
-        assert_eq!(db.list_rebuilds(10, 0).await.unwrap()[0].faults, faults);
+        assert_eq!(
+            db.list_rebuilds(Some(10), 0).await.unwrap()[0].faults,
+            faults
+        );
         assert_eq!(db.get_rebuild("r").await.unwrap().unwrap(), first.row);
     }
 
@@ -1046,10 +1061,11 @@ mod tests {
                 report.row
             );
         }
-        let all = db.list_rebuilds(10, 0).await.unwrap();
+        let all = db.list_rebuilds(Some(10), 0).await.unwrap();
+        assert_eq!(db.list_rebuilds(None, 0).await.unwrap(), all);
         assert_eq!(all.len(), 5);
-        assert_eq!(db.list_rebuilds(2, 1).await.unwrap(), all[1..3]);
-        assert!(db.list_rebuilds(0, 0).await.unwrap().is_empty());
-        assert!(db.list_rebuilds(10, 5).await.unwrap().is_empty());
+        assert_eq!(db.list_rebuilds(Some(2), 1).await.unwrap(), all[1..3]);
+        assert!(db.list_rebuilds(Some(0), 0).await.unwrap().is_empty());
+        assert!(db.list_rebuilds(Some(10), 5).await.unwrap().is_empty());
     }
 }

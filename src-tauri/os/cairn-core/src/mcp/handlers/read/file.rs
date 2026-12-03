@@ -13,8 +13,31 @@ use cairn_db::turso::params;
 use cairn_uri::{build_issue_uri, classify_uri, CairnResource};
 use serde::Serialize;
 
-/// Size threshold for eliding glob content previews (250KB)
+/// Size past which a model-facing glob `content` projection elides a file
+/// (250KB), so one large file cannot spend a broad glob's budget.
 const LARGE_FILE_THRESHOLD: u64 = 250_000;
+
+/// The elision threshold a glob `content` projection on behalf of `request`
+/// applies: [`LARGE_FILE_THRESHOLD`] for a read composed into a model's
+/// context, none for a read from code, which gets every matched file whole.
+fn glob_elision_for(request: &McpCallbackRequest) -> Option<u64> {
+    request.is_model_facing().then_some(LARGE_FILE_THRESHOLD)
+}
+
+fn large_file_note(bytes: u64) -> String {
+    format!("(file is large: {bytes} bytes — read it directly with offset/limit to view)")
+}
+
+/// One matched file's body in a glob `content` projection: elided when it is
+/// past `elide_over`, else its text.
+fn glob_content_body(bytes: Vec<u8>, elide_over: Option<u64>) -> String {
+    let size = bytes.len() as u64;
+    if elide_over.is_some_and(|limit| size > limit) {
+        large_file_note(size)
+    } else {
+        String::from_utf8(bytes).unwrap_or_else(|error| format!("(failed to read: {error})"))
+    }
+}
 
 const MAT_LEVEL5_MAGIC: &[u8] = b"MATLAB 5.0 MAT-file";
 const HDF5_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
@@ -342,6 +365,7 @@ fn run_overlay_glob_projection(
     offset: Option<i64>,
     limit: Option<usize>,
     output_mode: Option<&str>,
+    elide_over: Option<u64>,
     load: impl FnOnce(&[super::object_read::ContentEntry]) -> Result<Vec<(String, Vec<u8>)>, String>,
 ) -> Result<GlobProjection, String> {
     let matcher = cairn_symbols::search_util::build_glob_matcher(pattern)?;
@@ -383,15 +407,7 @@ fn run_overlay_glob_projection(
         "content" => load(&files)?
             .into_iter()
             .map(|(path, bytes)| {
-                let body = if bytes.len() as u64 > LARGE_FILE_THRESHOLD {
-                    format!(
-                        "(file is large: {} bytes — read it directly with offset/limit to view)",
-                        bytes.len()
-                    )
-                } else {
-                    String::from_utf8(bytes)
-                        .unwrap_or_else(|error| format!("(failed to read: {error})"))
-                };
+                let body = glob_content_body(bytes, elide_over);
                 format!("=== {path} ===\n{body}")
             })
             .collect::<Vec<_>>()
@@ -523,6 +539,7 @@ fn run_object_glob_projection(
     offset: Option<i64>,
     limit: Option<usize>,
     output_mode: Option<&str>,
+    elide_over: Option<u64>,
 ) -> Result<String, String> {
     let matcher = cairn_symbols::search_util::build_glob_matcher(pattern)?;
     let mut files: Vec<_> = service
@@ -556,15 +573,7 @@ fn run_object_glob_projection(
             .join("\n"),
         "content" => files
             .map(|(path, bytes)| {
-                let body = if bytes.len() as u64 > LARGE_FILE_THRESHOLD {
-                    format!(
-                        "(file is large: {} bytes — read it directly with offset/limit to view)",
-                        bytes.len()
-                    )
-                } else {
-                    String::from_utf8(bytes)
-                        .unwrap_or_else(|error| format!("(failed to read: {error})"))
-                };
+                let body = glob_content_body(bytes, elide_over);
                 format!("=== {path} ===\n{body}")
             })
             .collect::<Vec<_>>()
@@ -1205,7 +1214,8 @@ fn parse_file_projection(
 ///   glob path matches exactly once, so the count is always 1 — this keeps the
 ///   `path:count` shape consistent with grep and the `/changed` projection.
 /// - `content`: the contents of the matched files (sliced by offset/limit),
-///   each under a `=== <path> ===` header, with oversized files elided.
+///   each under a `=== <path> ===` header, with files past `elide_over`
+///   elided.
 ///
 /// Every mode renders from the one matched-path list, so the projection reports
 /// its own file count, and a failed walk returns `Err` rather than folding its
@@ -1216,6 +1226,7 @@ async fn run_glob_projection(
     offset: Option<i64>,
     limit: Option<usize>,
     output_mode: Option<&str>,
+    elide_over: Option<u64>,
 ) -> Result<GlobProjection, String> {
     use crate::mcp::handlers::search::{
         glob_matched_paths, glob_no_matches_body, glob_timeout_warning,
@@ -1255,7 +1266,7 @@ async fn run_glob_projection(
         "content" => window
             .iter()
             .map(|rel| {
-                let body = read_glob_content_file(&matches.search_dir.join(rel));
+                let body = read_glob_content_file(&matches.search_dir.join(rel), elide_over);
                 format!("=== {} ===\n{}", rel.display(), body)
             })
             .collect::<Vec<_>>()
@@ -1272,14 +1283,13 @@ async fn run_glob_projection(
     })
 }
 
-/// Read one file for a glob `content` projection, eliding files past the
-/// large-file threshold so a broad glob can't dump megabytes at once.
-fn read_glob_content_file(path: &std::path::Path) -> String {
+/// Read one file for a glob `content` projection, eliding it unread when it is
+/// past `elide_over`.
+fn read_glob_content_file(path: &std::path::Path, elide_over: Option<u64>) -> String {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > LARGE_FILE_THRESHOLD => format!(
-            "(file is large: {} bytes — read it directly with offset/limit to view)",
-            meta.len()
-        ),
+        Ok(meta) if elide_over.is_some_and(|limit| meta.len() > limit) => {
+            large_file_note(meta.len())
+        }
         Ok(_) => match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) => format!("(failed to read: {})", error),
@@ -1559,10 +1569,11 @@ pub(crate) async fn produce_file_segment_with(
             );
         }
         let repository_path = resolution.object_repository_path;
-        let service = match super::object_read::ObjectReadService::new(
+        let service = match super::object_read::ObjectReadService::for_request(
             repository_path.clone(),
             resolution.commit_id,
             repo_path.clone(),
+            request,
         ) {
             Ok(service) => service,
             Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
@@ -1599,6 +1610,7 @@ pub(crate) async fn produce_file_segment_with(
                         offset,
                         limit,
                         output_mode.as_deref(),
+                        glob_elision_for(request),
                         |entries| load_overlay_entries(orch, context, entries),
                     )
                 })
@@ -1616,8 +1628,15 @@ pub(crate) async fn produce_file_segment_with(
                     tool_use_id: request.tool_use_id.clone(),
                     origin: None,
                 };
-                run_glob_projection(orch, &glob_request, offset, limit, output_mode.as_deref())
-                    .await
+                run_glob_projection(
+                    orch,
+                    &glob_request,
+                    offset,
+                    limit,
+                    output_mode.as_deref(),
+                    glob_elision_for(request),
+                )
+                .await
             };
             let projection = match projection {
                 Ok(projection) => projection,
@@ -1634,7 +1653,8 @@ pub(crate) async fn produce_file_segment_with(
             }
             Produced::Segment(ReadSegment::text(projection.body, meta))
         }
-        ReadProjection::Grep(mut grep_payload) => {
+        ReadProjection::Grep(grep_payload) => {
+            let mut grep_payload = grep_payload.for_reader(request);
             let full_path = &resolved_target.full_path;
             let branch_target = if let Some(context) = branch_context.as_ref() {
                 match classify_branch_grep_target(context) {
@@ -1733,17 +1753,7 @@ pub(crate) async fn produce_file_segment_with(
                 }
             } else {
                 grep_payload.path = Some(full_path.display().to_string());
-                let grep_request = McpCallbackRequest {
-                    answer_bound_ms: None,
-                    thread_id: None,
-                    cwd: request.cwd.clone(),
-                    run_id: request.run_id.clone(),
-                    tool: "read".to_string(),
-                    payload: serde_json::to_value(&grep_payload).unwrap_or_default(),
-                    tool_use_id: request.tool_use_id.clone(),
-                    origin: None,
-                };
-                crate::mcp::handlers::search::handle_grep(orch, &grep_request).await
+                crate::mcp::handlers::search::handle_grep(orch, &request.cwd, grep_payload).await
             };
             let window = match rendered {
                 Ok(window) => window,
@@ -2181,6 +2191,7 @@ mod tests {
         offset: Option<i64>,
         limit: Option<usize>,
         output_mode: Option<&str>,
+        elide_over: Option<u64>,
     ) -> String {
         let matcher = cairn_symbols::search_util::build_glob_matcher(pattern).unwrap();
         let mut files: Vec<_> = ignore::WalkBuilder::new(root)
@@ -2215,15 +2226,7 @@ mod tests {
             "content" => files
                 .map(|path| {
                     let bytes = std::fs::read(root.join(&path)).unwrap();
-                    let body = if bytes.len() as u64 > LARGE_FILE_THRESHOLD {
-                        format!(
-                            "(file is large: {} bytes — read it directly with offset/limit to view)",
-                            bytes.len()
-                        )
-                    } else {
-                        String::from_utf8(bytes)
-                            .unwrap_or_else(|error| format!("(failed to read: {error})"))
-                    };
+                    let body = glob_content_body(bytes, elide_over);
                     format!("=== {} ===\n{body}", path.display())
                 })
                 .collect::<Vec<_>>()
@@ -2300,6 +2303,7 @@ mod tests {
                 None,
                 None,
                 Some(mode),
+                None,
                 |_| Ok(Vec::new()),
             )
             .unwrap();
@@ -2410,7 +2414,13 @@ mod tests {
             format_virtual_directory_listing(&root, service.listing().unwrap()),
             format_directory_listing(&root)
         );
-        for mode in ["files_with_matches", "count", "content"] {
+        // A model-facing projection elides large.txt; a projection for code
+        // renders it whole. Each audience agrees across overlay, object store,
+        // and filesystem.
+        for (mode, elide_over) in ["files_with_matches", "count", "content"]
+            .into_iter()
+            .flat_map(|mode| [(mode, Some(LARGE_FILE_THRESHOLD)), (mode, None)])
+        {
             let overlay = run_overlay_glob_projection(
                 overlay_entries.clone(),
                 service.prefix(),
@@ -2418,6 +2428,7 @@ mod tests {
                 Some(0),
                 Some(8),
                 Some(mode),
+                elide_over,
                 |entries| {
                     registry
                         .load_entries("project", dir.path(), entries, service.limits())
@@ -2427,15 +2438,29 @@ mod tests {
             .unwrap();
             assert_eq!(
                 overlay.body,
-                run_object_glob_projection(&service, "*.txt", Some(0), Some(8), Some(mode))
-                    .unwrap(),
+                run_object_glob_projection(
+                    &service,
+                    "*.txt",
+                    Some(0),
+                    Some(8),
+                    Some(mode),
+                    elide_over
+                )
+                .unwrap(),
                 "overlay glob mode {mode}"
             );
             assert_eq!(
                 overlay.body,
-                legacy_glob_projection(&root, "*.txt", Some(0), Some(8), Some(mode)),
+                legacy_glob_projection(&root, "*.txt", Some(0), Some(8), Some(mode), elide_over),
                 "glob mode {mode}"
             );
+            if mode == "content" {
+                assert_eq!(
+                    overlay.body.contains("(file is large:"),
+                    elide_over.is_some(),
+                    "content elision, elide_over {elide_over:?}"
+                );
+            }
             // Every mode projects the same matched set (notes.txt, large.txt),
             // so the count the header reports must not vary with the shape the
             // body happened to be written in.
@@ -2460,6 +2485,7 @@ mod tests {
             line_window: None,
             only_matching: None,
             lines_unaddressable: false,
+            whole_lines: false,
         };
         let files = service.files().unwrap();
         let object_grep =

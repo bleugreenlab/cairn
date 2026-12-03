@@ -45,10 +45,11 @@ pub(crate) async fn handle_read_batch(
 /// ([`crate::backends::tool_result_delivery_bytes_for_run`]); [`compose_read`]
 /// frames it for the reminders it claims beside the composed segments, so the
 /// final text, reminders included, stays under it. Only a call a model-facing
-/// edge stamped (the MCP tools, the HTTP-loop backend) reads under it. Every other caller hands the body to code that parses it: the standalone
-/// `cairn` CLI, an `@cairn/sdk` script or a service's `ctx.cairn`, the database
-/// browser. Those read every target whole, refused in place past
-/// [`view::WHOLE_READ_BYTE_CEILING`] rather than cut. An agent that runs one of
+/// edge stamped (the MCP tools, the HTTP-loop backend) reads under it. Every
+/// other caller hands the body to code that parses it: the standalone `cairn`
+/// CLI, an `@cairn/sdk` script or a service's `ctx.cairn`, the database
+/// browser. Those read every target whole, without an implicit byte ceiling.
+/// An agent that runs one of
 /// them inside a `run` batch still sees only what the batch result's own output
 /// cap lets through.
 pub(crate) fn read_budget_for(
@@ -63,9 +64,7 @@ pub(crate) fn read_budget_for(
             ),
         }
     } else {
-        view::ReadBudget::Whole {
-            byte_ceiling: view::WHOLE_READ_BYTE_CEILING,
-        }
+        view::ReadBudget::Whole
     }
 }
 
@@ -234,7 +233,7 @@ pub(crate) async fn compose_read(
             byte_ceiling,
             frame_bytes,
         } => Some((byte_ceiling, frame_bytes)),
-        view::ReadBudget::Whole { .. } => None,
+        view::ReadBudget::Whole => None,
     };
     let budget = match context {
         None => options.budget,
@@ -626,7 +625,7 @@ async fn produce_web_segment(
     // Parse grep from the raw target query (web URLs carry no `glob` pushdown).
     let grep_payload = match split_target_query(target) {
         Ok(split) => match crate::mcp::handlers::search::body_grep_payload(&split.params, false) {
-            Ok(payload) => payload,
+            Ok(payload) => payload.map(|payload| payload.for_reader(request)),
             Err(error) => return error_segment(target, error),
         },
         Err(_) => None,
@@ -906,7 +905,7 @@ async fn produce_terminal_segment(
     // Universal grep over the rendered buffer (a single body has no glob pushdown).
     let grep_payload = match split_target_query(target) {
         Ok(split) => match crate::mcp::handlers::search::body_grep_payload(&split.params, false) {
-            Ok(payload) => payload,
+            Ok(payload) => payload.map(|payload| payload.for_reader(request)),
             Err(error) => return error_segment(target, error),
         },
         Err(_) => None,

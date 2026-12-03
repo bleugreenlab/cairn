@@ -19,6 +19,10 @@
 //! the semantic lane cannot answer — no gateway token, no vectors, a filter it
 //! cannot express, or a query the text index could not match — the text lane's
 //! answer is returned untouched.
+//!
+//! ReadLimits carries the audience through both lanes: a model gets its
+//! requested page, while code with no explicit limit retrieves every match
+//! before place merging and rank fusion.
 
 pub(crate) mod grant;
 pub(crate) mod resource;
@@ -26,7 +30,9 @@ mod sql;
 
 use crate::embeddings::turns::{turn_excerpts, SemanticSearch};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
+use crate::resources::paging::ReadLimits;
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
+use cairn_db::sql::IN_LIST_CHUNK;
 use cairn_db::turso::{Row, Value};
 use cairn_uri::{
     build_issue_messages_uri, build_issue_uri, build_node_artifact_uri, build_node_chat_turn_uri,
@@ -35,7 +41,11 @@ use cairn_uri::{
 };
 use std::collections::HashMap;
 
-/// Ceiling the search index enforces on a single query.
+/// A model-facing search's page when it names no `limit`.
+const DEFAULT_LIMIT: usize = 50;
+
+/// Ceiling on a model-facing search: on the rows it returns and on the index
+/// documents it reads to find them. A search from code has neither.
 const MAX_INDEX_LIMIT: usize = 100;
 
 /// Multiple of the caller's limit fetched from the index when transcript hits
@@ -195,17 +205,20 @@ fn task_segment(nav: Option<&JobNav>) -> Option<&str> {
 /// Runner-wide content retrieval. Scope each index query before its limit and
 /// enrich against the same authority that supplied its projects. Closed replicas
 /// may leave index documents behind, but cannot authorize a result.
+///
+/// `limits` reads `filters.limit` as [`search_content`] does.
 pub async fn search_content_across(
     dbs: &crate::db::DbState,
     query: &str,
     filters: Option<SearchFilters>,
+    limits: ReadLimits,
     semantic: Option<SemanticLane<'_>>,
 ) -> Result<Vec<SearchResult>, String> {
-    let limit = filters
-        .as_ref()
-        .and_then(|f| f.limit)
-        .unwrap_or(50)
-        .min(MAX_INDEX_LIMIT);
+    let limit = limits.limit(
+        filters.as_ref().and_then(|f| f.limit),
+        DEFAULT_LIMIT,
+        Some(MAX_INDEX_LIMIT),
+    );
     let db = &dbs.local;
     let result: Result<Vec<SearchResult>, String> = async {
         let mut projects = crate::navigation::project_authority(db)
@@ -222,6 +235,7 @@ pub async fn search_content_across(
             &dbs.search_index,
             query,
             filters.clone(),
+            limits,
             lane,
             Some(&projects),
         )
@@ -239,20 +253,28 @@ pub async fn search_content_across(
             .then(a.uri.cmp(&b.uri))
             .then(a.id.cmp(&b.id))
     });
-    out.truncate(limit);
+    truncate_to(&mut out, limit);
     Ok(out)
 }
 
 /// Search content, fusing the text index with the semantic lane when one is
 /// supplied and can answer.
+///
+/// `limits` decides what `filters.limit` means. A model-facing search
+/// ([`ReadLimits::Paged`]) answers a page of [`DEFAULT_LIMIT`] places when it
+/// names none, never more than [`MAX_INDEX_LIMIT`], and reads the index no
+/// deeper than that ceiling. A search from code ([`ReadLimits::Whole`])
+/// returns every place that matched unless it names a limit, which is then
+/// honored exactly.
 pub async fn search_content(
     db: &LocalDb,
     index: &SearchIndex,
     query: &str,
     filters: Option<SearchFilters>,
+    limits: ReadLimits,
     semantic: Option<SemanticLane<'_>>,
 ) -> Result<Vec<SearchResult>, String> {
-    search_content_scoped(db, index, query, filters, semantic, None).await
+    search_content_scoped(db, index, query, filters, limits, semantic, None).await
 }
 
 async fn search_content_scoped(
@@ -260,16 +282,17 @@ async fn search_content_scoped(
     index: &SearchIndex,
     query: &str,
     filters: Option<SearchFilters>,
+    limits: ReadLimits,
     semantic: Option<SemanticLane<'_>>,
     projects: Option<&[String]>,
 ) -> Result<Vec<SearchResult>, String> {
     // The background drain keeps the index current; a search never waits on
     // the index's operation gate.
     let filters = filters.unwrap_or_default();
-    let limit = filters.limit.unwrap_or(50).min(MAX_INDEX_LIMIT);
-    let depth = candidate_limit(&filters, limit);
+    let limit = limits.limit(filters.limit, DEFAULT_LIMIT, Some(MAX_INDEX_LIMIT));
+    let depth = candidate_limit(&filters, limit, limits);
     let candidates = SearchFilters {
-        limit: Some(depth),
+        limit: depth,
         ..filters.clone()
     };
 
@@ -310,7 +333,7 @@ async fn search_content_scoped(
         // Nothing to fuse. Returning the text lane untouched — rather than
         // running a degenerate one-list fusion — is what makes the offline case
         // byte-identical to full-text search rather than merely similar.
-        text_lane.truncate(limit);
+        truncate_to(&mut text_lane, limit);
         return Ok(text_lane);
     }
     Ok(fuse(text_lane, enrichment.rank(vector_hits), limit))
@@ -345,12 +368,15 @@ async fn within_thread(
 ///
 /// Every failure is silent and total. An empty result means search answers from
 /// the text index alone, which is the lane's whole contract.
+///
+/// `limit` is the text lane's candidate depth; `None` takes every turn the
+/// query is positively similar to.
 async fn semantic_hits(
     db: &LocalDb,
     lane: &SemanticLane<'_>,
     query: &str,
     filters: &SearchFilters,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Vec<SearchIndexHit> {
     let Some(scored) = lane
         .search
@@ -427,7 +453,7 @@ async fn semantic_hits(
 fn fuse(
     text_lane: Vec<SearchResult>,
     vector_lane: Vec<SearchResult>,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Vec<SearchResult> {
     let reciprocal = |position: usize| 1.0 / (RRF_DAMPING + position as f64 + 1.0);
 
@@ -463,8 +489,15 @@ fn fuse(
             result
         })
         .collect();
-    results.truncate(limit);
+    truncate_to(&mut results, limit);
     results
+}
+
+/// Keep the first `limit` rows; `None` keeps them all.
+fn truncate_to(rows: &mut Vec<SearchResult>, limit: Option<usize>) {
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
 }
 
 /// Whether two transcript rows name the same stretch of conversation.
@@ -489,16 +522,23 @@ fn same_place(a: &SearchResult, b: &SearchResult) -> bool {
     }
 }
 
-/// How many documents to pull from the index. Only a query that can return
-/// transcript hits over-fetches; everything else maps one hit to one row and
-/// would pay the extra enrichment for nothing.
-fn candidate_limit(filters: &SearchFilters, limit: usize) -> usize {
+/// How many documents to pull from the index; `None` is every match. Only a
+/// query that can return transcript hits over-fetches; everything else maps
+/// one hit to one row and would pay the extra enrichment for nothing. The
+/// over-fetch stops at the model-facing ceiling for a paged search alone.
+fn candidate_limit(
+    filters: &SearchFilters,
+    limit: Option<usize>,
+    limits: ReadLimits,
+) -> Option<usize> {
+    let limit = limit?;
     if !includes_events(filters) {
-        return limit;
+        return Some(limit);
     }
-    limit
-        .saturating_mul(SPAN_CANDIDATE_FACTOR)
-        .clamp(limit, MAX_INDEX_LIMIT)
+    let depth = limit.saturating_mul(SPAN_CANDIDATE_FACTOR);
+    limits
+        .limit(Some(depth), depth, Some(MAX_INDEX_LIMIT))
+        .map(|depth| depth.max(limit))
 }
 
 /// Whether the semantic lane can honor this search at all.
@@ -871,37 +911,40 @@ fn unique<'a>(values: impl Iterator<Item = Option<&'a String>>) -> Vec<String> {
     ids
 }
 
-/// Resolve one lookup table for a set of ids in a single query.
+/// Resolve one lookup table for a set of ids.
 ///
-/// `build_sql` receives the `?1, ?2, …` placeholder list bound to `ids`, and
-/// `map` turns each returned row into its key and value. An id with no row is
-/// simply absent from the map: a hit whose referent has since been deleted
-/// loses that context rather than failing the search.
+/// `build_sql` receives the `?1, ?2, …` placeholder list bound to one chunk of
+/// `ids`, and `map` turns each returned row into its key and value. An id with
+/// no row is simply absent from the map: a hit whose referent has since been
+/// deleted loses that context rather than failing the search.
 ///
-/// Every caller's ids come from one page of index hits, which the index caps at
-/// [`MAX_INDEX_LIMIT`] per lane, so the bound parameter count stays small.
+/// A search from code returns every match, so `ids` has no upper bound; the
+/// ids bind [`IN_LIST_CHUNK`] at a time to stay under the engine's
+/// bind-variable limit.
 async fn load_by_ids<T, F>(
     db: &LocalDb,
     ids: &[String],
-    build_sql: impl FnOnce(&str) -> String,
+    build_sql: impl Fn(&str) -> String,
     map: F,
 ) -> Result<HashMap<String, T>, String>
 where
-    F: Fn(&Row) -> Result<(String, T), DbError> + Send + 'static,
+    F: Fn(&Row) -> Result<(String, T), DbError> + Clone + Send + 'static,
     T: Send + 'static,
 {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+    let mut found = HashMap::new();
+    for chunk in ids.chunks(IN_LIST_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+        let rows = db
+            .query_all(build_sql(&placeholders), params, map.clone())
+            .await
+            .map_err(storage_error)?;
+        found.extend(rows);
     }
-    let placeholders = (1..=ids.len())
-        .map(|index| format!("?{index}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let params: Vec<Value> = ids.iter().cloned().map(Value::Text).collect();
-    db.query_all(build_sql(&placeholders), params, map)
-        .await
-        .map(|rows| rows.into_iter().collect())
-        .map_err(storage_error)
+    Ok(found)
 }
 
 async fn load_post_comment_parents(
@@ -1356,23 +1399,37 @@ mod tests {
             content_types: Some(vec!["event".to_string()]),
             ..Default::default()
         };
-        assert_eq!(candidate_limit(&events_only, 8), 32);
-        assert_eq!(candidate_limit(&events_only, 50), MAX_INDEX_LIMIT);
+        let paged = ReadLimits::Paged;
+        assert_eq!(candidate_limit(&events_only, Some(8), paged), Some(32));
+        assert_eq!(
+            candidate_limit(&events_only, Some(50), paged),
+            Some(MAX_INDEX_LIMIT)
+        );
+        // A search from code over-fetches past the model's ceiling, and one
+        // that names no limit reads every match.
+        let whole = ReadLimits::Whole;
+        assert_eq!(candidate_limit(&events_only, Some(50), whole), Some(200));
+        assert_eq!(candidate_limit(&events_only, None, whole), None);
 
         let no_events = SearchFilters {
             content_types: Some(vec!["issue".to_string(), "comment".to_string()]),
             ..Default::default()
         };
-        assert_eq!(candidate_limit(&no_events, 8), 8);
+        assert_eq!(candidate_limit(&no_events, Some(8), paged), Some(8));
 
         // Unfiltered searches can return transcript hits, so they over-fetch.
-        assert_eq!(candidate_limit(&SearchFilters::default(), 10), 40);
+        assert_eq!(
+            candidate_limit(&SearchFilters::default(), Some(10), paged),
+            Some(40)
+        );
     }
 
     #[tokio::test]
     async fn search_content_returns_existing_search_result_shape() {
+        // More matching comments than a model-facing search ever returns.
+        const MATCHES: usize = 120;
         let db = migrated_db().await;
-        db.execute_script(
+        let mut seed = String::from(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at)
              VALUES ('workspace-1', 'Workspace', 1, 1);
@@ -1380,39 +1437,61 @@ mod tests {
              VALUES ('project-1', 'workspace-1', 'Project', 'proj', '/tmp/project', 1, 1);
             INSERT INTO issues(id, project_id, number, title, description, created_at, updated_at)
              VALUES ('issue-1', 'project-1', 7, 'Turso migration', 'issue body', 1, 1);
-            INSERT INTO comments(id, issue_id, content, source, created_at)
-             VALUES ('comment-1', 'issue-1', 'tantivy replacement comment', 'user', 2);
             ",
-        )
-        .await
-        .unwrap();
+        );
+        for n in 1..=MATCHES {
+            seed.push_str(&format!(
+                "INSERT INTO comments(id, issue_id, content, source, created_at)
+                  VALUES ('comment-{n}', 'issue-1', 'tantivy replacement comment', 'user', {n});"
+            ));
+        }
+        db.execute_script(&seed).await.unwrap();
 
         let index_dir = tempdir().unwrap();
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
         // The background drain is not running here; apply the outbox directly.
         index.apply_pending(&db).await.unwrap();
-        let results = search_content(
-            &db,
-            &index,
-            "tantivy",
-            Some(SearchFilters {
-                project_id: Some("project-1".to_string()),
-                issue_id: Some("issue-1".to_string()),
-                thread_id: None,
-                content_types: Some(vec!["comment".to_string()]),
-                role: None,
-                title_only: false,
-                since: None,
-                limit: Some(10),
-                ..Default::default()
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+        let search = |limit: Option<usize>, limits: ReadLimits| {
+            let (db, index) = (&db, &index);
+            async move {
+                search_content(
+                    db,
+                    index,
+                    "tantivy",
+                    Some(SearchFilters {
+                        project_id: Some("project-1".to_string()),
+                        issue_id: Some("issue-1".to_string()),
+                        thread_id: None,
+                        content_types: Some(vec!["comment".to_string()]),
+                        role: None,
+                        title_only: false,
+                        since: None,
+                        limit,
+                        ..Default::default()
+                    }),
+                    limits,
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
 
-        assert_eq!(results.len(), 1);
-        let result = &results[0];
+        // Code reads every match, or exactly as many as it asks for.
+        let results = search(None, ReadLimits::Whole).await;
+        assert_eq!(results.len(), MATCHES);
+        assert_eq!(search(Some(5), ReadLimits::Whole).await.len(), 5);
+        // A model's page is the default, and its ceiling clamps a larger ask.
+        assert_eq!(search(None, ReadLimits::Paged).await.len(), DEFAULT_LIMIT);
+        assert_eq!(
+            search(Some(MATCHES), ReadLimits::Paged).await.len(),
+            MAX_INDEX_LIMIT
+        );
+
+        let result = results
+            .iter()
+            .find(|result| result.id == "comment-1")
+            .unwrap();
         assert_eq!(result.id, "comment-1");
         assert_eq!(result.content_type, SearchContentType::Comment);
         assert_eq!(result.hit_count, 1);
@@ -1482,7 +1561,7 @@ mod tests {
         ];
         let vector = vec![span("agreed-vec", "job-2", Some((21, 22)), 0.8)];
 
-        let fused = fuse(text, vector, 10);
+        let fused = fuse(text, vector, Some(10));
         assert_eq!(fused.len(), 2);
         assert_eq!(fused[0].id, "agreed");
         // The text row survives wholesale: its excerpt is the passage that
@@ -1498,7 +1577,7 @@ mod tests {
         let text = vec![span("text-only", "job-1", Some((5, 5)), 9.0)];
         let vector = vec![span("vector-only", "job-9", Some((3, 4)), 0.7)];
 
-        let fused = fuse(text, vector, 10);
+        let fused = fuse(text, vector, Some(10));
         let mut ids: Vec<&str> = fused.iter().map(|result| result.id.as_str()).collect();
         ids.sort();
         assert_eq!(ids, vec!["text-only", "vector-only"]);
@@ -1522,7 +1601,7 @@ mod tests {
             .collect();
         let vector = vec![span("on-topic", "job-99", Some((3, 4)), 0.4)];
 
-        let fused = fuse(text, vector, 10);
+        let fused = fuse(text, vector, Some(10));
         let position = fused
             .iter()
             .position(|result| result.id == "on-topic")
@@ -1608,9 +1687,16 @@ mod tests {
         // Neither word appears in a single event: "zephyrine" is in turn 4 and
         // "quixotry" in turn 5. The stretch is one place, and the far-off turn
         // 40 mention is another.
-        let results = search_content(&db, &index, "zephyrine quixotry", None, None)
-            .await
-            .unwrap();
+        let results = search_content(
+            &db,
+            &index,
+            "zephyrine quixotry",
+            None,
+            ReadLimits::Whole,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(results.len(), 2, "two stretches, not three events");
 
@@ -1662,7 +1748,7 @@ mod tests {
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
         index.rebuild(&db).await.unwrap();
 
-        let results = search_content(&db, &index, "vorpal", None, None)
+        let results = search_content(&db, &index, "vorpal", None, ReadLimits::Whole, None)
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1694,7 +1780,7 @@ mod tests {
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
         index.rebuild(&db).await.unwrap();
 
-        let results = search_content(&db, &index, "jabberwock", None, None)
+        let results = search_content(&db, &index, "jabberwock", None, ReadLimits::Whole, None)
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1731,6 +1817,7 @@ mod tests {
                 limit: Some(10),
                 ..Default::default()
             }),
+            ReadLimits::Whole,
             None,
         )
         .await
@@ -1861,7 +1948,7 @@ mod tests {
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
         index.rebuild(&db).await.unwrap();
 
-        let results = search_content(&db, &index, "quixotry", None, None)
+        let results = search_content(&db, &index, "quixotry", None, ReadLimits::Whole, None)
             .await
             .unwrap();
         assert_eq!(results.len(), 2);

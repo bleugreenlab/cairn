@@ -14,21 +14,22 @@ use crate::storage::LocalDb;
 use crate::threads::eras::{self, EraChild, ThreadEra};
 
 use super::common::read_resource;
-use super::paging::RecordPage;
+use super::paging::{sql_limit, ReadLimits, RecordPage};
 
-const DEFAULT_LIMIT: i64 = 50;
-const MAX_LIMIT: i64 = 200;
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
 
-fn parse_query(params: &[QueryParam]) -> Result<(i64, i64), String> {
+/// The page a read takes: `(limit, offset)`, `limit: None` taking every era.
+fn parse_query(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, i64), String> {
     let mut limit = None;
     let mut offset = None;
     for param in params {
         match param.key.as_str() {
             "limit" if limit.is_none() => {
-                let parsed = param.value.parse::<i64>().map_err(|_| {
+                let parsed = param.value.parse::<usize>().map_err(|_| {
                     "Query parameter 'limit' must be a positive integer".to_string()
                 })?;
-                if parsed <= 0 || parsed > MAX_LIMIT {
+                if parsed == 0 || (limits == ReadLimits::Paged && parsed > MAX_LIMIT) {
                     return Err(format!(
                         "Query parameter 'limit' must be between 1 and {MAX_LIMIT}"
                     ));
@@ -59,7 +60,10 @@ fn parse_query(params: &[QueryParam]) -> Result<(i64, i64), String> {
             }
         }
     }
-    Ok((limit.unwrap_or(DEFAULT_LIMIT), offset.unwrap_or(0)))
+    Ok((
+        limits.limit(limit, DEFAULT_LIMIT, None),
+        offset.unwrap_or(0),
+    ))
 }
 
 fn turn_range(era: &ThreadEra) -> String {
@@ -133,7 +137,7 @@ pub(crate) async fn render_node_eras(
     collection_uri: &str,
     chat_uri: &str,
     job_id: &str,
-    limit: i64,
+    limit: Option<usize>,
     offset: i64,
 ) -> String {
     match render_node_eras_page(db, node_id, collection_uri, chat_uri, job_id, limit, offset).await
@@ -141,7 +145,9 @@ pub(crate) async fn render_node_eras(
         Ok(page) => {
             let mut out = page.body;
             let next_offset = page.offset + page.shown;
-            if page.shown > 0 && page.total.is_some_and(|total| next_offset < total) {
+            if let Some(limit) = limit
+                .filter(|_| page.shown > 0 && page.total.is_some_and(|total| next_offset < total))
+            {
                 out.push_str(&format!(
                     "\n_Continue: {collection_uri}?offset={next_offset}&limit={limit}_\n"
                 ));
@@ -160,13 +166,13 @@ async fn render_node_eras_page(
     collection_uri: &str,
     chat_uri: &str,
     job_id: &str,
-    limit: i64,
+    limit: Option<usize>,
     offset: i64,
 ) -> Result<RecordPage, String> {
     let total = eras::count_eras(db, job_id)
         .await
         .map_err(|error| format!("Error listing eras: {error}"))?;
-    let list = eras::list_eras(db, job_id, limit, offset)
+    let list = eras::list_eras(db, job_id, sql_limit(limit), offset)
         .await
         .map_err(|error| format!("Error listing eras: {error}"))?;
 
@@ -187,7 +193,7 @@ async fn render_node_eras_page(
         body: out,
         noun: "eras",
         offset: offset as usize,
-        limit: limit as usize,
+        limit,
         shown: list.len(),
         total: Some(total as usize),
         more: false,
@@ -245,8 +251,9 @@ pub(crate) async fn read_node_eras_collection(
     exec_seq: i32,
     node_id: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    let (limit, offset) = match parse_query(params) {
+    let (limit, offset) = match parse_query(params, limits) {
         Ok(pair) => pair,
         Err(error) => return error,
     };
@@ -277,8 +284,9 @@ pub(crate) async fn read_node_eras_page(
     exec_seq: i32,
     node_id: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let (limit, offset) = parse_query(params)?;
+    let (limit, offset) = parse_query(params, limits)?;
     let db = orch.db.for_project(project).await;
     let (job_id, chat_uri) = resolve_eras_owner(&db, project, number, exec_seq, node_id).await?;
     let collection_uri = build_node_eras_uri(project, number, exec_seq, node_id);
@@ -348,11 +356,19 @@ mod tests {
 
     #[test]
     fn query_validates_pagination() {
-        assert!(parse_query(&[param("limit", "0")]).is_err());
-        assert!(parse_query(&[param("limit", "201")]).is_err());
-        assert!(parse_query(&[param("offset", "-1")]).is_err());
-        assert!(parse_query(&[param("other", "x")]).is_err());
-        let (limit, offset) = parse_query(&[param("limit", "10"), param("offset", "5")]).unwrap();
-        assert_eq!((limit, offset), (10, 5));
+        let paged = |params: &[QueryParam]| parse_query(params, ReadLimits::Paged);
+        assert!(paged(&[param("limit", "0")]).is_err());
+        assert!(paged(&[param("limit", "201")]).is_err());
+        assert!(paged(&[param("offset", "-1")]).is_err());
+        assert!(paged(&[param("other", "x")]).is_err());
+        let (limit, offset) = paged(&[param("limit", "10"), param("offset", "5")]).unwrap();
+        assert_eq!((limit, offset), (Some(10), 5));
+        assert_eq!(paged(&[]).unwrap(), (Some(DEFAULT_LIMIT), 0));
+        // Code gets every era unless it asks for fewer, and any number it asks for.
+        assert_eq!(parse_query(&[], ReadLimits::Whole).unwrap(), (None, 0));
+        assert_eq!(
+            parse_query(&[param("limit", "201")], ReadLimits::Whole).unwrap(),
+            (Some(201), 0)
+        );
     }
 }

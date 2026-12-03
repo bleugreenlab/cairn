@@ -49,19 +49,19 @@ use crate::orchestrator::Orchestrator;
 use crate::pr_data::actions::{immutable_store_read, StoreView};
 use crate::storage::RowExt;
 
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 
-/// The most patch lines one page holds. A merge side can be enormous, so a
-/// larger `limit` is served as a page of this many, and the page says it was
-/// held to this number; its footer names the next page.
+/// The most patch lines one page of a model-facing read holds. A merge side can
+/// be enormous, so a larger `limit` is served as a page of this many, and the
+/// page says it was held to this number; its footer names the next page.
 const MAX_PATCH_LINES: usize = 400;
 const DEFAULT_PATCH_LINES: usize = 200;
-/// Hard ceiling on inventory rows in the summary. The counts stay exact.
+/// Ceiling on inventory rows in a model-facing summary. The counts stay exact.
 const MAX_FILE_ROWS: usize = 100;
 
-/// How many conflicting paths the merged view renders in its unscoped form.
-/// Each costs jj reads; a session with more than this is asking for the scoped
-/// form anyway.
+/// How many conflicting paths a model-facing merged view renders in its
+/// unscoped form. Each costs jj reads; a session with more than this is asking
+/// for the scoped form anyway.
 const MAX_MERGED_SECTIONS: usize = 10;
 /// Lines of context kept around a conflict region in the unscoped merged view.
 const MERGED_CONTEXT_LINES: usize = 3;
@@ -85,12 +85,17 @@ struct RebaseRequest<'a> {
     view: RebaseView,
     file: Option<&'a str>,
     offset: usize,
-    limit: usize,
+    /// Patch or file lines to serve; `None` is all of them.
+    limit: Option<usize>,
+    limits: ReadLimits,
     /// Why `limit` differs from the one asked for, said on the page.
     limit_note: Option<String>,
 }
 
-fn parse_rebase_request<'a>(params: &'a [QueryParam]) -> Result<RebaseRequest<'a>, String> {
+fn parse_rebase_request<'a>(
+    params: &'a [QueryParam],
+    limits: ReadLimits,
+) -> Result<RebaseRequest<'a>, String> {
     if let Some(param) = params
         .iter()
         .find(|param| !matches!(param.key.as_str(), "view" | "file" | "offset" | "limit"))
@@ -128,27 +133,32 @@ fn parse_rebase_request<'a>(params: &'a [QueryParam]) -> Result<RebaseRequest<'a
         }
     };
     let offset = parse_number("offset")?.unwrap_or(0);
-    let (limit, limit_note) = match parse_number("limit")? {
-        None => (DEFAULT_PATCH_LINES, None),
-        Some(0) => (
-            DEFAULT_PATCH_LINES,
+    // A model-facing cap is applied here rather than trusted from the caller,
+    // so no model-facing request can ask the server for an unbounded read. A
+    // read from code takes what it asks for, and every line without a `limit`.
+    let (limit, limit_note) = match (limits, parse_number("limit")?) {
+        (ReadLimits::Whole, asked) => (asked.map(|asked| asked.max(1)), None),
+        (ReadLimits::Paged, None) => (Some(DEFAULT_PATCH_LINES), None),
+        (ReadLimits::Paged, Some(0)) => (
+            Some(DEFAULT_PATCH_LINES),
             Some(format!(
                 "`limit=0` holds no lines, so this page shows the default {DEFAULT_PATCH_LINES}."
             )),
         ),
-        Some(asked) if asked > MAX_PATCH_LINES => (
-            MAX_PATCH_LINES,
+        (ReadLimits::Paged, Some(asked)) if asked > MAX_PATCH_LINES => (
+            Some(MAX_PATCH_LINES),
             Some(format!(
                 "`limit={asked}` was held to {MAX_PATCH_LINES} patch lines, the most one page holds; the footer names the next page."
             )),
         ),
-        Some(asked) => (asked, None),
+        (ReadLimits::Paged, Some(asked)) => (Some(asked), None),
     };
     Ok(RebaseRequest {
         view,
         file,
         offset,
         limit,
+        limits,
         limit_note,
     })
 }
@@ -166,8 +176,9 @@ pub(super) async fn read_node_rebase_page(
     exec_seq: i32,
     node_id: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Option<Result<RecordPage, String>> {
-    let (offset, limit) = match parse_rebase_request(params) {
+    let (offset, limit) = match parse_rebase_request(params, limits) {
         Ok(request) => {
             let paged = match request.view {
                 RebaseView::Summary => false,
@@ -181,15 +192,17 @@ pub(super) async fn read_node_rebase_page(
         }
         Err(error) => return Some(Err(error)),
     };
-    let body = read_node_rebase(orch, project, number, exec_seq, node_id, params).await;
+    let body = read_node_rebase(orch, project, number, exec_seq, node_id, params, limits).await;
+    // The renderer reports the lines it rendered only in its own footer; the
+    // page size asked for is what a smaller re-read is scaled from, and a read
+    // with no limit is scaled from the whole body.
+    let shown = limit.unwrap_or_else(|| body.lines().count());
     Some(Ok(RecordPage {
         body,
         noun: "lines",
         offset,
         limit,
-        // The renderer reports the lines it rendered only in its own footer;
-        // the page size asked for is what a smaller re-read is scaled from.
-        shown: limit,
+        shown,
         total: None,
         more: false,
         prelude_lines: None,
@@ -204,8 +217,9 @@ pub(crate) async fn read_node_rebase(
     exec_seq: i32,
     node_id: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    let request = match parse_rebase_request(params) {
+    let request = match parse_rebase_request(params, limits) {
         Ok(request) => request,
         Err(error) => return error,
     };
@@ -328,6 +342,7 @@ async fn render_node_rebase(
                 &request_section,
                 &view,
                 blocked.as_deref(),
+                request.limits,
             )
         }
         RebaseView::Merged => render_merged(
@@ -1649,11 +1664,13 @@ fn coordinates_block(session: &ConflictSession) -> String {
     )
 }
 
-fn file_table(title: &str, files: &[&SessionFile]) -> String {
+fn file_table(title: &str, files: &[&SessionFile], limits: ReadLimits) -> String {
     if files.is_empty() {
         return String::new();
     }
-    let shown = files.len().min(MAX_FILE_ROWS);
+    let shown = limits
+        .limit(None, MAX_FILE_ROWS, None)
+        .map_or(files.len(), |max| files.len().min(max));
     let mut out = format!(
         "\n## {title} ({})\n\n| file | change |\n|---|---|\n",
         files.len()
@@ -1702,6 +1719,7 @@ fn render_summary(
     request_section: &str,
     view: &StoreView,
     blocked: Option<&str>,
+    limits: ReadLimits,
 ) -> String {
     let base = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/rebase");
     let conflicting: Vec<&SessionFile> = session.conflicting().collect();
@@ -1886,11 +1904,13 @@ fn render_summary(
             } else {
                 "Conflicting files, yours to merge"
             },
-            &conflicting
+            &conflicting,
+            limits
         ),
         clean_table = file_table(
             "Also arriving with this change, cleanly on replay",
-            &clean
+            &clean,
+            limits
         ),
         fingerprint = session.fingerprint(),
         recorded = crate::clock::stamp(session.updated_at)
@@ -2085,7 +2105,15 @@ fn render_merged(
             jj, store, base_rev, &ours_rev, theirs_rev, file, tip_moved, request, &uri,
         ),
         None => render_merged_overview(
-            jj, store, base_rev, &ours_rev, theirs_rev, session, tip_moved, &uri,
+            jj,
+            store,
+            base_rev,
+            &ours_rev,
+            theirs_rev,
+            session,
+            tip_moved,
+            &uri,
+            request.limits,
         ),
     };
     if session.is_unparseable() {
@@ -2186,7 +2214,8 @@ fn render_merged_file(
         return format!("# Merged — `{file}`\n\n{note}\n\nThe merged file is empty.");
     }
     let start = request.offset.min(total);
-    let end = start.saturating_add(request.limit).min(total);
+    let limit = request.limit.unwrap_or(total);
+    let end = start.saturating_add(limit).min(total);
     let mut out = format!(
         "# Merged — `{file}`\n\nThis is {heading}: the COMPLETE file, not a patch. Commit it \
          whole.\n\n{note}\n\n```\n{}\n```\n",
@@ -2199,7 +2228,7 @@ fn render_merged_file(
             end,
             total,
             end,
-            request.limit
+            limit
         ));
         out.push_str(
             "\nThe file is only complete once you have read to the end; committing a prefix of it \
@@ -2221,6 +2250,7 @@ fn render_merged_overview(
     session: &ConflictSession,
     tip_moved: bool,
     uri: &str,
+    limits: ReadLimits,
 ) -> String {
     let all: Vec<String> = session
         .conflicting()
@@ -2232,7 +2262,10 @@ fn render_merged_overview(
              merge. Read `{uri}` for what it does record."
         );
     }
-    let shown: Vec<String> = all.iter().take(MAX_MERGED_SECTIONS).cloned().collect();
+    let sections = limits
+        .limit(None, MAX_MERGED_SECTIONS, None)
+        .unwrap_or(all.len());
+    let shown: Vec<String> = all.iter().take(sections).cloned().collect();
     let elided = all.len().saturating_sub(shown.len());
 
     let mut out = format!(
@@ -2739,7 +2772,8 @@ fn render_side(
         return format!("# {label}\n\n`{from}` → `{to}` — no changes on this side.");
     }
     let start = request.offset.min(total);
-    let end = start.saturating_add(request.limit).min(total);
+    let limit = request.limit.unwrap_or(total);
+    let end = start.saturating_add(limit).min(total);
     let body = lines[start..end].join("\n");
 
     let scope = request
@@ -2758,7 +2792,7 @@ fn render_side(
             end,
             total,
             end,
-            request.limit
+            limit
         ));
     } else {
         out.push_str(&format!("\n[lines {}–{} of {}]\n", start + 1, end, total));

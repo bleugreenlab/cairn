@@ -137,25 +137,14 @@ pub enum ReadBudget {
         byte_ceiling: usize,
         frame_bytes: usize,
     },
-    /// The read lands in code that parses it, with no context window to
-    /// protect and no agent to follow a footer. Every target renders whole; a
-    /// target whose section would exceed `byte_ceiling` bytes is refused in
-    /// place rather than cut, because a structured body cut mid-document is not
-    /// a structured answer.
-    Whole { byte_ceiling: usize },
+    /// The read lands in code that parses it, with no context window to protect.
+    /// The caller's explicit window is the only content bound.
+    Whole,
 }
 
-/// The most one target of a [`ReadBudget::Whole`] read may render, in bytes:
-/// the bound every reader whose body is parsed by code shares (a page's bridged
-/// read, the database browser, the CLI, `@cairn/sdk` scripts and services).
-///
-/// No model context is at stake there, so this bounds only what one response
-/// holds in memory and serializes. Row caps bound a read's row count, not a
-/// row's width; the largest plausible target is a full 1000-row page of a wide
-/// table (the row grammar's own cap), which this carries at 8 KiB a row. A
-/// target past it is refused in place, so the reader narrows its rows or
-/// columns and reads in parts.
-pub const WHOLE_READ_BYTE_CEILING: usize = 8 << 20;
+/// The per-item ceiling for command output returned to code. Reads do not
+/// share this bound: a read names content, rather than a process's output.
+pub const WHOLE_RUN_ITEM_BYTE_CEILING: usize = 8 << 20;
 
 /// Counts bytes as tokens. The whole-read composer's meter, where nothing is
 /// cut and counting only has to be cheap, and the tests' deterministic one.
@@ -833,7 +822,7 @@ fn cut_body<'t>(
     logical_lines: Option<usize>,
     meter: &Metering<'t, '_>,
 ) -> BodyCut<'t> {
-    if meter.body_tokens(body) <= budget {
+    if budget == u32::MAX || meter.body_tokens(body) <= budget {
         return BodyCut {
             body,
             shown_lines: logical_lines.unwrap_or_else(|| body.lines().count()),
@@ -932,7 +921,11 @@ fn render_with<'t>(
     ));
     let mut content_budget = budget;
     loop {
-        let body_budget = content_budget.saturating_sub(fixed_tokens);
+        let body_budget = if budget == u32::MAX {
+            u32::MAX
+        } else {
+            content_budget.saturating_sub(fixed_tokens)
+        };
         let cut = cut_body(body, body_budget, numbered, logical_full_lines, meter);
         // A grep window that elided matches is a truncated read like any other:
         // a structured consumer must be able to see that without re-deriving it.
@@ -1176,7 +1169,11 @@ fn render_record_segment<'t>(
         image_trailer.text,
         history_suffix
     );
-    let body_budget = budget.saturating_sub(meter.count(&fixed));
+    let body_budget = if budget == u32::MAX {
+        u32::MAX
+    } else {
+        budget.saturating_sub(meter.count(&fixed))
+    };
     let cut = cut_body(body, body_budget, false, None, meter);
     let Some(shown) = retained_records(&meta, &cut, produced_shown) else {
         let noun = meta.unit_noun.clone().unwrap_or_else(|| "records".into());
@@ -1585,9 +1582,7 @@ fn assemble_inner(
     meter: &dyn TokenMeter,
 ) -> ReadBatchEnvelope {
     let ceiling = match budget {
-        ReadBudget::Whole { byte_ceiling } => {
-            return assemble_whole(&segments, include_bodies, byte_ceiling)
-        }
+        ReadBudget::Whole => return assemble_whole(&segments, include_bodies),
         ReadBudget::Context { byte_ceiling } => byte_ceiling,
         ReadBudget::FramedContext {
             byte_ceiling,
@@ -1776,16 +1771,10 @@ fn compose_at_budget<'t>(
     )
 }
 
-/// Compose a batch with every target whole: no client delivery limit, since
-/// this response is parsed by code rather than delivered through an agent client.
-/// A target whose section exceeds `byte_ceiling` becomes an error segment naming its size and the
-/// ceiling, so the reader gets a refusal it can act on instead of a body cut
-/// partway through.
-fn assemble_whole(
-    segments: &[ReadSegment],
-    include_bodies: bool,
-    byte_ceiling: usize,
-) -> ReadBatchEnvelope {
+/// Compose code reads through the same segment renderer without a context or
+/// byte bound: this response is parsed by code rather than delivered through
+/// an agent client. Resource producers still honor the caller's explicit windows.
+fn assemble_whole(segments: &[ReadSegment], include_bodies: bool) -> ReadBatchEnvelope {
     let meter = Metering::new(&ByteMeter);
     let affordances = distinct_affordances(segments, Carried::ALL);
     compose(
@@ -1793,22 +1782,7 @@ fn assemble_whole(
         Carried::ALL,
         include_bodies,
         &affordances,
-        |segment, _| {
-            let rendered = render_with(segment, segment.history.as_deref(), u32::MAX, &meter);
-            if rendered.text.len() <= byte_ceiling {
-                return rendered;
-            }
-            let refusal = format!(
-                "{} renders {} bytes, more than the {byte_ceiling}-byte ceiling a whole read carries for one target. It is refused rather than cut, because a cut body is not the answer it claims to be (cut JSON does not parse). Narrow the read and take it in parts: fewer rows (a smaller `limit`), fewer columns (a `?sql=` that selects only the ones needed), a `path`, or a line range.",
-                bounded_uri_label(&rendered.meta.uri),
-                rendered.text.len(),
-            );
-            render_segment(
-                error_segment(rendered.meta.uri, refusal),
-                u32::MAX,
-                &ByteMeter,
-            )
-        },
+        |segment, _| render_with(segment, segment.history.as_deref(), u32::MAX, &meter),
     )
 }
 
@@ -3242,13 +3216,7 @@ mod tests {
         )
         .is_err());
 
-        let whole = assemble_with_bodies(
-            vec![segment],
-            ReadBudget::Whole {
-                byte_ceiling: 8 << 20,
-            },
-            &BYTE_METER,
-        );
+        let whole = assemble_with_bodies(vec![segment], ReadBudget::Whole, &BYTE_METER);
         let meta = &whole.segments[0];
         assert_eq!(meta.kind, SegmentKind::Resource);
         assert!(!meta.truncated);
@@ -3262,27 +3230,22 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_read_refuses_a_target_past_its_ceiling_and_keeps_the_rest() {
-        let (big, json) = large_json_segment("cairn://p/X/vcs/log?format=json");
-        let mut small_meta =
-            SegmentMeta::new("cairn://p/X/1", SegmentKind::Resource, NaturalUnit::Line);
-        small_meta.total_units = Some(1);
-        let small = ReadSegment::text("small body", small_meta);
-        let byte_ceiling = json.len() / 2;
-
-        let envelope = assemble_with_bodies(
-            vec![big, small],
-            ReadBudget::Whole { byte_ceiling },
-            &BYTE_METER,
+    fn a_whole_read_carries_targets_past_the_command_output_ceiling() {
+        let json = format!(
+            "{{\"body\":\"{}\"}}",
+            "x".repeat(WHOLE_RUN_ITEM_BYTE_CEILING + 1)
         );
-
-        let refused = &envelope.segments[0];
-        assert_eq!(refused.kind, SegmentKind::Error);
-        assert!(!refused.truncated);
+        let mut meta = SegmentMeta::new("cairn://p/X/1", SegmentKind::Resource, NaturalUnit::Line);
+        meta.total_units = Some(1);
+        let big = ReadSegment::text(json.clone(), meta.clone());
+        let small = ReadSegment::text("small body", meta);
+        let envelope = assemble_with_bodies(vec![big, small], ReadBudget::Whole, &BYTE_METER);
+        assert_eq!(envelope.segments[0].kind, SegmentKind::Resource);
+        assert!(!envelope.segments[0].truncated);
         let bodies = envelope.bodies.as_ref().unwrap();
-        assert!(!envelope.text.contains("body text"));
-        assert_eq!(envelope.segments[1].kind, SegmentKind::Resource);
+        assert_eq!(bodies[0], json);
         assert_eq!(bodies[1], "small body");
+        assert!(!envelope.text.contains("continue:"));
     }
 
     /// Records the length of every text its inner meter is asked about.

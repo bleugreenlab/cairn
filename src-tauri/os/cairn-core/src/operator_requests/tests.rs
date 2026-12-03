@@ -313,7 +313,7 @@ async fn a_request_carries_the_headline_written_about_it() {
         uri: "cairn://p/project/writer/db/headlines/2".into(),
     });
     assert_eq!(read(request.id.clone()).await, expected);
-    let listed = list(&orch, RequestFilter::default()).await.unwrap();
+    let listed = list(&orch, RequestFilter::default(), None).await.unwrap();
     assert_eq!(listed[0].headline, expected);
 }
 
@@ -340,7 +340,7 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
             "{e}"
         );
     }
-    assert!(list(&orch, RequestFilter::default())
+    assert!(list(&orch, RequestFilter::default(), None)
         .await
         .unwrap()
         .is_empty());
@@ -882,7 +882,7 @@ async fn malformed_requests_refuse_before_persisting_intent() {
     let mut wrong_waiting = input(RequestKind::Rebuild, None, "invalid wait");
     wrong_waiting.waiting.push("cairn://requests/other".into());
     assert!(file(&orch, &callback("run"), wrong_waiting).await.is_err());
-    assert!(list(&orch, RequestFilter::default())
+    assert!(list(&orch, RequestFilter::default(), None)
         .await
         .unwrap()
         .is_empty());

@@ -958,9 +958,11 @@ impl SearchIndex {
         filters: Option<SearchFilters>,
         project_ids: Option<&[String]>,
     ) -> DbResult<Vec<SearchIndexHit>> {
+        // `limit` is exact and `None` is every match: the caller owns any page
+        // size (`cairn_core::search` applies the model-facing one).
         let filters = filters.unwrap_or_default();
-        let limit = filters.limit.unwrap_or(50).min(100);
-        if limit == 0 {
+        let limit = filters.limit;
+        if limit == Some(0) {
             return Ok(Vec::new());
         }
         let Some((snippet_query, search_query)) =
@@ -973,7 +975,16 @@ impl SearchIndex {
             SnippetGenerator::create(&searcher, snippet_query.as_ref(), self.fields.body)?;
         snippet_generator.set_max_num_chars(150);
 
-        let top_docs = searcher.search(search_query.as_ref(), &ranked(limit))?;
+        // TopDocs needs a concrete size; an unlimited search sizes it by
+        // counting the matches, so it collects exactly every one.
+        let collect = match limit {
+            Some(limit) => limit,
+            None => searcher.search(search_query.as_ref(), &Count)?,
+        };
+        if collect == 0 {
+            return Ok(Vec::new());
+        }
+        let top_docs = searcher.search(search_query.as_ref(), &ranked(collect))?;
 
         let mut hits = Vec::new();
         for (rank, address) in top_docs {
@@ -981,7 +992,7 @@ impl SearchIndex {
             let hit = self.hit_from_doc(&doc, rank as f64, &snippet_generator)?;
             if hit_matches_filters(&hit, &filters) {
                 hits.push(hit);
-                if hits.len() >= limit {
+                if limit.is_some_and(|limit| hits.len() >= limit) {
                     break;
                 }
             }
@@ -991,24 +1002,36 @@ impl SearchIndex {
     }
 
     /// Ranked source keys for a search: the same query, filters and ranking as
-    /// [`Self::search`], capped at `cap`, with the keys read from the
-    /// `source_key` fast field rather than the document store, and the total
-    /// number of matching documents counted alongside.
+    /// [`Self::search`], capped at `cap` (`None` is every match), with the keys
+    /// read from the `source_key` fast field rather than the document store,
+    /// and the total number of matching documents counted alongside.
     pub fn search_keys(
         &self,
         query: &str,
         filters: &SearchFilters,
         project_ids: Option<&[String]>,
-        cap: usize,
+        cap: Option<usize>,
     ) -> DbResult<SearchKeyHits> {
-        if cap == 0 || project_ids.is_some_and(<[String]>::is_empty) {
+        if cap == Some(0) || project_ids.is_some_and(<[String]>::is_empty) {
             return Ok(SearchKeyHits::default());
         }
         let Some((_, search_query)) = self.prepared_query(query, filters, project_ids)? else {
             return Ok(SearchKeyHits::default());
         };
         let searcher = self.reader.searcher();
-        let (top_docs, matched) = searcher.search(search_query.as_ref(), &(ranked(cap), Count))?;
+        let (top_docs, matched) = match cap {
+            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap), Count))?,
+            // TopDocs needs a concrete size: count the matches, then collect
+            // exactly every one.
+            None => {
+                let matched = searcher.search(search_query.as_ref(), &Count)?;
+                if matched == 0 {
+                    return Ok(SearchKeyHits::default());
+                }
+                let top_docs = searcher.search(search_query.as_ref(), &ranked(matched))?;
+                (top_docs, matched)
+            }
+        };
         let mut columns: HashMap<u32, Option<tantivy::columnar::StrColumn>> = HashMap::new();
         let mut hits = Vec::with_capacity(top_docs.len());
         for (rank, address) in top_docs {
@@ -2607,10 +2630,16 @@ mod tests {
                 .is_some_and(|snippet| snippet.contains("<mark>task</mark>")));
             let ranked = fixture
                 .index
-                .search_keys("task", &SearchFilters::default(), None, 2)
+                .search_keys("task", &SearchFilters::default(), None, Some(2))
                 .unwrap();
             assert_eq!(ranked.hits.len(), 2);
             assert!(ranked.matched > 2, "the count covers matches past the cap");
+            let every = fixture
+                .index
+                .search_keys("task", &SearchFilters::default(), None, None)
+                .unwrap();
+            assert_eq!(every.matched, ranked.matched);
+            assert_eq!(every.hits.len(), every.matched, "no cap keeps every match");
 
             // An apply writes and deletes metadata rows in step with the
             // index: a comment, a tenet, and a thread row each round-trip

@@ -14,7 +14,7 @@ use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use cairn_common::query::{encode_query_params, QueryParam};
 
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::execution::check_evidence::{
     reconcile_evidence, EvidenceClass, EvidenceInputs, EvidenceReconciliation,
 };
@@ -31,7 +31,8 @@ struct CheckResultsQuery {
     environment_fingerprint: String,
     status: Option<String>,
     name: Option<String>,
-    limit: usize,
+    /// `None`: every matching test past `offset`.
+    limit: Option<usize>,
     offset: usize,
 }
 
@@ -129,7 +130,7 @@ fn render_ledger_row(
         environment_fingerprint: observation.environment_fingerprint.clone(),
         status: None,
         name: None,
-        limit: observation.test_total.max(1),
+        limit: Some(observation.test_total.max(1)),
         offset: 0,
     };
     let citation = observation
@@ -335,7 +336,7 @@ pub(super) fn render_answer_lines(value: &serde_json::Value) -> Vec<String> {
     lines
 }
 
-fn parse_query(params: &[QueryParam]) -> Result<CheckResultsQuery, String> {
+fn parse_query(params: &[QueryParam], limits: ReadLimits) -> Result<CheckResultsQuery, String> {
     let mut suite = None;
     let mut environment = None;
     let mut status = None;
@@ -353,7 +354,7 @@ fn parse_query(params: &[QueryParam]) -> Result<CheckResultsQuery, String> {
                     let parsed = param.value.parse::<usize>().map_err(|_| {
                         "Query parameter 'limit' must be a positive integer".to_string()
                     })?;
-                    if parsed == 0 || parsed > MAX_LIMIT {
+                    if parsed == 0 || (limits == ReadLimits::Paged && parsed > MAX_LIMIT) {
                         return Err(format!(
                             "Query parameter 'limit' must be between 1 and {MAX_LIMIT}"
                         ));
@@ -411,7 +412,7 @@ fn parse_query(params: &[QueryParam]) -> Result<CheckResultsQuery, String> {
         environment_fingerprint,
         status,
         name,
-        limit: limit.unwrap_or(DEFAULT_LIMIT),
+        limit: limits.limit(limit, DEFAULT_LIMIT, None),
         offset: offset.unwrap_or(0),
     })
 }
@@ -422,8 +423,9 @@ pub(super) async fn read_project_check_results(
     project: &str,
     revision: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    read_project_check_results_page(orch, request, project, revision, params)
+    read_project_check_results_page(orch, request, project, revision, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
@@ -435,8 +437,9 @@ pub(super) async fn read_project_check_results_page(
     project: &str,
     revision: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let query = parse_query(params)?;
+    let query = parse_query(params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
     let resolution = resolve_for_read(orch, request, revision)
@@ -888,7 +891,10 @@ fn render_observation_page(
             observation.test_total
         ),
         format!("- Offset: {}", observation.test_offset),
-        format!("- Limit: {}", query.limit),
+        match query.limit {
+            Some(limit) => format!("- Limit: {limit}"),
+            None => "- Limit: none".to_string(),
+        },
     ]);
     let next_offset = observation
         .test_offset
@@ -916,10 +922,12 @@ fn render_observation_page(
                 value: name.clone(),
             });
         }
-        params.push(QueryParam {
-            key: "limit".into(),
-            value: query.limit.to_string(),
-        });
+        if let Some(limit) = query.limit {
+            params.push(QueryParam {
+                key: "limit".into(),
+                value: limit.to_string(),
+            });
+        }
         params.push(QueryParam {
             key: "offset".into(),
             value: next_offset.to_string(),
@@ -1496,17 +1504,37 @@ mod tests {
         );
     }
 
+    fn parse_query_paged(params: &[QueryParam]) -> Result<CheckResultsQuery, String> {
+        parse_query(params, ReadLimits::Paged)
+    }
+
+    /// Suite and environment are required. A model's page defaults to 100
+    /// tests and names at most 1000; code gets every test unless it asks for
+    /// fewer, and any number it asks for.
     #[test]
     fn query_requires_suite_and_environment() {
+        let base = [param("suite", "rust"), param("environment", "fp")];
+        let with = |limit: &str| {
+            let mut params = base.to_vec();
+            params.push(param("limit", limit));
+            params
+        };
+        assert_eq!(parse_query_paged(&base).unwrap().limit, Some(DEFAULT_LIMIT));
+        assert!(parse_query_paged(&with("1001")).is_err());
+        assert_eq!(parse_query(&base, ReadLimits::Whole).unwrap().limit, None);
         assert_eq!(
-            parse_query(&[]),
+            parse_query(&with("1001"), ReadLimits::Whole).unwrap().limit,
+            Some(1001)
+        );
+        assert_eq!(
+            parse_query_paged(&[]),
             Err("Missing required query parameter 'suite'".into())
         );
         assert_eq!(
-            parse_query(&[param("suite", "rust-tests")]),
+            parse_query_paged(&[param("suite", "rust-tests")]),
             Err("Missing required query parameter 'environment'".into())
         );
-        assert!(parse_query(&[
+        assert!(parse_query_paged(&[
             param("suite", "rust-tests"),
             param("environment", "fingerprint")
         ])
@@ -1523,7 +1551,7 @@ mod tests {
             "cairn://p/cairn/check-results/main?environment=current&suite=rust-tests",
         ] {
             let split = cairn_common::query::split_target_query(target).unwrap();
-            let query = parse_query(&split.params).unwrap();
+            let query = parse_query_paged(&split.params).unwrap();
             assert_eq!(query.suite, "rust-tests", "{target}");
             assert_eq!(query.environment, "current", "{target}");
         }
@@ -1531,14 +1559,14 @@ mod tests {
 
     #[test]
     fn query_rejects_unknown_and_duplicate_parameters() {
-        assert!(parse_query(&[
+        assert!(parse_query_paged(&[
             param("suite", "rust"),
             param("environment", "fp"),
             param("fallback", "true")
         ])
         .unwrap_err()
         .contains("Unsupported"));
-        assert!(parse_query(&[
+        assert!(parse_query_paged(&[
             param("suite", "rust"),
             param("suite", "api"),
             param("environment", "fp")
@@ -1684,7 +1712,7 @@ mod tests {
     }
 
     fn counts_page(observation: &CheckResultObservationProjection) -> String {
-        let query = parse_query(&[
+        let query = parse_query_paged(&[
             param("suite", "rust-tests"),
             param("environment", "env-1"),
             param("status", "failed"),
@@ -1762,7 +1790,7 @@ mod tests {
     #[test]
     fn observation_renders_provenance_authority_and_every_test_name() {
         let observation = cached_observation();
-        let query = parse_query(&[
+        let query = parse_query_paged(&[
             param("suite", "rust-tests"),
             param("environment", "env-1"),
             param("limit", "2"),
@@ -1803,7 +1831,8 @@ mod tests {
                 .into(),
         );
         let query =
-            parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
+            parse_query_paged(&[param("suite", "rust-tests"), param("environment", "env-1")])
+                .unwrap();
         let render = |observation: &CheckResultObservationProjection| {
             render_observation(
                 "cairn",
@@ -1839,7 +1868,8 @@ mod tests {
     fn observation_renders_where_its_minutes_went() {
         let mut observation = cached_observation();
         let query =
-            parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
+            parse_query_paged(&[param("suite", "rust-tests"), param("environment", "env-1")])
+                .unwrap();
         let render = |observation: &CheckResultObservationProjection| {
             render_observation(
                 "cairn",
@@ -1887,7 +1917,8 @@ mod tests {
             "report": "Check result transfer: 1 excerpts truncated; 102400 bytes dropped; result bound 4194304 bytes"
         })));
         let query =
-            parse_query(&[param("suite", "rust-tests"), param("environment", "env-1")]).unwrap();
+            parse_query_paged(&[param("suite", "rust-tests"), param("environment", "env-1")])
+                .unwrap();
         let body = render_observation(
             "cairn",
             "main",

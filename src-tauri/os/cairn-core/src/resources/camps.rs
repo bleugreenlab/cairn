@@ -194,7 +194,7 @@ async fn camp(
             .list_posts(
                 crate::storage::PostScope::Camp(&row.id),
                 0,
-                CONVERSATION_INLINE,
+                Some(CONVERSATION_INLINE),
             )
             .await
             .unwrap_or_default(),
@@ -299,8 +299,9 @@ pub(crate) async fn read_camp_posts(
     project_key: &str,
     slug: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> String {
-    camp_posts_page(orch, db, project_key, slug, params)
+    camp_posts_page(orch, db, project_key, slug, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
@@ -312,6 +313,7 @@ pub(crate) async fn camp_posts_page(
     project_key: &str,
     slug: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> Result<super::paging::RecordPage, String> {
     let (project_id, project_key) = project(db, project_key).await?;
     let camp = match db.camp_by_slug(&project_id, slug).await {
@@ -324,6 +326,7 @@ pub(crate) async fn camp_posts_page(
         Some(orch),
         crate::storage::PostScope::Camp(&camp.id),
         params,
+        limits,
     )
     .await
 }

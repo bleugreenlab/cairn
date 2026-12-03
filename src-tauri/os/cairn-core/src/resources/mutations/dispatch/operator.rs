@@ -806,8 +806,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let body =
-            crate::resources::operator::render_operator(&orch, &request(Some("r-live")), &[]).await;
+        let body = crate::resources::operator::render_operator(
+            &orch,
+            &request(Some("r-live")),
+            &[],
+            crate::resources::paging::ReadLimits::Paged,
+        )
+        .await;
         #[allow(clippy::single_element_loop)]
         for expected in ["content: mine"] {
             assert!(body.contains(expected), "{expected}: {body}");
@@ -924,7 +929,10 @@ mod tests {
         ] {
             send(&orch, run, payload).await.unwrap_err();
         }
-        assert!(messages::all(&orch.db.local, 10).await.unwrap().is_empty());
+        assert!(messages::all(&orch.db.local, Some(10))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(outbound_rows(&orch).await, 0);
         assert!(error_names(&super::transport_fit(
             crate::operator::Via::Telegram,

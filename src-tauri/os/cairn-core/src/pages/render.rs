@@ -11,6 +11,7 @@ use super::read::{is_page_read, PageReader};
 use super::store::{list_owner_pages, load_page, PageAddress, PageOwner, PageRow};
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
+use crate::resources::paging::ReadLimits;
 use crate::storage::LocalDb;
 
 const INDEX_DEFAULT_LIMIT: usize = 50;
@@ -59,14 +60,21 @@ fn wants_json(params: &[QueryParam], what: &str) -> Result<bool, String> {
     }
 }
 
-fn limit(params: &[QueryParam], default: usize, max: usize) -> Result<usize, String> {
-    match value(params, "limit") {
-        None => Ok(default),
+/// The listing's row limit under `limits`; `None` is every row.
+fn limit(
+    params: &[QueryParam],
+    limits: ReadLimits,
+    default: usize,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    let requested = match value(params, "limit") {
+        None => None,
         Some(raw) => match raw.parse::<usize>() {
-            Ok(n) if n >= 1 => Ok(n.min(max)),
-            _ => Err(format!("limit must be a positive integer, not {raw}")),
+            Ok(n) if n >= 1 => Some(n),
+            _ => return Err(format!("limit must be a positive integer, not {raw}")),
         },
-    }
+    };
+    Ok(limits.limit(requested, default, Some(max)))
 }
 
 fn str_field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
@@ -410,8 +418,9 @@ pub(crate) async fn read_page_log(
     db: &LocalDb,
     address: &PageAddress,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    let limit = match limit(params, LOG_DEFAULT_LIMIT, LOG_MAX_LIMIT) {
+    let limit = match limit(params, limits, LOG_DEFAULT_LIMIT, LOG_MAX_LIMIT) {
         Ok(limit) => limit,
         Err(error) => return error,
     };
@@ -478,12 +487,13 @@ pub(crate) async fn read_project_pages(
     db: &LocalDb,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     let json = match wants_json(params, "pages") {
         Ok(json) => json,
         Err(error) => return error,
     };
-    let limit = match limit(params, INDEX_DEFAULT_LIMIT, INDEX_MAX_LIMIT) {
+    let limit = match limit(params, limits, INDEX_DEFAULT_LIMIT, INDEX_MAX_LIMIT) {
         Ok(limit) => limit,
         Err(error) => return error,
     };
@@ -494,7 +504,7 @@ pub(crate) async fn read_project_pages(
     let filter = PageIndexFilter {
         thread: value(params, "thread").map(str::to_string),
         search: value(params, "search").map(str::to_string),
-        limit: Some(limit),
+        limit,
     };
     let pages = match list_project_pages(db, &project_id, &filter).await {
         Ok(pages) => pages,

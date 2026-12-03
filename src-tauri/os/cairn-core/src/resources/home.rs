@@ -1,4 +1,5 @@
 use super::common::{lookup_project_by_key, read_resource};
+use super::paging::{sql_limit, ReadLimits};
 use crate::storage::events::columns::PROSE_SHAPE;
 use crate::storage::events::history::{EventFilter, HistoryReader, HotRow};
 use crate::storage::{LocalDb, RowExt};
@@ -27,8 +28,13 @@ pub struct HomePayload {
     pub next_cursor: Option<String>,
 }
 
-pub(crate) async fn read_project_home(db: &LocalDb, key: &str, params: &[QueryParam]) -> String {
-    let query = match parse_params(params) {
+pub(crate) async fn read_project_home(
+    db: &LocalDb,
+    key: &str,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> String {
+    let query = match parse_params(params, limits) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -60,23 +66,30 @@ pub(crate) async fn read_project_home(db: &LocalDb, key: &str, params: &[QueryPa
 }
 /// One parsed `?limit=&before=&format=` request for a page of the timeline.
 struct HomeQuery {
-    limit: usize,
+    /// `None` reads the whole timeline below `before`.
+    limit: Option<usize>,
     /// The `EPOCH:ID` cursor to resume below, or `None` for the newest page.
     before: Option<(i64, String)>,
     json: bool,
 }
 
-fn parse_params(params: &[QueryParam]) -> Result<HomeQuery, String> {
-    let (mut limit, mut before, mut json) = (DEFAULT_LIMIT, None, false);
+fn parse_params(params: &[QueryParam], limits: ReadLimits) -> Result<HomeQuery, String> {
+    let (mut limit, mut before, mut json) = (None, None, false);
     for p in params {
         match p.key.as_str() {
             "limit" => {
-                limit = p
+                let requested: usize = p
                     .value
                     .parse()
                     .map_err(|_| "Home limit must be an integer.")?;
-                if !(1..=MAX_LIMIT).contains(&limit) {
-                    return Err(format!("Home limit must be between 1 and {MAX_LIMIT}."));
+                match limits {
+                    ReadLimits::Paged if !(1..=MAX_LIMIT).contains(&requested) => {
+                        return Err(format!("Home limit must be between 1 and {MAX_LIMIT}."));
+                    }
+                    ReadLimits::Whole if requested == 0 => {
+                        return Err("Home limit must be a positive integer.".into());
+                    }
+                    _ => limit = Some(requested),
                 }
             }
             "before" => {
@@ -96,7 +109,7 @@ fn parse_params(params: &[QueryParam]) -> Result<HomeQuery, String> {
         }
     }
     Ok(HomeQuery {
-        limit,
+        limit: limits.limit(limit, DEFAULT_LIMIT, None),
         before,
         json,
     })
@@ -128,17 +141,17 @@ pub async fn query_project_home(
     let candidates = db
         .read(move |conn| {
             Box::pin(async move {
-                home_candidates(conn, &project_id, &requested_key, limit, before).await
+                home_candidates(conn, &project_id, &requested_key, Some(limit), before).await
             })
         })
         .await?;
-    hydrate_home_candidates(db, key, limit, candidates).await
+    hydrate_home_candidates(db, key, Some(limit), candidates).await
 }
 
 async fn hydrate_home_candidates(
     db: &LocalDb,
     key: &str,
-    limit: usize,
+    limit: Option<usize>,
     candidates: Vec<HomeCandidate>,
 ) -> cairn_db::storage::DbResult<HomePayload> {
     let mut selected = Vec::with_capacity(candidates.len());
@@ -173,7 +186,8 @@ async fn hydrate_home_candidates(
         entry.body = body;
         entries.push(entry);
     }
-    let next_cursor = (entries.len() == limit)
+    let next_cursor = limit
+        .is_some_and(|limit| entries.len() == limit)
         .then(|| entries.last().map(|e| format!("{}:{}", e.at, e.id)))
         .flatten();
     Ok(HomePayload {
@@ -192,7 +206,7 @@ async fn home_candidates(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
     key: &str,
-    limit: usize,
+    limit: Option<usize>,
     before: Option<(i64, String)>,
 ) -> cairn_db::storage::DbResult<Vec<HomeCandidate>> {
     let (at, id) = before
@@ -201,7 +215,7 @@ async fn home_candidates(
     let mut rows = conn
         .query(
             &home_sql(),
-            cairn_db::turso::params![project_id, key, at, id, limit as i64],
+            cairn_db::turso::params![project_id, key, at, id, sql_limit(limit)],
         )
         .await?;
     let mut candidates = Vec::new();
@@ -569,7 +583,7 @@ mod tests {
             // matching the original two statements within one read.
             let statements = db.read_statement_count();
             let checkouts = db.read_checkout_count();
-            let rendered = read_project_home(&db, "proj", &[]).await;
+            let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged).await;
             assert!(rendered.contains("entry 511"));
             assert_eq!(db.read_statement_count() - statements, 2);
             assert_eq!(db.read_checkout_count() - checkouts, 1);
@@ -831,7 +845,7 @@ mod tests {
                 },
             );
         }
-        let rendered = read_project_home(&db, "proj", &[]).await;
+        let rendered = read_project_home(&db, "proj", &[], ReadLimits::Paged).await;
         assert!(rendered.contains(&withheld_notice("home-incident")));
         assert!(!rendered.contains("the restored body"));
         assert!(!rendered.contains("second run"));

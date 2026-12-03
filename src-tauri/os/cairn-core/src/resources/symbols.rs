@@ -41,6 +41,7 @@ pub(crate) async fn read_node_symbols(
     node_id: &str,
     symbol: Option<&str>,
     params: &[QueryParam],
+    reader: &crate::mcp::types::McpCallbackRequest,
 ) -> String {
     let db = orch.db.for_project(project).await;
     let job = match load_node_job(&db, project, number, exec_seq, node_id).await {
@@ -72,10 +73,13 @@ pub(crate) async fn read_node_symbols(
             Ok(resolution) => resolution,
             Err(error) => return format!("instance unavailable — {error}"),
         };
-    let service = match crate::mcp::handlers::read::object_read::ObjectReadService::new(
+    // The node's synthetic request above resolves the coordinate; the object
+    // limits follow the audience the read itself is for.
+    let service = match crate::mcp::handlers::read::object_read::ObjectReadService::for_request(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
         String::new(),
+        reader,
     ) {
         Ok(service) => service,
         Err(error) => return error,

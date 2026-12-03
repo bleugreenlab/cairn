@@ -632,14 +632,9 @@ impl Models for Orchestrator {
             };
             let since =
                 chrono::Utc::now().timestamp_millis() - i64::from(query.hours) * 60 * 60 * 1000;
-            let rows = store::list_model_requests(
-                &db,
-                since,
-                client_id.as_deref(),
-                i64::try_from(query.limit).unwrap_or(i64::MAX),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+            let rows = store::list_model_requests(&db, since, client_id.as_deref(), query.limit)
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(rows
                 .into_iter()
                 .map(|row| cairn_models::interface::RequestRecord {

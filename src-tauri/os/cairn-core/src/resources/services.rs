@@ -437,7 +437,7 @@ async fn live_sections(
             &target.service,
             None,
             None,
-            LAST_SAID,
+            Some(LAST_SAID),
         )
         .await
         .unwrap_or_default(),
@@ -638,25 +638,28 @@ pub(crate) async fn read_log(
     thread: Option<&str>,
     service: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> String {
-    log_page(orch, project, thread, service, params)
+    log_page(orch, project, thread, service, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of a service's log, oldest first, which the read view continues
-/// in rows. Without `since` or `offset` it is the newest `limit` rows, and the
-/// page says where they sit among every row the service still keeps.
+/// in rows. Without `since` or `offset` it is the newest `limit` rows (every
+/// row when the read takes no `limit`), and the page says where they sit among
+/// every row the service still keeps.
 pub(crate) async fn log_page(
     orch: &Orchestrator,
     project: &str,
     thread: Option<&str>,
     service: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> Result<super::paging::RecordPage, String> {
     let mut since = None;
     let mut offset = None;
-    let mut limit = DEFAULT_LOG_LIMIT;
+    let mut limit = None;
     let mut kind = None;
     for param in params {
         match param.key.as_str() {
@@ -679,7 +682,7 @@ pub(crate) async fn log_page(
                 }
             },
             "limit" => match param.value.parse::<usize>() {
-                Ok(value) if value > 0 => limit = value.min(MAX_LOG_LIMIT),
+                Ok(value) if value > 0 => limit = Some(value),
                 _ => {
                     return Err(format!(
                         "`limit` must be a positive integer, not `{}`",
@@ -703,6 +706,7 @@ pub(crate) async fn log_page(
             }
         }
     }
+    let limit = limits.limit(limit, DEFAULT_LOG_LIMIT, Some(MAX_LOG_LIMIT));
     // `since` reads forward from its point, as the newer-rows pointer does.
     let newest_window = since.is_none() && offset.is_none();
     if since.is_some() && offset.is_none() {

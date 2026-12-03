@@ -359,7 +359,7 @@ async fn routed(orch: &Orchestrator, n: i64, at: i64, outcome: &str, picks: &[(&
 }
 
 async fn rows(orch: &Orchestrator) -> Vec<RouteFeedbackRow> {
-    let mut rows = feedback::list(&orch.db.local, &Default::default(), 0, 500)
+    let mut rows = feedback::list(&orch.db.local, &Default::default(), 0, Some(500))
         .await
         .unwrap();
     rows.sort_by(|a, b| (a.event_id, &a.recipient_thread).cmp(&(b.event_id, &b.recipient_thread)));
@@ -1008,7 +1008,15 @@ async fn the_read_filters_and_refuses_unknown_values() {
     };
     let read = |params: Vec<cairn_common::query::QueryParam>| {
         let orch = orch.clone();
-        async move { crate::resources::events::render_feedback(&orch, "cairn", &params).await }
+        async move {
+            crate::resources::events::render_feedback(
+                &orch,
+                "cairn",
+                &params,
+                crate::resources::paging::ReadLimits::Paged,
+            )
+            .await
+        }
     };
     let all = read(vec![]).await;
     assert!(

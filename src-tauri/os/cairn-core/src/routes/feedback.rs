@@ -1286,7 +1286,7 @@ pub(crate) async fn apply_label(
             ..Default::default()
         },
         0,
-        i64::MAX,
+        None,
     )
     .await
     .map_err(|e| e.to_string())?;

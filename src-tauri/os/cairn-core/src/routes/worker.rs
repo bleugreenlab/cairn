@@ -2013,6 +2013,7 @@ mod post_relevance_tests;
 mod tests {
     use super::fixture::*;
     use super::*;
+    use crate::resources::paging::ReadLimits;
     use crate::routes::{Mint, Presence, RouteFact};
     use std::collections::BTreeMap;
 
@@ -2070,7 +2071,8 @@ mod tests {
         assert_eq!(stored.route_state, route_state::UNMATCHED);
         assert_eq!(stored.record_id.as_deref(), Some("77"));
 
-        let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+        let list =
+            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
         assert!(
             list.contains(&format!("[#{id}](cairn://p/cairn/events/{id})")),
             "{list}"
@@ -2104,7 +2106,8 @@ mod tests {
             .find(|firing| firing.route_id == "to-issue")
             .expect("the route's firing joins the row");
         assert_eq!(firing.status, "fired");
-        let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+        let list =
+            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
         assert!(
             list.contains(&format!(
                 "[to-issue #{}](cairn://routes/to-issue/history/{})",
@@ -2173,7 +2176,8 @@ mod tests {
             Some(1),
             "the wake reached the thread's session"
         );
-        let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+        let list =
+            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
         assert!(list.contains("woke 1 thread: "), "{list}");
         assert!(list.contains("routes: unmatched"), "{list}");
         assert!(list.contains("by cairn://p/cairn/42/1/builder"), "{list}");
@@ -2635,12 +2639,13 @@ mod tests {
         .unwrap()
         .unwrap();
         drain_fact_log(&orch).await;
-        let workspace = crate::resources::events::list(&orch, None, &[]).await;
+        let workspace = crate::resources::events::list(&orch, None, &[], ReadLimits::Paged).await;
         assert!(
             workspace.contains(&format!("[#{id}](cairn://routes/events/{id})")),
             "{workspace}"
         );
-        let project = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+        let project =
+            crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
         assert!(project.contains("No events match."), "{project}");
         assert!(
             crate::resources::events::member(&orch, Some("cairn"), id, &[])
@@ -2941,7 +2946,8 @@ mod tests {
             let (first, last) = (ids[0], ids[19]);
             let quiet_from = T0 + 19 * SECOND;
 
-            let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+            let list =
+                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
             assert!(
                 list.contains("woke 0 threads, 1 pending: ")
                     && list.contains("(coalesced, pending: 20 rows so far)"),
@@ -2994,7 +3000,8 @@ mod tests {
                 "bounded, with the rest counted and pointed at"
             );
 
-            let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+            let list =
+                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
             assert_eq!(
                 list.matches("(coalesced, 20 rows)").count(),
                 20,
@@ -3017,6 +3024,7 @@ mod tests {
                     ("from", (first + 1).to_string()),
                     ("to", (last - 1).to_string()),
                 ]),
+                ReadLimits::Paged,
             )
             .await;
             let listed: Vec<i64> = ids
@@ -3047,7 +3055,8 @@ mod tests {
                 )],
                 "one event still reads as one event"
             );
-            let list = crate::resources::events::list(&orch, Some("cairn"), &[]).await;
+            let list =
+                crate::resources::events::list(&orch, Some("cairn"), &[], ReadLimits::Paged).await;
             assert!(list.contains("woke 1 thread: "), "{list}");
             assert!(!list.contains("coalesced, 1 row"), "{list}");
         }

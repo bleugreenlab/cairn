@@ -16,14 +16,15 @@ use cairn_uri::{
 };
 use serde_json::Value;
 
-use super::paging::RecordPage;
+use super::paging::{ReadLimits, RecordPage};
 use crate::orchestrator::Orchestrator;
 use crate::routes::FactRegistry;
 use crate::storage::{FactFilter, FactRow, FactScope, FactWake, RouteFiringRecord};
 
-const DEFAULT_LIMIT: i64 = 50;
-const MAX_LIMIT: i64 = 200;
-/// How many rows a `match=` listing examines, newest first, before it stops.
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 200;
+/// How many rows a model's `match=` listing examines, newest first, before it
+/// stops. A read from code examines every row.
 const MATCH_SCAN_ROWS: i64 = 10_000;
 const MATCH_SCAN_PAGE: i64 = 500;
 
@@ -33,10 +34,13 @@ struct ListQuery {
     since_ms: Option<i64>,
     from_id: Option<i64>,
     to_id: Option<i64>,
-    limit: i64,
+    /// `None`: every matching row past `offset`.
+    limit: Option<usize>,
     offset: i64,
     /// `match=`, as the trigger clause a thread would declare.
     matcher: Option<crate::routes::TriggerClause>,
+    /// How many rows a `match=` listing examines; `None` examines them all.
+    scan_rows: Option<i64>,
 }
 
 /// `match=field:value[,field:value...]` over `source`, as a trigger clause.
@@ -109,16 +113,21 @@ fn row_id_param(key: &str, value: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("Query parameter '{key}' must be a non-negative row id"))
 }
 
-fn parse_list_query(params: &[QueryParam]) -> Result<ListQuery, String> {
+fn parse_list_query(params: &[QueryParam], limits: ReadLimits) -> Result<ListQuery, String> {
     let mut query = ListQuery {
         source: None,
         since_ms: None,
         from_id: None,
         to_id: None,
-        limit: DEFAULT_LIMIT,
+        limit: None,
         offset: 0,
         matcher: None,
+        scan_rows: match limits {
+            ReadLimits::Paged => Some(MATCH_SCAN_ROWS),
+            ReadLimits::Whole => None,
+        },
     };
+    let mut requested_limit = None;
     let mut match_value: Option<&str> = None;
     let mut seen: Vec<&str> = Vec::new();
     for param in params {
@@ -147,15 +156,15 @@ fn parse_list_query(params: &[QueryParam]) -> Result<ListQuery, String> {
             "from" => query.from_id = Some(row_id_param(key, &param.value)?),
             "to" => query.to_id = Some(row_id_param(key, &param.value)?),
             "limit" => {
-                let limit = param.value.parse::<i64>().map_err(|_| {
+                let limit = param.value.parse::<usize>().map_err(|_| {
                     "Query parameter 'limit' must be a positive integer".to_string()
                 })?;
-                if !(1..=MAX_LIMIT).contains(&limit) {
+                if limit == 0 || (limits == ReadLimits::Paged && limit > MAX_LIMIT) {
                     return Err(format!(
                         "Query parameter 'limit' must be between 1 and {MAX_LIMIT}"
                     ));
                 }
-                query.limit = limit;
+                requested_limit = Some(limit);
             }
             "offset" => {
                 query.offset = param
@@ -174,6 +183,7 @@ fn parse_list_query(params: &[QueryParam]) -> Result<ListQuery, String> {
             }
         }
     }
+    query.limit = limits.limit(requested_limit, DEFAULT_LIMIT, None);
     if let Some(value) = match_value {
         let source = query.source.as_deref().ok_or(
             "Query parameter 'match' needs `source=`: it tests that source's fields, the way a standing trigger does",
@@ -411,14 +421,15 @@ pub(crate) async fn list(
     orch: &Orchestrator,
     project: Option<&str>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    match list_page(orch, project, params).await {
+    match list_page(orch, project, params, limits).await {
         Ok(page) => {
             let mut out = page.body;
             if page.more {
                 out.push_str(&format!(
                     "\nMore rows may follow: add `offset={}`.\n",
-                    page.offset + page.limit
+                    page.offset + page.shown
                 ));
             }
             out
@@ -433,8 +444,9 @@ pub(crate) async fn list_page(
     orch: &Orchestrator,
     project: Option<&str>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    let query = parse_list_query(params)?;
+    let query = parse_list_query(params, limits)?;
     let scope = match project {
         Some(project) => FactScope::Project(project_id_for_key(orch, project).await?),
         None => FactScope::Workspace,
@@ -450,16 +462,19 @@ pub(crate) async fn list_page(
     };
     let mut scan_note = None;
     let rows = match &query.matcher {
-        None => crate::storage::list_facts(&orch.db.local, filter(query.limit, query.offset))
-            .await
-            .map_err(|error| error.to_string())?,
+        None => crate::storage::list_facts(
+            &orch.db.local,
+            filter(crate::storage::sql_limit(query.limit), query.offset),
+        )
+        .await
+        .map_err(|error| error.to_string())?,
         // The clause is evaluated in Rust by the trigger matcher, so the scan
         // pages through the source's rows; `offset` and `limit` count matches.
         Some(clause) => {
             let mut matched = Vec::new();
             let mut skipped = 0;
             let mut scanned = 0;
-            'scan: while scanned < MATCH_SCAN_ROWS {
+            'scan: while query.scan_rows.is_none_or(|rows| scanned < rows) {
                 let page =
                     crate::storage::list_facts(&orch.db.local, filter(MATCH_SCAN_PAGE, scanned))
                         .await
@@ -474,7 +489,7 @@ pub(crate) async fn list_page(
                         skipped += 1;
                     } else {
                         matched.push(row);
-                        if matched.len() as i64 == query.limit {
+                        if query.limit == Some(matched.len()) {
                             break 'scan;
                         }
                     }
@@ -483,7 +498,9 @@ pub(crate) async fn list_page(
                     break;
                 }
             }
-            if scanned >= MATCH_SCAN_ROWS && (matched.len() as i64) < query.limit {
+            if query.scan_rows.is_some_and(|rows| scanned >= rows)
+                && query.limit.is_none_or(|limit| matched.len() < limit)
+            {
                 scan_note = Some(format!(
                     "\nOnly the newest {MATCH_SCAN_ROWS} rows were examined; narrow with `since`, `from`, or `to` to look further back.\n"
                 ));
@@ -535,11 +552,11 @@ pub(crate) async fn list_page(
         body: out,
         noun: "events",
         offset: query.offset as usize,
-        limit: query.limit as usize,
+        limit: query.limit,
         shown: rows.len(),
         total: None,
         // A full page is the only signal a further one may exist.
-        more: !rows.is_empty() && rows.len() as i64 == query.limit,
+        more: !rows.is_empty() && query.limit == Some(rows.len()),
         prelude_lines: None,
         unit_ends: Some(unit_ends),
     })
@@ -693,7 +710,7 @@ pub(crate) async fn member(
         event_id: Some(row.id),
         ..Default::default()
     };
-    match crate::storage::route_feedback::list(&orch.db.local, &filter, 0, i64::MAX).await {
+    match crate::storage::route_feedback::list(&orch.db.local, &filter, 0, None).await {
         Ok(rows) if !rows.is_empty() => {
             out.push_str("\n### Feedback\n");
             for feedback in &rows {
@@ -749,8 +766,8 @@ async fn explain_segment(orch: &Orchestrator, row: &FactRow, home: &str) -> Stri
 }
 
 const FEEDBACK_URI: &str = "cairn://p/{project}/events/feedback";
-const FEEDBACK_DEFAULT_LIMIT: i64 = 50;
-const FEEDBACK_MAX_LIMIT: i64 = 500;
+const FEEDBACK_DEFAULT_LIMIT: usize = 50;
+const FEEDBACK_MAX_LIMIT: usize = 500;
 const FEEDBACK_OUTCOMES: [&str; 6] = [
     "admitted",
     "below_threshold",
@@ -764,6 +781,7 @@ const FEEDBACK_OUTCOMES: [&str; 6] = [
 pub(crate) fn feedback_query(
     project: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> Result<FeedbackQuery, String> {
     use crate::storage::route_feedback::{Engagement, RouteFeedbackFilter};
     let mut filter = RouteFeedbackFilter {
@@ -771,7 +789,7 @@ pub(crate) fn feedback_query(
         ..Default::default()
     };
     let mut offset = 0;
-    let mut limit = FEEDBACK_DEFAULT_LIMIT;
+    let mut requested = None;
     let mut limit_note = None;
     for param in params {
         let value = param.value.trim();
@@ -787,22 +805,27 @@ pub(crate) fn feedback_query(
                 let asked = value.parse::<i64>().map_err(|_| {
                     format!("limit must be a number for {FEEDBACK_URI}; got '{value}'")
                 })?;
-                (limit, limit_note) = if asked < 1 {
+                (requested, limit_note) = if asked < 1 {
+                    let shown = match limits {
+                        super::paging::ReadLimits::Paged => {
+                            format!("this page shows the default {FEEDBACK_DEFAULT_LIMIT}")
+                        }
+                        super::paging::ReadLimits::Whole => "this read shows every row".to_string(),
+                    };
                     (
-                        FEEDBACK_DEFAULT_LIMIT,
-                        Some(format!(
-                            "`limit={asked}` holds no rows, so this page shows the default {FEEDBACK_DEFAULT_LIMIT}."
-                        )),
+                        None,
+                        Some(format!("`limit={asked}` holds no rows, so {shown}.")),
                     )
-                } else if asked > FEEDBACK_MAX_LIMIT {
+                } else {
+                    let asked = usize::try_from(asked).unwrap_or(usize::MAX);
+                    let held = limits == super::paging::ReadLimits::Paged
+                        && asked > FEEDBACK_MAX_LIMIT;
                     (
-                        FEEDBACK_MAX_LIMIT,
-                        Some(format!(
+                        Some(asked),
+                        held.then(|| format!(
                             "`limit={asked}` was held to {FEEDBACK_MAX_LIMIT} rows, the most one page holds; the footer names the next page."
                         )),
                     )
-                } else {
-                    (asked, None)
                 };
             }
             "offset" => {
@@ -863,17 +886,17 @@ pub(crate) fn feedback_query(
     Ok(FeedbackQuery {
         filter,
         offset,
-        limit,
+        limit: limits.limit(requested, FEEDBACK_DEFAULT_LIMIT, Some(FEEDBACK_MAX_LIMIT)),
         limit_note,
     })
 }
 
-/// A label-set read: its filter, its page, and why the page's `limit`
-/// differs from the one asked for, when it does.
+/// A label-set read: its filter, its page (`limit` `None` is every row), and
+/// why the page's `limit` differs from the one asked for, when it does.
 pub(crate) struct FeedbackQuery {
     pub(crate) filter: crate::storage::route_feedback::RouteFeedbackFilter,
     pub(crate) offset: i64,
-    pub(crate) limit: i64,
+    pub(crate) limit: Option<usize>,
     pub(crate) limit_note: Option<String>,
 }
 
@@ -953,8 +976,13 @@ pub(crate) fn render_feedback_row(
 
 /// `cairn://p/{project}/events/feedback`: the label set, newest event first,
 /// under a header counting the rows and the `unrecorded` ones among them.
-pub async fn render_feedback(orch: &Orchestrator, project: &str, params: &[QueryParam]) -> String {
-    feedback_page(orch, project, params)
+pub async fn render_feedback(
+    orch: &Orchestrator,
+    project: &str,
+    params: &[QueryParam],
+    limits: super::paging::ReadLimits,
+) -> String {
+    feedback_page(orch, project, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
@@ -964,13 +992,14 @@ pub(crate) async fn feedback_page(
     orch: &Orchestrator,
     project: &str,
     params: &[QueryParam],
+    limits: super::paging::ReadLimits,
 ) -> Result<super::paging::RecordPage, String> {
     let FeedbackQuery {
         filter,
         offset,
         limit,
         limit_note,
-    } = feedback_query(project, params)?;
+    } = feedback_query(project, params, limits)?;
     let db = &orch.db.local;
     let (counts, rows) = match (
         crate::storage::route_feedback::counts(db, &filter).await,
@@ -1002,7 +1031,7 @@ pub(crate) async fn feedback_page(
         body: out,
         noun: "rows",
         offset: usize::try_from(offset).unwrap_or(0),
-        limit: usize::try_from(limit).unwrap_or(0),
+        limit,
         shown: rows.len(),
         total: usize::try_from(total).ok(),
         more: false,
@@ -1028,55 +1057,75 @@ mod tests {
     #[test]
     fn list_query_accepts_exactly_its_declared_keys() {
         assert_eq!(
-            parse_list_query(&params(&[
-                ("source", "file_changed"),
-                ("since", "10"),
-                ("from", "3"),
-                ("to", "9"),
-                ("limit", "5"),
-                ("offset", "2")
-            ]))
+            parse_list_query(
+                &params(&[
+                    ("source", "file_changed"),
+                    ("since", "10"),
+                    ("from", "3"),
+                    ("to", "9"),
+                    ("limit", "5"),
+                    ("offset", "2")
+                ]),
+                ReadLimits::Paged
+            )
             .unwrap(),
             ListQuery {
                 source: Some("file_changed".into()),
                 since_ms: Some(10_000),
                 from_id: Some(3),
                 to_id: Some(9),
-                limit: 5,
+                limit: Some(5),
                 offset: 2,
                 matcher: None,
+                scan_rows: Some(MATCH_SCAN_ROWS),
             }
         );
-        assert!(parse_list_query(&params(&[("from", "9"), ("to", "3")]))
+        // Code names no limit and gets every row, scanning all of them; a
+        // model gets its default page and a bounded scan.
+        let whole = parse_list_query(&[], ReadLimits::Whole).unwrap();
+        assert_eq!((whole.limit, whole.scan_rows), (None, None));
+        let paged = parse_list_query(&[], ReadLimits::Paged).unwrap();
+        assert_eq!(paged.limit, Some(DEFAULT_LIMIT));
+        assert_eq!(
+            parse_list_query(&params(&[("limit", "500")]), ReadLimits::Whole)
+                .unwrap()
+                .limit,
+            Some(500)
+        );
+        let parse = |pairs: &[(&str, &str)]| parse_list_query(&params(pairs), ReadLimits::Paged);
+        assert!(parse(&[("from", "9"), ("to", "3")])
             .unwrap_err()
             .contains("must not exceed"));
-        assert!(parse_list_query(&params(&[("from", "x")])).is_err());
-        assert!(parse_list_query(&params(&[("grep", "x")]))
+        assert!(parse(&[("from", "x")]).is_err());
+        assert!(parse(&[("grep", "x")])
             .unwrap_err()
             .contains("Unsupported query parameter 'grep'"));
-        assert!(parse_list_query(&params(&[("limit", "1"), ("limit", "2")]))
+        assert!(parse(&[("limit", "1"), ("limit", "2")])
             .unwrap_err()
             .contains("once"));
         // An unregistered source lists (its rows are history); only `match=`
         // over it is refused, by name.
         assert_eq!(
-            parse_list_query(&params(&[("source", "tool_called")]))
+            parse(&[("source", "tool_called")])
                 .unwrap()
                 .source
                 .as_deref(),
             Some("tool_called")
         );
-        parse_list_query(&params(&[("source", "tool_called"), ("match", "a:b")])).unwrap_err();
-        assert!(parse_list_query(&params(&[("source", " ")])).is_err());
-        assert!(parse_list_query(&params(&[("limit", "201")])).is_err());
+        parse(&[("source", "tool_called"), ("match", "a:b")]).unwrap_err();
+        assert!(parse(&[("source", " ")]).is_err());
+        assert!(parse(&[("limit", "201")]).is_err());
     }
 
     #[test]
     fn match_is_a_trigger_clause_over_stored_fields_of_the_named_source() {
-        let clause = parse_list_query(&params(&[
-            ("source", "ingress"),
-            ("match", "endpoint:bugs,deliveryId:bug-report:7"),
-        ]))
+        let clause = parse_list_query(
+            &params(&[
+                ("source", "ingress"),
+                ("match", "endpoint:bugs,deliveryId:bug-report:7"),
+            ]),
+            ReadLimits::Paged,
+        )
         .unwrap()
         .matcher
         .unwrap();
@@ -1084,7 +1133,9 @@ mod tests {
             serde_json::to_value(&clause).unwrap(),
             serde_json::json!({"fact": "ingress", "endpoint": "bugs", "deliveryId": "bug-report:7"})
         );
-        let refused = |pairs: &[(&str, &str)]| parse_list_query(&params(pairs)).unwrap_err();
+        let refused = |pairs: &[(&str, &str)]| {
+            parse_list_query(&params(pairs), ReadLimits::Paged).unwrap_err()
+        };
         assert!(refused(&[("match", "endpoint:bugs")]).contains("needs `source=`"));
         assert!(
             refused(&[("source", "ingress"), ("match", "body:x")]).contains("stored fields only")
@@ -1167,6 +1218,7 @@ mod tests {
                 ("source", "ingress"),
                 ("match", "endpoint:bugs,type:bug.reported"),
             ]),
+            ReadLimits::Paged,
         )
         .await;
         let listed_ids: Vec<i64> = listed
@@ -1241,6 +1293,7 @@ mod tests {
             &orch,
             Some("cairn"),
             &params(&[("source", "thread_stream")]),
+            ReadLimits::Paged,
         )
         .await;
         assert!(listed.contains(&format!("[#{id}]")), "{listed}");

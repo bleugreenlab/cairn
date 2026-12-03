@@ -2006,7 +2006,7 @@ fn render_requests(
     rows: &[cairn_models::interface::RequestRecord],
 ) -> String {
     let mut out = format!(
-        "# Model requests\n\nRequests outside clients made through Cairn's served API in the last {}h{}: {} row(s), newest first, capped at {}. Prompts and replies are never recorded. Clients: cairn://models/clients.\n\n",
+        "# Model requests\n\nRequests outside clients made through Cairn's served API in the last {}h{}: {} row(s), newest first{}. Prompts and replies are never recorded. Clients: cairn://models/clients.\n\n",
         query.hours,
         query
             .client
@@ -2014,7 +2014,10 @@ fn render_requests(
             .map(|client| format!(" by {client}"))
             .unwrap_or_default(),
         rows.len(),
-        query.limit
+        query
+            .limit
+            .map(|limit| format!(", capped at {limit}"))
+            .unwrap_or_default()
     );
     if rows.is_empty() {
         return out;
@@ -2088,7 +2091,8 @@ impl UsageHistoryQuery {
     }
 }
 
-/// Rows shown per window in the markdown history; JSON returns them all.
+/// Rows a model-facing read shows per window in the markdown history; JSON,
+/// and a read from code, return them all.
 const USAGE_HISTORY_ROWS_SHOWN: usize = 500;
 
 /// Parse a usage-history read, or `None` when the read is not one (no
@@ -2138,7 +2142,9 @@ pub(crate) fn usage_history_query(
 pub(crate) fn render_usage_history(
     query: &UsageHistoryQuery,
     rows: &[cairn_db::storage::usage_readings::UsageWindowReadingRow],
+    limits: super::paging::ReadLimits,
 ) -> String {
+    let shown_per_window = limits.limit(None, USAGE_HISTORY_ROWS_SHOWN, None);
     if query.json {
         let readings: Vec<Value> = rows
             .iter()
@@ -2193,7 +2199,10 @@ pub(crate) fn render_usage_history(
     }
     for ((name, id, provider), group) in windows {
         let _ = writeln!(out, "## {name} (`{id}`, {provider})\n");
-        let shown = &group[group.len().saturating_sub(USAGE_HISTORY_ROWS_SHOWN)..];
+        let shown = match shown_per_window {
+            Some(shown) => &group[group.len().saturating_sub(shown)..],
+            None => &group[..],
+        };
         if shown.len() < group.len() {
             let _ = writeln!(
                 out,
@@ -2222,7 +2231,11 @@ pub(crate) fn render_usage_history(
     out
 }
 
-pub(crate) fn render_usage(facet: &dyn Models, params: &[QueryParam]) -> String {
+pub(crate) fn render_usage(
+    facet: &dyn Models,
+    params: &[QueryParam],
+    limits: super::paging::ReadLimits,
+) -> String {
     const URI: &str = "cairn://models/usage";
     if let Some(key) = ["window", "format"]
         .into_iter()
@@ -2247,6 +2260,9 @@ pub(crate) fn render_usage(facet: &dyn Models, params: &[QueryParam]) -> String 
                 client: find_query_value(params, "client").map(str::to_string),
                 ..Default::default()
             };
+            query.limit = query
+                .limit
+                .and_then(|default| limits.limit(None, default, None));
             if let Some(hours) = find_query_value(params, "hours") {
                 match hours.parse::<u32>() {
                     Ok(hours) if hours > 0 => query.hours = hours,

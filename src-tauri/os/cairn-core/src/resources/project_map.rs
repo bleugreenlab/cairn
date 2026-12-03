@@ -10,8 +10,11 @@ use crate::projects::codemap::{self, CodeMap, CodeMapFile};
 use crate::storage::{LocalDb, RowExt};
 
 use super::common::{lookup_project_by_key, read_resource};
+use super::paging::ReadLimits;
 
 const WAKE_SECONDS: i64 = 60 * 60;
+/// The overview's length for a model-facing read; a read from code gets the
+/// whole tree.
 const DEFAULT_LINES: usize = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,7 @@ pub(crate) async fn read_project_map(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     let path = match map_path(params) {
         Ok(path) => path,
@@ -81,6 +85,7 @@ pub(crate) async fn read_project_map(
                 &activity,
                 &machines(orch),
                 now,
+                limits,
             );
         }
     };
@@ -91,7 +96,15 @@ pub(crate) async fn read_project_map(
         (None, false, false) => MapState::Computing(view.head.as_deref()),
         (None, true, false) => MapState::Computing(view.head.as_deref()),
     };
-    render_map(project_key, &path, state, &activity, &machines(orch), now)
+    render_map(
+        project_key,
+        &path,
+        state,
+        &activity,
+        &machines(orch),
+        now,
+        limits,
+    )
 }
 
 fn map_path(params: &[QueryParam]) -> Result<String, String> {
@@ -228,6 +241,7 @@ fn render_map(
     activity: &[Activity],
     machines: &[Machine],
     now: i64,
+    limits: ReadLimits,
 ) -> String {
     let map = match state {
         MapState::Fresh(map) | MapState::Stale(map) => Some(map),
@@ -275,7 +289,8 @@ fn render_map(
     if let Some(map) = map {
         out.push('\n');
         if path.is_empty() {
-            render_overview(&mut out, map, activity, now);
+            let line_cap = limits.limit(None, DEFAULT_LINES, None);
+            render_overview(&mut out, map, activity, now, line_cap);
         } else {
             render_drilldown(&mut out, map, path, activity, now);
         }
@@ -317,7 +332,13 @@ impl DirectoryNode {
     }
 }
 
-fn render_overview(out: &mut String, map: &CodeMap, activity: &[Activity], now: i64) {
+fn render_overview(
+    out: &mut String,
+    map: &CodeMap,
+    activity: &[Activity],
+    now: i64,
+    line_cap: Option<usize>,
+) {
     let mut tree = DirectoryNode::default();
     for (index, file) in map.files.iter().enumerate() {
         tree.insert(&file.path, index);
@@ -326,7 +347,7 @@ fn render_overview(out: &mut String, map: &CodeMap, activity: &[Activity], now: 
         .iter()
         .map(|item| item.path.as_str())
         .collect::<HashSet<_>>();
-    render_children(out, map, &tree, activity, &occupied, now, 0);
+    render_children(out, map, &tree, activity, &occupied, now, 0, line_cap);
     if map.files.is_empty() {
         out.push_str("(empty code map)\n");
     }
@@ -340,10 +361,11 @@ fn render_children(
     occupied: &HashSet<&str>,
     now: i64,
     depth: usize,
+    line_cap: Option<usize>,
 ) {
     let children = coupling_order(map, parent.children.values().collect());
     for child in children {
-        if out.lines().count() >= DEFAULT_LINES {
+        if line_cap.is_some_and(|cap| out.lines().count() >= cap) {
             return;
         }
         let files = descendant_files(map, child);
@@ -372,7 +394,16 @@ fn render_children(
             }
             render_activity_file(out, file, activity, now, depth + 1);
         }
-        render_children(out, map, child, activity, occupied, now, depth + 1);
+        render_children(
+            out,
+            map,
+            child,
+            activity,
+            occupied,
+            now,
+            depth + 1,
+            line_cap,
+        );
     }
 }
 
@@ -805,6 +836,7 @@ mod tests {
             &activity(),
             &[],
             1_000,
+            ReadLimits::Paged,
         );
         assert!(rendered.contains("store.rs"));
         assert!(rendered.contains("imports → src/lib.ts"));
@@ -826,6 +858,7 @@ mod tests {
                 agents: Vec::new(),
             }],
             1_000,
+            ReadLimits::Paged,
         );
         assert!(rendered.contains("bbs"));
     }
@@ -864,7 +897,15 @@ mod tests {
             at: 9,
             running: true,
         }];
-        let rendered = render_map("demo", "", MapState::Fresh(&map), &activity, &[], 10);
+        let rendered = render_map(
+            "demo",
+            "",
+            MapState::Fresh(&map),
+            &activity,
+            &[],
+            10,
+            ReadLimits::Paged,
+        );
         assert!(rendered.contains("  feature/"));
         assert!(rendered.contains("    deep/"));
         assert!(rendered.contains("● active.rs builder →"));
@@ -888,7 +929,15 @@ mod tests {
                 ("gamma/g.rs".into(), "beta/b.rs".into()),
             ],
         };
-        let rendered = render_map("demo", "", MapState::Fresh(&map), &[], &[], 10);
+        let rendered = render_map(
+            "demo",
+            "",
+            MapState::Fresh(&map),
+            &[],
+            &[],
+            10,
+            ReadLimits::Paged,
+        );
         let beta = rendered.find("beta/").unwrap();
         let gamma = rendered.find("gamma/").unwrap();
         let alpha = rendered.find("alpha/").unwrap();
@@ -904,6 +953,7 @@ mod tests {
             &activity(),
             &[],
             1_000,
+            ReadLimits::Paged,
         );
         assert!(rendered.contains("· lib.ts 30s"));
         assert!(!rendered.contains("● explorer/8"));

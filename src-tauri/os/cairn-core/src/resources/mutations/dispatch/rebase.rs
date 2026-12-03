@@ -1943,7 +1943,16 @@ mod tests {
             .unwrap();
 
         merge_mode(&s).await;
-        let page = crate::resources::read_node_rebase(&s.orch, "proj", 1, 1, "builder", &[]).await;
+        let page = crate::resources::read_node_rebase(
+            &s.orch,
+            "proj",
+            1,
+            1,
+            "builder",
+            &[],
+            crate::resources::paging::ReadLimits::Paged,
+        )
+        .await;
         let refusal = crate::orchestrator::catch_up::landing_review_gate(
             &s.orch,
             &s.mode().await.unwrap(),

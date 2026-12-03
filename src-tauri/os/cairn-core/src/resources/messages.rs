@@ -4,7 +4,7 @@ use super::common::{
     find_query_value, lookup_project_by_key, parse_optional_i64_param, read_resource,
 };
 
-use super::paging::{record_end, RecordPage};
+use super::paging::{record_end, ReadLimits, RecordPage};
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
 use cairn_common::query::QueryParam;
@@ -30,11 +30,18 @@ struct MessageQuery {
 }
 
 impl MessageQuery {
-    /// The page size to read: the requested `limit` or the default, at most
-    /// `max` when one applies.
-    fn limit(&self, max: Option<i64>) -> i64 {
-        let limit = self.limit.unwrap_or(DEFAULT_MESSAGE_LIMIT).max(1);
-        max.map_or(limit, |max| limit.min(max))
+    /// The page size to read. A model's read takes the requested `limit` or
+    /// the default, at most [`MAX_MESSAGE_LIMIT`]; a read from code takes the
+    /// requested `limit` exactly, and every message without one (`None`).
+    fn limit(&self, limits: ReadLimits) -> Option<i64> {
+        match limits {
+            ReadLimits::Paged => Some(
+                self.limit
+                    .unwrap_or(DEFAULT_MESSAGE_LIMIT)
+                    .clamp(1, MAX_MESSAGE_LIMIT),
+            ),
+            ReadLimits::Whole => self.limit.map(|limit| limit.max(1)),
+        }
     }
 }
 
@@ -78,14 +85,14 @@ fn message_page(
     body: String,
     unit_ends: Vec<usize>,
     offset: usize,
-    limit: i64,
+    limit: Option<i64>,
     total: usize,
 ) -> RecordPage {
     RecordPage {
         body,
         noun: "messages",
         offset,
-        limit: usize::try_from(limit).unwrap_or(0),
+        limit: limit.map(|limit| usize::try_from(limit).unwrap_or(0)),
         shown: unit_ends.len(),
         total: Some(total),
         more: false,
@@ -132,20 +139,22 @@ pub(super) async fn read_project_messages(
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    project_messages_page(orch, db, project_key, params, None)
+    project_messages_page(orch, db, project_key, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
 
-/// One page of a project's board, oldest first. `max_limit` bounds the page a
-/// model's read asks for; the footer names the next page.
+/// One page of a project's board, oldest first. A model's read is bounded to
+/// one page and its footer names the next; a read from code takes every
+/// message unless it asks for fewer.
 pub(super) async fn project_messages_page(
     orch: &Orchestrator,
     db: &LocalDb,
     project_key: &str,
     params: &[QueryParam],
-    max_limit: Option<i64>,
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     // Validate project exists. The lookup's read releases before the channel
     // query, which runs on a blocking worker of its own.
@@ -160,7 +169,7 @@ pub(super) async fn project_messages_page(
     .await?;
 
     let query = parse_message_query(params, true)?;
-    let limit = query.limit(max_limit);
+    let limit = query.limit(limits);
     let offset = query.offset.unwrap_or(0);
     let (messages, total) = crate::messages::db::query_channel(
         db,
@@ -170,7 +179,7 @@ pub(super) async fn project_messages_page(
         query.after.as_deref(),
         query.since,
         offset,
-        Some(limit),
+        limit,
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}\n\n", project_ctx.project_key);
@@ -385,6 +394,7 @@ pub(super) async fn read_node_messages(
     node_name: &str,
     task_name: Option<&str>,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     node_messages_page(
         orch,
@@ -395,15 +405,16 @@ pub(super) async fn read_node_messages(
         node_name,
         task_name,
         params,
-        None,
+        limits,
     )
     .await
     .map_or_else(|error| error, |page| page.body)
 }
 
 /// One page of a node or task's direct stream. Without `since` or `offset`
-/// it is the newest `limit` messages, and the page says where that window
-/// sits in the whole stream so the earlier messages stay in reach.
+/// it is the newest `limit` messages (the whole stream when the read takes no
+/// `limit`), and the page says where that window sits in the whole stream so
+/// the earlier messages stay in reach.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn node_messages_page(
     orch: &Orchestrator,
@@ -414,10 +425,10 @@ pub(super) async fn node_messages_page(
     node_name: &str,
     task_name: Option<&str>,
     params: &[QueryParam],
-    max_limit: Option<i64>,
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     let query = parse_message_query(params, false)?;
-    let limit = query.limit(max_limit);
+    let limit = query.limit(limits);
 
     let job_id = super::node::resolve_node_or_task_job_id_for_read(
         db,
@@ -429,14 +440,9 @@ pub(super) async fn node_messages_page(
     )
     .await?;
 
-    let page = crate::messages::db::query_directs_for_job(
-        db,
-        &job_id,
-        query.since,
-        query.offset,
-        Some(limit),
-    )
-    .map_err(|e| format!("Failed to query messages: {}", e))?;
+    let page =
+        crate::messages::db::query_directs_for_job(db, &job_id, query.since, query.offset, limit)
+            .map_err(|e| format!("Failed to query messages: {}", e))?;
     let home = cairn_uri::build_node_uri(project_key, number, exec_seq, node_name);
     let label = match task_name {
         Some(task) => format!("{home}/task/{task}"),
@@ -463,8 +469,9 @@ pub(super) async fn read_issue_messages(
     project_key: &str,
     number: i32,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    issue_messages_page(orch, db, project_key, number, params, None)
+    issue_messages_page(orch, db, project_key, number, params, limits)
         .await
         .map_or_else(|error| error, |page| page.body)
 }
@@ -476,13 +483,13 @@ pub(super) async fn issue_messages_page(
     project_key: &str,
     number: i32,
     params: &[QueryParam],
-    max_limit: Option<i64>,
+    limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     // Use KEY/NUMBER as channel_id (matches how messages are stored)
     let issue_key = format!("{}/{}", project_key, number);
 
     let query = parse_message_query(params, true)?;
-    let limit = query.limit(max_limit);
+    let limit = query.limit(limits);
     let offset = query.offset.unwrap_or(0);
     let (messages, total) = crate::messages::db::query_channel(
         db,
@@ -492,7 +499,7 @@ pub(super) async fn issue_messages_page(
         query.after.as_deref(),
         query.since,
         offset,
-        Some(limit),
+        limit,
     )
     .map_err(|e| format!("Failed to query messages: {}", e))?;
     let mut out = format!("# Messages — {}/{}\n\n", project_key, number);
@@ -504,7 +511,7 @@ pub(super) async fn issue_messages_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{node_messages_page, read_node_messages, MAX_MESSAGE_LIMIT};
+    use super::{node_messages_page, read_node_messages, ReadLimits, MAX_MESSAGE_LIMIT};
 
     /// A thread's `/messages` is its session's direct stream across every run
     /// the session has had, newest window first, each line with its urgency,
@@ -549,25 +556,19 @@ mod tests {
 
         let orch = crate::resources::references::test_orchestrator(db);
         let db = &orch.db.local;
-        let page = node_messages_page(
-            &orch,
-            db,
-            "p",
-            0,
-            0,
-            "ux",
-            None,
-            &[],
-            Some(MAX_MESSAGE_LIMIT),
-        )
-        .await
-        .unwrap();
+        let page = node_messages_page(&orch, db, "p", 0, 0, "ux", None, &[], ReadLimits::Paged)
+            .await
+            .unwrap();
         assert_eq!(
             (page.offset, page.shown, page.total),
             (11, 50, Some(61)),
             "the newest page says where it sits in the whole stream"
         );
         let read = page.body;
+        let whole =
+            read_node_messages(&orch, db, "p", 0, 0, "ux", None, &[], ReadLimits::Whole).await;
+        assert!(whole.contains("history 00"), "{whole}");
+        assert!(whole.contains("history 59"), "{whole}");
         assert!(
             read.contains("50 message(s), the newest of 61; `offset=0` reads from the oldest"),
             "{read}"
@@ -600,6 +601,7 @@ mod tests {
                 key: "since".into(),
                 value: "100".into(),
             }],
+            ReadLimits::Paged,
         )
         .await;
         assert!(
@@ -609,6 +611,37 @@ mod tests {
 
         // A model's page is held to the maximum, counted, so its footer can
         // name the rest.
+        let window = |offset: &str, limit: &str| {
+            vec![
+                cairn_common::query::QueryParam {
+                    key: "offset".into(),
+                    value: offset.into(),
+                },
+                cairn_common::query::QueryParam {
+                    key: "limit".into(),
+                    value: limit.into(),
+                },
+            ]
+        };
+        let held = node_messages_page(
+            &orch,
+            db,
+            "p",
+            0,
+            0,
+            "ux",
+            None,
+            &window("0", "500"),
+            ReadLimits::Paged,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (held.offset, held.limit, held.total),
+            (0, Some(MAX_MESSAGE_LIMIT as usize), Some(61))
+        );
+
+        // A read from code takes exactly the window it asks for.
         let oldest = node_messages_page(
             &orch,
             db,
@@ -617,23 +650,14 @@ mod tests {
             0,
             "ux",
             None,
-            &[
-                cairn_common::query::QueryParam {
-                    key: "offset".into(),
-                    value: "0".into(),
-                },
-                cairn_common::query::QueryParam {
-                    key: "limit".into(),
-                    value: "500".into(),
-                },
-            ],
-            Some(3),
+            &window("0", "3"),
+            ReadLimits::Whole,
         )
         .await
         .unwrap();
         assert_eq!(
             (oldest.offset, oldest.limit, oldest.total),
-            (0, 3, Some(61))
+            (0, Some(3), Some(61))
         );
         assert_eq!(oldest.unit_ends.as_deref().map(<[usize]>::len), Some(3));
         assert!(oldest.body.contains("history 02"), "{}", oldest.body);

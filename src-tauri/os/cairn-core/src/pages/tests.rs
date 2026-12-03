@@ -768,11 +768,11 @@ fn row_targets_expand_against_the_owner_and_carry_the_row_cap_and_json() {
     assert_eq!(
         targets,
         vec![
-            "cairn://p/prj/roadmap/db/attempts?where=problem%3Dtwo-sum&order=-created_at&limit=200&format=json",
+            "cairn://p/prj/roadmap/db/attempts?where=problem%3Dtwo-sum&order=-created_at&format=json",
             "cairn://p/prj/roadmap/db/attempts/7?format=json",
-            "cairn://db/issues?limit=200&format=json",
+            "cairn://db/issues?limit=5000&format=json",
             "cairn://p/prj/devops/db/notes?limit=12&format=json",
-            "cairn://p/prj/roadmap/db?limit=200&format=json&sql=SELECT * FROM attempts WHERE code LIKE '%x%'",
+            "cairn://p/prj/roadmap/db?format=json&sql=SELECT * FROM attempts WHERE code LIKE '%x%'",
         ]
     );
     let draft = PageAddress::parse("cairn://p/prj/7/1/builder/pages/draft").unwrap();
@@ -854,7 +854,7 @@ async fn page_read_answers_rows_as_the_owner_with_scopes_and_logs_each_call() {
         serde_json::from_str(response["result"].as_str().unwrap()).unwrap();
     assert_eq!(
         envelope.segments[0].uri,
-        "cairn://p/prj/roadmap/db/attempts?limit=200&format=json"
+        "cairn://p/prj/roadmap/db/attempts?format=json"
     );
     let bodies = envelope.bodies.unwrap();
     assert!(bodies[0].trim_start().starts_with('{'), "{}", bodies[0]);
@@ -1036,16 +1036,17 @@ async fn a_page_read_carries_a_body_past_the_agent_budget_whole() {
 }
 
 #[tokio::test]
-async fn a_page_read_refuses_a_target_past_its_byte_ceiling_rather_than_cutting_it() {
+async fn a_page_read_carries_a_large_target_without_a_size_refusal() {
     let (orch, _) = seeded().await;
-    seed_large_issue(&orch).await;
+    let description = seed_large_issue(&orch).await;
 
-    let raw =
-        super::read::dispatch_as_owner(&orch, &["cairn://p/prj/7".to_string()], true, 10_000).await;
+    let raw = super::read::dispatch_as_owner(&orch, &["cairn://p/prj/7".to_string()], true).await;
     let envelope = envelope_or_error(&raw).unwrap();
     let segment = &envelope.segments[0];
-    assert_eq!(segment.kind, cairn_common::read::SegmentKind::Error);
+    assert_eq!(segment.kind, cairn_common::read::SegmentKind::Resource);
     assert!(!segment.truncated);
+    assert!(!segment.char_continuation);
+    assert!(envelope.bodies.unwrap()[0].contains(&description));
 }
 
 #[tokio::test]
@@ -1116,7 +1117,9 @@ async fn the_log_keeps_the_newest_rows_per_page_and_truncates_detail() {
         "cairn://p/prj/roadmap/pages/a",
         "cairn://p/prj/roadmap/pages/b",
     ] {
-        let rows = list(&orch.db.local, uri, 50, None, None).await.unwrap();
+        let rows = list(&orch.db.local, uri, Some(50), None, None)
+            .await
+            .unwrap();
         let details: Vec<&str> = rows.iter().map(|row| row.detail.as_str()).collect();
         assert_eq!(details, vec!["call 4", "call 3", "call 2"], "{uri}");
     }

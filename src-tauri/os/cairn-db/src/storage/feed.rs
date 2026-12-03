@@ -147,8 +147,14 @@ impl LocalDb {
     /// only ever exists alongside the server's record of what it showed. A
     /// crash between this read and its acknowledgement replays the identical
     /// rows under a fresh token: delivery is at-least-once by construction.
-    pub async fn issue_feed_page(&self, home: &FeedHome, limit: usize) -> DbResult<FeedPage> {
-        let limit = i64::try_from(limit.clamp(1, FEED_PAGE_MAX)).unwrap_or(FEED_PAGE_MAX as i64);
+    ///
+    /// `limit: None` issues the whole unread prefix as one page.
+    pub async fn issue_feed_page(
+        &self,
+        home: &FeedHome,
+        limit: Option<usize>,
+    ) -> DbResult<FeedPage> {
+        let limit = super::sql_limit(limit.map(|limit| limit.max(1)));
         let kind = home.kind.as_str();
         let id = home.id.clone();
         let project_id = home.project_id.clone();
@@ -483,9 +489,9 @@ mod tests {
         let node = job_home("job-node");
         let task = job_home("job-task");
 
-        let thread_page = db.issue_feed_page(&thread, 10).await.unwrap();
-        let node_page = db.issue_feed_page(&node, 10).await.unwrap();
-        let task_page = db.issue_feed_page(&task, 10).await.unwrap();
+        let thread_page = db.issue_feed_page(&thread, Some(10)).await.unwrap();
+        let node_page = db.issue_feed_page(&node, Some(10)).await.unwrap();
+        let task_page = db.issue_feed_page(&task, Some(10)).await.unwrap();
         assert_eq!(ids(&thread_page), vec![1, 2]);
         assert_eq!(ids(&node_page), vec![1, 2]);
         assert_eq!(ids(&task_page), vec![1, 2]);
@@ -494,17 +500,17 @@ mod tests {
             .await
             .unwrap();
         assert!(db
-            .issue_feed_page(&thread, 10)
+            .issue_feed_page(&thread, Some(10))
             .await
             .unwrap()
             .posts
             .is_empty());
         assert_eq!(
-            ids(&db.issue_feed_page(&node, 10).await.unwrap()),
+            ids(&db.issue_feed_page(&node, Some(10)).await.unwrap()),
             vec![1, 2]
         );
         assert_eq!(
-            ids(&db.issue_feed_page(&task, 10).await.unwrap()),
+            ids(&db.issue_feed_page(&task, Some(10)).await.unwrap()),
             vec![1, 2]
         );
     }
@@ -518,7 +524,10 @@ mod tests {
         let own = post(&db, Some(PROJECT), "our project").await;
         post(&db, Some(OTHER_PROJECT), "not ours").await;
 
-        let page = db.issue_feed_page(&thread_home("t"), 10).await.unwrap();
+        let page = db
+            .issue_feed_page(&thread_home("t"), Some(10))
+            .await
+            .unwrap();
         assert_eq!(ids(&page), vec![workspace, own]);
         assert_eq!(page.remaining_unread, 0);
     }
@@ -536,7 +545,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut remaining_seen = Vec::new();
         loop {
-            let page = db.issue_feed_page(&home, 2).await.unwrap();
+            let page = db.issue_feed_page(&home, Some(2)).await.unwrap();
             let Some(token) = page.token.clone() else {
                 assert!(page.posts.is_empty());
                 break;
@@ -559,8 +568,8 @@ mod tests {
         post(&db, None, "second").await;
         let home = thread_home("t");
 
-        let first = db.issue_feed_page(&home, 10).await.unwrap();
-        let second = db.issue_feed_page(&home, 10).await.unwrap();
+        let first = db.issue_feed_page(&home, Some(10)).await.unwrap();
+        let second = db.issue_feed_page(&home, Some(10)).await.unwrap();
         assert_eq!(ids(&first), ids(&second));
         assert_ne!(first.token, second.token);
         assert_eq!(first.acknowledged_through, second.acknowledged_through);
@@ -588,8 +597,8 @@ mod tests {
         let thread = thread_home("t");
         let node = job_home("j");
 
-        let thread_page = db.issue_feed_page(&thread, 10).await.unwrap();
-        db.issue_feed_page(&node, 10).await.unwrap();
+        let thread_page = db.issue_feed_page(&thread, Some(10)).await.unwrap();
+        db.issue_feed_page(&node, Some(10)).await.unwrap();
         let borrowed = thread_page.token.unwrap();
 
         assert!(matches!(
@@ -615,7 +624,12 @@ mod tests {
         post(&db, None, "first").await;
         let home = thread_home("t");
 
-        let token = db.issue_feed_page(&home, 10).await.unwrap().token.unwrap();
+        let token = db
+            .issue_feed_page(&home, Some(10))
+            .await
+            .unwrap()
+            .token
+            .unwrap();
         let mangled = format!("  {}  ", token.to_uppercase().replace(' ', " - "));
         assert_eq!(
             db.acknowledge_feed(&home, &mangled).await.unwrap(),
@@ -694,7 +708,12 @@ mod tests {
         post(&db, None, "first").await;
         let home = thread_home("t");
 
-        let first = db.issue_feed_page(&home, 10).await.unwrap().token.unwrap();
+        let first = db
+            .issue_feed_page(&home, Some(10))
+            .await
+            .unwrap()
+            .token
+            .unwrap();
         assert_eq!(
             db.acknowledge_feed(&home, &first).await.unwrap(),
             FeedAck::Advanced { from: 0, to: 1 }
@@ -703,7 +722,7 @@ mod tests {
         // A second page, with its issuance forced to carry the token the previous
         // acknowledgement recorded.
         post(&db, None, "second").await;
-        db.issue_feed_page(&home, 10).await.unwrap();
+        db.issue_feed_page(&home, Some(10)).await.unwrap();
         let (kind, id, collided) = (
             home.kind.as_str().to_string(),
             home.id.clone(),
@@ -732,7 +751,7 @@ mod tests {
         );
         assert_eq!(position(&db, &home).await, 1);
         assert_eq!(
-            ids(&db.issue_feed_page(&home, 10).await.unwrap()),
+            ids(&db.issue_feed_page(&home, Some(10)).await.unwrap()),
             vec![2],
             "the page the retry did not acknowledge is still waiting"
         );
@@ -747,7 +766,12 @@ mod tests {
         post(&db, None, "first").await;
         let home = thread_home("t");
 
-        let token = db.issue_feed_page(&home, 10).await.unwrap().token.unwrap();
+        let token = db
+            .issue_feed_page(&home, Some(10))
+            .await
+            .unwrap()
+            .token
+            .unwrap();
         let mut words: Vec<&str> = token.split(' ').collect();
         let swapped = if words[0] == unigram::ALPHABET[0] {
             unigram::ALPHABET[1]
@@ -780,7 +804,7 @@ mod tests {
         post(&db, None, "second").await;
         let home = thread_home("t");
 
-        let page = db.issue_feed_page(&home, 10).await.unwrap();
+        let page = db.issue_feed_page(&home, Some(10)).await.unwrap();
         assert_eq!(ids(&page), vec![1, 2]);
 
         post(&db, None, "third").await;
@@ -794,7 +818,7 @@ mod tests {
             "posts that arrived after the issuance stay unread"
         );
         assert_eq!(
-            ids(&db.issue_feed_page(&home, 10).await.unwrap()),
+            ids(&db.issue_feed_page(&home, Some(10)).await.unwrap()),
             vec![3, 4]
         );
     }
@@ -806,7 +830,7 @@ mod tests {
         let db = fixture("feed-empty.db").await;
         let home = thread_home("t");
 
-        let page = db.issue_feed_page(&home, 10).await.unwrap();
+        let page = db.issue_feed_page(&home, Some(10)).await.unwrap();
         assert!(page.posts.is_empty());
         assert_eq!(page.token, None);
         assert_eq!(page.remaining_unread, 0);
@@ -832,6 +856,9 @@ mod tests {
             post(&db, None, &format!("post {index}")).await;
         }
         let home = thread_home("t");
-        assert_eq!(ids(&db.issue_feed_page(&home, 0).await.unwrap()), vec![1]);
+        assert_eq!(
+            ids(&db.issue_feed_page(&home, Some(0)).await.unwrap()),
+            vec![1]
+        );
     }
 }

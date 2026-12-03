@@ -221,8 +221,13 @@ async fn is_running(port: u16) -> bool {
 /// `RAW_VALUE_KEYS` member) — encoding it here would double-escape a `%`. A
 /// literal `&`/`=`/space inside SQL stays inside the value: a query-value `&`
 /// only separates when a known key follows it, and `=`/space are literal.
-fn build_db_uri(sql: &str, offset: usize, limit: usize) -> String {
-    format!("cairn://db?offset={offset}&limit={limit}&sql={sql}")
+/// The instance's own `cairn://db` read. With no `limit` the relay asks for
+/// none, and the instance (read from code, not by a model) returns every row.
+fn build_db_uri(sql: &str, offset: usize, limit: Option<usize>) -> String {
+    match limit {
+        Some(limit) => format!("cairn://db?offset={offset}&limit={limit}&sql={sql}"),
+        None => format!("cairn://db?offset={offset}&sql={sql}"),
+    }
 }
 
 /// Pull the row body out of a single-target `read_batch` envelope for
@@ -250,7 +255,7 @@ pub(crate) async fn query_db(
     instance: &DevInstance,
     sql: &str,
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<String, String> {
     let token = cairn_common::auth::load_mcp_token_from(&instance.home).ok_or_else(|| {
         format!(
@@ -608,7 +613,7 @@ mod tests {
         // receiving parser recovers the exact original sql. `& b` is not before a
         // known key so it stays inside the value; `&limit=`/`&offset=` do split.
         let sql = "SELECT * FROM issues WHERE title LIKE '%bug%' AND a & b";
-        let uri = build_db_uri(sql, 5, 10);
+        let uri = build_db_uri(sql, 5, Some(10));
         let split = cairn_common::query::split_target_query(&uri).unwrap();
         assert_eq!(
             split

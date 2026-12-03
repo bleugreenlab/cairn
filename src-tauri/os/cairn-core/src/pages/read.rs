@@ -26,11 +26,12 @@
 //! application database's announced tables read-only, as one table's rows,
 //! one row, or `?sql=` over either store ([`gate_targets`]). Every other
 //! target is refused with the pattern that replaces it: a service reads the
-//! source and writes rows, and the page shows the rows. The gate also caps
-//! every delivery at [`PAGE_ROW_CAP`] rows and asks for JSON, and
-//! [`target_scope`] names the tables whose change re-reads a target, which is
-//! all the host's liveness consults. So no page, however it is written, holds
-//! a subscription that re-reads on "any change" or delivers an unbounded body.
+//! source and writes rows, and the page shows the rows. The gate also asks
+//! for JSON and passes the page's own `limit`/`offset` through unchanged, so a
+//! page reads every row its target names unless it asks for fewer, as any
+//! read from code does; [`target_scope`] names the tables whose change
+//! re-reads a target, which is all the host's liveness consults. So no page,
+//! however it is written, holds a subscription that re-reads on "any change".
 //!
 //! The viewer is recorded on every logged call as the actor who had the page
 //! open. The caller derives that record from verified credentials only.
@@ -278,13 +279,6 @@ pub(super) async fn resolve(
     })
 }
 
-/// The most rows one page read delivers. A `limit` above it is clamped and the
-/// result says `hasMore`; a page that wants more reads the next window with
-/// `offset`. Sized for what one screen shows and one structured clone into the
-/// frame stays cheap at: a table of 200 rows is already past what a reader
-/// scans, while 1000 issue rows with descriptions run to megabytes per delivery.
-pub const PAGE_ROW_CAP: usize = 200;
-
 /// The application tables a page may read. Each announces its writes as a
 /// `db-change` naming the table, which is what re-reads a page's subscription;
 /// a table that announced nothing would sit stale on the page, so it is
@@ -329,7 +323,7 @@ pub(crate) enum PageReadShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageTarget {
     /// The canonical target the read dispatches: deictics expanded against the
-    /// owner, `limit` capped at [`PAGE_ROW_CAP`], `format=json`.
+    /// owner, the page's own window kept, `format=json`.
     pub(crate) uri: String,
     pub(crate) store: PageStore,
     pub(crate) shape: PageReadShape,
@@ -435,7 +429,7 @@ fn gate_target(
             return Err(refusal);
         }
     }
-    let uri = with_page_params(&split.identity, split.params, &shape);
+    let uri = with_page_params(&split.identity, split.params);
     Ok(PageTarget { uri, store, shape })
 }
 
@@ -452,38 +446,19 @@ fn app_table_refusal(table: &str) -> Option<String> {
     })
 }
 
-/// The query a page read dispatches with: the page's own keys, `limit` at most
-/// [`PAGE_ROW_CAP`] (the cap when absent) on a collection or SQL read, and
+/// The query a page read dispatches with: the page's own keys, its window
+/// among them exactly as asked (the engine refuses a bad one by name), and
 /// `format=json`. `sql` goes last: its value is taken verbatim, so nothing
 /// after it can be mistaken for part of the statement.
-fn with_page_params(identity: &str, params: Vec<QueryParam>, shape: &PageReadShape) -> String {
-    let mut kept = Vec::with_capacity(params.len() + 2);
+fn with_page_params(identity: &str, params: Vec<QueryParam>) -> String {
+    let mut kept = Vec::with_capacity(params.len() + 1);
     let mut sql = None;
-    let mut limit = None;
     for param in params {
         match param.key.as_str() {
             "format" => {}
-            "limit" => limit = Some(param),
             "sql" => sql = Some(param),
             _ => kept.push(param),
         }
-    }
-    if matches!(shape, PageReadShape::Row { .. }) {
-        // A row read takes no limit; the engine refuses one by name.
-        kept.extend(limit);
-    } else {
-        let value = match limit {
-            None => PAGE_ROW_CAP.to_string(),
-            Some(param) => match param.value.parse::<usize>() {
-                Ok(requested) => requested.min(PAGE_ROW_CAP).to_string(),
-                // Not a number: passed on, so the engine refuses it by name.
-                Err(_) => param.value,
-            },
-        };
-        kept.push(QueryParam {
-            key: "limit".to_string(),
-            value,
-        });
     }
     kept.push(QueryParam {
         key: "format".to_string(),
@@ -564,12 +539,11 @@ async fn statement_tables(db: &LocalDb, sql: &str) -> Result<Vec<String>, PageCa
 }
 
 /// Run the batch as the owner would: deictics already expanded, no run id,
-/// every target whole up to `byte_ceiling` and refused past it.
+/// every target whole, bounded only by an explicit caller window.
 pub(crate) async fn dispatch_as_owner(
     orch: &Orchestrator,
     targets: &[String],
     include_bodies: bool,
-    byte_ceiling: usize,
 ) -> String {
     let request = McpCallbackRequest {
         answer_bound_ms: None,
@@ -590,7 +564,7 @@ pub(crate) async fn dispatch_as_owner(
         orch,
         &request,
         &cursors,
-        crate::storage::render::ReadBudget::Whole { byte_ceiling },
+        crate::storage::render::ReadBudget::Whole,
     )
     .await
 }
@@ -699,13 +673,7 @@ pub async fn page_read(
     };
     let targets: Vec<String> = targets.into_iter().map(|target| target.uri).collect();
 
-    let raw = dispatch_as_owner(
-        orch,
-        &targets,
-        request.include_bodies,
-        crate::storage::render::WHOLE_READ_BYTE_CEILING,
-    )
-    .await;
+    let raw = dispatch_as_owner(orch, &targets, request.include_bodies).await;
     let envelope = match envelope_or_error(&raw) {
         Ok(envelope) => envelope,
         Err(message) => {

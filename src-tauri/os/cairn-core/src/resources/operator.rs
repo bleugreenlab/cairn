@@ -86,8 +86,9 @@ pub async fn render_operator(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
+    limits: crate::resources::paging::ReadLimits,
 ) -> String {
-    match operator_view(orch, request, params).await {
+    match operator_view(orch, request, params, limits).await {
         Ok(body) | Err(body) => body,
     }
 }
@@ -96,6 +97,7 @@ async fn operator_view(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
+    limits: crate::resources::paging::ReadLimits,
 ) -> Result<String, String> {
     if let Some(param) = params.iter().find(|param| param.key != "limit") {
         return Err(format!(
@@ -103,7 +105,7 @@ async fn operator_view(
             param.key
         ));
     }
-    let limit = bounded_limit(params, OPERATOR_URI, 20, 200)?;
+    let limit = bounded_limit(params, OPERATOR_URI, limits, 20, 200)?;
     let reader = reader(orch, request).await?;
     let now = chrono::Utc::now().timestamp();
     let mut out = String::from(
@@ -137,7 +139,7 @@ async fn operator_view(
         let state = messages::state(message, delivery.as_ref());
         out.push_str(&message_line(message, &state, now, with_sender));
     }
-    if listed.len() as i64 == limit {
+    if let Some(limit) = limit.filter(|limit| listed.len() == *limit) {
         out.push_str(&format!("\nNewest {limit} shown (raise ?limit=).\n"));
     }
     Ok(out)

@@ -187,7 +187,8 @@ pub(crate) async fn record_retaining(
     .map_err(|error| format!("Failed to record service log row: {error}"))
 }
 
-/// A service's log rows, oldest first: the newest `limit` that match.
+/// A service's log rows, oldest first: the newest `limit` that match, or
+/// every match when `limit` is `None`.
 pub(crate) async fn list(
     db: &LocalDb,
     project_id: &str,
@@ -195,7 +196,7 @@ pub(crate) async fn list(
     service: &str,
     since_ms: Option<i64>,
     kind: Option<LogKind>,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<Vec<LogRow>, String> {
     page(
         db,
@@ -221,7 +222,8 @@ pub(crate) struct LogPage {
 }
 
 /// The page of a service's matching log rows that starts `offset` rows after
-/// the oldest, or, with no `offset`, the newest `limit` of them.
+/// the oldest, or, with no `offset`, the newest `limit` of them. No `limit` is
+/// every match from `offset` (from the oldest when `offset` is absent too).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn page(
     db: &LocalDb,
@@ -231,14 +233,14 @@ pub(crate) async fn page(
     since_ms: Option<i64>,
     kind: Option<LogKind>,
     offset: Option<usize>,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<LogPage, String> {
     let project_id = stored_project(project_id);
     let owner = owner_thread.to_string();
     let service = service.to_string();
     let since = since_ms.unwrap_or(i64::MIN);
     let kind = kind.map(LogKind::as_str).unwrap_or("");
-    let limit = limit.max(1);
+    let limit = limit.map(|limit| limit.max(1));
     db.read(move |conn| {
         let (project_id, owner, service) = (project_id.clone(), owner.clone(), service.clone());
         Box::pin(async move {
@@ -261,7 +263,10 @@ pub(crate) async fn page(
                 Some(row) => usize::try_from(row.i64(0)?).unwrap_or(0),
                 None => 0,
             };
-            let offset = offset.unwrap_or_else(|| total.saturating_sub(limit));
+            let offset = offset.unwrap_or_else(|| match limit {
+                Some(limit) => total.saturating_sub(limit),
+                None => 0,
+            });
             let mut rows = conn
                 .query(
                     &format!(
@@ -274,8 +279,8 @@ pub(crate) async fn page(
                         owner.as_str(),
                         since,
                         kind,
-                        limit as i64,
-                        offset as i64
+                        crate::storage::sql_limit(limit),
+                        i64::try_from(offset).unwrap_or(i64::MAX)
                     ],
                 )
                 .await?;
@@ -369,16 +374,20 @@ mod tests {
             .await
             .unwrap();
         }
-        let rows = list(&db, "p", "", "echo", None, None, 100).await.unwrap();
+        let rows = list(&db, "p", "", "echo", None, None, Some(100))
+            .await
+            .unwrap();
         let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(texts, vec!["row 1", "row 2", "row 3"]);
-        let stderr = list(&db, "p", "", "echo", None, Some(LogKind::Stderr), 100)
+        let stderr = list(&db, "p", "", "echo", None, Some(LogKind::Stderr), Some(100))
             .await
             .unwrap();
         assert_eq!(stderr.len(), 2);
-        let newest = list(&db, "p", "", "echo", None, None, 1).await.unwrap();
+        let newest = list(&db, "p", "", "echo", None, None, Some(1))
+            .await
+            .unwrap();
         assert_eq!(newest[0].text, "row 3");
-        let oldest = page(&db, "p", "", "echo", None, None, Some(0), 2)
+        let oldest = page(&db, "p", "", "echo", None, None, Some(0), Some(2))
             .await
             .unwrap();
         let texts: Vec<&str> = oldest.rows.iter().map(|row| row.text.as_str()).collect();
@@ -386,11 +395,11 @@ mod tests {
             (texts, oldest.offset, oldest.total),
             (vec!["row 1", "row 2"], 0, 3)
         );
-        let tail = page(&db, "p", "", "echo", None, None, None, 2)
+        let tail = page(&db, "p", "", "echo", None, None, None, Some(2))
             .await
             .unwrap();
         assert_eq!((tail.offset, tail.rows[0].text.as_str()), (1, "row 2"));
-        assert!(list(&db, "p", "", "other", None, None, 10)
+        assert!(list(&db, "p", "", "other", None, None, Some(10))
             .await
             .unwrap()
             .is_empty());
@@ -424,10 +433,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let project = list(&db, "p", "", "echo", None, None, 10).await.unwrap();
+        let project = list(&db, "p", "", "echo", None, None, Some(10))
+            .await
+            .unwrap();
         assert_eq!(project.len(), 1);
         assert_eq!(project[0].text, "project");
-        let thread = list(&db, "p", "thread-1", "echo", None, None, 10)
+        let thread = list(&db, "p", "thread-1", "echo", None, None, Some(10))
             .await
             .unwrap();
         assert_eq!(thread.len(), 1, "pruned to one row");

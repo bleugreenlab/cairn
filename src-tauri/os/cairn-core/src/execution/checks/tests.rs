@@ -6709,7 +6709,7 @@ async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
             schema,
             None,
             None,
-            0,
+            Some(0),
             0,
         )
         .unwrap()
@@ -6727,7 +6727,7 @@ async fn a_remotely_executed_check_returns_the_observation_it_recorded() {
             schema,
             None,
             None,
-            0,
+            Some(0),
             0,
         )
         .unwrap()
@@ -6937,7 +6937,7 @@ fn observation_of(
         crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
-        0,
+        Some(0),
         0,
     )
     .unwrap()
@@ -7077,7 +7077,7 @@ fn stored_tail(db: Arc<LocalDb>, outcome: &CheckOutcome) -> String {
         crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
-        0,
+        Some(0),
         0,
     )
     .unwrap()
@@ -7981,7 +7981,7 @@ async fn manual_observation_is_reused_by_review_without_spawning() {
         crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
         None,
         None,
-        100,
+        Some(100),
         0,
     )
     .unwrap()
@@ -9421,7 +9421,7 @@ async fn a_fold_onto_a_moved_head_reuses_the_heads_own_verdict_instead_of_runnin
             crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
             None,
             None,
-            1,
+            Some(1),
             0,
         )
         .unwrap()

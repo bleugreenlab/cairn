@@ -204,11 +204,11 @@ pub(crate) struct PageCallRow {
     pub created_at: i64,
 }
 
-/// A page's calls, newest first.
+/// A page's calls, newest first; `limit: None` is every call.
 pub(crate) async fn list(
     local: &LocalDb,
     page_uri: &str,
-    limit: usize,
+    limit: Option<usize>,
     verb: Option<PageCallVerb>,
     outcome: Option<PageCallOutcome>,
 ) -> Result<Vec<PageCallRow>, String> {
@@ -225,7 +225,7 @@ pub(crate) async fn list(
                 page_uri,
                 verb.map(PageCallVerb::as_str),
                 outcome.map(PageCallOutcome::as_str),
-                limit as i64
+                crate::storage::sql_limit(limit)
             ],
             |row| {
                 Ok(PageCallRow {

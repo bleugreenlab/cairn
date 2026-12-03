@@ -16,6 +16,8 @@ use crate::storage::{
     count_commits_ahead, list_range_commits, render_range_patch, ObjectStore, RangePatch, RowExt,
 };
 
+use super::paging::ReadLimits;
+
 const FINDING_CAP: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +258,7 @@ pub(super) async fn read_node_diff(
     exec_seq: i32,
     node_id: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
     let request = match parse_diff_request(params) {
         Ok(request) => request,
@@ -279,9 +282,11 @@ pub(super) async fn read_node_diff(
     // The live range is jj work and the archived one is an object-store diff;
     // each source's rows are read in a short read of their own beforehand, so
     // none of that runs inside a transaction.
-    let mut data = match load_live_data(orch, &coords).await {
+    let mut data = match load_live_data(orch, &coords, limits).await {
         Some(data) => data,
-        None => match load_archived_data(&db, &coords, request.view == DiffView::Symbols).await {
+        None => match load_archived_data(&db, &coords, request.view == DiffView::Symbols, limits)
+            .await
+        {
             Some(data) => data,
             None => load_cache_data(&db, &job_id, &coords).await,
         },
@@ -432,7 +437,11 @@ pub(super) fn diff_data_between(
     Ok(RangeDiff { patch, rows })
 }
 
-async fn load_live_data(orch: &Orchestrator, coords: &DiffCoords) -> Option<DiffData> {
+async fn load_live_data(
+    orch: &Orchestrator,
+    coords: &DiffCoords,
+    limits: ReadLimits,
+) -> Option<DiffData> {
     let branch = coords.branch.as_deref()?;
     let repo = Path::new(&coords.repo_path);
     let range = match crate::diff::live_branch_range(
@@ -465,9 +474,16 @@ async fn load_live_data(orch: &Orchestrator, coords: &DiffCoords) -> Option<Diff
             working_copy: false,
         })
         .collect::<Vec<_>>();
-    let (marker_findings, marker_total) = scan_added_lines(&patch, ScanKind::Marker, FINDING_CAP);
-    let (whitespace_findings, whitespace_total) =
-        scan_added_lines(&patch, ScanKind::Whitespace, FINDING_CAP);
+    let (marker_findings, marker_total) = scan_added_lines(
+        &patch,
+        ScanKind::Marker,
+        limits.limit(None, FINDING_CAP, None),
+    );
+    let (whitespace_findings, whitespace_total) = scan_added_lines(
+        &patch,
+        ScanKind::Whitespace,
+        limits.limit(None, FINDING_CAP, None),
+    );
     let commits_ahead = count_commits_ahead(&store, &base, &tip);
     Some(DiffData {
         source_note: None,
@@ -516,6 +532,7 @@ async fn load_archived_data(
     db: &crate::storage::LocalDb,
     coords: &DiffCoords,
     retain_content_source: bool,
+    limits: ReadLimits,
 ) -> Option<DiffData> {
     let execution_id = coords.execution_id.clone()?;
     let (base, tip) = {
@@ -548,9 +565,16 @@ async fn load_archived_data(
             working_copy: false,
         })
         .collect::<Vec<_>>();
-    let (marker_findings, marker_total) = scan_added_lines(&patch, ScanKind::Marker, FINDING_CAP);
-    let (whitespace_findings, whitespace_total) =
-        scan_added_lines(&patch, ScanKind::Whitespace, FINDING_CAP);
+    let (marker_findings, marker_total) = scan_added_lines(
+        &patch,
+        ScanKind::Marker,
+        limits.limit(None, FINDING_CAP, None),
+    );
+    let (whitespace_findings, whitespace_total) = scan_added_lines(
+        &patch,
+        ScanKind::Whitespace,
+        limits.limit(None, FINDING_CAP, None),
+    );
     let commits_ahead = count_commits_ahead(&store, &base, &tip);
     Some(DiffData {
         source_note: Some(
@@ -996,7 +1020,7 @@ enum ScanKind {
     Whitespace,
 }
 
-fn scan_added_lines(patch: &str, kind: ScanKind, cap: usize) -> (Vec<LineFinding>, usize) {
+fn scan_added_lines(patch: &str, kind: ScanKind, cap: Option<usize>) -> (Vec<LineFinding>, usize) {
     let mut findings = Vec::new();
     let mut total = 0;
     for section in split_patch_sections(patch) {
@@ -1024,7 +1048,7 @@ fn scan_added_lines(patch: &str, kind: ScanKind, cap: usize) -> (Vec<LineFinding
                 };
                 if let Some(detail) = detail {
                     total += 1;
-                    if findings.len() < cap {
+                    if cap.is_none_or(|cap| findings.len() < cap) {
                         findings.push(LineFinding {
                             path: path.clone(),
                             line: new_line,
@@ -1275,9 +1299,18 @@ mod tests {
     #[test]
     fn whitespace_scanner_checks_added_lines_only() {
         let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -10,2 +10,3 @@\n-old \n context\n+clean\n+bad \n";
-        let (findings, total) = scan_added_lines(patch, ScanKind::Whitespace, 100);
+        let (findings, total) = scan_added_lines(patch, ScanKind::Whitespace, Some(100));
         assert_eq!(total, 1);
         assert_eq!(findings[0].path, "x");
         assert_eq!(findings[0].line, 12);
+
+        let many = format!(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1,105 @@\n{}",
+            "+bad \n".repeat(105)
+        );
+        let (bounded, total) = scan_added_lines(&many, ScanKind::Whitespace, Some(FINDING_CAP));
+        assert_eq!((bounded.len(), total), (100, 105));
+        let (whole, total) = scan_added_lines(&many, ScanKind::Whitespace, None);
+        assert_eq!((whole.len(), total), (105, 105));
     }
 }

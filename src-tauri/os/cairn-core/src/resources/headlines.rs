@@ -5,6 +5,7 @@
 
 use cairn_common::query::QueryParam;
 
+use super::paging::ReadLimits;
 use crate::storage::LocalDb;
 use crate::threads::headlines::{self, HeadlineFilter, MergedHeadline, MergedHeadlines};
 
@@ -16,11 +17,8 @@ struct Query {
     json: bool,
 }
 
-fn parse_params(project: &str, params: &[QueryParam]) -> Result<Query, String> {
-    let mut filter = HeadlineFilter {
-        limit: Some(DEFAULT_LIMIT),
-        ..HeadlineFilter::default()
-    };
+fn parse_params(project: &str, params: &[QueryParam], limits: ReadLimits) -> Result<Query, String> {
+    let mut filter = HeadlineFilter::default();
     let mut json = false;
     for param in params {
         match param.key.as_str() {
@@ -37,16 +35,22 @@ fn parse_params(project: &str, params: &[QueryParam]) -> Result<Query, String> {
                     .value
                     .parse()
                     .map_err(|_| "headlines limit must be an integer".to_string())?;
-                if !(1..=MAX_LIMIT).contains(&limit) {
-                    return Err(format!("headlines limit must be between 1 and {MAX_LIMIT}"));
+                match limits {
+                    ReadLimits::Paged if !(1..=MAX_LIMIT).contains(&limit) => {
+                        return Err(format!("headlines limit must be between 1 and {MAX_LIMIT}"));
+                    }
+                    ReadLimits::Whole if limit == 0 => {
+                        return Err("headlines limit must be a positive integer".to_string());
+                    }
+                    _ => filter.limit = Some(limit),
                 }
-                filter.limit = Some(limit);
             }
             "format" if param.value == "json" => json = true,
             "format" => return Err("headlines format must be json".to_string()),
             key => return Err(format!("Unsupported headlines query parameter: {key}")),
         }
     }
+    filter.limit = limits.limit(filter.limit, DEFAULT_LIMIT, None);
     Ok(Query { filter, json })
 }
 
@@ -73,8 +77,9 @@ pub(crate) async fn read_project_headlines(
     db: &LocalDb,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> String {
-    match render_project_headlines(db, project, params).await {
+    match render_project_headlines(db, project, params, limits).await {
         Ok(text) | Err(text) => text,
     }
 }
@@ -83,8 +88,9 @@ async fn render_project_headlines(
     db: &LocalDb,
     project: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
 ) -> Result<String, String> {
-    let query = parse_params(project, params)?;
+    let query = parse_params(project, params, limits)?;
     let project_id = crate::mcp::handlers::run_context::project_id_by_key(db, project).await?;
     let project = cairn_uri::canonical_project(project);
     let merged = headlines::merged(db, &project_id, &query.filter).await?;
@@ -188,13 +194,19 @@ mod tests {
                 ("seen", "false"),
                 ("limit", "5"),
             ]),
+            ReadLimits::Paged,
         )
         .unwrap();
         assert_eq!(query.filter.thread.as_deref(), Some("alpha"));
         assert!(query.filter.unseen_only);
         assert_eq!(query.filter.limit, Some(5));
-        assert!(parse_params("hl", &params(&[("seen", "true")])).is_err());
-        assert!(parse_params("hl", &params(&[("thread", "cairn://p/other/alpha")])).is_err());
-        assert!(parse_params("hl", &params(&[("limit", "0")])).is_err());
+        assert!(parse_params("hl", &params(&[("seen", "true")]), ReadLimits::Paged).is_err());
+        assert!(parse_params(
+            "hl",
+            &params(&[("thread", "cairn://p/other/alpha")]),
+            ReadLimits::Paged
+        )
+        .is_err());
+        assert!(parse_params("hl", &params(&[("limit", "0")]), ReadLimits::Paged).is_err());
     }
 }

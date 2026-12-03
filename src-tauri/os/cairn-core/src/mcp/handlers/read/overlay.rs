@@ -159,10 +159,10 @@ impl BlobCache {
             return Err(ObjectReadError::DeadlineExceeded);
         }
         if let Some(bytes) = self.lru.get(sha) {
-            if bytes.len() > limits.max_blob_bytes {
+            if let Some(limit) = limits.max_blob_bytes.filter(|limit| bytes.len() > *limit) {
                 return Err(ObjectReadError::BlobLimitExceeded {
                     size: bytes.len(),
-                    limit: limits.max_blob_bytes,
+                    limit,
                 });
             }
             return Ok(bytes);
@@ -426,10 +426,12 @@ impl<'a> AggregateBudget<'a> {
     fn entry(&mut self) -> Result<(), ObjectReadError> {
         self.check()?;
         self.entries += 1;
-        if self.entries > self.limits.max_entries {
-            return Err(ObjectReadError::EntryLimitExceeded {
-                limit: self.limits.max_entries,
-            });
+        if let Some(limit) = self
+            .limits
+            .max_entries
+            .filter(|limit| self.entries > *limit)
+        {
+            return Err(ObjectReadError::EntryLimitExceeded { limit });
         }
         Ok(())
     }
@@ -453,7 +455,9 @@ impl<'a> QueryByteBudget<'a> {
             return Err(ObjectReadError::DeadlineExceeded);
         }
         self.bytes = self.bytes.saturating_add(amount);
-        if self.bytes > QUERY_BLOB_BYTE_CAPACITY {
+        // Unbounded blob readers also have no aggregate byte ceiling. The
+        // shared blob cache still evicts by capacity without refusing content.
+        if self.limits.max_blob_bytes.is_some() && self.bytes > QUERY_BLOB_BYTE_CAPACITY {
             return Err(ObjectReadError::AggregateBlobLimitExceeded {
                 size: self.bytes,
                 limit: QUERY_BLOB_BYTE_CAPACITY,
@@ -688,7 +692,7 @@ mod tests {
         assert_eq!(diagnostics.resident_bytes, 2);
 
         let mut hit_limits = limits.clone();
-        hit_limits.max_blob_bytes = 1;
+        hit_limits.max_blob_bytes = Some(1);
         assert!(matches!(
             cache.get_or_read(b, &store, &hit_limits),
             Err(ObjectReadError::BlobLimitExceeded { size: 2, limit: 1 })
@@ -714,7 +718,7 @@ mod tests {
         let registry = ProjectOverlayRegistry::default();
 
         let mut limits = ObjectReadLimits {
-            max_blob_bytes: 32 * 1024 * 1024,
+            max_blob_bytes: Some(32 * 1024 * 1024),
             ..ObjectReadLimits::default()
         };
         let files = registry
@@ -725,12 +729,20 @@ mod tests {
             34 * 1024 * 1024
         );
 
-        limits.max_blob_bytes = 16 * 1024 * 1024;
+        limits.max_blob_bytes = Some(16 * 1024 * 1024);
         assert!(matches!(
             registry.files("project", repo, &commit, &commit, "", &limits),
             Err(ObjectReadError::BlobLimitExceeded { .. })
         ));
-        limits.max_blob_bytes = usize::MAX;
+        limits.max_blob_bytes = Some(32 * 1024 * 1024);
+        assert!(matches!(
+            QueryByteBudget::new(&limits).bytes(QUERY_BLOB_BYTE_CAPACITY + 1),
+            Err(ObjectReadError::AggregateBlobLimitExceeded { .. })
+        ));
+        limits.max_blob_bytes = None;
+        QueryByteBudget::new(&limits)
+            .bytes(QUERY_BLOB_BYTE_CAPACITY + 1)
+            .unwrap();
         limits.deadline = Instant::now() - Duration::from_millis(1);
         assert_eq!(
             registry

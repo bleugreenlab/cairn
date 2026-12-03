@@ -334,27 +334,32 @@ pub async fn get(db: &LocalDb, id: &str) -> Result<Option<Message>, String> {
     .map_err(|error| error.to_string())
 }
 
-/// One sender's messages, newest first.
-pub async fn for_sender(db: &LocalDb, home: &str, limit: i64) -> Result<Vec<Message>, String> {
+/// One sender's messages, newest first; `limit: None` is all of them.
+pub async fn for_sender(
+    db: &LocalDb,
+    home: &str,
+    limit: Option<usize>,
+) -> Result<Vec<Message>, String> {
     db.query_all(
         format!(
             "SELECT {READ_COLUMNS} FROM operator_messages WHERE sender_home = ?1
               ORDER BY created_at DESC, id DESC LIMIT ?2"
         ),
-        params![home.to_string(), limit],
+        params![home.to_string(), crate::storage::sql_limit(limit)],
         from_row,
     )
     .await
     .map_err(|error| error.to_string())
 }
 
-/// Every message, newest first: the operator's own view.
-pub async fn all(db: &LocalDb, limit: i64) -> Result<Vec<Message>, String> {
+/// Every message, newest first: the operator's own view. `limit: None` is
+/// all of them.
+pub async fn all(db: &LocalDb, limit: Option<usize>) -> Result<Vec<Message>, String> {
     db.query_all(
         format!(
             "SELECT {READ_COLUMNS} FROM operator_messages ORDER BY created_at DESC, id DESC LIMIT ?1"
         ),
-        params![limit],
+        params![crate::storage::sql_limit(limit)],
         from_row,
     )
     .await

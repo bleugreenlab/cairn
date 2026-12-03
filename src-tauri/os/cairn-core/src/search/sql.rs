@@ -11,12 +11,15 @@
 //!   statement's own CTEs, so the views stay the contract while the storage
 //!   table beneath them can change (an instructive check, not the boundary);
 //! - replaces each `hits('query'[, 'filters'])` with a CTE of ranked keys from
-//!   one index search, capped at [`HITS_CAP`];
+//!   one index search, capped at [`HITS_CAP`] for a model-facing read and
+//!   every match for a read from code;
 //! - prepends the scoped views, with every project key and thread name read
 //!   live from the main database and joined in, so none is ever stored;
 //! - holds the lazy columns (`body`, `snippet`, `row`) to bare select-list
-//!   items under a `LIMIT` of at most [`LAZY_LIMIT`]. They execute as
-//!   sentinels and are filled after the statement, in one batched fetch each.
+//!   items of the outermost SELECT, under a `LIMIT` of at most [`LAZY_LIMIT`]
+//!   for a model-facing read (a read from code sizes its own result). They
+//!   execute as sentinels and are filled after the statement, in one batched
+//!   fetch each.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -31,15 +34,18 @@ use super::resource::{
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resources::db_rows::{coerce_for_column, load_shape, pk_segment};
-use crate::resources::paging::{record_end, RecordPage};
+use crate::resources::paging::{record_end, ReadLimits, RecordPage};
 use crate::resources::sql_policy::validate_read_only_sql;
 use crate::resources::sql_schema::quote_identifier;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// Ranked keys one `hits()` call contributes at most.
+/// Ranked keys one `hits()` call contributes at most to a model-facing read;
+/// a read from code joins every match, so its aggregates count them all.
 pub(super) const HITS_CAP: usize = 1000;
 
-/// The largest `LIMIT` a statement that selects a lazy column may carry.
+/// The largest `LIMIT` a model-facing statement that selects a lazy column may
+/// carry. A read from code needs no `LIMIT`: the lazy-column rules that keep a
+/// placeholder from being tested hold either way.
 const LAZY_LIMIT: u64 = 100;
 
 /// Rows a statement returns by default, and at most.
@@ -308,8 +314,9 @@ const LIMIT_REFUSAL: &str = "A statement that selects a lazy column (body, snipp
      over a view) must end in LIMIT n with n at most 100: lazy columns are filled after LIMIT, in \
      one batched fetch. Add a LIMIT, or select metadata columns only.";
 
-/// Validate `sql` and work out what the rewrite needs.
-fn plan(sql: &str, grant: &SearchGrant) -> Result<Plan, String> {
+/// Validate `sql` for a read made for `limits` and work out what the rewrite
+/// needs.
+fn plan(sql: &str, grant: &SearchGrant, limits: ReadLimits) -> Result<Plan, String> {
     let tokens = lex(sql);
     let mut body = 0;
     if tokens.first().is_some_and(|token| token.is_word("EXPLAIN")) {
@@ -338,7 +345,7 @@ fn plan(sql: &str, grant: &SearchGrant) -> Result<Plan, String> {
     let ctes = cte_names(&tokens);
     check_tables(&tokens, &ctes, grant)?;
     let hits = hits_calls(&tokens)?;
-    check_lazy(&tokens, grant)?;
+    check_lazy(&tokens, grant, limits)?;
     Ok(Plan { tokens, body, hits })
 }
 
@@ -612,7 +619,7 @@ fn has_ordinal_term(tokens: &[Token]) -> bool {
     false
 }
 
-fn check_lazy(tokens: &[Token], grant: &SearchGrant) -> Result<(), String> {
+fn check_lazy(tokens: &[Token], grant: &SearchGrant, limits: ReadLimits) -> Result<(), String> {
     let mut selects_lazy = false;
     let mut aliases: Vec<(usize, String)> = Vec::new();
     for index in 0..tokens.len() {
@@ -677,7 +684,9 @@ fn check_lazy(tokens: &[Token], grant: &SearchGrant) -> Result<(), String> {
         if has_ordinal_term(tokens) {
             return Err(lazy_refusal("a result-column ordinal"));
         }
-        check_limit(tokens)?;
+        if limits == ReadLimits::Paged {
+            check_limit(tokens)?;
+        }
     }
     Ok(())
 }
@@ -786,13 +795,14 @@ struct Page {
     more: bool,
 }
 
-/// Run the statement and keep rows `offset..offset + limit`: the skipped
-/// prefix is stepped past without reading a cell, so memory holds one page.
+/// Run the statement and keep rows `offset..offset + limit`, or every row past
+/// `offset` when `limit` is `None`: the skipped prefix is stepped past without
+/// reading a cell, so memory holds one page.
 async fn execute(
     db: &LocalDb,
     sql: String,
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
     read: crate::storage::AdHocRead,
 ) -> DbResult<Page> {
     db.read_ad_hoc(read, move |conn| {
@@ -808,7 +818,7 @@ async fn execute(
                     skipped += 1;
                     continue;
                 }
-                if out.len() >= limit {
+                if limit.is_some_and(|limit| out.len() >= limit) {
                     more = true;
                     break;
                 }
@@ -1079,17 +1089,19 @@ pub(super) async fn run(
     grant: &SearchGrant,
     sql: &str,
     params: &[QueryParam],
+    limits: ReadLimits,
     started: Instant,
 ) -> Result<RecordPage, String> {
-    let limit = parse_limit(params, DEFAULT_ROWS, MAX_ROWS)?;
+    let limit = parse_limit(params, limits, DEFAULT_ROWS, MAX_ROWS)?;
+    let paged = limits == ReadLimits::Paged;
     let offset = parse_offset(
         params,
-        MAX_SQL_OFFSET,
+        paged.then_some(MAX_SQL_OFFSET),
         "page deeper with a WHERE on an ordered column (created_at < the last value seen) \
          instead",
     )?;
     let statement = sql.trim().trim_end_matches(';').trim();
-    let plan = plan(statement, grant)?;
+    let plan = plan(statement, grant, limits)?;
     let db = &orch.db.local;
     let index = &orch.db.search_index;
 
@@ -1106,9 +1118,14 @@ pub(super) async fn run(
         let args = FilterArgs::parse(pairs, "hits()")?;
         let filters = index_filters(db, scope, &args, grant).await?;
         let found = index
-            .search_keys(&call.query, &filters, Some(&scope.project_ids), HITS_CAP)
+            .search_keys(
+                &call.query,
+                &filters,
+                Some(&scope.project_ids),
+                paged.then_some(HITS_CAP),
+            )
             .map_err(|error| format!("hits('{}') failed: {error}", call.query))?;
-        if found.matched > HITS_CAP {
+        if paged && found.matched > HITS_CAP {
             notes.push(format!(
                 "hits('{}') matched {}; ranked top {HITS_CAP} used; push filters into its second \
                  argument",
@@ -1158,7 +1175,7 @@ pub(super) async fn run(
         out.push('\n');
         out.push_str(
             &row.into_iter()
-                .map(crate::resources::render_sql_value)
+                .map(|value| crate::resources::render_sql_value(value, limits))
                 .collect::<Vec<_>>()
                 .join("\t"),
         );
@@ -1205,7 +1222,7 @@ mod tests {
             "WITH t AS (SELECT key FROM documents) SELECT count(*) FROM t",
             "EXPLAIN QUERY PLAN SELECT key FROM documents WHERE thread = 'harness'",
         ] {
-            plan(sql, &agent).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            plan(sql, &agent, ReadLimits::Paged).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
         for (sql, grant, refusal) in [
             ("SELECT * FROM issues", &agent, "not a table here"),
@@ -1290,7 +1307,7 @@ mod tests {
             ),
             ("SELECT key FROM documents WHERE kind = 'x'", &agent, ""),
         ] {
-            match plan(sql, grant) {
+            match plan(sql, grant, ReadLimits::Paged) {
                 Ok(_) if refusal.is_empty() => {}
                 Ok(_) => panic!("{sql} must be refused ({refusal})"),
                 Err(error) => assert!(
@@ -1302,7 +1319,23 @@ mod tests {
 
         let statement =
             "WITH RECURSIVE t(n) AS (SELECT 1) SELECT n FROM t, hits('a', 'kind=post') h";
-        let planned = plan(statement, &agent).unwrap();
+        // A read from code sizes its own result, so a lazy column needs no
+        // LIMIT; the rules that keep its placeholder untested still hold.
+        for sql in [
+            "SELECT body FROM documents",
+            "SELECT * FROM documents LIMIT 500",
+        ] {
+            plan(sql, &agent, ReadLimits::Whole).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for sql in [
+            "SELECT key, body FROM documents ORDER BY 2",
+            "SELECT key FROM documents WHERE body LIKE '%x%'",
+            "WITH t AS (SELECT key, body AS b FROM documents) SELECT key, b FROM t",
+        ] {
+            assert!(plan(sql, &agent, ReadLimits::Whole).is_err(), "{sql}");
+        }
+
+        let planned = plan(statement, &agent, ReadLimits::Paged).unwrap();
         let rewritten = rewrite(statement, &planned, "v AS (SELECT 1)");
         assert!(
             rewritten.starts_with("WITH RECURSIVE v AS (SELECT 1),\n t(n) AS (SELECT 1)"),
@@ -1359,7 +1392,7 @@ mod tests {
             &metadata,
             "SELECT key FROM search_documents ORDER BY key".into(),
             1,
-            1,
+            Some(1),
             read(),
         )
         .await
@@ -1370,7 +1403,7 @@ mod tests {
             &metadata,
             "SELECT key FROM search_documents".into(),
             3,
-            1,
+            Some(1),
             read(),
         )
         .await
@@ -1380,7 +1413,9 @@ mod tests {
             key: "offset".into(),
             value: usize::MAX.to_string(),
         }];
-        let refusal = parse_offset(&overflow, MAX_SQL_OFFSET, "why").unwrap_err();
+        let refusal = parse_offset(&overflow, Some(MAX_SQL_OFFSET), "why").unwrap_err();
         assert!(refusal.contains("from 0 to 100000"), "{refusal}");
+        // A read from code has no offset ceiling.
+        assert_eq!(parse_offset(&overflow, None, "why"), Ok(usize::MAX));
     }
 }

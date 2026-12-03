@@ -730,12 +730,12 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
     let home = crate::resources::feed::resolve_feed_home(&db, &db, "cairn", 0, 0, "ui", None)
         .await
         .unwrap();
-    let first = db.issue_feed_page(&home, 2).await.unwrap();
+    let first = db.issue_feed_page(&home, Some(2)).await.unwrap();
     let shown =
         |page: &crate::storage::FeedPage| page.posts.iter().map(|p| p.id).collect::<Vec<_>>();
     assert_eq!(shown(&first), ids[..2]);
     assert_eq!(first.remaining_unread, 1);
-    let again = db.issue_feed_page(&home, 2).await.unwrap();
+    let again = db.issue_feed_page(&home, Some(2)).await.unwrap();
     assert_eq!(
         shown(&again),
         ids[..2],
@@ -752,7 +752,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
         }
     );
     assert_eq!(
-        shown(&db.issue_feed_page(&home, 2).await.unwrap()),
+        shown(&db.issue_feed_page(&home, Some(2)).await.unwrap()),
         ids[2..]
     );
 }

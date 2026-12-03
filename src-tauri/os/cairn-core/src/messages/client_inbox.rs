@@ -22,10 +22,11 @@ use crate::models::Message;
 use crate::orchestrator::served_api::clients;
 use crate::orchestrator::Orchestrator;
 
-/// Messages a read lists when it names no limit.
-pub const DEFAULT_LIMIT: i64 = 50;
-/// The most a read lists.
-pub const MAX_LIMIT: i64 = 500;
+/// Messages a model-facing read lists when it names no limit; a read from
+/// code lists every message.
+pub const DEFAULT_LIMIT: usize = 50;
+/// The most a model-facing read, or one watch answer, lists.
+pub const MAX_LIMIT: usize = 500;
 /// How long a watch waits before answering `pending`, inside the HTTP and
 /// CLI budgets every other watch keeps.
 const WATCH_BUDGET: Duration = Duration::from_secs(290);
@@ -60,6 +61,7 @@ pub(crate) async fn render(
     client_id: &str,
     since: Option<i64>,
     limit: Option<i64>,
+    limits: crate::resources::paging::ReadLimits,
 ) -> String {
     let client = match clients::find(&orch.db.local, client_id).await {
         Ok(Some(client)) => client,
@@ -70,7 +72,8 @@ pub(crate) async fn render(
         }
         Err(error) => return error,
     };
-    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let requested = limit.map(|limit| usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
+    let limit = limits.limit(requested, DEFAULT_LIMIT, Some(MAX_LIMIT));
     let (messages, cursor) =
         match query_client_inbox(&orch.db.local, &client.id, InboxSide::Both, since, limit).await {
             Ok(page) => page,
@@ -107,7 +110,7 @@ pub(crate) async fn render(
     out.push_str(&format!(
         "Read newer with {uri}/messages?since={last}, or wait for a reply with watch on {uri}/messages.\n"
     ));
-    if messages.len() as i64 == limit {
+    if let Some(limit) = limit.filter(|limit| messages.len() == *limit) {
         out.push_str(&format!(
             "This page is full ({limit}); more may follow `since={last}`.\n"
         ));
@@ -134,7 +137,7 @@ pub(crate) async fn watch(orch: &Orchestrator, client_id: &str, since: Option<i6
             client_id,
             InboxSide::Replies,
             since,
-            MAX_LIMIT,
+            Some(MAX_LIMIT),
         )
     };
     let answer = |(messages, cursor): (Vec<Message>, Option<i64>)| {

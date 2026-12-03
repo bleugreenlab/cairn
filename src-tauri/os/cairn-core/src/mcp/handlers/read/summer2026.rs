@@ -208,6 +208,7 @@ mod tests {
             line_window: None,
             only_matching: None,
             lines_unaddressable: false,
+            whole_lines: false,
         }
     }
 
