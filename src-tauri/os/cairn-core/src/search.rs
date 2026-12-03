@@ -487,7 +487,11 @@ fn candidate_limit(filters: &SearchFilters, limit: usize) -> usize {
 ///
 /// `issue` and `since` DO carry over, and are applied in [`semantic_hits`].
 fn semantic_applies(filters: &SearchFilters) -> bool {
-    includes_events(filters) && filters.role.is_none() && !filters.title_only
+    includes_events(filters)
+        && filters.role.is_none()
+        && !filters.title_only
+        // A turn's coordinates carry no thread yet, so the lane cannot honor one.
+        && filters.thread_id.is_none()
 }
 
 fn includes_events(filters: &SearchFilters) -> bool {
@@ -1363,6 +1367,7 @@ mod tests {
             Some(SearchFilters {
                 project_id: Some("project-1".to_string()),
                 issue_id: Some("issue-1".to_string()),
+                thread_id: None,
                 content_types: Some(vec!["comment".to_string()]),
                 role: None,
                 title_only: false,

@@ -121,6 +121,9 @@ pub struct SearchFilters {
     pub project_id: Option<String>,
     /// Filter to specific issue
     pub issue_id: Option<String>,
+    /// Filter to everything under one thread, by thread id: its own chat, and
+    /// the documents of its issues and their sub-issues.
+    pub thread_id: Option<String>,
     /// Filter to specific content types
     pub content_types: Option<Vec<String>>,
     /// Filter to an author-role facet: `assistant`/`user`/`tool` for events,

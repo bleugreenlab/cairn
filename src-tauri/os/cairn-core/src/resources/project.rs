@@ -2067,6 +2067,7 @@ pub(super) async fn read_project_search(
             "role",
             "in",
             "issue",
+            "thread",
         ]
         .contains(&param.key.as_str())
     }) {
@@ -2119,10 +2120,14 @@ pub(super) async fn read_project_search(
         None => None,
     };
 
+    // `thread=NAME` or a canonical thread URI scopes the search to everything
+    // under that thread: one indexed term, resolved to the thread id here once.
+    let thread_ref = find_query_value(params, "thread").map(|raw| raw.trim().to_string());
+
     // The lookups only: the index drain and the search itself (whose semantic
     // lane calls the embedder) run after this read has released.
     let requested_key = project_key.to_owned();
-    let (project_ctx, issue_id) = match read_resource(&routed_db, move |conn| {
+    let (project_ctx, issue_id, thread_id) = match read_resource(&routed_db, move |conn| {
         Box::pin(async move {
             let project_ctx = lookup_project_by_key(conn, &requested_key).await?;
             let issue_id = match issue_number {
@@ -2141,7 +2146,20 @@ pub(super) async fn read_project_search(
                 }
                 None => None,
             };
-            Ok((project_ctx, issue_id))
+            let thread_id = match thread_ref {
+                Some(thread_ref) => Some(
+                    search_thread_id(conn, &project_ctx.project_id, &thread_ref)
+                        .await?
+                        .ok_or_else(|| {
+                            format!(
+                                "Thread '{thread_ref}' not found in project {}",
+                                project_ctx.project_key
+                            )
+                        })?,
+                ),
+                None => None,
+            };
+            Ok((project_ctx, issue_id, thread_id))
         })
     })
     .await
@@ -2153,6 +2171,7 @@ pub(super) async fn read_project_search(
     let filters = crate::models::SearchFilters {
         project_id: Some(project_ctx.project_id),
         issue_id,
+        thread_id,
         content_types,
         role,
         title_only,
@@ -2184,6 +2203,37 @@ pub(super) async fn read_project_search(
             Some(project_ctx.project_key.as_str()),
         ),
         Err(error) => format!("Search failed: {error}"),
+    }
+}
+
+/// The id of the thread a search's `thread=` names in this project: a thread
+/// URI, or a bare thread name.
+async fn search_thread_id(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    thread_ref: &str,
+) -> Result<Option<String>, String> {
+    if thread_ref.starts_with("cairn:") {
+        let resolved = crate::threads::resolve_parent_thread_uri_conn(conn, thread_ref)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(resolved
+            .filter(|(_, thread_project_id, _)| thread_project_id == project_id)
+            .map(|(thread_id, _, _)| thread_id));
+    }
+    let mut rows = conn
+        .query(
+            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
+            cairn_db::turso::params![project_id, thread_ref],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    match rows.next().await.map_err(|error| error.to_string())? {
+        Some(row) => row
+            .get::<String>(0)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        None => Ok(None),
     }
 }
 

@@ -201,6 +201,7 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("search_issues_insert", "issues", SEARCH_OUTBOX),
     trigger("search_issues_update", "issues", SEARCH_OUTBOX),
     trigger("search_issues_delete", "issues", SEARCH_OUTBOX),
+    trigger("search_issues_thread_edge", "issues", SEARCH_OUTBOX),
     trigger("search_comments_insert", "comments", SEARCH_OUTBOX),
     trigger("search_comments_update", "comments", SEARCH_OUTBOX),
     trigger("search_comments_delete", "comments", SEARCH_OUTBOX),

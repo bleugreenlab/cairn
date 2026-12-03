@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::{
@@ -7,7 +8,7 @@ use std::sync::{
 
 use crate::models::{SearchContentType, SearchFilters};
 use serde_json::Value as JsonValue;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{DocSetCollector, TopDocs};
 use tantivy::query::{
     BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery,
 };
@@ -56,6 +57,8 @@ pub struct SearchIndexHit {
     pub project_id: String,
     pub issue_id: Option<String>,
     pub job_id: Option<String>,
+    /// The thread the document belongs to (see [`ThreadOwners`]).
+    pub thread_id: Option<String>,
     /// Author-role facet (see `SearchFilters::role`); empty when not applicable.
     role: String,
     pub title: String,
@@ -89,6 +92,7 @@ impl SearchIndexHit {
             project_id,
             issue_id,
             job_id,
+            thread_id: None,
             role: String::new(),
             title,
             snippet,
@@ -105,6 +109,8 @@ struct SearchDocument {
     project_id: String,
     issue_id: Option<String>,
     job_id: Option<String>,
+    /// Set by [`ThreadOwners::tag`] after the document's source row is read.
+    thread_id: Option<String>,
     role: String,
     title: String,
     body: String,
@@ -133,6 +139,12 @@ impl SearchOutboxEntry {
             && self.source_table == JOB_EVENTS_OUTBOX_TABLE
             && self.content_type == SearchContentType::Event
     }
+
+    /// An [`ISSUE_THREAD_OUTBOX_TABLE`] row: re-tag the documents of the issue
+    /// named by `source_id` and of its descendants with their current thread.
+    fn retags_issue_thread(&self) -> bool {
+        self.source_table == ISSUE_THREAD_OUTBOX_TABLE
+    }
 }
 
 /// The outbox `source_table` of a job-scoped delete: a `delete` op of content
@@ -140,6 +152,14 @@ impl SearchOutboxEntry {
 /// that job. Owner deletion queues it for runs whose events were archived into
 /// history packs, which no hot delete trigger can name one by one.
 pub const JOB_EVENTS_OUTBOX_TABLE: &str = "jobs";
+
+/// The outbox `source_table` of a thread re-tag: an `upsert` whose `source_id`
+/// is an issue id. The `search_issues_thread_edge` trigger queues one whenever
+/// an issue's `parent_issue_id` or `parent_thread_id` changes, from whichever
+/// write site, because that moves the thread of the issue's documents and of
+/// every descendant's. The drain rewrites those documents from their stored
+/// fields, so archived events move without being reconstructed.
+pub const ISSUE_THREAD_OUTBOX_TABLE: &str = "issue_thread";
 
 /// The event types the index holds.
 const INDEXED_EVENT_TYPES: [&str; 4] = ["assistant", "text", "tool_result", "user"];
@@ -169,6 +189,7 @@ struct SearchFields {
     project_id: Field,
     issue_id: Field,
     job_id: Field,
+    thread_id: Field,
     role: Field,
     title: Field,
     body: Field,
@@ -264,6 +285,9 @@ impl SearchIndex {
         // gitcoord/zstd stub would index nothing). Live `full` events pass
         // through reconstruction untouched.
         snapshot.documents.extend(load_event_documents(db).await?);
+        ThreadOwners::load_all(db)
+            .await?
+            .tag_all(&mut snapshot.documents);
         let indexed_count = snapshot.documents.len();
 
         {
@@ -299,6 +323,9 @@ impl SearchIndex {
         for (idx, db) in dbs.iter().enumerate() {
             let mut snapshot = load_rebuild_snapshot(db).await?;
             snapshot.documents.extend(load_event_documents(db).await?);
+            ThreadOwners::load_all(db)
+                .await?
+                .tag_all(&mut snapshot.documents);
             pending.push((idx, snapshot.pending_outbox_ids));
             all_documents.extend(snapshot.documents);
         }
@@ -389,8 +416,23 @@ impl SearchIndex {
         }
 
         let mut prepared = Vec::with_capacity(entries.len());
+        // Acknowledged without a document of their own: skipped entries, and
+        // thread re-tags, which apply after the documents commit.
         let mut skipped_ids: Vec<String> = Vec::new();
+        let mut retagged_issues: Vec<String> = Vec::new();
         for entry in entries {
+            if entry.retags_issue_thread() {
+                // Authorized by the issue row's project: the issue's own
+                // document may not be indexed yet.
+                let project = issue_project(db, &entry.source_id).await?;
+                if project.is_some_and(|project| {
+                    project_ids.is_none_or(|projects| projects.contains(&project))
+                }) {
+                    retagged_issues.push(entry.source_id.clone());
+                }
+                skipped_ids.push(entry.id);
+                continue;
+            }
             let document = if entry.op == SearchOutboxOp::Upsert {
                 let hot_event = match entry.content_type {
                     SearchContentType::Event => Some(self.hot_event(db, &entry.source_id).await?),
@@ -450,6 +492,21 @@ impl SearchIndex {
             prepared.push((entry, document));
         }
 
+        let owners = ThreadOwners::load_for(
+            db,
+            prepared
+                .iter()
+                .filter_map(|(_, document)| document.as_ref()),
+        )
+        .await?;
+        for document in prepared
+            .iter_mut()
+            .filter_map(|(_, document)| document.as_mut())
+        {
+            owners.tag(document);
+        }
+        let retags = issue_subtree_threads(db, retagged_issues).await?;
+
         let mut applied_ids: Vec<String> =
             prepared.iter().map(|(entry, _)| entry.id.clone()).collect();
         applied_ids.extend(skipped_ids);
@@ -476,8 +533,49 @@ impl SearchIndex {
         }
 
         self.reader.reload()?;
+        if !retags.is_empty() {
+            self.retag_issue_documents(&retags)?;
+        }
         mark_applied(db, &applied_ids).await?;
         Ok(applied_ids.len())
+    }
+
+    /// Rewrite the thread of every indexed document of each issue, from the
+    /// document's stored fields. It reads the index only after this drain's
+    /// upserts have committed: re-adding a copy read before them would put back
+    /// the content they replaced.
+    fn retag_issue_documents(&self, threads: &HashMap<String, Option<String>>) -> DbResult<()> {
+        let searcher = self.reader.searcher();
+        let mut retagged = Vec::new();
+        for (issue_id, thread_id) in threads {
+            let query = self.exact_filter_query(self.fields.issue_id, issue_id);
+            for address in searcher.search(query.as_ref(), &DocSetCollector)? {
+                let mut document =
+                    self.stored_document(&searcher.doc::<TantivyDocument>(address)?)?;
+                if document.thread_id != *thread_id {
+                    document.thread_id = thread_id.clone();
+                    retagged.push(document);
+                }
+            }
+        }
+        if retagged.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut writer = self.writer.lock().map_err(|error| {
+                DbError::Search(format!("search writer lock poisoned: {error}"))
+            })?;
+            for document in retagged {
+                writer.delete_term(Term::from_field_text(
+                    self.fields.source_key,
+                    &source_key(&document.content_type, &document.source_id),
+                ));
+                writer.add_document(self.tantivy_document(document))?;
+            }
+            writer.commit()?;
+        }
+        self.reader.reload()?;
+        Ok(())
     }
 
     pub fn search(
@@ -712,6 +810,13 @@ impl SearchIndex {
             ));
         }
 
+        if let Some(ref thread_id) = filters.thread_id {
+            clauses.push((
+                Occur::Must,
+                self.exact_filter_query(self.fields.thread_id, thread_id),
+            ));
+        }
+
         if let Some(ref content_types) = filters.content_types {
             let type_clauses = content_types
                 .iter()
@@ -865,11 +970,34 @@ impl SearchIndex {
         doc.add_text(self.fields.project_id, document.project_id);
         doc.add_text(self.fields.issue_id, document.issue_id.unwrap_or_default());
         doc.add_text(self.fields.job_id, document.job_id.unwrap_or_default());
+        doc.add_text(
+            self.fields.thread_id,
+            document.thread_id.unwrap_or_default(),
+        );
         doc.add_text(self.fields.role, document.role);
         doc.add_text(self.fields.title, document.title);
         doc.add_text(self.fields.body, document.body);
         doc.add_i64(self.fields.created_at, document.created_at);
         doc
+    }
+
+    /// The document an indexed copy was built from. Every field is stored, so
+    /// this round-trips through [`Self::tantivy_document`].
+    fn stored_document(&self, doc: &TantivyDocument) -> DbResult<SearchDocument> {
+        Ok(SearchDocument {
+            source_id: doc_text(doc, self.fields.source_id)?,
+            content_type: doc_text(doc, self.fields.content_type)?
+                .parse::<SearchContentType>()
+                .map_err(DbError::Search)?,
+            project_id: doc_text(doc, self.fields.project_id)?,
+            issue_id: empty_to_none(doc_text(doc, self.fields.issue_id)?),
+            job_id: empty_to_none(doc_text(doc, self.fields.job_id)?),
+            thread_id: empty_to_none(doc_text(doc, self.fields.thread_id)?),
+            role: doc_text(doc, self.fields.role)?,
+            title: doc_text(doc, self.fields.title)?,
+            body: doc_text(doc, self.fields.body)?,
+            created_at: doc_i64(doc, self.fields.created_at)?,
+        })
     }
 
     fn hit_from_doc(
@@ -894,6 +1022,7 @@ impl SearchIndex {
             project_id: doc_text(doc, self.fields.project_id)?,
             issue_id: empty_to_none(doc_text(doc, self.fields.issue_id)?),
             job_id: empty_to_none(doc_text(doc, self.fields.job_id)?),
+            thread_id: empty_to_none(doc_text(doc, self.fields.thread_id)?),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
             snippet: if snippet.is_empty() {
@@ -916,6 +1045,7 @@ fn search_schema() -> Schema {
     builder.add_text_field("project_id", stored_string.clone());
     builder.add_text_field("issue_id", stored_string.clone());
     builder.add_text_field("job_id", stored_string.clone());
+    builder.add_text_field("thread_id", stored_string.clone());
     builder.add_text_field("role", stored_string);
     builder.add_text_field("title", TEXT | STORED);
     builder.add_text_field("body", TEXT | STORED);
@@ -935,6 +1065,7 @@ fn search_fields(schema: &Schema) -> DbResult<SearchFields> {
         project_id: schema.get_field("project_id")?,
         issue_id: schema.get_field("issue_id")?,
         job_id: schema.get_field("job_id")?,
+        thread_id: schema.get_field("thread_id")?,
         role: schema.get_field("role")?,
         title: schema.get_field("title")?,
         body: schema.get_field("body")?,
@@ -1011,6 +1142,170 @@ fn source_query(source_table: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Which thread each indexed document belongs to. A document of a thread's own
+/// job (its chat events and artifacts) belongs to that thread. Any other
+/// document belongs to its issue's thread: the issue's own `parent_thread_id`,
+/// or for a sub-issue without one, the nearest ancestor's through
+/// `parent_issue_id`. Only the index derives the sub-issue's thread; its row
+/// keeps no thread edge, since its attention routes to its parent issue.
+#[derive(Debug, Default)]
+struct ThreadOwners {
+    jobs: HashMap<String, String>,
+    issues: HashMap<String, String>,
+}
+
+/// Every thread job.
+const THREAD_JOBS_SQL: &str = "SELECT id, thread_id FROM jobs WHERE thread_id IS NOT NULL";
+
+/// One job's thread.
+const JOB_THREAD_SQL: &str = "SELECT thread_id FROM jobs WHERE id = ?1 AND thread_id IS NOT NULL";
+
+/// Every issue that has a thread, own or inherited, walked down from the
+/// thread-parented issues. Each step seeks `idx_issues_parent_id`, and `UNION`
+/// ends the walk even over a parent cycle.
+const ISSUE_THREADS_SQL: &str = "WITH RECURSIVE owner(id, thread_id) AS (
+         SELECT id, parent_thread_id FROM issues WHERE parent_thread_id IS NOT NULL
+         UNION
+         SELECT child.id, owner.thread_id
+           FROM owner JOIN issues child ON child.parent_issue_id = owner.id
+          WHERE child.parent_thread_id IS NULL
+     )
+     SELECT id, thread_id FROM owner";
+
+/// One issue's thread: its own, else the nearest ancestor's. The walk stops at
+/// the first issue with a thread, so at most one row carries one.
+const ISSUE_THREAD_SQL: &str = "WITH RECURSIVE up(id, parent_issue_id, thread_id, depth) AS (
+         SELECT id, parent_issue_id, parent_thread_id, 0 FROM issues WHERE id = ?1
+         UNION ALL
+         SELECT parent.id, parent.parent_issue_id, parent.parent_thread_id, up.depth + 1
+           FROM up JOIN issues parent ON parent.id = up.parent_issue_id
+          WHERE up.thread_id IS NULL AND up.depth < 64
+     )
+     SELECT thread_id FROM up WHERE thread_id IS NOT NULL LIMIT 1";
+
+/// An issue (`?1`, whose thread is `?2`) and every descendant, each with the
+/// thread it inherits unless it carries its own.
+const ISSUE_SUBTREE_THREADS_SQL: &str = "WITH RECURSIVE sub(id, thread_id) AS (
+         SELECT ?1, ?2
+         UNION
+         SELECT child.id, COALESCE(child.parent_thread_id, sub.thread_id)
+           FROM sub JOIN issues child ON child.parent_issue_id = sub.id
+     )
+     SELECT id, thread_id FROM sub";
+
+impl ThreadOwners {
+    /// Owners for a whole rebuild: two reads, however many documents.
+    async fn load_all(db: &LocalDb) -> DbResult<Self> {
+        let pair = |row: &turso::Row| Ok((row.text(0)?, row.text(1)?));
+        let jobs = db.query_all(THREAD_JOBS_SQL, (), pair).await?;
+        let issues = db.query_all(ISSUE_THREADS_SQL, (), pair).await?;
+        Ok(Self {
+            jobs: jobs.into_iter().collect(),
+            issues: issues.into_iter().collect(),
+        })
+    }
+
+    /// Owners for the jobs and issues an incremental drain's documents name.
+    async fn load_for<'a>(
+        db: &LocalDb,
+        documents: impl Iterator<Item = &'a SearchDocument>,
+    ) -> DbResult<Self> {
+        let mut job_ids = BTreeSet::new();
+        let mut issue_ids = BTreeSet::new();
+        for document in documents {
+            job_ids.extend(document.job_id.clone());
+            issue_ids.extend(document.issue_id.clone());
+        }
+        if job_ids.is_empty() && issue_ids.is_empty() {
+            return Ok(Self::default());
+        }
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut owners = Self::default();
+                for job_id in job_ids {
+                    let mut rows = conn.query(JOB_THREAD_SQL, (job_id.as_str(),)).await?;
+                    if let Some(row) = rows.next().await? {
+                        owners.jobs.insert(job_id, row.text(0)?);
+                    }
+                }
+                for issue_id in issue_ids {
+                    let mut rows = conn.query(ISSUE_THREAD_SQL, (issue_id.as_str(),)).await?;
+                    if let Some(row) = rows.next().await? {
+                        owners.issues.insert(issue_id, row.text(0)?);
+                    }
+                }
+                Ok(owners)
+            })
+        })
+        .await
+    }
+
+    fn tag(&self, document: &mut SearchDocument) {
+        document.thread_id = document
+            .job_id
+            .as_ref()
+            .and_then(|job_id| self.jobs.get(job_id))
+            .or_else(|| {
+                document
+                    .issue_id
+                    .as_ref()
+                    .and_then(|issue_id| self.issues.get(issue_id))
+            })
+            .cloned();
+    }
+
+    fn tag_all(&self, documents: &mut [SearchDocument]) {
+        for document in documents {
+            self.tag(document);
+        }
+    }
+}
+
+/// The current thread of each named issue and of every descendant, keyed by
+/// issue id (`None` for an issue under no thread).
+async fn issue_subtree_threads(
+    db: &LocalDb,
+    issue_ids: Vec<String>,
+) -> DbResult<HashMap<String, Option<String>>> {
+    if issue_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let issue_ids: BTreeSet<String> = issue_ids.into_iter().collect();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut threads = HashMap::new();
+            for issue_id in issue_ids {
+                let mut rows = conn.query(ISSUE_THREAD_SQL, (issue_id.as_str(),)).await?;
+                let thread_id = match rows.next().await? {
+                    Some(row) => Some(row.text(0)?),
+                    None => None,
+                };
+                drop(rows);
+                let mut rows = conn
+                    .query(
+                        ISSUE_SUBTREE_THREADS_SQL,
+                        turso::params![issue_id.as_str(), thread_id.as_deref()],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    threads.insert(row.text(0)?, row.opt_text(1)?);
+                }
+            }
+            Ok(threads)
+        })
+    })
+    .await
+}
+
+async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>> {
+    db.query_opt(
+        "SELECT project_id FROM issues WHERE id = ?1",
+        (issue_id.to_string(),),
+        |row| row.text(0),
+    )
+    .await
 }
 
 /// Rebuild sources that are safe to read straight from SQL. Events are handled
@@ -1219,6 +1514,7 @@ fn event_search_document(
         project_id,
         issue_id,
         job_id,
+        thread_id: None,
         role,
         title: event.event_type,
         body: normalize_search_body(&body),
@@ -1336,6 +1632,7 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         project_id,
         issue_id: row.opt_text(3)?,
         job_id: row.opt_text(4)?,
+        thread_id: None,
         role,
         title,
         body: normalize_search_body(&body),
@@ -1469,6 +1766,12 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
 
     if let Some(ref issue_id) = filters.issue_id {
         if hit.issue_id.as_ref() != Some(issue_id) {
+            return false;
+        }
+    }
+
+    if let Some(ref thread_id) = filters.thread_id {
+        if hit.thread_id.as_ref() != Some(thread_id) {
             return false;
         }
     }
@@ -1640,6 +1943,62 @@ mod tests {
             assert_eq!(hot_events(&fixture.db).await, 0);
             fixture.index.rebuild(&fixture.db).await.unwrap();
             assert_eq!(found(&fixture.index), before);
+
+            // Each document carries its thread: a thread job's own, else its
+            // issue's, inherited by a sub-issue. A parent edge change re-tags
+            // the issue's and its sub-issue's documents, archived events too.
+            fixture
+                .db
+                .execute_script(
+                    "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                       VALUES ('th-a', 'p', 'alpha', 1, 1), ('th-b', 'p', 'beta', 1, 1);
+                     UPDATE runs SET issue_id = 'issue-1';
+                     UPDATE issues SET parent_thread_id = 'th-a' WHERE id = 'issue-1';
+                     INSERT INTO issues(id, project_id, number, title, parent_issue_id, created_at, updated_at)
+                       VALUES ('issue-2', 'p', 2, 'the sub task', 'issue-1', 1, 1);
+                     INSERT INTO jobs(id, project_id, status, thread_id, created_at, updated_at)
+                       VALUES ('job-th', 'p', 'complete', 'th-b', 1, 1);
+                     INSERT INTO artifacts(id, job_id, artifact_type, data, created_at, updated_at)
+                       VALUES ('art-th', 'job-th', 'plan', '{\"content\":\"the task notes\"}', 1, 1);",
+                )
+                .await
+                .unwrap();
+            fixture.index.rebuild(&fixture.db).await.unwrap();
+            let under = |thread: &str| -> Vec<String> {
+                let filters = SearchFilters {
+                    thread_id: Some(thread.to_string()),
+                    ..Default::default()
+                };
+                let mut ids: Vec<String> = fixture
+                    .index
+                    .search("task", Some(filters))
+                    .unwrap()
+                    .into_iter()
+                    .inspect(|hit| assert_eq!(hit.thread_id.as_deref(), Some(thread)))
+                    .map(|hit| hit.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let mut issue_one = vec![fixture.events.plain.clone(), "issue-2".to_string()];
+            issue_one.sort();
+            assert_eq!(under("th-a"), issue_one);
+            assert_eq!(under("th-b"), vec!["art-th".to_string()]);
+
+            fixture
+                .db
+                .execute(
+                    "UPDATE issues SET parent_thread_id = 'th-b' WHERE id = 'issue-1'",
+                    (),
+                )
+                .await
+                .unwrap();
+            fixture.index.apply_pending(&fixture.db).await.unwrap();
+            assert!(under("th-a").is_empty());
+            let mut moved = issue_one;
+            moved.push("art-th".to_string());
+            moved.sort();
+            assert_eq!(under("th-b"), moved);
         }
 
         #[tokio::test]
