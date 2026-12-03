@@ -857,6 +857,34 @@ checks:
       platforms:
       - macos
       notify: testing
+  # Keep the desktop app in its own non-test invocation: --all-targets enables
+  # dev-dependency features, and selecting cairn-core alongside it can unify
+  # tokio/macros into the app and hide a dependency the rebuild cannot compile.
+  macos-app-compile:
+    command: bun run scripts/ensure-sidecar.ts && cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - macos
+    when: main
+    policy: advisory
+    scope: rust:cairn
+    impact:
+    - scripts/ensure-sidecar.ts
+    - scripts/main-checkout.ts
+    - scripts/rust-cache-env.ts
+    - scripts/build-cmd.ts
+    - scripts/fetch-*.ts
+    - scripts/stage-workflow-runtime.ts
+    - scripts/build-page-render.ts
+    - scripts/build-rebuild-actor.ts
+    - scripts/lib/**
+    mainCadence:
+      platforms:
+      - macos
+      notify: testing
   # The platform test selections (cairn/7557): the tests that exist because of
   # `cfg(target_os = ...)` code, in crates whose dependency closures stop below
   # cairn-core, so each lane compiles in seconds to minutes rather than the

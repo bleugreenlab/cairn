@@ -2598,6 +2598,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "agy-pin"
             | "uri-wasm"
             | "macos-tests"
+            | "macos-app-compile"
             | "windows-tests"
             | "third-party-notices" => &["bun", "rust"],
             "executor-windows-check" | "macos-compile" => &["rust"],
