@@ -428,9 +428,14 @@ pub(super) async fn dispatch(
                 format!("Would apply {} statements to {uri}", statements.len())
             } else {
                 let statement_count = statements.len();
-                let outcome = apply_write(&scope, statements, orch.services.emitter.as_ref())
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                let outcome = apply_write(
+                    &scope,
+                    statements,
+                    orch.services.emitter.as_ref(),
+                    &orch.db.local,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 format!(
                     "Applied {statement_count} statements to {uri} ({} rows changed)",
                     outcome.changed
@@ -489,9 +494,14 @@ pub(super) async fn dispatch(
             if dry_run {
                 format!("Would {would} {count} row(s) into {collection}")
             } else {
-                let outcome = apply_write(&scope, statements, orch.services.emitter.as_ref())
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                let outcome = apply_write(
+                    &scope,
+                    statements,
+                    orch.services.emitter.as_ref(),
+                    &orch.db.local,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 let unaddressed = format!(
                     "`{table}` has a composite (or no) primary key, so its rows have no URI"
                 );
@@ -611,9 +621,14 @@ pub(super) async fn dispatch(
                     verb.to_ascii_lowercase()
                 )
             } else {
-                let outcome = apply_write(&scope, vec![statement], orch.services.emitter.as_ref())
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                let outcome = apply_write(
+                    &scope,
+                    vec![statement],
+                    orch.services.emitter.as_ref(),
+                    &orch.db.local,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 *applied_data = Some(serde_json::json!({ "count": outcome.changed }));
                 cairn_common::adjustment::with_summary(
                     format!("{verb} {} row(s) of {scoped}", outcome.changed),
@@ -696,9 +711,14 @@ pub(super) async fn dispatch(
             if dry_run {
                 format!("Would have {} {row_uri}", verb.to_ascii_lowercase())
             } else {
-                apply_write(&scope, vec![statement], orch.services.emitter.as_ref())
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                apply_write(
+                    &scope,
+                    vec![statement],
+                    orch.services.emitter.as_ref(),
+                    &orch.db.local,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 let summary = format!("{verb} {row_uri}");
                 *applied_data = Some(serde_json::json!({ "uri": row_uri }));
                 cairn_common::adjustment::with_summary(summary, &adjustments)

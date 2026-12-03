@@ -223,36 +223,7 @@ pub(crate) const PROJECT_CONTRACT: ResourceContract = ResourceContract {
     uri_template: "cairn://p/{project}",
     name: "Project overview",
     description: "Project overview with recent issues and status",
-    read_projections: &[
-        ProjectionSpec {
-            key: "search",
-            values: "QUERY (full-text; AND across words, prefix-fuzzy last word, title-boosted, recency-tiebroken)",
-        },
-        ProjectionSpec {
-            key: "content_types",
-            values: "issue,comment,artifact,event,message (comma-separated)",
-        },
-        ProjectionSpec {
-            key: "role",
-            values: "assistant|user|tool (events) | user|agent (comments)",
-        },
-        ProjectionSpec {
-            key: "in",
-            values: "title (match the title field only)",
-        },
-        ProjectionSpec {
-            key: "issue",
-            values: "NUMBER (search within one issue's history)",
-        },
-        ProjectionSpec {
-            key: "limit",
-            values: "N",
-        },
-        ProjectionSpec {
-            key: "since",
-            values: "EPOCH",
-        },
-    ],
+    read_projections: NO_PROJECTIONS,
     related: PROJECT_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {

@@ -193,7 +193,6 @@ async fn camp(
         Some(row) => local
             .list_posts(
                 crate::storage::PostScope::Camp(&row.id),
-                None,
                 0,
                 CONVERSATION_INLINE,
             )

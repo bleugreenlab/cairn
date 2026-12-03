@@ -1,25 +1,35 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 use crate::models::{SearchContentType, SearchFilters};
 use serde_json::Value as JsonValue;
-use tantivy::collector::{DocSetCollector, TopDocs};
+use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
     BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{
-    Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, STORED, STRING, TEXT,
+    Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, FAST, STORED, STRING,
+    TEXT,
 };
 use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::TokenStream;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
+use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
-use super::{DbError, DbResult, LocalDb, RowExt};
+use super::{DbError, DbResult, LocalDb, MigrationRunner, RowExt};
+
+mod documents;
+
+use documents::{Locator, MetaChange};
+pub use documents::{SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION};
+
+/// Pending outbox entries one drain applies: one index commit and one
+/// metadata transaction per batch, however long the queue.
+const DRAIN_BATCH: usize = 2000;
 
 const INDEX_WRITER_MEMORY_BUDGET: usize = 50_000_000;
 
@@ -52,6 +62,9 @@ const RECENCY_HALF_LIFE_SECS: f64 = 60.0 * 60.0 * 24.0 * 30.0;
 
 #[derive(Debug, Clone)]
 pub struct SearchIndexHit {
+    /// The document's source key (see [`source_key`]): the key of its
+    /// metadata row.
+    pub key: String,
     pub id: String,
     pub content_type: SearchContentType,
     pub project_id: String,
@@ -87,6 +100,7 @@ impl SearchIndexHit {
         created_at: i64,
     ) -> Self {
         Self {
+            key: source_key(&SearchContentType::Event, &id),
             id,
             content_type: SearchContentType::Event,
             project_id,
@@ -115,6 +129,80 @@ struct SearchDocument {
     title: String,
     body: String,
     created_at: i64,
+    /// An event's turn and session, carried from its row so the locator can
+    /// place it without reading the event (or its pack) again.
+    turn_id: Option<String>,
+    session_id: Option<String>,
+}
+
+/// Ranked keys from [`SearchIndex::search_keys`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchKeyHits {
+    /// `(source key, rank)`, best first.
+    pub hits: Vec<(String, f64)>,
+    /// Every document the query matched, beyond the cap too.
+    pub matched: usize,
+}
+
+/// A document's indexed text, from [`SearchIndex::stored_documents`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredBody {
+    pub body: String,
+    /// A 150-character `<mark>`-highlighted excerpt, when a query was given.
+    pub snippet: Option<String>,
+}
+
+/// One row of a thread's database, as a search document's text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRowDoc {
+    pub table: String,
+    /// The row's primary key (its rowid for a rowid table), as URI text.
+    pub pk: String,
+    /// The row's TEXT columns, one `column: value` line each.
+    pub body: String,
+    /// From a `ts` or `created_at` column when one parses.
+    pub created_at: Option<i64>,
+}
+
+/// Reads thread databases for the index. Thread stores belong to the core
+/// crate, which registers an implementation with
+/// [`SearchIndex::set_thread_row_source`]; without one, thread rows are not
+/// indexed.
+#[async_trait::async_trait]
+pub trait ThreadRowSource: Send + Sync {
+    /// The indexable rows of `table`: those keyed by `pks`, or every row.
+    async fn rows(
+        &self,
+        thread_id: &str,
+        table: &str,
+        pks: Option<&[String]>,
+    ) -> DbResult<Vec<ThreadRowDoc>>;
+    /// The thread's indexable tables: user tables with a single-column
+    /// primary key or a rowid.
+    async fn tables(&self, thread_id: &str) -> DbResult<Vec<String>>;
+}
+
+/// The outbox `source_table` of a thread-database row. `source_id` is
+/// `{thread_id}:{table}:{pk}` for an upsert or delete, and `{thread_id}:{table}`
+/// or `{thread_id}` for a `resync`, which re-reads a table (or every table)
+/// and drops the rows that are gone.
+pub const THREAD_ROWS_OUTBOX_TABLE: &str = "thread_rows";
+
+/// What one drained outbox entry does to the index and the metadata file.
+enum Action {
+    Upsert(Box<SearchDocument>),
+    Delete(String),
+    DeleteJobEvents(String),
+}
+
+/// A search's text query (for snippets) and its filtered query (for retrieval).
+type PreparedQuery = (Box<dyn Query>, Box<dyn Query>);
+
+/// One database's share of a rebuild.
+struct RebuildPart {
+    documents: Vec<SearchDocument>,
+    locator: Locator,
+    pending_outbox_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +267,7 @@ enum HotEvent {
 enum SearchOutboxOp {
     Upsert,
     Delete,
+    Resync,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +294,10 @@ pub struct SearchIndex {
     operation_gate: tokio::sync::Mutex<()>,
     fields: SearchFields,
     needs_rebuild: AtomicBool,
+    /// The metadata file, `<index path>.db`, opened on first use.
+    metadata_path: PathBuf,
+    metadata: tokio::sync::OnceCell<Arc<LocalDb>>,
+    thread_rows: OnceLock<Arc<dyn ThreadRowSource>>,
 }
 
 /// Open the index writer, tolerating a directory write lock that a just-dropped
@@ -237,16 +330,17 @@ impl SearchIndex {
         std::fs::create_dir_all(path)?;
 
         let schema = search_schema();
+        let wanted = serde_json::to_string(&schema).ok();
         let existed = path.join("meta.json").exists();
         let (index, needs_rebuild) = if existed {
             match Index::open_in_dir(path) {
-                Ok(index) if search_fields(&index.schema()).is_ok() => (index, false),
-                Err(_) => {
-                    std::fs::remove_dir_all(path)?;
-                    std::fs::create_dir_all(path)?;
-                    (Index::create_in_dir(path, schema)?, true)
+                // Any difference from the current schema (a field's options
+                // as well as its presence) rebuilds: documents indexed under
+                // the old options would not answer the new queries.
+                Ok(index) if serde_json::to_string(&index.schema()).ok() == wanted => {
+                    (index, false)
                 }
-                Ok(_) => {
+                _ => {
                     std::fs::remove_dir_all(path)?;
                     std::fs::create_dir_all(path)?;
                     (Index::create_in_dir(path, schema)?, true)
@@ -255,6 +349,8 @@ impl SearchIndex {
         } else {
             (Index::create_in_dir(path, schema)?, true)
         };
+        let metadata_path = PathBuf::from(format!("{}.db", path.display()));
+        let needs_rebuild = needs_rebuild || !metadata_path.exists();
         let fields = search_fields(&index.schema())?;
 
         let reader = index
@@ -270,6 +366,9 @@ impl SearchIndex {
             operation_gate: tokio::sync::Mutex::new(()),
             fields,
             needs_rebuild: AtomicBool::new(needs_rebuild),
+            metadata_path,
+            metadata: tokio::sync::OnceCell::new(),
+            thread_rows: OnceLock::new(),
         })
     }
 
@@ -277,32 +376,51 @@ impl SearchIndex {
         self.needs_rebuild.load(Ordering::SeqCst)
     }
 
-    pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
-        let _operation = self.operation_gate.lock().await;
-        let mut snapshot = load_rebuild_snapshot(db).await?;
-        // Events are indexed separately so archived rows reconstruct from git
-        // coordinates before their text is indexed (a SQL json_extract over a
-        // gitcoord/zstd stub would index nothing). Live `full` events pass
-        // through reconstruction untouched.
-        snapshot.documents.extend(load_event_documents(db).await?);
-        ThreadOwners::load_all(db)
-            .await?
-            .tag_all(&mut snapshot.documents);
-        let indexed_count = snapshot.documents.len();
+    /// Register the reader of thread databases. The first registration wins.
+    pub fn set_thread_row_source(&self, source: Arc<dyn ThreadRowSource>) {
+        let _ = self.thread_rows.set(source);
+    }
 
-        {
-            let mut writer = self.writer.lock().map_err(|error| {
-                DbError::Search(format!("search writer lock poisoned: {error}"))
-            })?;
-            writer.delete_all_documents()?;
-            for document in snapshot.documents {
-                writer.add_document(self.tantivy_document(document))?;
-            }
-            writer.commit()?;
+    /// Open the metadata file and check it was written for this build's
+    /// schema; any other version, or a rebuild that never finished, marks the
+    /// index for rebuild.
+    pub async fn prepare(&self) -> DbResult<()> {
+        let db = self.metadata_db().await?;
+        if documents::schema_version(&db).await?.as_deref() != Some(SEARCH_SCHEMA_VERSION) {
+            self.needs_rebuild.store(true, Ordering::SeqCst);
         }
+        Ok(())
+    }
 
-        self.reader.reload()?;
-        mark_applied(db, &snapshot.pending_outbox_ids).await?;
+    /// The metadata file's database, opened and migrated on first use.
+    pub async fn metadata_db(&self) -> DbResult<Arc<LocalDb>> {
+        self.metadata
+            .get_or_try_init(|| async {
+                let db = LocalDb::open_lineage(&self.metadata_path, SEARCH_MIGRATIONS).await?;
+                MigrationRunner::new(SEARCH_MIGRATIONS).run(&db).await?;
+                Ok::<_, DbError>(Arc::new(db))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Metadata rows by source key (at most 1,000 keys per statement).
+    pub async fn document_metadata(
+        &self,
+        keys: &[String],
+    ) -> DbResult<HashMap<String, SearchDocumentMeta>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        documents::rows_by_key(&*self.metadata_db().await?, keys).await
+    }
+
+    pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
+        let metadata = self.metadata_db().await?;
+        let _operation = self.operation_gate.lock().await;
+        let part = self.rebuild_part(db).await?;
+        let (indexed_count, mut pending) = self.write_rebuild(&metadata, vec![part]).await?;
+        mark_applied(db, &pending.pop().unwrap_or_default()).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
     }
@@ -315,39 +433,100 @@ impl SearchIndex {
     /// are URI-keyed and URIs are project-encoded, so one index serves all
     /// databases without collision.
     pub async fn rebuild_many(&self, dbs: &[std::sync::Arc<LocalDb>]) -> DbResult<usize> {
+        let metadata = self.metadata_db().await?;
         let _operation = self.operation_gate.lock().await;
-        let mut all_documents = Vec::new();
-        // (database index, that database's drained outbox ids) — marked applied
-        // only after the rebuild commits.
-        let mut pending: Vec<(usize, Vec<String>)> = Vec::new();
-        for (idx, db) in dbs.iter().enumerate() {
-            let mut snapshot = load_rebuild_snapshot(db).await?;
-            snapshot.documents.extend(load_event_documents(db).await?);
-            ThreadOwners::load_all(db)
-                .await?
-                .tag_all(&mut snapshot.documents);
-            pending.push((idx, snapshot.pending_outbox_ids));
-            all_documents.extend(snapshot.documents);
+        let mut parts = Vec::with_capacity(dbs.len());
+        for db in dbs {
+            parts.push(self.rebuild_part(db).await?);
         }
-        let indexed_count = all_documents.len();
+        let (indexed_count, pending) = self.write_rebuild(&metadata, parts).await?;
+        // Each database's drained outbox ids, marked applied only after the
+        // rebuild commits.
+        for (db, outbox_ids) in dbs.iter().zip(pending) {
+            mark_applied(db, &outbox_ids).await?;
+        }
+        self.needs_rebuild.store(false, Ordering::SeqCst);
+        Ok(indexed_count)
+    }
 
+    /// Every document one database sources, tagged with its thread, and the
+    /// coordinates that place them.
+    async fn rebuild_part(&self, db: &LocalDb) -> DbResult<RebuildPart> {
+        let mut snapshot = load_rebuild_snapshot(db).await?;
+        // Events are indexed separately so archived rows reconstruct from git
+        // coordinates before their text is indexed (a SQL json_extract over a
+        // gitcoord/zstd stub would index nothing). Live `full` events pass
+        // through reconstruction untouched.
+        snapshot.documents.extend(load_event_documents(db).await?);
+        snapshot
+            .documents
+            .extend(self.load_thread_row_documents(db).await?);
+        ThreadOwners::load_all(db)
+            .await?
+            .tag_all(&mut snapshot.documents);
+        let locator = Locator::load(db, snapshot.documents.iter()).await?;
+        Ok(RebuildPart {
+            documents: snapshot.documents,
+            locator,
+            pending_outbox_ids: snapshot.pending_outbox_ids,
+        })
+    }
+
+    /// Replace the index with `parts`' documents, then the metadata file with
+    /// their rows. Returns the document count and each part's outbox ids.
+    async fn write_rebuild(
+        &self,
+        metadata: &LocalDb,
+        parts: Vec<RebuildPart>,
+    ) -> DbResult<(usize, Vec<Vec<String>>)> {
+        let mut indexed_count = 0;
+        let mut rows = Vec::new();
+        let mut pending = Vec::with_capacity(parts.len());
         {
             let mut writer = self.writer.lock().map_err(|error| {
                 DbError::Search(format!("search writer lock poisoned: {error}"))
             })?;
             writer.delete_all_documents()?;
-            for document in all_documents {
-                writer.add_document(self.tantivy_document(document))?;
+            for part in parts {
+                indexed_count += part.documents.len();
+                // Consumed one by one, so each body is handed to the writer
+                // and dropped while the metadata rows accumulate.
+                for mut document in part.documents {
+                    rows.extend(part.locator.locate(&mut document));
+                    writer.add_document(self.tantivy_document(document))?;
+                }
+                pending.push(part.pending_outbox_ids);
             }
             writer.commit()?;
         }
-
         self.reader.reload()?;
-        for (idx, outbox_ids) in pending {
-            mark_applied(&dbs[idx], &outbox_ids).await?;
+        documents::rewrite_all(metadata, rows).await?;
+        Ok((indexed_count, pending))
+    }
+
+    /// The rows of every thread's database, when a reader is registered. A
+    /// store that cannot be read is skipped with a warning: one broken thread
+    /// must not hold every other document out of the index.
+    async fn load_thread_row_documents(&self, db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
+        let Some(source) = self.thread_rows.get() else {
+            return Ok(Vec::new());
+        };
+        let threads = db
+            .query_all("SELECT id, project_id FROM threads", (), |row| {
+                Ok((row.text(0)?, row.text(1)?))
+            })
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        let mut documents = Vec::new();
+        for (thread_id, project_id) in threads {
+            match thread_documents(source.as_ref(), &thread_id, &project_id, None, now).await {
+                Ok(rows) => documents.extend(rows),
+                Err(error) => {
+                    log::warn!("search: thread {thread_id}'s database was not indexed: {error}")
+                }
+            }
         }
-        self.needs_rebuild.store(false, Ordering::SeqCst);
-        Ok(indexed_count)
+        Ok(documents)
     }
 
     pub async fn apply_pending(&self, db: &LocalDb) -> DbResult<usize> {
@@ -364,17 +543,10 @@ impl SearchIndex {
         self.apply_pending_scoped(db, Some(project_ids)).await
     }
 
-    fn indexed_source_project(&self, entry: &SearchOutboxEntry) -> DbResult<Option<String>> {
-        let query = if entry.deletes_job_events() {
-            self.job_events_query(&entry.source_id)
-        } else {
-            self.exact_filter_query(
-                self.fields.source_key,
-                &source_key(&entry.content_type, &entry.source_id),
-            )
-        };
+    /// The project of the first indexed document `query` matches.
+    fn indexed_project(&self, query: &dyn Query) -> DbResult<Option<String>> {
         let searcher = self.reader.searcher();
-        let docs = searcher.search(query.as_ref(), &TopDocs::with_limit(1).order_by_score())?;
+        let docs = searcher.search(query, &TopDocs::with_limit(1).order_by_score())?;
         docs.first()
             .map(|(_, address)| {
                 let document = searcher.doc::<TantivyDocument>(*address)?;
@@ -392,19 +564,10 @@ impl SearchIndex {
         self.apply_pending_locked(db, project_ids).await
     }
 
-    /// Query-time ingestion must not queue behind a replica snapshot rebuild.
-    /// The regular background drain will apply any outbox left for later.
-    pub async fn try_apply_pending_in_projects(
-        &self,
-        db: &LocalDb,
-        project_ids: &[String],
-    ) -> DbResult<usize> {
-        let Ok(_operation) = self.operation_gate.try_lock() else {
-            return Ok(0);
-        };
-        self.apply_pending_locked(db, Some(project_ids)).await
-    }
-
+    /// One drain batch: read the source rows the pending entries name, then
+    /// (1) commit the index, (2) write the metadata rows in one transaction,
+    /// (3) acknowledge the entries. A crash between steps leaves the entries
+    /// pending, and replaying them is idempotent in both halves.
     async fn apply_pending_locked(
         &self,
         db: &LocalDb,
@@ -414,13 +577,37 @@ impl SearchIndex {
         if entries.is_empty() {
             return Ok(0);
         }
+        let metadata = self.metadata_db().await?;
 
-        let mut prepared = Vec::with_capacity(entries.len());
-        // Acknowledged without a document of their own: skipped entries, and
-        // thread re-tags, which apply after the documents commit.
-        let mut skipped_ids: Vec<String> = Vec::new();
+        // Several entries for one source collapse to the last: it alone
+        // describes the source's current state.
+        let last: HashMap<(&str, &str), usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    (entry.source_table.as_str(), entry.source_id.as_str()),
+                    index,
+                )
+            })
+            .collect();
+        let latest: Vec<bool> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                last[&(entry.source_table.as_str(), entry.source_id.as_str())] == index
+            })
+            .collect();
+
+        // Every entry is acknowledged: applied, superseded, skipped, or a
+        // thread re-tag, which applies after the documents commit.
+        let applied_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let mut actions: Vec<Action> = Vec::new();
         let mut retagged_issues: Vec<String> = Vec::new();
-        for entry in entries {
+        for (entry, latest) in entries.into_iter().zip(latest) {
+            if !latest {
+                continue;
+            }
             if entry.retags_issue_thread() {
                 // Authorized by the issue row's project: the issue's own
                 // document may not be indexed yet.
@@ -430,102 +617,133 @@ impl SearchIndex {
                 }) {
                     retagged_issues.push(entry.source_id.clone());
                 }
-                skipped_ids.push(entry.id);
                 continue;
             }
-            let document = if entry.op == SearchOutboxOp::Upsert {
-                let hot_event = match entry.content_type {
-                    SearchContentType::Event => Some(self.hot_event(db, &entry.source_id).await?),
-                    _ => None,
-                };
-                match hot_event {
-                    Some(HotEvent::Missing) => {
-                        // The row left the hot table without this upsert
-                        // applying: either history eviction archived it into
-                        // its pack (which keeps its document, and deletes the
-                        // trigger's delete op), or it was deleted, which
-                        // queued its own delete op after this one. Either way
-                        // the index is left alone here.
-                        skipped_ids.push(entry.id);
-                        continue;
-                    }
-                    Some(HotEvent::Stub) => {
-                        // An archived event's inline row is a gitcoord/zstd
-                        // stub: the SQL source query would read the stub and
-                        // index nothing, so the event reconstructs first (as
-                        // in rebuild). Reconstruction yields the original
-                        // text, so re-adding replaces an already-indexed
-                        // document with identical content — and indexes
-                        // events whose pending upsert had not yet applied
-                        // when the row was archived (insert → teardown or
-                        // backfill archival → outbox drain).
-                        let document = load_archived_event_document(db, &entry.source_id).await?;
-                        if document.is_none() {
-                            // No reconstructable document: keep whatever the
-                            // index already holds rather than delete without
-                            // re-adding.
-                            skipped_ids.push(entry.id);
+            if entry.deletes_job_events() {
+                actions.push(Action::DeleteJobEvents(entry.source_id));
+                continue;
+            }
+            if entry.source_table == THREAD_ROWS_OUTBOX_TABLE {
+                self.thread_row_actions(db, &metadata, &entry, &mut actions)
+                    .await?;
+                continue;
+            }
+            let key = source_key(&entry.content_type, &entry.source_id);
+            match entry.op {
+                SearchOutboxOp::Delete => actions.push(Action::Delete(key)),
+                // Only thread rows resync.
+                SearchOutboxOp::Resync => {}
+                SearchOutboxOp::Upsert => {
+                    let hot_event = match entry.content_type {
+                        SearchContentType::Event => {
+                            Some(self.hot_event(db, &entry.source_id).await?)
+                        }
+                        _ => None,
+                    };
+                    let document = match hot_event {
+                        Some(HotEvent::Missing) => {
+                            // The row left the hot table without this upsert
+                            // applying: either history eviction archived it
+                            // into its pack (which keeps its document, and
+                            // deletes the trigger's delete op), or it was
+                            // deleted, which queued its own delete op after
+                            // this one. Either way the index is left alone.
                             continue;
                         }
-                        document
-                    }
-                    Some(HotEvent::Inline) | None => self.load_document(db, &entry).await?,
-                }
-            } else {
-                None
-            };
-            if let Some(projects) = project_ids {
-                let project = match document.as_ref() {
-                    Some(document) => Some(document.project_id.clone()),
-                    // A deleted row can no longer name its project. Consult
-                    // its stored index identity before authorizing the delete.
-                    None => self.indexed_source_project(&entry)?,
-                };
-                if project
-                    .as_ref()
-                    .is_none_or(|project| !projects.contains(project))
-                {
-                    skipped_ids.push(entry.id);
-                    continue;
+                        Some(HotEvent::Stub) => {
+                            // An archived event's inline row is a
+                            // gitcoord/zstd stub: the SQL source query would
+                            // read the stub and index nothing, so the event
+                            // reconstructs first (as in rebuild).
+                            // Reconstruction yields the original text, so
+                            // re-adding replaces an already-indexed document
+                            // with identical content, and indexes events
+                            // whose pending upsert had not yet applied when
+                            // the row was archived.
+                            match load_archived_event_document(db, &entry.source_id).await? {
+                                Some(document) => Some(document),
+                                // No reconstructable document: keep whatever
+                                // the index already holds rather than delete
+                                // without re-adding.
+                                None => continue,
+                            }
+                        }
+                        Some(HotEvent::Inline) | None => self.load_document(db, &entry).await?,
+                    };
+                    actions.push(match document {
+                        Some(document) => Action::Upsert(Box::new(document)),
+                        None => Action::Delete(key),
+                    });
                 }
             }
-            prepared.push((entry, document));
         }
 
-        let owners = ThreadOwners::load_for(
-            db,
-            prepared
-                .iter()
-                .filter_map(|(_, document)| document.as_ref()),
-        )
-        .await?;
-        for document in prepared
-            .iter_mut()
-            .filter_map(|(_, document)| document.as_mut())
-        {
-            owners.tag(document);
+        if let Some(projects) = project_ids {
+            let mut authorized = Vec::with_capacity(actions.len());
+            for action in actions {
+                let project = match &action {
+                    Action::Upsert(document) => Some(document.project_id.clone()),
+                    // A deleted row can no longer name its project. Consult
+                    // its stored index identity before authorizing the delete,
+                    // then the metadata row: a replay after the index commit
+                    // finds only the latter.
+                    Action::Delete(key) => match self.indexed_project(
+                        self.exact_filter_query(self.fields.source_key, key)
+                            .as_ref(),
+                    )? {
+                        Some(project) => Some(project),
+                        None => documents::recorded_project(&metadata, key).await?,
+                    },
+                    Action::DeleteJobEvents(job_id) => {
+                        match self.indexed_project(self.job_events_query(job_id).as_ref())? {
+                            Some(project) => Some(project),
+                            None => documents::recorded_job_project(&metadata, job_id).await?,
+                        }
+                    }
+                };
+                if project.is_some_and(|project| projects.contains(&project)) {
+                    authorized.push(action);
+                }
+            }
+            actions = authorized;
         }
+
+        let upserts = || {
+            actions.iter().filter_map(|action| match action {
+                Action::Upsert(document) => Some(document.as_ref()),
+                _ => None,
+            })
+        };
+        let owners = ThreadOwners::load_for(db, upserts()).await?;
+        let locator = Locator::load(db, upserts()).await?;
         let retags = issue_subtree_threads(db, retagged_issues).await?;
 
-        let mut applied_ids: Vec<String> =
-            prepared.iter().map(|(entry, _)| entry.id.clone()).collect();
-        applied_ids.extend(skipped_ids);
-
+        let mut changes = Vec::with_capacity(actions.len());
         {
             let mut writer = self.writer.lock().map_err(|error| {
                 DbError::Search(format!("search writer lock poisoned: {error}"))
             })?;
 
-            for (entry, document) in prepared {
-                if entry.deletes_job_events() {
-                    writer.delete_query(self.job_events_query(&entry.source_id))?;
-                    continue;
-                }
-                let source_key = source_key(&entry.content_type, &entry.source_id);
-                writer.delete_term(Term::from_field_text(self.fields.source_key, &source_key));
-
-                if let Some(document) = document {
-                    writer.add_document(self.tantivy_document(document))?;
+            for action in actions {
+                match action {
+                    Action::DeleteJobEvents(job_id) => {
+                        writer.delete_query(self.job_events_query(&job_id))?;
+                        changes.push(MetaChange::DeleteJobEvents(job_id));
+                    }
+                    Action::Delete(key) => {
+                        writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
+                        changes.push(MetaChange::Delete(key));
+                    }
+                    Action::Upsert(mut document) => {
+                        owners.tag(&mut document);
+                        let key = source_key(&document.content_type, &document.source_id);
+                        writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
+                        changes.push(match locator.locate(&mut document) {
+                            Some(meta) => MetaChange::Upsert(Box::new(meta)),
+                            None => MetaChange::Delete(key),
+                        });
+                        writer.add_document(self.tantivy_document(*document))?;
+                    }
                 }
             }
 
@@ -534,17 +752,111 @@ impl SearchIndex {
 
         self.reader.reload()?;
         if !retags.is_empty() {
-            self.retag_issue_documents(&retags)?;
+            changes.extend(self.retag_issue_documents(&retags)?);
         }
+        documents::apply_changes(&metadata, changes).await?;
         mark_applied(db, &applied_ids).await?;
         Ok(applied_ids.len())
+    }
+
+    /// The actions of one [`THREAD_ROWS_OUTBOX_TABLE`] entry. A thread store
+    /// that cannot be read leaves the index as it is (with a warning) rather
+    /// than holding the rest of the queue behind it.
+    async fn thread_row_actions(
+        &self,
+        db: &LocalDb,
+        metadata: &LocalDb,
+        entry: &SearchOutboxEntry,
+        actions: &mut Vec<Action>,
+    ) -> DbResult<()> {
+        let key = source_key(&SearchContentType::ThreadRow, &entry.source_id);
+        if entry.op == SearchOutboxOp::Delete {
+            actions.push(Action::Delete(key));
+            return Ok(());
+        }
+        let Some(source) = self.thread_rows.get() else {
+            return Ok(());
+        };
+        let (thread_id, rest) = entry
+            .source_id
+            .split_once(':')
+            .map_or((entry.source_id.as_str(), None), |(thread, rest)| {
+                (thread, Some(rest))
+            });
+        let project_id = db
+            .query_opt(
+                "SELECT project_id FROM threads WHERE id = ?1",
+                (thread_id.to_string(),),
+                |row| row.text(0),
+            )
+            .await?;
+        let now = chrono::Utc::now().timestamp();
+        let result = match entry.op {
+            SearchOutboxOp::Upsert => {
+                let Some((table, pk)) = rest.and_then(|rest| rest.split_once(':')) else {
+                    return Ok(());
+                };
+                match &project_id {
+                    Some(project_id) => {
+                        let pks = [pk.to_string()];
+                        source.rows(thread_id, table, Some(&pks)).await.map(|rows| {
+                            match rows.into_iter().next() {
+                                Some(row) => vec![Action::Upsert(Box::new(thread_row_document(
+                                    thread_id, project_id, row, now,
+                                )))],
+                                None => vec![Action::Delete(key)],
+                            }
+                        })
+                    }
+                    None => Ok(vec![Action::Delete(key)]),
+                }
+            }
+            _ => {
+                let indexed = documents::thread_row_keys(metadata, thread_id, rest).await?;
+                let current = match &project_id {
+                    Some(project_id) => {
+                        thread_documents(source.as_ref(), thread_id, project_id, rest, now).await
+                    }
+                    // The thread is gone: so is everything indexed from it.
+                    None => Ok(Vec::new()),
+                };
+                current.map(|current| {
+                    let present: HashSet<String> = current
+                        .iter()
+                        .map(|document| source_key(&document.content_type, &document.source_id))
+                        .collect();
+                    let mut resynced: Vec<Action> = indexed
+                        .into_iter()
+                        .filter(|key| !present.contains(key))
+                        .map(Action::Delete)
+                        .collect();
+                    resynced.extend(
+                        current
+                            .into_iter()
+                            .map(|document| Action::Upsert(Box::new(document))),
+                    );
+                    resynced
+                })
+            }
+        };
+        match result {
+            Ok(resolved) => actions.extend(resolved),
+            Err(error) => log::warn!(
+                "search: thread rows {} were not applied: {error}",
+                entry.source_id
+            ),
+        }
+        Ok(())
     }
 
     /// Rewrite the thread of every indexed document of each issue, from the
     /// document's stored fields. It reads the index only after this drain's
     /// upserts have committed: re-adding a copy read before them would put back
-    /// the content they replaced.
-    fn retag_issue_documents(&self, threads: &HashMap<String, Option<String>>) -> DbResult<()> {
+    /// the content they replaced. Returns the metadata changes that follow.
+    fn retag_issue_documents(
+        &self,
+        threads: &HashMap<String, Option<String>>,
+    ) -> DbResult<Vec<MetaChange>> {
         let searcher = self.reader.searcher();
         let mut retagged = Vec::new();
         for (issue_id, thread_id) in threads {
@@ -559,23 +871,26 @@ impl SearchIndex {
             }
         }
         if retagged.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut changes = Vec::with_capacity(retagged.len());
         {
             let mut writer = self.writer.lock().map_err(|error| {
                 DbError::Search(format!("search writer lock poisoned: {error}"))
             })?;
             for document in retagged {
-                writer.delete_term(Term::from_field_text(
-                    self.fields.source_key,
-                    &source_key(&document.content_type, &document.source_id),
-                ));
+                let key = source_key(&document.content_type, &document.source_id);
+                writer.delete_term(Term::from_field_text(self.fields.source_key, &key));
+                changes.push(MetaChange::Retag {
+                    key,
+                    thread_id: document.thread_id.clone(),
+                });
                 writer.add_document(self.tantivy_document(document))?;
             }
             writer.commit()?;
         }
         self.reader.reload()?;
-        Ok(())
+        Ok(changes)
     }
 
     pub fn search(
@@ -601,28 +916,23 @@ impl SearchIndex {
         self.search_scoped(query, filters, Some(project_ids))
     }
 
-    fn search_scoped(
+    /// The text query (for snippets) and the filtered query (for retrieval),
+    /// or `None` when the search cannot match anything.
+    fn prepared_query(
         &self,
         query: &str,
-        filters: Option<SearchFilters>,
+        filters: &SearchFilters,
         project_ids: Option<&[String]>,
-    ) -> DbResult<Vec<SearchIndexHit>> {
+    ) -> DbResult<Option<PreparedQuery>> {
         let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let filters = filters.unwrap_or_default();
-        let limit = filters.limit.unwrap_or(50).min(100);
-        if limit == 0
+        if query.is_empty()
             || filters
                 .content_types
                 .as_ref()
                 .is_some_and(|content_types| content_types.is_empty())
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-
         // `in=title` restricts matching to the title field alone; otherwise the
         // query matches over both title and body.
         let query_fields: Vec<Field> = if filters.title_only {
@@ -631,32 +941,35 @@ impl SearchIndex {
             vec![self.fields.title, self.fields.body]
         };
         let Some(text_query) = self.build_text_query(query, &query_fields)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let snippet_query = text_query.box_clone();
-        let search_query = self.filtered_query(text_query, &filters, project_ids);
+        let search_query = self.filtered_query(text_query, filters, project_ids);
+        Ok(Some((snippet_query, search_query)))
+    }
+
+    fn search_scoped(
+        &self,
+        query: &str,
+        filters: Option<SearchFilters>,
+        project_ids: Option<&[String]>,
+    ) -> DbResult<Vec<SearchIndexHit>> {
+        let filters = filters.unwrap_or_default();
+        let limit = filters.limit.unwrap_or(50).min(100);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some((snippet_query, search_query)) =
+            self.prepared_query(query, &filters, project_ids)?
+        else {
+            return Ok(Vec::new());
+        };
         let searcher = self.reader.searcher();
         let mut snippet_generator =
             SnippetGenerator::create(&searcher, snippet_query.as_ref(), self.fields.body)?;
         snippet_generator.set_max_num_chars(150);
 
-        // BM25 relevance dominates; a small recency term (bounded well under a
-        // single point) tips ties toward newer documents without reordering
-        // meaningfully different scores. `created_at` is the existing FAST field.
-        let now_secs = chrono::Utc::now().timestamp();
-        let collector = TopDocs::with_limit(limit).tweak_score(
-            move |segment_reader: &tantivy::SegmentReader| {
-                let created = segment_reader.fast_fields().i64("created_at").ok();
-                move |doc: tantivy::DocId, original_score: tantivy::Score| {
-                    let created_at = created
-                        .as_ref()
-                        .and_then(|column| column.first(doc))
-                        .unwrap_or(0);
-                    original_score + recency_bonus(now_secs, created_at)
-                }
-            },
-        );
-        let top_docs = searcher.search(search_query.as_ref(), &collector)?;
+        let top_docs = searcher.search(search_query.as_ref(), &ranked(limit))?;
 
         let mut hits = Vec::new();
         for (rank, address) in top_docs {
@@ -671,6 +984,98 @@ impl SearchIndex {
         }
 
         Ok(hits)
+    }
+
+    /// Ranked source keys for a search: the same query, filters and ranking as
+    /// [`Self::search`], capped at `cap`, with the keys read from the
+    /// `source_key` fast field rather than the document store, and the total
+    /// number of matching documents counted alongside.
+    pub fn search_keys(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        project_ids: Option<&[String]>,
+        cap: usize,
+    ) -> DbResult<SearchKeyHits> {
+        if cap == 0 || project_ids.is_some_and(<[String]>::is_empty) {
+            return Ok(SearchKeyHits::default());
+        }
+        let Some((_, search_query)) = self.prepared_query(query, filters, project_ids)? else {
+            return Ok(SearchKeyHits::default());
+        };
+        let searcher = self.reader.searcher();
+        let (top_docs, matched) = searcher.search(search_query.as_ref(), &(ranked(cap), Count))?;
+        let mut columns: HashMap<u32, Option<tantivy::columnar::StrColumn>> = HashMap::new();
+        let mut hits = Vec::with_capacity(top_docs.len());
+        for (rank, address) in top_docs {
+            let column = columns.entry(address.segment_ord).or_insert_with(|| {
+                searcher
+                    .segment_reader(address.segment_ord)
+                    .fast_fields()
+                    .str("source_key")
+                    .ok()
+                    .flatten()
+            });
+            let Some(column) = column else {
+                continue;
+            };
+            let Some(ord) = column.term_ords(address.doc_id).next() else {
+                continue;
+            };
+            let mut key = String::new();
+            if column.ord_to_str(ord, &mut key)? {
+                hits.push((key, rank as f64));
+            }
+        }
+        Ok(SearchKeyHits { hits, matched })
+    }
+
+    /// The indexed text of each key, with a highlighted excerpt when `query`
+    /// is given. A key the index does not hold is absent.
+    pub fn stored_documents(
+        &self,
+        keys: &[String],
+        query: Option<&str>,
+    ) -> DbResult<HashMap<String, StoredBody>> {
+        let searcher = self.reader.searcher();
+        let snippet_generator = match query.map(str::trim).filter(|query| !query.is_empty()) {
+            Some(query) => {
+                self.build_text_query(query, &[self.fields.title, self.fields.body])?
+                    .map(|text_query| {
+                        SnippetGenerator::create(&searcher, text_query.as_ref(), self.fields.body)
+                            .map(|mut generator| {
+                                generator.set_max_num_chars(150);
+                                generator
+                            })
+                    })
+                    .transpose()?
+            }
+            None => None,
+        };
+        let mut stored = HashMap::with_capacity(keys.len());
+        for key in keys {
+            if stored.contains_key(key) {
+                continue;
+            }
+            let term = TermQuery::new(
+                Term::from_field_text(self.fields.source_key, key),
+                IndexRecordOption::Basic,
+            );
+            let Some((_, address)) = searcher
+                .search(&term, &TopDocs::with_limit(1).order_by_score())?
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let doc = searcher.doc::<TantivyDocument>(address)?;
+            let body = doc_text(&doc, self.fields.body)?;
+            let snippet = snippet_generator
+                .as_ref()
+                .map(|generator| snippet_text(generator, &doc, &body));
+            stored.insert(key.clone(), StoredBody { body, snippet });
+        }
+        Ok(stored)
     }
 
     /// Tokenize the query with the index's default analyzer, dropping empties.
@@ -845,6 +1250,26 @@ impl SearchIndex {
             ));
         }
 
+        if let Some(until) = filters.until {
+            let until_query = RangeQuery::new(
+                Bound::Unbounded,
+                Bound::Included(Term::from_field_i64(self.fields.created_at, until)),
+            );
+            clauses.push((
+                Occur::Must,
+                Box::new(ConstScoreQuery::new(Box::new(until_query), 0.0)),
+            ));
+        }
+
+        // Must-not clauses need a positive clause beside them, which the text
+        // query always is.
+        for content_type in &filters.exclude_content_types {
+            clauses.push((
+                Occur::MustNot,
+                self.exact_filter_query(self.fields.content_type, content_type),
+            ));
+        }
+
         if clauses.len() == 1 {
             clauses.pop().expect("text query must be present").1
         } else {
@@ -862,15 +1287,21 @@ impl SearchIndex {
         ))
     }
 
+    /// The oldest [`DRAIN_BATCH`] pending entries, in the order they were
+    /// queued. Insertion order, not `created_at`: triggers stamp that from
+    /// their source row, in seconds or milliseconds depending on the table.
     async fn pending_entries(&self, db: &LocalDb) -> DbResult<Vec<SearchOutboxEntry>> {
         db.read(|conn| {
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT id, source_table, source_id, content_type, op
-                         FROM search_outbox
-                         WHERE status = 'pending'
-                         ORDER BY created_at, id",
+                        &format!(
+                            "SELECT id, source_table, source_id, content_type, op
+                             FROM search_outbox
+                             WHERE status = 'pending'
+                             ORDER BY rowid
+                             LIMIT {DRAIN_BATCH}"
+                        ),
                         (),
                     )
                     .await?;
@@ -997,6 +1428,8 @@ impl SearchIndex {
             title: doc_text(doc, self.fields.title)?,
             body: doc_text(doc, self.fields.body)?,
             created_at: doc_i64(doc, self.fields.created_at)?,
+            turn_id: None,
+            session_id: None,
         })
     }
 
@@ -1009,14 +1442,10 @@ impl SearchIndex {
         let content_type: SearchContentType = doc_text(doc, self.fields.content_type)?
             .parse::<SearchContentType>()
             .map_err(DbError::Search)?;
-        let snippet = snippet_generator
-            .snippet_from_doc(doc)
-            .to_html()
-            .replace("<b>", "<mark>")
-            .replace("</b>", "</mark>");
-        let fallback = doc_text(doc, self.fields.body)?;
+        let body = doc_text(doc, self.fields.body)?;
 
         Ok(SearchIndexHit {
+            key: doc_text(doc, self.fields.source_key)?,
             id: doc_text(doc, self.fields.source_id)?,
             content_type,
             project_id: doc_text(doc, self.fields.project_id)?,
@@ -1025,11 +1454,7 @@ impl SearchIndex {
             thread_id: empty_to_none(doc_text(doc, self.fields.thread_id)?),
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
-            snippet: if snippet.is_empty() {
-                fallback.chars().take(150).collect()
-            } else {
-                snippet
-            },
+            snippet: snippet_text(snippet_generator, doc, &body),
             rank,
             created_at: doc_i64(doc, self.fields.created_at)?,
         })
@@ -1039,7 +1464,8 @@ impl SearchIndex {
 fn search_schema() -> Schema {
     let mut builder = Schema::builder();
     let stored_string = STRING | STORED;
-    builder.add_text_field("source_key", stored_string.clone());
+    // FAST so ranked key lists read a column instead of the document store.
+    builder.add_text_field("source_key", stored_string.clone() | FAST);
     builder.add_text_field("source_id", stored_string.clone());
     builder.add_text_field("content_type", stored_string.clone());
     builder.add_text_field("project_id", stored_string.clone());
@@ -1114,10 +1540,18 @@ fn source_query(source_table: &str) -> Option<&'static str> {
              JOIN jobs j ON j.id = a.job_id
              WHERE a.id = ?1 AND a.job_id IS NOT NULL",
         ),
+        "tenets" => Some(
+            "SELECT id, 'tenet', project_id, NULL, NULL, statement,
+                    statement || char(10) || char(10) || COALESCE(rationale, ''),
+                    created_at
+             FROM tenets WHERE id = ?1",
+        ),
+        // The two trailing columns place the event in its conversation
+        // (`row_to_search_document`).
         "events" => Some(
             "SELECT e.id, 'event', r.project_id, r.issue_id, r.job_id, e.event_type,
                     json_extract(e.data, '$.content'),
-                    e.created_at
+                    e.created_at, e.turn_id, e.session_id
              FROM events e
              JOIN runs r ON r.id = e.run_id
              WHERE e.id = ?1
@@ -1243,6 +1677,10 @@ impl ThreadOwners {
     }
 
     fn tag(&self, document: &mut SearchDocument) {
+        // A thread row names its thread itself.
+        if document.content_type == SearchContentType::ThreadRow {
+            return;
+        }
         document.thread_id = document
             .job_id
             .as_ref()
@@ -1310,7 +1748,7 @@ async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>>
 
 /// Rebuild sources that are safe to read straight from SQL. Events are handled
 /// separately by `load_event_documents` so archived rows reconstruct first.
-fn rebuild_source_queries() -> [&'static str; 6] {
+fn rebuild_source_queries() -> [&'static str; 7] {
     [
         "SELECT id, 'issue', project_id, id, NULL, title, COALESCE(description, ''), created_at
          FROM issues",
@@ -1350,6 +1788,10 @@ fn rebuild_source_queries() -> [&'static str; 6] {
         "SELECT CAST(c.id AS TEXT), 'post_comment', COALESCE(p.project_id, ''), NULL, NULL,
                 'Post Comment', c.content, c.created_at
          FROM post_comments c JOIN posts p ON p.id = c.post_id",
+        "SELECT id, 'tenet', project_id, NULL, NULL, statement,
+                statement || char(10) || char(10) || COALESCE(rationale, ''),
+                created_at
+         FROM tenets",
     ]
 }
 
@@ -1519,6 +1961,8 @@ fn event_search_document(
         title: event.event_type,
         body: normalize_search_body(&body),
         created_at: event.created_at,
+        turn_id: event.turn_id,
+        session_id: event.session_id,
     })
 }
 
@@ -1582,7 +2026,7 @@ async fn load_rebuild_snapshot(db: &LocalDb) -> DbResult<SearchRebuildSnapshot> 
             while let Some(row) = schema.next().await? {
                 private_sources.insert(row.text(0)?);
             }
-            for (source, sql) in ["issues", "comments", "artifacts", "messages", "posts", "post_comments"]
+            for (source, sql) in ["issues", "comments", "artifacts", "messages", "posts", "post_comments", "tenets"]
                 .into_iter().zip(rebuild_source_queries()) {
                 if matches!(source, "posts" | "post_comments") && !private_sources.contains(source) {
                     continue;
@@ -1626,7 +2070,15 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         .map_err(DbError::Search)?;
     let title = row.text(5)?;
     let role = derive_role(&content_type, &title);
+    // Only the event source query selects the turn and session.
+    let (turn_id, session_id) = if content_type == SearchContentType::Event {
+        (row.opt_text(8)?, row.opt_text(9)?)
+    } else {
+        (None, None)
+    };
     Ok(Some(SearchDocument {
+        turn_id,
+        session_id,
         source_id: row.text(0)?,
         content_type,
         project_id,
@@ -1671,14 +2123,98 @@ fn parse_outbox_op(value: &str) -> DbResult<SearchOutboxOp> {
     match value {
         "upsert" => Ok(SearchOutboxOp::Upsert),
         "delete" => Ok(SearchOutboxOp::Delete),
+        "resync" => Ok(SearchOutboxOp::Resync),
         other => Err(DbError::Search(format!(
             "unknown search outbox op: {other}"
         ))),
     }
 }
 
-fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
+/// A document's identity in the index and the key of its metadata row.
+pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
     format!("{content_type}:{source_id}")
+}
+
+/// Top documents by relevance plus a small recency term.
+///
+/// BM25 relevance dominates; the recency term (bounded well under a single
+/// point) tips ties toward newer documents without reordering meaningfully
+/// different scores. `created_at` is the existing FAST field.
+fn ranked(limit: usize) -> impl Collector<Fruit = Vec<(tantivy::Score, DocAddress)>> {
+    let now_secs = chrono::Utc::now().timestamp();
+    TopDocs::with_limit(limit).tweak_score(move |segment_reader: &tantivy::SegmentReader| {
+        let created = segment_reader.fast_fields().i64("created_at").ok();
+        move |doc: tantivy::DocId, original_score: tantivy::Score| {
+            let created_at = created
+                .as_ref()
+                .and_then(|column| column.first(doc))
+                .unwrap_or(0);
+            original_score + recency_bonus(now_secs, created_at)
+        }
+    })
+}
+
+/// A hit's highlighted excerpt, or the body's first 150 characters when the
+/// query matched no body text.
+fn snippet_text(generator: &SnippetGenerator, doc: &TantivyDocument, body: &str) -> String {
+    let snippet = generator
+        .snippet_from_doc(doc)
+        .to_html()
+        .replace("<b>", "<mark>")
+        .replace("</b>", "</mark>");
+    if snippet.is_empty() {
+        body.chars().take(150).collect()
+    } else {
+        snippet
+    }
+}
+
+/// The search document of one thread-database row.
+fn thread_row_document(
+    thread_id: &str,
+    project_id: &str,
+    row: ThreadRowDoc,
+    now: i64,
+) -> SearchDocument {
+    SearchDocument {
+        source_id: format!("{thread_id}:{}:{}", row.table, row.pk),
+        content_type: SearchContentType::ThreadRow,
+        project_id: project_id.to_string(),
+        issue_id: None,
+        job_id: None,
+        thread_id: Some(thread_id.to_string()),
+        role: String::new(),
+        title: row.table,
+        body: row.body,
+        created_at: row.created_at.unwrap_or(now),
+        turn_id: None,
+        session_id: None,
+    }
+}
+
+/// Every indexable row of one table of a thread, or of all its tables.
+async fn thread_documents(
+    source: &dyn ThreadRowSource,
+    thread_id: &str,
+    project_id: &str,
+    table: Option<&str>,
+    now: i64,
+) -> DbResult<Vec<SearchDocument>> {
+    let tables = match table {
+        Some(table) => vec![table.to_string()],
+        None => source.tables(thread_id).await?,
+    };
+    let mut documents = Vec::new();
+    for table in tables {
+        documents.extend(
+            source
+                .rows(thread_id, &table, None)
+                .await?
+                .into_iter()
+                .map(|row| thread_row_document(thread_id, project_id, row, now)),
+        );
+    }
+    Ok(documents)
 }
 
 /// How many of a query's tokens a document must match to be a candidate at all.
@@ -1792,6 +2328,17 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
         if hit.created_at < since {
             return false;
         }
+    }
+
+    if filters.until.is_some_and(|until| hit.created_at > until) {
+        return false;
+    }
+
+    if filters
+        .exclude_content_types
+        .contains(&hit.content_type.to_string())
+    {
+        return false;
     }
 
     true
@@ -1959,7 +2506,10 @@ mod tests {
                      INSERT INTO jobs(id, project_id, status, thread_id, created_at, updated_at)
                        VALUES ('job-th', 'p', 'complete', 'th-b', 1, 1);
                      INSERT INTO artifacts(id, job_id, artifact_type, data, created_at, updated_at)
-                       VALUES ('art-th', 'job-th', 'plan', '{\"content\":\"the task notes\"}', 1, 1);",
+                       VALUES ('art-th', 'job-th', 'plan', '{\"content\":\"the task notes\"}', 1, 1);
+                     UPDATE jobs SET uri_segment = 'builder' WHERE id = 'job-1';
+                     UPDATE executions SET seq = 1 WHERE id = 'exec-1';
+                     UPDATE runs SET created_at = 11 WHERE id = 'run-2';",
                 )
                 .await
                 .unwrap();
@@ -1999,6 +2549,179 @@ mod tests {
             moved.push("art-th".to_string());
             moved.sort();
             assert_eq!(under("th-b"), moved);
+
+            // The packed event's metadata row addresses its chat turn (run-1's
+            // session is the job's first), the re-tag moved the row's thread
+            // with the index document, and its body hydrates from the index.
+            let plain = source_key(&SearchContentType::Event, &fixture.events.plain);
+            let meta = fixture
+                .index
+                .document_metadata(std::slice::from_ref(&plain))
+                .await
+                .unwrap()
+                .remove(&plain)
+                .expect("the packed event has a metadata row");
+            assert_eq!(
+                (
+                    meta.kind.as_str(),
+                    meta.uri_base.as_str(),
+                    meta.uri_tail.as_str()
+                ),
+                ("chat_turn", "project", "/1/1/builder/chat/turn/1")
+            );
+            assert_eq!(
+                (
+                    meta.issue,
+                    meta.node.as_deref(),
+                    meta.turn,
+                    meta.thread_id.as_deref()
+                ),
+                (Some(1), Some("1/builder"), Some(1), Some("th-b"))
+            );
+            let stored = fixture
+                .index
+                .stored_documents(std::slice::from_ref(&plain), Some("task"))
+                .unwrap();
+            assert_eq!(stored[&plain].body, "the task");
+            assert!(stored[&plain]
+                .snippet
+                .as_deref()
+                .is_some_and(|snippet| snippet.contains("<mark>task</mark>")));
+            let ranked = fixture
+                .index
+                .search_keys("task", &SearchFilters::default(), None, 2)
+                .unwrap();
+            assert_eq!(ranked.hits.len(), 2);
+            assert!(ranked.matched > 2, "the count covers matches past the cap");
+
+            // An apply writes and deletes metadata rows in step with the
+            // index: a comment, a tenet, and a thread row each round-trip
+            // through the outbox.
+            struct Journal;
+            #[async_trait::async_trait]
+            impl ThreadRowSource for Journal {
+                async fn rows(
+                    &self,
+                    _thread_id: &str,
+                    table: &str,
+                    pks: Option<&[String]>,
+                ) -> DbResult<Vec<ThreadRowDoc>> {
+                    // The row exists until a resync reads the whole table.
+                    Ok(match (table, pks) {
+                        ("journal", Some(_)) => vec![ThreadRowDoc {
+                            table: "journal".to_string(),
+                            pk: "7".to_string(),
+                            body: "note: the task journal".to_string(),
+                            created_at: Some(5),
+                        }],
+                        _ => Vec::new(),
+                    })
+                }
+                async fn tables(&self, _thread_id: &str) -> DbResult<Vec<String>> {
+                    Ok(vec!["journal".to_string()])
+                }
+            }
+            fixture.index.set_thread_row_source(Arc::new(Journal));
+            fixture
+                .db
+                .execute_script(
+                    "INSERT INTO comments(id, issue_id, content, source, created_at, seq)
+                       VALUES ('c-1', 'issue-1', 'a task comment', 'user', 1, 4);
+                     INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement,
+                                        rationale, status, origin, proposer_principal_json,
+                                        created_at, updated_at)
+                       VALUES ('tenet-1', 'p', 9, 'th-a', 'Tasks stay small', 'the task rule',
+                               'proposed', 'standing', '{}', 1, 1);
+                     INSERT INTO search_outbox(id, source_table, source_id, content_type, op,
+                                               status, created_at)
+                       VALUES ('row-up', 'thread_rows', 'th-a:journal:7', 'thread_row', 'upsert',
+                               'pending', 1);",
+                )
+                .await
+                .unwrap();
+            fixture.index.apply_pending(&fixture.db).await.unwrap();
+            let keys =
+                ["comment:c-1", "tenet:tenet-1", "thread_row:th-a:journal:7"].map(String::from);
+            let rows =
+                |metas: HashMap<String, SearchDocumentMeta>| -> Vec<Option<(String, String)>> {
+                    keys.iter()
+                        .map(|key| {
+                            metas
+                                .get(key)
+                                .map(|meta| (meta.kind.clone(), meta.uri_tail.clone()))
+                        })
+                        .collect()
+                };
+            assert_eq!(
+                rows(fixture.index.document_metadata(&keys).await.unwrap()),
+                vec![
+                    Some(("comment".to_string(), "/1/comments/4".to_string())),
+                    Some(("tenet".to_string(), "/tenets/9".to_string())),
+                    Some(("thread_row".to_string(), "/db/journal/7".to_string())),
+                ]
+            );
+            assert_eq!(
+                fixture.index.stored_documents(&keys, None).unwrap().len(),
+                3
+            );
+            let comment_meta = fixture
+                .index
+                .document_metadata(&keys[..1])
+                .await
+                .unwrap()
+                .remove(&keys[0])
+                .unwrap();
+
+            fixture
+                .db
+                .execute_script(
+                    "DELETE FROM comments WHERE id = 'c-1';
+                     DELETE FROM tenets WHERE id = 'tenet-1';
+                     INSERT INTO search_outbox(id, source_table, source_id, content_type, op,
+                                               status, created_at)
+                       VALUES ('row-sync', 'thread_rows', 'th-a:journal', 'thread_row', 'resync',
+                               'pending', 2);",
+                )
+                .await
+                .unwrap();
+            fixture.index.apply_pending(&fixture.db).await.unwrap();
+            assert_eq!(
+                rows(fixture.index.document_metadata(&keys).await.unwrap()),
+                vec![None, None, None]
+            );
+            assert!(fixture
+                .index
+                .stored_documents(&keys, None)
+                .unwrap()
+                .is_empty());
+
+            // A drain that committed the index and died before its metadata
+            // write leaves the row behind; the replayed delete, authorized by
+            // project, finds the project on that row and removes it.
+            let metadata = fixture.index.metadata_db().await.unwrap();
+            documents::apply_changes(&metadata, vec![MetaChange::Upsert(Box::new(comment_meta))])
+                .await
+                .unwrap();
+            fixture
+                .db
+                .execute_script(
+                    "INSERT INTO search_outbox(id, source_table, source_id, content_type, op,
+                                               status, created_at)
+                       VALUES ('c-replay', 'comments', 'c-1', 'comment', 'delete', 'pending', 3);",
+                )
+                .await
+                .unwrap();
+            fixture
+                .index
+                .apply_pending_in_projects(&fixture.db, &["p".to_string()])
+                .await
+                .unwrap();
+            assert!(fixture
+                .index
+                .document_metadata(&keys[..1])
+                .await
+                .unwrap()
+                .is_empty());
         }
 
         #[tokio::test]

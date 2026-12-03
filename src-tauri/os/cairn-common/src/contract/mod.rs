@@ -30,6 +30,7 @@ mod registry;
 mod requests;
 mod responses;
 mod routes;
+mod search;
 mod services;
 mod specs;
 mod tasks;
@@ -142,6 +143,9 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     globals::MCP_CONTRACT,
     globals::HELP_CONTRACT,
     globals::WEB_SEARCH_CONTRACT,
+    search::PROJECT_SEARCH_CONTRACT,
+    search::WORKSPACE_SEARCH_CONTRACT,
+    search::JOB_SEARCH_CONTRACT,
     projects::PROJECT_CONTRACT,
     projects::PROJECT_IMAGE_CONTRACT,
     projects::PROJECT_IMAGES_CONTRACT,

@@ -2882,7 +2882,7 @@ async fn executions_append_refuses_a_malformed_override_before_starting() {
 async fn corpus(orch: &Orchestrator) -> Vec<crate::models::Post> {
     orch.db
         .local
-        .list_posts(PostScope::Corpus, None, 0, 10)
+        .list_posts(PostScope::Corpus, 0, 10)
         .await
         .unwrap()
 }
@@ -2981,7 +2981,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let posts = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, None, 0, 10)
+        .list_posts(PostScope::Corpus, 0, 10)
         .await
         .unwrap();
     assert_eq!(posts.len(), 2);
@@ -3012,7 +3012,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     let project_posts = orch
         .db
         .local
-        .list_posts(PostScope::Project("cairn"), None, 0, 10)
+        .list_posts(PostScope::Project("cairn"), 0, 10)
         .await
         .unwrap();
     assert_eq!(project_posts.len(), 1);
@@ -3030,7 +3030,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
     assert_eq!(
         orch.db
             .local
-            .list_posts(PostScope::Corpus, None, 0, 10)
+            .list_posts(PostScope::Corpus, 0, 10)
             .await
             .unwrap()
             .len(),
@@ -3039,7 +3039,7 @@ async fn posts_capture_live_agent_authorship_and_only_accept_own_project_scope()
 }
 
 #[tokio::test]
-async fn post_reads_are_complete_ordered_and_search_before_limit_without_mutating_query() {
+async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     let orch = seeded_orch().await;
     let (_, _, run_id) = seed_running_node(&orch).await;
     let matching = change_item(
@@ -3051,7 +3051,7 @@ async fn post_reads_are_complete_ordered_and_search_before_limit_without_mutatin
     let post = orch
         .db
         .local
-        .list_posts(PostScope::Corpus, Some("needle"), 0, 1)
+        .list_posts(PostScope::Corpus, 0, 1)
         .await
         .unwrap()
         .remove(0);
@@ -3064,25 +3064,31 @@ async fn post_reads_are_complete_ordered_and_search_before_limit_without_mutatin
         );
         apply_as_run(&orch, &item, &run_id).await.unwrap();
     }
-    let params = vec![
-        cairn_common::query::QueryParam {
-            key: "search".into(),
-            value: "needle".into(),
-        },
-        cairn_common::query::QueryParam {
-            key: "limit".into(),
-            value: "1".into(),
-        },
-    ];
+    let params = vec![cairn_common::query::QueryParam {
+        key: "limit".into(),
+        value: "1".into(),
+    }];
     let original = params.clone();
     let rendered =
         crate::resources::posts::read_posts(&orch.db.local, None, PostScope::Corpus, &params).await;
-    assert!(rendered.contains("Needle") && rendered.contains("old match"));
-    assert!(!rendered.contains("Newer one"));
+    assert!(rendered.contains("Newer two"), "{rendered}");
+    assert!(!rendered.contains("Newer one") && !rendered.contains("Needle"));
     assert_eq!(
         params, original,
         "reading must not consume or rewrite query state"
     );
+    // Searching posts is the search resources' job, and the refusal says where.
+    let searched = crate::resources::posts::read_posts(
+        &orch.db.local,
+        None,
+        PostScope::Corpus,
+        &[cairn_common::query::QueryParam {
+            key: "search".into(),
+            value: "needle".into(),
+        }],
+    )
+    .await;
+    assert!(searched.contains("/search?q="), "{searched}");
 
     for content in ["first comment", "second comment"] {
         let comment = change_item(
@@ -3210,8 +3216,7 @@ async fn read_as(orch: &Orchestrator, run_id: Option<&str>, uri: &str) -> String
 /// another project's scoped post — the same window the feed and the desktop
 /// timeline render, applied to the one surface that answers with everything.
 ///
-/// `?search=` narrows inside that window rather than around it: a term that
-/// matches only another project's post finds nothing.
+/// `?search=` is not a posts key: the refusal names the search resources.
 #[tokio::test]
 async fn the_unaddressed_corpus_renders_only_the_caller_s_own_window() {
     let orch = seeded_orch().await;
@@ -3233,8 +3238,8 @@ async fn the_unaddressed_corpus_renders_only_the_caller_s_own_window() {
 
     let searched = read_as(&orch, Some(&run_id), "cairn://posts?search=unrelated").await;
     assert!(
-        !searched.contains("Theirs") && !searched.contains("an unrelated observation"),
-        "search must narrow inside the window, not around it: {searched}"
+        searched.contains("cairn://search?q=") && !searched.contains("Theirs"),
+        "posts refuse search= naming /search: {searched}"
     );
 
     // Narrowing the corpus leaves its ordering alone: what survives the window

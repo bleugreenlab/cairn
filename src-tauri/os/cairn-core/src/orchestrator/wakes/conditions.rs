@@ -112,6 +112,7 @@ mod integration_tests {
                 row: None,
             }],
             &crate::services::testing::CapturingEmitter::new(),
+            &db.local,
         )
         .await
         .unwrap();

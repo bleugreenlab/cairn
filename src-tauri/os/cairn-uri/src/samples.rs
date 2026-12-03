@@ -435,6 +435,13 @@ resource_samples! {
         node_id: node(),
         task_name: None,
     } => Parser,
+    JobSearch {
+        project: project(),
+        number: 42,
+        exec_seq: 2,
+        node_id: node(),
+        task_name: None,
+    } => Parser,
 
     // ---- Contextual registries ----
     Packs {} => Parser,
@@ -583,5 +590,7 @@ resource_samples! {
     Reporter { name: "main-cadence".to_string() } => Parser,
     Help {} => Parser,
     WebSearch {} => Parser,
+    WorkspaceSearch {} => Parser,
+    ProjectSearch { project: project() } => Parser,
     Mcp { server: Some("turso".to_string()), resource: Some("execute_query".to_string()) } => Parser,
 }

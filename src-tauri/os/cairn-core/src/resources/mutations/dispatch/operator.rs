@@ -299,6 +299,7 @@ async fn write_headline(
             }),
         }],
         orch.services.emitter.as_ref(),
+        &orch.db.local,
     )
     .await?;
     let uri = outcome

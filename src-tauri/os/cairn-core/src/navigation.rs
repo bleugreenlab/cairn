@@ -77,12 +77,6 @@ pub async fn search_navigation_metadata(
     let db = &dbs.local;
     let result: Result<Vec<NavigationMetadataResult>, String> = async {
         let projects = project_authority(db).await.map_err(|e| e.to_string())?;
-        let mut ingest_projects = projects.clone();
-        ingest_projects.push(String::new());
-        dbs.search_index
-            .try_apply_pending_in_projects(db, &ingest_projects)
-            .await
-            .map_err(|e| e.to_string())?;
         let indexed = dbs
             .search_index
             .search_in_projects(

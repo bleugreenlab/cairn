@@ -1,11 +1,8 @@
-//! Project, project-issues, and project-search resource readers.
+//! Project and project-issues resource readers.
 
 use cairn_db::turso::params;
 
-use super::common::{
-    find_query_value, lookup_project_by_key, parse_optional_i64_param, parse_optional_usize_param,
-    read_resource, storage_error,
-};
+use super::common::{find_query_value, lookup_project_by_key, read_resource, storage_error};
 
 use crate::attachments::{AttachmentKind, AttachmentRow};
 use crate::orchestrator::Orchestrator;
@@ -145,6 +142,10 @@ const PROJECT_ISSUES_RETIRED_PARAMS: &[(&str, &str)] = &[
     (
         "kind",
         "Unsupported query parameter 'kind' for project issues: threads are no longer issues, so this collection lists only issues. Threads are listed at cairn://p/PROJECT/threads.",
+    ),
+    (
+        "search",
+        "Unsupported query parameter 'search' for project issues: ranked search over issues lives at cairn://p/PROJECT/search?q=...&kind=issue.",
     ),
 ];
 
@@ -2042,199 +2043,6 @@ async fn render_declared_checks(
     }
     out.push('\n');
     out
-}
-
-// ============================================================================
-// Project Search Reader
-// ============================================================================
-
-pub(super) async fn read_project_search(
-    orch: &Orchestrator,
-    project_key: &str,
-    params: &[QueryParam],
-) -> String {
-    let query = match find_query_value(params, "search") {
-        Some(query) if !query.is_empty() => query,
-        _ => return "Query parameter 'search' is required for projected project reads".to_string(),
-    };
-
-    if let Some(unsupported) = params.iter().find(|param| {
-        ![
-            "search",
-            "limit",
-            "since",
-            "content_types",
-            "role",
-            "in",
-            "issue",
-            "thread",
-        ]
-        .contains(&param.key.as_str())
-    }) {
-        return format!(
-            "Unsupported query parameter '{}' for project search projection",
-            unsupported.key
-        );
-    }
-
-    let routed_db = orch.db.for_project(project_key).await;
-
-    let limit = match parse_optional_usize_param(params, "limit") {
-        Ok(limit) => limit,
-        Err(error) => return error,
-    };
-    let since = match parse_optional_i64_param(params, "since") {
-        Ok(since) => since,
-        Err(error) => return error,
-    };
-    let content_types = find_query_value(params, "content_types").map(|value| {
-        value
-            .split(',')
-            .map(|entry| entry.trim().to_string())
-            .filter(|entry| !entry.is_empty())
-            .collect::<Vec<_>>()
-    });
-
-    let role = find_query_value(params, "role").map(str::to_string);
-
-    // `in=title` is the only supported axis for now (title-only matching).
-    let title_only = match find_query_value(params, "in") {
-        Some("title") => true,
-        None => false,
-        Some(other) => {
-            return format!(
-                "Unsupported 'in' value '{other}' for project search projection (expected 'title')"
-            )
-        }
-    };
-
-    // `issue=NUMBER` scopes the search to one issue's accumulated history
-    // (executions, transcripts, comments) rather than finding the issue itself.
-    let issue_number = match find_query_value(params, "issue") {
-        Some(raw) => match raw.trim().parse::<i32>() {
-            Ok(number) => Some(number),
-            Err(_) => {
-                return format!("Invalid 'issue' value '{raw}' for project search projection")
-            }
-        },
-        None => None,
-    };
-
-    // `thread=NAME` or a canonical thread URI scopes the search to everything
-    // under that thread: one indexed term, resolved to the thread id here once.
-    let thread_ref = find_query_value(params, "thread").map(|raw| raw.trim().to_string());
-
-    // The lookups only: the index drain and the search itself (whose semantic
-    // lane calls the embedder) run after this read has released.
-    let requested_key = project_key.to_owned();
-    let (project_ctx, issue_id, thread_id) = match read_resource(&routed_db, move |conn| {
-        Box::pin(async move {
-            let project_ctx = lookup_project_by_key(conn, &requested_key).await?;
-            let issue_id = match issue_number {
-                Some(number) => {
-                    match super::common::issue_id_for_number(conn, &project_ctx.project_id, number)
-                        .await
-                    {
-                        Some(id) => Some(id),
-                        None => {
-                            return Err(format!(
-                                "Issue {}/{} not found",
-                                project_ctx.project_key, number
-                            ))
-                        }
-                    }
-                }
-                None => None,
-            };
-            let thread_id = match thread_ref {
-                Some(thread_ref) => Some(
-                    search_thread_id(conn, &project_ctx.project_id, &thread_ref)
-                        .await?
-                        .ok_or_else(|| {
-                            format!(
-                                "Thread '{thread_ref}' not found in project {}",
-                                project_ctx.project_key
-                            )
-                        })?,
-                ),
-                None => None,
-            };
-            Ok((project_ctx, issue_id, thread_id))
-        })
-    })
-    .await
-    {
-        Ok(found) => found,
-        Err(error) => return error,
-    };
-
-    let filters = crate::models::SearchFilters {
-        project_id: Some(project_ctx.project_id),
-        issue_id,
-        thread_id,
-        content_types,
-        role,
-        title_only,
-        since,
-        limit,
-    };
-
-    // Drain every open database's outbox so a shared project's locally-originated
-    // writes are indexed before this query (the index is URI-keyed and shared).
-    if let Err(error) = orch.db.apply_pending_search().await {
-        return format!("Search index update failed: {error}");
-    }
-    let embedder = orch.embedder();
-    match crate::search::search_content(
-        &routed_db,
-        &orch.db.search_index,
-        query,
-        Some(filters),
-        Some(crate::search::SemanticLane {
-            search: orch.semantic_search(),
-            embedder: embedder.as_ref(),
-            vectors: &orch.db.local,
-        }),
-    )
-    .await
-    {
-        Ok(results) => crate::mcp::handlers::search::format_search_results(
-            &results,
-            Some(project_ctx.project_key.as_str()),
-        ),
-        Err(error) => format!("Search failed: {error}"),
-    }
-}
-
-/// The id of the thread a search's `thread=` names in this project: a thread
-/// URI, or a bare thread name.
-async fn search_thread_id(
-    conn: &cairn_db::storage::TrackedConnection,
-    project_id: &str,
-    thread_ref: &str,
-) -> Result<Option<String>, String> {
-    if thread_ref.starts_with("cairn:") {
-        let resolved = crate::threads::resolve_parent_thread_uri_conn(conn, thread_ref)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(resolved
-            .filter(|(_, thread_project_id, _)| thread_project_id == project_id)
-            .map(|(thread_id, _, _)| thread_id));
-    }
-    let mut rows = conn
-        .query(
-            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
-            cairn_db::turso::params![project_id, thread_ref],
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    match rows.next().await.map_err(|error| error.to_string())? {
-        Some(row) => row
-            .get::<String>(0)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

@@ -1097,7 +1097,7 @@ fn parse_file_projection(
 
     if find_query_value(params, "search").is_some() {
         return Err(
-            "'search' is only supported on cairn:// collection resources, not filesystem reads"
+            "'search' is not a file read key; filter files with grep=, and search Cairn's corpus at cairn:@/search?q=..."
                 .to_string(),
         );
     }

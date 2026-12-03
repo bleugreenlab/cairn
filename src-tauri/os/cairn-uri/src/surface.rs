@@ -281,6 +281,7 @@ impl CairnResource {
             | Self::Bug
             | Self::Help
             | Self::WebSearch
+            | Self::WorkspaceSearch
             | Self::Mcp { .. } => self.read(),
 
             // ---- Project ----
@@ -350,6 +351,7 @@ impl CairnResource {
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectSymbols { .. }
+            | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }
             | Self::ProjectReference { .. }
             | Self::ProjectSkills { .. }
@@ -635,6 +637,7 @@ impl CairnResource {
             | Self::TaskCheckRequests { .. }
             | Self::TaskMessages { .. }
             | Self::JobTodos { .. }
+            | Self::JobSearch { .. }
             | Self::HomeFeed { .. } => self.read(),
         }
     }

@@ -85,6 +85,7 @@ pub(crate) use node::{
 };
 pub(crate) use read::open_thread_store;
 pub(crate) use read::run_condition_sql;
+pub(crate) use read::{agent_sql_read, enter_query_only, render_sql_value, sql_value_to_json};
 pub(crate) use read::{produce_cairn_resource, read_cairn_resource};
 #[cfg(test)]
 pub(crate) use rebase::read_node_rebase;

@@ -258,6 +258,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["symbols"] => at_thread!(NodeSymbols, symbol: None),
         ["symbols", symbol] => at_thread!(NodeSymbols, symbol: Some((*symbol).to_string())),
         ["todos"] => at_thread!(JobTodos, task_name: None),
+        ["search"] => at_thread!(JobSearch, task_name: None),
         // A session's feed IS the thread's: the cursor keys on the thread row,
         // so it is the same reading position across every session.
         ["feed"] => at_thread!(HomeFeed, task_name: None),
@@ -312,6 +313,10 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["task", task] => at_thread!(Task, task_name: (*task).to_string()),
         ["task", task, "todos"] => at_thread!(
             JobTodos,
+            task_name: Some((*task).to_string()),
+        ),
+        ["task", task, "search"] => at_thread!(
+            JobSearch,
             task_name: Some((*task).to_string()),
         ),
         ["task", task, "feed"] => at_thread!(

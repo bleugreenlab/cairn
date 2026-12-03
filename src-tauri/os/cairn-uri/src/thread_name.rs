@@ -32,6 +32,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "home",
     "responses",
     "routes",
+    "search",
     "services",
     "settings",
     "skills",

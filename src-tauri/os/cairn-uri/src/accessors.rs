@@ -51,6 +51,7 @@ impl CairnResource {
             | NodeArtifact { project, .. }
             | NodeSymbols { project, .. }
             | ProjectSymbols { project, .. }
+            | ProjectSearch { project }
             | NodeTerminal { project, .. }
             | NodeRepl { project, .. }
             | TaskTerminal { project, .. }
@@ -63,6 +64,7 @@ impl CairnResource {
             | TaskChatEvent { project, .. }
             | TaskArtifact { project, .. }
             | JobTodos { project, .. }
+            | JobSearch { project, .. }
             | HomeFeed { project, .. }
             | NodeTasks { project, .. }
             | NodeCalls { project, .. }
@@ -204,6 +206,7 @@ impl CairnResource {
             | Self::TaskChatEvent { project, .. }
             | Self::TaskArtifact { project, .. }
             | Self::JobTodos { project, .. }
+            | Self::JobSearch { project, .. }
             | Self::HomeFeed { project, .. }
             | Self::NodeTasks { project, .. }
             | Self::NodeCalls { project, .. }
@@ -279,7 +282,8 @@ impl CairnResource {
             | Self::ProjectActions { project }
             | Self::ProjectAction { project, .. }
             | Self::NodeSymbols { project, .. }
-            | Self::ProjectSymbols { project, .. } => Some(project),
+            | Self::ProjectSymbols { project, .. }
+            | Self::ProjectSearch { project } => Some(project),
             Self::Posts
             | Self::Post { .. }
             | Self::PostComment { .. }
@@ -373,6 +377,7 @@ impl CairnResource {
             | Self::Reporter { .. }
             | Self::Help
             | Self::WebSearch
+            | Self::WorkspaceSearch
             | Self::Mcp { .. } => None,
         }
     }
@@ -401,6 +406,7 @@ impl CairnResource {
             | Self::TaskChatEvent { number, .. }
             | Self::TaskArtifact { number, .. }
             | Self::JobTodos { number, .. }
+            | Self::JobSearch { number, .. }
             | Self::HomeFeed { number, .. }
             | Self::NodeTasks { number, .. }
             | Self::NodeCalls { number, .. }
@@ -537,6 +543,7 @@ impl CairnResource {
             | Self::ProjectPublication { .. }
             | Self::ProjectPublicationLegLog { .. }
             | Self::ProjectSymbols { .. }
+            | Self::ProjectSearch { .. }
             | Self::Db
             | Self::DbTable { .. }
             | Self::DbRow { .. }
@@ -602,6 +609,7 @@ impl CairnResource {
             | Self::Reporter { .. }
             | Self::Help
             | Self::WebSearch
+            | Self::WorkspaceSearch
             | Self::Mcp { .. } => None,
             Self::ProjectImage { .. }
             | Self::ProjectImages { .. }
@@ -635,6 +643,7 @@ impl CairnResource {
             | Self::TaskChatEvent { node_id, .. }
             | Self::TaskArtifact { node_id, .. }
             | Self::JobTodos { node_id, .. }
+            | Self::JobSearch { node_id, .. }
             | Self::HomeFeed { node_id, .. }
             | Self::NodeTasks { node_id, .. }
             | Self::NodeCalls { node_id, .. }

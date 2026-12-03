@@ -108,7 +108,11 @@ pub use runtime_admission::{
     RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
     CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
-pub use search_index::{SearchIndex, SearchIndexHit, JOB_EVENTS_OUTBOX_TABLE};
+pub use search_index::{
+    source_key, SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits, StoredBody,
+    ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS,
+    SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
+};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use content_store::InMemoryContentStore;

@@ -22,6 +22,7 @@ pub mod eras;
 pub mod headlines;
 pub mod intent_import;
 pub mod record;
+pub mod search_rows;
 pub(crate) use cairn_db::lineage::{is_dormant_thread_session, thread_status_conn};
 
 pub use definition::{default_thread_definition, resolve_thread_definition, ThreadDefinition};

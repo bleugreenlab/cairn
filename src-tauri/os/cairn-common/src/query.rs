@@ -139,8 +139,16 @@ pub fn parse_query_params(query: &str) -> Result<Vec<QueryParam>, String> {
     let mut segments: Vec<&str> = Vec::new();
     let mut segment_start = 0;
     let bytes = query.as_bytes();
+    // Inside a `sql=` value's single-quoted literal a `&` is SQL text, never a
+    // separator: `hits('x', 'kind=chat_turn&since=2026-11-01')` stays whole.
+    let mut in_sql_literal = false;
     for index in 0..bytes.len() {
-        if bytes[index] == b'&' && next_token_is_query_key(&query[index + 1..]) {
+        if bytes[index] == b'\'' && query[segment_start..].starts_with("sql=") {
+            in_sql_literal = !in_sql_literal;
+        } else if bytes[index] == b'&'
+            && !in_sql_literal
+            && next_token_is_query_key(&query[index + 1..])
+        {
             segments.push(&query[segment_start..index]);
             segment_start = index + 1;
         }
@@ -200,8 +208,6 @@ const EMPTY_SEGMENTS: &str = "an empty path segment names nothing";
 const EXECUTION_OVERVIEW: &str = "an execution's page is under its issue's executions";
 const NEAREST_FAMILY: &str = "the one known address that name is close to";
 const ALIAS: &str = "the read key that spelling means";
-const ISSUE_SEARCH: &str =
-    "the issues collection filters; full-text search over issues is the project's search";
 const WINDOWED_GREP: &str = "the window chooses the lines, and grep searches within them";
 const SINGLE_BODY_COUNT: &str =
     "a single body is one file's worth of text, so its count answers whether it matches";
@@ -264,7 +270,6 @@ pub fn windowed_grep_adjustment_for(
 ///   an unknown family close to exactly one known one reads that one.
 /// - `pattern` is `grep`; `lines=A-B` is `offset=A-1&limit=B-A+1`.
 /// - A non-integer window or context value is dropped, so its default applies.
-/// - `?search=` on `cairn://p/P/issues` is the project search over issues.
 /// - On a `cairn://` body, grep's `files_with_matches` is `count`, and any other
 ///   unknown output mode is dropped.
 /// - grep beside `offset` is left to the reader, which alone knows whether
@@ -446,31 +451,6 @@ pub fn normalize_read_target(target: &str) -> (String, Vec<crate::adjustment::Ad
         whole
     });
 
-    if canonical && has(&params, "search") {
-        let segments: Vec<&str> = identity["cairn://".len()..].split('/').collect();
-        if let ["p", project, "issues"] = segments.as_slice() {
-            let project_uri = format!("cairn://p/{project}");
-            let kept: Vec<QueryParam> = params
-                .iter()
-                .filter(|p| matches!(p.key.as_str(), "search" | "limit" | "offset" | "grep"))
-                .cloned()
-                .chain(std::iter::once(QueryParam {
-                    key: "content_types".into(),
-                    value: "issue".into(),
-                }))
-                .collect();
-            adjustments.push(Adjustment::new(
-                "address",
-                format!("`{identity}?search=`"),
-                format!("`{project_uri}?search=...&content_types=issue`"),
-                ISSUE_SEARCH,
-            ));
-            identity = project_uri;
-            params = kept;
-            changed = true;
-        }
-    }
-
     if has(&params, "grep") && canonical {
         if let Some(at) = params.iter().position(|p| p.key == "output_mode") {
             match params[at].value.as_str() {
@@ -563,14 +543,19 @@ mod normalize_read_target_tests {
             normalized("cairn://p/CAIRN/7/1").0,
             "cairn://p/CAIRN/7/executions/1"
         );
-        let (target, _) = normalized("cairn://p/CAIRN/issues?search=lockleak&limit=5");
-        assert_eq!(
-            target,
-            "cairn://p/CAIRN?search=lockleak&limit=5&content_types=issue"
-        );
-        let (target, _) = normalized("cairn://p/CAIRN?search=100%done");
+        let (target, _) = normalized("cairn://p/CAIRN/search?q=100%done");
         let reparsed = split_target_query(&target).unwrap();
         assert_eq!(reparsed.params[0].value, "100%done");
+        // A `&` inside a SQL literal is SQL text, not a separator.
+        let reparsed = split_target_query(
+            "cairn://p/CAIRN/search?sql=SELECT key FROM hits('x', 'kind=post&since=2026-01-01')&limit=5",
+        )
+        .unwrap();
+        assert_eq!(
+            reparsed.params[0].value,
+            "SELECT key FROM hits('x', 'kind=post&since=2026-01-01')"
+        );
+        assert_eq!(reparsed.params[1].value, "5");
     }
 
     #[test]

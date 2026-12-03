@@ -165,20 +165,71 @@ impl DbState {
     }
 
     pub(crate) async fn apply_pending_search(&self) -> DbResult<usize> {
-        let mut projects = crate::navigation::project_authority(&self.local).await?;
-        projects.push(String::new());
-        self.search_index
-            .apply_pending_in_projects(&self.local, &projects)
-            .await
+        apply_pending_search(&self.local, &self.search_index).await
     }
 
     pub async fn refresh_search_index(&self) -> DbResult<usize> {
+        self.search_index.prepare().await?;
         if self.search_index.needs_rebuild() {
             self.search_index.rebuild(&self.local).await
         } else {
             self.apply_pending_search().await
         }
     }
+
+    /// Keep the search index current in the background: every
+    /// [`SEARCH_DRAIN_INTERVAL`], one indexed probe for a pending outbox row,
+    /// and when there is one, a drain batch. Reads never drain, so a search
+    /// never waits on the index's operation gate. The task holds the database
+    /// and index weakly and ends when either is dropped.
+    pub fn spawn_search_drain(&self) {
+        let local = Arc::downgrade(&self.local);
+        let index = Arc::downgrade(&self.search_index);
+        cairn_common::task::spawn(async move {
+            let mut tick = tokio::time::interval(SEARCH_DRAIN_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_error: Option<String> = None;
+            loop {
+                tick.tick().await;
+                let (Some(local), Some(index)) = (local.upgrade(), index.upgrade()) else {
+                    return;
+                };
+                let drained = match local
+                    .query_opt_i64(
+                        "SELECT 1 FROM search_outbox WHERE status = 'pending' LIMIT 1",
+                        (),
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => apply_pending_search(&local, &index).await.map(|_| ()),
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                // One warning per distinct failure, not one per tick.
+                match drained {
+                    Ok(()) => last_error = None,
+                    Err(error) => {
+                        let message = error.to_string();
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            log::warn!("search drain failed: {message}");
+                            last_error = Some(message);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// How often the background search drain looks for pending outbox rows.
+const SEARCH_DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One drain batch of the private database's outbox, limited to the projects
+/// it is authoritative for (and workspace posts).
+async fn apply_pending_search(local: &LocalDb, index: &SearchIndex) -> DbResult<usize> {
+    let mut projects = crate::navigation::project_authority(local).await?;
+    projects.push(String::new());
+    index.apply_pending_in_projects(local, &projects).await
 }
 
 /// Migration status returned to frontend

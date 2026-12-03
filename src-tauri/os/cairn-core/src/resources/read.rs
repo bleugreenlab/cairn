@@ -41,7 +41,7 @@ use super::actions::{read_action, read_actions_collection};
 use super::agents::{read_agent, read_agents_collection};
 use super::project::{
     produce_project_issues, read_project, read_project_issues, read_project_reference,
-    read_project_references, read_project_search, read_project_settings, read_projects,
+    read_project_references, read_project_settings, read_projects,
 };
 use super::recipes::{read_recipe, read_recipes_collection};
 use super::settings::read_settings;
@@ -407,7 +407,7 @@ pub(super) const DB_SQL_MAX_LIMIT: usize = 1_000;
 /// It also leaves the read out of the plan audit: `cairn://db` SQL, which an
 /// agent wrote or the row engine built from its filters, is an ad hoc scan by
 /// the reader's choice, not a defect in the codebase.
-pub(super) async fn enter_query_only(conn: &crate::storage::TrackedConnection) {
+pub(crate) async fn enter_query_only(conn: &crate::storage::TrackedConnection) {
     conn.exempt_from_plan_audit();
     let _ = conn.execute("PRAGMA query_only = ON", ()).await;
 }
@@ -664,7 +664,7 @@ fn sql_read_bound_refusal(
 /// home (or its run id, when that does not resolve) for the cut and the gate
 /// watch. The lookup is made only when there is SQL to run, so an overview
 /// read costs nothing extra.
-async fn agent_sql_read(
+pub(crate) async fn agent_sql_read(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
@@ -1049,7 +1049,7 @@ fn render_sql_json_lines(
     lines.join("\n")
 }
 
-pub(super) fn sql_value_to_json(value: Value) -> serde_json::Value {
+pub(crate) fn sql_value_to_json(value: Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Integer(value) => serde_json::json!(value),
@@ -1073,7 +1073,7 @@ pub(super) fn sql_value_to_json(value: Value) -> serde_json::Value {
     }
 }
 
-pub(super) fn render_sql_value(value: Value) -> String {
+pub(crate) fn render_sql_value(value: Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Integer(value) => value.to_string(),
@@ -1606,8 +1606,32 @@ pub(crate) async fn produce_cairn_resource(
 
     // Fallible materialized reads run before the grep and window projections
     // split, so an error remains a failed read under either projection.
+    // A search pages its own records (hits or rows); without grep the view
+    // continues that page, and under grep it is the body grep searches.
+    let mut search_page = None;
     let materialized_body = match &resource {
         CairnResource::WebSearch => Some(web_search_body(orch, &split.params).await),
+        // `offset` and `limit` choose the search's page; the rest of the grep
+        // family is the view's.
+        CairnResource::ProjectSearch { .. }
+        | CairnResource::WorkspaceSearch
+        | CairnResource::JobSearch { .. } => {
+            let mut view_keys: Vec<&str> = GREP_FAMILY_KEYS
+                .iter()
+                .copied()
+                .filter(|key| !matches!(*key, "offset" | "limit"))
+                .collect();
+            view_keys.push("char_offset");
+            let params = strip_params(&split.params, &view_keys);
+            match crate::search::resource::page(orch, request, &resource, &params).await {
+                Ok(page) => {
+                    let body = page.body.clone();
+                    search_page = Some(page);
+                    Some(Ok(body))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
         CairnResource::Reporters => Some(Ok(super::reporters::collection())),
         CairnResource::Reporter { name } => Some(super::reporters::member(name)),
         _ => None,
@@ -1903,8 +1927,7 @@ pub(crate) async fn produce_cairn_resource(
     let renderer_owns_params = matches!(
         resource,
         CairnResource::Changed { .. } | CairnResource::NodeProgress { .. }
-    ) || matches!(resource, CairnResource::Project { .. })
-        && find_query_value(&split.params, "search").is_some();
+    );
 
     // Browser ?console/?network/?interactive reads consume `limit` as a
     // page-side buffer/element cap inside the producer (the bridge request),
@@ -1928,6 +1951,9 @@ pub(crate) async fn produce_cairn_resource(
     // A renderer that pages its own records receives both keys and returns a
     // page the view continues in records, so a budget cut can never resume a
     // line count's worth of records further on.
+    if let Some(page) = search_page {
+        return RenderedResource::record(page, affordance);
+    }
     if renderer_pages {
         let body_params = strip_params(&split.params, &["char_offset"]);
         if let Some(page) =
@@ -3049,7 +3075,10 @@ async fn render_resource_body(
         }
         CairnResource::Project { project } => {
             if find_query_value(&params, "search").is_some() {
-                read_project_search(orch, &project, &params).await
+                format!(
+                    "search is not a key of cairn://p/{project}; ranked search lives at \
+                     cairn://p/{project}/search?q=..."
+                )
             } else if let Some(error) = reject_query_params("project", &params) {
                 error
             } else {
@@ -4464,6 +4493,14 @@ async fn render_resource_body(
             Ok(results) => results,
             Err(message) => message,
         },
+        CairnResource::ProjectSearch { .. }
+        | CairnResource::WorkspaceSearch
+        | CairnResource::JobSearch { .. } => {
+            match crate::search::resource::page(orch, request, resource, &params).await {
+                Ok(page) => page.body,
+                Err(message) => message,
+            }
+        }
         CairnResource::Mcp { server, resource } => {
             crate::mcp::handlers::mcp_resources::handle_mcp_read(orch, request, server, resource)
                 .await

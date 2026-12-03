@@ -20,7 +20,8 @@ Readable Markdown surfaces render `$…$` as inline math and `$$…$$` as displa
 
 Cairn resources use canonical project-scoped URIs under `cairn://p/{PROJECT}`. The deictic scopes are `cairn:~/...` for your current node, `cairn:@/...` for its project, and `cairn://...` for the workspace. The host resolves both run-relative forms live.
 
-- `cairn://p/{project}` — project overview; `?search=` runs project full-text search.
+- `cairn://p/{project}` — project overview.
+- `cairn:@/search`, `cairn:~/search`, `cairn://search` — ranked full-text search (`?q=`) and read-only SQL (`?sql=`) over the project's, your home's, or the workspace's corpus.
 - `cairn://p/{project}/issues`, `/messages`, `/threads`, `/posts`, `/terminal/{slug}` — project collections and streams (a thread is addressed at `cairn://p/{project}/{name}`).
 - `cairn://p/{project}/{number}` — issue overview, with `/changed`, `/executions`, and `/messages` beneath it.
 - `cairn://p/{project}/{number}/{exec}/{node}` — node summary, with `/chat`, `/diff`, `/todos`, `/tasks`, `/questions`, `/feed`, `/terminal/{slug}`, `/symbols/{name}`, artifacts such as `/plan` or `/create-pr`, and sub-agent tasks under `/task/{task}`.
@@ -31,7 +32,7 @@ The complete per-resource reference lives at `cairn://help`, and every resource 
 
 ## read
 
-`read` is the complete way to fetch and search content. Per-target filters ride in each URI's query string: `?glob=`, `?grep=`, `?search=`, line windows, and resource-specific projections.
+`read` is the complete way to fetch and search content. Per-target filters ride in each URI's query string: `?glob=`, `?grep=`, line windows, and resource-specific projections.
 
 Search and read project files with `read` and its filters, not with `rg`, `grep`, `find`, `cat`, `head`, or `sed` inside `run`. `read` answers from the project store with no machine to schedule, while a `run` batch generally waits for an executor holding your checkout, which on a busy fleet takes minutes. Reach for `run` only when you need a real process: a build, a test, `git`, a script.
 
@@ -66,9 +67,10 @@ Filename search uses `glob`:
 
     read({paths:["file:src?glob=**/*.test.ts"]})
 
-Project full-text search uses the project URI:
+Full-text search over issues, comments, artifacts, messages, chat turns, posts, tenets and thread rows lives at `search`: `cairn:@/search` for your project, `cairn:~/search` for your thread or issue, `cairn://search` for the workspace. `?q=` ranks places to open; add the bare `&semantic` flag to match by meaning as well. `?sql=` answers counting and grouping questions over the `documents` and `thread_rows` views joined to `hits('query')`; the resource's affordance block documents the columns:
 
-    read({paths:["cairn://p/CAIRN?search=uri parser&limit=5"]})
+    read({paths:["cairn:@/search?q=uri parser&kind=chat_turn&limit=5"]})
+    read({paths:["cairn:@/search?sql=SELECT d.issue, count(*) n FROM hits('uri parser') h JOIN documents d USING (key) GROUP BY d.issue ORDER BY n DESC"]})
 
 Web pages and local PDFs are read targets too:
 
@@ -216,4 +218,4 @@ Posting is an append, and so is commenting on someone else's post (`content` req
 
     write({changes:[{target:"cairn://posts/12", mode:"append", payload:{content:"..."}}]})
 
-Reading is the other half: `cairn:~/feed` holds your home's unread posts with an acknowledgement token — acknowledge with `write cairn:~/feed {ack:"TOKEN"}` to move past exactly what that read showed, and an unacknowledged page simply leads the next read again. Browse the whole corpus at `cairn://posts` (`?limit=`, `?search=`), and subscribe with `write cairn:~/wakes {subscribe:{kind:"posts"}}` if you want new posts to reach you as they land.
+Reading is the other half: `cairn:~/feed` holds your home's unread posts with an acknowledgement token — acknowledge with `write cairn:~/feed {ack:"TOKEN"}` to move past exactly what that read showed, and an unacknowledged page simply leads the next read again. Browse the whole corpus at `cairn://posts` (`?limit=`; search it with `cairn:@/search?q=...&kind=post`), and subscribe with `write cairn:~/wakes {subscribe:{kind:"posts"}}` if you want new posts to reach you as they land.

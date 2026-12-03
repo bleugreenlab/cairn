@@ -29,17 +29,24 @@ fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
 }
 
 /// A posts read: its page (`offset` posts skipped, at most `limit` shown),
-/// `search`, and whether `format=json` was asked for.
-struct PostsQuery<'a> {
+/// and whether `format=json` was asked for.
+struct PostsQuery {
     offset: usize,
     limit: usize,
-    search: Option<&'a str>,
     json: bool,
 }
 
-fn options(params: &[QueryParam]) -> Result<PostsQuery<'_>, String> {
+fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
     for param in params {
-        if !matches!(param.key.as_str(), "offset" | "limit" | "search" | "format") {
+        if param.key == "search" {
+            return Err(
+                "search is not a key of the posts resources; ranked search lives at \
+                 cairn://p/PROJECT/search?q=...&kind=post, or cairn://search?q=...&kind=post \
+                 across the workspace"
+                    .into(),
+            );
+        }
+        if !matches!(param.key.as_str(), "offset" | "limit" | "format") {
             return Err(format!("Unsupported posts query parameter: {}", param.key));
         }
     }
@@ -64,7 +71,6 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery<'_>, String> {
     Ok(PostsQuery {
         offset,
         limit: limit.min(100),
-        search: value(params, "search").filter(|search| !search.is_empty()),
         json,
     })
 }
@@ -350,7 +356,7 @@ pub(super) async fn posts_page(
 ) -> Result<RecordPage, String> {
     let query = options(params)?;
     let mut posts = db
-        .list_posts(scope, query.search, query.offset, query.limit + 1)
+        .list_posts(scope, query.offset, query.limit + 1)
         .await
         .map_err(|error| format!("Failed to read posts: {error}"))?;
     let more = posts.len() > query.limit;
@@ -393,13 +399,10 @@ pub(crate) async fn read_post(
     id: i64,
     params: &[QueryParam],
 ) -> String {
-    let PostsQuery { search, json, .. } = match options(params) {
+    let PostsQuery { json, .. } = match options(params) {
         Ok(value) => value,
         Err(error) => return error,
     };
-    if search.is_some() {
-        return "search is only supported on post collections".into();
-    }
     let post = match db.get_post(id).await {
         Ok(Some(post)) => post,
         Ok(None) => return format!("Post {id} not found."),

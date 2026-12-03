@@ -11,7 +11,6 @@ pub(crate) const POSTS_CONTRACT: ResourceContract = ResourceContract {
     read_projections: &[
         ProjectionSpec { key: "offset", values: "N posts skipped, newest first (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 100)" },
-        ProjectionSpec { key: "search", values: "case-insensitive title/content substring" },
         ProjectionSpec { key: "format", values: "json for a lossless persisted-field projection" },
     ],
     related: NO_RELATED,
@@ -94,10 +93,6 @@ pub(crate) const PROJECT_POSTS_CONTRACT: ResourceContract = ResourceContract {
         ProjectionSpec {
             key: "limit",
             values: "N (default 50, max 100)",
-        },
-        ProjectionSpec {
-            key: "search",
-            values: "case-insensitive title/content substring",
         },
         ProjectionSpec {
             key: "format",

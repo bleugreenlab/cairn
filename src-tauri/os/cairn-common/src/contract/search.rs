@@ -1,0 +1,151 @@
+//! The search resources: ranked full-text and read-only SQL over one corpus.
+//!
+//! The description is the feature's whole reference, since the affordance
+//! block and `cairn://help` render it: the scopes, both views' columns, the
+//! kind vocabulary, `hits()`, the lazy-column rules and every bound.
+
+use super::specs::*;
+use super::types::*;
+use cairn_uri::ResourceKind;
+
+macro_rules! search_description {
+    ($scope:literal) => {
+        concat!(
+            $scope,
+            " The corpus is issues, comments, artifacts, messages, chat turns (one document per \
+             indexed transcript event, packed history included), posts, tenets and thread-database \
+             rows. It returns only what a plain read would: an outside client's grant excludes \
+             thread_row (cairn/8011).\n\
+             q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
+             excerpt), and adjacent turns of one conversation merge into one hit. Add &semantic to \
+             fuse in the meaning lane (about 1 s slower).\n\
+             sql= runs one read-only SELECT or WITH (EXPLAIN allowed) over three views and nothing \
+             else (live application state is cairn://db?sql=):\n\
+             documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
+             created_at): key is the unique `type:id` source key; uri opens the document, and \
+             several events of one turn share it; kind is issue|comment|artifact|message|\
+             chat_turn|post|tenet|thread_row; project and thread are today's names (NULL for a \
+             workspace post or a document outside any thread); issue is the issue number; node is \
+             `exec/node[/task/T]`; turn is the transcript turn; created_at is epoch seconds.\n\
+             thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \
+             thread table with a single-column primary key.\n\
+             hits('query'[, 'filters'])(key, rank, snippet): ranked index matches, a table to join \
+             on key; filters take q='s grammar (kind=chat_turn&since=2026-11-01&thread=harness); \
+             at most 1,000 ranked keys, and the reply says when more matched.\n\
+             body, snippet and row are lazy: filled after the statement runs, so they may appear \
+             only as bare select-list items, and a statement selecting one (or * over a view) must \
+             end in LIMIT n with n at most 100. body is the indexed text (a JSON-string body is \
+             unwrapped; the uri is the source of truth for verbatim content) and NULL when empty; \
+             read tool results are not indexed, so they are neither hits nor rows. row is the row's \
+             columns as a JSON object, read live.\n\
+             Bounds: 5 s per statement; 50 rows a page by default, limit= up to 200. Both modes \
+             page in records with offset= and limit=, and a cut reply continues at the first \
+             unseen hit or row.\n\
+             Example: SELECT d.issue, count(*) n FROM hits('cairn-ext', 'kind=chat_turn') h JOIN \
+             documents d USING (key) GROUP BY d.issue ORDER BY n DESC"
+        )
+    };
+}
+
+macro_rules! search_projections {
+    ($($extra:expr),* $(,)?) => {
+        &[
+            ProjectionSpec {
+                key: "q",
+                values: "QUERY: ranked lexical full-text (literal text; spaces need no encoding)",
+            },
+            ProjectionSpec {
+                key: "sql",
+                values: "one read-only SELECT/WITH over documents, thread_rows and hits(); cut after 5 s",
+            },
+            ProjectionSpec {
+                key: "kind",
+                values: "comma list of issue, comment, artifact, message, chat_turn, post, tenet, thread_row",
+            },
+            ProjectionSpec {
+                key: "since",
+                values: "epoch seconds, YYYY-MM-DD or RFC 3339 (inclusive)",
+            },
+            ProjectionSpec {
+                key: "until",
+                values: "epoch seconds, YYYY-MM-DD (the whole day) or RFC 3339 (inclusive)",
+            },
+            ProjectionSpec {
+                key: "issue",
+                values: "NUMBER or issue URI: one issue's history",
+            },
+            ProjectionSpec {
+                key: "thread",
+                values: "NAME or thread URI: a thread's chat, database rows and its issues' documents",
+            },
+            ProjectionSpec {
+                key: "role",
+                values: "assistant|user|tool (chat turns) | user|agent (comments)",
+            },
+            ProjectionSpec {
+                key: "in",
+                values: "title (match titles only)",
+            },
+            ProjectionSpec {
+                key: "offset",
+                values: "records to skip: q=: hits (at most 900); sql=: rows; the reply names the next page",
+            },
+            ProjectionSpec {
+                key: "limit",
+                values: "q=: hits per page (default 20, max 100); sql=: rows per page (default 50, max 200)",
+            },
+            ProjectionSpec {
+                key: "semantic",
+                values: "bare flag with q=: also match by meaning; about 1 s slower",
+            },
+            $($extra,)*
+        ]
+    };
+}
+
+pub(crate) const PROJECT_SEARCH_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ProjectSearch,
+    uri_template: "cairn://p/{project}/search",
+    name: "Project search",
+    description: search_description!(
+        "Search one project's corpus (and workspace posts). cairn:@/search is your project's; \
+         cairn:~/search narrows to your thread or issue, and cairn://search widens to the \
+         workspace."
+    ),
+    read_projections: search_projections!(),
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
+pub(crate) const WORKSPACE_SEARCH_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::WorkspaceSearch,
+    uri_template: "cairn://search",
+    name: "Workspace search",
+    description: search_description!(
+        "Search every project's corpus; project=KEY narrows to one. Reads are workspace-open, \
+         so search across projects shows what reading them would."
+    ),
+    read_projections: search_projections!(ProjectionSpec {
+        key: "project",
+        values: "KEY: one project's corpus",
+    }),
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
+pub(crate) const JOB_SEARCH_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::JobSearch,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/search",
+    name: "Home search",
+    description: search_description!(
+        "Search your home (cairn:~/search): from a thread, everything under the thread (its own \
+         chat, its database rows, and its child issues' and sub-issues' documents and chats); \
+         from an issue node or task, that issue's history."
+    ),
+    read_projections: search_projections!(),
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};

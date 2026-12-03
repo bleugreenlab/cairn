@@ -271,6 +271,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }),
         ["help"] => Some(CairnResource::Help),
         ["websearch"] => Some(CairnResource::WebSearch),
+        ["search"] => Some(CairnResource::WorkspaceSearch),
         ["packs"] => Some(CairnResource::Packs),
         ["packs", pack_id] => Some(CairnResource::Pack {
             pack_id: pack_id.to_string(),
@@ -641,6 +642,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             symbol: Some((*symbol).to_string()),
         }),
+        [PROJECT_SCOPE, project, "search"] => Some(CairnResource::ProjectSearch {
+            project: canonical_project(project),
+        }),
         [PROJECT_SCOPE, project] => Some(CairnResource::Project {
             project: canonical_project(project),
         }),
@@ -974,6 +978,15 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 task_name: None,
             })
         }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "search"] => {
+            Some(CairnResource::JobSearch {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: None,
+            })
+        }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "feed"] => {
             Some(CairnResource::HomeFeed {
                 project: canonical_project(project),
@@ -1093,6 +1106,15 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "todos"] => {
             Some(CairnResource::JobTodos {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: Some((*task_name).to_string()),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "search"] => {
+            Some(CairnResource::JobSearch {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,

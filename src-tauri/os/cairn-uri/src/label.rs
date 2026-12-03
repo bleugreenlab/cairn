@@ -325,6 +325,7 @@ impl CairnResource {
             Self::Reporter { name } => workspace("Reporter", Some(name)),
             Self::Help => "Help".to_string(),
             Self::WebSearch => "Web search".to_string(),
+            Self::WorkspaceSearch => "Search".to_string(),
             Self::Mcp { server, resource } => match (server, resource) {
                 (Some(server), Some(resource)) => format!("MCP {server} / {resource}"),
                 (Some(server), None) => format!("MCP {server}"),
@@ -400,6 +401,7 @@ impl CairnResource {
                 request_id,
             } => in_project(project, format!("browser {slug} / request {request_id}")),
             Self::ProjectSymbols { project, symbol } => in_project(project, symbol_leaf(symbol)),
+            Self::ProjectSearch { project } => in_project(project, "search"),
             Self::ProjectReferences { project } => in_project(project, "references"),
             Self::ProjectReference { project, name } => {
                 in_project(project, format!("reference {name}"))
@@ -988,6 +990,17 @@ impl CairnResource {
                 ctx,
                 Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
                 Some("todos".to_string()),
+            ),
+            Self::JobSearch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => self.job(
+                ctx,
+                Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
+                Some("search".to_string()),
             ),
             Self::HomeFeed {
                 project,

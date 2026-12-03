@@ -70,9 +70,11 @@ pub(crate) fn paging(kind: ResourceKind) -> Paging {
         | K::TaskMessages
         | K::ProjectServiceLog
         | K::ThreadServiceLog
-        | K::ProjectEventFeedback => Paging::Records,
-        K::Project
-        | K::Changed
+        | K::ProjectEventFeedback
+        | K::ProjectSearch
+        | K::WorkspaceSearch
+        | K::JobSearch => Paging::Records,
+        K::Changed
         | K::HomeFeed
         | K::ProjectPages
         | K::NodePageLog

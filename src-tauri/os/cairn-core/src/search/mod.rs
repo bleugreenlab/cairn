@@ -20,6 +20,10 @@
 //! cannot express, or a query the text index could not match — the text lane's
 //! answer is returned untouched.
 
+pub(crate) mod grant;
+pub(crate) mod resource;
+mod sql;
+
 use crate::embeddings::turns::{turn_excerpts, SemanticSearch};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
@@ -167,6 +171,7 @@ fn build_uri(
             },
             None => issue_or_project(),
         },
+        SearchContentType::Tenet | SearchContentType::ThreadRow => build_project_uri(project_key),
     }
 }
 
@@ -258,12 +263,8 @@ async fn search_content_scoped(
     semantic: Option<SemanticLane<'_>>,
     projects: Option<&[String]>,
 ) -> Result<Vec<SearchResult>, String> {
-    match projects {
-        Some(projects) => index.try_apply_pending_in_projects(db, projects).await,
-        None => index.apply_pending(db).await,
-    }
-    .map_err(|error| format!("Search index update failed: {error}"))?;
-
+    // The background drain keeps the index current; a search never waits on
+    // the index's operation gate.
     let filters = filters.unwrap_or_default();
     let limit = filters.limit.unwrap_or(50).min(MAX_INDEX_LIMIT);
     let depth = candidate_limit(&filters, limit);
@@ -300,6 +301,9 @@ async fn search_content_scoped(
     if let Some(projects) = projects {
         vector_hits.retain(|hit| projects.contains(&hit.project_id));
     }
+    if let Some(thread_id) = filters.thread_id.as_deref() {
+        vector_hits = within_thread(index, vector_hits, thread_id).await;
+    }
     let enrichment = Enrichment::load(db, &hits, &vector_hits).await?;
     let mut text_lane = enrichment.rank(hits);
     if vector_hits.is_empty() {
@@ -310,6 +314,30 @@ async fn search_content_scoped(
         return Ok(text_lane);
     }
     Ok(fuse(text_lane, enrichment.rank(vector_hits), limit))
+}
+
+/// The semantic hits that belong to `thread_id`. A turn's coordinates carry no
+/// thread, but its event's metadata row does; a hit without one is dropped,
+/// since narrowing a search must never widen it.
+async fn within_thread(
+    index: &SearchIndex,
+    hits: Vec<SearchIndexHit>,
+    thread_id: &str,
+) -> Vec<SearchIndexHit> {
+    let keys: Vec<String> = hits
+        .iter()
+        .map(|hit| cairn_db::storage::source_key(&hit.content_type, &hit.id))
+        .collect();
+    let Ok(rows) = index.document_metadata(&keys).await else {
+        return Vec::new();
+    };
+    hits.into_iter()
+        .zip(keys)
+        .filter(|(_, key)| {
+            rows.get(key).and_then(|row| row.thread_id.as_deref()) == Some(thread_id)
+        })
+        .map(|(hit, _)| hit)
+        .collect()
 }
 
 /// The semantic lane's contribution: transcript hits retrieved by vector
@@ -364,6 +392,9 @@ async fn semantic_hits(
             if filters
                 .since
                 .is_some_and(|since| coordinate.created_at < since)
+                || filters
+                    .until
+                    .is_some_and(|until| coordinate.created_at > until)
             {
                 return None;
             }
@@ -485,13 +516,11 @@ fn candidate_limit(filters: &SearchFilters, limit: usize) -> usize {
 /// - `in=title` restricts matching to the title field. This lane only ever
 ///   matches bodies, so it would inject body matches into a title-only search.
 ///
-/// `issue` and `since` DO carry over, and are applied in [`semantic_hits`].
+/// `issue`, `since` and `until` DO carry over, and are applied in
+/// [`semantic_hits`]; a thread is applied through each hit's metadata row
+/// ([`within_thread`]).
 fn semantic_applies(filters: &SearchFilters) -> bool {
-    includes_events(filters)
-        && filters.role.is_none()
-        && !filters.title_only
-        // A turn's coordinates carry no thread yet, so the lane cannot honor one.
-        && filters.thread_id.is_none()
+    includes_events(filters) && filters.role.is_none() && !filters.title_only
 }
 
 fn includes_events(filters: &SearchFilters) -> bool {
@@ -1360,6 +1389,8 @@ mod tests {
 
         let index_dir = tempdir().unwrap();
         let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+        // The background drain is not running here; apply the outbox directly.
+        index.apply_pending(&db).await.unwrap();
         let results = search_content(
             &db,
             &index,
@@ -1373,6 +1404,7 @@ mod tests {
                 title_only: false,
                 since: None,
                 limit: Some(10),
+                ..Default::default()
             }),
             None,
         )

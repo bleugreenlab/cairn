@@ -681,6 +681,27 @@ pub fn build_job_todos_uri(
     }
 }
 
+/// The search of the home a node/task coordinate names; a thread's renders at
+/// the thread address.
+pub fn build_job_search_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: Option<&str>,
+) -> String {
+    match task_name {
+        Some(task_name) => {
+            build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "search")
+        }
+        None => build_node_subresource_uri(project, number, exec_seq, node_id, "search"),
+    }
+}
+
+pub fn build_project_search_uri(project: &str) -> String {
+    format!("{}/search", build_project_uri(project))
+}
+
 /// The feed of the home a node/task coordinate names. Composes through
 /// [`build_node_uri`], so a thread's feed renders at the thread address.
 pub fn build_home_feed_uri(
@@ -1622,6 +1643,13 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_job_todos_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
+            Self::JobSearch {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => build_job_search_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
             Self::HomeFeed {
                 project,
                 number,
@@ -1903,6 +1931,8 @@ impl CairnResource {
             Self::Reporter { name } => build_reporter_uri(name),
             Self::Help => "cairn://help".to_string(),
             Self::WebSearch => "cairn://websearch".to_string(),
+            Self::ProjectSearch { project } => build_project_search_uri(project),
+            Self::WorkspaceSearch => "cairn://search".to_string(),
             Self::Mcp { server, resource } => {
                 let mut s = "cairn://mcp".to_string();
                 if let Some(server) = server {

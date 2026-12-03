@@ -43,6 +43,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "progress",
     "annotations",
     "symbols",
+    "search",
     "rebase",
     "db",
     // Retired surfaces (tenet 1313): reserved so an address under them is
@@ -565,6 +566,16 @@ pub enum CairnResource {
     /// `task_name: None` addresses a node job's todos; `Some(name)` addresses a
     /// sub-agent task job's todos. A job is a job — both URI shapes resolve here.
     JobTodos {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: Option<String>,
+    },
+    /// Search scoped to the home a job coordinate names: an issue node (or a
+    /// task beneath it) searches its issue; a thread session, addressed at the
+    /// reserved `(0, 0, thread-name)` coordinate, searches its thread.
+    JobSearch {
         project: String,
         number: i32,
         exec_seq: i32,
@@ -1366,6 +1377,13 @@ pub enum CairnResource {
     /// the `?q=` projection (`cairn://websearch?q=...`); the read returns a
     /// normalized ranked list of title · url · snippet rows.
     WebSearch,
+    /// Ranked full-text (`?q=`) and read-only SQL (`?sql=`) search over one
+    /// project's indexed corpus.
+    ProjectSearch {
+        project: String,
+    },
+    /// The same search across every project (`?project=KEY` narrows it).
+    WorkspaceSearch,
     /// External MCP gateway family.
     ///
     /// - `cairn://mcp` → `{ server: None, resource: None }` (list servers)
@@ -1467,6 +1485,7 @@ impl CairnResource {
             Self::TaskChatEvent { .. } => ResourceKind::TaskChatEvent,
             Self::TaskArtifact { .. } => ResourceKind::TaskArtifact,
             Self::JobTodos { .. } => ResourceKind::JobTodos,
+            Self::JobSearch { .. } => ResourceKind::JobSearch,
             Self::HomeFeed { .. } => ResourceKind::HomeFeed,
             Self::NodeTasks { .. } => ResourceKind::NodeTasks,
             Self::NodeCalls { .. } => ResourceKind::NodeCalls,
@@ -1553,6 +1572,8 @@ impl CairnResource {
             Self::Reporter { .. } => ResourceKind::Reporter,
             Self::Help => ResourceKind::Help,
             Self::WebSearch => ResourceKind::WebSearch,
+            Self::ProjectSearch { .. } => ResourceKind::ProjectSearch,
+            Self::WorkspaceSearch => ResourceKind::WorkspaceSearch,
             Self::Mcp { .. } => ResourceKind::Mcp,
             Self::Packs => ResourceKind::Packs,
             Self::Pack { .. } => ResourceKind::Pack,

@@ -14,6 +14,48 @@ pub enum SearchContentType {
     Post,
     #[serde(rename = "post_comment")]
     PostComment,
+    Tenet,
+    /// One row of a thread's own database.
+    #[serde(rename = "thread_row")]
+    ThreadRow,
+}
+
+impl SearchContentType {
+    pub const ALL: [SearchContentType; 9] = [
+        SearchContentType::Issue,
+        SearchContentType::Comment,
+        SearchContentType::Artifact,
+        SearchContentType::Event,
+        SearchContentType::Message,
+        SearchContentType::Post,
+        SearchContentType::PostComment,
+        SearchContentType::Tenet,
+        SearchContentType::ThreadRow,
+    ];
+
+    /// The kind search presents to readers. Internal types that are one kind
+    /// to a reader share it: a post comment is a `comment`, and an indexed
+    /// transcript event is a `chat_turn`.
+    pub fn public_kind(&self) -> &'static str {
+        match self {
+            SearchContentType::Issue => "issue",
+            SearchContentType::Comment | SearchContentType::PostComment => "comment",
+            SearchContentType::Artifact => "artifact",
+            SearchContentType::Event => "chat_turn",
+            SearchContentType::Message => "message",
+            SearchContentType::Post => "post",
+            SearchContentType::Tenet => "tenet",
+            SearchContentType::ThreadRow => "thread_row",
+        }
+    }
+
+    /// The internal types one public kind covers; empty for an unknown kind.
+    pub fn from_public_kinds(kind: &str) -> Vec<SearchContentType> {
+        Self::ALL
+            .into_iter()
+            .filter(|content_type| content_type.public_kind() == kind)
+            .collect()
+    }
 }
 
 impl std::fmt::Display for SearchContentType {
@@ -26,6 +68,8 @@ impl std::fmt::Display for SearchContentType {
             SearchContentType::Message => write!(f, "message"),
             SearchContentType::Post => write!(f, "post"),
             SearchContentType::PostComment => write!(f, "post_comment"),
+            SearchContentType::Tenet => write!(f, "tenet"),
+            SearchContentType::ThreadRow => write!(f, "thread_row"),
         }
     }
 }
@@ -42,6 +86,8 @@ impl std::str::FromStr for SearchContentType {
             "message" => Ok(SearchContentType::Message),
             "post" => Ok(SearchContentType::Post),
             "post_comment" => Ok(SearchContentType::PostComment),
+            "tenet" => Ok(SearchContentType::Tenet),
+            "thread_row" => Ok(SearchContentType::ThreadRow),
             _ => Err(format!("Unknown content type: {}", s)),
         }
     }
@@ -134,6 +180,12 @@ pub struct SearchFilters {
     pub title_only: bool,
     /// Only include results after this timestamp
     pub since: Option<i64>,
+    /// Only include results created at or before this timestamp.
+    pub until: Option<i64>,
+    /// Content types (internal names) a result must not have. Applied as
+    /// must-not terms inside the index query, before its limit.
+    #[serde(default)]
+    pub exclude_content_types: Vec<String>,
     /// Maximum results to return (default: 50, max: 100)
     pub limit: Option<usize>,
 }

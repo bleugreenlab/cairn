@@ -158,12 +158,14 @@ pub const THREAD_DB_CHANGE_TABLE: &str = "thread_db";
 
 /// The single write path into a thread's database. Structured row writes and
 /// SQL writes alike are policed here, statement by statement, run as one
-/// transaction, and announced after commit: one `db-change` per effect and a
-/// wake notice naming the rows the write could name.
+/// transaction, and announced after commit: one `db-change` per effect, a
+/// wake notice naming the rows the write could name, and the search outbox
+/// entries (in `outbox`, the main database) that bring the index current.
 pub async fn apply_write(
     scope: &WriteScope,
     statements: Vec<WriteStatement>,
     emitter: &dyn crate::services::EventEmitter,
+    outbox: &LocalDb,
 ) -> Result<WriteOutcome, String> {
     police(&statements)?;
     let db = open(&scope.thread_id).await?;
@@ -217,6 +219,33 @@ pub async fn apply_write(
             });
         }
     };
+
+    // Structured writes name their rows. SQL names at most a table, and DDL
+    // can reshape anything, so those resync what they may have touched.
+    let mut indexing = super::search_rows::RowIndexing::default();
+    if changes_schema {
+        indexing.thread(&scope.thread_id);
+    }
+    for (statement, result) in statements.iter().zip(&executed.per_statement) {
+        match &statement.row {
+            Some(target) => match (&target.key, &result.returned_key) {
+                (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => indexing.row(
+                    &scope.thread_id,
+                    &target.table,
+                    key,
+                    target.action == RowAction::Delete,
+                ),
+                (RowKey::Matched, _) => indexing.table(&scope.thread_id, &target.table),
+                _ => {}
+            },
+            None => match sql_policy::statement_target(&statement.sql) {
+                Some((table, _)) => indexing.table(&scope.thread_id, &table),
+                None if is_read_statement(&statement.sql) => {}
+                None => indexing.thread(&scope.thread_id),
+            },
+        }
+    }
+    indexing.enqueue(outbox).await;
 
     let root = scope.db_root();
     // Rows of one (table, action) written by several structured statements (a
