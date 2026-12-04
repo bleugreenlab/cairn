@@ -289,12 +289,19 @@ pub(crate) fn live_owner(request_id: &str) -> Option<BatchOwner> {
 /// Where a batch whose task runs in this process stands now, in the terms a
 /// reader deciding whether to wait for it needs.
 pub(crate) fn live_progress(orch: &Orchestrator, request_id: &str) -> Option<BatchProgress> {
-    live_control(request_id)
-        .map(|control| control.progress(&orch.fleet))
+    orch.fleet
+        .observed_home_checkout(request_id)
+        .map(|(on, finishing)| BatchProgress::JobEnvironmentCheckout { on, finishing })
+        .or_else(|| live_control(request_id).map(|control| control.progress(&orch.fleet)))
         .or_else(|| {
             orch.fleet
                 .observed_publication(request_id)
                 .map(BatchProgress::from)
+        })
+        .or_else(|| {
+            orch.fleet
+                .observed_preparation(request_id)
+                .map(|(on, preparation)| BatchProgress::Preparing { on, preparation })
         })
 }
 
@@ -542,6 +549,18 @@ pub(crate) enum BatchProgress {
         since_ms: i64,
         note: Option<(usize, String)>,
     },
+    /// A machine has admitted it and is preparing it: no command has
+    /// spawned. `preparation` is the machine's own report of the phase, the
+    /// cell, and since when.
+    Preparing {
+        on: String,
+        preparation: cairn_common::executor_protocol::PreparingCellRequest,
+    },
+    /// The batch has answered; its independently owned shared-home move has not.
+    JobEnvironmentCheckout {
+        on: String,
+        finishing: cairn_common::executor_protocol::FinishingCellRequest,
+    },
     /// A machine has it, but it has not reported per-item progress.
     Placed { on: String },
     /// Its task is alive here but no machine holds it: between placement
@@ -564,6 +583,12 @@ impl BatchProgress {
         match self {
             Self::Queued { waiting } => format!("admission ({waiting})"),
             Self::Running { .. } | Self::Parallel { .. } => "running".to_string(),
+            Self::Preparing { on, preparation } => {
+                format!("preparing on {on} ({})", preparation.phase.describe())
+            }
+            Self::JobEnvironmentCheckout { .. } => {
+                "finishing its job environment's checkout".into()
+            }
             Self::Placed { on } => format!("placed on {on}"),
             Self::InRunner => "received".to_string(),
             Self::Settling | Self::Publishing { .. } => "publishing".to_string(),
@@ -627,6 +652,18 @@ impl BatchProgress {
                     elapsed(*since_ms)
                 )
             }
+            Self::Preparing { on, preparation } => describe_preparation(on, preparation, now_ms),
+            Self::JobEnvironmentCheckout { on, finishing } => {
+                let since_ms = finishing.phase_since_unix_ms as i64;
+                let since = chrono::DateTime::from_timestamp_millis(since_ms)
+                    .map(|time| time.format("%H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                format!(
+                    "the batch has stopped; its job environment is finishing a checkout move in cell `{}` on `{on}` since {since} ({}), holding the environment until the move ends",
+                    finishing.cell_id,
+                    elapsed(since_ms)
+                )
+            }
             Self::Placed { on } => {
                 format!("placed on `{on}`; it has not reported per-item progress")
             }
@@ -653,6 +690,56 @@ impl BatchProgress {
             }
         }
     }
+}
+
+/// The longest preparation detail a progress line quotes: a setup command
+/// line, or why a new cell is cold.
+const PREPARATION_DETAIL_CHARS: usize = 200;
+
+/// One clause for a batch its machine is still preparing: ``preparing on
+/// `local` since 05:43:39 UTC (4m 52s); no command has started: running
+/// project setup in cell `slot-490` (`bun install`) for 4m 44s``.
+fn describe_preparation(
+    on: &str,
+    preparation: &cairn_common::executor_protocol::PreparingCellRequest,
+    now_ms: i64,
+) -> String {
+    use cairn_common::executor_protocol::PreparationPhase;
+    let elapsed = |since: u64| {
+        crate::execution::checks_status::human_duration(
+            now_ms.saturating_sub(since as i64).max(0) as u64
+        )
+    };
+    let since = chrono::DateTime::from_timestamp_millis(preparation.preparing_since_unix_ms as i64)
+        .map(|time| time.format("%H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "an unknown time".into());
+    let cell = preparation
+        .cell_id
+        .as_ref()
+        .map(|cell| format!(" in cell `{cell}`"))
+        .unwrap_or_default();
+    let detail = preparation
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+        .map(|detail| {
+            let mut quoted: String = detail.chars().take(PREPARATION_DETAIL_CHARS).collect();
+            if detail.chars().count() > PREPARATION_DETAIL_CHARS {
+                quoted.push('…');
+            }
+            match preparation.phase {
+                // A setup detail is the commands themselves.
+                PreparationPhase::Setup => format!(" (`{quoted}`)"),
+                _ => format!(": {quoted}"),
+            }
+        })
+        .unwrap_or_default();
+    format!(
+        "preparing on `{on}` since {since} ({}); no command has started: {}{cell}{detail}, for {}",
+        elapsed(preparation.preparing_since_unix_ms),
+        preparation.phase.describe(),
+        elapsed(preparation.phase_since_unix_ms),
+    )
 }
 
 /// Every request this runner process started a batch task for. For one of
@@ -708,6 +795,11 @@ pub(crate) enum LiveState {
     Parked {
         waiting: String,
     },
+    /// A machine claimed its attempt and reports preparing it: no command of
+    /// it has started.
+    Preparing {
+        on: String,
+    },
     /// A machine claimed its attempt and may be running it.
     Placed {
         on: String,
@@ -748,6 +840,7 @@ impl LiveState {
         match self {
             Self::Publishing { phase } => phase.clone(),
             Self::Parked { waiting } => format!("parked, {waiting}"),
+            Self::Preparing { on } => format!("preparing on `{on}`"),
             Self::Placed { on } => format!("running on `{on}`"),
             Self::Unplaced { .. } => "queued, not yet placed on any machine".to_string(),
             Self::InRunner => "in this runner, held by no machine right now".to_string(),
@@ -763,6 +856,7 @@ impl LiveState {
         match self {
             Self::Parked { waiting } => format!("it has not started: it is {waiting}, and it holds no branch until a machine has it"),
             Self::Publishing { phase } => format!("it is {phase}; its branch releases when the result settles"),
+            Self::Preparing { on } => format!("`{on}` is preparing it; none of its commands has started yet"),
             Self::Placed { on } => format!("it is running on `{on}`"),
             Self::Unplaced { wait } => format!("no machine has taken it: it is {wait}"),
             Self::InRunner => "it is between placement attempts or publishing its result; no machine holds it right now".to_string(),
@@ -796,6 +890,9 @@ pub(crate) fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveStat
                 .clone()
                 .unwrap_or_else(|| "waiting to be placed".to_string()),
         };
+    }
+    if let Some((on, _)) = orch.fleet.observed_preparation(request_id) {
+        return LiveState::Preparing { on };
     }
     if let Some(executor_id) = orch.fleet.claimed_executor_of(request_id) {
         return LiveState::Placed {
@@ -2194,6 +2291,63 @@ async fn page(orch: &Orchestrator, request_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The specimen of cairn/8162: placed at 05:43:39, then nearly five
+    /// minutes in project setup on a cold cell. Its progress names the
+    /// machine, when preparation began, the phase, the cell and the setup
+    /// command, and how long the whole and the phase have run.
+    #[test]
+    fn a_batch_in_preparation_names_its_phase_cell_and_start() {
+        use cairn_common::executor_protocol::{PreparationPhase, PreparingCellRequest};
+        let since = chrono::DateTime::parse_from_rfc3339("2026-12-04T05:43:39Z")
+            .unwrap()
+            .timestamp_millis();
+        let setup = PreparingCellRequest {
+            request_id: "req-1".into(),
+            attempt_id: "attempt".into(),
+            command: "cargo test".into(),
+            cell_id: Some("slot-490".into()),
+            phase: PreparationPhase::Setup,
+            detail: Some("bun install --frozen-lockfile".into()),
+            preparing_since_unix_ms: since as u64,
+            phase_since_unix_ms: since as u64 + 8_000,
+        };
+        let progress = BatchProgress::Preparing {
+            on: "local".into(),
+            preparation: setup.clone(),
+        };
+        assert_eq!(
+            progress.describe(since + 292_000),
+            "preparing on `local` since 05:43:39 UTC (4m 52s); no command has started: \
+             running project setup in cell `slot-490` (`bun install --frozen-lockfile`), for 4m 44s"
+        );
+        assert_eq!(
+            progress.stage(),
+            "preparing on local (running project setup)"
+        );
+
+        // Before a cell is chosen there is none to name, and a detail that
+        // is not a command reads as the reason it is.
+        let cold = BatchProgress::Preparing {
+            on: "local".into(),
+            preparation: PreparingCellRequest {
+                cell_id: None,
+                phase: PreparationPhase::Materializing,
+                detail: Some("from nothing: the clone from slot-429 was declined".into()),
+                phase_since_unix_ms: since as u64,
+                ..setup
+            },
+        };
+        assert_eq!(
+            cold.describe(since + 5_000),
+            "preparing on `local` since 05:43:39 UTC (5s); no command has started: \
+             materializing a cell: from nothing: the clone from slot-429 was declined, for 5s"
+        );
+        assert_eq!(
+            LiveState::Preparing { on: "local".into() }.sentence(),
+            "`local` is preparing it; none of its commands has started yet"
+        );
+    }
 
     fn batch(state: DetachedState, commits: bool, commit_id: Option<&str>) -> DetachedBatch {
         DetachedBatch {

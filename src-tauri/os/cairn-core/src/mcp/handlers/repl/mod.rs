@@ -924,6 +924,7 @@ pub async fn spawn_session(
                 crate::fleet::unix_time_ms(),
                 selector,
                 None,
+                &[],
             )
             .await
             .map_err(|refusal| {

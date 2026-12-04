@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use cairn_common::executor_protocol::{
-    CellOutcome, CellOwnerRef, ExecutorSelector, OwnerDeathPolicy, RepositoryLocator,
+    CellOutcome, CellOwnerRef, ExecutorSelector, OwnerDeathPolicy, PeerFeature, RepositoryLocator,
     ResidencyAcquireRequest, ResidencyFailureKind, ResidencyFence, ResidencyFootprint,
     ResidencyHolder, ResidencyOperation, ResidencyResult, ScratchSyncEstimate,
 };
@@ -243,6 +243,7 @@ pub(crate) async fn acquire_job_residency(
     waiting_since_unix_ms: u64,
     selector: Option<&ExecutorSelector>,
     scratch_sync: Option<ScratchSyncEstimate>,
+    required_peer_features: &[PeerFeature],
 ) -> Result<ResidencyFence, PlacementRefusal> {
     let mut request = job_residency_request(
         db,
@@ -254,7 +255,8 @@ pub(crate) async fn acquire_job_residency(
     .await
     .map_err(PlacementRefusal::structural)?;
     request.executor = selector.cloned();
-    let prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
+    let mut prices = job_home_prices(orch, db, &request.holder, job_id, scratch_sync).await;
+    prices.required_peer_features = required_peer_features.to_vec();
     let fence = acquire_with_logging(orch, request, true, prices).await?;
     let _ = renew(orch, &fence).await;
     Ok(fence)
@@ -275,6 +277,7 @@ async fn job_home_prices(
     HomePrices {
         home_affinity,
         scratch_sync,
+        required_peer_features: Vec::new(),
     }
 }
 

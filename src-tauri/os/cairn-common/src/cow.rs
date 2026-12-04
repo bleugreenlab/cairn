@@ -270,6 +270,8 @@ pub enum CloneError {
     DestinationExists(PathBuf),
     #[error("clone deadline exceeded after {cloned} entries")]
     DeadlineExceeded { cloned: u64 },
+    #[error("clone stopped after {cloned} entries")]
+    Stopped { cloned: u64 },
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -305,7 +307,22 @@ pub fn clone_tree(
     dst: &Path,
     options: &CloneOptions,
 ) -> Result<CloneReport, CloneError> {
-    clone_tree_staged(src, dst, options, native_clone_into)
+    clone_tree_until(src, dst, options, &|| false)
+}
+
+/// [`clone_tree`] that also ends, removing what it staged, once `stopped`
+/// answers true. It is asked where the deadline is: before a whole-tree clone
+/// (which, once begun, is one uninterruptible call) and between entries of a
+/// per-file walk.
+pub fn clone_tree_until(
+    src: &Path,
+    dst: &Path,
+    options: &CloneOptions,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<CloneReport, CloneError> {
+    clone_tree_staged(src, dst, options, |src, staging, options| {
+        native_clone_into(src, staging, options, stopped)
+    })
 }
 
 fn clone_tree_staged(
@@ -360,8 +377,12 @@ fn native_clone_into(
     src: &Path,
     staging: &Path,
     options: &CloneOptions,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<u64>, CloneError> {
     use std::os::unix::ffi::OsStrExt;
+    if stopped() {
+        return Err(CloneError::Stopped { cloned: 0 });
+    }
     unsafe extern "C" {
         fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
             -> libc::c_int;
@@ -396,10 +417,15 @@ fn native_clone_into(
     src: &Path,
     staging: &Path,
     options: &CloneOptions,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<u64>, CloneError> {
-    walk_clone(src, staging, options, &|from, to| {
-        reflink_copy::reflink(from, to)
-    })
+    walk_clone(
+        src,
+        staging,
+        options,
+        &|from, to| reflink_copy::reflink(from, to),
+        stopped,
+    )
     .map(Some)
 }
 
@@ -428,6 +454,7 @@ fn walk_clone(
     root: &Path,
     options: &CloneOptions,
     clone_file: &(dyn Fn(&Path, &Path) -> io::Result<()> + Sync),
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, CloneError> {
     let deadline_passed = || {
         options
@@ -447,6 +474,9 @@ fn walk_clone(
     for entry in &entries {
         if deadline_passed() {
             return Err(CloneError::DeadlineExceeded { cloned: 0 });
+        }
+        if stopped() {
+            return Err(CloneError::Stopped { cloned: 0 });
         }
         let to = root.join(&entry.relative);
         match &entry.kind {
@@ -483,6 +513,11 @@ fn walk_clone(
                     };
                     if deadline_passed() {
                         return fail(CloneError::DeadlineExceeded {
+                            cloned: cloned.load(Ordering::SeqCst),
+                        });
+                    }
+                    if stopped() {
+                        return fail(CloneError::Stopped {
                             cloned: cloned.load(Ordering::SeqCst),
                         });
                     }
@@ -1018,7 +1053,7 @@ mod tests {
     fn walk_with(
         cloner: &'static (dyn Fn(&Path, &Path) -> io::Result<()> + Sync),
     ) -> impl FnOnce(&Path, &Path, &CloneOptions) -> Result<Option<u64>, CloneError> {
-        move |src, staging, options| walk_clone(src, staging, options, cloner).map(Some)
+        move |src, staging, options| walk_clone(src, staging, options, cloner, &|| false).map(Some)
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -1153,6 +1188,39 @@ mod tests {
             matches!(error, CloneError::DeadlineExceeded { .. }),
             "{error}"
         );
+        assert_eq!(names(temp.path()), vec!["src"]);
+    }
+
+    /// A stop raised mid-walk ends it between files, as the deadline does.
+    #[test]
+    fn aborts_on_a_stop_and_leaves_no_staging() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for index in 0..64 {
+            fs::write(src.join(format!("file-{index}")), b"x").unwrap();
+        }
+        let dst = temp.path().join("dst");
+        fn stopping(from: &Path, to: &Path) -> io::Result<()> {
+            STOP.store(true, Ordering::SeqCst);
+            byte_copy(from, to)
+        }
+
+        let error = clone_tree_staged(
+            &src,
+            &dst,
+            &CloneOptions::default(),
+            |src, staging, options| {
+                walk_clone(src, staging, options, &stopping, &|| {
+                    STOP.load(Ordering::SeqCst)
+                })
+                .map(Some)
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, CloneError::Stopped { .. }), "{error}");
         assert_eq!(names(temp.path()), vec!["src"]);
     }
 

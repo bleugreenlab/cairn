@@ -187,13 +187,29 @@ pub(super) struct PreviousHome {
     pub(super) recorded_at_unix_ms: u64,
 }
 
-/// What an acquisition prices its fresh home by, beyond the machine's forecast.
-/// Runner-side and never on the wire, which is why this rides beside
+/// What an acquisition asks of its home beyond the wire request: what it prices
+/// a fresh home by, beyond the machine's forecast, and what the work it is
+/// acquired for relies on of the machine's executor protocol. Runner-side and
+/// never on the wire, which is why this rides beside
 /// [`ResidencyAcquireRequest`] rather than on it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HomePrices {
     pub(crate) home_affinity: Option<HomeAffinity>,
     pub(crate) scratch_sync: Option<ScratchSyncEstimate>,
+    /// [`CellRequest::required_peer_features`] of the work the home is acquired
+    /// for: an agent batch's, so no fresh home is placed where that batch
+    /// could not run. An existing home is never moved for it. Empty for a terminal, a REPL, or a
+    /// service, which an older executor still serves.
+    pub(crate) required_peer_features: Vec<cairn_common::executor_protocol::PeerFeature>,
+}
+
+impl HomePrices {
+    /// The placement request an acquisition is judged by under these terms.
+    pub(super) fn placement(&self, acquisition: &ResidencyAcquireRequest) -> CellRequest {
+        let mut request = residency_placement_request(acquisition);
+        request.required_peer_features = self.required_peer_features.clone();
+        request
+    }
 }
 
 /// A final acquisition result, with what the machines before it answered. A
@@ -1112,7 +1128,7 @@ impl Fleet {
                             "wait horizon elapsed while acquisition entry {entry_id} was {state:?}"
                         ),
                         Some(self.wait_horizon_outcome(
-                            &residency_placement_request(original),
+                            &prices.placement(original),
                             &self.recorded_declines(&entry_id),
                         )),
                     );
@@ -1150,10 +1166,10 @@ impl Fleet {
                 return residency_core_failure(
                     ResidencyFailureKind::Admission,
                     "execution environment acquisition wait horizon elapsed",
-                    Some(self.wait_horizon_outcome(&residency_placement_request(original), &[])),
+                    Some(self.wait_horizon_outcome(&prices.placement(original), &[])),
                 );
             }
-            let mut placement = residency_placement_request(&acquisition);
+            let mut placement = prices.placement(&acquisition);
             let prepared = match self.prepare_execution(orch, &mut placement).await {
                 Ok(prepared) => prepared,
                 Err(outcome) => {
@@ -3117,6 +3133,92 @@ impl Fleet {
         Ok(Some(selected))
     }
 
+    /// Where a batch whose home `home` cannot run it until that machine's
+    /// executor updates runs instead: a machine that would take `request`
+    /// pinned to it, by THE eligibility relation placement uses, the colocated
+    /// machine first and then by id. `None` when no other connected machine
+    /// can, and the batch keeps its warm home and waits for the update.
+    ///
+    /// The answer is a pin, as for a home that cannot hold the batch's memory:
+    /// the batch's request is not mobile, so without one it could only wait on
+    /// the colocated machine, which may be the outdated home itself.
+    pub(crate) fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
+        self.machine_other_than(home, request.clone())
+    }
+
+    /// The first machine other than `home` that would take `request` now, by
+    /// THE eligibility relation placement uses, the colocated machine first
+    /// and then by id; `None` when none would.
+    ///
+    /// The request is judged as placement will judge it after preparation:
+    /// holding the project's known setup requirements, and pinned to the
+    /// colocated executor when the project populates cells from the live
+    /// checkout. A repository that cannot be recreated elsewhere has no other
+    /// machine. Approximate only where preparation has not run on this runner
+    /// yet, and then it errs toward another machine, which placement still
+    /// bounds. Work that is neither pinned nor mobile is judged pinned to each
+    /// candidate in turn, which is how its caller would send it there.
+    fn machine_other_than(&self, home: &str, mut request: CellRequest) -> Option<String> {
+        if !repository_is_transferable(&request.repository) {
+            return None;
+        }
+        if runs_project_setup(&request.repository) {
+            if let Some(known) = self
+                .known_project_requirements
+                .lock()
+                .unwrap()
+                .get(&request.project_id)
+            {
+                *request.project_requirements = known.clone();
+            }
+        }
+        if !matches!(request.repository, RepositoryLocator::ScratchOnly { .. })
+            && self
+                .colocated_population_projects
+                .lock()
+                .unwrap()
+                .contains(&request.project_id)
+        {
+            request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+        }
+        let pin_each =
+            request.pinned_executor_id.is_none() && !request.placement_mobility.may_spill();
+        let now = unix_time_ms();
+        let connections = self.lock_connections();
+        let mut candidates: Vec<_> = connections
+            .values()
+            .filter(|entry| entry.identity.executor_id != home)
+            .collect();
+        candidates.sort_by(|a, b| {
+            (!a.colocated, &a.identity.executor_id).cmp(&(!b.colocated, &b.identity.executor_id))
+        });
+        candidates.into_iter().find_map(|entry| {
+            if pin_each {
+                request.pinned_executor_id = Some(entry.identity.executor_id.clone());
+            }
+            candidate_rejection(entry, PlacementScope::of(&request), now)
+                .is_none()
+                .then(|| entry.identity.executor_id.clone())
+        })
+    }
+
+    /// Why the executor on `executor_id` cannot take `request` until it
+    /// updates, by THE relation placement waits it out by, in placement's
+    /// words, or `None`. A job's home on such a machine is kept: an executor
+    /// update is a wait, not a reason to discard the environment, so work it
+    /// cannot run yet leaves it or waits for it
+    /// ([`PlacementRejectionReason::PeerProtocol`]).
+    pub(crate) fn home_protocol_refusal(
+        &self,
+        executor_id: &str,
+        request: &CellRequest,
+    ) -> Option<String> {
+        let connections = self.lock_connections();
+        let entry = connections.get(executor_id)?;
+        super::selection::peer_protocol_rejection(entry, PlacementScope::of(request))
+            .map(|rejection| rejection.describe())
+    }
+
     /// Answer for an environment whose every route names an executor that is not
     /// answering, and leave the route authority in the state that answer implies.
     ///
@@ -3463,34 +3565,8 @@ impl Fleet {
         acquisition: &ResidencyAcquireRequest,
         home: &str,
     ) -> bool {
-        if !repository_is_transferable(&acquisition.repository) {
-            return false;
-        }
-        let mut request = residency_placement_request(acquisition);
-        if runs_project_setup(&request.repository) {
-            if let Some(known) = self
-                .known_project_requirements
-                .lock()
-                .unwrap()
-                .get(&request.project_id)
-            {
-                *request.project_requirements = known.clone();
-            }
-        }
-        if !matches!(request.repository, RepositoryLocator::ScratchOnly { .. })
-            && self
-                .colocated_population_projects
-                .lock()
-                .unwrap()
-                .contains(&request.project_id)
-        {
-            request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
-        }
-        let now = unix_time_ms();
-        self.lock_connections().iter().any(|(executor_id, entry)| {
-            executor_id != home
-                && candidate_rejection(entry, PlacementScope::of(&request), now).is_none()
-        })
+        self.machine_other_than(home, residency_placement_request(acquisition))
+            .is_some()
     }
 
     /// The drained machine an owner's environment stays on, and what keeps it

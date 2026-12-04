@@ -380,6 +380,77 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             "{batch_page}"
         );
     }
+    // A machine that has claimed the batch and is still preparing it says so
+    // on the numbered page and in the collection: the phase, the cell, the
+    // setup command and when preparation began, not "running" with no item.
+    // No task of this runner holds the batch here, so this is also the page a
+    // later runner shows from its machine's report alone.
+    {
+        use cairn_common::executor_protocol::{
+            ExecutorSubstrateReport, FleetSnapshot, GrantedAttempt, PreparationPhase,
+            PreparingCellRequest,
+        };
+        let (sender, _executor) = tokio::sync::mpsc::unbounded_channel();
+        let generation = orch.fleet.attach_executor(sender);
+        let _claimed = orch
+            .fleet
+            .claim_job_command_for_test(REQUEST, "job", generation);
+        let attempt_id = format!("{REQUEST}-attempt");
+        orch.fleet.apply_executor_snapshot(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            FleetSnapshot {
+                granted_attempts: vec![GrantedAttempt {
+                    request_id: REQUEST.into(),
+                    attempt_id: attempt_id.clone(),
+                }],
+                preparing_requests: vec![PreparingCellRequest {
+                    request_id: REQUEST.into(),
+                    attempt_id,
+                    command: "cargo test --workspace".into(),
+                    cell_id: Some("slot-490".into()),
+                    phase: PreparationPhase::Setup,
+                    detail: Some("bun install --frozen-lockfile".into()),
+                    preparing_since_unix_ms: 2_900_000,
+                    phase_since_unix_ms: 2_908_000,
+                }],
+                ..FleetSnapshot::default()
+            },
+            ExecutorSubstrateReport::default(),
+        );
+        let batch_page = super::super::node::read_node_batches(
+            &orch,
+            &db,
+            "prj",
+            0,
+            0,
+            "builder",
+            None,
+            Some("1"),
+        )
+        .await;
+        for expected in [
+            "is preparing it; none of its commands has started yet",
+            "since 00:48:20 UTC",
+            "no command has started: running project setup in cell `slot-490` (`bun install --frozen-lockfile`), for ",
+        ] {
+            assert!(
+                batch_page.contains(expected),
+                "missing {expected:?} in:\n{batch_page}"
+            );
+        }
+        assert!(!batch_page.contains("per-item progress"), "{batch_page}");
+        let collection =
+            super::super::node::read_node_batches(&orch, &db, "prj", 0, 0, "builder", None, None)
+                .await;
+        assert!(collection.contains("preparing on `"), "{collection}");
+        orch.fleet.apply_executor_snapshot(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            FleetSnapshot::default(),
+            ExecutorSubstrateReport::default(),
+        );
+    }
     db.execute_script(format!(
         r#"INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, resolution_json, created_at)
            VALUES ('wait-delivery', 'job', 'run', 'sess', 'turn', 'toolu_happy', '{{"kind":"run_batch","request_id":"{REQUEST}","commits":true,"settlement":{{"late_cancel":"cancel arrived while publishing"}}}}', 'resolving', 'durable result', 1000);"#

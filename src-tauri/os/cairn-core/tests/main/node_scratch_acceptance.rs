@@ -683,6 +683,7 @@ async fn a_scratch_affinity_guess_places_the_batch_and_never_selects_its_home() 
 struct DetachedRow {
     request_id: String,
     state: String,
+    verdict: Option<String>,
     commit_id: Option<String>,
 }
 
@@ -700,6 +701,7 @@ async fn detached_rows(db: &LocalDb) -> Vec<DetachedRow> {
                 out.push(DetachedRow {
                     request_id: row.text(0)?,
                     state: row.text(1)?,
+                    verdict: row.opt_text(2)?,
                     commit_id: row.opt_text(3)?,
                 });
             }
@@ -762,7 +764,7 @@ async fn detach_once<F: std::future::Future<Output = ()>>(
     command: String,
     reached: F,
 ) -> DetachedRow {
-    let call = cairn_common::task::spawn({
+    let mut call = cairn_common::task::spawn({
         let node = node.clone();
         async move {
             node.run(
@@ -776,7 +778,13 @@ async fn detach_once<F: std::future::Future<Output = ()>>(
             .await
         }
     });
-    reached.await;
+    tokio::select! {
+        biased;
+        reply = &mut call => {
+            panic!("the batch answered before reaching its cancellation point: {reply:?}");
+        }
+        () = reached => {}
+    }
     assert!(
         !call.is_finished(),
         "the batch answered before it was cancelled"
@@ -802,12 +810,59 @@ async fn detach_once<F: std::future::Future<Output = ()>>(
 async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result() {
     if common::skip_if_fenced(
         "a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result",
+    ) || cairn_sandbox::skip_without_nested_sandbox(
+        "a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result",
     ) {
         return;
     }
-    let node = Arc::new(node().await);
-    let marks = node.machines.temp.path().join("cancel-marks");
-    std::fs::create_dir_all(&marks).unwrap();
+    let marks_home = tempfile::tempdir().unwrap();
+    let marks = marks_home.path();
+    let setup_started = marks.join("setup-started");
+    let config = format!(
+        "setupCommands:\n  - 'if test ! -f \"{0}\"; then touch \"{0}\"; sleep 600; fi'\n",
+        setup_started.display(),
+    );
+    let node = Arc::new(node_with(Some(&config)).await);
+
+    // The setup marker gates only this first occupancy, so the same fixture
+    // exercises cancellation before an item and during one, then publication.
+    let item_started = marks.join("prepared-item-started");
+    let preparing = detach_once(&node, format!("touch {}", item_started.display()), async {
+        eventually("the setup command to start", || setup_started.is_file()).await;
+    })
+    .await;
+    let cancel_started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        cancel_batch(&node, &preparing.request_id),
+    )
+    .await
+    .expect("cancellation must not wait out the setup command");
+    let preparation_rows = detached_rows(&node.machines.db).await;
+    let cancelled_preparation = preparation_rows
+        .iter()
+        .find(|row| row.request_id == preparing.request_id)
+        .expect("the detached preparation retains its result");
+    assert_eq!(cancelled_preparation.state, "settled");
+    assert_eq!(
+        cancelled_preparation.verdict.as_deref(),
+        Some("it was cancelled")
+    );
+    assert_eq!(cancelled_preparation.commit_id, None);
+    eprintln!(
+        "setup cancellation settled and released its branch in {:?}",
+        cancel_started.elapsed(),
+    );
+    assert!(
+        !item_started.exists(),
+        "a cancelled setup never launches its item"
+    );
+    assert!(
+        preparation_rows
+            .iter()
+            .all(|row| row.state != "running" && row.state != "parked"),
+        "preparation cancellation released the branch before answering",
+    );
 
     // Mid-command: the cancel kills the command, and nothing it wrote is sealed
     // or uploaded.

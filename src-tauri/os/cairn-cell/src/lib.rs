@@ -62,8 +62,20 @@ pub trait PopulateBackend {
     fn is_symlink(&self, path: &Path) -> bool;
     fn create_dir_all(&self, path: &Path) -> Result<(), String>;
     fn copy_file(&self, source: &Path, destination: &Path) -> Result<(), String>;
-    fn copy_dir_recursive(&self, source: &Path, destination: &Path) -> Result<(), String>;
+    /// Copy a directory tree, consulting `stop` before every entry so a halted
+    /// population never has to finish a multi-gigabyte directory first.
+    fn copy_dir_recursive(
+        &self,
+        source: &Path,
+        destination: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
 }
+
+/// The error a population returns when its `stop` callback asked it to give
+/// way. What it already copied stays in the destination, so the caller owns
+/// discarding a tree it will not use.
+pub const POPULATION_HALTED: &str = "population halted before it finished";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealPopulateBackend;
@@ -106,20 +118,32 @@ impl PopulateBackend for RealPopulateBackend {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    fn copy_dir_recursive(&self, source: &Path, destination: &Path) -> Result<(), String> {
-        copy_dir_recursive(source, destination)
+    fn copy_dir_recursive(
+        &self,
+        source: &Path,
+        destination: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        copy_dir_recursive(source, destination, stop)
     }
 }
 
-fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), String> {
+fn copy_dir_recursive(
+    source: &Path,
+    destination: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), String> {
     fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        if stop() {
+            return Err(POPULATION_HALTED.into());
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let source = entry.path();
         let destination = destination.join(entry.file_name());
         let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
         if metadata.is_dir() {
-            copy_dir_recursive(&source, &destination)?;
+            copy_dir_recursive(&source, &destination, stop)?;
         } else if metadata.file_type().is_symlink() {
             // A link already inside a copied tree (`node_modules/.bin`) is
             // reproduced as the same link, never followed: following could copy
@@ -167,12 +191,30 @@ pub fn populate<B: PopulateBackend>(
     destination_root: &Path,
     config: &PopulateConfig,
 ) -> Result<PopulateResult, String> {
+    populate_until(backend, source_root, destination_root, config, &|| false)
+}
+
+/// [`populate`] that gives way when `stop` answers true, checked before every
+/// ignored path and every file inside a copied directory. A halt returns
+/// [`POPULATION_HALTED`] rather than a partial result: a partly populated
+/// tree must not be mistaken for a populated one, because a later population
+/// skips any destination that already exists.
+pub fn populate_until<B: PopulateBackend>(
+    backend: &B,
+    source_root: &Path,
+    destination_root: &Path,
+    config: &PopulateConfig,
+    stop: &dyn Fn() -> bool,
+) -> Result<PopulateResult, String> {
     if config.is_empty() {
         return Ok(PopulateResult::default());
     }
     let copy = build_glob_set(&config.copy)?;
     let mut result = PopulateResult::default();
     for raw_entry in backend.ignored_paths(source_root)? {
+        if stop() {
+            return Err(POPULATION_HALTED.into());
+        }
         let entry = raw_entry.replace('\\', "/");
         if entry == ".cairn/" || entry.starts_with(".cairn/") {
             result.skipped += 1;
@@ -200,10 +242,13 @@ pub fn populate<B: PopulateBackend>(
             }
         }
         let applied = if entry.ends_with('/') {
-            backend.copy_dir_recursive(&source, &destination)
+            backend.copy_dir_recursive(&source, &destination, stop)
         } else {
             backend.copy_file(&source, &destination)
         };
+        if applied.is_err() && stop() {
+            return Err(POPULATION_HALTED.into());
+        }
         match applied {
             Ok(()) => {
                 result.copied += 1;
@@ -224,6 +269,21 @@ pub fn populate_real(
     config: &PopulateConfig,
 ) -> Result<PopulateResult, String> {
     populate(&RealPopulateBackend, source_root, destination_root, config)
+}
+
+pub fn populate_real_until(
+    source_root: &Path,
+    destination_root: &Path,
+    config: &PopulateConfig,
+    stop: &dyn Fn() -> bool,
+) -> Result<PopulateResult, String> {
+    populate_until(
+        &RealPopulateBackend,
+        source_root,
+        destination_root,
+        config,
+        stop,
+    )
 }
 
 #[cfg(test)]
@@ -259,7 +319,12 @@ mod tests {
                 Ok(())
             }
         }
-        fn copy_dir_recursive(&self, source: &Path, _: &Path) -> Result<(), String> {
+        fn copy_dir_recursive(
+            &self,
+            source: &Path,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
             if self.fail_copy.contains(source) {
                 Err("copy failed".into())
             } else {
@@ -372,6 +437,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!((result.failed, result.copied), (1, 1));
+    }
+    #[test]
+    fn a_raised_stop_halts_population_before_the_next_path() {
+        let mut fake = Fake {
+            ignored: vec!["one".into(), "two".into()],
+            ..Default::default()
+        };
+        fake.existing.extend([source("one"), source("two")]);
+        // The stop is raised once the first path has been reached, so the
+        // second is never copied and no partial result is reported.
+        let consulted = std::cell::Cell::new(0);
+        let error = populate_until(
+            &fake,
+            Path::new("/source"),
+            Path::new("/dest"),
+            &PopulateConfig {
+                copy: vec!["*".into()],
+            },
+            &|| {
+                consulted.set(consulted.get() + 1);
+                consulted.get() > 1
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, POPULATION_HALTED);
+        assert_eq!(consulted.get(), 2);
     }
     #[test]
     fn invalid_glob_is_fatal() {

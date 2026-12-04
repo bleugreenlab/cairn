@@ -378,7 +378,15 @@ pub struct RunItemInput {
     description: Option<String>,
     /// Kill bound in milliseconds for this item, never a bound on the call.
     /// Setting it terminates this item at the bound, its result block reporting
-    /// the timeout with whatever output it produced. Omitting it lets a shell,
+    /// the timeout with whatever output it produced. For a shell, code, or
+    /// skill-script item the bound counts from when a machine is granted the
+    /// batch, not from the command's start, so preparing its cell (checkout,
+    /// project setup) is charged to it; waiting in the queue for a machine is
+    /// not. A batch's timeouts are one schedule from that grant: an item may
+    /// use the longest timeout of each group of items that ran before it (every
+    /// earlier item of a sequential batch) plus its own, never runs longer than
+    /// its own timeout once started, and is reported timed out without starting
+    /// if its share is spent before it can start. Omitting it lets a shell,
     /// code, or skill-script item run to completion, bounded only by the 6-hour
     /// ceiling on a single batch (a larger value is clamped to it). A response
     /// item runs to this bound, or to its definition's own timeout when it is

@@ -169,8 +169,13 @@ pub(super) async fn dispatch(
     if !report.reached() {
         return Err(fail(report.sentence(&shown)));
     }
+    let progress = crate::mcp::handlers::run::detached::live_progress(orch, request_id);
     Ok(Some(cairn_common::adjustment::with_summary(
-        report.sentence(&shown),
+        report.sentence_with_progress(
+            &shown,
+            progress.as_ref(),
+            chrono::Utc::now().timestamp_millis(),
+        ),
         &adjusted,
     )))
 }

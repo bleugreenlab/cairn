@@ -912,12 +912,19 @@ impl Context {
             .as_ref()
             .filter(|batch| batch.state == detached::DetachedState::Running)
             .map(|batch| detached::live_state(orch, batch).sentence());
-        let progress =
-            detached::live_progress(orch, request_id).map(|progress| progress.describe(now_ms));
+        let observed_progress = detached::live_progress(orch, request_id);
+        let progress = observed_progress
+            .as_ref()
+            .map(|progress| progress.describe(now_ms));
         let executing = orch.fleet.executing_command(request_id);
         let in_flight = executing.is_some()
             || orch.fleet.is_request_in_flight(request_id)
-            || crate::mcp::handlers::run::detached::live_progress(orch, request_id).is_some();
+            || observed_progress.as_ref().is_some_and(|progress| {
+                !matches!(
+                    progress,
+                    detached::BatchProgress::JobEnvironmentCheckout { .. }
+                )
+            });
         let live = executing.map(|execution| Live {
             machine: execution.machine,
             cores: execution.cpu_milli.map(|milli| milli as f64 / 1000.0),

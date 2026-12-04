@@ -108,6 +108,34 @@ impl CancelReport {
         format!("{sentence}\n\nLifecycle: `{lifecycle}`.")
     }
 
+    /// A pending cancellation is still waiting on machine work, so name the
+    /// same observed phase the batch's handle shows rather than implying silence.
+    pub(crate) fn sentence_with_progress(
+        &self,
+        request_id: &str,
+        progress: Option<&detached::BatchProgress>,
+        now_ms: i64,
+    ) -> String {
+        let mut sentence = self.sentence(request_id);
+        if matches!(self, Self::Stopped { .. } | Self::Retracted)
+            && matches!(
+                progress,
+                Some(detached::BatchProgress::JobEnvironmentCheckout { .. })
+            )
+        {
+            sentence.push_str("\n\nContinuing machine work: ");
+            sentence.push_str(&progress.unwrap().describe(now_ms));
+            sentence.push('.');
+        } else if matches!(self, Self::Stopped { settled: false } | Self::Retracted) {
+            if let Some(progress) = progress {
+                sentence.push_str("\n\nLast observed machine work: ");
+                sentence.push_str(&progress.describe(now_ms));
+                sentence.push('.');
+            }
+        }
+        sentence
+    }
+
     /// Whether the cancel reached a batch at all.
     pub(crate) fn reached(&self) -> bool {
         !matches!(self, Self::NotLive | Self::Unread { .. })
@@ -534,6 +562,38 @@ mod lifecycle_link_tests {
                 "{report:?}: {text}"
             );
         }
+        let progress = detached::BatchProgress::Placed {
+            on: "preparing-machine".into(),
+        };
+        let waiting = CancelReport::Stopped { settled: false }.sentence_with_progress(
+            "cancel-link",
+            Some(&progress),
+            0,
+        );
+        assert!(waiting.contains(&progress.describe(0)));
+        let settled = CancelReport::Stopped { settled: true };
+        assert_eq!(
+            settled.sentence_with_progress("cancel-link", Some(&progress), 0),
+            settled.sentence("cancel-link"),
+        );
+        let home_move = detached::BatchProgress::JobEnvironmentCheckout {
+            on: "local".into(),
+            finishing: cairn_common::executor_protocol::FinishingCellRequest {
+                cell_id: "slot-490".into(),
+                request_id: "cancel-link".into(),
+                attempt_id: "attempt".into(),
+                command: String::new(),
+                phase: cairn_common::executor_protocol::FinishingPhase::JobEnvironmentCheckout,
+                commands_exited_at_unix_ms: 0,
+                phase_since_unix_ms: 0,
+            },
+        };
+        let continuing = settled.sentence_with_progress("cancel-link", Some(&home_move), 5_000);
+        assert!(continuing.contains("Continuing machine work:"));
+        assert!(continuing.contains("the batch has stopped"));
+        assert!(continuing.contains("slot-490"));
+        assert!(continuing.contains("00:00:00 UTC (5s)"));
+        assert!(!continuing.contains("publishing"));
         for commits in [false, true] {
             let text = unheld_cancel_text("cairn:~/batches/7", "operator", commits);
             assert!(text.ends_with("Lifecycle: `cairn:~/batches/7`."), "{text}");

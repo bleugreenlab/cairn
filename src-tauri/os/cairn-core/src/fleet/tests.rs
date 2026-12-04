@@ -1087,6 +1087,99 @@ async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
     assert_eq!(detached::live_progress(&orch, &request_id), None);
 }
 
+/// A claimed attempt reads as preparing from its machine's own report, on the
+/// link it was claimed on: another attempt's report is not its, and once a
+/// command of it executes the report no longer speaks for it.
+#[test]
+fn a_claimed_attempt_reads_as_preparing_until_a_command_of_it_executes() {
+    use cairn_common::executor_protocol::{GrantedAttempt, PreparationPhase, PreparingCellRequest};
+    let pool = Fleet::default();
+    let (sender, _executor) = mpsc::unbounded_channel();
+    let generation = pool.attach_executor(sender);
+    let key = ("request".to_string(), "attempt".to_string());
+    let _result_rx = claim_entry(&pool, &key, COLOCATED_EXECUTOR_ID, generation, None);
+    let preparing = PreparingCellRequest {
+        request_id: key.0.clone(),
+        attempt_id: key.1.clone(),
+        command: "cargo test".into(),
+        cell_id: Some("slot-490".into()),
+        phase: PreparationPhase::Setup,
+        detail: Some("bun install --frozen-lockfile".into()),
+        preparing_since_unix_ms: 1_000,
+        phase_since_unix_ms: 9_000,
+    };
+    let apply = |preparing_requests, executing_requests| {
+        pool.apply_executor_snapshot(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            FleetSnapshot {
+                granted_attempts: vec![GrantedAttempt {
+                    request_id: key.0.clone(),
+                    attempt_id: key.1.clone(),
+                }],
+                preparing_requests,
+                executing_requests,
+                ..FleetSnapshot::default()
+            },
+            ExecutorSubstrateReport::default(),
+        );
+    };
+
+    apply(
+        vec![PreparingCellRequest {
+            attempt_id: "an-earlier-attempt".into(),
+            ..preparing.clone()
+        }],
+        Vec::new(),
+    );
+    assert_eq!(pool.observed_preparation(&key.0), None);
+
+    apply(vec![preparing.clone()], Vec::new());
+    assert_eq!(
+        pool.observed_preparation(&key.0).map(|(_, seen)| seen),
+        Some(preparing.clone())
+    );
+
+    apply(vec![preparing], vec![executing_fixture(&key.0)]);
+    assert_eq!(pool.observed_preparation(&key.0), None);
+
+    // A home move outlives the answered attempt and its acknowledgement.
+    // Unlike preparation, it must not depend on a queue binding.
+    use cairn_common::executor_protocol::{FinishingCellRequest, FinishingPhase};
+    let moving = FinishingCellRequest {
+        cell_id: "slot-490".into(),
+        request_id: "settled".into(),
+        attempt_id: "answered".into(),
+        command: String::new(),
+        phase: FinishingPhase::JobEnvironmentCheckout,
+        commands_exited_at_unix_ms: 10_000,
+        phase_since_unix_ms: 10_000,
+    };
+    let show_finishing = |finishing_requests| {
+        pool.apply_executor_snapshot(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            FleetSnapshot {
+                finishing_requests,
+                ..FleetSnapshot::default()
+            },
+            ExecutorSubstrateReport::default(),
+        );
+    };
+    show_finishing(vec![moving.clone()]);
+    pool.send_result_ack(COLOCATED_EXECUTOR_ID, "settled", "answered");
+    assert_eq!(
+        pool.observed_home_checkout("settled").map(|(_, seen)| seen),
+        Some(moving.clone())
+    );
+    assert!(!pool.request_is_publishing("settled"));
+    show_finishing(vec![FinishingCellRequest {
+        phase: FinishingPhase::Releasing,
+        ..moving
+    }]);
+    assert_eq!(pool.observed_home_checkout("settled"), None);
+}
+
 #[test]
 fn mcp_relay_authorization_binds_context_executor_generation_and_run() {
     let pool = Fleet::default();
@@ -2273,6 +2366,23 @@ fn a_fenced_batch_with_a_declared_check_waits_for_an_executor_that_honours_its_i
     cadence.required_peer_features =
         serialize(Fleet::CHECK_CADENCE_SANDBOX_MODE).required_peer_features();
     assert!(cadence.required_peer_features.is_empty());
+    assert!(place(&connections, &cadence).unwrap().selected.is_some());
+
+    let preparation = PeerFeature::BoundedBatchPreparation;
+    let mut agent = targeted_request("linux");
+    agent.required_peer_features = vec![preparation];
+    connections.get_mut(&id).unwrap().peer_protocol =
+        PeerProtocol::accept(preparation.since() - 1).unwrap();
+    let draft = place(&connections, &agent).unwrap();
+    assert!(draft.selected.is_none());
+    assert_eq!(
+        draft.rejected[0].reason,
+        PlacementRejectionReason::PeerProtocol {
+            speaks: preparation.since() - 1,
+            needs: preparation.since(),
+            feature: preparation.describe().into(),
+        }
+    );
     assert!(place(&connections, &cadence).unwrap().selected.is_some());
 
     connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
@@ -17561,6 +17671,7 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                     holder_executor_id: Some("z-holder".into()),
                     ..Default::default()
                 }),
+                required_peer_features: Vec::new(),
             };
             let expected = if full || declared {
                 "a-other"
@@ -17627,6 +17738,7 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
                 per_executor_ms: std::collections::BTreeMap::from([("z-guessed".to_string(), 0)]),
                 uncovered_ms: 60_000,
             }),
+            required_peer_features: Vec::new(),
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -19009,6 +19121,125 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     }
 }
 
+/// cairn/5423's specimen with fedora attached and undrained, but speaking the
+/// protocol just below what an agent batch relies on.
+fn pool_with_an_outdated_home(
+    live: Option<cairn_common::executor_protocol::ResidentProcessKind>,
+) -> (
+    Fleet,
+    ResidencyAcquireRequest,
+    mpsc::UnboundedReceiver<ExecutorMessage>,
+) {
+    use cairn_common::executor_protocol::PeerProtocol;
+    let (pool, request, inbox) = pool_with_a_drained_home(live, true);
+    {
+        let mut connections = pool.lock_connections();
+        let fedora = connections.get_mut("fedora").unwrap();
+        fedora.drained = false;
+        fedora.peer_protocol =
+            PeerProtocol::accept(Fleet::AGENT_BATCH_PEER_FEATURES[0].since() - 1).unwrap();
+    }
+    (pool, request, inbox)
+}
+
+fn agent_batch_terms() -> HomePrices {
+    HomePrices {
+        required_peer_features: Fleet::AGENT_BATCH_PEER_FEATURES.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// An executor update is a wait, not a reason to discard an environment: a
+/// home on an executor too old for agent batches is reattached as it is, for
+/// any acquisition, and only what the batch decides from the refusal moves
+/// the batch. A fresh home for an agent batch passes fedora over for bbs.
+#[test]
+fn a_home_too_old_for_agent_batches_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
+    let (pool, mut request, mut inbox) = pool_with_an_outdated_home(None);
+    assert_eq!(
+        pool.resolve_residency_acquire_route(&mut request)
+            .unwrap()
+            .map(|selected| selected.executor_id),
+        Some("fedora".to_string())
+    );
+    assert!(inbox.try_recv().is_err(), "nothing is released");
+    assert!(pool.take_environment_eviction(&request.holder).is_none());
+    assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
+
+    let placement = agent_batch_terms().placement(&request);
+    let refusal = pool
+        .home_protocol_refusal("fedora", &placement)
+        .expect("the batch learns its home cannot run it yet");
+    let feature = Fleet::AGENT_BATCH_PEER_FEATURES[0];
+    assert!(
+        refusal.starts_with(&format!(
+            "speaks v{}; this needs v{}",
+            feature.since() - 1,
+            feature.since()
+        )),
+        "{refusal}"
+    );
+    assert!(pool.home_protocol_refusal("bbs", &placement).is_none());
+    assert!(pool
+        .home_protocol_refusal("fedora", &HomePrices::default().placement(&request))
+        .is_none());
+
+    let now = unix_time_ms();
+    let connections = pool.lock_connections();
+    assert!(matches!(
+        candidate_rejection(&connections["fedora"], PlacementScope::of(&placement), now),
+        Some(PlacementRejectionReason::PeerProtocol { .. })
+    ));
+    assert_eq!(
+        candidate_rejection(&connections["bbs"], PlacementScope::of(&placement), now),
+        None
+    );
+    drop(connections);
+
+    // The batch's own request is home-bound, not mobile: unpinned it could
+    // only wait on the colocated machine. The alternative is a pin to bbs,
+    // which placement then takes; with bbs outdated too there is none, and
+    // the batch keeps its warm home.
+    let mut batch = placement.clone();
+    batch.placement_mobility = PlacementMobility::PinnedOrColocated;
+    assert!(!pool.lock_connections()["bbs"].colocated);
+    assert_eq!(
+        candidate_rejection(
+            &pool.lock_connections()["bbs"],
+            PlacementScope::of(&batch),
+            now
+        ),
+        Some(PlacementRejectionReason::NotColocated)
+    );
+    let alternative = pool.update_alternative("fedora", &batch);
+    assert_eq!(alternative.as_deref(), Some("bbs"));
+    batch.pinned_executor_id = alternative;
+    assert_eq!(
+        candidate_rejection(
+            &pool.lock_connections()["bbs"],
+            PlacementScope::of(&batch),
+            now
+        ),
+        None
+    );
+    // Judged as preparation will judge it: bbs cannot set the project up, so
+    // it is no alternative, and the batch waits for its home's update.
+    batch.pinned_executor_id = None;
+    pool.known_project_requirements.lock().unwrap().insert(
+        batch.project_id.clone(),
+        project_needs(&["no-such-toolchain"], &[]),
+    );
+    assert_eq!(pool.update_alternative("fedora", &batch), None);
+    pool.known_project_requirements.lock().unwrap().clear();
+    let outdated = pool.lock_connections()["fedora"].peer_protocol;
+    pool.lock_connections()
+        .get_mut("bbs")
+        .unwrap()
+        .peer_protocol = outdated;
+    batch.pinned_executor_id = None;
+    assert_eq!(pool.update_alternative("fedora", &batch), None);
+}
+
 #[test]
 fn a_named_drained_home_is_not_withdrawn() {
     let (pool, mut request, mut inbox) = pool_with_a_drained_home(None, true);
@@ -19675,6 +19906,7 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
         let prices = HomePrices {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
+            required_peer_features: Vec::new(),
         };
         let (placed, ()) = tokio::join!(
             orch.fleet
@@ -19740,6 +19972,7 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
         let prices = HomePrices {
             home_affinity: Some(orch.fleet.thread_home_affinity(&request.holder)),
             scratch_sync: None,
+            required_peer_features: Vec::new(),
         };
         let (placed, ()) = tokio::join!(
             orch.fleet

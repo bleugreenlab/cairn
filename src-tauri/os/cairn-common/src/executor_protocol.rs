@@ -10519,7 +10519,35 @@ pub struct LearnedResourceEstimate {
 /// attribution as not reported, never as zero; an older runner ignores the
 /// field. The runner's retried `DeleteNodeScratch` is an existing frame every
 /// executor already answers idempotently.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 187;
+///
+/// Version 188 (cairn/8162) counts an agent batch's declared item timeouts
+/// from the executor's receipt of the grant rather than from each command's
+/// spawn. The timeouts are one schedule: an item's grant deadline is the grant
+/// plus the longest timeout of every earlier wave plus its own, and the item
+/// ends at the earlier of that and its own timeout from its spawn. Once the
+/// latest grant deadline passes, preparation (object transfer, cell
+/// provisioning and claim, checkout, project setup) is stopped and the batch
+/// answers `Completed` with its items timed out without starting, never
+/// `Unavailable`. Check lanes keep spawn-origin bounds. An executor also posts
+/// each admitted attempt whose first command has not spawned as a defaulted
+/// [`FleetSnapshot::preparing_requests`] entry ([`PreparingCellRequest`]: its
+/// cell once known, a [`PreparationPhase`], a detail, and when preparation and
+/// the phase began), and an attempt that answered while its job's resident
+/// home was still being moved stays in [`FleetSnapshot::finishing_requests`]
+/// under the new [`FinishingPhase::JobEnvironmentCheckout`] until the move
+/// ends (an older runner reads it as `other`), and a cancellation now also
+/// ends a batch's running
+/// project setup rather than waiting for it. No frame changes shape. What a
+/// runner gets wrong talking to an older executor: the `run` tool states that
+/// a timeout bounds preparation, and that executor prepares without a bound
+/// and starts each item's clock at its spawn, so a 2-minute item can end
+/// minutes past its bound; it posts no preparation, so its batches read as
+/// placed with no per-item progress, and its setup runs to its end before a
+/// cancel is answered. That breaks the tool's stated contract, so the number
+/// moves. An older runner ignores the new field, and its batches get the newer
+/// executor's grant-origin timeouts.
+/// Older executors: gated by [`PeerFeature::BoundedBatchPreparation`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 188;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10636,22 +10664,22 @@ pub enum PeerFeature {
     ItemSandboxMode,
     /// Version 187: live writable-volume protection and typed storage stops.
     LiveStorageGuard,
+    /// Agent batches charge preparation to their grant schedule and can
+    /// cancel preparation. An older executor cannot uphold that bound.
+    BoundedBatchPreparation,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::WholeMemoryCharge,
         Self::ItemSandboxMode,
         Self::LiveStorageGuard,
+        Self::BoundedBatchPreparation,
     ];
 
-    /// The version that introduced it.
+    /// The ledger's version, including the number assigned to NEXT at landing.
     pub const fn since(self) -> u32 {
-        match self {
-            Self::WholeMemoryCharge => 185,
-            Self::ItemSandboxMode => 186,
-            Self::LiveStorageGuard => 187,
-        }
+        derived::peer_feature_since(self)
     }
 
     /// The variant's name, as a ledger gate line spells it.
@@ -10660,6 +10688,7 @@ impl PeerFeature {
             Self::WholeMemoryCharge => "WholeMemoryCharge",
             Self::ItemSandboxMode => "ItemSandboxMode",
             Self::LiveStorageGuard => "LiveStorageGuard",
+            Self::BoundedBatchPreparation => "BoundedBatchPreparation",
         }
     }
 
@@ -10669,6 +10698,9 @@ impl PeerFeature {
             Self::WholeMemoryCharge => "memory charged at its measured peak",
             Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
             Self::LiveStorageGuard => "live writable-volume storage protection",
+            Self::BoundedBatchPreparation => {
+                "cancellable preparation charged to an agent batch's timeout"
+            }
         }
     }
 }
@@ -18935,6 +18967,11 @@ pub struct FleetSnapshot {
     /// the Result does not yet close. Evidence only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finishing_requests: Vec<FinishingCellRequest>,
+    /// Each attempt this executor has admitted whose first command has not
+    /// spawned: the window before `executingRequests` names it, mirroring
+    /// `finishingRequests` after it. Evidence only; nothing settles from it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preparing_requests: Vec<PreparingCellRequest>,
 }
 
 /// An attempt between its last command's exit and its Result. See
@@ -18967,6 +19004,10 @@ pub enum FinishingPhase {
     DeltaUpload,
     /// Persisting the cell's release.
     Releasing,
+    /// The batch stopped and answered while its job environment's checkout
+    /// was being moved onto its commit; the move finishes, holding the home,
+    /// before the cell is released. No command of the batch ran.
+    JobEnvironmentCheckout,
     /// A phase this reader does not know.
     #[serde(other)]
     Other,
@@ -18979,7 +19020,87 @@ impl FinishingPhase {
             Self::Sealing => "sealing the cell",
             Self::DeltaUpload => "uploading the delta",
             Self::Releasing => "releasing the cell",
+            Self::JobEnvironmentCheckout => {
+                "its job environment's checkout move, after its batch stopped"
+            }
             Self::Other => "finishing",
+        }
+    }
+}
+
+/// An attempt between its admission on an executor and its first command's
+/// spawn. See [`FleetSnapshot::preparing_requests`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparingCellRequest {
+    pub request_id: String,
+    pub attempt_id: String,
+    /// The command's first line, as [`FinishingCellRequest::command`].
+    #[serde(default)]
+    pub command: String,
+    /// The cell the phase works on. Absent while no cell is chosen; during
+    /// materialization it names the cell being built, which need not be the
+    /// one the request is then leased.
+    #[serde(rename = "slotId", default, skip_serializing_if = "Option::is_none")]
+    pub cell_id: Option<String>,
+    pub phase: PreparationPhase,
+    /// What the phase is doing or waiting on, in words: the setup command
+    /// running, or why a new cell was not seeded by clone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When the executor admitted the attempt and began preparing it.
+    pub preparing_since_unix_ms: u64,
+    /// When the current phase began.
+    pub phase_since_unix_ms: u64,
+}
+
+/// What an executor is doing for a request after admitting it and before its
+/// first command spawns.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PreparationPhase {
+    /// Fetching the repository objects the request's commit needs.
+    Repository,
+    /// Finding an idle cell for the request: validating the free ones, or
+    /// waiting briefly for one a catalog publication holds.
+    Provisioning,
+    /// Creating a cell's checkout, by clone or from nothing.
+    Materializing,
+    /// Copying the project's population into a new cell.
+    Populating,
+    /// Bringing a cell to the request's commit: a free cell a claim takes,
+    /// or the held cell, and its own scratch.
+    CheckingOut,
+    /// Bringing the node's scratch (the batch's `$TMPDIR`) current.
+    ScratchSync,
+    /// Seeding the cell's build output from the machine's dependency catalog.
+    DependencyCatalog,
+    /// Running the project's setup commands in the held cell.
+    Setup,
+    /// Waiting on other work before it may spawn; the detail says what for
+    /// (a command that sets its own build jobs waits for other compiles).
+    Waiting,
+    /// Setup done; reading the cell and spawning its first command.
+    Launching,
+    /// A phase this reader does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl PreparationPhase {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Repository => "fetching repository objects",
+            Self::Provisioning => "finding a cell",
+            Self::Materializing => "materializing a cell",
+            Self::Populating => "populating a new cell",
+            Self::CheckingOut => "checking out its commit",
+            Self::ScratchSync => "syncing its node scratch",
+            Self::DependencyCatalog => "seeding dependencies from the catalog",
+            Self::Setup => "running project setup",
+            Self::Waiting => "waiting to start",
+            Self::Launching => "launching its commands",
+            Self::Other => "preparing",
         }
     }
 }
@@ -33637,6 +33758,7 @@ mod tests {
             inventory,
             fleet: FleetSnapshot {
                 finishing_requests: Vec::new(),
+                preparing_requests: Vec::new(),
                 cells: vec![cell, branched, detached, service],
                 queued_requests: vec![QueuedCellRequest {
                     command_resource_identity: None,

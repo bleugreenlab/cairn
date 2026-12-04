@@ -7876,7 +7876,10 @@ async fn prepare_and_run_batch(
                 scratch_sync: None,
                 home_affinity: None,
                 publication: None,
-                required_peer_features: Vec::new(),
+                // Dispatch adds what the batch's items ask; this is what any
+                // agent batch asks, carried from the start so the home
+                // acquired for it is held to it too.
+                required_peer_features: crate::fleet::Fleet::AGENT_BATCH_PEER_FEATURES.to_vec(),
             };
             // Where the scratch is warm is placement affinity: each candidate
             // is priced by how long bringing it current there would take.
@@ -8472,6 +8475,14 @@ enum BatchResidence {
     Detached,
 }
 
+#[derive(Default)]
+struct HomeConstraints<'a> {
+    selector: Option<&'a ExecutorSelector>,
+    commit_present: bool,
+    cannot_hold: Option<CannotHold>,
+    outdated_protocol: Option<OutdatedHome>,
+}
+
 /// What a job's execution environment looks like to a batch that named a
 /// machine of its own.
 struct HomeFacts {
@@ -8489,6 +8500,31 @@ struct HomeFacts {
     /// selector the home fails means: the batch leaves, unless it would strand
     /// a live process.
     cannot_hold: Option<CannotHold>,
+    /// Set when this machine's executor speaks a protocol older than the
+    /// batch relies on. The home is kept through the update; the batch leaves
+    /// it for the alternative, unless it would strand a live process, its
+    /// selector names this machine, or there is no alternative, and then it
+    /// waits for the update.
+    outdated_protocol: Option<OutdatedHome>,
+}
+
+/// A home whose executor is too old for the batch, as placement judged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutdatedHome {
+    /// Placement's words: what the machine speaks and what the batch needs.
+    detail: String,
+    /// The machine the batch would be pinned to instead
+    /// (`Fleet::update_alternative`), or `None` when no other can run it.
+    alternative_executor_id: Option<String>,
+}
+
+/// What an executor update means for one attempt beside where it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UpdateGap {
+    /// Kept on its home: what it waits for, and why it cannot leave.
+    Waits(String),
+    /// Left its home for `executor_id`, which can run it.
+    LeavesFor { executor_id: String, detail: String },
 }
 
 /// A home that can never hold one batch, as placement reported it.
@@ -8561,6 +8597,11 @@ impl BatchResidence {
     /// A home that placement found can never hold the batch's measured memory
     /// is refused the batch by the same rule: the batch leaves unless leaving
     /// would strand a live process, and then the refusal names the process.
+    ///
+    /// A home whose executor is too old for the batch is left the same way,
+    /// with the home kept for after its update. What would bind the batch to
+    /// it, a live process or a selector naming that machine, makes it wait
+    /// for the update instead of refusing: time fixes this one.
     fn decide(
         selector: Option<&ExecutorSelector>,
         home: Option<&HomeFacts>,
@@ -8587,6 +8628,15 @@ impl BatchResidence {
                 true => Err(cannot_hold_refusal(cannot_hold, home)),
                 false => Ok(Self::Detached),
             };
+        }
+        if home
+            .outdated_protocol
+            .as_ref()
+            .is_some_and(|outdated| outdated.alternative_executor_id.is_some())
+            && !protects_a_live_process
+            && !names_home(selector, home)
+        {
+            return Ok(Self::Detached);
         }
         Ok(match uncertain && !protects_a_live_process {
             true => Self::Detached,
@@ -8625,13 +8675,90 @@ impl BatchResidence {
             predicted
                 .as_ref()
                 .map(|home| (home.executor_id.as_str(), home.recorded)),
-            Some(selector),
-            commit_present,
-            None,
+            HomeConstraints {
+                selector: Some(selector),
+                commit_present,
+                ..Default::default()
+            },
         )
         .await;
         Self::decide(Some(selector), home.as_ref(), commit_present)
     }
+}
+
+/// Whether `selector` names the home's machine, the one selector a batch
+/// cannot satisfy by leaving.
+fn names_home(selector: Option<&ExecutorSelector>, home: &HomeFacts) -> bool {
+    selector.is_some_and(|selector| selector.name.is_some())
+        && home.satisfies_selector == Some(true)
+}
+
+/// What a batch kept on a home too old for it waits for: the machine, the
+/// update, and what binds the batch there. `None` when nothing keeps it.
+fn outdated_home_wait(
+    selector: Option<&ExecutorSelector>,
+    home: &HomeFacts,
+    commit_present: bool,
+) -> Option<String> {
+    let outdated = home.outdated_protocol.as_ref()?;
+    let binds = if names_home(selector, home) {
+        "this batch's `executor` names that machine".to_string()
+    } else if commit_present && !home.resident_processes.is_empty() {
+        match home.resident_processes.as_slice() {
+            [only] => format!(
+                "this batch commits, and {only} is running in this job's working tree there"
+            ),
+            many => format!(
+                "this batch commits, and {} are running in this job's working tree there",
+                many.join(", ")
+            ),
+        }
+    } else if outdated.alternative_executor_id.is_none() {
+        "no other connected machine can run it now".to_string()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{} holds this job's execution environment and {}; this batch waits for that update because {binds}",
+        home.executor_name, outdated.detail
+    ))
+}
+
+/// What a home too old for the batch means once `residence` is decided: a
+/// batch kept there waits saying why, and one that left for the update (not
+/// for a selector its home fails, nor for memory) is pinned to the
+/// alternative.
+fn update_gap(
+    selector: Option<&ExecutorSelector>,
+    home: &HomeFacts,
+    residence: BatchResidence,
+    commit_present: bool,
+) -> Option<UpdateGap> {
+    let outdated = home.outdated_protocol.as_ref()?;
+    match residence {
+        BatchResidence::Home => {
+            outdated_home_wait(selector, home, commit_present).map(UpdateGap::Waits)
+        }
+        BatchResidence::Detached
+            if home.cannot_hold.is_none() && home.satisfies_selector == Some(true) =>
+        {
+            outdated
+                .alternative_executor_id
+                .clone()
+                .map(|executor_id| UpdateGap::LeavesFor {
+                    executor_id,
+                    detail: outdated.detail.clone(),
+                })
+        }
+        BatchResidence::Detached => None,
+    }
+}
+
+/// Why a batch that left a home too old for it ran where it did.
+fn outdated_home_note(home: &str, alternative: &str, detail: &str) -> String {
+    format!(
+        "It ran on **{alternative}** because {home}'s executor {detail}. Your execution environment there is unchanged and serves this job's batches again once it updates."
+    )
 }
 
 /// The line that opens every result a machine produced: the machine that ran
@@ -8709,24 +8836,28 @@ fn ran_on_text(
 /// names it, or it is only the machine guessed for an owner with no environment.
 /// Resident processes are looked up only when they can change the answer, a
 /// committing batch that machine may refuse, and only for a recorded home.
-/// With no selector there is nothing for the home to fail.
 async fn home_facts(
     orch: &Orchestrator,
     db: Option<&crate::storage::LocalDb>,
     job_id: &str,
     home: Option<(&str, bool)>,
-    selector: Option<&ExecutorSelector>,
-    commit_present: bool,
-    cannot_hold: Option<CannotHold>,
+    constraints: HomeConstraints<'_>,
 ) -> Option<HomeFacts> {
     let (executor_id, recorded) = home?;
+    let HomeConstraints {
+        selector,
+        commit_present,
+        cannot_hold,
+        outdated_protocol,
+    } = constraints;
     let satisfies_selector = match selector {
         Some(selector) => orch
             .fleet
             .recorded_executor_satisfies_selector(executor_id, selector),
         None => Some(true),
     };
-    let may_refuse = satisfies_selector != Some(true) || cannot_hold.is_some();
+    let may_refuse =
+        satisfies_selector != Some(true) || cannot_hold.is_some() || outdated_protocol.is_some();
     let resident_processes = match db {
         Some(db) if recorded && commit_present && may_refuse => {
             resident_processes(orch, db, job_id).await
@@ -8738,6 +8869,7 @@ async fn home_facts(
         satisfies_selector,
         resident_processes,
         cannot_hold,
+        outdated_protocol,
     })
 }
 
@@ -9477,22 +9609,40 @@ impl BatchPlacement {
     ///
     /// `cannot_hold` is what an earlier attempt learned from placement: the
     /// home can never hold this batch while another machine can.
+    ///
+    /// Beside the residence, what a home too old for the batch means for this
+    /// attempt: the wait a batch kept there waits under, or the machine a
+    /// batch that left it is pinned to.
     async fn residence_for(
         &self,
         orch: &Orchestrator,
         home: Option<&HomeExecutor>,
         cannot_hold: Option<&CannotHold>,
-    ) -> Result<BatchResidence, String> {
+    ) -> Result<(BatchResidence, Option<UpdateGap>), String> {
         let selector = self
             .template
             .executor
             .as_ref()
             .filter(|selector| !selector.is_empty());
         let Some(environment) = self.environment.as_ref() else {
-            return Ok(self.residence);
+            return Ok((self.residence, None));
         };
-        if selector.is_none() && cannot_hold.is_none() {
-            return Ok(self.residence);
+        // The template carries what any agent batch relies on. What its items
+        // add (an item sandbox mode) is gated at an older version, so a home
+        // that passes this would pass dispatch's fuller list too.
+        let outdated_protocol = home.and_then(|home| {
+            let detail = orch
+                .fleet
+                .home_protocol_refusal(&home.executor_id, &self.template)?;
+            Some(OutdatedHome {
+                detail,
+                alternative_executor_id: orch
+                    .fleet
+                    .update_alternative(&home.executor_id, &self.template),
+            })
+        });
+        if selector.is_none() && cannot_hold.is_none() && outdated_protocol.is_none() {
+            return Ok((self.residence, None));
         }
         // The fence is the authority here: the home is where acquisition found it.
         let facts = home_facts(
@@ -9500,12 +9650,19 @@ impl BatchPlacement {
             Some(&environment.db),
             &environment.job_id,
             home.map(|home| (home.executor_id.as_str(), true)),
-            selector,
-            self.commit_present,
-            cannot_hold.cloned(),
+            HomeConstraints {
+                selector,
+                commit_present: self.commit_present,
+                cannot_hold: cannot_hold.cloned(),
+                outdated_protocol,
+            },
         )
         .await;
-        BatchResidence::decide(selector, facts.as_ref(), self.commit_present)
+        let residence = BatchResidence::decide(selector, facts.as_ref(), self.commit_present)?;
+        let gap = facts
+            .as_ref()
+            .and_then(|home| update_gap(selector, home, residence, self.commit_present));
+        Ok((residence, gap))
     }
 }
 
@@ -9551,8 +9708,9 @@ struct PlacementNotes {
     /// "Ran on **X** (os).", the machine that claimed the batch. True only of
     /// an outcome that executed there, which is the only kind that carries it.
     ran_on: Option<String>,
-    /// Why a batch detached because its home cannot hold it ran where it did.
-    /// True only of an outcome that executed there.
+    /// Why a batch detached because its home cannot hold it, or because its
+    /// home's executor is too old for it, ran where it did. True only of an
+    /// outcome that executed there.
     ran_elsewhere: Option<String>,
     /// The batch was placed on a machine its measured memory exceeds. Set only
     /// once a machine claimed it, so it is true of every outcome after that,
@@ -10009,6 +10167,7 @@ async fn place_and_run_attempts(
                     placement.template.waiting_since_unix_ms,
                     placement.home_selector.as_ref(),
                     placement.template.scratch_sync.clone(),
+                    &placement.template.required_peer_features,
                 ))
                 .await
             {
@@ -10038,11 +10197,11 @@ async fn place_and_run_attempts(
         if let (Some(tenancy), Some(home)) = (tenancy.as_ref(), home.as_ref()) {
             tenancy.located(&home.executor_id);
         }
-        let residence = match cancelled
+        let (residence, gap) = match cancelled
             .until(placement.residence_for(orch, home.as_ref(), cannot_hold.as_ref()))
             .await
         {
-            Some(Ok(residence)) => residence,
+            Some(Ok(decided)) => decided,
             Some(Err(refusal)) => return PlacedBatch::Refused(refusal),
             None => return cancelled_batch(placement.residence),
         };
@@ -10053,6 +10212,26 @@ async fn place_and_run_attempts(
                 .map(|home| home.sentence()),
             BatchResidence::Detached => None,
         };
+        // Kept on a home whose executor is too old to run it, by a live
+        // process, a selector naming that machine, or no machine that can: the
+        // batch waits for the update and says so, and each pass decides again,
+        // so it leaves as soon as nothing binds it there.
+        if let Some(UpdateGap::Waits(outdated)) = &gap {
+            control
+                .set_waiting(format!("waiting for the job's residency: {outdated}"))
+                .await;
+            let wait = waiting_for_room
+                .as_mut()
+                .expect("the batch began waiting for room once its home was acquired");
+            match cancelled
+                .until(wait.hold(&control.handle(), outdated))
+                .await
+            {
+                Some(Ok(())) => continue,
+                Some(Err(spent)) => return PlacedBatch::NoRoom(spent),
+                None => return cancelled_batch(residence),
+            }
+        }
         let mut request = placement.attempt(home.as_ref(), fence.is_some(), residence);
         if let Some(by) = control.begin_attempt(&request.attempt_id) {
             // A cancel left to the previous attempt's publication still
@@ -10071,6 +10250,21 @@ async fn place_and_run_attempts(
         if let Some(cannot_hold) = detached_for_memory {
             request.pinned_executor_id = Some(cannot_hold.alternative_executor_id.clone());
         }
+        // A batch that left a home too old for it goes, by the same kind of
+        // pin, to the machine placement found can run it.
+        let detached_for_update = match &gap {
+            Some(UpdateGap::LeavesFor {
+                executor_id,
+                detail,
+            }) if detached_for_memory.is_none() => {
+                request.pinned_executor_id = Some(executor_id.clone());
+                Some((
+                    orch.fleet.executor_name_for_text(executor_id),
+                    detail.clone(),
+                ))
+            }
+            _ => None,
+        };
         let home_name = home
             .as_ref()
             .map(|home| orch.fleet.executor_name_for_text(&home.executor_id));
@@ -10131,9 +10325,19 @@ async fn place_and_run_attempts(
                     detached_from,
                     placement.node_default,
                 ),
-                ran_elsewhere: detached_for_memory.map(|cannot_hold| {
-                    cannot_hold.ran_elsewhere_note(home_name.as_deref().unwrap_or("its home"))
-                }),
+                ran_elsewhere: detached_for_memory
+                    .map(|cannot_hold| {
+                        cannot_hold.ran_elsewhere_note(home_name.as_deref().unwrap_or("its home"))
+                    })
+                    .or_else(|| {
+                        detached_for_update.as_ref().map(|(alternative, detail)| {
+                            outdated_home_note(
+                                home_name.as_deref().unwrap_or("its home"),
+                                alternative,
+                                detail,
+                            )
+                        })
+                    }),
                 above_ceiling: above_ceiling.map(|above| above.note()),
                 drained_home,
                 scratch: None,
@@ -10776,6 +10980,9 @@ impl BatchControl {
                     }
                 }
             }
+        }
+        if let Some((on, preparation)) = fleet.observed_preparation(&self.request_id) {
+            return BatchProgress::Preparing { on, preparation };
         }
         if let Some(executor_id) = fleet.claimed_executor_of(&self.request_id) {
             return BatchProgress::Placed {
@@ -14174,6 +14381,7 @@ mod tests {
             satisfies_selector: Some(false),
             resident_processes: resident_processes.iter().map(|p| p.to_string()).collect(),
             cannot_hold: None,
+            outdated_protocol: None,
         }
     }
 
@@ -14242,7 +14450,90 @@ mod tests {
                 alternative_executor_id: "exec-bglab-mac".into(),
                 alternative_executor_name: "bglab-mac".into(),
             }),
+            outdated_protocol: None,
         }
+    }
+
+    /// fedora holds the environment and speaks the protocol just below what
+    /// agent batches rely on; nothing about the batch's selector is involved.
+    fn home_updating(resident_processes: &[&str]) -> HomeFacts {
+        HomeFacts {
+            executor_name: "fedora".into(),
+            satisfies_selector: Some(true),
+            resident_processes: resident_processes.iter().map(|p| p.to_string()).collect(),
+            cannot_hold: None,
+            outdated_protocol: Some(OutdatedHome {
+                detail: "speaks v186; this needs v187 for bounded preparation".into(),
+                alternative_executor_id: Some("bbs".into()),
+            }),
+        }
+    }
+
+    /// An executor update keeps the home and moves the batch: it leaves for
+    /// the machine that can run it, pinned there, unless it would strand a live
+    /// process, its selector names the machine, or no machine can; then it
+    /// waits for the update saying what binds it, never refused.
+    #[test]
+    fn a_batch_leaves_a_home_too_old_for_it_unless_bound_and_then_waits_saying_why() {
+        for (commit, live) in [(false, &["terminal `dev`"][..]), (true, &[][..])] {
+            let home = home_updating(live);
+            assert_eq!(
+                BatchResidence::decide(None, Some(&home), commit),
+                Ok(BatchResidence::Detached)
+            );
+            assert_eq!(
+                update_gap(None, &home, BatchResidence::Detached, commit),
+                Some(UpdateGap::LeavesFor {
+                    executor_id: "bbs".into(),
+                    detail: "speaks v186; this needs v187 for bounded preparation".into(),
+                })
+            );
+        }
+        // The colocated home of a single-machine setup: nowhere else to go,
+        // so the batch stays warm and waits instead of a cold cell beside it.
+        let mut alone = home_updating(&[]);
+        alone
+            .outdated_protocol
+            .as_mut()
+            .unwrap()
+            .alternative_executor_id = None;
+        assert_eq!(
+            BatchResidence::decide(None, Some(&alone), true),
+            Ok(BatchResidence::Home)
+        );
+        let Some(UpdateGap::Waits(wait)) = update_gap(None, &alone, BatchResidence::Home, true)
+        else {
+            panic!("the batch says what it waits for");
+        };
+        assert!(
+            wait.ends_with("because no other connected machine can run it now"),
+            "{wait}"
+        );
+        let bound = home_updating(&["terminal `dev`"]);
+        assert_eq!(
+            BatchResidence::decide(None, Some(&bound), true),
+            Ok(BatchResidence::Home)
+        );
+        let wait = outdated_home_wait(None, &bound, true).unwrap();
+        assert!(
+            wait.starts_with("fedora holds this job's execution environment and speaks v186")
+                && wait.ends_with("terminal `dev` is running in this job's working tree there"),
+            "{wait}"
+        );
+        let fedora = named("fedora");
+        let unbound = home_updating(&[]);
+        assert_eq!(
+            BatchResidence::decide(Some(&fedora), Some(&unbound), false),
+            Ok(BatchResidence::Home)
+        );
+        let wait = outdated_home_wait(Some(&fedora), &unbound, false).unwrap();
+        assert!(wait.ends_with("`executor` names that machine"), "{wait}");
+        let note = outdated_home_note("fedora", "bbs", "speaks v186; this needs v187");
+        assert!(
+            note.starts_with("It ran on **bbs** because fedora's executor speaks v186")
+                && note.contains("environment there is unchanged"),
+            "{note}"
+        );
     }
 
     /// A home that cannot hold the batch is a reason to leave exactly as a
@@ -14337,6 +14628,7 @@ mod tests {
             satisfies_selector: Some(false),
             resident_processes: live.iter().map(|p| p.to_string()).collect(),
             cannot_hold: None,
+            outdated_protocol: None,
         };
         let halo = HomeExecutor {
             executor_id: "bginf-halo".into(),

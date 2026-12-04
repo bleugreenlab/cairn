@@ -2710,6 +2710,14 @@ impl Fleet {
         }
     }
 
+    /// What every agent batch relies on of the executor that runs it, whatever
+    /// its items ask besides. The batch's request carries it from the start, so
+    /// the home acquired for the batch, and the check that a kept home can still
+    /// run it, hold that machine to what dispatch does.
+    pub(crate) const AGENT_BATCH_PEER_FEATURES:
+        &'static [cairn_common::executor_protocol::PeerFeature] =
+        &[cairn_common::executor_protocol::PeerFeature::BoundedBatchPreparation];
+
     pub(crate) async fn submit_run_batch(
         &self,
         orch: &Orchestrator,
@@ -2815,6 +2823,9 @@ impl Fleet {
         };
         batch.node_scratch = node_scratch;
         request.required_peer_features = batch.required_peer_features();
+        request
+            .required_peer_features
+            .extend_from_slice(Self::AGENT_BATCH_PEER_FEATURES);
         // An agent's batch is the one submission whose requester reads the
         // outcome as a statement about whether its commands ran, so it is the
         // one that keeps the account of a grant without a result.
@@ -4266,6 +4277,76 @@ impl Fleet {
         self.queue
             .claimed_binding_of(&(request_id.to_string(), attempt_id))
             .map(|(executor_id, _)| executor_id)
+    }
+
+    /// What the machine holding the request's current attempt last posted
+    /// about preparing it, with that machine's name: from the snapshot of the
+    /// link the claim was made on, and nothing once a command of the attempt
+    /// is executing or when the machine posts no preparation.
+    pub(crate) fn observed_preparation(
+        &self,
+        request_id: &str,
+    ) -> Option<(
+        String,
+        cairn_common::executor_protocol::PreparingCellRequest,
+    )> {
+        let (attempt_id, _, _) = self.queue.attempt_binding_of(request_id)?;
+        let (executor_id, generation) = self
+            .queue
+            .claimed_binding_of(&(request_id.to_string(), attempt_id.clone()))?;
+        let preparation = {
+            let connections = self.lock_connections();
+            let snapshot = &connections
+                .get(&executor_id)
+                .filter(|entry| entry.generation == generation)?
+                .snapshot;
+            let this_attempt = |id: &str, attempt: &str| id == request_id && attempt == attempt_id;
+            if snapshot
+                .executing_requests
+                .iter()
+                .any(|executing| this_attempt(&executing.request_id, &executing.attempt_id))
+            {
+                return None;
+            }
+            snapshot
+                .preparing_requests
+                .iter()
+                .find(|preparing| this_attempt(&preparing.request_id, &preparing.attempt_id))?
+                .clone()
+        };
+        Some((self.executor_name_for_text(&executor_id), preparation))
+    }
+
+    /// A stopped batch can answer before its shared home finishes moving.
+    /// Read the current links rather than the placement entry, which settlement
+    /// removes while that independently owned transaction still holds the home.
+    pub(crate) fn observed_home_checkout(
+        &self,
+        request_id: &str,
+    ) -> Option<(
+        String,
+        cairn_common::executor_protocol::FinishingCellRequest,
+    )> {
+        use cairn_common::executor_protocol::FinishingPhase;
+        let observations: Vec<_> = self
+            .lock_connections()
+            .iter()
+            .flat_map(|(executor_id, entry)| {
+                entry
+                    .snapshot
+                    .finishing_requests
+                    .iter()
+                    .filter(|finishing| {
+                        finishing.request_id == request_id
+                            && finishing.phase == FinishingPhase::JobEnvironmentCheckout
+                    })
+                    .map(|finishing| (executor_id.clone(), finishing.clone()))
+            })
+            .collect();
+        let (executor_id, finishing) = observations
+            .into_iter()
+            .find(|(_, finishing)| !self.replaced_attempt(request_id, &finishing.attempt_id))?;
+        Some((self.executor_name_for_text(&executor_id), finishing))
     }
 
     /// The generation of the link a machine is attached on now.

@@ -7501,6 +7501,7 @@ fn render_running_now_with_attribution(
         .collect();
     if occupancy.executing_requests.is_empty()
         && occupancy.finishing_requests.is_empty()
+        && occupancy.preparing_requests.is_empty()
         && residents.is_empty()
     {
         return String::new();
@@ -7609,6 +7610,19 @@ fn render_running_now_with_attribution(
             ));
             continue;
         }
+        // Its batch already answered, with no command run.
+        if finishing.phase
+            == cairn_common::executor_protocol::FinishingPhase::JobEnvironmentCheckout
+        {
+            out.push_str(&format!(
+                "- {}: `{command}`{attribution} (request {}): finishing: {} for {} (the batch answered without starting)\n",
+                finishing.cell_id,
+                finishing.request_id,
+                finishing.phase.describe(),
+                span(now.saturating_sub(finishing.phase_since_unix_ms)),
+            ));
+            continue;
+        }
         out.push_str(&format!(
             "- {}: `{command}`{attribution} (request {}): finishing: {} for {} (commands exited {})\n",
             finishing.cell_id,
@@ -7616,6 +7630,28 @@ fn render_running_now_with_attribution(
             finishing.phase.describe(),
             span(now.saturating_sub(finishing.phase_since_unix_ms)),
             age(now.saturating_sub(finishing.commands_exited_at_unix_ms)),
+        ));
+    }
+    // Admitted, no command spawned yet: the executor's own preparation,
+    // named so a long setup reads as setup rather than as a silent claim.
+    for preparing in &occupancy.preparing_requests {
+        let command: String = preparing.command.chars().take(80).collect();
+        let attribution = attributions
+            .get(&(preparing.request_id.clone(), preparing.attempt_id.clone()))
+            .map(attribution::RunningAttribution::render)
+            .unwrap_or_default();
+        let detail = preparing
+            .detail
+            .as_deref()
+            .map(|detail| format!(" ({})", detail.chars().take(200).collect::<String>()))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- {}: `{command}`{attribution} (request {}): preparing: {}{detail} for {} (admitted {})\n",
+            preparing.cell_id.as_deref().unwrap_or("no cell yet"),
+            preparing.request_id,
+            preparing.phase.describe(),
+            span(now.saturating_sub(preparing.phase_since_unix_ms)),
+            age(now.saturating_sub(preparing.preparing_since_unix_ms)),
         ));
     }
     for (cell, key, process) in residents {

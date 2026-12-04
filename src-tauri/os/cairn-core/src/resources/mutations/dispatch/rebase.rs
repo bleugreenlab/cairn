@@ -680,7 +680,15 @@ async fn cancel_holding(
         crate::mcp::handlers::run::cancel::CANCEL_SETTLE_WAIT,
     )
     .await;
-    Ok(format!("{}\n\n", report.sentence(&batch.request_id)))
+    let progress = crate::mcp::handlers::run::detached::live_progress(orch, &batch.request_id);
+    Ok(format!(
+        "{}\n\n",
+        report.sentence_with_progress(
+            &batch.request_id,
+            progress.as_ref(),
+            chrono::Utc::now().timestamp_millis(),
+        )
+    ))
 }
 
 /// The commit `revision` names, proven to lie in the branch base's history.
