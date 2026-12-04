@@ -6,7 +6,7 @@ use cairn_db::turso::params;
 use super::ProjectContext;
 use crate::issues::relations;
 use crate::labels::attach;
-use crate::mcp::text_replacement::TextReplacement;
+use crate::mcp::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{Issue, Label};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -582,30 +582,72 @@ impl IssueTextField {
     }
 }
 
-/// An owned [`TextReplacement`] aimed at one issue field, so it can travel
+/// An owned [`TextReplacement`] aimed at the issue's text, so it can travel
 /// into the update transaction.
 #[derive(Debug, Clone)]
 pub(crate) struct IssueTextEdit {
-    pub(crate) field: IssueTextField,
+    /// The field the caller named. `None` edits the description when it
+    /// contains old_string, and otherwise the one other field that does
+    /// ([`TextReplacement::apply_to_one_of`]).
+    pub(crate) field: Option<IssueTextField>,
     pub(crate) old: String,
     pub(crate) new: String,
     pub(crate) replace_all: bool,
 }
 
+/// An in-place edit applied to the issue's text as it stands.
+#[derive(Debug)]
+pub(crate) struct IssueTextEdited {
+    pub(crate) field: IssueTextField,
+    /// The edited field's whole new text.
+    pub(crate) text: String,
+    /// Present when the field was found by searching rather than named or
+    /// defaulted, so the reply can say where the edit went.
+    pub(crate) adjustment: Option<cairn_common::adjustment::Adjustment>,
+}
+
 impl IssueTextEdit {
-    /// The edited field's new text, given the issue's current title and
-    /// description.
-    pub(crate) fn apply_to(&self, title: &str, description: &str) -> Result<String, String> {
-        let current = match self.field {
-            IssueTextField::Title => title,
-            IssueTextField::Description => description,
-        };
-        TextReplacement {
+    /// Apply the edit to the issue's current title and description.
+    pub(crate) fn apply_to(
+        &self,
+        title: &str,
+        description: &str,
+    ) -> Result<IssueTextEdited, String> {
+        let replacement = TextReplacement {
             old: &self.old,
             new: &self.new,
             replace_all: self.replace_all,
+        };
+        if let Some(field) = self.field {
+            let current = match field {
+                IssueTextField::Title => title,
+                IssueTextField::Description => description,
+            };
+            return Ok(IssueTextEdited {
+                field,
+                text: replacement.apply(current)?,
+                adjustment: None,
+            });
         }
-        .apply(current)
+        let chosen = replacement.apply_to_one_of(&FieldSearch {
+            noun: FieldNoun::Field,
+            owner: "this issue",
+            default: Some(IssueTextField::Description.key()),
+            texts: &[
+                (IssueTextField::Description.key(), Some(description)),
+                (IssueTextField::Title.key(), Some(title)),
+            ],
+        })?;
+        let field = if chosen.name == IssueTextField::Title.key() {
+            IssueTextField::Title
+        } else {
+            IssueTextField::Description
+        };
+        Ok(IssueTextEdited {
+            field,
+            text: chosen.replaced,
+            adjustment: chosen.adjustment,
+        })
     }
 }
 
@@ -617,7 +659,7 @@ pub(crate) async fn check_issue_text_edit(
     project_key: &str,
     issue_num: i32,
     edit: &IssueTextEdit,
-) -> Result<(), String> {
+) -> Result<IssueTextEdited, String> {
     let db = orch.db.for_project(project_key).await;
     let issue_id = relations::issue_id_for_project_number(&db, project_key, issue_num)
         .await
@@ -627,11 +669,15 @@ pub(crate) async fn check_issue_text_edit(
         .await
         .map_err(|e| format!("Failed to load issue: {e}"))?
         .ok_or_else(|| format!("Issue {project_key}/{issue_num} not found"))?;
-    edit.apply_to(&issue.title, &issue.description).map(drop)
+    edit.apply_to(&issue.title, &issue.description)
 }
 
 enum IssueRowUpdate {
-    Updated(Box<Issue>, Vec<Label>),
+    Updated {
+        issue: Box<Issue>,
+        created_labels: Vec<Label>,
+        text_edited: Option<IssueTextEdited>,
+    },
     NotFound,
     /// The in-place text edit did not apply; nothing was written.
     Refused(String),
@@ -662,16 +708,21 @@ async fn update_issue_row(
                 return Ok(IssueRowUpdate::NotFound);
             };
             let issue_id = row.text(0)?;
-            if let Some(edit) = &text_edit {
-                let edited = match edit.apply_to(&row.text(1)?, &row.text(2)?) {
-                    Ok(edited) => edited,
+            let text_edited = match &text_edit {
+                Some(edit) => match edit.apply_to(&row.text(1)?, &row.text(2)?) {
+                    Ok(edited) => {
+                        match edited.field {
+                            IssueTextField::Title => title = Some(edited.text.clone()),
+                            IssueTextField::Description => {
+                                description = Some(edited.text.clone())
+                            }
+                        }
+                        Some(edited)
+                    }
                     Err(refusal) => return Ok(IssueRowUpdate::Refused(refusal)),
-                };
-                match edit.field {
-                    IssueTextField::Title => title = Some(edited),
-                    IssueTextField::Description => description = Some(edited),
-                }
-            }
+                },
+                None => None,
+            };
             let now = chrono::Utc::now().timestamp() as i32;
 
             conn.execute(
@@ -763,7 +814,11 @@ async fn update_issue_row(
 
             crate::issues::crud::load_conn(conn, &issue_id)
                 .await
-                .map(|issue| IssueRowUpdate::Updated(Box::new(issue), created_labels))
+                .map(|issue| IssueRowUpdate::Updated {
+                    issue: Box::new(issue),
+                    created_labels,
+                    text_edited,
+                })
         })
     })
     .await
@@ -809,11 +864,7 @@ pub(crate) async fn update_issue_by_project_number(
         (db, ctx)
     };
 
-    let description_changed = patch.description.is_some()
-        || patch
-            .text_edit
-            .as_ref()
-            .is_some_and(|edit| edit.field == IssueTextField::Description);
+    let description_set = patch.description.is_some();
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
 
@@ -840,12 +891,16 @@ pub(crate) async fn update_issue_by_project_number(
         .await
         .map_err(|refusal| refusal.to_string())?;
     }
-    let (issue, created_labels) =
+    let (issue, created_labels, text_edited) =
         match update_issue_row(&owning_db, &ctx.project_id, issue_num, patch)
             .await
             .map_err(|e| format!("Failed to update issue: {e}"))?
         {
-            IssueRowUpdate::Updated(issue, created_labels) => (*issue, created_labels),
+            IssueRowUpdate::Updated {
+                issue,
+                created_labels,
+                text_edited,
+            } => (*issue, created_labels, text_edited),
             IssueRowUpdate::NotFound => {
                 return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
             }
@@ -855,6 +910,10 @@ pub(crate) async fn update_issue_by_project_number(
     // Re-embed only when the description was part of this update; a title-only
     // or dependency-only patch leaves the stored description untouched.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
+    let description_changed = description_set
+        || text_edited
+            .as_ref()
+            .is_some_and(|edited| edited.field == IssueTextField::Description);
     if description_changed {
         orch.enqueue_resource_embed(
             &issue_uri,
@@ -900,6 +959,10 @@ pub(crate) async fn update_issue_by_project_number(
         issue.number,
         status.map(|s| format!(" (status={s})")).unwrap_or_default()
     );
+    if let Some(adjustment) = text_edited.and_then(|edited| edited.adjustment) {
+        reply.push('\n');
+        reply.push_str(&adjustment.to_string());
+    }
     for line in update.report_lines() {
         reply.push('\n');
         reply.push_str(&line);

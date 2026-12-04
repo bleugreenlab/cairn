@@ -30,7 +30,7 @@ use super::read::{
     DB_SQL_MAX_LIMIT,
 };
 use super::sql_schema::quote_identifier;
-use crate::mcp::text_replacement::TextReplacement;
+use crate::mcp::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 use crate::storage::{DbResult, LocalDb};
 
 /// Markdown cells longer than this are cut on a model's read; `format=json`
@@ -1138,7 +1138,8 @@ pub(crate) fn is_text_edit(
 /// A row patch's in-place text edit, `{old_string, new_string, field?,
 /// replace_all?}`, on one column, beside any whole column values the payload
 /// also carries. `column` is `None` when no `field` was named and the table
-/// has several text columns: the row's text decides it ([`search_text_columns`]).
+/// has several text columns: the row's text decides it
+/// ([`TextReplacement::apply_to_one_of`]).
 struct RowTextEdit {
     column: Option<String>,
     old: String,
@@ -1233,48 +1234,6 @@ fn refuse_whole_value_beside_edit(
     }
 }
 
-/// Choose the column an edit with no `field` was aimed at, among a row's text
-/// columns (`None` for a null or non-text value), and apply the edit there.
-/// The request has one meaning only when old_string occurs in exactly one
-/// column; otherwise the refusal names where it matched, or every column
-/// searched when it matched nowhere.
-fn search_text_columns(
-    table: &str,
-    edit: TextReplacement<'_>,
-    texts: &[(String, Option<String>)],
-) -> Result<(String, String), String> {
-    let found: Vec<(&str, &str)> = texts
-        .iter()
-        .filter_map(|(column, text)| Some((column.as_str(), text.as_deref()?)))
-        .filter(|(_, text)| edit.occurs_in(text))
-        .collect();
-    match found.as_slice() {
-        [(column, text)] => Ok((column.to_string(), edit.apply(text)?)),
-        [] => {
-            let sample = texts
-                .iter()
-                .find_map(|(_, text)| text.as_deref())
-                .unwrap_or_default();
-            let miss = edit
-                .apply(sample)
-                .err()
-                .unwrap_or_else(|| "old_string not found".to_string());
-            let searched: Vec<&str> = texts.iter().map(|(column, _)| column.as_str()).collect();
-            Err(format!(
-                "{miss}\nSearched every text column of `{table}`: {}",
-                searched.join(", ")
-            ))
-        }
-        [(first, _), ..] => {
-            let matched: Vec<&str> = found.iter().map(|(column, _)| *column).collect();
-            Err(format!(
-                "old_string occurs in more than one column of `{table}`: {}. Name the one to edit with payload.field, e.g. field:\"{first}\"",
-                matched.join(", ")
-            ))
-        }
-    }
-}
-
 /// Resolve a row patch into the column map it amounts to. A column map is
 /// returned as given. An in-place text edit reads the row's current text,
 /// applies the edit through [`TextReplacement`] (the one replacement issues
@@ -1347,24 +1306,26 @@ pub(crate) async fn resolve_row_patch(
             let replaced = replacement.apply(current)?;
             (column, replaced)
         }
+        // No table-wide default: the row's text decides which column is meant.
         None => {
-            let texts: Vec<(String, Option<String>)> = searched
-                .into_iter()
+            let texts: Vec<(&str, Option<&str>)> = searched
+                .iter()
                 .zip(row)
                 .map(|(column, value)| match value {
-                    Value::Text(text) => (column, Some(text.clone())),
-                    _ => (column, None),
+                    Value::Text(text) => (column.as_str(), Some(text.as_str())),
+                    _ => (column.as_str(), None),
                 })
                 .collect();
-            let (column, replaced) = search_text_columns(&shape.table, replacement, &texts)?;
-            refuse_whole_value_beside_edit(shape, &edit.rest, &column)?;
-            adjustments.push(Adjustment::new(
-                "payload.field",
-                "absent",
-                format!("`{column}`"),
-                "the only column containing old_string",
-            ));
-            (column, replaced)
+            let owner = format!("`{}`", shape.table);
+            let chosen = replacement.apply_to_one_of(&FieldSearch {
+                noun: FieldNoun::Column,
+                owner: &owner,
+                default: None,
+                texts: &texts,
+            })?;
+            refuse_whole_value_beside_edit(shape, &edit.rest, &chosen.name)?;
+            adjustments.extend(chosen.adjustment);
+            (chosen.name, chosen.replaced)
         }
     };
     let mut columns = edit.rest;

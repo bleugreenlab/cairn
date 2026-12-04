@@ -3,11 +3,12 @@
 //! Handles: add_comment, and artifact writes/patches submitted through the
 //! `write` verb (the replacement for the deleted dynamic `return` tool).
 
-use crate::mcp::text_replacement::TextReplacement;
+use crate::mcp::text_replacement::{ChosenField, FieldNoun, FieldSearch, TextReplacement};
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, DbResult, RowExt};
+use cairn_common::adjustment::Adjustment;
 use cairn_common::ids;
 use cairn_db::turso::params;
 
@@ -383,9 +384,10 @@ fn compose_artifact_payload(
     latest: Option<&serde_json::Value>,
     payload: &serde_json::Value,
     is_patch: bool,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<serde_json::Value, String> {
     match (is_patch, latest) {
-        (true, Some(base)) => apply_artifact_patch(base.clone(), payload),
+        (true, Some(base)) => apply_artifact_patch(base.clone(), payload, adjustments),
         (true, None) if TextReplacement::requested(payload) => {
             Err("Artifact text replacement patch requires an existing artifact to edit".to_string())
         }
@@ -509,8 +511,12 @@ pub(crate) async fn preview_artifact_change(
         .await?;
     }
     let latest = load_latest_artifact(orch, &job_id, &output_name).await;
-    let mut effective_payload =
-        compose_artifact_payload(latest.as_ref().map(|(base, _)| base), payload, is_patch)?;
+    let mut effective_payload = compose_artifact_payload(
+        latest.as_ref().map(|(base, _)| base),
+        payload,
+        is_patch,
+        &mut Vec::new(),
+    )?;
     enforce_artifact_schema(
         orch,
         contract.validation_schema.as_ref(),
@@ -615,8 +621,13 @@ pub(crate) async fn write_artifact_change(
     let latest = load_latest_artifact(orch, &job_id, &output_name).await;
     let prior_confirmed = latest.as_ref().map(|(_, confirmed)| *confirmed);
 
-    let mut effective_payload =
-        compose_artifact_payload(latest.as_ref().map(|(base, _)| base), payload, is_patch)?;
+    let mut adjustments = Vec::new();
+    let mut effective_payload = compose_artifact_payload(
+        latest.as_ref().map(|(base, _)| base),
+        payload,
+        is_patch,
+        &mut adjustments,
+    )?;
     crate::durable_content::normalize_json(orch, request, project_key, &mut effective_payload)
         .await?;
     enforce_artifact_schema(
@@ -923,7 +934,10 @@ pub(crate) async fn write_artifact_change(
         },
         terminal_handoff_suffix(should_arm_terminal_interrupt)
     );
-    Ok((summary, deferred_pr_sync))
+    Ok((
+        cairn_common::adjustment::with_summary(summary, &adjustments),
+        deferred_pr_sync,
+    ))
 }
 
 /// Server-side capture of a schema-constrained ephemeral call's NATIVE
@@ -1249,13 +1263,16 @@ fn arm_terminal_interrupt_for_job(orch: &Orchestrator, job_id: &str) {
 /// Supported patch forms:
 /// - field merge patch: shallow merge artifact fields over the prior object;
 /// - text replacement patch: `{old_string,new_string,replace_all?,field?}` edits
-///   an existing top-level string field (`field`, else `content`, else `body`).
+///   an existing top-level string field: `field`, else `content` or `body`
+///   when it contains old_string, else the one other string field that does
+///   (reported in `adjustments`).
 fn apply_artifact_patch(
     base: serde_json::Value,
     patch: &serde_json::Value,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<serde_json::Value, String> {
     if let Some(edit) = TextReplacement::from_payload(patch)? {
-        apply_artifact_text_replacement(base, patch, edit)
+        apply_artifact_text_replacement(base, patch, edit, adjustments)
     } else {
         Ok(merge_artifact_payload(base, patch))
     }
@@ -1316,6 +1333,7 @@ fn apply_artifact_text_replacement(
     base: serde_json::Value,
     patch: &serde_json::Value,
     edit: TextReplacement<'_>,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<serde_json::Value, String> {
     let mut base_obj = base.as_object().cloned().ok_or_else(|| {
         "Artifact text replacement patch requires an existing object artifact".to_string()
@@ -1326,16 +1344,25 @@ fn apply_artifact_text_replacement(
 
     reject_mixed_artifact_text_patch_keys(patch_obj)?;
 
-    let field = resolve_artifact_text_field(&base_obj, patch_obj)?;
-
-    let current = base_obj
-        .get(&field)
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| {
-            format!("Artifact text replacement field `{field}` is missing or not a string")
-        })?;
-
-    let updated = edit.apply(current)?;
+    let (field, updated) = match patch_obj.get("field") {
+        Some(field) => {
+            let field = field.as_str().ok_or_else(|| {
+                "Artifact text replacement field selector must be a string".to_string()
+            })?;
+            let current = base_obj
+                .get(field)
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| {
+                    format!("Artifact text replacement field `{field}` is missing or not a string")
+                })?;
+            (field.to_string(), edit.apply(current)?)
+        }
+        None => {
+            let chosen = choose_artifact_text_field(&base_obj, edit)?;
+            adjustments.extend(chosen.adjustment);
+            (chosen.name, chosen.replaced)
+        }
+    };
     base_obj.insert(field, serde_json::Value::String(updated));
     Ok(serde_json::Value::Object(base_obj))
 }
@@ -1359,37 +1386,41 @@ fn reject_mixed_artifact_text_patch_keys(
     }
 }
 
-fn resolve_artifact_text_field(
+/// Apply a text replacement that names no `field` to the artifact's one field
+/// it can mean, among its top-level string fields. The prose field (`content`,
+/// else `body`) is the default and takes the edit whenever it contains
+/// old_string; otherwise the one other string field that does.
+fn choose_artifact_text_field(
     base_obj: &serde_json::Map<String, serde_json::Value>,
-    patch_obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<String, String> {
-    if let Some(field) = patch_obj.get("field") {
-        let field = field.as_str().ok_or_else(|| {
-            "Artifact text replacement field selector must be a string".to_string()
-        })?;
-        if base_obj
-            .get(field)
-            .and_then(|value| value.as_str())
-            .is_none()
-        {
-            return Err(format!(
-                "Artifact text replacement field `{field}` is missing or not a string"
-            ));
-        }
-        return Ok(field.to_string());
+    edit: TextReplacement<'_>,
+) -> Result<ChosenField, String> {
+    let text = |name: &str| base_obj.get(name).and_then(|value| value.as_str());
+    let default = ["content", "body"]
+        .into_iter()
+        .find(|candidate| text(candidate).is_some());
+    // The default leads, so a refusal names the fields in the order they were tried.
+    let texts: Vec<(&str, Option<&str>)> = default
+        .into_iter()
+        .chain(
+            base_obj
+                .keys()
+                .map(String::as_str)
+                .filter(|name| Some(*name) != default),
+        )
+        .filter_map(|name| Some((name, Some(text(name)?))))
+        .collect();
+    if texts.is_empty() {
+        return Err(
+            "Artifact text replacement needs a string field to edit; this artifact has none"
+                .to_string(),
+        );
     }
-
-    for candidate in ["content", "body"] {
-        if base_obj
-            .get(candidate)
-            .and_then(|value| value.as_str())
-            .is_some()
-        {
-            return Ok(candidate.to_string());
-        }
-    }
-
-    Err("Artifact text replacement requires `field` or a string `content`/`body` field".to_string())
+    edit.apply_to_one_of(&FieldSearch {
+        noun: FieldNoun::Field,
+        owner: "this artifact",
+        default,
+        texts: &texts,
+    })
 }
 
 /// Merge a `patch` payload's keys over the existing artifact object (shallow,
@@ -1910,10 +1941,21 @@ mod tests {
         ));
     }
 
+    /// [`apply_artifact_patch`] with the adjustments it reports rendered as
+    /// the reply lines they become.
+    fn patch_artifact(
+        base: serde_json::Value,
+        patch: &serde_json::Value,
+    ) -> Result<(serde_json::Value, String), String> {
+        let mut adjustments = Vec::new();
+        let patched = apply_artifact_patch(base, patch, &mut adjustments)?;
+        Ok((patched, cairn_common::adjustment::render(&adjustments)))
+    }
+
     #[test]
     fn patch_merges_over_base_keeping_unedited_fields() {
         let base = json!({"title": "Original", "content": "old", "summary": "s"});
-        let merged = apply_artifact_patch(base, &json!({"content": "new"})).unwrap();
+        let (merged, _) = patch_artifact(base, &json!({"content": "new"})).unwrap();
         // Edited field updated; required + untouched fields preserved.
         assert_eq!(merged["title"], "Original");
         assert_eq!(merged["content"], "new");
@@ -1923,7 +1965,7 @@ mod tests {
     #[test]
     fn text_patch_updates_content_and_discards_helper_keys() {
         let base = json!({"title": "Original", "content": "old text", "summary": "s"});
-        let patched = apply_artifact_patch(
+        let (patched, _) = patch_artifact(
             base,
             &json!({"old_string": "old", "new_string": "new", "replace_all": true}),
         )
@@ -1939,7 +1981,7 @@ mod tests {
     #[test]
     fn text_patch_can_target_explicit_summary_field() {
         let base = json!({"title": "Original", "content": "unchanged", "summary": "stale summary"});
-        let patched = apply_artifact_patch(
+        let (patched, _) = patch_artifact(
             base,
             &json!({"old_string": "stale", "new_string": "fresh", "field": "summary"}),
         )
@@ -1949,37 +1991,71 @@ mod tests {
         assert_eq!(patched["summary"], "fresh summary");
     }
 
+    /// The default field keeps an edit it contains even when another field
+    /// contains old_string too, and says nothing about where it went.
     #[test]
     fn text_patch_defaults_to_content_before_body() {
         let base = json!({"title": "Original", "content": "stale content", "body": "stale body"});
-        let patched =
-            apply_artifact_patch(base, &json!({"old_string": "stale", "new_string": "fresh"}))
-                .unwrap();
+        let (patched, adjusted) =
+            patch_artifact(base, &json!({"old_string": "stale", "new_string": "fresh"})).unwrap();
 
         assert_eq!(patched["content"], "fresh content");
         assert_eq!(patched["body"], "stale body");
+        assert_eq!(adjusted, "");
+    }
+
+    #[test]
+    fn text_patch_falls_back_to_the_one_other_field_containing_old_string() {
+        let base = json!({"title": "Stale title", "body": "PR body"});
+        let (patched, adjusted) =
+            patch_artifact(base, &json!({"old_string": "Stale", "new_string": "Fresh"})).unwrap();
+
+        assert_eq!(patched["title"], "Fresh title");
+        assert_eq!(patched["body"], "PR body");
+        assert_eq!(
+            adjusted,
+            "Adjusted: `payload.field` absent (`body` by default) \u{2192} `title` (the only field containing old_string)."
+        );
+    }
+
+    #[test]
+    fn text_patch_refuses_old_string_in_several_non_default_fields() {
+        let base = json!({"content": "x", "summary": "stale", "title": "stale"});
+        let refusal =
+            patch_artifact(base, &json!({"old_string": "stale", "new_string": "y"})).unwrap_err();
+        assert!(
+            refusal.contains(
+                "old_string occurs in more than one field of this artifact: summary, title."
+            ),
+            "{refusal}"
+        );
     }
 
     #[test]
     fn text_patch_rejects_missing_old_string() {
         let base = json!({"title": "Original", "content": "current text"});
-        apply_artifact_patch(
+        let refusal = patch_artifact(
             base,
             &json!({"old_string": "missing", "new_string": "fresh"}),
         )
         .unwrap_err();
+        assert!(refusal.starts_with("old_string not found"), "{refusal}");
+        assert!(
+            refusal.contains("Searched every text field of this artifact: content, title; old_string matched in none of them."),
+            "{refusal}"
+        );
     }
 
     #[test]
     fn text_patch_rejects_duplicate_match_without_replace_all() {
         let base = json!({"title": "Original", "content": "dup dup"});
-        apply_artifact_patch(base, &json!({"old_string": "dup", "new_string": "new"})).unwrap_err();
+        patch_artifact(base, &json!({"old_string": "dup", "new_string": "new"})).unwrap_err();
     }
 
     #[test]
     fn text_patch_replace_all_updates_every_match() {
         let base = json!({"title": "Original", "content": "dup dup"});
-        let patched = apply_artifact_patch(
+        let (patched, _) = patch_artifact(
             base,
             &json!({"old_string": "dup", "new_string": "new", "replace_all": true}),
         )
@@ -1992,7 +2068,7 @@ mod tests {
     fn text_patch_rejects_mixed_field_updates() {
         let base =
             json!({"title": "Original", "content": "stale content", "summary": "old summary"});
-        apply_artifact_patch(
+        patch_artifact(
             base,
             &json!({"old_string": "stale", "new_string": "fresh", "summary": "new summary"}),
         )

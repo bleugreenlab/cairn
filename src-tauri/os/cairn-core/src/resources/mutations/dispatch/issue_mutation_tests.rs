@@ -1501,6 +1501,81 @@ async fn patch_title_and_in_place_edits_leave_status_untouched() {
     assert_eq!(issue.status, IssueStatus::Backlog);
 }
 
+/// An in-place edit naming no field edits the description whenever it
+/// contains old_string, and otherwise the title when only it does, saying so.
+#[tokio::test]
+async fn patch_in_place_edit_without_field_falls_back_to_the_title() {
+    let orch = seeded_orch().await;
+    let (issue_id, number) = seed_issue(&orch).await;
+    let uri = format!("cairn://p/cairn/{number}");
+    let patch = |payload: serde_json::Value| change_item(&uri, ChangeMode::Patch, Some(payload));
+    let stored = || async {
+        issue_crud::get(&orch.db.local, &issue_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    apply(
+        &orch,
+        &patch(serde_json::json!({"title": "Shared title", "description": "Shared body"})),
+    )
+    .await
+    .unwrap();
+
+    // In both fields: the description, as before, with no adjustment.
+    let reply = apply(
+        &orch,
+        &patch(serde_json::json!({"old_string": "Shared", "new_string": "Own"})),
+    )
+    .await
+    .unwrap();
+    assert!(!reply.contains("Adjusted:"), "{reply}");
+    let issue = stored().await;
+    assert_eq!(issue.title, "Shared title");
+    assert_eq!(issue.description, "Own body");
+
+    // Only in the title: preview and apply both name it.
+    let item = patch(serde_json::json!({"old_string": "Shared", "new_string": "Renamed"}));
+    let adjusted = "Adjusted: `payload.field` absent (`description` by default) \u{2192} `title` (the only field containing old_string).";
+    let previewed = preview(&orch, &item).await.unwrap();
+    assert!(previewed.contains("title edited in place"), "{previewed}");
+    assert!(previewed.contains(adjusted), "{previewed}");
+    let reply = apply(&orch, &item).await.unwrap();
+    assert!(reply.contains(adjusted), "{reply}");
+    let issue = stored().await;
+    assert_eq!(issue.title, "Renamed title");
+    assert_eq!(issue.description, "Own body");
+
+    // Nowhere: refused naming both fields searched, and nothing written.
+    let refusal = apply(
+        &orch,
+        &patch(serde_json::json!({"old_string": "absent", "new_string": "x"})),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(
+        refusal.contains(
+            "Searched every text field of this issue: description, title; old_string matched in none of them."
+        ),
+        "{refusal}"
+    );
+
+    // A whole title in the same item leaves the description as the only field
+    // the edit can mean, so a title-only match is a miss rather than a fallback.
+    let refusal = apply(
+        &orch,
+        &patch(serde_json::json!({"title": "T", "old_string": "Renamed", "new_string": "x"})),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(refusal.contains("old_string not found"), "{refusal}");
+    let issue = stored().await;
+    assert_eq!(issue.title, "Renamed title");
+    assert_eq!(issue.description, "Own body");
+}
+
 #[tokio::test]
 async fn patch_parent_hands_child_attention_to_the_parents_coordinator() {
     let orch = seeded_orch().await;

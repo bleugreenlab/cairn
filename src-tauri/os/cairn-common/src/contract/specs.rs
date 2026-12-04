@@ -129,7 +129,7 @@ pub(crate) const SUBMIT: KeySpec = KeySpec::new(
 pub(crate) const FIELD: KeySpec = KeySpec::new(
     "field",
     KeyType::Str,
-    "top-level string artifact field to edit; defaults to content then body",
+    "top-level string artifact field to edit; defaults to content then body, or, when that lacks old_string, the one other string field containing it (the reply says so)",
 );
 pub(crate) const COMMAND: KeySpec = KeySpec::new("command", KeyType::Str, "");
 pub(crate) const REPL_INTERPRETER: KeySpec = KeySpec::new(

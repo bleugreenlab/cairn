@@ -255,11 +255,13 @@ pub(super) async fn dispatch(
             };
             if dry_run {
                 let mut details = Vec::new();
+                let mut adjustments = Vec::new();
                 if let Some(edit) = &text_edit {
-                    issues::check_issue_text_edit(orch, project, *number, edit)
+                    let edited = issues::check_issue_text_edit(orch, project, *number, edit)
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                    details.push(format!("{} edited in place", edit.field.key()));
+                    details.push(format!("{} edited in place", edited.field.key()));
+                    adjustments.extend(edited.adjustment);
                 }
                 if let Some(status) = status.as_deref() {
                     details.push(format!("status={status}"));
@@ -269,14 +271,15 @@ pub(super) async fn dispatch(
                     Some(None) => details.push("parent=cleared".to_string()),
                     Some(Some(uri)) => details.push(format!("parent={uri}")),
                 }
-                if details.is_empty() {
+                let summary = if details.is_empty() {
                     format!("Would patch issue {project}/{number}")
                 } else {
                     format!(
                         "Would patch issue {project}/{number} ({})",
                         details.join(", ")
                     )
-                }
+                };
+                cairn_common::adjustment::with_summary(summary, &adjustments)
             } else {
                 let title = payload_str(payload, "title", &[]).map(ToOwned::to_owned);
                 let description = match payload_str(payload, "description", &[]) {
@@ -289,9 +292,11 @@ pub(super) async fn dispatch(
                 };
                 // Inserted description text is normalized as a whole description
                 // is, so the stored result matches what a full resend would store.
+                // An edit naming no field is normalized too: it lands in the
+                // description unless only the title contains old_string.
                 if let Some(edit) = text_edit
                     .as_mut()
-                    .filter(|edit| edit.field == issues::IssueTextField::Description)
+                    .filter(|edit| edit.field != Some(issues::IssueTextField::Title))
                 {
                     edit.new =
                         crate::durable_content::normalize_text(orch, request, project, &edit.new)
@@ -402,10 +407,13 @@ fn parse_string_array_field(
 }
 
 /// Parse an issue patch's in-place text edit: `{old_string, new_string,
-/// replace_all?, field?}`, where `field` is `description` (the default) or
-/// `title`. It cannot share an item with a whole value for the field it edits,
-/// since the two would disagree about what that field ends up holding; other
-/// keys (`labels`, `status`, the other field) combine freely.
+/// replace_all?, field?}`, where `field` is `description` or `title`. With no
+/// `field`, the description takes the edit when it contains old_string, and
+/// otherwise the title when only it does. It cannot share an item with a whole
+/// value for the field it edits, since the two would disagree about what that
+/// field ends up holding; other keys (`labels`, `status`, the other field)
+/// combine freely, and a whole title leaves the description as the only field
+/// a field-less edit can mean.
 fn parse_issue_text_edit(
     index: usize,
     item: &ChangeItem,
@@ -428,11 +436,11 @@ fn parse_issue_text_edit(
         }
         return Ok(None);
     };
-    let field = match payload.get("field") {
-        None | Some(serde_json::Value::Null) => issues::IssueTextField::Description,
+    let named = match payload.get("field") {
+        None | Some(serde_json::Value::Null) => None,
         Some(value) => match value.as_str() {
-            Some("description") => issues::IssueTextField::Description,
-            Some("title") => issues::IssueTextField::Title,
+            Some("description") => Some(issues::IssueTextField::Description),
+            Some("title") => Some(issues::IssueTextField::Title),
             _ => {
                 return Err(build_failure(
                     index,
@@ -442,7 +450,7 @@ fn parse_issue_text_edit(
             }
         },
     };
-    let key = field.key();
+    let key = named.unwrap_or(issues::IssueTextField::Description).key();
     if payload.get(key).is_some() {
         return Err(build_failure(
             index,
@@ -453,6 +461,11 @@ fn parse_issue_text_edit(
             ),
         ));
     }
+    let field = named.or_else(|| {
+        payload
+            .get(issues::IssueTextField::Title.key())
+            .map(|_| issues::IssueTextField::Description)
+    });
     Ok(Some(issues::IssueTextEdit {
         field,
         old: edit.old.to_string(),

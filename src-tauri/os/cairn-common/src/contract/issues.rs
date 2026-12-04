@@ -44,7 +44,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                     KeySpec::new(
                         "field",
                         KeyType::Str,
-                        "in-place edit target: description (default) | title",
+                        "in-place edit target: description | title. Without it, the description when it contains old_string, else the title when only it does (the reply says so)",
                     ),
                 ],
                 label: "patch issue",
