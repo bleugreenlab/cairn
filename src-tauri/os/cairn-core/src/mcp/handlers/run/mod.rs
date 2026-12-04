@@ -14440,10 +14440,25 @@ mod tests {
         });
         let expected = batch_identity(&re_serialized).expect("the callback payload is a batch");
         for name in ["run", "mcp__cairn__run"] {
-            assert!(
-                is_this_batchs_call(name, &model_emitted, &expected),
-                "{name} carrying this batch must correlate whatever the encoding"
-            );
+            for summary in [None, Some("Run the suite")] {
+                let mut input = model_emitted.clone();
+                if let Some(summary) = summary {
+                    input["toolSummary"] = serde_json::json!(summary);
+                }
+                let event = serde_json::json!({"toolUses":[{
+                    "id":"provider-run-id", "name":name, "input":input
+                }]})
+                .to_string();
+                assert_eq!(
+                    super::super::tool_use_correlation::claim_from_events(
+                        &[event],
+                        &std::collections::HashSet::new(),
+                        |name, input| is_this_batchs_call(name, input, &expected),
+                    ),
+                    Claim::One("provider-run-id".into()),
+                    "{name} carrying this batch must correlate whatever the encoding"
+                );
+            }
         }
     }
 

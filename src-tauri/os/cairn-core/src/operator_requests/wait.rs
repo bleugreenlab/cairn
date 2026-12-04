@@ -706,6 +706,20 @@ mod tests {
             "mcp__cairn__write",
             &call(json!({"kind":"fenced_command"}))
         ));
+        let mut agy_input = call(json!({"kind":"fenced_command"}));
+        agy_input["toolSummary"] = json!("File the request and wait");
+        let event = json!({"toolUses":[{
+            "id":"agy-request", "name":"mcp__cairn__write", "input":agy_input
+        }]})
+        .to_string();
+        assert_eq!(
+            crate::mcp::handlers::tool_use_correlation::claim_from_events(
+                &[event],
+                &std::collections::HashSet::new(),
+                files_a_request,
+            ),
+            Claim::One("agy-request".into())
+        );
         assert!(!files_a_request(
             "mcp__cairn__write",
             &call(json!({"kind":"fenced_command","wait":false}))

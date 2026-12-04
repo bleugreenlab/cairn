@@ -45,6 +45,7 @@ const RETIRED_PLACEMENT_KEY: &str = "constraints";
 /// All findings are returned together; no partially normalized call may execute.
 pub fn normalize_run_input(raw: &Value) -> Result<(Value, Vec<Adjustment>), String> {
     let mut normalized = raw.clone();
+    crate::protocol::strip_client_injected_arguments(&mut normalized);
     let Value::Object(call) = &mut normalized else {
         return Ok((normalized, Vec::new()));
     };
@@ -366,6 +367,24 @@ mod tests {
         assert_eq!(normalize_run_input(&call).unwrap(), (call.clone(), vec![]));
         let wait = json!({"commands": [{"waitFor": {"duration": "3m"}}]});
         assert_eq!(normalize_run_input(&wait).unwrap(), (wait.clone(), vec![]));
+        for expected in [call, wait] {
+            let mut agy = expected.clone();
+            agy["toolSummary"] = json!("Describe the call");
+            assert_eq!(normalize_run_input(&agy).unwrap(), (expected, vec![]));
+        }
+        let nested = json!({"commands":[{
+            "target":"cairn://mcp/example/tool",
+            "payload":{"args_json":{"toolSummary":"an actual tool argument"}}
+        }]});
+        assert_eq!(normalize_run_input(&nested).unwrap().0, nested);
+        assert!(normalize_run_input(&json!({
+            "commands":[{"command":"true","toolSummary":"not client metadata here"}]
+        }))
+        .is_err());
+        assert!(normalize_run_input(&json!({
+            "commands":[{"command":"true"}], "unrecognizedMetadata":"still invalid"
+        }))
+        .is_err());
     }
 
     #[test]

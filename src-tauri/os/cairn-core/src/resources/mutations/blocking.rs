@@ -2413,7 +2413,7 @@ mod blocking_group_tests {
                 "name": "change",
                 "input": { "changes": [
                     { "target": "cairn:~/questions", "mode": "append", "payload": { "questions": [] } }
-                ] }
+                ], "toolSummary": "Ask the operator" }
             }]
         })
         .to_string();
@@ -2452,7 +2452,7 @@ mod blocking_group_tests {
                 "name": "write",
                 "input": { "changes": [
                     { "target": "cairn:~/tasks", "mode": "append", "payload": {} }
-                ] }
+                ], "toolSummary": "Delegate the task" }
             }]
         })
         .to_string();

@@ -1129,7 +1129,7 @@ mod tests {
                 }),
             ),
             (
-                "duration wait",
+                "agy duration wait",
                 serde_json::json!({"waitFor":{"duration":"3m"}}),
             ),
             (
@@ -1150,6 +1150,10 @@ mod tests {
             let orch = test_orchestrator().await;
             // What the handler itself holds: the wait parsed out of that input.
             let wait: WaitFor = serde_json::from_value(item["waitFor"].clone()).unwrap();
+            let mut input = serde_json::json!({"commands":[item]});
+            if label == "agy duration wait" {
+                input["toolSummary"] = serde_json::json!("Wait for the work to finish");
+            }
             insert_assistant_event(
                 &orch.db.local,
                 "event-1",
@@ -1159,7 +1163,7 @@ mod tests {
                 serde_json::json!({"toolUses":[{
                     "toolUseId":"provider-run-id",
                     "name":"mcp__cairn__run",
-                    "input":{"commands":[item]}
+                    "input":input
                 }]}),
             )
             .await;

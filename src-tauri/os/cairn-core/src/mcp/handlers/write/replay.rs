@@ -1545,6 +1545,20 @@ mod tests {
             &expected,
             HOME_URI
         ));
+        let mut agy_input = payload.clone();
+        agy_input["toolSummary"] = json!("Apply the edit");
+        let event = json!({"toolUses":[{
+            "id":"agy-write", "name":"mcp__cairn__write", "input":agy_input
+        }]})
+        .to_string();
+        assert_eq!(
+            crate::mcp::handlers::tool_use_correlation::claim_from_events(
+                &[event],
+                &std::collections::HashSet::new(),
+                |name, input| is_this_writes_call(name, input, &expected, HOME_URI),
+            ),
+            Claim::One("agy-write".into())
+        );
         assert!(!is_this_writes_call("run", &payload, &expected, HOME_URI));
         assert!(!is_this_writes_call(
             "write",

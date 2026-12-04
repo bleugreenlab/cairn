@@ -164,6 +164,23 @@ pub struct RowWriteOrigin {
 /// [`MODEL_FACING_ORIGIN`].
 pub const CALLBACK_ORIGIN_KEY: &str = "_cairn_origin";
 
+/// Client-added presentation metadata, not arguments to the invoked tool.
+/// Antigravity adds `toolSummary` to eager MCP calls and records it in ACP
+/// notifications even when it is absent from the MCP request.
+const CLIENT_INJECTED_ARGUMENT_KEYS: &[&str] = &["toolSummary"];
+
+/// Remove only top-level client metadata. Nested payloads belong to the called
+/// tool and must retain identically named keys. Keep this at the normalization
+/// boundary shared by execution and transcript correlation, so stored events
+/// and live callbacks describe the same invocation.
+pub fn strip_client_injected_arguments(input: &mut serde_json::Value) {
+    if let Some(arguments) = input.as_object_mut() {
+        for key in CLIENT_INJECTED_ARGUMENT_KEYS {
+            arguments.remove(*key);
+        }
+    }
+}
+
 /// The origin an edge stamps on a call whose result it composes into a model's
 /// context as a tool result: the `cairn-cmd` MCP tools and the in-process
 /// HTTP-loop backend.
