@@ -77,6 +77,9 @@ pub enum WorkflowEffect {
     /// Mark an action run as failed.
     MarkActionRunFailed {
         action_run_id: String,
+        /// Keys the effect to its execution's lane, so a failure delivered
+        /// through the queue settles before the advance that follows it.
+        execution_id: String,
         error: String,
     },
 
@@ -136,6 +139,7 @@ impl WorkflowEffect {
         match self {
             Self::AdvanceDag { execution_id, .. }
             | Self::ExecuteAction { execution_id, .. }
+            | Self::MarkActionRunFailed { execution_id, .. }
             | Self::EvaluateCondition { execution_id, .. }
             | Self::StoreConditionEvaluation { execution_id, .. } => Some(execution_id),
             Self::RunCheckpointCommand { ctx, .. } => ctx.execution_id.as_deref(),
@@ -143,8 +147,7 @@ impl WorkflowEffect {
             | Self::EmitLifecycleMessage { .. }
             | Self::ApplyCheckpointApproval { .. }
             | Self::BlockCheckpointJob { .. }
-            | Self::MarkJobFailed { .. }
-            | Self::MarkActionRunFailed { .. } => None,
+            | Self::MarkJobFailed { .. } => None,
         }
     }
 }

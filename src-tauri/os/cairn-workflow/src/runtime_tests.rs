@@ -23,6 +23,7 @@ struct Host {
     checkpoint_passes: Mutex<Vec<bool>>,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     condition_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    action_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     fail_database: AtomicUsize,
     fail_approval: AtomicBool,
     job_database_countdown: AtomicUsize,
@@ -156,6 +157,10 @@ impl WorkflowHost for Host {
                 ..
             } => {
                 self.calls.lock().unwrap().push("action".into());
+                let gate = self.action_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 let output = self.action_output.lock().unwrap().clone();
                 self.owning
                     .execute(
@@ -186,6 +191,7 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         checkpoint_passes: Mutex::new(vec![]),
         checkpoint_gate: Mutex::new(None),
         condition_gate: Mutex::new(None),
+        action_gate: Mutex::new(None),
         fail_database: AtomicUsize::new(0),
         fail_approval: AtomicBool::new(false),
         job_database_countdown: AtomicUsize::new(0),
@@ -1860,8 +1866,18 @@ fn dispatcher(
     tokio::task::JoinHandle<()>,
     Arc<AtomicUsize>,
 ) {
-    use effects::dispatch::{ChainFailure, EffectDispatcher, RetryPolicy};
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (task, starts) = dispatch_from(runtime, rx, backoff);
+    (tx, task, starts)
+}
+
+/// Route `rx` into lanes that run chains on `runtime`; `starts` counts chains.
+fn dispatch_from(
+    runtime: &WorkflowRuntime,
+    rx: tokio::sync::mpsc::UnboundedReceiver<WorkflowEffect>,
+    backoff: Duration,
+) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    use effects::dispatch::{ChainFailure, EffectDispatcher, RetryPolicy};
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = starts.clone();
     let engine = runtime.clone();
@@ -1894,7 +1910,7 @@ fn dispatcher(
             max_attempts: 3,
         },
     );
-    (tx, task, starts)
+    (task, starts)
 }
 
 async fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -1998,6 +2014,62 @@ async fn slow_checkpoint_on_a_does_not_block_advance_of_b() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// A PR push holds its action open for seconds. With an effect queue the
+/// action runs detached: a later advance of the same execution starts its
+/// work meanwhile, and the action's completion returns through the queue as
+/// a persisted advance.
+#[tokio::test]
+async fn slow_action_does_not_hold_its_execution_lane() {
+    let (mut runtime, host, _dir) = fixture(true).await;
+    let mut pr = node("pr", "pr");
+    pr["actionConfig"] = serde_json::json!({});
+    seed(
+        &host.owning,
+        vec![node("trigger", "trigger"), pr, node("agent", "agent")],
+        vec![
+            edge("trigger", "control-out", "pr"),
+            edge("trigger", "control-out", "agent"),
+        ],
+    )
+    .await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *host.action_gate.lock().unwrap() = Some(gate.clone());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    runtime.effect_tx = Some(tx.clone());
+    let (task, _) = dispatch_from(&runtime, rx, Duration::from_millis(10));
+
+    tx.send(advance(None)).unwrap();
+    wait_until(|| host.calls.lock().unwrap().contains(&"action".into())).await;
+    // The agent's job appears only now, so only a second advance can start it.
+    host.owning.execute_script("INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,node_name,uri_segment,branch,created_at,updated_at) VALUES('agent-job','exec','agent','issue','p','pending','agent','agent','test-branch',1,1)").await.unwrap();
+    tx.send(advance(None)).unwrap();
+    wait_until(|| host.calls.lock().unwrap().contains(&"agent".into())).await;
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM action_runs WHERE status='running'"
+        )
+        .await,
+        1,
+        "the action is still in flight while the lane moved on"
+    );
+
+    gate.notify_one();
+    wait_count(
+        &host.owning,
+        "SELECT COUNT(*) FROM action_runs WHERE status='complete'",
+        1,
+    )
+    .await;
+    wait_count(
+        &runtime.private_db,
+        "SELECT COUNT(*) FROM effect_outbox WHERE kind='advance_dag' AND dedupe_key='exec' AND state='done'",
+        1,
+    )
+    .await;
+    task.abort();
 }
 
 #[tokio::test]

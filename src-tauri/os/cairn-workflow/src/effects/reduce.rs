@@ -51,6 +51,7 @@ pub fn reduce_effect_result(result: EffectResult) -> Vec<WorkflowEffect> {
             vec![
                 WorkflowEffect::MarkActionRunFailed {
                     action_run_id,
+                    execution_id: execution_id.clone(),
                     error,
                 },
                 WorkflowEffect::AdvanceDag {

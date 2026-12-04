@@ -26,7 +26,10 @@ pub struct EffectLoopReport {
 ///
 /// The loop awaits its effects one at a time, so one slow effect is the whole
 /// loop's duration: the `effect_loop` span names every kind it ran and the
-/// slowest one ([`EffectLoopAttribution`]).
+/// slowest one ([`EffectLoopAttribution`]). The exception is an action's host
+/// work: when the runtime has an effect queue, a claimed action runs detached
+/// and its result returns through the queue ([`detach_action`]), so
+/// `ExecuteAction` here times only its preflight and claim.
 #[tracing::instrument(
     target = "profiler",
     name = "effect_loop",
@@ -294,6 +297,7 @@ async fn execute_effect(
         WorkflowEffect::MarkActionRunFailed {
             action_run_id,
             error,
+            ..
         } => {
             crate::advancement::mark_action_run_failed(runtime, &action_run_id, &error)?;
         }
@@ -323,28 +327,24 @@ async fn execute_effect(
             node_id,
             ctx,
         } => {
-            let _permit = runtime
-                .permits
-                .action
-                .acquire()
-                .await
-                .expect("effect semaphore remains open");
             let node = load_action_node(runtime, &action_run_id, &execution_id).await?;
             if !crate::pr_publish_attempts::claim_dispatch(runtime, &action_run_id).await? {
                 return Ok(false);
             }
-            if let Some(result) = runtime
-                .host
-                .execute(Workload::Action {
-                    action_run_id,
-                    execution_id,
-                    node_id,
-                    ctx,
-                    node: Box::new(node),
-                })
-                .await?
-            {
-                effects.extend(reduce_effect_result(result));
+            let action = Workload::Action {
+                action_run_id,
+                execution_id,
+                node_id,
+                ctx,
+                node: Box::new(node),
+            };
+            match runtime.effect_tx.clone() {
+                Some(queue) => detach_action(runtime.clone(), queue, action),
+                None => {
+                    if let Some(result) = run_claimed_action(runtime, action).await {
+                        effects.extend(reduce_effect_result(result));
+                    }
+                }
             }
         }
     }
@@ -352,6 +352,109 @@ async fn execute_effect(
 }
 
 // ── Helper functions for effect handling ──────────────────────────────────
+
+/// Run a claimed action on the host, bounded by the action permits.
+///
+/// The claim is already spent, so a host error becomes `ActionFailed` rather
+/// than a retryable error: a retried `ExecuteAction` would find a PR claim
+/// taken and skip it, stranding the run in `running`.
+async fn run_claimed_action(runtime: &WorkflowRuntime, action: Workload) -> Option<EffectResult> {
+    let Workload::Action {
+        ref action_run_id,
+        ref execution_id,
+        ..
+    } = action
+    else {
+        unreachable!("run_claimed_action takes an action workload");
+    };
+    let (action_run_id, execution_id) = (action_run_id.clone(), execution_id.clone());
+    let _permit = runtime
+        .permits
+        .action
+        .acquire()
+        .await
+        .expect("effect semaphore remains open");
+    match runtime.host.execute(action).await {
+        Ok(result) => result,
+        Err(error) => Some(EffectResult::ActionFailed {
+            action_run_id,
+            execution_id,
+            error,
+        }),
+    }
+}
+
+/// Run a claimed action off the effect loop and return its follow-ons to the
+/// effect queue once it settles.
+///
+/// An action is a `git push` and a forge round trip, often ten seconds or
+/// more; awaited inline it holds its execution's lane, and any direct caller
+/// of [`execute_effects`], for that long. Detaching it acknowledges the
+/// triggering advance before the action finishes, which loses nothing: a PR
+/// dispatch is recovered from its own `pr_publish` intent, and an advance row
+/// never re-dispatched a non-PR action anyway (an existing action row
+/// suppresses readiness).
+fn detach_action(
+    runtime: WorkflowRuntime,
+    queue: tokio::sync::mpsc::UnboundedSender<WorkflowEffect>,
+    action: Workload,
+) {
+    cairn_common::task::spawn(async move {
+        let started = std::time::Instant::now();
+        let action_run_id = match &action {
+            Workload::Action { action_run_id, .. } => action_run_id.clone(),
+            Workload::AgentJobs { .. } => unreachable!("detach_action takes an action workload"),
+        };
+        let result = run_claimed_action(&runtime, action).await;
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_EFFECT {
+            log::info!(
+                "detached action {action_run_id} took {}ms",
+                elapsed.as_millis()
+            );
+        }
+        if let Some(result) = result {
+            requeue_follow_ons(&runtime, &queue, reduce_effect_result(result)).await;
+        }
+    });
+}
+
+/// Send a detached action's follow-ons to the effect queue in order. Every
+/// follow-on is keyed to the action's execution, so they share one lane and
+/// run in the order sent. An advance is persisted before it is sent, so one
+/// the queue never runs (the host shutting down) replays at the next boot.
+async fn requeue_follow_ons(
+    runtime: &WorkflowRuntime,
+    queue: &tokio::sync::mpsc::UnboundedSender<WorkflowEffect>,
+    follow_ons: Vec<WorkflowEffect>,
+) {
+    for effect in follow_ons {
+        let effect = match effect {
+            WorkflowEffect::AdvanceDag {
+                execution_id,
+                outbox_entry_id: None,
+            } => match runtime.enqueue_advance(&execution_id).await {
+                Ok(_) => continue,
+                Err(error) => {
+                    log::warn!(
+                        "Could not persist the advance after an action in {execution_id}; sending it unpersisted: {error}"
+                    );
+                    WorkflowEffect::AdvanceDag {
+                        execution_id,
+                        outbox_entry_id: None,
+                    }
+                }
+            },
+            other => other,
+        };
+        if let Err(unsent) = queue.send(effect) {
+            log::warn!(
+                "Effect queue closed before an action's follow-on was delivered: {:?}",
+                unsent.0
+            );
+        }
+    }
+}
 
 /// Run a programmatic checkpoint command. Every actual run (pass or fail) is
 /// recorded in `checkpoint_runs` — the durable history that drives the auto-fix
