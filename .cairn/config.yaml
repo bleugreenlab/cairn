@@ -1246,6 +1246,8 @@ extraInputs:
   - src-tauri/Cargo.lock
   - src-tauri/Cargo.toml
   - src-tauri/tauri.conf.json
+  # sidecars.test.ts holds the app build script's sidecar exclusions to the registry.
+  - src-tauri/build.rs
   - src-tauri/os/cairn-common/src/service/executor-task.xml
   - src-tauri/os/cairn-common/src/service/windows_task.rs
   - src-tauri/os/cairn-core/src/execution/checks.rs

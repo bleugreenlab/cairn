@@ -9,7 +9,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 const KEY: &str = "cak-0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -28,13 +29,33 @@ fn key_file(name: &str) -> PathBuf {
 /// Accept connections until one carries an HTTP request (the CLI first probes
 /// that the callback answers by connecting and hanging up), and return that
 /// request's head, answering with an empty callback result so the CLI exits.
-fn capture_one(listener: TcpListener) -> std::thread::JoinHandle<String> {
+fn capture_one(listener: TcpListener) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || loop {
         let (stream, _) = listener.accept().unwrap();
         if let Some(head) = answer(stream) {
-            return head;
+            let _ = sender.send(head);
+            return;
         }
-    })
+    });
+    receiver
+}
+
+/// The request the CLI made, which it has already sent by the time it exits.
+/// A CLI that exited without calling (a refused flag, a binary that is not
+/// this tree's) fails here with its own stderr, rather than leaving the
+/// accept loop to wait out the test runner's timeout.
+fn request_from(captured: &Receiver<String>, output: &Output, context: &str) -> String {
+    captured
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            panic!(
+                "{context}: {} exited {} without calling the callback\nstderr: {}",
+                env!("CARGO_BIN_EXE_cairn-cmd"),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
 }
 
 fn answer(stream: std::net::TcpStream) -> Option<String> {
@@ -125,7 +146,7 @@ fn the_flag_and_the_variable_present_the_key_from_the_file() {
         command.args(["read", "cairn://help"]);
         assert_key_never_travels(&command);
         let output = command.output().unwrap();
-        let head = captured.join().unwrap();
+        let head = request_from(&captured, &output, &format!("via_flag={via_flag}"));
         assert!(
             head.to_ascii_lowercase()
                 .contains(&format!("authorization: bearer {KEY}")),
