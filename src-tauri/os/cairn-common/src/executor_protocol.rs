@@ -7276,6 +7276,11 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8158 does not move the number. In-process cell authority claims and
+/// nonblocking discovery change only executor-local provisioning and maintenance.
+/// Kernel fencing and every wire field retain their meaning; an older runner
+/// gets nothing wrong when speaking to either executor implementation.
+///
 /// cairn/8098 does not move the number. An opt-in runner test capture retains
 /// placement candidate statuses before they are narrowed to persisted rejection
 /// variants. It is compiled only for tests and test-utils, changes no placement
