@@ -29,6 +29,33 @@ pub(super) fn crash_after_record_for_test(id: &str) {
     CRASH_AFTER_RECORD.lock().unwrap().insert(id.to_string());
 }
 
+/// Per job: fold publication attempts counted, and how many of the next ones
+/// fail as a storage failure would.
+#[cfg(test)]
+static FOLD_ATTEMPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Count `job`'s fold publication attempts from now, failing the first
+/// `storage_failures` of them before they reach the publisher.
+#[cfg(test)]
+pub(super) fn count_fold_attempts_for_test(job: &str, storage_failures: usize) {
+    FOLD_ATTEMPTS
+        .lock()
+        .unwrap()
+        .insert(job.to_string(), (0, storage_failures));
+}
+
+/// The fold publication attempts counted for `job`, ending the count.
+#[cfg(test)]
+pub(super) fn take_fold_attempts_for_test(job: &str) -> usize {
+    FOLD_ATTEMPTS
+        .lock()
+        .unwrap()
+        .remove(job)
+        .map_or(0, |(attempts, _)| attempts)
+}
+
 #[cfg(test)]
 static CRASH_AFTER_RAW: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -1769,28 +1796,29 @@ pub(super) async fn drive_write_wave(
                         requests::planned_filing(orch, &run_context.project_id, &phase_key)
                     })
                     .await;
-                    let outcome = durable::retry("keyed fold publication", || async {
-                        match fold_fixer_delta(
-                            orch,
-                            FixerFold {
-                                run_context,
-                                repo_root,
-                                cwd,
-                                request: &request,
-                                store_dir: &store_dir,
-                                delta: &delta,
-                                fixer: &fixer,
-                            },
-                            since,
-                        )
-                        .await
-                        {
-                            Ok(published) => Ok(Ok(published)),
-                            Err(FixerFoldFailure::Refused(summary)) => Ok(Err(summary)),
-                            Err(FixerFoldFailure::Retryable(error)) => Err(error),
-                        }
-                    })
-                    .await;
+                    let outcome =
+                        durable::retry(&format!("keyed fold publication {phase_key}"), || async {
+                            match fold_fixer_delta(
+                                orch,
+                                FixerFold {
+                                    run_context,
+                                    repo_root,
+                                    cwd,
+                                    request: &request,
+                                    store_dir: &store_dir,
+                                    delta: &delta,
+                                    fixer: &fixer,
+                                },
+                                since,
+                            )
+                            .await
+                            {
+                                Ok(published) => Ok(Ok(published)),
+                                Err(FixerFoldFailure::Refused(summary)) => Ok(Err(summary)),
+                                Err(FixerFoldFailure::Retryable(error)) => Err(error),
+                            }
+                        })
+                        .await;
                     loop {
                         match requests::record_planned_fold(
                             orch,
@@ -2449,6 +2477,20 @@ async fn fold_fixer_delta(
     fold: FixerFold<'_>,
     since: i64,
 ) -> Result<crate::mcp::handlers::run::PublishedSlotDelta, FixerFoldFailure> {
+    #[cfg(test)]
+    if let Some((attempts, storage_failures)) = FOLD_ATTEMPTS
+        .lock()
+        .unwrap()
+        .get_mut(&fold.run_context.job_id)
+    {
+        *attempts += 1;
+        if *storage_failures > 0 {
+            *storage_failures -= 1;
+            return Err(FixerFoldFailure::Retryable(
+                "resolve write-check fold database: injected storage failure".into(),
+            ));
+        }
+    }
     let author = PublicationIdentity::new("Cairn checks", "checks@cairn.local");
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &fold.run_context.job_id)
         .await
@@ -2492,6 +2534,7 @@ async fn fold_fixer_delta(
             return Err(FixerFoldFailure::Retryable(reason))
         }
     }
+    use crate::mcp::handlers::run::CheckDeltaRefusal;
     let published = crate::mcp::handlers::run::publish_and_seal_slot_delta_replayable(
         orch,
         fold.store_dir,
@@ -2513,10 +2556,27 @@ async fn fold_fixer_delta(
                     .into(),
             ));
         }
-        Err(error) => {
+        Err(CheckDeltaRefusal::Retryable(error)) => {
+            return Err(FixerFoldFailure::Retryable(error));
+        }
+        // Recorded once as the fold's outcome, so the diff is carried here and
+        // never in a retried error.
+        Err(CheckDeltaRefusal::Spent(error)) => {
+            log::warn!(
+                "write checks discarded {}'s fix for job {}: {error}",
+                fold.fixer,
+                fold.run_context.job_id
+            );
             let patch = delta_patch_excerpt(fold.repo_root, fold.delta);
-            return Err(FixerFoldFailure::Retryable(format!(
-                "Checks: \u{2717} write-check fold ({error})\n```diff\n{patch}\n```"
+            let patch = if patch.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n```diff\n{patch}\n```")
+            };
+            return Err(FixerFoldFailure::Refused(format!(
+                "Checks: \u{2717} write-check fold ({fixer}'s fix was not published: {error}). \
+                 To apply it, run the `{fixer}` check's command and commit what it changes.{patch}",
+                fixer = fold.fixer,
             )));
         }
     };

@@ -19,6 +19,7 @@ use crate::storage::SearchIndex;
 use cairn_common::executor_protocol::{
     CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome, TrackedModificationEvidence,
 };
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -492,19 +493,22 @@ async fn observations(db: &LocalDb) -> BTreeMap<String, (Vec<String>, String)> {
     .unwrap()
 }
 
-/// Two fixers and three verdicts on one write. The fixers run as two chained
-/// change-returning requests, the second on the first's fold, and their
-/// folds land as two commits. The verdicts run as three single-suite
-/// pure-verdict requests on the second fold, all in flight at once; alpha's
-/// and gamma's verdicts are recorded while beta's is still out. Gamma
-/// rewrote a file without declaring `fixes`: its rewrite is reported with its
-/// verdict and never folded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(jj)]
-async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_as_it_settles() {
-    let Some(bin) = jj_bin() else {
-        return;
-    };
+/// A jj-coordinated project whose `main` declares `contract` and whose
+/// `BRANCH` carries one sealed write leaving `a.txt` and `b.txt` unformatted,
+/// with `job` as the job that wrote it.
+struct Project {
+    _home: tempfile::TempDir,
+    _project: tempfile::TempDir,
+    config_dir: PathBuf,
+    repo: PathBuf,
+    cwd: String,
+    sealed: String,
+    orch: Orchestrator,
+    run_context: RunContext,
+    resolution: BranchResolution,
+}
+
+async fn project(bin: &str, job: &str, contract: &str) -> Project {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = std::fs::canonicalize(project.path()).unwrap();
@@ -512,7 +516,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     let base = commit(
         &repo,
         &[
-            (".cairn/config.yaml", contract().as_str()),
+            (".cairn/config.yaml", contract),
             ("a.txt", "a\n"),
             ("b.txt", "b\n"),
         ],
@@ -528,7 +532,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
 
     let config_dir = home.path().to_path_buf();
     let coordinates = {
-        let jj = crate::jj::environment(&bin, &config_dir);
+        let jj = crate::jj::environment(bin, &config_dir);
         let (config_dir, repo) = (config_dir.clone(), repo.clone());
         tokio::task::spawn_blocking(move || {
             crate::jj::coordinate_repository(&jj, &config_dir, &repo)
@@ -540,7 +544,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
     let local = LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
         .await
         .unwrap();
-    let repo_path = repo.to_string_lossy().into_owned();
+    let cwd = repo.to_string_lossy().into_owned();
     local
         .execute(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1)",
@@ -552,43 +556,53 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         .execute(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                  VALUES ('proj','ws','P','p',?1,'main',1,1)",
-            (repo_path.as_str(),),
+            (cwd.as_str(),),
         )
         .await
         .unwrap();
     local
-        .execute_script(
+        .execute(
             "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
-               VALUES('issue','proj',7,'I','active','active','none',1,1);
-             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
-               VALUES('exec','r','issue','proj','running',1,1);
-             INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,created_at,updated_at)
-               VALUES('job','proj','issue','exec','node','running','builder','builder','agent/feature',1,1);
-             INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
-               VALUES('run', 'issue', 'proj', 'job', 'live', 1, 1);",
+               VALUES('issue','proj',7,'I','active','active','none',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+    local
+        .execute(
+            "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec','r','issue','proj','running',1,1)",
+            (),
+        )
+        .await
+        .unwrap();
+    local
+        .execute(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,recipe_node_id,status,node_name,uri_segment,branch,created_at,updated_at)
+               VALUES(?1,'proj','issue','exec','node','running','builder','builder',?2,1,1)",
+            (job.to_string(), BRANCH.to_string()),
+        )
+        .await
+        .unwrap();
+    local
+        .execute(
+            "INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)
+               VALUES('run', 'issue', 'proj', ?1, 'live', 1, 1)",
+            (job.to_string(),),
         )
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-    let mut orch = Orchestrator::builder(
+    let orch = Orchestrator::builder(
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(TestServicesBuilder::new().build()),
         config_dir.clone(),
     )
-    .jj_binary_path(bin.clone())
+    .jj_binary_path(bin.to_string())
     .build();
-
-    // The colocated machine claims every offer and reports each grant. A
-    // fixer is answered at once with its rewrite. The verdicts are held until
-    // all three are granted; then every one but beta is answered, and beta
-    // waits for the test.
-    let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
-    let release_held = Arc::new(tokio::sync::Notify::new());
-    let mut machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
-
     let run_context = RunContext {
         run_id: "run".into(),
-        job_id: JOB.into(),
+        job_id: job.into(),
         exec_seq: Some(1),
         issue_id: Some("issue".into()),
         issue_number: Some(7),
@@ -598,7 +612,7 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         job_name: Some("builder".into()),
         agent_config_id: None,
     };
-    let sealed_resolution = BranchResolution {
+    let resolution = BranchResolution {
         project_id: "proj".into(),
         repository_path: coordinates,
         object_repository_path: repo.clone(),
@@ -607,6 +621,53 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         default_commit_id: base,
         default_branch: "main".into(),
     };
+    Project {
+        _home: home,
+        _project: project,
+        config_dir,
+        repo,
+        cwd,
+        sealed,
+        orch,
+        run_context,
+        resolution,
+    }
+}
+
+/// Two fixers and three verdicts on one write. The fixers run as two chained
+/// change-returning requests, the second on the first's fold, and their
+/// folds land as two commits. The verdicts run as three single-suite
+/// pure-verdict requests on the second fold, all in flight at once; alpha's
+/// and gamma's verdicts are recorded while beta's is still out. Gamma
+/// rewrote a file without declaring `fixes`: its rewrite is reported with its
+/// verdict and never folded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_as_it_settles() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let Project {
+        _home,
+        _project,
+        config_dir,
+        repo,
+        cwd: repo_path,
+        sealed,
+        orch,
+        run_context,
+        resolution: sealed_resolution,
+    } = project(&bin, JOB, &contract()).await;
+    let mut orch = orch;
+
+    // The colocated machine claims every offer and reports each grant. A
+    // fixer is answered at once with its rewrite. The verdicts are held until
+    // all three are granted; then every one but beta is answered, and beta
+    // waits for the test.
+    let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
+    let release_held = Arc::new(tokio::sync::Notify::new());
+    let mut machine = connect_machine(&orch, &repo, grants_tx.clone(), release_held.clone());
+
     let (progress, progress_seen) = tokio::sync::watch::channel(WaveProgress::default());
     let wave_orch = orch.clone();
     let claims = orch.lane_claims.open_wave(JOB);
@@ -1109,4 +1170,200 @@ async fn fixers_chain_as_requests_and_each_verdict_is_its_own_request_recorded_a
         grants.try_recv().is_err(),
         "retirement grants no replacement execution"
     );
+}
+
+/// One declared fixer, of `a.txt`, and no verdicts: a wave whose only work is
+/// folding that fixer's delta.
+fn one_fixer_contract() -> String {
+    "checks:\n  fmt-a:\n    command: fix a.txt\n    when: write\n    fixes: true\n    verdictPlatforms: []\n    impact:\n      - a.txt\n"
+        .into()
+}
+
+/// A colocated machine that claims every offer and answers each grant with
+/// `delta`'s answer for it: given the request and the connection generation.
+fn answer_fixers(
+    orch: &Orchestrator,
+    delta: impl Fn(&CellRequest, u64) -> Option<crate::fleet::MutationDelta> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let fleet = orch.fleet.clone();
+    cairn_common::task::spawn(async move {
+        while let Some(message) = executor.recv().await {
+            match message {
+                ExecutorMessage::Offer { entry_id, .. } => {
+                    fleet.handle_executor_message(
+                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Claim { entry_id },
+                    );
+                }
+                ExecutorMessage::Granted {
+                    request,
+                    batch: Some(batch),
+                    ..
+                } => {
+                    let outcome = answered(
+                        &request,
+                        &batch.items[0].header,
+                        generation,
+                        None,
+                        delta(&request, generation),
+                    );
+                    fleet.handle_executor_message(
+                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Result {
+                            request_id: request.request_id.clone(),
+                            attempt_id: request.attempt_id.clone(),
+                            outcome,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Drive `project`'s sealed write through its write wave to the summary.
+async fn run_wave(project: &Project) -> Option<String> {
+    let job = project.run_context.job_id.as_str();
+    let ticket = project.orch.late_write_checks.open(job, "tool-use");
+    let (progress, _) = tokio::sync::watch::channel(WaveProgress::default());
+    tokio::time::timeout(
+        DEADLINE,
+        run_write_checks_after_seal_inner(
+            &project.orch,
+            Some(&project.run_context),
+            &project.cwd,
+            Some(&project.resolution),
+            progress,
+            project.orch.lane_claims.open_wave(job),
+            &ticket,
+        ),
+    )
+    .await
+    .expect("the wave finishes: a fold publication is never retried forever")
+}
+
+fn branch_head(project: &Project) -> String {
+    git_stdout(
+        &project.repo,
+        &["rev-parse", &format!("refs/heads/{BRANCH}")],
+    )
+}
+
+/// A fixer's delta whose upload receipt names no staged upload (the specimen:
+/// an earlier attempt consumed it) can never be installed again. The fold is
+/// refused on its one attempt, the refusal is recorded as the fold's outcome,
+/// and the wave finishes with a summary saying the fix was not published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_fold_whose_upload_receipt_is_spent_is_refused_once_and_the_wave_finishes() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    const SPENT_JOB: &str = "spent-receipt-job";
+    let project = project(&bin, SPENT_JOB, &one_fixer_contract()).await;
+    let repo = project.repo.clone();
+    let machine = answer_fixers(&project.orch, move |request, generation| {
+        let delta_commit = rewrite(&repo, &request.base_commit, "a.txt")?;
+        Some(crate::fleet::MutationDelta {
+            base_commit: request.base_commit.clone(),
+            delta_commit: delta_commit.clone(),
+            upload_receipt: Some(cairn_common::executor_protocol::DeltaUploadReceipt {
+                receipt_id: "never-staged".into(),
+                coordinate: cairn_common::executor_protocol::ObjectTransferCoordinate {
+                    repository: request.repository.identity(),
+                    request_id: request.request_id.clone(),
+                    attempt_id: request.attempt_id.clone(),
+                    executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+                    connection_generation: generation,
+                },
+                base_commit: request.base_commit.clone(),
+                delta_commit,
+                content_hash: "0".repeat(64),
+                pack_checksum: "0".repeat(64),
+            }),
+        })
+    });
+    write_wave::count_fold_attempts_for_test(SPENT_JOB, 0);
+
+    let summary = run_wave(&project)
+        .await
+        .expect("the refusal is the summary");
+    machine.abort();
+
+    assert_eq!(
+        write_wave::take_fold_attempts_for_test(SPENT_JOB),
+        1,
+        "a spent receipt is refused, not retried"
+    );
+    assert!(
+        summary.contains("fmt-a's fix was not published")
+            && summary.contains("managed delta receipt is expired or stale")
+            && summary.contains("run the `fmt-a` check's command"),
+        "{summary}"
+    );
+    assert_eq!(branch_head(&project), project.sealed, "nothing landed");
+    let fold = project
+        .orch
+        .db
+        .local
+        .query_text(
+            "SELECT json_extract(context_json,'$.fold') FROM check_requests
+             WHERE consumer='write' AND suite='fmt-a'",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("the refusal is recorded as the fold's outcome");
+    assert!(
+        fold.contains("managed delta receipt is expired or stale"),
+        "{fold}"
+    );
+}
+
+/// A storage failure on the same publication path can clear: the fold retries
+/// it, and the fix lands once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_fold_retries_a_storage_failure_and_lands_once_it_clears() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    const STORAGE_JOB: &str = "storage-retry-job";
+    let project = project(&bin, STORAGE_JOB, &one_fixer_contract()).await;
+    let repo = project.repo.clone();
+    let machine = answer_fixers(&project.orch, move |request, _| {
+        rewrite(&repo, &request.base_commit, "a.txt").map(|delta_commit| {
+            crate::fleet::MutationDelta {
+                base_commit: request.base_commit.clone(),
+                delta_commit,
+                upload_receipt: None,
+            }
+        })
+    });
+    write_wave::count_fold_attempts_for_test(STORAGE_JOB, 2);
+
+    let summary = run_wave(&project).await.expect("the wave answers");
+    machine.abort();
+
+    assert_eq!(
+        write_wave::take_fold_attempts_for_test(STORAGE_JOB),
+        3,
+        "two storage failures, then the landing"
+    );
+    let head = branch_head(&project);
+    assert_eq!(
+        git_stdout(&project.repo, &["rev-parse", &format!("{head}^")]),
+        project.sealed,
+        "the fix is one commit on the sealed write"
+    );
+    assert_eq!(
+        git_stdout(&project.repo, &["show", &format!("{head}:a.txt")]),
+        fixed("a.txt").trim()
+    );
+    assert!(summary.contains(&head[..12]), "{summary}");
 }

@@ -588,6 +588,27 @@ pub(crate) struct PublishedSlotDelta {
     pub landed_on_tested_base: bool,
 }
 
+/// Why a check's delta did not land, split by what offering the same delta
+/// again could do. Its text is the publisher's own account.
+#[derive(Debug)]
+pub(crate) enum CheckDeltaRefusal {
+    /// Nothing was consumed: the delta's upload is still staged, or the
+    /// repository could not be read. Offering it again may land it.
+    Retryable(String),
+    /// Offering it again would meet the same refusal: its upload receipt is
+    /// spent or expired, there is nothing to install it from, or the publisher
+    /// discarded it (check output is never held; see [`DeltaFold::Exact`]).
+    Spent(String),
+}
+
+impl std::fmt::Display for CheckDeltaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(text) | Self::Spent(text) => f.write_str(text),
+        }
+    }
+}
+
 /// Publish a durable check's delta, recovering a landing made before its
 /// result checkpoint. The lower bound is the request's persisted acceptance
 /// time, never a fresh timestamp chosen by a restarted driver.
@@ -601,7 +622,7 @@ pub(crate) async fn publish_and_seal_slot_delta_replayable(
     message: &str,
     author: Option<&PublicationIdentity>,
     since_unix_ms: i64,
-) -> Result<Option<PublishedSlotDelta>, String> {
+) -> Result<Option<PublishedSlotDelta>, CheckDeltaRefusal> {
     publish_and_seal_slot_delta_inner(
         orch,
         store_dir,
@@ -659,6 +680,7 @@ pub(crate) async fn publish_and_seal_slot_delta_within(
         orch, store_dir, request, delta, branch, message, author, admits, None,
     )
     .await
+    .map_err(|refusal| refusal.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,13 +694,15 @@ async fn publish_and_seal_slot_delta_inner(
     author: Option<&PublicationIdentity>,
     admits: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
     prior_since_ms: Option<i64>,
-) -> Result<Option<PublishedSlotDelta>, String> {
-    let repository = request
-        .repository
-        .colocated_path()
-        .ok_or_else(|| "delta publication requires a colocated repository".to_string())?;
-    let repository = std::fs::canonicalize(repository)
-        .map_err(|error| format!("canonicalize delta publication repository: {error}"))?;
+) -> Result<Option<PublishedSlotDelta>, CheckDeltaRefusal> {
+    let repository = request.repository.colocated_path().ok_or_else(|| {
+        CheckDeltaRefusal::Spent("delta publication requires a colocated repository".to_string())
+    })?;
+    let repository = std::fs::canonicalize(repository).map_err(|error| {
+        CheckDeltaRefusal::Retryable(format!(
+            "canonicalize delta publication repository: {error}"
+        ))
+    })?;
     let target = RunnerPublicationTarget {
         project_id: request.project_id.clone(),
         repository_identity: request.repository.identity(),
@@ -691,9 +715,17 @@ async fn publish_and_seal_slot_delta_inner(
     // head before the lock (I3, I4). The barrier releases the lock before it
     // returns: receipt finalization releases staging files and patch capture
     // reads immutable commits, so neither needs the store.
-    let mut prepared = prepare_slot_publication(orch, &target, request, delta, message, author)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut prepared =
+        match prepare_slot_publication(orch, &target, request, delta, message, author).await {
+            Ok(prepared) => prepared,
+            Err(
+                error @ SlotPublicationError::NotInStore {
+                    upload_staged: true,
+                    ..
+                },
+            ) => return Err(CheckDeltaRefusal::Retryable(error.to_string())),
+            Err(error) => return Err(CheckDeltaRefusal::Spent(error.to_string())),
+        };
     prepared.prior_since_ms = prior_since_ms;
     // Taken before the barrier consumes the slot: the upload is installed by
     // now, so it is finalized whether the fix lands, is superseded, or fails.
@@ -724,7 +756,7 @@ async fn publish_and_seal_slot_delta_inner(
                     );
                 }
             }
-            return Err(refused);
+            return Err(CheckDeltaRefusal::Spent(refused));
         }
     }
     let (_, landed) = delta_barrier(
@@ -757,7 +789,9 @@ async fn publish_and_seal_slot_delta_inner(
     let mut outcome = match landed {
         Ok(publication) => publication.outcome,
         Err(SlotPublicationError::Superseded) => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+        // Check output that did not land is discarded, never held: its pin is
+        // released and any upload it came with was consumed above.
+        Err(error) => return Err(CheckDeltaRefusal::Spent(error.to_string())),
     };
     outcome.capture_patch(&target.repository);
     let (commit, patch, landed_on_tested_base) = match outcome {
@@ -772,10 +806,10 @@ async fn publish_and_seal_slot_delta_inner(
             // not published, and reporting its sha would hand the caller a
             // commit no git consumer can see.
             export.map_err(|error| {
-                format!(
+                CheckDeltaRefusal::Spent(format!(
                     "delta {} was sealed locally but remains unpublished: {error}",
                     landed.head
-                )
+                ))
             })?;
             (landed.head, patch, integration.is_none())
         }
@@ -787,18 +821,22 @@ async fn publish_and_seal_slot_delta_inner(
         }
         SlotPublicationOutcome::PublishedEarlier { head, export } => {
             export.map_err(|error| {
-                format!("delta {head} was sealed locally but remains unpublished: {error}")
+                CheckDeltaRefusal::Spent(format!(
+                    "delta {head} was sealed locally but remains unpublished: {error}"
+                ))
             })?;
             let parent = git_output(
                 &target.repository,
                 &["rev-parse", &format!("{head}^1")],
                 "recover the check publication's parent",
-            )?;
+            )
+            .map_err(CheckDeltaRefusal::Spent)?;
             let patch = git_output(
                 &target.repository,
                 &["diff", "--binary", "--no-ext-diff", &parent, &head],
                 "recover the check publication's patch",
-            )?;
+            )
+            .map_err(CheckDeltaRefusal::Spent)?;
             let on_base = parent == delta.base_commit;
             (head, patch, on_base)
         }
@@ -949,14 +987,37 @@ fn validate_publication_identity(
     Ok(())
 }
 
+/// Why a routed delta's objects are not in the project store.
+struct DeltaNotInstalled {
+    error: String,
+    /// See [`SlotPublicationError::NotInStore`].
+    upload_staged: bool,
+}
+
+impl DeltaNotInstalled {
+    fn spent(error: String) -> Self {
+        Self {
+            error,
+            upload_staged: false,
+        }
+    }
+
+    fn staged(error: String) -> Self {
+        Self {
+            error,
+            upload_staged: true,
+        }
+    }
+}
+
 fn make_delta_objects_available(
     orch: &Orchestrator,
     repository: &std::path::Path,
     request: &CellRequest,
     delta: &crate::fleet::MutationDelta,
-) -> Result<(bool, Option<std::path::PathBuf>), String> {
+) -> Result<(bool, Option<std::path::PathBuf>), DeltaNotInstalled> {
     let Some(receipt) = delta.upload_receipt.as_ref() else {
-        verify_available_delta(repository, delta)?;
+        verify_available_delta(repository, delta).map_err(DeltaNotInstalled::spent)?;
         return Ok((false, None));
     };
     if receipt.coordinate.repository != request.repository.identity()
@@ -966,52 +1027,59 @@ fn make_delta_objects_available(
         || receipt.base_commit != delta.base_commit
         || receipt.delta_commit != delta.delta_commit
     {
-        return Err("managed delta receipt does not match the routed execution".into());
+        return Err(DeltaNotInstalled::spent(
+            "managed delta receipt does not match the routed execution".into(),
+        ));
     }
-    let staged = orch
-        .object_plane
-        .staged_delta(receipt)
-        .ok_or_else(|| "managed delta receipt is expired or stale".to_string())?;
-    let pack = std::fs::read(&staged.path)
-        .map_err(|error| format!("read staged managed delta pack: {error}"))?;
-    let validated = cairn_codec::transfer::validate_pack(
-        &pack,
-        cairn_codec::transfer::PackLimits::default(),
-        &std::env::temp_dir(),
-    )
-    .map_err(|error| format!("validate staged managed delta pack: {error}"))?;
-    if validated.manifest.pack_checksum != receipt.pack_checksum {
-        return Err("managed delta pack checksum changed after upload".into());
-    }
-    let objects_text = git_output(
-        repository,
-        &["rev-parse", "--git-path", "objects"],
-        "resolve canonical repository object database",
-    )?;
-    let objects_dir = {
-        let path = std::path::PathBuf::from(objects_text);
-        if path.is_absolute() {
-            path
-        } else {
-            repository.join(path)
+    let staged = orch.object_plane.staged_delta(receipt).ok_or_else(|| {
+        DeltaNotInstalled::spent("managed delta receipt is expired or stale".to_string())
+    })?;
+    // The upload stays staged through every failure below: it is consumed only
+    // after a publication attempt that installed it.
+    let install = || -> Result<std::path::PathBuf, String> {
+        let pack = std::fs::read(&staged.path)
+            .map_err(|error| format!("read staged managed delta pack: {error}"))?;
+        let validated = cairn_codec::transfer::validate_pack(
+            &pack,
+            cairn_codec::transfer::PackLimits::default(),
+            &std::env::temp_dir(),
+        )
+        .map_err(|error| format!("validate staged managed delta pack: {error}"))?;
+        if validated.manifest.pack_checksum != receipt.pack_checksum {
+            return Err("managed delta pack checksum changed after upload".into());
         }
+        let objects_text = git_output(
+            repository,
+            &["rev-parse", "--git-path", "objects"],
+            "resolve canonical repository object database",
+        )?;
+        let objects_dir = {
+            let path = std::path::PathBuf::from(objects_text);
+            if path.is_absolute() {
+                path
+            } else {
+                repository.join(path)
+            }
+        };
+        let installed = cairn_codec::transfer::install_pack(&objects_dir, &validated)
+            .map_err(|error| format!("install managed delta pack: {error}"))?;
+        // A shallow canonical repository's history stops at its own boundary, and
+        // the walk's throwaway repository cannot see that file unless it is passed.
+        let shallow = cairn_codec::transfer::shallow_commits(repository)
+            .map_err(|error| format!("read canonical repository shallow boundary: {error}"))?;
+        cairn_codec::transfer::verify_commit_closure(
+            &objects_dir,
+            &[],
+            &shallow,
+            &delta.delta_commit,
+            &std::env::temp_dir(),
+        )
+        .map_err(|error| format!("verify imported managed delta closure: {error}"))?;
+        verify_available_delta(repository, delta)?;
+        Ok(installed.pack_path)
     };
-    let installed = cairn_codec::transfer::install_pack(&objects_dir, &validated)
-        .map_err(|error| format!("install managed delta pack: {error}"))?;
-    // A shallow canonical repository's history stops at its own boundary, and
-    // the walk's throwaway repository cannot see that file unless it is passed.
-    let shallow = cairn_codec::transfer::shallow_commits(repository)
-        .map_err(|error| format!("read canonical repository shallow boundary: {error}"))?;
-    cairn_codec::transfer::verify_commit_closure(
-        &objects_dir,
-        &[],
-        &shallow,
-        &delta.delta_commit,
-        &std::env::temp_dir(),
-    )
-    .map_err(|error| format!("verify imported managed delta closure: {error}"))?;
-    verify_available_delta(repository, delta)?;
-    Ok((true, Some(installed.pack_path)))
+    let installed = install().map_err(DeltaNotInstalled::staged)?;
+    Ok((true, Some(installed)))
 }
 
 fn verify_available_delta(
@@ -1146,7 +1214,16 @@ pub(crate) enum SlotPublicationError {
     /// Publication stopped before the delta was installed and verified in the
     /// project store (target resolution, upload receipt, pack install,
     /// base-ancestry check). Nothing is held host-side.
-    NotInStore { delta: String, error: String },
+    NotInStore {
+        delta: String,
+        error: String,
+        /// Whether the delta's upload is still staged under its receipt, so
+        /// offering the same delta again could still install it. False when
+        /// the receipt names no staged upload (an earlier attempt consumed it,
+        /// it expired, or its connection was replaced), when it does not match
+        /// the routed execution, or when the delta came with no upload at all.
+        upload_staged: bool,
+    },
     /// Installed in the store, but the branch could not be advanced. The delta
     /// is held for republication at the next commit barrier on the branch.
     /// `consume_receipt` is the caller's obligation exactly as on a
@@ -1173,7 +1250,7 @@ pub(crate) enum SlotPublicationError {
 impl std::fmt::Display for SlotPublicationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotInStore { delta, error } => {
+            Self::NotInStore { delta, error, .. } => {
                 f.write_str(&held::not_in_store_message(delta, error))
             }
             Self::Held { held, .. } => f.write_str(&held.message()),
@@ -1395,16 +1472,23 @@ fn make_delta_available(
     repository: &Path,
     request: &CellRequest,
     delta: &crate::fleet::MutationDelta,
-) -> Result<AvailableDelta, String> {
+) -> Result<AvailableDelta, DeltaNotInstalled> {
     let (consume_receipt, installed_pack) =
         make_delta_objects_available(orch, repository, request, delta)?;
+    // An installed upload is still staged here: only a publication attempt
+    // consumes it.
+    let not_pinned = |error: String| DeltaNotInstalled {
+        error,
+        upload_staged: consume_receipt,
+    };
     let pin = crate::jj::pin_validated_delta(
         repository,
         &delta.base_commit,
         &delta.delta_commit,
         installed_pack.as_deref(),
-    )?;
-    verify_available_delta(repository, delta)?;
+    )
+    .map_err(not_pinned)?;
+    verify_available_delta(repository, delta).map_err(not_pinned)?;
     Ok(AvailableDelta {
         consume_receipt,
         _pin: pin,
@@ -1572,10 +1656,11 @@ async fn prepare_slot_publication(
     debug_assert_eq!(target.repository_identity, request.repository.identity());
     debug_assert!(target.git_common_dir.is_absolute());
     let available =
-        make_delta_available(orch, &target.repository, request, delta).map_err(|error| {
+        make_delta_available(orch, &target.repository, request, delta).map_err(|unavailable| {
             SlotPublicationError::NotInStore {
                 delta: delta.delta_commit.clone(),
-                error,
+                error: unavailable.error,
+                upload_staged: unavailable.upload_staged,
             }
         })?;
     let sealed = SealedPublication::delivered(&available, target, request);
@@ -2228,6 +2313,7 @@ fn not_in_store(delta: &crate::fleet::MutationDelta, error: String) -> SlotPubli
     SlotPublicationError::NotInStore {
         delta: delta.delta_commit.clone(),
         error,
+        upload_staged: false,
     }
 }
 

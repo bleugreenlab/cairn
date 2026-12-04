@@ -48,7 +48,7 @@ where
         match operation().await {
             Ok(value) => return value,
             Err(error) => {
-                log::error!("write-wave retains {context}, waiting for durable storage: {error}");
+                log::error!("write-wave retains {context}, retrying: {error}");
                 tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
             }
         }
