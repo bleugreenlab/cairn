@@ -118,7 +118,7 @@ impl Incident {
              landing produced: no merged pull request into `{branch}` ends at `{local}`, so \
              something committed straight onto the default branch. Until the store and origin \
              agree, every landing into `{branch}` is refused, and work prepared onto `{branch}` \
-             carries those commits. Read them with `cairn:@/vcs/log?branch={branch}` and decide: \
+             carries those commits. Read them with `cairn:@/vcs/log?to={branch}` and decide: \
              publish them after review, or put the store's `{branch}` back on origin's tip.",
             local = short(&self.local),
             origin = short(&self.origin),
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(first.override_label, None, "no do-nothing button");
         assert_eq!(first.opened_at, now - 80);
         assert_eq!(first.released_at, None);
-        assert!(first.reason.contains("cairn:@/vcs/log?branch=main"));
+        assert!(first.reason.contains("cairn:@/vcs/log?to=main"));
         assert!(notices.holds("other").is_empty());
 
         // One refused landing still open keeps it listed.

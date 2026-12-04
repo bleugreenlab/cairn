@@ -237,6 +237,113 @@ fn query_json() -> VcsQuery {
     .unwrap()
 }
 
+fn parsed(op: VcsOp, query: &str) -> Result<VcsQuery, String> {
+    parse_query(op, &parse_query_params(query).unwrap(), ReadLimits::Paged)
+}
+
+/// `branch=` and `path=` are the keys file reads take, so callers reach for
+/// them here. Each means exactly one key per operation, is read as that key,
+/// and the reply says so.
+#[test]
+fn branch_path_and_file_read_as_the_one_key_each_operation_means() {
+    let diff = parsed(VcsOp::Diff, "branch=agent/x&path=src/lib.rs").unwrap();
+    assert_eq!(diff.to.as_deref(), Some("agent/x"));
+    assert_eq!(diff.from, None, "from keeps its default");
+    assert_eq!(diff.file.as_deref(), Some("src/lib.rs"));
+    assert_eq!(diff.view, DiffView::Patch, "path= behaves as file=");
+    let rendered = with_adjustments("# Store diff".to_string(), &diff);
+    assert!(
+        rendered.starts_with("Adjusted: `?branch` `branch=agent/x` \u{2192} `to=agent/x`")
+            && rendered.contains("Adjusted: `?path` `path=src/lib.rs` \u{2192} `file=src/lib.rs`")
+            && rendered.ends_with("\n\n# Store diff"),
+        "{rendered}"
+    );
+
+    let ancestry = parsed(VcsOp::Ancestry, "branch=agent/x").unwrap();
+    assert_eq!(ancestry.to.as_deref(), Some("agent/x"));
+    let log = parsed(VcsOp::Log, "branch=agent/x&file=a.rs").unwrap();
+    assert_eq!(
+        (log.to.as_deref(), log.path.as_deref()),
+        (Some("agent/x"), Some("a.rs"))
+    );
+    let blame = parsed(VcsOp::Blame, "branch=agent/x&file=a.rs").unwrap();
+    assert_eq!(
+        (blame.rev.as_deref(), blame.path.as_deref()),
+        (Some("agent/x"), Some("a.rs"))
+    );
+    assert_eq!(blame.adjustments.len(), 2);
+
+    // Ancestry compares whole revisions, so `path` means nothing there: it is
+    // refused in the form the read layer reports as an ignored key.
+    assert!(parsed(VcsOp::Ancestry, "path=a.rs")
+        .unwrap_err()
+        .starts_with("Unsupported query parameter 'path'"));
+    // A query with no alias reports nothing.
+    assert!(parsed(VcsOp::Diff, "to=agent/x")
+        .unwrap()
+        .adjustments
+        .is_empty());
+}
+
+/// An alias beside the key it means could be either value: refused naming
+/// both, never resolved by picking one.
+#[test]
+fn an_alias_beside_the_key_it_means_is_refused_naming_both() {
+    let refused = parsed(VcsOp::Diff, "branch=agent/x&to=agent/y").unwrap_err();
+    assert!(
+        refused.contains("`branch=agent/x`") && refused.contains("`to=agent/y`"),
+        "{refused}"
+    );
+    assert!(!refused.starts_with("Unsupported query parameter"));
+    let refused = parsed(VcsOp::Diff, "path=a.rs&file=b.rs").unwrap_err();
+    assert!(refused.contains("`path=a.rs`") && refused.contains("`file=b.rs`"));
+    let refused = parsed(VcsOp::Blame, "path=a.rs&branch=x&rev=y").unwrap_err();
+    assert!(refused.contains("`branch=x`") && refused.contains("`rev=y`"));
+}
+
+/// A JSON answer carries its adjustments as a field, so it still parses.
+#[test]
+fn a_json_answer_carries_its_adjustments_as_a_field() {
+    let query = parsed(VcsOp::Diff, "branch=agent/x&format=json").unwrap();
+    let body = with_adjustments(r#"{"files":[]}"#.to_string(), &query);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["files"], serde_json::json!([]));
+    assert!(json["adjusted"][0]
+        .as_str()
+        .unwrap()
+        .contains("`to=agent/x`"));
+}
+
+/// A caller with no branch of its own defaults both endpoints to the default
+/// branch; that comparison is refused with an example rather than answered
+/// as "no changes". Naming either endpoint makes the request complete.
+#[test]
+fn a_defaulted_range_from_a_branchless_caller_is_refused_with_an_example() {
+    let main = endpoint("main", "5384310f5384310f5384310f5384310f5384310f");
+    let branch = endpoint("agent/x", "2222222222222222222222222222222222222222");
+    let bare = parsed(VcsOp::Diff, "").unwrap();
+    let refused = refuse_unnamed_self_range(VcsOp::Diff, "cairn", &bare, &main, &main).unwrap_err();
+    assert!(
+        refused.contains("`cairn://p/cairn/vcs/diff?to=<branch>`"),
+        "{refused}"
+    );
+    assert!(
+        refuse_unnamed_self_range(VcsOp::Ancestry, "cairn", &bare, &main, &main)
+            .unwrap_err()
+            .contains("vcs/ancestry?to=<branch>")
+    );
+    // A node with its own branch answers a bare read.
+    assert!(refuse_unnamed_self_range(VcsOp::Diff, "cairn", &bare, &main, &branch).is_ok());
+    // An explicit endpoint is a complete request, even one naming main.
+    for named in ["to=main", "from=main", "branch=main"] {
+        let query = parsed(VcsOp::Diff, named).unwrap();
+        assert!(
+            refuse_unnamed_self_range(VcsOp::Diff, "cairn", &query, &main, &main).is_ok(),
+            "{named}"
+        );
+    }
+}
+
 /// The production path of this family may not take the store lock, spawn a
 /// subprocess, drive the jj CLI, or prepare a branch. Coordinate reads do not
 /// initialize stores or repair conflicted names.

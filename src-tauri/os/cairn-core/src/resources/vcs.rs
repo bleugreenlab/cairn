@@ -22,6 +22,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 
 use cairn_codec::diff::render_commit_diff;
 use cairn_codec::objects::ObjectStore;
+use cairn_common::adjustment::{self, Adjustment};
 use cairn_common::query::QueryParam;
 use cairn_vcs::history::{self, HistoryError};
 use globset::GlobBuilder;
@@ -92,6 +93,92 @@ impl VcsOp {
             Self::Blame => &["rev", "path", "lines", "format"],
         }
     }
+
+    /// A key this operation does not read under that name but means exactly
+    /// one key it does, with why. A key with no single meaning here (`path` on
+    /// ancestry, which compares whole revisions) has none and is refused, so
+    /// the read layer reports it ignored.
+    fn alias(self, key: &str) -> Option<(&'static str, &'static str)> {
+        match (self, key) {
+            (Self::Diff | Self::Ancestry | Self::Log, "branch") => Some(("to", BRANCH_MEANS_TO)),
+            (Self::Blame, "branch") => Some(("rev", BRANCH_MEANS_REV)),
+            (Self::Diff, "path") => Some(("file", PATH_MEANS_FILE)),
+            (Self::Log | Self::Blame, "file") => Some(("path", FILE_MEANS_PATH)),
+            _ => None,
+        }
+    }
+}
+
+const BRANCH_MEANS_TO: &str =
+    "the vcs resources name the revision they read `to`; `from` keeps its default";
+const BRANCH_MEANS_REV: &str = "vcs/blame names the revision it reads `rev`";
+const PATH_MEANS_FILE: &str = "vcs/diff narrows to one path with `file`";
+const FILE_MEANS_PATH: &str = "this resource narrows to one path with `path`";
+
+/// `params` with every alias renamed to the key it means, and one adjustment
+/// per rename. An alias given beside the key it means could be either value,
+/// so that is refused naming both.
+fn resolve_aliases(
+    op: VcsOp,
+    params: &[QueryParam],
+) -> Result<(Vec<QueryParam>, Vec<Adjustment>), String> {
+    let mut resolved = Vec::with_capacity(params.len());
+    let mut adjustments = Vec::new();
+    for param in params {
+        let Some((meant, reason)) = op.alias(&param.key) else {
+            resolved.push(param.clone());
+            continue;
+        };
+        if let Some(named) = params.iter().find(|other| other.key == meant) {
+            return Err(format!(
+                "vcs/{} was given both `{}={}` and `{meant}={}`: here `{}` means `{meant}`, so \
+                 the two name one key with different values. Keep one.",
+                op.name(),
+                param.key,
+                param.value,
+                named.value,
+                param.key,
+            ));
+        }
+        adjustments.push(Adjustment::new(
+            format!("?{}", param.key),
+            format!("`{}={}`", param.key, param.value),
+            format!("`{meant}={}`", param.value),
+            reason,
+        ));
+        resolved.push(QueryParam {
+            key: meant.to_string(),
+            value: param.value.clone(),
+        });
+    }
+    Ok((resolved, adjustments))
+}
+
+/// `body` with the query's adjustments reported first: as `Adjusted:` lines
+/// above Markdown, or as an `adjusted` array in a JSON object, so a
+/// `format=json` answer still parses.
+fn with_adjustments(body: String, query: &VcsQuery) -> String {
+    if query.adjustments.is_empty() {
+        return body;
+    }
+    if !query.json {
+        return format!("{}\n\n{body}", adjustment::render(&query.adjustments));
+    }
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(mut object)) => {
+            object.insert(
+                "adjusted".to_string(),
+                query
+                    .adjustments
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            serde_json::to_string_pretty(&object).unwrap_or(body)
+        }
+        _ => body,
+    }
 }
 
 /// One query's parameters, validated before anything is resolved.
@@ -112,6 +199,8 @@ struct VcsQuery {
     offset: usize,
     json: bool,
     limits: ReadLimits,
+    /// Aliased keys read as the key they mean, reported with the answer.
+    adjustments: Vec<Adjustment>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +221,8 @@ enum DiffView {
 }
 
 fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<VcsQuery, String> {
+    let (params, adjustments) = resolve_aliases(op, params)?;
+    let params = params.as_slice();
     let mut query = VcsQuery {
         from: None,
         to: None,
@@ -147,6 +238,7 @@ fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<V
         offset: 0,
         json: false,
         limits,
+        adjustments,
     };
     let mut requested_limit = None;
     let mut view = None;
@@ -321,7 +413,8 @@ async fn resolve_caller(
 ) -> Result<Endpoint, String> {
     if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Err(format!(
-            "{key}= is required: this read has no calling node whose branch could default it"
+            "{key}= is required: this read has no calling node whose branch could default it. \
+             Name the revision, e.g. `?{key}=<branch>`."
         ));
     }
     let resolution = resolve_current_for_read(orch, request)
@@ -386,6 +479,33 @@ async fn resolve_or_default(
     }
 }
 
+/// Refuse a comparison whose endpoints were both defaulted onto one revision.
+///
+/// With neither named, `from` is the caller's base and `to` its own branch. A
+/// caller with no branch of its own (a thread works on the default branch)
+/// defaults both to the same revision, and the answer would be a confident
+/// "no changes" to a question nobody asked. Naming either endpoint makes the
+/// request complete.
+fn refuse_unnamed_self_range(
+    op: VcsOp,
+    project: &str,
+    query: &VcsQuery,
+    from: &Endpoint,
+    to: &Endpoint,
+) -> Result<(), String> {
+    if query.from.is_some() || query.to.is_some() || from.resolution.rev != to.resolution.rev {
+        return Ok(());
+    }
+    let rev = &to.resolution.rev;
+    let op = op.name();
+    Err(format!(
+        "vcs/{op} needs to=: the calling node has no branch of its own (it works on `{rev}`), \
+         so to= and from= would both default to `{rev}` and the answer would compare `{rev}` \
+         with itself. Name the revision to compare, e.g. \
+         `cairn://p/{project}/vcs/{op}?to=<branch>` (from= defaults to `{rev}`)."
+    ))
+}
+
 pub(super) async fn read_vcs(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -409,7 +529,10 @@ pub(super) async fn read_vcs(
         VcsOp::Log => read_log(orch, request, project, &project_id, &query).await,
         VcsOp::Blame => read_blame(orch, request, project, &project_id, &query).await,
     };
-    result.unwrap_or_else(|error| error)
+    match result {
+        Ok(body) => with_adjustments(body, &query),
+        Err(error) => error,
+    }
 }
 
 /// A computation in progress for one answer key, shared by every read that
@@ -697,6 +820,7 @@ async fn read_diff(
 
     let from = resolve_from(orch, request, project_id, query.from.as_deref()).await?;
     let to = resolve_or_default(orch, request, project_id, "to", query.to.as_deref()).await?;
+    refuse_unnamed_self_range(VcsOp::Diff, project, query, &from, &to)?;
     let store = to.resolution.repository_path.clone();
     let objects = to.resolution.object_repository_path.clone();
     let from_id = from.commit().to_string();
@@ -1018,7 +1142,12 @@ pub(super) async fn read_log_page(
     let query = parse_query(VcsOp::Log, params, limits)?;
     let db = orch.db.for_project(project).await;
     let project_id = project_id_by_key(&db, project).await?;
-    log_record_page(orch, request, project, &project_id, &query).await
+    let mut page = log_record_page(orch, request, project, &project_id, &query).await?;
+    let before = page.body.lines().count();
+    page.body = with_adjustments(page.body, &query);
+    let added = page.body.lines().count().saturating_sub(before);
+    page.prelude_lines = page.prelude_lines.map(|lines| lines + added);
+    Ok(page)
 }
 
 async fn read_log(
@@ -1205,6 +1334,7 @@ async fn read_ancestry(
 ) -> Result<String, String> {
     let from = resolve_from(orch, request, project_id, query.from.as_deref()).await?;
     let to = resolve_or_default(orch, request, project_id, "to", query.to.as_deref()).await?;
+    refuse_unnamed_self_range(VcsOp::Ancestry, project, query, &from, &to)?;
     let store = to.resolution.repository_path.clone();
     let (from_id, to_id) = (from.commit().to_string(), to.commit().to_string());
     let cap = bound(query.limits, COUNT_CAP);
