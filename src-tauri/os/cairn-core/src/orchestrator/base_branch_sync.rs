@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt as _;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 
 use crate::orchestrator::Orchestrator;
@@ -464,6 +465,10 @@ impl Drop for InFlight<'_> {
 /// `still_behind` says origin moved again meanwhile. A caller that finds a sync
 /// already running waits for it instead of starting a second: the running
 /// sync's recheck covers any tip observed while it worked.
+///
+/// A pass that panics is a failed pass: it is recorded like any other sync
+/// failure, so the branch's state says why the store is behind, and the next
+/// observation retries.
 async fn drive<P, PF, B, BF>(
     registry: &BaseBranchSyncRegistry,
     project_id: &str,
@@ -487,7 +492,11 @@ async fn drive<P, PF, B, BF>(
     };
     for _ in 0..MAX_PASSES_PER_SYNC {
         registry.mark_started(project_id, branch, Utc::now());
-        match pass().await {
+        let outcome = std::panic::AssertUnwindSafe(pass())
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| Err(format!("the sync panicked: {}", panic_text(&*panic))));
+        match outcome {
             Ok(()) => registry.record_sync_success(project_id, branch),
             Err(error) => {
                 registry.record_sync_error(project_id, branch, &error, Utc::now());
@@ -502,6 +511,14 @@ async fn drive<P, PF, B, BF>(
         "sync of `{branch}` for project {project_id} still behind origin after \
          {MAX_PASSES_PER_SYNC} passes; the next observation will retry"
     );
+}
+
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|said| (*said).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
 }
 
 /// Bring the store's copy of `branch` to origin's tip and reconcile everything

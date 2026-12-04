@@ -11,6 +11,7 @@
 //! jj-lib futures are not `Send`, so each query runs to completion on a
 //! dedicated thread, the same pattern [`crate::merge_base`] uses.
 
+use crate::ancestry::CheckedAncestry as _;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
@@ -214,9 +215,9 @@ where
     .map_err(repository_error)?
 }
 
-/// Parse `hex` and confirm the index holds it. `DefaultIndex::is_ancestor`
-/// unwraps its position lookup, so an id that skipped this guard would panic
-/// rather than fail.
+/// Parse `hex` and confirm the index holds it, so an unknown coordinate is
+/// reported as [`HistoryError::UnknownCommit`] rather than as a repository
+/// error from the ancestry query.
 fn indexed_commit(repo: &dyn Repo, hex: &str) -> Result<CommitId, HistoryError> {
     let hex = hex.trim();
     let id =
@@ -263,10 +264,10 @@ pub async fn ancestry(
         let to_id = indexed_commit(repo.as_ref(), &to)?;
         let index = repo.index();
         let from_in_to = index
-            .is_ancestor(&from_id, &to_id)
+            .checked_is_ancestor(&from_id, &to_id)
             .map_err(repository_error)?;
         let to_in_from = index
-            .is_ancestor(&to_id, &from_id)
+            .checked_is_ancestor(&to_id, &from_id)
             .map_err(repository_error)?;
         let merge_base = best_common_ancestor(repo.as_ref(), &from_id, &to_id)
             .map_err(HistoryError::Repository)?;
@@ -293,8 +294,8 @@ pub async fn ancestry(
 /// Unknown coordinates are errors, never "false", and the repository view is
 /// not merged or published.
 ///
-/// This is the one indexed ancestry query (it absorbed `is_ancestor`). It
-/// passes `repo.as_ref()` because [`with_repo`] hands the closure a
+/// This is the one public indexed ancestry query (it absorbed
+/// `is_ancestor`). It passes `repo.as_ref()` because [`with_repo`] hands the closure a
 /// `Box<dyn Repo>`, and `&Box<dyn Repo>` does not coerce to `&dyn Repo`.
 pub async fn contains(
     repository_path: &Path,
@@ -307,7 +308,7 @@ pub async fn contains(
         let ancestor = indexed_commit(repo.as_ref(), &ancestor)?;
         let descendant = indexed_commit(repo.as_ref(), &descendant)?;
         repo.index()
-            .is_ancestor(&ancestor, &descendant)
+            .checked_is_ancestor(&ancestor, &descendant)
             .map_err(repository_error)
     })
     .await

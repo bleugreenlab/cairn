@@ -2,6 +2,7 @@
 //!
 //! Captures never reconcile operation heads or change bookmarks. The snapshot
 //! owns a reclamation lease until computation and installation have finished.
+use crate::ancestry::CheckedAncestry as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -178,7 +179,7 @@ impl BranchAdvanceSnapshot {
         let ancestor = self
             .repo
             .index()
-            .is_ancestor(&base, &head)
+            .checked_is_ancestor(&base, &head)
             .map_err(compute_error)?;
         deadline.check()?;
         if !ancestor {
@@ -244,7 +245,7 @@ impl BranchAdvanceSnapshot {
             if self
                 .repo
                 .index()
-                .is_ancestor(&id, &head)
+                .checked_is_ancestor(&id, &head)
                 .map_err(compute_error)?
             {
                 reachable.push(commit.clone());
@@ -375,7 +376,7 @@ pub fn capture_branch_onto(
     let on_base = snapshot
         .repo
         .index()
-        .is_ancestor(&destination_id, &live)
+        .checked_is_ancestor(&destination_id, &live)
         .map_err(|error| AdvanceCaptureError::Repository(error.to_string()))?;
     if !on_base {
         return Err(AdvanceCaptureError::DestinationOffBase {
@@ -665,7 +666,7 @@ pub fn origin_copy_is_superseded_with_accepted(
             }
             if !repo
                 .index()
-                .is_ancestor(&head_after, &local)
+                .checked_is_ancestor(&head_after, &local)
                 .map_err(compute_error)?
             {
                 continue;
@@ -1250,11 +1251,11 @@ async fn compute_merge_candidate(
     deadline.check()?;
     let already_current = repo
         .index()
-        .is_ancestor(base.id(), ours.id())
+        .checked_is_ancestor(base.id(), ours.id())
         .map_err(compute_error)?;
     let fast_forward = repo
         .index()
-        .is_ancestor(ours.id(), base.id())
+        .checked_is_ancestor(ours.id(), base.id())
         .map_err(compute_error)?;
     deadline.check()?;
     let mut overlapping = Vec::new();
@@ -1270,7 +1271,7 @@ async fn compute_merge_candidate(
     } else {
         let bases = repo
             .index()
-            .common_ancestors(
+            .checked_common_ancestors(
                 std::slice::from_ref(ours.id()),
                 std::slice::from_ref(base.id()),
             )
@@ -1294,9 +1295,11 @@ async fn compute_merge_candidate(
                 let index = repo.index();
                 if id != *graph_fork.id()
                     && index
-                        .is_ancestor(graph_fork.id(), &id)
+                        .checked_is_ancestor(graph_fork.id(), &id)
                         .map_err(compute_error)?
-                    && index.is_ancestor(&id, base.id()).map_err(compute_error)?
+                    && index
+                        .checked_is_ancestor(&id, base.id())
+                        .map_err(compute_error)?
                 {
                     recorded.push(id);
                 }
@@ -1552,7 +1555,7 @@ fn newest_recorded(
         for other in ids {
             if !repo
                 .index()
-                .is_ancestor(other, candidate)
+                .checked_is_ancestor(other, candidate)
                 .map_err(compute_error)?
             {
                 contains_all = false;
@@ -1758,7 +1761,7 @@ fn base_side_history(
         deadline.check()?;
         if repo
             .index()
-            .is_ancestor(current.id(), fork.id())
+            .checked_is_ancestor(current.id(), fork.id())
             .map_err(compute_error)?
         {
             break;
@@ -1815,7 +1818,7 @@ pub fn compute_default_landing(
     if !snapshot
         .repo
         .index()
-        .is_ancestor(&target_id, &source_id)
+        .checked_is_ancestor(&target_id, &source_id)
         .map_err(|error| error.to_string())?
     {
         return Err("landing source does not contain its exact target".into());
@@ -2006,7 +2009,7 @@ pub(super) fn compute_branch_squash(
                     .get_commit(&CommitId::try_from_hex(&snapshot.coordinate.base)
                         .ok_or_else(|| compute_error("invalid squash base"))?)
                     .map_err(compute_error)?;
-                if !snapshot.repo.index().is_ancestor(base.id(), source.id()).map_err(compute_error)? {
+                if !snapshot.repo.index().checked_is_ancestor(base.id(), source.id()).map_err(compute_error)? {
                     return Err(compute_error(format!(
                         "flatten guard: branch `{}` does not descend from dest `{}`; refusing to re-parent a stale tree",
                         snapshot.coordinate.branch, snapshot.coordinate.base,
@@ -2045,7 +2048,7 @@ pub(super) fn compute_branch_squash(
                             return Err(AdvanceComputeError::UnknownEvidence { commit: predecessor.hex() });
                         }
                         if snapshot.repo.index().has_id(predecessor).map_err(compute_error)?
-                            && snapshot.repo.index().is_ancestor(predecessor, base.id()).map_err(compute_error)?
+                            && snapshot.repo.index().checked_is_ancestor(predecessor, base.id()).map_err(compute_error)?
                         {
                             continue;
                         }
@@ -2286,7 +2289,7 @@ pub(crate) fn branch_tip_divergent(
             }
             if repo
                 .index()
-                .is_ancestor(other, anchor)
+                .checked_is_ancestor(other, anchor)
                 .map_err(|error| error.to_string())?
             {
                 owned = true;
@@ -2320,7 +2323,7 @@ async fn replay_boundaries(
         deadline.check()?;
         if !repo
             .index()
-            .is_ancestor(head.id(), &anchor)
+            .checked_is_ancestor(head.id(), &anchor)
             .map_err(compute_error)?
         {
             independent.push(anchor);
@@ -2367,7 +2370,7 @@ async fn replay_boundaries(
             .skip(1)
             .map(|id| {
                 repo.index()
-                    .is_ancestor(id, base.id())
+                    .checked_is_ancestor(id, base.id())
                     .map_err(compute_error)
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -2588,7 +2591,7 @@ fn exact_base_successor(
         deadline.check()?;
         if !repo
             .index()
-            .is_ancestor(id, base.id())
+            .checked_is_ancestor(id, base.id())
             .map_err(compute_error)?
         {
             continue;
@@ -2604,13 +2607,13 @@ fn exact_base_successor(
         if let Some(chosen) = &successor {
             if repo
                 .index()
-                .is_ancestor(id, chosen)
+                .checked_is_ancestor(id, chosen)
                 .map_err(compute_error)?
             {
                 successor = Some(id.clone());
             } else if !repo
                 .index()
-                .is_ancestor(chosen, id)
+                .checked_is_ancestor(chosen, id)
                 .map_err(compute_error)?
             {
                 ambiguous = true;
@@ -2676,11 +2679,11 @@ fn recorded_integration_parent(
         deadline.check()?;
         if repo
             .index()
-            .is_ancestor(&id, destination.id())
+            .checked_is_ancestor(&id, destination.id())
             .map_err(compute_error)?
             && !repo
                 .index()
-                .is_ancestor(&id, old_parent)
+                .checked_is_ancestor(&id, old_parent)
                 .map_err(compute_error)?
         {
             recorded.push(id);
@@ -2868,7 +2871,7 @@ fn prove_merge_collapse(
             && !dropped.contains(parent)
             && !repo
                 .index()
-                .is_ancestor(parent, base.id())
+                .checked_is_ancestor(parent, base.id())
                 .map_err(compute_error)?
         {
             return Err(refusal());
@@ -3157,7 +3160,7 @@ async fn exact_source_drops(
             || predecessors.contains(old.id())
             || repo
                 .index()
-                .is_ancestor(old.id(), head.id())
+                .checked_is_ancestor(old.id(), head.id())
                 .map_err(compute_error)?
         {
             continue;
@@ -3186,7 +3189,7 @@ fn validate_removed_claims(
         let id = indexed_evidence(repo, claim)?;
         if repo
             .index()
-            .is_ancestor(&id, head.id())
+            .checked_is_ancestor(&id, head.id())
             .map_err(compute_error)?
         {
             return Err(AdvanceComputeError::Repository(format!(
@@ -3517,11 +3520,11 @@ async fn compute_candidate(
     // the live operation head. This read cannot auto-reconcile concurrent ops.
     let needs_rebase = !repo
         .index()
-        .is_ancestor(base.id(), ours.id())
+        .checked_is_ancestor(base.id(), ours.id())
         .map_err(compute_error)?
         && !repo
             .index()
-            .is_ancestor(ours.id(), base.id())
+            .checked_is_ancestor(ours.id(), base.id())
             .map_err(compute_error)?;
     let commits = branch_commits(repo.as_ref(), ours.id(), base.id(), deadline, None).await?;
     let flagged_in_history = commits
@@ -3601,12 +3604,12 @@ async fn compute_candidate(
     });
     if !repo
         .index()
-        .is_ancestor(base.id(), ours.id())
+        .checked_is_ancestor(base.id(), ours.id())
         .map_err(compute_error)?
     {
         if repo
             .index()
-            .is_ancestor(ours.id(), base.id())
+            .checked_is_ancestor(ours.id(), base.id())
             .map_err(compute_error)?
         {
             candidate = base.clone();
@@ -3635,7 +3638,7 @@ async fn compute_candidate(
                     if transaction
                         .repo()
                         .index()
-                        .is_ancestor(&parent, base.id())
+                        .checked_is_ancestor(&parent, base.id())
                         .map_err(compute_error)?
                     {
                         parent = base.id().clone();
@@ -3728,7 +3731,7 @@ async fn compute_candidate(
     if transaction
         .repo()
         .index()
-        .is_ancestor(candidate.id(), base.id())
+        .checked_is_ancestor(candidate.id(), base.id())
         .map_err(compute_error)?
     {
         candidate = base.clone();
@@ -3933,7 +3936,7 @@ async fn compute_candidate(
     if !transaction
         .repo()
         .index()
-        .is_ancestor(base.id(), head.id())
+        .checked_is_ancestor(base.id(), head.id())
         .map_err(compute_error)?
     {
         return Err(compute_error(
@@ -4071,7 +4074,7 @@ pub fn install_branch_advance_local(
         if !transaction
             .repo()
             .index()
-            .is_ancestor(&base, candidate.head.id())
+            .checked_is_ancestor(&base, candidate.head.id())
             .map_err(|error| error.to_string())?
         {
             return Err("detached candidate does not include its captured base".to_string());

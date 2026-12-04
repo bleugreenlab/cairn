@@ -1,0 +1,8 @@
+# jj-lib's default index unwraps a commit's position, so asking it about a
+# commit id it has not imported (a Git commit present in the backing repository
+# but not yet imported into jj) panics instead of returning an error. Every
+# ancestry query goes through `crate::ancestry`, which checks each id first.
+disallowed-methods = [
+    { path = "jj_lib::index::Index::is_ancestor", reason = "panics on a commit id jj has not imported; use crate::ancestry::is_ancestor" },
+    { path = "jj_lib::index::Index::common_ancestors", reason = "panics on a commit id jj has not imported; use crate::ancestry::common_ancestors" },
+]

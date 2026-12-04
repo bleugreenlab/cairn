@@ -5,12 +5,14 @@
 //! `cairn-core` or its database. The `jj` driver shares publication and export
 //! contracts with the embedded transactions; hosts supply checkout repair policy.
 
+mod ancestry;
 pub mod checkout;
 pub mod git;
 pub mod history;
 pub mod jj;
 pub mod parse_gate;
 
+use ancestry::CheckedAncestry as _;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -539,7 +541,7 @@ async fn publish_logical_head_inner(
                 .map_err(|error| format!("read revert commit `{commit}`: {error}"))?;
             if !repo
                 .index()
-                .is_ancestor(&commit_id, &expected_id)
+                .checked_is_ancestor(&commit_id, &expected_id)
                 .map_err(|error| format!("check revert commit reachability: {error}"))?
             {
                 return Err(format!(
@@ -1444,7 +1446,8 @@ pub struct CommitStamp {
     /// Whether the stamped commit is, or descends from, the commit `contains`
     /// named. `Some(false)` when that commit is not in the store at all, since
     /// a commit the store has never seen cannot be in what it served. `None`
-    /// when nothing was asked or the id was not a commit id.
+    /// when nothing was asked, the id was not a commit id, or the stamped
+    /// commit is readable but not yet imported into the store's index.
     pub contains: Option<bool>,
 }
 
@@ -1478,10 +1481,20 @@ pub async fn commit_stamp(
                 let contains = match contains.as_deref().map(CommitId::try_from_hex) {
                     None | Some(None) => None,
                     Some(Some(ancestor)) if ancestor == id => Some(true),
-                    Some(Some(ancestor)) => Some(
-                        repo.index().has_id(&ancestor).unwrap_or(false)
-                            && repo.index().is_ancestor(&ancestor, &id).unwrap_or(false),
-                    ),
+                    // The stamped commit itself can be readable from Git yet
+                    // absent from the index (see `ancestry`): nothing is known
+                    // about what it contains until an import adds it. Once it is
+                    // indexed, so is every ancestor, so an `ancestor` the index
+                    // lacks is genuinely not contained.
+                    Some(Some(ancestor)) => {
+                        match repo.index().checked_is_ancestor(&ancestor, &id) {
+                            Ok(contains) => Some(contains),
+                            Err(ancestry::AncestryError::NotIndexed(missing)) if missing == id => {
+                                None
+                            }
+                            Err(_) => Some(false),
+                        }
+                    }
                 };
                 Ok(CommitStamp {
                     committed_at,
@@ -2049,10 +2062,7 @@ async fn merge_base_inner(
 
 /// The one fork-point rule every merge-base answer in this crate shares: the
 /// best common ancestor with the lowest hex id, or `None` when the two commits
-/// share only jj's virtual root.
-///
-/// Both ids must already be in the index; `common_ancestors` does not guard
-/// against an unknown id.
+/// share only jj's virtual root. An id the index does not hold is an error.
 pub(crate) fn best_common_ancestor(
     repo: &dyn jj_lib::repo::Repo,
     left: &CommitId,
@@ -2060,7 +2070,7 @@ pub(crate) fn best_common_ancestor(
 ) -> Result<Option<CommitId>, String> {
     let mut bases = repo
         .index()
-        .common_ancestors(std::slice::from_ref(left), std::slice::from_ref(right))
+        .checked_common_ancestors(std::slice::from_ref(left), std::slice::from_ref(right))
         .map_err(|error| error.to_string())?;
     // jj's virtual root commit is the ancestor of every commit in the index, so
     // genuinely unrelated histories "share" it. It is not a real Git object and
@@ -2824,6 +2834,33 @@ mod tests {
             runtime().block_on(commit_stamp(dir.path(), "not-hex", None)),
             Err(CoordinateResolutionError::Invalid(_))
         ));
+    }
+
+    /// The base-branch poll compares origin's new tip with the store's copy
+    /// before the sync imports it. Origin's tip is often already in the backing
+    /// Git repository, so jj reads it ("unimported Git commit found") while its
+    /// index does not hold it, and jj-lib's index unwraps the missing position.
+    #[test]
+    fn commit_stamp_of_a_git_commit_jj_has_not_imported_is_unknown_not_a_panic() {
+        let (dir, _, _, _) = fixture();
+        let path = dir.path().to_str().unwrap();
+        let head = command("git", &["-C", path, "rev-parse", "HEAD"]);
+        let unimported = delta_commit(dir.path(), &head, "origin moved\n");
+        let stamp = |commit: &str, contains: &str| {
+            runtime()
+                .block_on(commit_stamp(dir.path(), commit, Some(contains)))
+                .unwrap_or_else(|error| panic!("stamping {commit} failed: {error}"))
+        };
+        assert_eq!(
+            stamp(&unimported, &head).contains,
+            None,
+            "what a commit the index does not hold yet contains is unknown until it is imported"
+        );
+        assert_eq!(
+            stamp(&head, &unimported).contains,
+            Some(false),
+            "an indexed commit does not contain a commit its index lacks"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Explicit, loss-checked recovery of a conflicted branch from a clean source.
 //! No commits are rewritten: descendants and sibling bookmarks stay untouched.
+use crate::ancestry::CheckedAncestry as _;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::commit::Commit;
@@ -199,7 +200,7 @@ pub fn rebuild_flagged_branch(
         crate::require_clean_logical_tree(&base.tree(), "rebuild base").await?;
         let fork = repo.store().get_commit(&source_base_id).map_err(|e| e.to_string())?;
         crate::require_clean_logical_tree(&fork.tree(), "owner-attested source base").await?;
-        if repo.index().common_ancestors(std::slice::from_ref(&source_base_id), std::slice::from_ref(&source_id))
+        if repo.index().checked_common_ancestors(std::slice::from_ref(&source_base_id), std::slice::from_ref(&source_id))
             .map_err(|e| e.to_string())? != vec![source_base_id.clone()] {
             return Err("rebuild source_base is not an ancestor of source_commit".to_string());
         }

@@ -177,22 +177,20 @@ async fn a_failed_pass_records_the_error_and_a_later_success_clears_it() {
 }
 
 #[tokio::test]
-async fn a_panicking_pass_does_not_wedge_the_project() {
-    let registry = Arc::new(BaseBranchSyncRegistry::default());
-    let panicking = registry.clone();
-    let joined = cairn_common::task::spawn(async move {
-        drive(
-            &panicking,
-            "p",
-            "main",
-            || async { panic!("pass blew up") },
-            || async { false },
-        )
-        .await;
-    })
+async fn a_panicking_pass_is_recorded_as_a_failed_sync_and_does_not_wedge_the_project() {
+    let registry = BaseBranchSyncRegistry::default();
+    drive(
+        &registry,
+        "p",
+        "main",
+        || async { panic!("pass blew up") },
+        || async { true },
+    )
     .await;
-    assert!(joined.is_err());
     assert!(!registry.in_flight("p", "main"));
+    let error = registry.snapshot("p", "main").unwrap().last_error.unwrap();
+    assert_eq!(error.phase, Phase::Sync);
+    assert_eq!(error.message, "the sync panicked: pass blew up");
     let ran = AtomicBool::new(false);
     drive(
         &registry,
@@ -206,6 +204,7 @@ async fn a_panicking_pass_does_not_wedge_the_project() {
     )
     .await;
     assert!(ran.load(Ordering::SeqCst));
+    assert_eq!(registry.snapshot("p", "main").unwrap().last_error, None);
 }
 
 // ---------------------------------------------------------------------------
