@@ -699,7 +699,9 @@ impl Orchestrator {
             return;
         };
         let orch = self.clone();
-        cairn_common::task::spawn(async move {
+        // Turn completion also calls this from the ACP reader's std thread.
+        // Usage refresh must not depend on that caller having entered Tokio.
+        self.spawn_detached(async move {
             let _reservation = reservation;
             let snapshot = match tokio::time::timeout(
                 super::usage_refresh::USAGE_REFRESH_TIMEOUT,

@@ -1391,6 +1391,75 @@ mod tests {
         assert!(refuse_off_provider("claude", Some("sonnet")).is_ok());
     }
 
+    #[tokio::test]
+    async fn agy_success_settles_from_reader_thread_when_usage_needs_refresh() {
+        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let db = orch.db.local.clone();
+        db.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','P','/tmp/agy-success',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at)
+               VALUES('j','p','running',1,1);
+             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+               VALUES('s','j','agy','open',1,1,1);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r','p','j','s','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t','s','r','j',1,'running','initial',1,1);
+             UPDATE jobs SET current_turn_id='t',current_session_id='s' WHERE id='j';",
+        ).await.unwrap();
+        let process = crate::agent_process::process::ActiveProcess::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Some("s".into()),
+            Some("j".into()),
+        );
+        orch.process_state
+            .register_process("r".into(), process)
+            .unwrap();
+        orch.process_state.begin_turn("r", "t");
+        let host = AgyReaderHost {
+            transcripts: super::super::transcript_host::SessionTranscriptHost {
+                orch: orch.clone(),
+                emitter: orch.services.emitter.clone(),
+                run_id: "r".into(),
+                session_id: Some("s".into()),
+                run_db: db.clone(),
+            },
+        };
+        // ACP readers are std threads without an entered runtime. Keep this
+        // current-thread runtime unpolled during completion, so the detached
+        // usage probe cannot run a real CLI or hold up turn settlement.
+        let state = thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            host.complete(AgyTurnEnd::Completed, false);
+            run_backend_db(AGY_BACKEND_NAME, async move {
+                db.read(|conn| {
+                    Box::pin(async move {
+                        let mut rows = conn
+                            .query("SELECT state FROM turns WHERE id='t'", ())
+                            .await?;
+                        rows.next().await?.unwrap().text(0)
+                    })
+                })
+                .await
+                .map_err(|error| error.to_string())
+            })
+            .unwrap()
+        })
+        .join()
+        .expect("successful ACP completion must not panic");
+        assert!(orch.process_state.is_warm("r"));
+        assert_eq!(orch.process_state.get_current_turn_id("r"), None);
+        assert!(orch
+            .provider_usage_captures
+            .lock()
+            .unwrap()
+            .contains(&("agy".to_string(), "agy".to_string())));
+        assert_eq!(state, "complete");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to_warm() {
         let orch = crate::orchestrator::models::tests::bare_orchestrator().await;

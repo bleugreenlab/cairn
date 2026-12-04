@@ -321,13 +321,14 @@ impl AgyRuntime {
                     host_interrupted,
                     ..
                 } => {
+                    let turn_id = self.process_state.get_current_turn_id(run_id);
+                    watchdog.turn_settled(turn_id.as_deref());
                     self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
                     let counts = usage
                         .as_ref()
                         .map(|usage| TokenCounts::from(&cairn_models::usage::metered(usage)))
                         .unwrap_or_default();
                     let settled = std::mem::take(&mut turn);
-                    let turn_id = self.process_state.get_current_turn_id(run_id);
                     let (event_type, is_error) = match status {
                         TurnStatus::Completed => ("result:success", false),
                         TurnStatus::Interrupted => ("result:interrupted", false),
@@ -354,7 +355,6 @@ impl AgyRuntime {
                                 .unwrap_or_else(|| ids::mint_child(run_id)),
                         ),
                     );
-                    watchdog.turn_settled();
                     let message = error.unwrap_or_else(|| {
                         "Antigravity ended the turn without saying why".to_string()
                     });
@@ -589,10 +589,55 @@ fn system_init(
 /// settled turn disarms the lease, and an expired lease hands recovery to
 /// [`AgyHost::recover_watchdog`].
 struct TurnWatchdog {
-    state: Arc<Mutex<ClaudeTurnProgressWatchdog>>,
+    state: Arc<Mutex<AgyWatchdogState>>,
     lease: Arc<Mutex<Option<WatchdogIdentity>>>,
     alive: Arc<AtomicBool>,
     db: Arc<LocalDb>,
+}
+
+struct AgyWatchdogState {
+    clock: ClaudeTurnProgressWatchdog,
+    // A host may leave its current-turn marker in place after the reader settles.
+    // Keep tombstones for this process, including across stale poll snapshots.
+    settled_turns: HashSet<String>,
+}
+
+struct WatchdogProcess<'a> {
+    run_id: &'a str,
+    session_id: Option<&'a str>,
+    boot_id: &'a str,
+}
+
+impl AgyWatchdogState {
+    fn poll(
+        &mut self,
+        current_turn: Option<&str>,
+        now: Instant,
+        db: &Arc<LocalDb>,
+        lease: &Arc<Mutex<Option<WatchdogIdentity>>>,
+        process: WatchdogProcess<'_>,
+    ) -> Option<String> {
+        let WatchdogProcess {
+            run_id,
+            session_id,
+            boot_id,
+        } = process;
+        if current_turn.is_some_and(|id| self.settled_turns.contains(id)) {
+            return None;
+        }
+        let changed = self.clock.observe_turn(current_turn, now);
+        let unleased = lease.lock().map(|lease| lease.is_none()).unwrap_or(true);
+        if changed || unleased {
+            if let (Some(session_id), Some(turn_id)) = (session_id, current_turn) {
+                if let Err(error) = replace_lease(db, lease, run_id, session_id, turn_id, boot_id) {
+                    log::error!(
+                        "Failed to durably arm the Antigravity watchdog for run {run_id}: {error}"
+                    );
+                }
+            }
+        }
+        self.clock.expired(now)
+    }
 }
 
 impl TurnWatchdog {
@@ -602,9 +647,10 @@ impl TurnWatchdog {
         session_id: Option<String>,
         db: Arc<LocalDb>,
     ) -> Self {
-        let state = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
-            AGY_TURN_NO_PROGRESS_TIMEOUT,
-        )));
+        let state = Arc::new(Mutex::new(AgyWatchdogState {
+            clock: ClaudeTurnProgressWatchdog::new(AGY_TURN_NO_PROGRESS_TIMEOUT),
+            settled_turns: HashSet::new(),
+        }));
         let lease = Arc::new(Mutex::new(None));
         let alive = Arc::new(AtomicBool::new(true));
         let watchdog = Self {
@@ -631,45 +677,49 @@ impl TurnWatchdog {
                     last_heartbeat = Instant::now();
                 }
                 let current_turn = process_state.get_current_turn_id(&run_id);
-                let expired = state.lock().ok().and_then(|mut clock| {
-                    let now = Instant::now();
-                    let changed = clock.observe_turn(current_turn.as_deref(), now);
-                    let unleased = lease.lock().map(|lease| lease.is_none()).unwrap_or(true);
-                    if changed || unleased {
-                        if let (Some(session_id), Some(turn_id)) =
-                            (session_id.as_deref(), current_turn.as_deref())
-                        {
-                            if let Err(error) =
-                                replace_lease(&db, &lease, &run_id, session_id, turn_id, &boot_id)
-                            {
-                                log::error!(
-                                    "Failed to durably arm the Antigravity watchdog for run {run_id}: {error}"
-                                );
-                            }
-                        }
-                    }
-                    clock.expired(now)
-                });
+                // State serializes observation, durable arm/expiry and settlement.
+                // Process ownership is sampled before taking it; never nest the
+                // process registry lock inside watchdog locks.
+                let Ok(mut state_guard) = state.lock() else {
+                    break;
+                };
+                if !alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let expired = state_guard.poll(
+                    current_turn.as_deref(),
+                    Instant::now(),
+                    &db,
+                    &lease,
+                    WatchdogProcess {
+                        run_id: &run_id,
+                        session_id: session_id.as_deref(),
+                        boot_id: &boot_id,
+                    },
+                );
                 let Some(turn_id) = expired else {
                     continue;
                 };
-                host.error(&format!(
-                    "Antigravity produced no progress for {} seconds with no tool call outstanding. Cairn is recovering the turn.",
-                    AGY_TURN_NO_PROGRESS_TIMEOUT.as_secs()
-                ));
                 let Some(identity) = lease.lock().ok().and_then(|lease| lease.clone()) else {
+                    drop(state_guard);
                     host.error("Cairn could not recover the silent Antigravity turn: its durable watchdog lease was never armed.");
                     break;
                 };
                 let now = chrono::Utc::now().timestamp();
                 let expiring = identity.clone();
                 let expire_db = db.clone();
-                match run_backend_db(AGY_BACKEND_NAME, async move {
+                let expiry = run_backend_db(AGY_BACKEND_NAME, async move {
                     watchdog_ledger::expire_watchdog(&expire_db, &expiring, now)
                         .await
                         .map_err(|error| error.to_string())
-                }) {
+                });
+                drop(state_guard);
+                match expiry {
                     Ok(true) => {
+                host.error(&format!(
+                    "Antigravity produced no progress for {} seconds with no tool call outstanding. Cairn is recovering the turn.",
+                    AGY_TURN_NO_PROGRESS_TIMEOUT.as_secs()
+                ));
                         record_lifecycle(
                             db.clone(),
                             &identity,
@@ -695,28 +745,35 @@ impl TurnWatchdog {
 
     fn progress(&self) {
         if let Ok(mut clock) = self.state.lock() {
-            clock.record_forward_progress(Instant::now());
+            clock.clock.record_forward_progress(Instant::now());
         }
     }
 
     fn pending_tools(&self, count: usize) {
         if let Ok(mut clock) = self.state.lock() {
-            clock.set_pending_tool_count(count);
-            clock.record_forward_progress(Instant::now());
+            clock.clock.set_pending_tool_count(count);
+            clock.clock.record_forward_progress(Instant::now());
         }
     }
 
-    fn turn_settled(&self) {
+    fn turn_settled(&self, turn_id: Option<&str>) {
         if let Ok(mut clock) = self.state.lock() {
-            clock.set_pending_tool_count(0);
-            clock.observe_turn(None, Instant::now());
+            if let Some(turn_id) = turn_id {
+                clock.settled_turns.insert(turn_id.to_string());
+            }
+            clock.clock.set_pending_tool_count(0);
+            clock.clock.observe_turn(None, Instant::now());
+            // Always acquire state before lease, just as polling does. Keep state
+            // through durable disarm so no poll can replace the lease in between.
+            self.disarm("turn_settled");
         }
-        self.disarm("turn_settled");
     }
 
     fn stop(&self) {
         self.alive.store(false, Ordering::Release);
-        self.disarm("reader_shutdown");
+        if let Ok(_state) = self.state.lock() {
+            self.disarm("reader_shutdown");
+        }
     }
 
     fn disarm(&self, reason: &str) {
@@ -827,6 +884,97 @@ mod tests {
     use crate::transcripts::stream_store::FinalizedStream;
     use cairn_models::wire::agy_acp::{neutral_usage, AcpTurnUsage};
     use cairn_platform::services::emitter::CapturingEmitter;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settled_turn_cannot_rearm_while_current_marker_lingers() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-settled-watchdog.db").await);
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+             VALUES ('sess-1', 'chat', 'agy', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+             VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');
+             PRAGMA foreign_keys = ON;",
+        )
+        .await
+        .unwrap();
+        let lease = Arc::new(Mutex::new(None));
+        let watchdog = TurnWatchdog {
+            state: Arc::new(Mutex::new(AgyWatchdogState {
+                clock: ClaudeTurnProgressWatchdog::new(AGY_TURN_NO_PROGRESS_TIMEOUT),
+                settled_turns: HashSet::new(),
+            })),
+            lease: lease.clone(),
+            alive: Arc::new(AtomicBool::new(true)),
+            db: db.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            let now = Instant::now();
+            let poll = |turn, at| {
+                watchdog.state.lock().unwrap().poll(
+                    Some(turn),
+                    at,
+                    &watchdog.db,
+                    &lease,
+                    WatchdogProcess {
+                        run_id: "run-1",
+                        session_id: Some("sess-1"),
+                        boot_id: "boot-1",
+                    },
+                )
+            };
+            assert!(poll("turn-1", now).is_none());
+            let generation = lease.lock().unwrap().as_ref().unwrap().generation.clone();
+            watchdog.turn_settled(Some("turn-1"));
+            assert!(lease.lock().unwrap().is_none());
+            assert!(poll("turn-1", now + Duration::from_secs(1)).is_none());
+            assert!(
+                lease.lock().unwrap().is_none(),
+                "settled marker re-armed a durable lease"
+            );
+            assert!(poll("turn-1", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 2).is_none());
+            assert!(poll("turn-2", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 3).is_none());
+            assert_ne!(
+                lease.lock().unwrap().as_ref().unwrap().generation,
+                generation
+            );
+            // A poll sampled before settlement must not disturb the next turn.
+            assert!(poll("turn-1", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 3).is_none());
+            assert_eq!(
+                lease.lock().unwrap().as_ref().unwrap().provider_turn_id,
+                "turn-2"
+            );
+            assert_eq!(
+                poll("turn-2", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 4),
+                Some("turn-2".to_string())
+            );
+            watchdog.turn_settled(Some("turn-2"));
+            // The reader can settle a short turn before the first watchdog poll.
+            watchdog.turn_settled(Some("turn-3"));
+            assert!(poll("turn-3", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 5).is_none());
+            assert!(lease.lock().unwrap().is_none());
+            watchdog.stop();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT state FROM codex_watchdog_leases WHERE provider_turn_id = 'turn-1'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("disarmed")
+        );
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT CAST(COUNT(*) AS TEXT) FROM codex_watchdog_lifecycle WHERE kind = 'armed' AND provider_turn_id = 'turn-1'",
+                (),
+            ).await.unwrap().as_deref(),
+            Some("1")
+        );
+    }
 
     const CONVERSATION: &str = "7c635533-4371-46f3-afaf-a120749e05c0";
 
