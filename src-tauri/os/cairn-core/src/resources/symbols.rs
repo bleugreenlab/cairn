@@ -89,12 +89,36 @@ pub(crate) async fn read_node_symbols(
         Ok(service) => service,
         Err(error) => return error,
     };
-    let files = match orch.project_overlays.files(
+    let Some(symbol) = symbol else {
+        return "append a symbol name, e.g. `/IssueStatus`".to_string();
+    };
+    let (op, glob, projection) = match parse_query(params) {
+        Ok(query) => query,
+        Err(error) => return error,
+    };
+    let entries = match orch.project_overlays.entries(
         &resolution.project_id,
         &resolution.object_repository_path,
         &resolution.default_commit_id,
         service.commit_id(),
         "",
+        service.limits(),
+    ) {
+        Ok(entries) => entries,
+        Err(error) => return error.to_string(),
+    };
+    let entries = match crate::symbols::walk::select_entries(
+        entries,
+        |entry| entry.path.as_str(),
+        glob.as_deref(),
+    ) {
+        Ok(entries) => entries,
+        Err(error) => return error,
+    };
+    let files = match orch.project_overlays.load_entries(
+        &resolution.project_id,
+        &resolution.object_repository_path,
+        &entries,
         service.limits(),
     ) {
         Ok(files) => files,
@@ -104,7 +128,7 @@ pub(crate) async fn read_node_symbols(
         .into_iter()
         .filter_map(|(path, bytes)| String::from_utf8(bytes).ok().map(|text| (path, text)))
         .collect::<Vec<_>>();
-    let body = dispatch_texts(&texts, symbol, params);
+    let body = crate::symbols::nav::query_texts(&texts, op, symbol, None, &projection).body;
     if job.branch.is_some() {
         return body;
     }
@@ -215,21 +239,6 @@ fn parse_query(
         Some(name) => Some(SymbolOp::from_name(name).ok_or_else(|| format!("Unknown symbol op '{name}' (definition|references|callers|implementations; absent op = overview)"))?),
     };
     Ok((op, glob, build_projection(params)?))
-}
-
-fn dispatch_texts(
-    files: &[(String, String)],
-    symbol: Option<&str>,
-    params: &[QueryParam],
-) -> String {
-    let Some(symbol) = symbol else {
-        return "append a symbol name, e.g. `/IssueStatus`".to_string();
-    };
-    let (op, glob, projection) = match parse_query(params) {
-        Ok(query) => query,
-        Err(error) => return error,
-    };
-    crate::symbols::nav::query_texts(files, op, symbol, glob.as_deref(), &projection).body
 }
 
 fn dispatch(worktree: &Path, symbol: Option<&str>, params: &[QueryParam]) -> String {

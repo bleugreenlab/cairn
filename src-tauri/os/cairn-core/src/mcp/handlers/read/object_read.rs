@@ -203,7 +203,7 @@ impl ObjectReadService {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ContentEntry {
+pub(crate) struct ContentEntry {
     pub path: String,
     pub oid: String,
     pub mode: u16,

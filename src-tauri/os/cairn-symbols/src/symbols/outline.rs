@@ -93,9 +93,7 @@ pub fn outline_texts(files: &[(String, String)], glob: Option<&str>) -> Rendered
     let mut blocks = Vec::new();
     for (path, src) in files {
         let path_ref = Path::new(path);
-        if globset.as_ref().is_some_and(|set| {
-            !set.is_match(path_ref) && !path_ref.file_name().is_some_and(|name| set.is_match(name))
-        }) {
+        if !super::walk::matches_glob(globset.as_ref(), path_ref) {
             continue;
         }
         let rendered = outline_text(src, lang_for_path(path_ref));

@@ -26,6 +26,43 @@ pub fn render_tree_grep(
     files: &[(String, Vec<u8>)],
     payload: &GrepPayload,
 ) -> Result<GrepWindow, String> {
+    let (matcher, selection) = prepare_tree_grep(payload)?;
+    let selected = files
+        .iter()
+        .filter(|(path, _)| selection.matches_glob(Path::new(path)))
+        .count();
+    render_selected_tree_grep(
+        files
+            .iter()
+            .filter(|(path, _)| selection.matches(Path::new(path))),
+        payload,
+        &matcher,
+        selected,
+    )
+}
+
+/// Select paths before invoking a blob loader, preserving the pre-type glob count.
+pub(crate) fn render_tree_grep_loading<T>(
+    entries: Vec<T>,
+    path: impl Fn(&T) -> &str,
+    payload: &GrepPayload,
+    load: impl FnOnce(&[T]) -> Result<Vec<(String, Vec<u8>)>, String>,
+) -> Result<GrepWindow, String> {
+    let (matcher, selection) = prepare_tree_grep(payload)?;
+    let files_selected = entries
+        .iter()
+        .filter(|entry| selection.matches_glob(Path::new(path(entry))))
+        .count();
+    let entries = entries
+        .into_iter()
+        .filter(|entry| selection.matches(Path::new(path(entry))))
+        .collect::<Vec<_>>();
+    render_selected_tree_grep(&load(&entries)?, payload, &matcher, files_selected)
+}
+
+fn prepare_tree_grep(
+    payload: &GrepPayload,
+) -> Result<(grep_regex::RegexMatcher, TreeGrepSelection), String> {
     let output_mode = payload
         .output_mode
         .as_deref()
@@ -37,45 +74,75 @@ pub fn render_tree_grep(
         ));
     }
     let matcher = build_grep_matcher(payload)?;
-    let glob = match payload.glob.as_deref() {
-        Some(pattern) => Some(cairn_symbols::search_util::build_glob_matcher(pattern)?),
-        None => None,
-    };
-    let file_types = match payload.file_type.as_deref() {
-        Some(file_type) => {
-            let mut builder = ignore::types::TypesBuilder::new();
-            builder.add_defaults();
-            builder.select(file_type);
-            match builder.build() {
-                Ok(types) => Some(types),
-                Err(error) => return Err(format!("Invalid file type '{}': {}", file_type, error)),
+    let selection = TreeGrepSelection::new(payload)?;
+    Ok((matcher, selection))
+}
+
+/// Path-only selection shared by metadata push-down and in-memory tree grep.
+/// Keep the glob count separate: type exclusions do not mean the glob was empty.
+pub(crate) struct TreeGrepSelection {
+    glob: Option<globset::GlobSet>,
+    file_types: Option<ignore::types::Types>,
+}
+
+impl TreeGrepSelection {
+    pub(crate) fn new(payload: &GrepPayload) -> Result<Self, String> {
+        let glob = payload
+            .glob
+            .as_deref()
+            .map(build_glob_matcher)
+            .transpose()?;
+        let file_types = match payload.file_type.as_deref() {
+            Some(file_type) => {
+                let mut builder = ignore::types::TypesBuilder::new();
+                builder.add_defaults();
+                builder.select(file_type);
+                Some(
+                    builder
+                        .build()
+                        .map_err(|error| format!("Invalid file type '{}': {}", file_type, error))?,
+                )
             }
-        }
-        None => None,
-    };
+            None => None,
+        };
+        Ok(Self { glob, file_types })
+    }
+
+    pub(crate) fn matches_glob(&self, path: &Path) -> bool {
+        self.glob.as_ref().is_none_or(|matcher| {
+            matcher.is_match(path) || path.file_name().is_some_and(|name| matcher.is_match(name))
+        })
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        self.matches_glob(path)
+            && self
+                .file_types
+                .as_ref()
+                .is_none_or(|types| types.matched(path, false).is_whitelist())
+    }
+}
+
+fn render_selected_tree_grep<'a>(
+    files: impl IntoIterator<Item = &'a (String, Vec<u8>)>,
+    payload: &GrepPayload,
+    matcher: &grep_regex::RegexMatcher,
+    files_selected: usize,
+) -> Result<GrepWindow, String> {
+    let output_mode = payload
+        .output_mode
+        .as_deref()
+        .unwrap_or("files_with_matches");
     let shape = LineShape::for_payload(payload)?;
-    let mut tree = CollectedTree::default();
+    let mut tree = CollectedTree {
+        files_selected,
+        ..Default::default()
+    };
     for (path, bytes) in files {
-        let path_ref = Path::new(path);
-        if glob.as_ref().is_some_and(|matcher| {
-            !matcher.is_match(path_ref)
-                && !path_ref
-                    .file_name()
-                    .is_some_and(|name| matcher.is_match(name))
-        }) {
-            continue;
-        }
-        tree.files_selected += 1;
-        if file_types
-            .as_ref()
-            .is_some_and(|types| !types.matched(path_ref, false).is_whitelist())
-        {
-            continue;
-        }
         let mut searcher = build_grep_searcher(payload);
         grep_collect_into(
             &mut searcher,
-            &matcher,
+            matcher,
             path,
             GrepSource::Bytes(bytes),
             output_mode,

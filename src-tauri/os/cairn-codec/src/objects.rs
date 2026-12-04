@@ -158,7 +158,7 @@ impl std::fmt::Display for ObjectReadError {
             }
             Self::AggregateBlobLimitExceeded { size, limit } => write!(
                 f,
-                "query supplied {size} blob bytes, exceeding the {limit}-byte aggregate limit"
+                "query supplied {size} blob bytes, exceeding the {limit}-byte aggregate limit; narrow the query with glob= or a subdirectory"
             ),
             Self::DeadlineExceeded => write!(f, "object read deadline exceeded"),
             Self::Cancelled => write!(f, "object read cancelled"),

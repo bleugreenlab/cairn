@@ -434,20 +434,17 @@ fn run_overlay_glob_projection(
     })
 }
 
-fn overlay_files(
+fn overlay_structural_files(
     orch: &Orchestrator,
     context: &BranchReadContext,
+    glob: Option<&str>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    orch.project_overlays
-        .files(
-            &context.project_id,
-            &context.repository_path,
-            &context.default_commit_id,
-            context.service.commit_id(),
-            context.service.prefix(),
-            context.service.limits(),
-        )
-        .map_err(|error| error.to_string())
+    let entries = crate::symbols::walk::select_entries(
+        overlay_entries(orch, context)?,
+        |entry| entry.path.as_str(),
+        glob,
+    )?;
+    load_overlay_entries(orch, context, &entries)
 }
 
 /// Returns MIME type if path has a known image extension supported by the Claude API
@@ -1737,14 +1734,14 @@ pub(crate) async fn produce_file_segment_with(
                         }
                     }
                 } else {
-                    match overlay_files(orch, context) {
-                        Ok(files) => {
-                            crate::mcp::handlers::search::render_tree_grep(&files, &grep_payload)
-                        }
-                        Err(error) => {
-                            return Produced::Segment(error_segment(uri, error.to_string()))
-                        }
-                    }
+                    overlay_entries(orch, context).and_then(|entries| {
+                        crate::mcp::handlers::search::render_tree_grep_loading(
+                            entries,
+                            |entry| entry.path.as_str(),
+                            &grep_payload,
+                            |entries| load_overlay_entries(orch, context, entries),
+                        )
+                    })
                 }
             } else if single_file {
                 let text = std::fs::read(full_path)
@@ -1791,7 +1788,7 @@ pub(crate) async fn produce_file_segment_with(
         ReadProjection::Ast { pattern, glob } => {
             let (rendered, is_directory) = if let Some(context) = branch_context.as_ref() {
                 let result = if context.service.entries().is_ok() {
-                    overlay_files(orch, context).map(|files| {
+                    overlay_structural_files(orch, context, glob.as_deref()).map(|files| {
                         let texts = files
                             .into_iter()
                             .filter_map(|(path, bytes)| {
@@ -1799,7 +1796,7 @@ pub(crate) async fn produce_file_segment_with(
                             })
                             .collect::<Vec<_>>();
                         (
-                            crate::symbols::search::search_texts(&texts, &pattern, glob.as_deref()),
+                            crate::symbols::search::search_texts(&texts, &pattern, None),
                             true,
                         )
                     })
@@ -1832,17 +1829,14 @@ pub(crate) async fn produce_file_segment_with(
         ReadProjection::Outline { glob } => {
             let (rendered, is_directory) = if let Some(context) = branch_context.as_ref() {
                 let result = if context.service.entries().is_ok() {
-                    overlay_files(orch, context).map(|files| {
+                    overlay_structural_files(orch, context, glob.as_deref()).map(|files| {
                         let texts = files
                             .into_iter()
                             .filter_map(|(path, bytes)| {
                                 String::from_utf8(bytes).ok().map(|text| (path, text))
                             })
                             .collect::<Vec<_>>();
-                        (
-                            crate::symbols::outline::outline_texts(&texts, glob.as_deref()),
-                            true,
-                        )
+                        (crate::symbols::outline::outline_texts(&texts, None), true)
                     })
                 } else {
                     run_object_outline(&context.service, &context.repo_path, glob.as_deref())
@@ -2279,6 +2273,7 @@ mod tests {
         write_file(repo, "fixture/ignored/drop.rs", b"fn dropped() {}\n");
         write_file(repo, "fixture/ignored/keep.rs", b"fn kept() {}\n");
         write_file(repo, "fixture/notes.txt", b"before\nneedle\nafter\n");
+        write_file(repo, "fixture/needle.small", b"needle\n");
         write_file(repo, "fixture/binary.bin", b"needle\0binary\n");
         write_file(repo, "fixture/image.png", b"\x89PNG\r\n\x1a\nfixture");
         write_file(
@@ -2503,6 +2498,123 @@ mod tests {
             lines_unaddressable: false,
             whole_lines: false,
         };
+        // The visible tree exceeds this budget, but each scoped query fits.
+        // Exercise the real overlay loader rather than a synthetic byte counter.
+        let bounded = super::super::overlay::ProjectOverlayRegistry::with_query_capacity(256);
+        let load = |entries: &[super::super::object_read::ContentEntry]| {
+            bounded
+                .load_entries("project", dir.path(), entries, service.limits())
+                .map_err(|error| error.to_string())
+        };
+        let mut scoped_grep = grep.clone();
+        scoped_grep.glob = Some("*.small".to_string());
+        let selected_grep = crate::mcp::handlers::search::render_tree_grep_loading(
+            overlay_entries.clone(),
+            |entry| entry.path.as_str(),
+            &scoped_grep,
+            load,
+        )
+        .unwrap();
+        assert_eq!(
+            selected_grep.body,
+            crate::mcp::handlers::search::grep_search(
+                scoped_grep.clone(),
+                &root,
+                "content",
+                true,
+                Vec::new(),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            selected_grep,
+            crate::mcp::handlers::search::render_tree_grep(&overlay_files, &scoped_grep).unwrap()
+        );
+        scoped_grep.glob = None;
+        let error = crate::mcp::handlers::search::render_tree_grep_loading(
+            overlay_entries.clone(),
+            |entry| entry.path.as_str(),
+            &scoped_grep,
+            load,
+        )
+        .unwrap_err();
+        assert!(error.contains("aggregate limit"), "{error}");
+        assert!(error.contains("glob="), "{error}");
+
+        // A type-only query must exclude unrelated blobs just as a glob does.
+        scoped_grep.file_type = Some("rust".to_string());
+        assert_eq!(
+            crate::mcp::handlers::search::render_tree_grep_loading(
+                overlay_entries.clone(),
+                |entry| entry.path.as_str(),
+                &scoped_grep,
+                load,
+            )
+            .unwrap(),
+            crate::mcp::handlers::search::render_tree_grep(&overlay_files, &scoped_grep).unwrap()
+        );
+        for glob in ["*.small", "*.missing"] {
+            scoped_grep.glob = Some(glob.to_string());
+            assert_eq!(
+                crate::mcp::handlers::search::render_tree_grep_loading(
+                    overlay_entries.clone(),
+                    |entry| entry.path.as_str(),
+                    &scoped_grep,
+                    load,
+                )
+                .unwrap(),
+                crate::mcp::handlers::search::render_tree_grep(&overlay_files, &scoped_grep)
+                    .unwrap()
+            );
+        }
+
+        let structural_entries = crate::symbols::walk::select_entries(
+            overlay_entries.clone(),
+            |entry| entry.path.as_str(),
+            Some("*.rs"),
+        )
+        .unwrap();
+        let structural_texts = load(&structural_entries)
+            .unwrap()
+            .into_iter()
+            .map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            crate::symbols::search::search_texts(&structural_texts, "fn $NAME() { $$$ }", None),
+            crate::symbols::search::search(&root, &root, "fn $NAME() { $$$ }", Some("*.rs"))
+        );
+        assert_eq!(
+            crate::symbols::outline::outline_texts(&structural_texts, None),
+            crate::symbols::outline::outline(&root, &root, Some("*.rs"))
+        );
+        assert_eq!(
+            crate::symbols::nav::query_texts(
+                &structural_texts,
+                Some(crate::symbols::nav::SymbolOp::Definition),
+                "visible",
+                None,
+                &crate::symbols::nav::NavProjection::default(),
+            ),
+            crate::symbols::nav::query(
+                &root,
+                &root,
+                Some(crate::symbols::nav::SymbolOp::Definition),
+                "visible",
+                Some("*.rs"),
+                &crate::symbols::nav::NavProjection::default(),
+            )
+        );
+        assert!(load(
+            &crate::symbols::walk::select_entries(
+                overlay_entries.clone(),
+                |entry| entry.path.as_str(),
+                None,
+            )
+            .unwrap()
+        )
+        .unwrap_err()
+        .contains("aggregate limit"));
+
         let files = service.files().unwrap();
         let object_grep =
             crate::mcp::handlers::search::render_tree_grep(&overlay_files, &grep).unwrap();

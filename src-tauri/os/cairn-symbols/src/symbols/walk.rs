@@ -14,12 +14,33 @@ use ignore::WalkBuilder;
 use super::engine::lang_for_path;
 
 /// Compile a single `?glob=` pattern into a matcher, with a friendly error.
-pub(crate) fn build_globset(glob: &str) -> Result<GlobSet, String> {
+pub fn build_globset(glob: &str) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     builder.add(Glob::new(glob).map_err(|err| format!("invalid glob '{glob}': {err}"))?);
     builder
         .build()
         .map_err(|err| format!("invalid glob '{glob}': {err}"))
+}
+
+/// Match a logical source path or its basename, as the filesystem walker does.
+pub fn matches_glob(glob: Option<&GlobSet>, path: &Path) -> bool {
+    glob.is_none_or(|set| {
+        set.is_match(path) || path.file_name().is_some_and(|name| set.is_match(name))
+    })
+}
+
+/// Select metadata before loading structural-search content. Call renderers with
+/// no glob afterwards: this is the same selection their in-memory paths use.
+pub fn select_entries<T>(
+    entries: Vec<T>,
+    path: impl Fn(&T) -> &str,
+    glob: Option<&str>,
+) -> Result<Vec<T>, String> {
+    let set = glob.map(build_globset).transpose()?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| matches_glob(set.as_ref(), Path::new(path(entry))))
+        .collect())
 }
 
 /// Relativize `path` against `root`, falling back to the full path.
@@ -41,14 +62,8 @@ pub(crate) fn source_files(
             continue;
         }
         let path = entry.path();
-        if let Some(set) = globset {
-            let rel = relative(root, path);
-            let name_match = path
-                .file_name()
-                .is_some_and(|name| set.is_match(Path::new(name)));
-            if !set.is_match(rel) && !name_match {
-                continue;
-            }
+        if !matches_glob(globset, relative(root, path)) {
+            continue;
         }
         if let Some(lang) = lang_for_path(path) {
             out.push((path.to_path_buf(), lang));

@@ -361,10 +361,12 @@ impl ProjectOverlay {
         &self,
         entries: &[ContentEntry],
         limits: &ObjectReadLimits,
+        capacity: usize,
     ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
         let store = ObjectStore::new(&self.repository_path, None)
             .map_err(|error| ObjectReadError::InvalidPath(error.to_string()))?;
         let mut budget = QueryByteBudget::new(limits);
+        budget.capacity = capacity;
         entries
             .iter()
             .map(|entry| {
@@ -440,11 +442,16 @@ impl<'a> AggregateBudget<'a> {
 struct QueryByteBudget<'a> {
     limits: &'a ObjectReadLimits,
     bytes: usize,
+    capacity: usize,
 }
 
 impl<'a> QueryByteBudget<'a> {
     fn new(limits: &'a ObjectReadLimits) -> Self {
-        Self { limits, bytes: 0 }
+        Self {
+            limits,
+            bytes: 0,
+            capacity: QUERY_BLOB_BYTE_CAPACITY,
+        }
     }
 
     fn bytes(&mut self, amount: usize) -> Result<(), ObjectReadError> {
@@ -457,10 +464,10 @@ impl<'a> QueryByteBudget<'a> {
         self.bytes = self.bytes.saturating_add(amount);
         // Unbounded blob readers also have no aggregate byte ceiling. The
         // shared blob cache still evicts by capacity without refusing content.
-        if self.limits.max_blob_bytes.is_some() && self.bytes > QUERY_BLOB_BYTE_CAPACITY {
+        if self.limits.max_blob_bytes.is_some() && self.bytes > self.capacity {
             return Err(ObjectReadError::AggregateBlobLimitExceeded {
                 size: self.bytes,
-                limit: QUERY_BLOB_BYTE_CAPACITY,
+                limit: self.capacity,
             });
         }
         Ok(())
@@ -470,9 +477,19 @@ impl<'a> QueryByteBudget<'a> {
 #[derive(Default)]
 pub(crate) struct ProjectOverlayRegistry {
     projects: Mutex<HashMap<(String, PathBuf), Arc<ProjectOverlay>>>,
+    #[cfg(test)]
+    query_capacity: Option<usize>,
 }
 
 impl ProjectOverlayRegistry {
+    #[cfg(test)]
+    pub(crate) fn with_query_capacity(capacity: usize) -> Self {
+        Self {
+            query_capacity: Some(capacity),
+            ..Self::default()
+        }
+    }
+
     fn state(&self, project_id: &str, repository_path: &Path) -> Arc<ProjectOverlay> {
         let key = (project_id.to_string(), repository_path.to_path_buf());
         let mut projects = self.projects.lock().unwrap();
@@ -482,7 +499,7 @@ impl ProjectOverlayRegistry {
             .clone()
     }
 
-    pub(super) fn entries(
+    pub(crate) fn entries(
         &self,
         project_id: &str,
         repository_path: &Path,
@@ -495,30 +512,18 @@ impl ProjectOverlayRegistry {
             .entries(base_commit, head_commit, prefix, limits)
     }
 
-    pub(super) fn load_entries(
+    pub(crate) fn load_entries(
         &self,
         project_id: &str,
         repository_path: &Path,
         entries: &[ContentEntry],
         limits: &ObjectReadLimits,
     ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
-        self.state(project_id, repository_path)
-            .load_entries(entries, limits)
-    }
-
-    pub(crate) fn files(
-        &self,
-        project_id: &str,
-        repository_path: &Path,
-        base_commit: &str,
-        head_commit: &str,
-        prefix: &str,
-        limits: &ObjectReadLimits,
-    ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
+        let capacity = QUERY_BLOB_BYTE_CAPACITY;
+        #[cfg(test)]
+        let capacity = self.query_capacity.unwrap_or(capacity);
         let state = self.state(project_id, repository_path);
-        let result = state
-            .entries(base_commit, head_commit, prefix, limits)
-            .and_then(|entries| state.load_entries(&entries, limits));
+        let result = state.load_entries(entries, limits, capacity);
         let diagnostics = state.blobs.diagnostics();
         tracing::debug!(
             project_id,
@@ -530,6 +535,27 @@ impl ProjectOverlayRegistry {
             "project overlay blob cache"
         );
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files(
+        &self,
+        project_id: &str,
+        repository_path: &Path,
+        base_commit: &str,
+        head_commit: &str,
+        prefix: &str,
+        limits: &ObjectReadLimits,
+    ) -> Result<Vec<(String, Vec<u8>)>, ObjectReadError> {
+        let entries = self.entries(
+            project_id,
+            repository_path,
+            base_commit,
+            head_commit,
+            prefix,
+            limits,
+        )?;
+        self.load_entries(project_id, repository_path, &entries, limits)
     }
 
     #[cfg(test)]

@@ -80,15 +80,7 @@ pub fn query_texts(
     };
     let sources = files
         .iter()
-        .filter(|(path, _)| {
-            globset.as_ref().is_none_or(|set| {
-                let path = Path::new(path);
-                set.is_match(path)
-                    || path
-                        .file_name()
-                        .is_some_and(|name| set.is_match(Path::new(name)))
-            })
-        })
+        .filter(|(path, _)| super::walk::matches_glob(globset.as_ref(), Path::new(path)))
         .filter_map(|(path, source)| {
             lang_for_path(Path::new(path)).map(|lang| (path.as_str(), source.as_str(), lang))
         })
