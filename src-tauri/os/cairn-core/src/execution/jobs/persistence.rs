@@ -576,6 +576,7 @@ pub(super) async fn prepare_session(
     db: Arc<LocalDb>,
     job_id: String,
     job: DbJob,
+    selection: Option<crate::models::ModelSelection>,
     now: i32,
 ) -> Result<(String, crate::backends::SessionStart, String), String> {
     let seed_db = db.clone();
@@ -584,13 +585,13 @@ pub(super) async fn prepare_session(
         .write(|conn| {
             let job_id = job_id.clone();
             let job = job.clone();
+            let selection = selection.clone();
             Box::pin(async move {
-                let backend = job
-                    .model
-                    .as_deref()
-                    .map(crate::backends::resolved_backend_for_model)
-                    .unwrap_or(crate::backends::CLAUDE_FAMILY_BACKEND)
-                    .to_string();
+                let backend = crate::backends::effective_backend_name(
+                    selection.as_ref(),
+                    job.model.as_deref(),
+                )
+                .unwrap_or_else(|| crate::backends::CLAUDE_FAMILY_BACKEND.to_string());
                 let session_id = if let Some(sid) = job.current_session_id.as_deref() {
                     sid.to_string()
                 } else {
@@ -641,7 +642,7 @@ pub(crate) async fn prepare_session_for_test(
         "load job for session preparation",
     )
     .await?;
-    prepare_session(db, job_id.to_string(), job, now).await
+    prepare_session(db, job_id.to_string(), job, None, now).await
 }
 
 /// The job's latest run while it is non-terminal. A warm process counts: its run
@@ -798,6 +799,7 @@ pub(crate) struct ChildInsert {
     pub(crate) execution_id: Option<String>,
     pub(crate) description: String,
     pub(crate) model: Option<String>,
+    pub(crate) selection: Option<crate::models::ModelSelection>,
     /// Runner-owned logical head inherited or resolved at creation.
     pub(crate) base_commit: Option<String>,
     /// JSON-serialized `DelegatedOutputContract` (CAIRN-2481): the per-run output
@@ -833,6 +835,7 @@ pub(crate) async fn insert_child_job_session_run(
             execution_id: input.execution_id.clone(),
             description: input.description.clone(),
             model: input.model.clone(),
+            selection: input.selection.clone(),
             base_commit: input.base_commit.clone(),
             output_contract: input.output_contract.clone(),
             label: input.label.clone(),
@@ -932,22 +935,19 @@ pub(crate) async fn insert_child_job_session_run(
             .await
             .map_err(|e| DbError::internal(format!("Failed to create child job: {e}")))?;
 
-            // The child session records the backend its model resolves to, the
-            // same derivation prepare_job uses for DAG jobs. Hardcoding "claude"
-            // here made every Codex child-task reply see desired "codex" !=
-            // stored "claude" and rotate to a fresh session, wiping history at
-            // the system prompt (CAIRN-2598).
-            let session_backend = input
-                .model
-                .as_deref()
-                .map(crate::backends::resolved_backend_for_model)
-                .unwrap_or(crate::backends::CLAUDE_FAMILY_BACKEND);
+            // Persist the same atomic choice used at launch; a model slug alone
+            // cannot identify every provider that serves it.
+            let session_backend = crate::backends::effective_backend_name(
+                input.selection.as_ref(),
+                input.model.as_deref(),
+            )
+            .unwrap_or_else(|| crate::backends::CLAUDE_FAMILY_BACKEND.to_string());
             insert_session_conn(
                 conn,
                 &input.session_id,
                 Some(input.job_id.as_str()),
                 None,
-                session_backend,
+                &session_backend,
                 input.now,
             )
             .await?;
@@ -1048,8 +1048,8 @@ mod prepare_session_tests {
              VALUES ('proj', 'default', 'Project', 'prj', '/repo', 1, 1);
             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
              VALUES ('iss', 'proj', 1, 'Issue', 'active', 1, 1);
-            INSERT INTO jobs (id, project_id, issue_id, status, created_at, updated_at)
-             VALUES ('job', 'proj', 'iss', 'running', 1, 1);
+            INSERT INTO jobs (id, project_id, issue_id, status, model, created_at, updated_at)
+             VALUES ('job', 'proj', 'iss', 'running', 'gemini-4-neon', 1, 1);
             ",
         )
         .await
@@ -1059,8 +1059,9 @@ mod prepare_session_tests {
             .await
             .unwrap();
 
+        let selection = crate::models::ModelSelection::new("agy", Model::new("gemini-4-neon"));
         let (session_id, session_start, run_start_mode) =
-            prepare_session(db.clone(), "job".to_string(), job, 2)
+            prepare_session(db.clone(), "job".to_string(), job, Some(selection), 2)
                 .await
                 .unwrap();
 
@@ -1082,6 +1083,7 @@ mod prepare_session_tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(stored_session.backend, "agy");
         assert_eq!(stored_session.job_id.as_deref(), Some("job"));
         assert_eq!(stored_session.id, session_id);
     }
@@ -1299,6 +1301,7 @@ mod pack_anchor_tests {
                 execution_id: Some("exec".to_string()),
                 description: "map the parser".to_string(),
                 model: None,
+                selection: None,
                 // The change under test: the parent had nothing to hand down.
                 base_commit: None,
                 output_contract: None,
@@ -1615,6 +1618,7 @@ mod child_agent_snapshot_tests {
             execution_id: execution_id.map(Into::into),
             description: format!("{agent} task"),
             model: None,
+            selection: None,
             base_commit: Some("base".into()),
             output_contract: None,
             label: None,
@@ -1625,7 +1629,121 @@ mod child_agent_snapshot_tests {
         }
     }
 
-    #[tokio::test]
+    async fn assert_child_task_and_call_sessions_keep_the_selected_backend(fx: &Fixture) {
+        std::fs::write(
+            fx.orch.config_dir.join("settings.yaml"),
+            "enabledProviders: [agy]\nprivateDedicatedProcessCapacity: 1\n",
+        )
+        .unwrap();
+        // Keep the task at the durable admission boundary: no installed CLI,
+        // credential, checkout or live provider is needed to inspect its session.
+        fx.db.execute_script(
+            "INSERT INTO runtime_admission_requests(
+                request_id,workspace_key,resource_lane,launch_key,claim_json,priority,
+                enqueue_seq,state,lease_owner,lease_generation,lease_expires_at,created_at,updated_at
+             ) VALUES(
+                'blocker','private-runtime','lane','ordinary:blocker',
+                '{\"residentProcessUnits\":1,\"logicalStreamUnits\":1}',0,
+                1,'active','ordinary-session-promoter',1,9999999999,1,1
+             );",
+        ).await.unwrap();
+        let allotment =
+            || Some(cairn_config::allotment::parse_allotment(&["agy/gemini-4-neon"]).unwrap());
+        let task = crate::execution::jobs::create_child_task(
+            &fx.orch,
+            CreateChildTaskInput {
+                parent_job_id: "b".into(),
+                description: "Selected backend task".into(),
+                prompt: "Inspect the parser".into(),
+                subagent_type: "rescuer".into(),
+                models: allotment(),
+            },
+        )
+        .expect("the task is created and queued without launching a provider");
+        let call = crate::execution::jobs::prepare_call_run(
+            &fx.orch,
+            CreateCallRunInput {
+                parent_job_id: "b".into(),
+                execution_id: Some("e".into()),
+                subagent_type: "rescuer".into(),
+                description: "Selected backend call".into(),
+                prompt: "Inspect the parser".into(),
+                models: allotment(),
+                output_contract: crate::models::DelegatedOutputContract {
+                    schema_type: OutputSchema::Preset("return".into()),
+                    tool_name: None,
+                    description: None,
+                },
+                branch_policy: CallBranchPolicy::None,
+                label: None,
+                phase: None,
+                parent_tool_use_id: None,
+                task_index: None,
+                workflow_journal_link: None,
+            },
+        )
+        .expect("the call is prepared without launching a provider");
+        assert_eq!(
+            call.agent_config.selection.as_ref(),
+            Some(&crate::models::ModelSelection::new(
+                "agy",
+                Model::new("gemini-4-neon")
+            ))
+        );
+        for job_id in [task.job_id, call.job_id] {
+            let job = load_job(fx.db.clone(), job_id, "created child")
+                .await
+                .unwrap();
+            assert_eq!(job.model.as_deref(), Some("gemini-4-neon"));
+            let session = load_session_optional(
+                fx.db.clone(),
+                job.current_session_id.expect("creation binds a session"),
+            )
+            .await
+            .unwrap()
+            .expect("the session exists");
+            assert_eq!(session.backend, "agy");
+            let spawning_backend = crate::backends::effective_backend_name(
+                Some(&crate::models::ModelSelection::new(
+                    "agy",
+                    Model::new("gemini-4-neon"),
+                )),
+                job.model.as_deref(),
+            )
+            .unwrap();
+            assert!(session.backend.eq_ignore_ascii_case(&spawning_backend));
+        }
+
+        for (backend, model) in [
+            ("claude", "sonnet"),
+            ("codex", "gpt-5"),
+            ("openrouter", "gpt-5"),
+            ("agy", "gemini-4-neon"),
+        ] {
+            let job_id = format!("selected-{backend}");
+            let mut input = child(&job_id, "b", Some("e"), Some("i"), Some(BRANCH), "rescuer");
+            input.model = Some(model.into());
+            input.selection = Some(crate::models::ModelSelection::new(
+                backend,
+                Model::new(model),
+            ));
+            let spawning_backend =
+                crate::backends::effective_backend_name(input.selection.as_ref(), Some(model))
+                    .unwrap();
+            insert_child_job_session_run(fx.db.clone(), input)
+                .await
+                .unwrap();
+            let session = load_session_optional(fx.db.clone(), format!("{job_id}-session"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.backend, backend);
+            // The authoritative-backend launch guard uses this comparison.
+            assert!(session.backend.eq_ignore_ascii_case(&spawning_backend));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_child_under_a_builder_resolves_its_own_agents_fence() {
         let fx = fixture("child-snapshot-builder.db").await;
         seed_builder(&fx).await;
@@ -1665,6 +1783,7 @@ mod child_agent_snapshot_tests {
             Ok(Fence::Ask),
             "adding the child's agent must not disturb the builder's own entry"
         );
+        assert_child_task_and_call_sessions_keep_the_selected_backend(&fx).await;
     }
 
     #[tokio::test]

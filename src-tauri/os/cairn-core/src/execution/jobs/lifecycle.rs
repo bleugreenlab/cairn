@@ -1980,6 +1980,9 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         owning_db.clone(),
         job_id.to_string(),
         job.clone(),
+        agent_config
+            .as_ref()
+            .and_then(|agent| agent.selection.clone()),
         now,
     ))?;
     log::info!("[prepare_job] job {job_id}: session {session_id} prepared");

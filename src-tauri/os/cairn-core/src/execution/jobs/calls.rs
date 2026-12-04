@@ -156,6 +156,7 @@ pub(crate) fn prepare_call_run(
             execution_id: execution_id.clone(),
             description: input.description.clone(),
             model: selected_model.as_ref().map(|m| m.to_string()),
+            selection: Some(record.chosen.clone()),
             base_commit,
             output_contract: Some(output_contract_json),
             label: input.label.clone(),
@@ -1723,11 +1724,13 @@ mod admission_backend_tests {
     /// what `start_agent_session` launches.
     #[test]
     fn selection_backend_wins_over_model_derivation() {
-        let p = prepared(
-            Some(ModelSelection::new("openrouter", Model::new("gpt-5"))),
-            Some("gpt-5"),
-        );
-        assert_eq!(admission_backend_name(&p).as_deref(), Some("openrouter"));
+        for (backend, model) in [("openrouter", "gpt-5"), ("agy", "gemini-4-neon")] {
+            let p = prepared(
+                Some(ModelSelection::new(backend, Model::new(model))),
+                Some(model),
+            );
+            assert_eq!(admission_backend_name(&p).as_deref(), Some(backend));
+        }
     }
 
     /// Model-derivation answers when no selection is set.

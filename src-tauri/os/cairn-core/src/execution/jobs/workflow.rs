@@ -226,6 +226,7 @@ pub(crate) fn prepare_workflow_run(
             execution_id: execution_id.clone(),
             description: input.description.clone(),
             model: None,
+            selection: None,
             base_commit: Some(base_commit),
             output_contract: Some(output_contract_json),
             label: input.label.clone(),

@@ -120,6 +120,7 @@ pub fn create_child_task(
             execution_id: execution_id.clone(),
             description: input.description.clone(),
             model: selected_model.as_ref().map(|m| m.to_string()),
+            selection: Some(record.chosen.clone()),
             base_commit,
             // A cross-node child task keeps the fixed `return` contract via the
             // artifact-write handler's `task_name -> return` fallback; it does not
