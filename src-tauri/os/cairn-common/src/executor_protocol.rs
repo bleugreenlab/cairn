@@ -7276,6 +7276,15 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8182 does not move the number. An executor whose link drops no longer
+/// publishes a snapshot while it is down, its substrate report and warm roots
+/// are read from a per-repository summary instead of waiting on an eviction
+/// pass, and eviction classifies only active checkout and lease heads, so a
+/// consolidated pack's roots no longer name preserved `refs/cairn/` commits.
+/// Every one of these is executor-local timing or a smaller set of warm roots
+/// the runner already treats as advisory; no frame, field or variant changes,
+/// and a runner talking to an older executor reads the same frames as before.
+///
 /// cairn/8158 does not move the number. In-process cell authority claims and
 /// nonblocking discovery change only executor-local provisioning and maintenance.
 /// Kernel fencing and every wire field retain their meaning; an older runner
