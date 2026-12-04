@@ -770,6 +770,42 @@ async fn the_operator_labels_project_event_feedback_through_the_desktop_door() {
 }
 
 #[tokio::test]
+async fn reroute_to_a_closed_thread_names_the_reason_and_remedy() {
+    let orch = orchestrator().await;
+    let id = routed(&orch, 1, T0, "admitted", &[("devops", 0.9)]).await;
+    let error = refusal(
+        &orch,
+        Some("r-devops"),
+        json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/old"}),
+    )
+    .await;
+    assert_eq!(error, "cairn://p/cairn/old is closed, so it cannot own a routed message; reopen it or name an active thread.");
+}
+
+#[tokio::test]
+async fn reroute_to_an_unchartered_active_thread_explains_learning_and_the_remedy() {
+    let orch = orchestrator().await;
+    let id = routed(&orch, 1, T0, "admitted", &[("devops", 0.9)]).await;
+    for jurisdiction in [None, Some(""), Some(" \n ")] {
+        orch.db
+            .local
+            .execute(
+                "UPDATE threads SET jurisdiction=?1 WHERE id='t-scratch'",
+                (jurisdiction,),
+            )
+            .await
+            .unwrap();
+        let error = refusal(
+            &orch,
+            Some("r-devops"),
+            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/scratch"}),
+        )
+        .await;
+        assert_eq!(error, "cairn://p/cairn/scratch is active but has no jurisdiction, so the router can never choose it and a reroute to it cannot be learned. Its session can set one with write {target:\"cairn://p/cairn/scratch\", mode:\"patch\", payload:{jurisdiction:\"...\"}}; until then answer not_mine, or message cairn://p/cairn/scratch directly.");
+    }
+}
+
+#[tokio::test]
 async fn every_malformed_label_is_refused_by_name() {
     let orch = orchestrator().await;
     let id = routed(&orch, 1, T0, "admitted", &[("devops", 0.9)]).await;
@@ -806,14 +842,6 @@ async fn every_malformed_label_is_refused_by_name() {
         (
             json!({"event": "the deploy one", "verdict": "not_mine"}),
             "payload.event must be an event URI",
-        ),
-        (
-            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/scratch"}),
-            "is not an active chartered thread",
-        ),
-        (
-            json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/old"}),
-            "is not an active chartered thread",
         ),
         (
             json!({"event": event(id), "verdict": "reroute", "to": "cairn://p/cairn/nobody"}),

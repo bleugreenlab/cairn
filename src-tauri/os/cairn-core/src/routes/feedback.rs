@@ -1219,10 +1219,8 @@ async fn reroute_target(
     let thread = crate::threads::crud::by_name(db, project_id, &name)
         .await
         .map_err(|_| format!("{uri} is not a thread of project {project_key}."))?;
-    if !crate::routes::decision::is_chartered_active(&thread) {
-        return Err(format!(
-            "{uri} is not an active chartered thread (it is closed or has no jurisdiction), so it cannot own a routed message."
-        ));
+    if let Some(reason) = crate::routes::decision::unroutable_reason(&thread) {
+        return Err(reason.refusal(&uri));
     }
     Ok((thread.id, uri))
 }

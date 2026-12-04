@@ -487,13 +487,37 @@ pub fn revision(text: &str) -> String {
         .to_string()
 }
 
-/// Whether `thread` can own routed work: active, with a non-empty charter.
-pub fn is_chartered_active(thread: &crate::models::Thread) -> bool {
-    thread.status == crate::models::ThreadStatus::Active
-        && thread
-            .jurisdiction
-            .as_deref()
-            .is_some_and(|charter| !charter.trim().is_empty())
+pub enum UnroutableThread {
+    Closed,
+    NoJurisdiction,
+}
+
+impl UnroutableThread {
+    pub fn refusal(&self, uri: &str) -> String {
+        match self {
+            Self::Closed => format!(
+                "{uri} is closed, so it cannot own a routed message; reopen it or name an active thread."
+            ),
+            Self::NoJurisdiction => format!(
+                "{uri} is active but has no jurisdiction, so the router can never choose it and a reroute to it cannot be learned. Its session can set one with write {{target:\"{uri}\", mode:\"patch\", payload:{{jurisdiction:\"...\"}}}}; until then answer not_mine, or message {uri} directly."
+            ),
+        }
+    }
+}
+
+/// Why a thread cannot own routed work, if it is not active with a non-empty charter.
+pub fn unroutable_reason(thread: &crate::models::Thread) -> Option<UnroutableThread> {
+    if thread.status != crate::models::ThreadStatus::Active {
+        Some(UnroutableThread::Closed)
+    } else if !thread
+        .jurisdiction
+        .as_deref()
+        .is_some_and(|charter| !charter.trim().is_empty())
+    {
+        Some(UnroutableThread::NoJurisdiction)
+    } else {
+        None
+    }
 }
 
 /// The chartered threads of a project as choice options: every active thread
@@ -506,7 +530,7 @@ pub fn chartered_options(
 ) -> Vec<DecisionOption> {
     let mut options: Vec<DecisionOption> = threads
         .iter()
-        .filter(|thread| is_chartered_active(thread))
+        .filter(|thread| unroutable_reason(thread).is_none())
         .filter_map(|thread| {
             let charter = thread.jurisdiction.as_deref()?.trim();
             Some(DecisionOption {
