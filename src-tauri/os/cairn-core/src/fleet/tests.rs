@@ -2018,6 +2018,7 @@ fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
+        sandbox_mode: None,
     }
 }
 
@@ -2029,8 +2030,15 @@ fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
 /// and a serializer that drops it would leave every agent shell anonymous
 /// while both halves looked correct in isolation (CAIRN-3381), so assert the
 /// crossing rather than either side of it.
+///
+/// The same batch carries the declared-check exemption per item. A shell item
+/// the project declares as a check (here the `{changedFiles}` shape the
+/// cadence substitutes) runs as the check cadences run it, and everything
+/// beside it keeps the batch's fence: an inline-code item, the same command
+/// smuggling shell syntax, the same command spelled as a direct program, and
+/// the same command with positional arguments.
 #[test]
-fn a_placed_batch_hands_its_env_to_every_command_it_carries() {
+fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_checks() {
     let env = vec![
         ("CAIRN_RUN_ID".to_string(), "run-7".to_string()),
         (
@@ -2038,48 +2046,94 @@ fn a_placed_batch_hands_its_env_to_every_command_it_carries() {
             "agent/cairn-3381-builder-0".to_string(),
         ),
     ];
-    let batch = serialize_process_batch(
-        ResolvedRunBatch {
-            request: Default::default(),
-            run_context: None,
-            resolved: vec![
-                (
-                    "cairn check run rust-fmt".to_string(),
-                    Ok(RunSpec::Shell {
-                        command: "cairn check run rust-fmt".to_string(),
-                        timeout: None,
-                        args: Vec::new(),
-                    }),
-                ),
-                (
-                    "cairn read cairn:~/plan".to_string(),
-                    Ok(RunSpec::Shell {
-                        command: "cairn read cairn:~/plan".to_string(),
-                        timeout: None,
-                        args: Vec::new(),
-                    }),
-                ),
-            ],
-            tool_use_id: "tool-use".to_string(),
-            stop_on_error: true,
-            originally_sequential: true,
-            execution_residency: None,
-            node_scratch: None,
-        },
-        &env,
-        "runner-context".to_string(),
-        ProcessSandboxMode::Unconfined,
-        None,
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
+    std::fs::write(
+        project.path().join(".cairn/config.yaml"),
+        "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
     )
-    .expect("a shell batch serializes");
+    .unwrap();
+    let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
+    let check = "bun run test:rust src-tauri/os/cairn-core/tests/main/node_scratch_acceptance.rs";
+    let shell = |command: &str, args: Vec<String>| {
+        (
+            command.to_string(),
+            Ok(RunSpec::Shell {
+                command: command.to_string(),
+                timeout: None,
+                args,
+            }),
+        )
+    };
+    let direct = |program: &str, args: &[&str]| {
+        (
+            program.to_string(),
+            Ok(RunSpec::Script {
+                program: program.to_string(),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                timeout: None,
+                stdin: None,
+            }),
+        )
+    };
+    let serialize = |declared| {
+        serialize_process_batch(
+            ResolvedRunBatch {
+                request: Default::default(),
+                run_context: None,
+                resolved: vec![
+                    shell(check, Vec::new()),
+                    direct("python3", &["-c", "open('fixture', 'w').write('x')"]),
+                    shell(&format!("{check}; curl https://example.com"), Vec::new()),
+                    direct("bun", &["run", "test:rust", "x.rs"]),
+                    shell(check, vec!["extra".to_string()]),
+                ],
+                tool_use_id: "tool-use".to_string(),
+                stop_on_error: true,
+                originally_sequential: true,
+                execution_residency: None,
+                node_scratch: None,
+            },
+            &env,
+            "runner-context".to_string(),
+            ProcessSandboxMode::Confined,
+            declared,
+            None,
+        )
+        .expect("a mixed batch serializes")
+    };
+    let modes = |batch: &ProcessBatch| {
+        batch
+            .items
+            .iter()
+            .map(|item| item.effective_sandbox_mode(batch.sandbox_mode).unwrap())
+            .collect::<Vec<_>>()
+    };
 
-    assert_eq!(batch.items.len(), 2);
+    let batch = serialize(Some(&declared));
     for item in &batch.items {
         assert_eq!(
             item.env, env,
             "every command in a placed batch runs with the batch's env"
         );
     }
+    assert_eq!(batch.sandbox_mode, ProcessSandboxMode::Confined);
+    assert_eq!(
+        modes(&batch),
+        [
+            ProcessSandboxMode::BranchCode,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+            ProcessSandboxMode::Confined,
+        ],
+        "only the declared check leaves the batch's fence"
+    );
+
+    // No reading of the declarations, as in a live checkout or a page call:
+    // nothing is exempt.
+    let batch = serialize(None);
+    assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
 }
 
 /// The SDK travels with a batch that can run JavaScript and with no other,
@@ -2109,6 +2163,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
         "runner-context".to_string(),
         ProcessSandboxMode::Unconfined,
         None,
+        None,
     )
     .unwrap();
 
@@ -2132,6 +2187,7 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
+        sandbox_mode: None,
     };
 
     // An inline TypeScript item resolves to a direct `bun` program.
@@ -4953,6 +5009,7 @@ fn a_run_batch_hands_the_catalog_its_cargo_item_and_keeps_its_label_for_display(
         "runner-context".into(),
         ProcessSandboxMode::Confined,
         None,
+        None,
     )
     .unwrap();
     let mut request = provenance_request();
@@ -4989,6 +5046,7 @@ fn process_batch_serialization_preserves_millisecond_timeouts_and_flags() {
         )],
         "runner-context".into(),
         ProcessSandboxMode::Confined,
+        None,
         None,
     )
     .unwrap();
@@ -5649,6 +5707,7 @@ fn check_batches_materialize_content_environment() {
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
         silence_bound_ms: 0,
+        sandbox_mode: None,
     };
 
     let batch =
@@ -5675,6 +5734,7 @@ fn check_batches_discard_declared_duration_kill_budgets() {
         silence_bound_ms: 0,
         command_resource_identity: None,
         verdict_environment_names: Vec::new(),
+        sandbox_mode: None,
     };
 
     let batch = Fleet::check_process_batch(

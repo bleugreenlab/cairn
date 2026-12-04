@@ -39,7 +39,9 @@ pub(crate) use machine_route::{
 };
 pub(crate) use process::{record_cache_checkpoint, MAX_BUFFER_SIZE};
 pub(crate) use redact::redact_command;
-pub(crate) use sandbox_policy::{is_declared_check, resolve_run_confinement, RunCheckout};
+pub(crate) use sandbox_policy::{
+    is_declared_check, resolve_run_confinement, DeclaredChecks, RunCheckout,
+};
 pub use types::{
     CheckStatusEntry, CheckStatusPayload, ChecksWaitEvent, ChecksWaitKind, RunCompletePayload,
     RunItem, RunItemPayload, RunOutputPayload, RunPayload, TerminalWaitEvent, TerminalWaitKind,

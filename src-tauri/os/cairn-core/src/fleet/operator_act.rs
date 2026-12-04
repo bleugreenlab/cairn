@@ -92,6 +92,7 @@ pub(super) fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -
             silence_bound_ms: 0,
             command_resource_identity: None,
             verdict_environment_names: Vec::new(),
+            sandbox_mode: None,
         }],
         runtime_packages: Vec::new(),
         runner_context_id: Some(runner_context_id),

@@ -10356,7 +10356,18 @@ pub struct LearnedResourceEstimate {
 /// runner reads differently. An older runner talking to a newer executor
 /// offers by the old budget figure, so it offers work the executor refuses.
 /// The two disagree about capacity, so the number moves.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 185;
+///
+/// Version 186 (cairn/8099) gives a [`ProcessBatchItem`] a defaulted
+/// `sandbox_mode` of its own, which overrides the batch's. The runner sets it
+/// to `BranchCode` on a run item that is a project-declared check, so the
+/// check runs as the check cadences run it while the batch's other items keep
+/// the batch's fence. What a runner gets wrong talking to an older executor:
+/// that executor drops the field and runs the check under the batch's fence,
+/// whose `CAIRN_SANDBOXED` marker makes fence-sensitive tests self-skip. A
+/// verdict that quietly skips is a wrong read rather than a refusal, so the
+/// number moves. An older runner sends no override, and a newer executor runs
+/// every item in the batch's mode as before.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -27702,6 +27713,42 @@ pub struct ProcessBatchItem {
     pub command_resource_identity: Option<CommandResourceIdentity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdict_environment_names: Vec<String>,
+    /// This item's own confinement, when it is not the batch's
+    /// [`ProcessBatch::sandbox_mode`]. The runner names one for a
+    /// project-declared check that rides in a batch beside other work, so the
+    /// check runs as the check cadences run it (`BranchCode`) while every other
+    /// item keeps the batch's fence. Absent means the batch's mode; see
+    /// [`Self::effective_sandbox_mode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<ProcessSandboxMode>,
+}
+
+impl ProcessBatchItem {
+    /// The mode this item spawns under: its own when it names one, the batch's
+    /// otherwise.
+    ///
+    /// A page-call batch is the one exception. Its policy is the whole regime
+    /// its work may run under and its directory exists only for it, so neither
+    /// may an item of a page-call batch name another mode nor may an item of any
+    /// other batch name the page-call one.
+    pub fn effective_sandbox_mode(
+        &self,
+        batch: ProcessSandboxMode,
+    ) -> Result<ProcessSandboxMode, String> {
+        match self.sandbox_mode {
+            None => Ok(batch),
+            Some(own) if own == batch => Ok(own),
+            Some(own)
+                if own == ProcessSandboxMode::PageCall || batch == ProcessSandboxMode::PageCall =>
+            {
+                Err(format!(
+                    "item {} names sandbox mode {own:?} inside a {batch:?} batch, and page-call work takes no mode but the batch's",
+                    self.header
+                ))
+            }
+            Some(own) => Ok(own),
+        }
+    }
 }
 
 /// Why a command ended without a result about itself, when neither its own

@@ -2983,12 +2983,29 @@ impl Fleet {
             };
             Self::batch_sandbox_mode(resolved_fence, &request.repository)
         };
+        // A project-declared check among the batch's shell items runs as the
+        // check cadences run it, judged by the same reading of the canonical
+        // main checkout a host spawn makes (`resolve_run_confinement`). Never
+        // in the project's live checkout, which stays read-only, and never in
+        // a page call, whose policy is its whole regime.
+        let declared_checks = match batch.run_context.as_ref() {
+            Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(
+                crate::mcp::handlers::run::DeclaredChecks::load(
+                    orch,
+                    &run_context.project_id,
+                    &batch.request.cwd,
+                )
+                .await,
+            ),
+            _ => None,
+        };
         let node_scratch = batch.node_scratch.clone();
         let mut batch = match serialize_process_batch(
             batch,
             &request.env,
             runner_context_id.clone(),
             sandbox_mode,
+            declared_checks.as_ref(),
             request
                 .executor
                 .as_ref()
@@ -5060,16 +5077,47 @@ pub(super) fn batch_runs_javascript(items: &[ProcessBatchItem]) -> bool {
     })
 }
 
+/// The process batch an agent's resolved run batch becomes.
+///
+/// Every item runs under `sandbox_mode` except a shell item that is a check
+/// `declared_checks` names, which runs as the check cadences run it. Only the
+/// command text an agent typed is matched: an inline-code or skill-script item
+/// is never a declared check, and a shell item carrying positional arguments
+/// runs more than its text says. A batch whose containment evidence is about
+/// another policy keeps every item in the batch's mode, since the executor
+/// refuses an item whose mode the evidence does not describe.
 pub(super) fn serialize_process_batch(
     batch: ResolvedRunBatch,
     env: &[(String, String)],
     runner_context_id: String,
     sandbox_mode: ProcessSandboxMode,
+    declared_checks: Option<&crate::mcp::handlers::run::DeclaredChecks>,
     containment: Option<cairn_common::executor_protocol::WorkloadEnvelope>,
 ) -> Result<ProcessBatch, String> {
+    let declared_check_mode = super::Fleet::CHECK_CADENCE_SANDBOX_MODE;
+    let declared_checks = declared_checks.filter(|_| {
+        containment.as_ref().is_none_or(|envelope| {
+            envelope
+                .matches_policy_mode(cairn_common::executor_protocol::PolicyMode::of(
+                    declared_check_mode,
+                ))
+                .is_ok()
+        })
+    });
     let mut items = Vec::with_capacity(batch.resolved.len());
     for (index, (header, spec)) in batch.resolved.into_iter().enumerate() {
         let spec = spec.map_err(|error| format!("resolve process item {header}: {error}"))?;
+        let declared_check = match &spec {
+            RunSpec::Shell { command, args, .. } => {
+                args.is_empty() && declared_checks.is_some_and(|checks| checks.declares(command))
+            }
+            _ => false,
+        };
+        let item_sandbox_mode =
+            (declared_check && sandbox_mode != declared_check_mode).then_some(declared_check_mode);
+        if item_sandbox_mode.is_some() {
+            log::info!("check-command exemption: running declared check {header:?} unfenced");
+        }
         let (execution, program, args, stdin, timeout) = match spec {
             RunSpec::Shell {
                 command,
@@ -5118,6 +5166,7 @@ pub(super) fn serialize_process_batch(
             // (`resource_profiles::ad_hoc_identity`), not sent from here.
             command_resource_identity: None,
             verdict_environment_names: Vec::new(),
+            sandbox_mode: item_sandbox_mode,
         });
     }
     // A batch that runs bun carries the version-matched SDK with it, so inline

@@ -1223,6 +1223,7 @@ pub(super) fn batch_item(
             command_resource_identity: None,
             verdict_environment_names: vec![],
             silence_bound_ms: 0,
+            sandbox_mode: None,
         },
     }
 }

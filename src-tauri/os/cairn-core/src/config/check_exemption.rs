@@ -3,20 +3,21 @@
 //! Running the project's own tests/checks is a trusted, project-declared action,
 //! not a risky out-of-worktree mutation. The worktree fence should never prompt
 //! for, nor hang on, a declared check/test command. This module provides the pure
-//! matcher that [`build_run_sandbox_policy`] consults to run such commands
-//! **unconfined** (host permissions, no fence prompt) — matching the turn-end
+//! matcher that [`DeclaredChecks`] consults, on the host spawn path and per item
+//! of an executor-dispatched batch, to run such commands **unfenced** (no fence
+//! prompt) — matching the turn-end
 //! cadence, which already runs these exact commands unconfined at turn-end. Exempting
 //! them in the agent path only makes it match a trust decision the system already
 //! makes; the fence was never the guard on a declared check's *content*.
 //!
-//! [`build_run_sandbox_policy`]: crate::mcp::handlers::run
+//! [`DeclaredChecks`]: crate::mcp::handlers::run::DeclaredChecks
 //!
 //! ## Trust source: the canonical main checkout, not an executor projection
 //!
 //! The matcher's inputs — the `checks` contract and the project's package.json
 //! `scripts` — are the trust boundary: a command they name runs unconfined. They
 //! must therefore come from a source the running agent cannot mutate. The caller
-//! ([`build_run_sandbox_policy`]) loads both from the **live main checkout**
+//! ([`DeclaredChecks`]) loads both from the **live main checkout**
 //! (resolved via `resolve_local_repo_path_and_key`), exactly like the check
 //! cadences' `load_live_project_checks`, with the executor projection used only as a
 //! fallback when the project repo cannot be resolved. This closes the self-grant

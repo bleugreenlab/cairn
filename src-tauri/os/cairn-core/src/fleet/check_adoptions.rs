@@ -2931,6 +2931,7 @@ mod tests {
                 command_resource_identity: None,
                 verdict_environment_names: vec![],
                 silence_bound_ms: 0,
+                sandbox_mode: None,
             },
         };
         let follower_request = request.clone();

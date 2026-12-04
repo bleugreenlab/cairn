@@ -157,28 +157,62 @@ impl RunConfinement {
     }
 }
 
-/// Whether `command` is a check or test the project declares, judged from the
-/// project's canonical main checkout (the worktree `cwd` only when the
-/// project's repository is unresolved), so a branch cannot declare its own.
-/// A whole-line `bash -lc '<cmd>'` is read as `<cmd>`.
+/// The checks and test scripts a project declares, read once from its
+/// canonical main checkout (the worktree `cwd` only when the project's
+/// repository is unresolved), so a branch cannot declare its own.
+///
+/// One reading answers every command of a batch: a host spawn asks about its
+/// one command, an executor-dispatched batch about each of its shell items.
+pub(crate) struct DeclaredChecks {
+    checks: std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
+    scripts: std::collections::BTreeSet<String>,
+}
+
+impl DeclaredChecks {
+    pub(crate) async fn load(orch: &Orchestrator, project_id: &str, cwd: &str) -> Self {
+        let main_repo =
+            crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+                .await
+                .ok()
+                .and_then(|(path, _key)| path);
+        let source = main_repo
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or_else(|| std::path::Path::new(cwd));
+        Self::read(source)
+    }
+
+    /// The declarations at `source`, which the caller has already established
+    /// is a trusted checkout.
+    pub(crate) fn read(source: &std::path::Path) -> Self {
+        Self {
+            checks: crate::config::project_settings::load_checks(source).unwrap_or_default(),
+            scripts: crate::config::check_exemption::load_project_scripts(source),
+        }
+    }
+
+    /// Whether `command` runs a declared check. A whole-line
+    /// `bash -lc '<cmd>'` is read as `<cmd>`.
+    pub(crate) fn declares(&self, command: &str) -> bool {
+        crate::config::check_exemption::is_exempt_check_command(
+            &command_for_classification(command),
+            &self.checks,
+            &self.scripts,
+        )
+    }
+}
+
+/// Whether `command` is a check or test the project declares; see
+/// [`DeclaredChecks`].
 pub(crate) async fn is_declared_check(
     orch: &Orchestrator,
     project_id: &str,
     cwd: &str,
     command: &str,
 ) -> bool {
-    let command = command_for_classification(command);
-    let main_repo = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+    DeclaredChecks::load(orch, project_id, cwd)
         .await
-        .ok()
-        .and_then(|(path, _key)| path);
-    let source = main_repo
-        .as_deref()
-        .map(std::path::Path::new)
-        .unwrap_or_else(|| std::path::Path::new(cwd));
-    let checks = crate::config::project_settings::load_checks(source).unwrap_or_default();
-    let scripts = crate::config::check_exemption::load_project_scripts(source);
-    crate::config::check_exemption::is_exempt_check_command(&command, &checks, &scripts)
+        .declares(command)
 }
 
 /// Decide what a process spawned for a run is wrapped in.
