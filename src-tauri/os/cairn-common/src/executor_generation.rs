@@ -95,6 +95,23 @@ pub fn held_cell_authorities(paths: &ExecutorPaths) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The disk envelope vouches that last_sealed_commit was assigned only from
+/// managed bases or sealed deltas, not an arbitrary observed residency HEAD.
+/// Keep this marker out of the independently versioned wire state.
+pub fn persistent_cell_state_record(state: &PersistentCellState) -> impl serde::Serialize + '_ {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record<'a> {
+        #[serde(flatten)]
+        state: &'a PersistentCellState,
+        sealed_commit_provenance: bool,
+    }
+    Record {
+        state,
+        sealed_commit_provenance: true,
+    }
+}
+
 /// Decode a cell's persisted state exactly as the executor that wrote it does.
 ///
 /// Disk-only migration: lifecycle names an older executor wrote are mapped
@@ -125,6 +142,15 @@ pub fn decode_persistent_cell_state(bytes: &[u8]) -> Result<PersistentCellState,
         other => return Err(format!("unknown persistent slot lifecycle: {other:?}")),
     };
     value["lifecycle"] = serde_json::Value::String(migrated.into());
+    // Older residency releases promoted raw HEAD into this field. That value
+    // cannot justify skipping unpublished-commit rescue after an upgrade.
+    if value
+        .get("sealedCommitProvenance")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        value["lastSealedCommit"] = serde_json::Value::Null;
+    }
     let mut state: PersistentCellState = serde_json::from_value(value)
         .map_err(|error| format!("invalid persistent slot state: {error}"))?;
     for process in state.occupancy.processes.values_mut() {
@@ -453,7 +479,20 @@ mod tests {
     /// workload is silently skipped.
     #[test]
     fn a_cell_an_older_executor_wrote_is_still_read() {
-        let (home, _) = home_with(&fixture("running"));
+        let mut legacy = fixture("running");
+        legacy["lastSealedCommit"] = "unpublished-residency-head".into();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let mut decoded = decode_persistent_cell_state(&bytes).unwrap();
+        assert_eq!(decoded.last_sealed_commit, None);
+        decoded.last_sealed_commit = Some("managed-base".into());
+        let current = serde_json::to_vec(&persistent_cell_state_record(&decoded)).unwrap();
+        assert_eq!(
+            decode_persistent_cell_state(&current)
+                .unwrap()
+                .last_sealed_commit,
+            decoded.last_sealed_commit
+        );
+        let (home, _) = home_with(&legacy);
         let workload = recorded_workload(&ExecutorPaths::new(home.path()));
         assert!(workload.unreadable.is_empty(), "{:?}", workload.unreadable);
         assert_eq!(workload.processes.len(), 4);

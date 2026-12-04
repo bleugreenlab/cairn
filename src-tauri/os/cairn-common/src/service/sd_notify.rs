@@ -162,7 +162,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_notification_reaches_a_path_socket() {
-        let dir = tempfile::tempdir().unwrap();
+        // The test runner’s TMPDIR may exceed macOS’s 104-byte socket path limit.
+        let dir = tempfile::Builder::new()
+            .prefix("notify")
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = dir.path().join("notify");
         let listener = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
         let watchdog = SystemdWatchdog {

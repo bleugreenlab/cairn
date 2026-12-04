@@ -168,6 +168,16 @@ pub fn cache_distance(
     measure(repository, from, to, &mut command_output)
 }
 
+/// Measure JavaScript workspace distance without resolving the Rust crate graph.
+/// Rust inputs still contribute to the file count, but not to rebuild attribution.
+pub fn js_cache_distance(
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<CacheDistance, DistanceUnknown> {
+    measure_with_rust(repository, from, to, false, &mut command_output)
+}
+
 fn command_output(
     program: &str,
     directory: &Path,
@@ -579,6 +589,16 @@ fn measure(
     to: &str,
     run: &mut impl FnMut(&str, &Path, &[String]) -> Result<String, DistanceUnknown>,
 ) -> Result<CacheDistance, DistanceUnknown> {
+    measure_with_rust(repository, from, to, true, run)
+}
+
+fn measure_with_rust(
+    repository: &Path,
+    from: &str,
+    to: &str,
+    include_rust: bool,
+    run: &mut impl FnMut(&str, &Path, &[String]) -> Result<String, DistanceUnknown>,
+) -> Result<CacheDistance, DistanceUnknown> {
     if from == to {
         return Ok(CacheDistance::default());
     }
@@ -626,7 +646,7 @@ fn measure(
         })
         .cloned()
         .collect();
-    let fanout = if rust_files.is_empty() {
+    let fanout = if !include_rust || rust_files.is_empty() {
         CrateFanout {
             direct: Vec::new(),
             transitive: Vec::new(),
@@ -1259,6 +1279,32 @@ mod tests {
         assert_eq!(measured.js_workspaces, 1);
         assert_eq!(tree_loads, CACHE_ENTRY_LIMIT + 4);
         assert!(TREES.get().unwrap().lock().unwrap().entries.len() <= CACHE_ENTRY_LIMIT);
+    }
+
+    #[test]
+    fn js_distance_ignores_rust_graph_even_when_rust_inputs_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut run = |program: &str, _: &Path, args: &[String]| {
+            assert_eq!(program, "git", "JS distance must never invoke Cargo");
+            Ok(match args[0].as_str() {
+                "diff" => "src-tauri/src/lib.rs\0Cargo.toml\0web/index.ts\0".into(),
+                "rev-parse" => "abc".into(),
+                "ls-tree" => "100644 blob abc\tCargo.toml\x00100644 blob def\tpackage.json\x00100644 blob fed\tweb/package.json\0".into(),
+                "cat-file" => r#"{"workspaces":["web"]}"#.into(),
+                other => panic!("unexpected Git command: {other}"),
+            })
+        };
+        let distance = measure_with_rust(temp.path(), "from", "to", false, &mut run).unwrap();
+        assert_eq!(
+            distance,
+            CacheDistance {
+                files: 3,
+                js_workspaces: 1,
+                ..Default::default()
+            }
+        );
+        assert!(!distance.rebuilds_nothing());
+        assert!(measure(temp.path(), "from", "to", &mut run).is_err());
     }
 
     #[test]

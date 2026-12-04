@@ -10452,6 +10452,15 @@ pub struct LearnedResourceEstimate {
 /// one value holding what its Hello said, instead of passing each part as its
 /// own argument. No frame, field or interpretation changes; a runner talking
 /// to an older executor gets nothing wrong.
+///
+/// cairn/8156 does not move the number. Claim preparation skips irrelevant
+/// Cargo distance work, reuses bounded immutable source-size readings, and
+/// avoids rescuing a managed sealed HEAD. These are executor-local costs;
+/// request, result, occupancy and Rust warmth semantics are unchanged. A
+/// runner talking to an older executor receives the same Rust warmth contract,
+/// only slower. Other commands have no build cache and now report unmeasured
+/// distance rather than claiming prepared warmth. A disk-only seal provenance
+/// marker rejects historical raw-HEAD observations; it adds no wire field.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above
