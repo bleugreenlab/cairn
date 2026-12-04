@@ -2556,6 +2556,67 @@ mod tests {
         assert_eq!(dispatcher.room("m").unwrap().2.free_slots(), 0);
     }
 
+    /// An agent's own compile is fitted as a lane is (cairn/8171): with no
+    /// machine named it goes where its memory is free, and named to a busy
+    /// machine it waits there, holding no room, until an announcement shows
+    /// the room free.
+    #[test]
+    fn an_interactive_compile_waits_for_memory_or_goes_where_it_is_free() {
+        let compile = Need::of(
+            &ResourceReservation {
+                memory_bytes: 28 * GIB,
+                disk_growth_bytes: GIB,
+                concurrency_units: 8,
+                source: ResourceReservationSource::Learned,
+                ..ResourceReservation::default()
+            },
+            CellCommandClass::CargoTest,
+            true,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(32),
+        );
+        assert!(compile.compile && compile.interactive);
+        let agent = |id: usize, machines: &[&str]| {
+            let mut entry = waiting(id, machines, &compile);
+            entry.priority = CellPriority::AgentInteractive;
+            entry.reserve_from_unix_ms = entry.horizon_unix_ms;
+            entry
+        };
+        // bbs on 12-04: a lint compiling, 27 GiB available and 5 owed.
+        let mut linting = room(32, 46);
+        linting.compiling = 1;
+        linting.cores.committed = 8;
+        linting.memory = Some(MemoryRoom {
+            available_bytes: 27 * GIB,
+            owed_bytes: 5 * GIB,
+            total_bytes: 46 * GIB,
+        });
+
+        let mut d = Dispatcher::default();
+        for (id, announced) in [("bbs", linting.clone()), ("fedora", room(32, 125))] {
+            d.attach(id, 1);
+            d.set_room(id, 1, 1, announced, 0, &mut yes());
+        }
+        assert_eq!(
+            assigned_to(&d.enqueue(agent(0, &["bbs", "fedora"]), 0, &mut yes())),
+            [("e0", "fedora")]
+        );
+
+        let mut d = Dispatcher::default();
+        d.attach("bbs", 1);
+        d.set_room("bbs", 1, 1, linting, 0, &mut yes());
+        assert!(d
+            .enqueue(agent(1, &["bbs"]), 0, &mut yes())
+            .assigned
+            .is_empty());
+        assert_eq!(d.reserved_on("e1"), None);
+        let effects = d.set_room("bbs", 1, 2, room(32, 46), 1, &mut yes());
+        assert_eq!(assigned_to(&effects), [("e1", "bbs")]);
+        assert!(!effects.assigned[0].reserve);
+    }
+
     #[test]
     fn a_lane_larger_than_resident_net_capacity_never_holds_room() {
         let mut dispatcher = Dispatcher::default();

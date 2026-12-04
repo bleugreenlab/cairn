@@ -10411,6 +10411,18 @@ pub struct LearnedResourceEstimate {
 /// placement state, published through the cell snapshot fields that already
 /// exist; no frame or field changes. A runner talking to an older executor
 /// sees such a cell read warm as before, which only misranks one placement.
+///
+/// cairn/8171 does not move the number. [`fits`] now judges an interactive
+/// compile by memory, a lane running alone, compile slots and the budgets,
+/// as it judges any compile, and the executor counts an admitted interactive
+/// compile as a compile lane before its command runs. No frame, field or
+/// figure changes. What a runner gets wrong talking to an older executor:
+/// nothing; the runner withholds an interactive compile from a room that
+/// does not hold it, and that executor would have admitted more, not less.
+/// An older runner offers such a compile to a newer executor that declines
+/// it; the runner records the refusal under that room's sequence and offers
+/// elsewhere or waits for the next room, as it does for any decline. Both
+/// mixes fail closed.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -13929,8 +13941,9 @@ pub struct StandingRoom {
 /// ([`fits`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Need {
-    /// The available memory, less what admitted work still owes, that a
-    /// non-interactive admission must find: the work's whole charge
+    /// The available memory, less what admitted work still owes, that an
+    /// admission must find (all but interactive work that compiles nothing):
+    /// the work's whole charge
     /// ([`ResourceReservation::memory_charge_bytes`]), or the reserve every
     /// admission leaves ([`ADMISSION_MEMORY_FLOOR_BYTES`]) where that is more.
     pub memory_bytes: u64,
@@ -13951,8 +13964,11 @@ pub struct Need {
     /// work in a cell it already has, which grows nothing predictable.
     pub disk_bytes: u64,
     pub compile: bool,
-    /// Someone is blocked on it (tenet 1323): it is held only by refusals,
-    /// provisioning, disk and host pressure, never by memory or capacity.
+    /// Someone is blocked on it (tenet 1323): it passes protected headroom
+    /// holds and closures scoped to non-interactive work, and is checked
+    /// against the bare disk watermark. Unless it compiles, it is never held
+    /// by memory or capacity; an interactive compile needs the room any
+    /// compile does ([`fits`]).
     pub interactive: bool,
     /// What the work asks of the fresh-pipe floor.
     pub work: crate::pipe_health::PipeFloorWork,
@@ -14321,7 +14337,14 @@ pub fn fits(room: &AnnouncedRoom, need: &Need) -> Result<(), RoomShort> {
     if !pressure.is_empty() {
         return Err(RoomShort::Pressure(pressure));
     }
-    if need.interactive {
+    // Interactive work that compiles nothing (a shell, a diagnostic, a
+    // recovery command) must run on a machine however busy (tenet 1323). An
+    // interactive compile is fitted as any compile is: its rustc kills a
+    // machine it does not fit as surely as a lane's does (cairn/8171). What
+    // interactive work keeps is precedence over protected headroom holds
+    // (`passes_protected_hold`), the bare disk watermark, and freedom from
+    // closures scoped to non-interactive work.
+    if need.interactive && !need.compile {
         return Ok(());
     }
     let memory_short = |floor_bytes: u64, alone_beside: Option<AloneHold>| {
@@ -15060,12 +15083,13 @@ mod room_tests {
         assert_eq!(fits(&room, &provisions), Err(RoomShort::Closed(drain)));
     }
 
-    /// Tenet 1323: interactive work is held by refusals that cover it,
-    /// provisioning, the bare disk watermark and host pressure that covers
-    /// it, never by memory or capacity.
+    /// Tenet 1323: interactive work that compiles nothing is held by
+    /// refusals that cover it, provisioning, the bare disk watermark and host
+    /// pressure that covers it, never by memory or capacity.
     #[test]
     fn interactive_work_is_held_only_by_what_covers_it() {
-        let interactive = need(30 * GIB, CellCommandClass::CargoCheck, true);
+        let interactive = need(30 * GIB, CellCommandClass::Other, true);
+        assert_eq!(interactive.cores, 32, "as many units as the machine has");
         assert_eq!(interactive.disk_bytes, 0, "a cell it has grows nothing");
         let mut room = idle();
         room.cores.committed = 32;
@@ -15108,6 +15132,122 @@ mod room_tests {
         };
         room.closures.push(volume.clone());
         assert_eq!(fits(&room, &interactive), Err(RoomShort::Closed(volume)));
+    }
+
+    /// cairn/8171: an interactive compile needs the room any compile needs.
+    /// On bbs on 12-04 an agent's 28.5 GiB `cargo test` was admitted into
+    /// 22.6 GiB free beside a running lint, and the cgroup killed both.
+    #[test]
+    fn an_interactive_compile_needs_the_room_a_compile_needs() {
+        let compile = need(30 * GIB, CellCommandClass::CargoTest, true);
+        assert!(compile.compile && compile.interactive);
+
+        let mut short = idle();
+        short.memory = Some(MemoryRoom {
+            available_bytes: 27 * GIB,
+            owed_bytes: 5 * GIB,
+            total_bytes: 46 * GIB,
+        });
+        assert!(matches!(
+            fits(&short, &compile),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                floor_bytes,
+                alone_beside: None,
+                ..
+            })) if floor_bytes == 30 * GIB
+        ));
+
+        let mut alone = idle();
+        alone.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "r1".into(),
+                reason: AloneReason::CommandSetsJobs,
+            },
+            charge_bytes: 20 * GIB,
+        });
+        assert!(matches!(
+            fits(&alone, &compile),
+            Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
+                floor_bytes,
+                alone_beside: Some(_),
+                ..
+            })) if floor_bytes == 50 * GIB
+        ));
+
+        let mut slotless = idle();
+        slotless.compiling = slotless.slots.slots;
+        assert_eq!(fits(&slotless, &compile), Err(RoomShort::Capacity));
+
+        let mut budgeted = idle();
+        budgeted.memory_budget = Some(Allowance {
+            limit: 106 * GIB,
+            committed: 80 * GIB,
+        });
+        assert_eq!(fits(&budgeted, &compile), Err(RoomShort::Capacity));
+
+        // What it keeps: closures scoped to non-interactive work, and the
+        // bare disk watermark, both of which hold the same compile as a lane.
+        let mut room = idle();
+        room.disk = room.disk.map(|disk| DiskRoom {
+            free_bytes: 51 * GIB,
+            reserved_bytes: 10 * GIB,
+            ..disk
+        });
+        room.closures.push(RoomClosure {
+            scope: RoomScope::NonInteractive,
+            reason: DeclineReason::Constraint,
+            detail: Some("this executor is draining".into()),
+            disk: None,
+            conditions: Vec::new(),
+        });
+        room.closures.push(RoomClosure {
+            scope: RoomScope::NonInteractiveCompile,
+            reason: DeclineReason::Pressure,
+            detail: None,
+            disk: None,
+            conditions: vec![HostPressureCondition::TelemetryBlind {
+                measurement: MachineMeasurement::Cpu,
+                measured_at_unix_ms: 1,
+                age_ms: 20_000,
+                blind_after_ms: 15_000,
+            }],
+        });
+        assert_eq!(fits(&room, &compile), Ok(()));
+        assert!(fits(&room, &need(30 * GIB, CellCommandClass::CargoTest, false)).is_err());
+    }
+
+    /// An interactive compile passes a protected headroom hold (tenet 1323)
+    /// and is judged in the room the hold gives back, which must still hold
+    /// its memory.
+    #[test]
+    fn an_interactive_compile_passes_a_hold_only_into_physical_room() {
+        let compile = need(30 * GIB, CellCommandClass::CargoTest, true);
+        let hold = need(100 * GIB, CellCommandClass::CargoTest, false);
+        assert!(passes_protected_hold(
+            compile.interactive,
+            false,
+            (9, "late"),
+            (1, "aged")
+        ));
+        let mut room = idle();
+        room.charge(&hold);
+        assert!(matches!(
+            fits_offer(&room, &compile, Precedence::Behind),
+            Err(RoomShort::Memory(_))
+        ));
+        assert_eq!(
+            fits_offer(&room, &compile, Precedence::Passes(&hold)),
+            Ok(())
+        );
+
+        room.memory = room.memory.map(|memory| MemoryRoom {
+            available_bytes: 25 * GIB,
+            ..memory
+        });
+        assert!(matches!(
+            fits_offer(&room, &compile, Precedence::Passes(&hold)),
+            Err(RoomShort::Memory(_))
+        ));
     }
 
     #[test]
