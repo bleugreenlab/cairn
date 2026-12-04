@@ -10372,6 +10372,15 @@ pub struct LearnedResourceEstimate {
 /// to executor-local threads. No frame, field, or interpretation changes; an
 /// older peer exchanges the same requests and outcomes, only at a different
 /// local scheduling priority.
+///
+/// cairn/8148 does not move the number. The executor now records a Rust
+/// compile class's completion on a cell only when the command's output shows
+/// cargo ran (a `Compiling`, `Checking`, `Doc-tests` or `Finished` line), so a
+/// runner script that exits before cargo, as an empty test selection does, no
+/// longer marks its cell freshly built. The record is the executor's own
+/// placement state, published through the cell snapshot fields that already
+/// exist; no frame or field changes. A runner talking to an older executor
+/// sees such a cell read warm as before, which only misranks one placement.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above

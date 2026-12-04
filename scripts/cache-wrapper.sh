@@ -105,6 +105,19 @@ stabilize_daemon_tempdir() {
   fi
 }
 
+# Whether cargo capped this compile's lints, which it does for every registry
+# and git dependency and never for a local crate (a workspace member or another
+# path dependency). Under `cargo -vv` cargo stops capping dependencies too, and
+# they then compile directly: a cache miss, never a wrong build.
+compiles_a_dependency() {
+  for argument in "$@"; do
+    case "$argument" in
+      --cap-lints | --cap-lints=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # Route a compile through sccache, degrading to a direct compile if sccache
 # itself fails fatally. sccache uses exit status 254 for its own startup fatals
 # and, in 0.15.0, status 2 when client/server transport fails before the compiler
@@ -311,6 +324,22 @@ if command -v sccache >/dev/null 2>&1; then
     "" | 0) ;;
     *) exec "$@" ;;
   esac
+
+  # A local crate compiles directly; the cache is for dependencies. sccache keys
+  # a Rust compile on its working directory and every checkout sits at its own
+  # path, so a local crate's object is never asked for by anyone but the cell
+  # that wrote it, whose cargo fingerprints already spare it an unchanged
+  # crate. Routing one there only costs: a miss compiles INSIDE the daemon, so a
+  # compile the size of cairn-core's (13 to 21 GiB) would leave the job's
+  # process tree, where the executor accounts and admits memory, for the one
+  # process every build on the machine shares; and each object, written once
+  # and never read, evicts dependency objects that are read. While builds were
+  # incremental this held without a rule, because sccache declines an
+  # incremental compile and its client runs it in place. Check lanes compile
+  # non-incrementally (scripts/rust-cache-env.ts), so the rule is stated here.
+  if ! compiles_a_dependency "$@"; then
+    exec "$@"
+  fi
 
   if [ -n "${CAIRN_BUILD_SERVICE_CLIENT:-}" ]; then
     # Cairn has observed the daemon it named failing the compiles it accepts, so
