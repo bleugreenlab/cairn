@@ -3125,9 +3125,18 @@ impl Fleet {
             .get(context_id)
             .map(|entry| entry.context.clone())
         else {
-            return RunnerCallbackResult::Failed {
-                diagnostic: self.describe_unheld_context(context_id),
-            };
+            // Live output with nowhere to go is taken and dropped, not refused.
+            // A context this runner does not hold is most often one the
+            // previous runner process issued for a lane still running across a
+            // restart, which reaches this runner through its result and its
+            // durable adoption claim, not through this context. Refusing would
+            // tell an executor built before output forwarding became
+            // best-effort to end that command mid-run.
+            log::debug!(
+                "dropping process output for stream {stream_id}: {}",
+                self.describe_unheld_context(context_id)
+            );
+            return RunnerCallbackResult::Completed;
         };
         // Scrubbed before it is published, against this runner's registry rather
         // than the executor's. See `output_guard` for why both passes exist and

@@ -7304,6 +7304,16 @@ pub struct LearnedResourceEstimate {
 /// residency answer; a runner talking to an older executor receives the whole
 /// cell and reads the same residency, epoch, generation and status from it.
 ///
+/// cairn/8180 does not move the number. A runner answers a `ProcessEvent`
+/// naming a callback context it does not hold with `Completed`, dropping the
+/// output, where it answered `Failed`; an executor treats a `Failed` answer to
+/// a `ProcessEvent` as the end of forwarding for that attempt rather than of
+/// the command. Both are choices among answers each side already reads: no
+/// frame, field or variant changes. A runner talking to an older executor
+/// stops ending that executor's commands over output it cannot route, and a
+/// newer executor talking to an older runner keeps its command running through
+/// that runner's refusal, so neither peer gets anything wrong.
+///
 /// cairn/8167 does not move the number. A command that ran to its end and whose
 /// tree settlement then failed was reported as `CellUnavailableReason::Spawn`;
 /// it is now reported with its own exit, in an existing `Completed` result whose

@@ -1919,6 +1919,82 @@ mod tests {
         }
     }
 
+    /// A requested lane left running across a runner restart keeps printing
+    /// under the callback context the previous runner process issued. This
+    /// runner takes that output rather than refusing it, since a refusal is
+    /// what ends the command on the executor, and the lane's own exit then
+    /// reaches the request through its adoption.
+    #[tokio::test]
+    async fn a_requested_lane_printing_under_the_previous_runners_context_records_its_verdict() {
+        use cairn_common::executor_protocol::{RunnerCallback, RunnerCallbackResult};
+        let temp = tempfile::tempdir().unwrap();
+        let orch = super::super::tests::test_orchestrator(temp.path()).await;
+        let claim = claim("requested", "running");
+        let (fleet, db, mut remote) = fixture(claim.clone()).await;
+        let key = identity(&claim);
+        assert_eq!(
+            fleet.adoption_owner(&key),
+            Some(AdoptionOwner::CheckRequest)
+        );
+        account(&fleet, &claim, true);
+
+        assert_eq!(
+            fleet
+                .handle_runner_callback(
+                    &orch,
+                    RunnerCallback::ProcessEvent {
+                        runner_context_id: "issued-by-the-previous-runner".into(),
+                        stream_id: "rust-tests".into(),
+                        payload: "test result: ok. 412 passed".into(),
+                    },
+                )
+                .await,
+            RunnerCallbackResult::Completed,
+            "output under a context this runner never issued is taken, not refused"
+        );
+
+        let mut binding = Box::pin(fleet.bind_adopted(key.clone(), &claim.executor_id));
+        tokio::select! { biased; _ = &mut binding => panic!("the lane is still running"), _ = std::future::ready(()) => {} }
+        let verdict = CellOutcome::Completed {
+            request_id: key.0.clone(),
+            attempt_id: key.1.clone(),
+            exit_code: Some(0),
+            output: "test result: ok. 412 passed".into(),
+            timed_out: false,
+            metadata: fleet.execution_meta_for_test(),
+            mutation_delta: None,
+            sandbox_denials: Vec::new(),
+            tracked_modifications: None,
+            node_scratch: None,
+        };
+        fleet.handle_executor_message(
+            &claim.executor_id,
+            fleet.link_generation(&claim.executor_id).unwrap(),
+            ExecutorMessage::Result {
+                request_id: key.0.clone(),
+                attempt_id: key.1.clone(),
+                outcome: verdict,
+            },
+        );
+        let CellOutcome::Completed { exit_code, .. } = binding.await.outcome else {
+            panic!("the adopted lane reports its own exit");
+        };
+        assert_eq!(exit_code, Some(0));
+        assert!(!take_frames(&mut remote)
+            .iter()
+            .any(|f| matches!(f, ExecutorMessage::Cancel { .. })));
+
+        record_and_deliver(&fleet, &db, &claim).await;
+        assert_eq!(
+            store::lookup(&db, &key.0, &key.1)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
+    }
+
     #[tokio::test]
     async fn remote_check_adoption_result_precedes_account_or_binding_without_loss_or_ack() {
         for bind_first in [false, true] {

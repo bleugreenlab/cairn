@@ -2063,7 +2063,7 @@ fn check_batch_with_partial_profile_coverage_has_no_estimate() {
     assert_eq!(aggregate, None);
 }
 
-async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
+pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
     let local = LocalDb::open_migrated_for_test(config_dir.join("build-slots.db"))
         .await
         .unwrap();
