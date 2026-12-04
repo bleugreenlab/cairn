@@ -7276,6 +7276,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8189 does not move the number. An executor seeding a new cell by clone
+/// now measures each source over its command class's build graph: no distance
+/// for `Other`, the JavaScript workspace distance for a JavaScript class, and
+/// the Cargo crate fanout only for a Rust class. `CellSeed::Clone.distance` was
+/// already optional and already absent whenever a measurement failed, so an
+/// older runner reads an absent or workspace-only distance exactly as it reads
+/// one from an older executor; no frame, field or variant changes.
+///
 /// cairn/8186 does not move the number. An executor now reports a command that
 /// failed after it was spawned as `CellOutcome::FailedAfterExecution` rather
 /// than `CellOutcome::Unavailable` with reason `Spawn`; only a failure before
