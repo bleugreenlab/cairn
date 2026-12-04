@@ -149,14 +149,15 @@ pub(super) struct Placement {
     pub(super) headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
 }
 
-/// Work placed on a machine its measured memory demand exceeds, at the clamp.
+/// Work placed on a machine whose single-request share its measured memory
+/// demand is above, because no usable machine held it within one.
 ///
-/// The scheduling rule is that a measurement prices placement and does not
-/// gate work, so when nothing usable can hold a batch it still runs. What it
-/// may not do is run there silently: that is the case that ends in the kernel's
-/// out-of-memory killer, and an operator or agent reading the result must be
-/// able to see the work was oversized for the fleet rather than conclude the
-/// machine is flaky.
+/// The work is charged its whole measured demand there (cairn/8084): it is
+/// admitted once that machine's budget can hold it beside what else runs,
+/// alone if need be, and never while its demand is above the whole budget.
+/// What it may not do is run or wait there silently: an operator or agent
+/// reading the result must be able to see the work was oversized for the
+/// fleet rather than conclude the machine is flaky or stuck.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AboveMemoryCeiling {
     pub(crate) executor_name: String,
@@ -179,23 +180,23 @@ impl AboveMemoryCeiling {
         let ceiling = describe_gib(self.ceiling.ceiling_bytes);
         if self.holdable_elsewhere {
             return format!(
-                "Note: this batch's measured memory (~{demand}) exceeds what **{}** can ever hold ({ceiling}), and no machine that can hold it was usable, so it was placed there at the clamp.",
+                "Note: this batch's measured memory (~{demand}) is above **{}**'s single-request share ({ceiling}), and no machine that holds it within one was usable, so it was placed there at its whole measured demand.",
                 self.executor_name,
             );
         }
         if self.unknown_elsewhere {
             return format!(
-                "Note: this batch's measured memory (~{demand}) exceeds what **{}** can ever hold ({ceiling}), and no usable machine is known to hold it, so it was placed there at the clamp.",
+                "Note: this batch's measured memory (~{demand}) is above **{}**'s single-request share ({ceiling}), and no usable machine is known to hold it within one, so it was placed there at its whole measured demand.",
                 self.executor_name,
             );
         }
         let largest = self
             .largest
             .as_ref()
-            .map(|(name, bytes)| format!(" (largest ceiling {} on {name})", describe_gib(*bytes)))
+            .map(|(name, bytes)| format!(" (largest share {} on {name})", describe_gib(*bytes)))
             .unwrap_or_default();
         format!(
-            "Note: no executor can hold this batch's measured ~{demand}{largest}; it was placed on **{}** at the clamp.",
+            "Note: no executor holds this batch's measured ~{demand} within its single-request share{largest}; it was placed on **{}** at its whole measured demand.",
             self.executor_name
         )
     }

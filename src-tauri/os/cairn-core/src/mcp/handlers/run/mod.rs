@@ -8431,7 +8431,7 @@ impl CannotHold {
     fn ran_elsewhere_note(&self, home: &str) -> String {
         use cairn_common::executor_protocol::describe_gib;
         format!(
-            "It ran on **{}** because this batch's measured memory (~{}) exceeds what {home} can ever hold ({}). Your execution environment there is unchanged.",
+            "It ran on **{}** because this batch's measured memory (~{}) is above {home}'s single-request share ({}). Your execution environment there is unchanged.",
             self.alternative_executor_name,
             describe_gib(self.ceiling.estimate_bytes),
             describe_gib(self.ceiling.ceiling_bytes),

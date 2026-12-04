@@ -85,8 +85,10 @@ checks:
   # and run a script, so each declares the crate's closure as `scope` and the
   # script and what it imports as `impact`; the key is their union. A key of pin
   # globs alone reused a compile red on trees without the break (cairn/5268).
-  # `ensure-sidecar`'s sidecar build is not in the key: it runs only on a cell
-  # missing the sidecars, and its failure is a non-reusable `prerequisite` red.
+  # None of these lanes runs `ensure-sidecar`: the Rust runner skips the app's
+  # prerequisites for a `-p cairn-models` build, which never reaches the app
+  # crate (`appPrerequisites` in scripts/lib/rust-related.ts). Where it does
+  # run, its failure is a non-reusable `prerequisite` red.
   #
   # All four managed-CLI lanes run on the main cadence (cairn/7557). Each
   # compiles cairn-models in its own `-p` feature universe, which shares nothing

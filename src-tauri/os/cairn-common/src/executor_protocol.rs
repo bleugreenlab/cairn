@@ -10340,7 +10340,23 @@ pub struct LearnedResourceEstimate {
 /// existing `McpRelayResult::Rejected`. No frame, variant, field or threshold
 /// changes. What a runner gets wrong talking to an older executor: nothing;
 /// that executor hands the longer diagnostic to its caller as before.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 184;
+///
+/// Version 185 (cairn/8084) charges measured memory demand whole, on both
+/// ends. The runner no longer clamps a reservation's `measuredPeakBytes`, or
+/// the `memoryBytes` a machine's own measurement, a measured process or an
+/// out-of-memory kill's floor sets, to the single-request cap
+/// ([`memory_reservation_cap`]); only priors stay under it. [`Need`] budgets
+/// a request at [`ResourceReservation::memory_charge_bytes`] rather than
+/// `memoryBytes`, and the executor's ledger holds that same whole charge for a
+/// claim, a running command, a protected headroom hold and its release. The
+/// wire shape is unchanged. What a runner gets wrong talking to an older
+/// executor: that executor budgets only `memoryBytes`, so two compiles whose
+/// measured peaks together exceed its budget are both admitted, and a
+/// reservation now above the old cap is refused by an executor whose room the
+/// runner reads differently. An older runner talking to a newer executor
+/// offers by the old budget figure, so it offers work the executor refuses.
+/// The two disagree about capacity, so the number moves.
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 185;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -12685,8 +12701,13 @@ impl Default for ResourceReservation {
 }
 
 /// The single-request planning share of the executor's advertised memory
-/// budget. Placement and executor admission use the same ceiling; live
-/// available-minus-owed memory may narrow the grant further.
+/// budget: the most a prior (a class prior, or a peak borrowed from another
+/// machine) may claim of one machine, and the line placement prefers work's
+/// measured demand to sit under (`MemoryFit`). A measurement of the work on
+/// this machine, a measured single process, or an out-of-memory kill's floor
+/// is charged whole, never held to it: a compile measured above this share
+/// still uses what it measured, and charging less lets two of them in at
+/// once.
 pub fn memory_reservation_cap(memory_budget_bytes: u64) -> u64 {
     memory_budget_bytes.saturating_mul(3) / 4
 }
@@ -13596,7 +13617,10 @@ pub struct Need {
     /// ([`ResourceReservation::memory_charge_bytes`]), or the reserve every
     /// admission leaves ([`ADMISSION_MEMORY_FLOOR_BYTES`]) where that is more.
     pub memory_bytes: u64,
-    /// What the work reserves against the machine's planning budget.
+    /// What the work reserves against the machine's planning budget: its
+    /// whole charge ([`ResourceReservation::memory_charge_bytes`]), the same
+    /// figure the machine's ledger holds for it once claimed, so a measured
+    /// peak above `memory_bytes` is never budgeted at the smaller number.
     pub budget_memory_bytes: u64,
     /// Concurrency units: what the reservation asks, and for compile-class
     /// work never less than one compile slot's width. A compile that declared
@@ -13648,7 +13672,7 @@ impl Need {
         let compile = class.is_compile_class();
         Self {
             memory_bytes: admission_memory_floor(reservation.memory_charge_bytes()),
-            budget_memory_bytes: reservation.memory_bytes,
+            budget_memory_bytes: reservation.memory_charge_bytes(),
             cores: if compile {
                 reservation.concurrency_units.max(slots.width)
             } else {
@@ -14344,6 +14368,78 @@ mod room_tests {
             holds: Vec::new(),
             closures: Vec::new(),
         }
+    }
+
+    /// A measured peak above the reservation's `memory_bytes` is what the
+    /// planning budget is charged, as it is what live memory is checked
+    /// against: two measured compiles that each fit alone but not together
+    /// are refused by the budget, and one equal to what is free fits.
+    #[test]
+    fn the_budget_is_charged_the_whole_measured_peak() {
+        let mut measured = reservation(4 * GIB);
+        measured.measured_peak_bytes = Some(30 * GIB);
+        let need = Need::of(
+            &measured,
+            CellCommandClass::CargoTest,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(32),
+        );
+        assert_eq!(need.budget_memory_bytes, 30 * GIB);
+        assert_eq!(need.memory_bytes, 30 * GIB);
+
+        let mut room = idle();
+        room.memory_budget = Some(Allowance {
+            limit: 50 * GIB,
+            committed: 0,
+        });
+        assert_eq!(fits(&room, &need), Ok(()));
+        room.charge(&need);
+        assert_eq!(room.memory_budget.unwrap().committed, 30 * GIB);
+        // Only the budget is short: give back the slot and units it took.
+        room.cores.committed = 0;
+        room.compiling = 0;
+        assert!(matches!(fits(&room, &need), Err(RoomShort::Capacity)));
+
+        // Exactly what is free fits; a byte more does not.
+        let mut boundary = measured.clone();
+        boundary.measured_peak_bytes = Some(20 * GIB);
+        let at = Need::of(
+            &boundary,
+            CellCommandClass::CargoTest,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(32),
+        );
+        assert_eq!(fits(&room, &at), Ok(()));
+        boundary.measured_peak_bytes = Some(20 * GIB + 1);
+        let over = Need::of(
+            &boundary,
+            CellCommandClass::CargoTest,
+            false,
+            PipeFloorWork::Process,
+            true,
+            None,
+            CompileSlots::of(32),
+        );
+        assert!(matches!(fits(&room, &over), Err(RoomShort::Capacity)));
+
+        // One request above the whole budget never fits, even alone.
+        let mut alone = idle();
+        alone.memory_budget = Some(Allowance {
+            limit: 25 * GIB,
+            committed: 0,
+        });
+        assert!(matches!(fits(&alone, &need), Err(RoomShort::Capacity)));
+
+        // Giving it back returns exactly what charging took.
+        room.give_back(&need);
+        assert_eq!(room.memory_budget.unwrap().committed, 0);
+        assert_eq!(room.memory.unwrap().owed_bytes, 0);
     }
 
     #[test]

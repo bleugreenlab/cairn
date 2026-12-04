@@ -357,10 +357,11 @@ pub(super) struct ResolvedResourceProfile {
     /// against a duration, and it exists so placement can rank machines by when
     /// they would answer rather than by how unloaded they look.
     pub duration: DurationEstimate,
-    /// Whether this machine can ever hold the measured memory demand. When it
-    /// cannot, `reservation` holds the clamp rather than the demand. Admission
-    /// is unchanged by it; placement reads it to prefer a machine that can
-    /// hold the work, and to say so when none can.
+    /// Whether the measured memory demand sits under this machine's
+    /// single-request share ([`memory_reservation_cap`]). `reservation`
+    /// carries the whole demand either way (cairn/8084); placement reads this
+    /// to prefer a machine that holds the work within that share, and to say
+    /// so when none does.
     pub memory_fit: MemoryFit,
     /// The largest single process this work is known to hold, which placement
     /// judges against what each machine can give one process, and any larger
@@ -396,20 +397,20 @@ impl ResolvedResourceProfile {
     /// the executor can step a running lane down to it once the lane's own
     /// output shows that phase; without one the lane keeps this charge.
     ///
-    /// Never above the machine's single-request cap
-    /// ([`memory_reservation_cap`]), the same clamp `memory_bytes` is held to.
-    /// Whether a larger process fits here at all is placement's process-fit
-    /// question, answered from `process_evidence`; a reservation carrying it
-    /// unclamped charged a 24 GiB Mac a borrowed 30.9 GiB, so that machine
-    /// refused everything until the command ended (cairn/6498).
+    /// Charged whole (cairn/8084), never held to the single-request share
+    /// ([`memory_reservation_cap`]): a compile measured above that share still
+    /// uses what it measured, and charging it less is how two compiles that
+    /// only fit one at a time were admitted together. Only the
+    /// measured-reservation headroom above a measurement that fits this
+    /// machine stops at its whole budget ([`charged_measurement`]). Work whose
+    /// measured demand is above the whole budget is never admitted here: the
+    /// executor's budget refuses it rather than run it and refuse everything
+    /// else while it does (cairn/6498's 24 GiB Mac).
     pub(super) fn charge_measured_peak(
         &mut self,
         memory_budget_bytes: Option<u64>,
         slot_width: u32,
     ) {
-        let cap = |bytes: u64| {
-            memory_budget_bytes.map_or(bytes, |budget| bytes.min(memory_reservation_cap(budget)))
-        };
         let slot = self
             .process_evidence
             .slot_tree
@@ -418,8 +419,9 @@ impl ResolvedResourceProfile {
             Some(tree) => Some(tree.tree_bytes),
             None => self.reservation.measured_peak_bytes,
         };
-        let measured = measured_peak_bytes(own_tree_peak, &self.process_evidence);
-        self.reservation.measured_peak_bytes = measured.map(cap);
+        let measured =
+            measured_peak_bytes(own_tree_peak, &self.process_evidence, memory_budget_bytes);
+        self.reservation.measured_peak_bytes = measured;
         self.reservation.test_phase = self.process_evidence.test_phase;
         let Some(tree) = slot else {
             return;
@@ -429,7 +431,7 @@ impl ResolvedResourceProfile {
         }
         let measured = measured.unwrap_or(tree.tree_bytes);
         let floor = self.rationale.memory_kill.as_ref().map_or(0, kill_floor);
-        self.reservation.memory_bytes = cap(measured.max(floor));
+        self.reservation.memory_bytes = measured.max(floor);
         // A kill above what was measured is a floor the killed run never
         // reached its peak under, so it stays unmeasured, as
         // `floored_by_kill` leaves it.
@@ -457,14 +459,33 @@ pub(super) struct SlotTree {
     pub tree_bytes: u64,
 }
 
+/// What a measurement is charged on a machine with `memory_budget_bytes`: the
+/// measurement with the measured-reservation headroom, the headroom stopping
+/// at the whole budget when the measurement under it fits there. Work measured
+/// to fit a machine is never priced off it by its margin; the measurement
+/// itself is never reduced, and one already past the budget keeps its headroom,
+/// since nothing about this machine can hold it either way.
+fn charged_measurement(measured_bytes: u64, memory_budget_bytes: Option<u64>) -> u64 {
+    let priced = with_headroom(measured_bytes);
+    match memory_budget_bytes {
+        Some(budget) if measured_bytes <= budget => priced.min(budget),
+        _ => priced,
+    }
+}
+
 /// The larger of this machine's own tree peak and the measured largest
-/// process, or `None` when neither was measured.
-fn measured_peak_bytes(own_tree_peak: Option<u64>, evidence: &ProcessEvidence) -> Option<u64> {
+/// process, charged as [`charged_measurement`] says, or `None` when neither
+/// was measured.
+fn measured_peak_bytes(
+    own_tree_peak: Option<u64>,
+    evidence: &ProcessEvidence,
+    memory_budget_bytes: Option<u64>,
+) -> Option<u64> {
     let process = evidence
         .demand
         .as_ref()
         .filter(|demand| !matches!(demand.basis, ProcessDemandBasis::ClassPrior { .. }))
-        .map(ProcessDemand::demand_bytes);
+        .map(|demand| charged_measurement(demand.peak_bytes, memory_budget_bytes));
     match (own_tree_peak, process) {
         (Some(tree), Some(process)) => Some(tree.max(process)),
         (tree, process) => tree.or(process),
@@ -2211,8 +2232,9 @@ pub(super) fn cold_start_prior(
         CellCommandClass::Vitest => (GIB, GIB),
         CellCommandClass::Other => (512 * MIB, GIB),
     };
-    // Memory always leaves the same host reserve as learned demand. A small
-    // machine does not make the operating system and executor disappear.
+    // A prior is not a measurement of this work, so it claims no more of a
+    // machine than its single-request share. A small machine does not make
+    // the operating system and executor disappear.
     let memory = capabilities
         .memory_budget_bytes
         .map_or(memory, |budget| memory.min(memory_reservation_cap(budget)));
@@ -2272,6 +2294,9 @@ fn fleet_prior(
     memory_budget_bytes: Option<u64>,
 ) -> Option<ResourceReservation> {
     let memory = fleet_memory_demand(evidence, memory_budget_bytes)?;
+    // Another machine's tree, measured at its own width, is a prior here and
+    // not this machine's measurement, so it stays under the single-request
+    // share that every prior does. A measurement taken here is charged whole.
     let memory =
         memory_budget_bytes.map_or(memory, |budget| memory.min(memory_reservation_cap(budget)));
     // A prior is a floor. Borrowed evidence may raise the class prior and never
@@ -2682,7 +2707,8 @@ pub(super) async fn resolve_reservation(
     // This machine's own tree peak, never a borrowed one and never one the
     // saturation quarantine discarded: what admission charges a running
     // command until its tree has grown into it.
-    reservation.measured_peak_bytes = measured_memory_demand(&profile, memory_quarantined);
+    reservation.measured_peak_bytes =
+        measured_memory_demand(&profile, memory_quarantined, memory_budget_bytes);
     let resolved = ResolvedResourceProfile {
         reservation: reservation.clone(),
         learned_estimate: Some(cairn_common::executor_protocol::LearnedResourceEstimate {
@@ -2710,7 +2736,11 @@ pub(super) async fn resolve_reservation(
         // This machine's own measurement only. A quarantined own peak measured
         // this machine's saturation, so it says nothing about fit and leaves
         // it unknown.
-        memory_fit: fit_for(measured_memory_demand(&profile, memory_quarantined)),
+        memory_fit: fit_for(measured_memory_demand(
+            &profile,
+            memory_quarantined,
+            memory_budget_bytes,
+        )),
         process_evidence: ProcessEvidence::default(),
     };
     floored_by_kill(resolved, profile.memory_kill, memory_budget_bytes)
@@ -2754,11 +2784,11 @@ fn floored_by_kill(
     let Some(kill) = kill else {
         return resolved;
     };
+    // One process's own number, charged whole: a floor held under the
+    // single-request share is a claim the killed compile already proved short.
     let floor = kill_floor(&kill);
-    let charged =
-        memory_budget_bytes.map_or(floor, |budget| floor.min(memory_reservation_cap(budget)));
-    if charged > resolved.reservation.memory_bytes {
-        resolved.reservation.memory_bytes = charged;
+    if floor > resolved.reservation.memory_bytes {
+        resolved.reservation.memory_bytes = floor;
         resolved.reservation.source = ResourceReservationSource::Unmeasured;
     }
     if let MemoryFit::Exceeds(ceiling) = MemoryFit::of(Some(floor), memory_budget_bytes) {
@@ -3044,14 +3074,18 @@ async fn record_memory_kill(
 /// charges it before the machine's cap: the raw high-water mark while evidence
 /// is thin, with headroom once it is confident, and nothing at all for a
 /// quarantined peak.
-fn measured_memory_demand(profile: &ResourceProfile, memory_quarantined: bool) -> Option<u64> {
+fn measured_memory_demand(
+    profile: &ResourceProfile,
+    memory_quarantined: bool,
+    memory_budget_bytes: Option<u64>,
+) -> Option<u64> {
     if memory_quarantined {
         return None;
     }
     let peak = profile.upper_peak_rss_bytes?;
     Some(match profile.sample_count < MIN_CONFIDENT_SAMPLES {
         true => peak,
-        false => with_headroom(peak),
+        false => charged_measurement(peak, memory_budget_bytes),
     })
 }
 
@@ -3061,7 +3095,7 @@ fn reservation_for_profile(
     memory_budget_bytes: Option<u64>,
     memory_quarantined: bool,
 ) -> ResourceReservation {
-    let measured_memory = measured_memory_demand(profile, memory_quarantined);
+    let measured_memory = measured_memory_demand(profile, memory_quarantined, memory_budget_bytes);
     let learned_disk = profile.upper_disk_delta_bytes.map(with_headroom);
     let (memory_bytes, disk_growth_bytes) = if profile.sample_count < MIN_CONFIDENT_SAMPLES {
         // Thin evidence cannot justify predictive headroom, but it is still a
@@ -3082,11 +3116,8 @@ fn reservation_for_profile(
             learned_disk.unwrap_or(prior.disk_growth_bytes),
         )
     };
-    // The cap is what keeps work measured on a big host from claiming a small
-    // one whole. It hides that it clamped, which `memory_fit` states.
-    let memory_bytes = memory_budget_bytes.map_or(memory_bytes, |budget| {
-        memory_bytes.min(memory_reservation_cap(budget))
-    });
+    // A measurement taken on this machine is charged whole (cairn/8084); the
+    // prior it may fall back to already sits under the single-request share.
     ResourceReservation {
         memory_bytes,
         disk_growth_bytes,
@@ -3909,8 +3940,8 @@ mod process_peak_tests {
     /// (cairn/7303). Where the machine measured the suite's tree at its slot
     /// width, that tree is the figure, whatever whole-tree peak was learned
     /// at the elastic widths before; asking again prices nothing new. A tree
-    /// from another width is not read, a kill floors the figure, and the
-    /// machine's cap still holds it (cairn/6498).
+    /// from another width is not read, a kill floors the figure, and a tree
+    /// above the single-request share is charged whole (cairn/8084).
     #[test]
     fn a_compile_is_priced_once_at_its_slot_width() {
         let spark = context("bginf-sp1:bginf-sp1");
@@ -3992,13 +4023,22 @@ mod process_peak_tests {
             ResourceReservationSource::Unmeasured
         );
 
-        let mut capped = resolved(90 * GIB);
-        capped.charge_measured_peak(Some(budget), 10);
-        assert_eq!(
-            capped.reservation.memory_charge_bytes(),
-            memory_reservation_cap(budget)
-        );
-        assert!(matches!(capped.memory_fit, MemoryFit::Exceeds(_)));
+        let mut whole = resolved(90 * GIB);
+        whole.charge_measured_peak(Some(budget), 10);
+        assert_eq!(whole.reservation.memory_bytes, 90 * GIB);
+        assert_eq!(whole.reservation.memory_charge_bytes(), 90 * GIB);
+        assert!(matches!(whole.memory_fit, MemoryFit::Exceeds(_)));
+
+        // A kill floor above the share is charged whole as well.
+        let mut killed_large = resolved(40 * GIB);
+        killed_large.rationale.memory_kill = Some(MemoryKill {
+            victim_resident_bytes: 95 * GIB,
+            killed_at_unix_ms: 1,
+            alone_on_machine_bytes: None,
+            event: None,
+        });
+        killed_large.charge_measured_peak(Some(budget), 10);
+        assert_eq!(killed_large.reservation.memory_bytes, 95 * GIB);
     }
 
     /// A completion teaches its identity and its suite the largest single
@@ -6111,11 +6151,13 @@ mod tests {
         .await
     }
 
-    /// The clamp keeps the reservation admissible, and now also says it
-    /// clamped: a measured demand above the cap is a ceiling this machine will
-    /// never reach, which is what lets placement prefer one that can hold it.
+    /// A measured demand above the single-request share is charged whole
+    /// (cairn/8084) and says it is above the share, which is what lets
+    /// placement prefer a machine that holds it within one. Its headroom
+    /// stops at the budget: 8.5 GiB measured on this ~10.3 GiB machine, which
+    /// ran it, is charged the whole budget and not priced off the machine.
     #[tokio::test]
-    async fn a_measured_demand_above_the_cap_is_stated_and_the_reservation_stays_clamped() {
+    async fn a_measured_demand_above_the_cap_is_stated_and_charged_whole() {
         let peak = 8 * GIB;
         let resolved = ceiling_for_local_peak(
             "resource-profile-ceiling-measured.db",
@@ -6123,7 +6165,8 @@ mod tests {
             peak,
         )
         .await;
-        assert_eq!(resolved.reservation.memory_bytes, SPECIMEN_CAP);
+        assert_eq!(resolved.reservation.memory_bytes, with_headroom(peak));
+        assert!(resolved.reservation.memory_bytes > SPECIMEN_CAP);
         assert_eq!(
             resolved.memory_fit,
             MemoryFit::Exceeds(MemoryCeiling {
@@ -6132,6 +6175,16 @@ mod tests {
                 killed_here: None,
             })
         );
+
+        let near = 8 * GIB + GIB / 2;
+        let resolved = ceiling_for_local_peak(
+            "resource-profile-ceiling-near-budget.db",
+            MIN_CONFIDENT_SAMPLES,
+            near,
+        )
+        .await;
+        assert_eq!(resolved.reservation.memory_bytes, SPECIMEN_BUDGET);
+        assert_eq!(resolved.reservation.memory_charge_bytes(), SPECIMEN_BUDGET);
     }
 
     /// A prior is not a measurement, whatever it holds, and one that fits under
@@ -6234,12 +6287,15 @@ mod tests {
     fn the_measured_peak_is_the_larger_measurement_and_never_a_prior() {
         let here = process_demand(9 * GIB, ProcessDemandBasis::ThisPlatform);
         assert_eq!(
-            measured_peak_bytes(Some(4 * GIB), &here),
+            measured_peak_bytes(Some(4 * GIB), &here, None),
             Some(with_headroom(9 * GIB))
         );
-        assert_eq!(measured_peak_bytes(Some(20 * GIB), &here), Some(20 * GIB));
         assert_eq!(
-            measured_peak_bytes(None, &here),
+            measured_peak_bytes(Some(20 * GIB), &here, None),
+            Some(20 * GIB)
+        );
+        assert_eq!(
+            measured_peak_bytes(None, &here, None),
             Some(with_headroom(9 * GIB)),
             "a quarantined or borrowed tree peak leaves the largest process standing"
         );
@@ -6250,21 +6306,47 @@ mod tests {
             },
         );
         assert_eq!(
-            measured_peak_bytes(None, &elsewhere),
+            measured_peak_bytes(None, &elsewhere, None),
             Some(with_headroom(9 * GIB))
         );
         let prior = process_demand(9 * GIB, ProcessDemandBasis::ClassPrior { platform: None });
-        assert_eq!(measured_peak_bytes(None, &prior), None);
-        assert_eq!(measured_peak_bytes(None, &ProcessEvidence::default()), None);
+        assert_eq!(measured_peak_bytes(None, &prior, None), None);
+        assert_eq!(
+            measured_peak_bytes(None, &ProcessEvidence::default(), None),
+            None
+        );
     }
 
-    /// A stamped peak never exceeds the machine (cairn/6498). On 11-08 a
-    /// 30.9 GiB rustc borrowed from Linux was stamped unclamped on a 24 GiB
-    /// Mac, which then refused everything while that command ran. The stamp
-    /// is held to the same cap as the reservation; a machine of unknown size
-    /// keeps the measurement.
+    /// A measurement is charged whole (cairn/8084), and only its headroom
+    /// stops at the machine's budget, when the measurement under it fits
+    /// there: never below the measurement, never at the single-request share.
+    #[test]
+    fn headroom_stops_at_the_budget_and_the_measurement_never_does() {
+        let budget = 10 * GIB;
+        assert_eq!(
+            charged_measurement(7 * GIB, Some(budget)),
+            with_headroom(7 * GIB),
+            "8.75 GiB is above the 7.5 GiB share and under the budget: charged as measured"
+        );
+        assert!(charged_measurement(7 * GIB, Some(budget)) > memory_reservation_cap(budget));
+        assert_eq!(charged_measurement(9 * GIB, Some(budget)), budget);
+        assert_eq!(charged_measurement(budget, Some(budget)), budget);
+        assert_eq!(
+            charged_measurement(budget + 1, Some(budget)),
+            with_headroom(budget + 1),
+            "a measurement past the budget keeps its headroom"
+        );
+        assert_eq!(charged_measurement(9 * GIB, None), with_headroom(9 * GIB));
+    }
+
+    /// A stamped peak is the measurement, whatever the machine (cairn/8084).
+    /// cairn/6498 held it to the single-request share because a 30.9 GiB rustc
+    /// borrowed from Linux, stamped on a 24 GiB Mac, was admitted there and
+    /// refused everything while it ran. The executor's budget now holds the
+    /// stamp, so such work is refused on a machine it does not fit instead of
+    /// admitted at a figure it never used.
     #[tokio::test]
-    async fn a_stamped_peak_is_held_to_the_machines_cap() {
+    async fn a_stamped_peak_is_charged_whole() {
         let mut resolved = ceiling_for_local_peak(
             "resource-profile-stamped-peak-cap.db",
             MIN_CONFIDENT_SAMPLES,
@@ -6281,12 +6363,15 @@ mod tests {
         resolved.reservation.measured_peak_bytes = None;
         let mut unsized_machine = resolved.clone();
         resolved.charge_measured_peak(Some(SPECIMEN_BUDGET), 8);
-        assert_eq!(resolved.reservation.measured_peak_bytes, Some(SPECIMEN_CAP));
-        assert!(resolved.reservation.memory_charge_bytes() <= SPECIMEN_CAP);
+        assert_eq!(
+            resolved.reservation.measured_peak_bytes,
+            Some(with_headroom(30 * GIB))
+        );
+        assert!(resolved.reservation.memory_charge_bytes() > SPECIMEN_BUDGET);
         unsized_machine.charge_measured_peak(None, 8);
         assert_eq!(
             unsized_machine.reservation.measured_peak_bytes,
-            measured_peak_bytes(None, &borrowed)
+            measured_peak_bytes(None, &borrowed, None)
         );
     }
 
