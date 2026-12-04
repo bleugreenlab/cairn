@@ -676,9 +676,17 @@ pub(super) async fn dispatch(
                 let db = crate::threads::db_store::open(&scope.thread_id)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-                let payload = db_rows::resolve_row_patch(&db, &shape, key, pk, &row_uri, payload)
-                    .await
-                    .map_err(|error| build_failure(index, item, error))?;
+                let payload = db_rows::resolve_row_patch(
+                    &db,
+                    &shape,
+                    key,
+                    pk,
+                    &row_uri,
+                    payload,
+                    &mut adjustments,
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?;
                 let columns = db_rows::payload_columns(
                     &shape,
                     &payload,

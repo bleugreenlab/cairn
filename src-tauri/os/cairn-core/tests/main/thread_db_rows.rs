@@ -196,6 +196,92 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
     );
 }
 
+/// With no `field` on a table of several text columns, the row's text decides
+/// which column an edit means: the one column containing old_string is edited
+/// and named, and a match in several columns or in none is refused by name.
+#[tokio::test]
+async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string() {
+    let fixture = fixture().await;
+    sql(
+        &fixture,
+        "CREATE TABLE briefs(id INTEGER PRIMARY KEY, current_intent TEXT, working TEXT, updated_at TEXT)",
+    )
+    .await;
+    let briefs = format!("{}/briefs", root());
+    write(
+        &fixture,
+        &briefs,
+        "append",
+        Some(json!({
+            "current_intent": "Ship the fix. Shared note.",
+            "working": "As of 12-03 07:0x PST. Shared note.",
+            "updated_at": "12-03",
+        })),
+    )
+    .await;
+    let row = format!("{briefs}/1");
+
+    let unique = report(
+        &write(
+            &fixture,
+            &row,
+            "patch",
+            Some(json!({ "old_string": "07:0x", "new_string": "21:50" })),
+        )
+        .await,
+    );
+    let summary = unique["applied"][0]["summary"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{unique}"));
+    assert!(
+        summary.contains("Adjusted: `payload.field` absent \u{2192} `working` (the only column containing old_string)."),
+        "{summary}"
+    );
+    let read = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    assert_eq!(
+        json_document(&read)["row"],
+        json!({
+            "id": 1,
+            "current_intent": "Ship the fix. Shared note.",
+            "working": "As of 12-03 21:50 PST. Shared note.",
+            "updated_at": "12-03",
+        })
+    );
+
+    let ambiguous = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "Shared note.", "new_string": "x" })),
+    )
+    .await;
+    assert!(
+        ambiguous.contains(
+            "old_string occurs in more than one column of `briefs`: current_intent, working."
+        ),
+        "{ambiguous}"
+    );
+
+    let absent = write(
+        &fixture,
+        &row,
+        "patch",
+        Some(json!({ "old_string": "nowhere", "new_string": "x" })),
+    )
+    .await;
+    assert!(absent.contains("old_string not found"), "{absent}");
+    assert!(
+        absent.contains(
+            "Searched every text column of `briefs`: current_intent, working, updated_at"
+        ),
+        "{absent}"
+    );
+
+    // Neither refusal changed the row.
+    let after = common::read_resource(&fixture.orch, format!("{row}?format=json")).await;
+    assert_eq!(json_document(&after)["row"], json_document(&read)["row"]);
+}
+
 /// A column with no declared type has no affinity: a stored `7` never equals
 /// the text `'7'`. The URI an append returns must still read, patch, and
 /// delete its row, and a filter on such a column must still match, while a

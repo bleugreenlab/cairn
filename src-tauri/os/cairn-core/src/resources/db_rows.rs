@@ -1137,9 +1137,10 @@ pub(crate) fn is_text_edit(
 
 /// A row patch's in-place text edit, `{old_string, new_string, field?,
 /// replace_all?}`, on one column, beside any whole column values the payload
-/// also carries.
+/// also carries. `column` is `None` when no `field` was named and the table
+/// has several text columns: the row's text decides it ([`search_text_columns`]).
 struct RowTextEdit {
-    column: String,
+    column: Option<String>,
     old: String,
     new: String,
     replace_all: bool,
@@ -1147,7 +1148,8 @@ struct RowTextEdit {
 }
 
 /// Parse the edit [`is_text_edit`] recognized. `field` names the column; without
-/// it the table's only non-key TEXT column is meant.
+/// it the table's only non-key TEXT column is meant, or, when it has several,
+/// whichever one the row's text shows old_string in.
 fn parse_row_text_edit(
     shape: &TableShape,
     payload: &serde_json::Map<String, serde_json::Value>,
@@ -1158,14 +1160,14 @@ fn parse_row_text_edit(
     })?;
     let column = match payload.get("field") {
         None | Some(serde_json::Value::Null) => match text_columns(shape).as_slice() {
-            [only] => *only,
-            _ => {
+            [] => {
                 return Err(format!(
-                    "payload.field names the column old_string/new_string edits; `{}` has no single text column to default to. Its text columns are: {}",
-                    shape.table,
-                    text_column_list(shape)
+                    "`{}` has no text column for old_string/new_string to edit; patch a column's whole value instead",
+                    shape.table
                 ))
             }
+            [only] => Some(*only),
+            _ => None,
         },
         Some(serde_json::Value::String(name)) => {
             let column = shape.column(name).ok_or_else(|| {
@@ -1191,7 +1193,7 @@ fn parse_row_text_edit(
                     text_column_list(shape)
                 ));
             }
-            column
+            Some(column)
         }
         Some(_) => return Err("payload.field must be a string naming a text column".to_string()),
     };
@@ -1199,19 +1201,11 @@ fn parse_row_text_edit(
     for key in TEXT_EDIT_KEYS {
         rest.remove(key);
     }
-    if let Some(key) = rest.keys().find(|key| {
-        shape
-            .column(key)
-            .or_else(|| shape.mapped_column(key))
-            .is_some_and(|named| named.name == column.name)
-    }) {
-        return Err(format!(
-            "payload.{key} cannot be combined with old_string/new_string editing `{}`; send the whole value OR one targeted text replacement",
-            column.name
-        ));
+    if let Some(column) = column {
+        refuse_whole_value_beside_edit(shape, &rest, &column.name)?;
     }
     Ok(RowTextEdit {
-        column: column.name.clone(),
+        column: column.map(|column| column.name.clone()),
         old: edit.old.to_string(),
         new: edit.new.to_string(),
         replace_all: edit.replace_all,
@@ -1219,11 +1213,74 @@ fn parse_row_text_edit(
     })
 }
 
+/// Refuse a payload that both edits `column` in place and sets its whole value:
+/// the two disagree about what the column ends up holding.
+fn refuse_whole_value_beside_edit(
+    shape: &TableShape,
+    rest: &serde_json::Map<String, serde_json::Value>,
+    column: &str,
+) -> Result<(), String> {
+    match rest.keys().find(|key| {
+        shape
+            .column(key)
+            .or_else(|| shape.mapped_column(key))
+            .is_some_and(|named| named.name == column)
+    }) {
+        Some(key) => Err(format!(
+            "payload.{key} cannot be combined with old_string/new_string editing `{column}`; send the whole value OR one targeted text replacement"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Choose the column an edit with no `field` was aimed at, among a row's text
+/// columns (`None` for a null or non-text value), and apply the edit there.
+/// The request has one meaning only when old_string occurs in exactly one
+/// column; otherwise the refusal names where it matched, or every column
+/// searched when it matched nowhere.
+fn search_text_columns(
+    table: &str,
+    edit: TextReplacement<'_>,
+    texts: &[(String, Option<String>)],
+) -> Result<(String, String), String> {
+    let found: Vec<(&str, &str)> = texts
+        .iter()
+        .filter_map(|(column, text)| Some((column.as_str(), text.as_deref()?)))
+        .filter(|(_, text)| edit.occurs_in(text))
+        .collect();
+    match found.as_slice() {
+        [(column, text)] => Ok((column.to_string(), edit.apply(text)?)),
+        [] => {
+            let sample = texts
+                .iter()
+                .find_map(|(_, text)| text.as_deref())
+                .unwrap_or_default();
+            let miss = edit
+                .apply(sample)
+                .err()
+                .unwrap_or_else(|| "old_string not found".to_string());
+            let searched: Vec<&str> = texts.iter().map(|(column, _)| column.as_str()).collect();
+            Err(format!(
+                "{miss}\nSearched every text column of `{table}`: {}",
+                searched.join(", ")
+            ))
+        }
+        [(first, _), ..] => {
+            let matched: Vec<&str> = found.iter().map(|(column, _)| *column).collect();
+            Err(format!(
+                "old_string occurs in more than one column of `{table}`: {}. Name the one to edit with payload.field, e.g. field:\"{first}\"",
+                matched.join(", ")
+            ))
+        }
+    }
+}
+
 /// Resolve a row patch into the column map it amounts to. A column map is
 /// returned as given. An in-place text edit reads the row's current text,
 /// applies the edit through [`TextReplacement`] (the one replacement issues
 /// and artifacts use), and returns the payload's other columns plus the edited
 /// column's whole new value, so [`payload_columns`] checks it like any patch.
+/// A column chosen by searching the row's text is reported in `adjustments`.
 pub(crate) async fn resolve_row_patch(
     db: &LocalDb,
     shape: &TableShape,
@@ -1231,15 +1288,23 @@ pub(crate) async fn resolve_row_patch(
     pk_text: &str,
     row_uri: &str,
     payload: serde_json::Map<String, serde_json::Value>,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     if !is_text_edit(shape, &payload) {
         return Ok(payload);
     }
     let edit = parse_row_text_edit(shape, &payload)?;
+    let searched: Vec<String> = match &edit.column {
+        Some(column) => vec![column.clone()],
+        None => text_columns(shape)
+            .into_iter()
+            .map(|column| column.name.clone())
+            .collect(),
+    };
     let (where_sql, values) = key_match(pk, pk_text);
     let sql = format!(
         "SELECT {} FROM {}{where_sql}",
-        quote_identifier(&edit.column),
+        quoted_list(searched.iter().map(String::as_str)),
         quote_identifier(&shape.table)
     );
     let fetched = db
@@ -1256,30 +1321,54 @@ pub(crate) async fn resolve_row_patch(
                 crate::threads::db_store::sanitize_error(error)
             )
         })?;
-    let current = match fetched.rows.first().and_then(|row| row.first()) {
-        None => return Err(format!("No row at {row_uri}")),
-        Some(Value::Text(text)) => text.clone(),
-        Some(Value::Null) => {
-            return Err(format!(
-                "`{}` is null on {row_uri}, so there is no text for old_string to match; patch its whole value: payload:{{{}:\"...\"}}",
-                edit.column, edit.column
-            ))
-        }
-        Some(_) => {
-            return Err(format!(
-                "`{}` holds a non-text value on {row_uri}, so old_string/new_string cannot edit it; patch its whole value",
-                edit.column
-            ))
-        }
+    let Some(row) = fetched.rows.first() else {
+        return Err(format!("No row at {row_uri}"));
     };
-    let replaced = TextReplacement {
+    let replacement = TextReplacement {
         old: &edit.old,
         new: &edit.new,
         replace_all: edit.replace_all,
-    }
-    .apply(&current)?;
+    };
+    let (column, replaced) = match edit.column {
+        Some(column) => {
+            let current = match row.first() {
+                Some(Value::Text(text)) => text,
+                Some(Value::Null) | None => {
+                    return Err(format!(
+                        "`{column}` is null on {row_uri}, so there is no text for old_string to match; patch its whole value: payload:{{{column}:\"...\"}}"
+                    ))
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "`{column}` holds a non-text value on {row_uri}, so old_string/new_string cannot edit it; patch its whole value"
+                    ))
+                }
+            };
+            let replaced = replacement.apply(current)?;
+            (column, replaced)
+        }
+        None => {
+            let texts: Vec<(String, Option<String>)> = searched
+                .into_iter()
+                .zip(row)
+                .map(|(column, value)| match value {
+                    Value::Text(text) => (column, Some(text.clone())),
+                    _ => (column, None),
+                })
+                .collect();
+            let (column, replaced) = search_text_columns(&shape.table, replacement, &texts)?;
+            refuse_whole_value_beside_edit(shape, &edit.rest, &column)?;
+            adjustments.push(Adjustment::new(
+                "payload.field",
+                "absent",
+                format!("`{column}`"),
+                "the only column containing old_string",
+            ));
+            (column, replaced)
+        }
+    };
     let mut columns = edit.rest;
-    columns.insert(edit.column, serde_json::Value::String(replaced));
+    columns.insert(column, serde_json::Value::String(replaced));
     Ok(columns)
 }
 
@@ -2178,7 +2267,7 @@ pub(crate) fn table_affordance(
                         only.name
                     ),
                     _ => format!(
-                        "the text column to edit, one of: {}",
+                        "the text column to edit, one of: {}; without it, the one whose text contains old_string",
                         text_column_list(shape)
                     ),
                 };

@@ -54,6 +54,16 @@ impl<'a> TextReplacement<'a> {
         }))
     }
 
+    /// Whether `old_string` occurs in `current` at all, however many times:
+    /// the question a caller asks when choosing which of several texts an
+    /// edit was aimed at, before [`Self::apply`] judges the match count.
+    pub(crate) fn occurs_in(&self, current: &str) -> bool {
+        match wildcard::parse_wildcard(self.old) {
+            Some(anchors) => wildcard::apply_wildcard_edit(current, &anchors, self.new).is_ok(),
+            None => current.contains(wildcard::unescape_literal(self.old).as_str()),
+        }
+    }
+
     /// Apply the replacement to `current`. A literal `old_string` must match
     /// exactly once unless `replace_all`; a `~~*~~` marker in it spans the gap
     /// between two anchors (see [`crate::mcp::wildcard`]).
