@@ -4,8 +4,9 @@
 //! Tenet 1472: Cairn never reads agy's credentials or calls Google's endpoints.
 //! Quota comes only from what `agy` itself prints.
 
-use cairn_llm_wire::agy_stream::{
-    classify_refusal, parse_event, AgyEvent, ProviderRefusal, QuotaBucket, ResultStatus,
+use cairn_llm_wire::agy_acp::{
+    classify_refusal, parse_usage_event, ProviderRefusal, QuotaBucket, ResultStatus,
+    UsageStreamEvent,
 };
 use cairn_models_types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
@@ -51,14 +52,14 @@ pub fn parse_agy_usage_stream(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(event) = parse_event(trimmed) else {
+        let Ok(event) = parse_usage_event(trimmed) else {
             continue;
         };
         match event {
-            AgyEvent::CommandResult(command) if command.name == "usage" => {
+            UsageStreamEvent::CommandResult(command) if command.name == "usage" => {
                 buckets = Some(command.quota_buckets());
             }
-            AgyEvent::Result(result) if result.status == ResultStatus::Error => {
+            UsageStreamEvent::Result(result) if result.status == ResultStatus::Error => {
                 if let Some(error) = result.error {
                     result_error = Some(error);
                 }

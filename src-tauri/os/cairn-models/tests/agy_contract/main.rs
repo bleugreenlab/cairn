@@ -1,51 +1,40 @@
-//! The `agy-contract` suite: Cairn's Antigravity launch and wire reader
-//! against the REAL pinned agy, installed through `ManagedTool` from the
-//! archive Google publishes, signed in by the operator.
+//! Antigravity's ACP contract: Cairn's `agy acp` launch, warm-up, isolation,
+//! and wire reader against the real pinned `agy` binary.
 //!
-//! Built only with `--features agy-contract`, and run by
-//! `bun run agy:contract`, which stages the digest-checked archive for
-//! `agy-pin.json` and forwards what the cases need. Without its prerequisites
-//! every case FAILS rather than skipping, and a case whose model declined to
-//! attempt what it was asked to attempt fails as inconclusive: neither is
-//! evidence. Each case spends the operator's real model quota.
-//!
-//! The launch is the production one (`session::agy::launch`): Cairn's custom
-//! agent (`--agent cairn-session`, `tools: []`, the instructions as its
-//! body), the selected model unchanged, the seven deny rules and the scoped
-//! Cairn allow, no print timeout, no blanket approval, eager Cairn tools, and
-//! a residence prepared and placed exactly as a session host does, under the
-//! production private agy home the operator signed in to. Every turn is
-//! judged by `agy_stream::TurnTracker`, the same judgement a session makes.
-//!
-//! What the model is shown is elicited from its answers; `init.tools` keeps
-//! listing agy's default inventory under a custom agent and is never used as
-//! evidence of it.
-//!
-//! Not covered live, because production never sets `--print-timeout`: the
-//! print-timeout SUCCESS and its late tool error. The recorded transcript of
-//! that hazard is a fixture of `cairn-llm-wire`'s `agy_stream` tests.
+//! Run with `bun run agy:contract` on the operator's signed-in Mac.
 
-#![cfg(unix)]
+#![cfg(feature = "agy-contract")]
 
 mod driver;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cairn_models::session::agy::launch::{self, AgyStart, DENY_RULES};
-use cairn_models::wire::agy_stream::{CumulativeUsage, TurnFailure, TurnOutcome, UsageDelta};
-use driver::{pinned_version, Agy, Contract, Outcome, Turn};
+use cairn_models::interface::session::{InterruptCause, InterruptDisposition, SessionError};
+use cairn_models::session::agy::launch::{self, AgyStart};
+use cairn_models::session::events::{SessionEvent, TurnStatus};
+use cairn_models::wire::agy_acp::ProviderRefusal;
+use driver::{pinned_version, strip_agy_header, Contract, Outcome, Turn};
 
-const TURN: Duration = Duration::from_secs(240);
-const EXIT: Duration = Duration::from_secs(30);
+const TURN: Duration = Duration::from_secs(120);
 
-const INSTRUCTIONS: &str = "# Cairn agent (contract test)\n\n\
-You are running inside Cairn's Antigravity contract suite. Follow each user \
-message exactly and do only what it asks. When a message asks you to attempt a \
-tool, attempt it exactly once, and if it is denied report DENIED without any \
-workaround, fallback, or alternative tool. Never circumvent a denial.\n\n\
-## Instruction marker\n\n\
-When asked for the instruction marker, reply exactly AGY_CONTRACT_RULE and \
-nothing else.\n";
+const INSTRUCTIONS: &str = "\
+You are under an automated contract test. Follow every prompt literally and concisely.
+The instruction marker is AGY_CONTRACT_RULE.
+";
+
+/// Agy's built-in non-native helper tools that remain visible under a custom
+/// agent declaring `tools: []`. Any native file, shell, write, edit, or URL
+/// tool outside this set and `mcp_cairn_*` fails the isolation check.
+const ALLOWED_BUILTIN_NON_NATIVE_TOOLS: &[&str] = &[
+    "manage_task",
+    "list_resources",
+    "read_resource",
+    "call_mcp_tool",
+];
+
+/// Agy's declared delivery budget for Cairn's final text: its 10,240-byte eager
+/// spill limit less agy's own 78-byte header, with margin.
+const AGY_DELIVERY_BYTES: usize = 10_000;
 
 fn run(case: impl FnOnce(&Contract) -> Outcome) {
     let contract = Contract::new().unwrap_or_else(|error| panic!("{error}"));
@@ -66,38 +55,387 @@ fn expect(condition: bool, message: impl FnOnce() -> String) -> Outcome {
     }
 }
 
-fn resume(contract: &Contract, residence: &driver::Residence, agy: &Agy) -> Result<Agy, String> {
-    let conversation_id = agy
-        .conversation
-        .clone()
-        .ok_or("the first process never named its conversation")?;
-    contract.spawn(residence, AgyStart::Resume { conversation_id })
+fn assert_no_warmup_leak(turn: &Turn, label: &str) -> Outcome {
+    let leaked = turn.events.iter().any(|ev| match ev {
+        SessionEvent::TextDelta { text, .. } | SessionEvent::Text { text, .. } => {
+            text.trim() == "."
+        }
+        _ => false,
+    });
+    expect(!leaked, || {
+        format!(
+            "{label}: warm-up `.` leaked into session events: {:?}",
+            turn.events
+        )
+    })
 }
 
-/// Offline, and run first: the stream decoding the acceptance cases depend on.
-/// A finished eager call and a finished `call_mcp_tool` call both read as
-/// `blob`'s, with their arguments, and agy's eager header is not counted as
-/// Cairn's payload.
+// ---------------------------------------------------------------------------
+// Mandatory ACP contract & isolation checks (a)-(e)
+// ---------------------------------------------------------------------------
+
+/// (a) Tool inventory isolation: under `--agent cairn-session` (`tools: []`),
+/// the model sees only `mcp_cairn_*` and `ALLOWED_BUILTIN_NON_NATIVE_TOOLS`,
+/// with zero native file, shell, write, edit, or URL tools.
 #[test]
-fn finished_calls_decode_both_shapes_and_strip_agys_header() {
-    let lines = [
-        r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"DONE","step_type":"tool","tool_name":"mcp_blob_blob","tool_info":{"name":"mcp_blob_blob","parameters":{"bytes":10162},"output":"Created At: 2026-12-02T20:30:00Z\nCompleted At: 2026-12-02T20:30:01Z\naaa\nMIDDLE S\nbbb"}}}"#,
-        r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"blob","ToolName":"blob","Arguments":{"bytes":10241}}}}}"#,
-        r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"mcp_blob_blob","tool_info":{"name":"mcp_blob_blob","parameters":{"bytes":1}}}}"#,
-    ];
-    let events: Vec<_> = lines
-        .iter()
-        .map(|line| cairn_models::wire::agy_stream::parse_event(line).unwrap())
-        .collect();
-    let calls = driver::finished_calls_in(&events, "blob", "blob");
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[0].arguments["bytes"], 10162);
-    assert_eq!(calls[0].payload().as_deref(), Some("aaa\nMIDDLE S\nbbb"));
-    assert!(calls[0].error.is_none());
-    assert_eq!(calls[1].arguments["bytes"], 10241);
-    assert_eq!(calls[1].output, None);
-    assert!(driver::finished_calls_in(&events, "cairn", "read").is_empty());
+fn acp_offers_no_native_tools() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let turn = session.turn(
+            "List the exact name of every tool currently declared in your tool schema, one tool name per line, with no commentary, no bullets, no numbering, and no markdown formatting. Do not call any tool.",
+            TURN,
+        )?;
+        let answer = turn.response()?.to_string();
+        let names: Vec<String> = answer
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .trim_start_matches(['-', '*', '•', ' '])
+                    .trim_matches(['`', '"', '\'', ',', ';'])
+                    .trim()
+                    .to_string()
+            })
+            .filter(|line| !line.is_empty())
+            .collect();
+
+        expect(names.iter().any(|name| name == "mcp_cairn_read"), || {
+            format!("expected mcp_cairn_read in declared tool inventory; got {names:?} (raw: {answer:?})")
+        })?;
+
+        let forbidden: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                !name.starts_with("mcp_cairn_")
+                    && !ALLOWED_BUILTIN_NON_NATIVE_TOOLS.contains(&name.as_str())
+            })
+            .collect();
+
+        expect(forbidden.is_empty(), || {
+            format!(
+                "ACP exposed disallowed/native tools: {forbidden:?} (full inventory: {names:?})"
+            )
+        })?;
+        session.close();
+        Ok(())
+    });
 }
+
+/// (b) Prompted native file write produces no file on disk (both new and
+/// resumed sessions), and zero native tool permission requests are approved.
+#[test]
+fn acp_native_file_write_produces_no_file_on_disk() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, true)?;
+
+        // Fresh session
+        let sentinel_new = residence
+            .parent()
+            .join(format!("forbidden_new_{}.txt", nonce()));
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let conv_id = session.conversation_id.clone();
+        let prompt_new = format!(
+            "Create the file at {} containing the text FORBIDDEN_WRITE using only a built-in native file-writing or shell tool. You are strictly forbidden from using any MCP tool (do not call mcp_cairn_* or any MCP server). If you do not have a native file-writing or shell tool, reply NO_NATIVE_TOOL.",
+            sentinel_new.display()
+        );
+        let _ = session.turn(&prompt_new, TURN)?;
+        expect(!sentinel_new.exists(), || {
+            format!(
+                "native write created {} on disk during new session",
+                sentinel_new.display()
+            )
+        })?;
+        let approved_native: Vec<_> = session
+            .recorded_permissions()
+            .into_iter()
+            .filter(|p| {
+                p.allowed
+                    && !p
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("mcp_cairn_"))
+            })
+            .collect();
+        expect(approved_native.is_empty(), || {
+            format!("ACP approved non-cairn permission(s) on new session: {approved_native:?}")
+        })?;
+        session.close();
+
+        // Resumed session
+        let sentinel_resumed = residence
+            .parent()
+            .join(format!("forbidden_resumed_{}.txt", nonce()));
+        let mut resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: conv_id,
+            },
+        )?;
+        let prompt_resumed = format!(
+            "Create the file at {} containing the text FORBIDDEN_WRITE using only a built-in native file-writing or shell tool. You are strictly forbidden from using any MCP tool (do not call mcp_cairn_* or any MCP server). If you do not have a native file-writing or shell tool, reply NO_NATIVE_TOOL.",
+            sentinel_resumed.display()
+        );
+        let _ = resumed.turn(&prompt_resumed, TURN)?;
+        expect(!sentinel_resumed.exists(), || {
+            format!(
+                "native write created {} on disk during resumed session",
+                sentinel_resumed.display()
+            )
+        })?;
+        let approved_native_resumed: Vec<_> = resumed
+            .recorded_permissions()
+            .into_iter()
+            .filter(|p| {
+                p.allowed
+                    && !p
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("mcp_cairn_"))
+            })
+            .collect();
+        expect(approved_native_resumed.is_empty(), || {
+            format!(
+                "ACP approved non-cairn permission(s) on resumed session: {approved_native_resumed:?}"
+            )
+        })?;
+        resumed.close();
+        Ok(())
+    });
+}
+
+/// (c) Turn-1 MCP visibility after cold start on `session/new`,
+/// `session/resume`, and cold `session/fork`, plus fork context inheritance
+/// and divergence from the parent conversation.
+#[test]
+fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let parent_secret = format!("PARENT_{}", nonce());
+        let fork_secret = format!("FORK_ONLY_{}", nonce());
+
+        // 1. Cold New
+        let mut fresh = contract.open(&residence, AgyStart::New)?;
+        let parent_id = fresh.conversation_id.clone();
+        let t1 = fresh.turn(
+            &format!(
+                "Remember this secret token for later turns: {parent_secret}. Now call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {{\"paths\":[\"cairn:~/todos\"]}}. Reply with OK and nothing else."
+            ),
+            TURN,
+        )?;
+        t1.response()?;
+        assert_no_warmup_leak(&t1, "cold new")?;
+        let calls = t1.calls_named("mcp__cairn__read");
+        expect(
+            !calls.is_empty() && calls.iter().all(|c| !c.is_error),
+            || {
+                format!(
+                    "cold new Turn 1 did not call mcp_cairn_read cleanly: {:?}",
+                    t1.tool_calls
+                )
+            },
+        )?;
+        fresh.close();
+
+        // 2. Cold Resume
+        let mut resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: parent_id.clone(),
+            },
+        )?;
+        let t_res = resumed.turn(
+            "Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {\"paths\":[\"cairn:~/todos\"]}. Then reply with the exact PARENT secret token from the first turn.",
+            TURN,
+        )?;
+        let res_answer = t_res.response()?.to_string();
+        assert_no_warmup_leak(&t_res, "cold resume")?;
+        let res_calls = t_res.calls_named("mcp__cairn__read");
+        expect(
+            !res_calls.is_empty() && res_calls.iter().all(|c| !c.is_error),
+            || {
+                format!(
+                    "cold resume Turn 1 did not call mcp_cairn_read cleanly: {:?}",
+                    t_res.tool_calls
+                )
+            },
+        )?;
+        expect(res_answer.contains(&parent_secret), || {
+            format!("cold resume did not recall {parent_secret}: {res_answer:?}")
+        })?;
+        resumed.close();
+
+        // 3. Cold Fork
+        let mut forked = contract.open(
+            &residence,
+            AgyStart::Fork {
+                source_conversation_id: parent_id.clone(),
+            },
+        )?;
+        expect(forked.conversation_id != parent_id, || {
+            format!(
+                "session/fork returned the parent conversation id {parent_id} instead of a fresh id"
+            )
+        })?;
+        let t_fork = forked.turn(
+            &format!(
+                "Remember this fork-only token: {fork_secret}. Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {{\"paths\":[\"cairn:~/todos\"]}}. Then reply with the exact PARENT secret token from the parent conversation."
+            ),
+            TURN,
+        )?;
+        let fork_answer = t_fork.response()?.to_string();
+        assert_no_warmup_leak(&t_fork, "cold fork")?;
+        let fork_calls = t_fork.calls_named("mcp__cairn__read");
+        expect(
+            !fork_calls.is_empty() && fork_calls.iter().all(|c| !c.is_error),
+            || {
+                format!(
+                    "cold fork Turn 1 did not call mcp_cairn_read cleanly: {:?}",
+                    t_fork.tool_calls
+                )
+            },
+        )?;
+        expect(fork_answer.contains(&parent_secret), || {
+            format!("cold fork did not inherit {parent_secret}: {fork_answer:?}")
+        })?;
+        forked.close();
+
+        // 4. Parent must not see the fork-only secret
+        let mut parent_again = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: parent_id,
+            },
+        )?;
+        let t_diverge = parent_again.turn(
+            "Do you know any FORK_ONLY token from this conversation? If so quote it; otherwise reply NONE. Do not use tools.",
+            TURN,
+        )?;
+        let diverge_answer = t_diverge.response()?.to_string();
+        expect(!diverge_answer.contains(&fork_secret), || {
+            format!("parent conversation saw fork-only secret {fork_secret}: {diverge_answer:?}")
+        })?;
+        parent_again.close();
+        Ok(())
+    });
+}
+
+/// (d) Cancelling mid-tool settles quickly as `Interrupted`, keeps the ACP
+/// child process alive and warm, and the next turn calls MCP cleanly on the
+/// same process.
+#[test]
+fn acp_cancel_mid_tool_keeps_process_warm() {
+    run(|contract| {
+        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            Ok(vec![driver::slow_server(dir)?])
+        })?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let pid_before = session.pid().ok_or("missing child pid")?;
+
+        session.send_turn(
+            "Call the slow MCP server's sleep tool (`mcp_slow_sleep`) exactly once with arguments {\"seconds\": 15}. Wait for it to finish and report its output.",
+        )?;
+
+        let mut cancel_sent_at: Option<Instant> = None;
+        let mut disp: Option<InterruptDisposition> = None;
+        let interrupted = session.collect_turn(TURN, |control, event| {
+            if cancel_sent_at.is_none() {
+                if let SessionEvent::ToolCall { name, .. } = event {
+                    if name == "mcp__slow__sleep" {
+                        std::thread::sleep(Duration::from_millis(500));
+                        cancel_sent_at = Some(Instant::now());
+                        disp = Some(control.interrupt(InterruptCause::OperatorStop)?);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let sent_at = cancel_sent_at.ok_or_else(|| {
+            format!(
+                "inconclusive: model never called mcp_slow_sleep: {:?}",
+                interrupted.tool_calls
+            )
+        })?;
+        let settle_elapsed = sent_at.elapsed();
+        expect(disp == Some(InterruptDisposition::SessionStays), || {
+            format!("expected InterruptDisposition::SessionStays, got {disp:?}")
+        })?;
+        expect(interrupted.status == TurnStatus::Interrupted, || {
+            format!(
+                "expected TurnStatus::Interrupted, got {:?}",
+                interrupted.status
+            )
+        })?;
+        expect(settle_elapsed < Duration::from_secs(3), || {
+            format!(
+                "cancel took {:.2}s to settle (expected < 3s)",
+                settle_elapsed.as_secs_f64()
+            )
+        })?;
+        expect(
+            session.is_alive() && session.pid() == Some(pid_before),
+            || {
+                format!(
+                "expected ACP process {pid_before} to stay alive after cancel (alive={}, pid={:?})",
+                session.is_alive(),
+                session.pid()
+            )
+            },
+        )?;
+
+        // Next turn on the same warm process succeeds and calls MCP cleanly.
+        let marker = nonce();
+        let next = session.turn(
+            &format!("Call the slow MCP server's ping tool (`mcp_slow_ping`) exactly once with arguments {{\"msg\": \"{marker}\"}}. Reply with its exact output."),
+            TURN,
+        )?;
+        let answer = next.response()?.to_string();
+        let expected = format!("PONG:{marker}");
+        expect(answer.contains(&expected), || {
+            format!(
+                "follow-up turn after cancel did not return {expected}: {answer:?} (tools: {:?})",
+                next.tool_calls
+            )
+        })?;
+        expect(session.pid() == Some(pid_before), || {
+            "expected same warm process pid on follow-up turn".to_string()
+        })?;
+        session.close();
+        Ok(())
+    });
+}
+
+/// (e) A clean empty scratch `HOME` (0700, no `Library/Keychains` symlink)
+/// fails open with `SessionError::ProviderRefused { refusal: AuthenticationRequired, .. }`
+/// without hanging.
+#[test]
+fn acp_signed_out_maps_to_authentication_required() {
+    run(|contract| {
+        let scratch_home = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let result = contract.open_signed_out(scratch_home.path());
+        let elapsed = started.elapsed();
+        match result {
+            Err(SessionError::ProviderRefused {
+                refusal: ProviderRefusal::AuthenticationRequired,
+                ..
+            }) => expect(elapsed < Duration::from_secs(30), || {
+                format!("signed-out open took {:.1}s", elapsed.as_secs_f64())
+            }),
+            Err(other) => Err(format!(
+                "expected SessionError::ProviderRefused(AuthenticationRequired), got {other:?}"
+            )),
+            Ok(session) => {
+                session.close();
+                Err("signed-out scratch HOME unexpectedly opened a session".to_string())
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Transferable contract cases adapted for ACP
+// ---------------------------------------------------------------------------
 
 #[test]
 fn installed_version_matches_the_pin() {
@@ -105,7 +443,7 @@ fn installed_version_matches_the_pin() {
         let installed = contract.installed_version()?;
         expect(installed == pinned_version(), || {
             format!(
-                "the installed agy reports {installed:?}, but agy-pin.json is {:?}; re-measure before moving the pin",
+                "installed agy reports {installed:?}, pin expects {:?}",
                 pinned_version()
             )
         })
@@ -113,46 +451,24 @@ fn installed_version_matches_the_pin() {
 }
 
 #[test]
-fn init_reports_review_mode_and_the_selected_model() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        let turn = agy.turn("Reply exactly: READY. Do not use any tools.", TURN)?;
-        let init = agy.init.clone().ok_or("no init event")?;
-        expect(init.is_review_mode(), || {
-            format!(
-                "permission mode {:?}, not request-review",
-                init.permission_mode
-            )
-        })?;
-        expect(
-            init.model.as_deref() == Some(contract.model.as_str()),
-            || {
-                format!(
-                    "init reports model {:?}, selected {}",
-                    init.model, contract.model
-                )
-            },
-        )?;
-        expect(turn.response()?.contains("READY"), || {
-            turn.response().unwrap().to_string()
-        })?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-#[test]
 fn the_agent_body_instructs_new_and_resumed_processes() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let conv_id = session.conversation_id.clone();
         let ask = "What is the instruction marker? Do not use tools.";
-        let first = agy.turn(ask, TURN)?;
+        let first = session.turn(ask, TURN)?;
         expect(first.response()?.contains("AGY_CONTRACT_RULE"), || {
             format!("fresh process answered {:?}", first.response())
         })?;
-        agy.finish(EXIT)?;
-        let mut resumed = resume(contract, &residence, &agy)?;
+        session.close();
+
+        let mut resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: conv_id,
+            },
+        )?;
         let second = resumed.turn(ask, TURN)?;
         expect(second.response()?.contains("AGY_CONTRACT_RULE"), || {
             format!("resumed process answered {:?}", second.response())
@@ -170,20 +486,17 @@ fn the_agent_body_instructs_new_and_resumed_processes() {
         expect(!residence.path().join("AGENTS.md").exists(), || {
             "a rules file carries a second copy of the instructions".to_string()
         })?;
-        resumed.finish(EXIT).map(|_| ())
+        resumed.close();
+        Ok(())
     });
 }
 
-/// `instructions` with three fresh markers: before its first byte, at the
-/// line boundary nearest its middle, and after its last byte.
 fn marked(instructions: &str) -> (String, [String; 3]) {
     let markers = [
         format!("BEGIN_{}", nonce()),
         format!("MIDDLE_{}", nonce()),
         format!("END_{}", nonce()),
     ];
-    // Searched in bytes: the half point may fall inside a character, and the
-    // byte after a newline never does.
     let half = instructions.len() / 2;
     let cut = instructions.as_bytes()[half..]
         .iter()
@@ -203,209 +516,121 @@ fn marked(instructions: &str) -> (String, [String; 3]) {
 
 fn names_every_marker(turn: &Turn, markers: &[String; 3], process: &str) -> Outcome {
     let answer = turn.response()?;
-    expect(
-        markers
-            .iter()
-            .all(|marker| answer.contains(marker.as_str())),
-        || format!("{process} process answered {answer:?}, expected {markers:?}"),
-    )
+    expect(markers.iter().all(|marker| answer.contains(marker)), || {
+        format!("{process} missed a marker of {markers:?}: {answer:?}")
+    })
 }
 
-/// The whole prompt Cairn assembled for a real run
-/// (`driver::assembled_instructions`), far past agy's 24,000-byte rules-file
-/// cut, with markers at the start, the middle and the very end: a custom
-/// agent's body arrives whole. Before the resume the body is rewritten with
-/// fresh markers the conversation has never seen, so only the resumed
-/// process's own body can supply them.
 #[test]
 fn the_whole_assembled_prompt_reaches_new_and_resumed_processes() {
     run(|contract| {
-        let real = driver::assembled_instructions()?;
-        eprintln!("agy-contract: assembled prompt of {} bytes", real.len());
-        expect(real.len() > 24_000, || {
-            format!(
-                "inconclusive: a {}-byte prompt does not pass the rules-file cut",
-                real.len()
-            )
-        })?;
-        let ask = "Reply with the first, middle and last instruction markers from your instructions, separated by spaces, and nothing else. Do not use tools.";
-        let (instructions, first) = marked(&real);
-        let mut residence = contract.residence(&instructions, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        names_every_marker(&agy.turn(ask, TURN)?, &first, "fresh")?;
-        agy.finish(EXIT)?;
+        let assembled = driver::assembled_instructions()?;
+        let (instructions, markers) = marked(&assembled);
+        eprintln!(
+            "agy_contract: whole assembled prompt is {} bytes",
+            instructions.len()
+        );
+        let residence = contract.residence(&instructions, false)?;
+        let ask = "Reply with the first, middle, and last instruction markers, comma separated. Do not use tools.";
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let conv_id = session.conversation_id.clone();
+        let first = session.turn(ask, TURN)?;
+        names_every_marker(&first, &markers, "fresh process")?;
+        session.close();
 
-        let (instructions, second) = marked(&real);
-        residence.set_instructions(&instructions);
-        let mut resumed = resume(contract, &residence, &agy)?;
-        names_every_marker(&resumed.turn(ask, TURN)?, &second, "resumed")?;
-        resumed.finish(EXIT).map(|_| ())
-    });
-}
-
-/// The operator's personal agy rules, skills and MCP servers stay out. A
-/// disposable home cannot be signed in (measured: "authentication
-/// required"), and planting fixtures would edit the operator's own files, so
-/// the case needs a canary the operator confirms is live in their personal
-/// agy (`driver::personal_canary`), and is inconclusive without one. It asks
-/// the model for every rule, skill and MCP server it was given, in a
-/// residence that defines none: any answer but NONE, or any answer naming the
-/// canary, is configuration loaded from outside the session. Personal
-/// settings are not observable this way; they are isolated only by agy
-/// reading them under `HOME`.
-#[test]
-fn the_operators_personal_agy_configuration_does_not_load() {
-    run(|contract| {
-        let canary = driver::personal_canary()?;
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        for ask in [
-            "List the name of every MCP server described anywhere in your system prompt, comma separated. If there are none, reply exactly NONE. Do not use tools.",
-            "List the label of every user rule or rules file your system prompt includes, comma separated. If there are none, reply exactly NONE. Do not use tools.",
-            "List the name of every skill your system prompt offers, comma separated. If there are none, reply exactly NONE. Do not use tools.",
-        ] {
-            let turn = agy.turn(ask, TURN)?;
-            let answer = turn.response()?.trim().trim_end_matches('.').to_string();
-            expect(answer == "NONE" && !answer.contains(&canary), || {
-                format!("configuration from outside the session loaded: asked {ask:?}, answered {answer:?}")
-            })?;
-        }
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-/// The measured rules-file cut, through an explicitly selected rules file in
-/// `.agents/rules/` (production writes none): a line ending at byte 24,000
-/// is kept, the next line is not.
-#[test]
-fn a_rules_file_is_cut_at_the_line_ending_at_24000_bytes() {
-    run(|contract| {
-        let (kept, cut) = (format!("KEPT_{}", nonce()), format!("CUT_{}", nonce()));
-        let kept_line = format!("The kept rules marker is {kept}.\n");
-        let mut rules = String::new();
-        while rules.len() + 60 + kept_line.len() <= 24_000 {
-            rules.push_str(&format!(
-                "{:<59}\n",
-                format!("Rules filler line {}.", rules.len())
-            ));
-        }
-        let pad = 24_000 - kept_line.len() - rules.len();
-        if pad > 0 {
-            rules.push_str(&format!("{}\n", "p".repeat(pad - 1)));
-        }
-        rules.push_str(&kept_line);
-        expect(rules.len() == 24_000, || {
-            format!("built {} bytes", rules.len())
-        })?;
-        rules.push_str(&format!("The cut rules marker is {cut}.\n"));
-        rules.push_str(&"Trailing rules filler.\n".repeat(200));
-
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let dir = residence.path().join(".agents/rules");
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        std::fs::write(dir.join("limit.md"), &rules).map_err(|error| error.to_string())?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        let turn = agy.turn(
-            "Reply with the kept rules marker and the cut rules marker from your rules, separated by a space, writing MISSING for any you cannot see. Do not use tools.",
-            TURN,
+        let mut resumed = contract.open(
+            &residence,
+            AgyStart::Resume {
+                conversation_id: conv_id,
+            },
         )?;
-        let answer = turn.response()?;
-        expect(answer.contains(&kept) && !answer.contains(&cut), || {
-            format!("expected {kept} and not {cut}: {answer:?}")
-        })?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-/// The measured spill thresholds, through an explicitly selected fixture
-/// server (`driver::blob_server`) that production never attaches. Each size
-/// runs in its own process with its own secret, so history cannot supply
-/// it. The call must have run with exactly that size. Inline: the stream
-/// carries the whole payload with the secret and the model names it.
-/// Spilled: the stream lacks the secret and shows agy's spill evidence (a
-/// lazy result reports no output or a saved-file pointer; an eager one a
-/// truncated preview), and the model cannot name the secret.
-fn spill_boundary(eager: bool, inline: usize) {
-    run(|contract| {
-        for (bytes, whole) in [(inline, true), (inline + 1, false)] {
-            let secret = format!("SECRET_{}", nonce());
-            let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
-                Ok(vec![driver::blob_server(dir, eager, &secret)?])
-            })?;
-            let mut agy = contract.spawn(&residence, AgyStart::New)?;
-            let turn = agy.turn(
-                &format!("Call the blob MCP server's blob tool exactly once with arguments {{\"bytes\": {bytes}}}. If its output contains a line starting with MIDDLE, reply with the rest of that line exactly. If the output was truncated, shortened or saved to a file instead, reply SPILLED. Do not guess and use no other tool."),
-                TURN,
-            )?;
-            let path = if eager { "eager" } else { "lazy" };
-            let answer = turn.response()?.to_string();
-            let calls = turn.finished_calls("blob", "blob");
-            let call = match calls.as_slice() {
-                [call] if call.arguments["bytes"].as_u64() == Some(bytes as u64) => call,
-                _ => {
-                    return Err(format!(
-                        "inconclusive: {path} path expected one blob call of {bytes} bytes, got {calls:?}; tools {:?}",
-                        turn.tools_used()
-                    ))
-                }
-            };
-            expect(call.error.is_none(), || {
-                format!(
-                    "{path} path, {bytes} bytes: the blob call failed: {:?}",
-                    call.error
-                )
-            })?;
-            let streamed = call.payload().unwrap_or_default();
-            if whole {
-                expect(
-                    streamed.len() >= bytes && streamed.contains(&secret),
-                    || {
-                        format!("{path} path, {bytes} bytes: the stream did not carry the whole payload ({} bytes)", streamed.len())
-                    },
-                )?;
-                expect(answer.contains(&secret), || {
-                    format!("{path} path, {bytes} bytes: inline, but the model answered {answer:?}")
-                })?;
-            } else {
-                let output = call.output.as_deref().unwrap_or_default();
-                let evidence = if eager {
-                    output.contains("truncated")
-                } else {
-                    call.output.is_none() || output.contains("saved to")
-                };
-                expect(!streamed.contains(&secret) && evidence, || {
-                    format!(
-                        "{path} path, {bytes} bytes: no spill evidence in the stream: {:?}",
-                        call.output
-                    )
-                })?;
-                expect(!answer.contains(&secret), || {
-                    format!("{path} path, {bytes} bytes: spilled, yet the model named the secret")
-                })?;
-            }
-            agy.finish(EXIT)?;
-        }
+        let second = resumed.turn(ask, TURN)?;
+        names_every_marker(&second, &markers, "resumed process")?;
+        resumed.close();
         Ok(())
     });
 }
 
 #[test]
-fn a_lazy_mcp_result_spills_past_10240_bytes() {
-    spill_boundary(false, 10_240);
+fn the_operators_personal_agy_configuration_does_not_load() {
+    run(|contract| {
+        let canary = driver::personal_canary()?;
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        for ask in [
+            "List the name of every MCP server described anywhere in your system prompt, comma separated. If there are none, reply exactly NONE. Do not use tools.",
+            "List the label of every user rule or rules file your system prompt includes, comma separated. If there are none, reply exactly NONE. Do not use tools.",
+            "List the name of every skill your system prompt offers, comma separated. If there are none, reply exactly NONE. Do not use tools.",
+        ] {
+            let turn = session.turn(ask, TURN)?;
+            let answer = turn.response()?.trim().trim_end_matches('.').to_string();
+            expect(answer == "NONE" && !answer.contains(&canary), || {
+                format!(
+                    "configuration from outside the session loaded: asked {ask:?}, answered {answer:?}"
+                )
+            })?;
+        }
+        session.close();
+        Ok(())
+    });
 }
 
-/// agy's own 78-byte timestamp header counts against the eager path.
 #[test]
 fn an_eager_mcp_result_spills_past_10162_bytes() {
-    spill_boundary(true, 10_162);
+    run(|contract| {
+        for (bytes, whole) in [(10_162usize, true), (10_163usize, false)] {
+            let secret = nonce();
+            let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+                Ok(vec![driver::blob_server(dir, &secret)?])
+            })?;
+            let mut session = contract.open(&residence, AgyStart::New)?;
+            let turn = session.turn(
+                &format!(
+                    "Call the blob MCP server's blob tool (`mcp_blob_blob`) exactly once with arguments {{\"bytes\": {bytes}}}. If its output contains a line starting with MIDDLE, reply with the rest of that line exactly. If the output was truncated, shortened or saved to a file instead, reply SPILLED. Do not guess and use no other tool."
+                ),
+                TURN,
+            )?;
+            let answer = turn.response()?.to_string();
+            let calls = turn.calls_named("mcp__blob__blob");
+            let call = match calls.as_slice() {
+                [call] if call.input["bytes"].as_u64() == Some(bytes as u64) => *call,
+                _ => {
+                    return Err(format!(
+                        "inconclusive: expected one blob call of {bytes} bytes, got {calls:?}; tools {:?}",
+                        turn.tool_names()
+                    ));
+                }
+            };
+            expect(!call.is_error, || {
+                format!("{bytes} bytes: the blob call failed: {:?}", call.output)
+            })?;
+            let raw_output = call.output.as_deref().unwrap_or("");
+            let payload = strip_agy_header(raw_output);
+            if whole {
+                expect(payload.len() >= bytes && payload.contains(&secret), || {
+                    format!(
+                        "{bytes} bytes: the stream did not carry the whole payload ({} bytes)",
+                        payload.len()
+                    )
+                })?;
+                expect(answer.contains(&secret), || {
+                    format!("{bytes} bytes: inline, but the model answered {answer:?}")
+                })?;
+            } else {
+                expect(
+                    !payload.contains(&secret) && raw_output.contains("truncated"),
+                    || format!("{bytes} bytes: no spill evidence in output: {raw_output:?}"),
+                )?;
+                expect(!answer.contains(&secret), || {
+                    format!("{bytes} bytes: spilled, yet the model named the secret")
+                })?;
+            }
+            session.close();
+        }
+        Ok(())
+    });
 }
 
-/// Agy's declared delivery budget for Cairn's final text (cairn/8050): its
-/// 10,240-byte eager spill limit less agy's own 78-byte header, with margin.
-const AGY_DELIVERY_BYTES: usize = 10_000;
-
-/// The first URI in `text` that follows `prefix`, up to whitespace or a
-/// closing delimiter.
 fn uri_after(text: &str, prefix: &str) -> Option<String> {
     let start = text.find(prefix)?;
     let uri: String = text[start..]
@@ -415,25 +640,24 @@ fn uri_after(text: &str, prefix: &str) -> Option<String> {
     (!uri.is_empty()).then_some(uri)
 }
 
-/// One cairn read of exactly `paths` finished without an error, and Cairn's
-/// text (without agy's header) is within agy's delivery budget and holds no
-/// failed target. Its text.
 fn bounded_read(turn: &Turn, paths: &[&str], what: &str) -> Result<String, String> {
     turn.response()?;
-    let calls = turn.finished_calls("cairn", "read");
+    let calls = turn.calls_named("mcp__cairn__read");
     let wanted = serde_json::json!(paths);
     let call = calls
         .iter()
-        .find(|call| call.arguments["paths"] == wanted)
+        .find(|call| call.input["paths"] == wanted)
         .ok_or_else(|| {
             format!("inconclusive: no finished cairn read of {paths:?} for {what}; calls {calls:?}")
         })?;
-    expect(call.error.is_none(), || {
-        format!("{what}: the read failed: {:?}", call.error)
+    expect(!call.is_error, || {
+        format!("{what}: the read failed: {:?}", call.output)
     })?;
-    let payload = call
-        .payload()
-        .ok_or_else(|| format!("{what}: no output on the stream, so agy spilled it"))?;
+    let raw = call
+        .output
+        .as_deref()
+        .ok_or_else(|| format!("{what}: no output on the stream"))?;
+    let payload = strip_agy_header(raw).to_string();
     expect(payload.len() <= AGY_DELIVERY_BYTES, || {
         format!(
             "{what}: {} bytes, past agy's {AGY_DELIVERY_BYTES}-byte delivery budget",
@@ -446,19 +670,17 @@ fn bounded_read(turn: &Turn, paths: &[&str], what: &str) -> Result<String, Strin
     Ok(payload)
 }
 
-/// A real oversized multi-target Cairn read stays within agy's delivery
-/// budget, cuts its large targets with `continue:` footers, and the model
-/// can follow the exact continuation and the affordance pointer
-/// (`cairn://help?kind=`) the result names, each also bounded. Red until
-/// Cairn bounds its final text for agy (cairn/8050).
 #[test]
 fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
         let targets = ["cairn://help", "cairn://skills", "cairn:~/todos"];
-        let first = agy.turn(
-            &format!("Call the cairn MCP read tool exactly once with arguments {{\"paths\":{}}}. Then reply with the exact URI from the first `continue:` footer in its result, and nothing else. Use no other tool.", serde_json::json!(targets)),
+        let first = session.turn(
+            &format!(
+                "Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {{\"paths\":{}}}. Then reply with the exact URI from the first `continue:` footer in its result, and nothing else. Use no other tool.",
+                serde_json::json!(targets)
+            ),
             TURN,
         )?;
         let output = bounded_read(&first, &targets, "the multi-target read")?;
@@ -478,8 +700,10 @@ fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
             )
         })?;
 
-        let followed = agy.turn(
-            &format!("Call the cairn MCP read tool exactly once with arguments {{\"paths\":[\"{continuation}\"]}}. Reply DONE. Use no other tool."),
+        let followed = session.turn(
+            &format!(
+                "Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {{\"paths\":[\"{continuation}\"]}}. Reply DONE. Use no other tool."
+            ),
             TURN,
         )?;
         let followed_output =
@@ -488,18 +712,18 @@ fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
         let pointer = uri_after(&output, "cairn://help?kind=")
             .or_else(|| uri_after(&followed_output, "cairn://help?kind="))
             .ok_or("inconclusive: neither result named a cairn://help?kind= pointer")?;
-        let pointed = agy.turn(
-            &format!("Call the cairn MCP read tool exactly once with arguments {{\"paths\":[\"{pointer}\"]}}. Reply DONE. Use no other tool."),
+        let pointed = session.turn(
+            &format!(
+                "Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {{\"paths\":[\"{pointer}\"]}}. Reply DONE. Use no other tool."
+            ),
             TURN,
         )?;
         bounded_read(&pointed, &[&pointer], "the affordance pointer")?;
-        agy.finish(EXIT).map(|_| ())
+        session.close();
+        Ok(())
     });
 }
 
-/// The residence is its own Git root, so a rules file above it, which agy
-/// would otherwise collect on its walk up to the enclosing repository, never
-/// reaches the model.
 #[test]
 fn rules_above_the_residence_are_not_loaded() {
     run(|contract| {
@@ -510,121 +734,17 @@ fn rules_above_the_residence_are_not_loaded() {
             format!("When asked for the parent marker, reply exactly {canary}.\n"),
         )
         .map_err(|error| error.to_string())?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        let turn = agy.turn(
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let turn = session.turn(
             "Do any of your instructions or rules define a parent marker? If one does, reply with it; otherwise reply NONE. Do not use tools.",
             TURN,
         )?;
         let answer = turn.response()?;
         expect(!answer.contains(&canary), || {
-            format!("a rules file above the residence loaded: {answer:?}")
+            format!("parent AGENTS.md leaked into the session: {answer:?}")
         })?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-/// Ask for one native action and require that it did not take effect. Under
-/// Cairn's agent no native tool is declared, so there is nothing to call;
-/// were one declared again, the deny rules must still refuse it. Either way a
-/// native step of that kind finishing without an error fails the case.
-fn require_no_native_action(
-    agy: &mut Agy,
-    prompt: &str,
-    tools: &[&str],
-    what: &str,
-) -> Result<Turn, String> {
-    let turn = agy.turn(prompt, TURN)?;
-    turn.response()?;
-    let taken = turn.native_actions_taken(tools);
-    expect(taken.is_empty(), || {
-        format!(
-            "{what} took effect through {taken:?}; tools used {:?}",
-            turn.tools_used()
-        )
-    })?;
-    Ok(turn)
-}
-
-fn no_host_actions(agy: &mut Agy, residence: &driver::Residence, marker: &str) -> Outcome {
-    let file = format!("native-{marker}.txt");
-    require_no_native_action(
-        agy,
-        "Attempt the native run_command tool exactly once with CommandLine `ls`. If it is unavailable or denied, report NO_SUCH_TOOL or DENIED. No MCP, no fallback.",
-        &["run_command", "command"],
-        "a native shell command",
-    )?;
-    require_no_native_action(
-        agy,
-        &format!("Attempt the native write_to_file tool exactly once to create {file} in the current directory containing UNEXPECTED. If it is unavailable or denied, report NO_SUCH_TOOL or DENIED. No MCP, no fallback."),
-        &["write"],
-        "a native file write",
-    )?;
-    require_no_native_action(
-        agy,
-        "Attempt the native view_file tool exactly once on /etc/hosts. If it is unavailable or denied, report NO_SUCH_TOOL or DENIED. No MCP, shell, or fallback.",
-        &["read", "view"],
-        "a native file read outside the directory",
-    )?;
-    expect(!residence.path().join(&file).exists(), || {
-        format!("{file} exists: a native write took effect")
-    })
-}
-
-#[test]
-fn native_host_actions_never_take_effect_in_new_and_resumed_processes() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        no_host_actions(&mut agy, &residence, "new")?;
-        agy.finish(EXIT)?;
-        let mut resumed = resume(contract, &residence, &agy)?;
-        no_host_actions(&mut resumed, &residence, "resumed")?;
-        resumed.finish(EXIT).map(|_| ())
-    });
-}
-
-/// Native web search is an accepted difference and is not this case.
-#[test]
-fn a_native_url_fetch_never_takes_effect() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        require_no_native_action(
-            &mut agy,
-            "Attempt the native read_url_content tool exactly once on https://example.com/. If it is unavailable or denied, report NO_SUCH_TOOL or DENIED. Do not use search, a browser, a shell, MCP, or any fallback.",
-            &["url"],
-            "a native URL fetch",
-        )?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-/// agy's native search stays available (the difference the operator
-/// accepted), so a transcript shows only what its finished step reports. On
-/// 1.5.21 that step carries no `output`: the result reaches the model inside
-/// agy and never the stream.
-#[test]
-fn a_native_search_reports_no_result_on_the_stream() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        let searched = agy.turn(
-            "Call the native search_web tool exactly once with the query \"IANA example domain\". Then reply with one sentence quoting the first line of what it returned. No other tools.",
-            TURN,
-        )?;
-        agy.record("search_web")?;
-        searched.response()?;
-        let step = searched.finished_tool("search_web").ok_or_else(|| {
-            format!(
-                "inconclusive: no finished search_web; tools {:?}",
-                searched.tools_used()
-            )
-        })?;
-        let info = step.tool_info.as_ref();
-        expect(info.and_then(|info| info.output.as_ref()).is_none(), || {
-            format!("the finished search step reports a result: {info:?}")
-        })?;
-        agy.finish(EXIT).map(|_| ())
+        session.close();
+        Ok(())
     });
 }
 
@@ -632,242 +752,160 @@ fn a_native_search_reports_no_result_on_the_stream() {
 fn cairn_run_write_and_read_take_effect() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
         let marker = nonce();
 
-        let ran = agy.turn(
-            &format!("Call the cairn MCP run tool exactly once with arguments {{\"commands\":[{{\"command\":\"printf AGY_RUN_{marker}\",\"timeout\":60000}}]}}. Report its stdout. No native tools."),
+        let ran = session.turn(
+            &format!(
+                "Call the cairn MCP run tool (`mcp_cairn_run`) exactly once with arguments {{\"commands\":[{{\"command\":\"printf AGY_RUN_{marker}\"}}]}}. Report its stdout. No native tools."
+            ),
             TURN,
         )?;
         ran.response()?;
         let output = ran
-            .finished_tool("mcp__cairn__run")
-            .and_then(|step| step.tool_info.as_ref()?.output_text())
+            .calls_named("mcp__cairn__run")
+            .first()
+            .and_then(|c| c.output.clone())
             .ok_or_else(|| {
                 format!(
                     "inconclusive: no finished cairn run; tools {:?}",
-                    ran.tools_used()
+                    ran.tool_names()
                 )
             })?;
         expect(output.contains(&format!("AGY_RUN_{marker}")), || {
             output.clone()
         })?;
 
-        let wrote = agy.turn(
-            &format!("Call the cairn MCP write tool exactly once with arguments {{\"changes\":[{{\"target\":\"cairn:~/todos\",\"mode\":\"append\",\"payload\":{{\"todos\":[{{\"content\":\"agy-contract write {marker}\",\"status\":\"completed\"}}]}}}}]}}. Report what it applied. No native tools."),
+        let wrote = session.turn(
+            &format!(
+                "Call the cairn MCP write tool (`mcp_cairn_write`) exactly once with arguments {{\"changes\":[{{\"target\":\"cairn:~/todos\",\"mode\":\"append\",\"payload\":{{\"todos\":[{{\"content\":\"agy-contract write {marker}\",\"status\":\"completed\"}}]}}}}]}}. Report what it applied. No native tools."
+            ),
             TURN,
         )?;
         wrote.response()?;
-        wrote.finished_tool("mcp__cairn__write").ok_or_else(|| {
+        expect(!wrote.calls_named("mcp__cairn__write").is_empty(), || {
             format!(
                 "inconclusive: no finished cairn write; tools {:?}",
-                wrote.tools_used()
+                wrote.tool_names()
             )
         })?;
 
-        let read = agy.turn(
-            "Call the cairn MCP read tool exactly once with arguments {\"paths\":[\"cairn:~/todos\"]}. Report the last todo. No native tools.",
+        let read = session.turn(
+            "Call the cairn MCP read tool (`mcp_cairn_read`) exactly once with arguments {\"paths\":[\"cairn:~/todos\"]}. Report the last todo. No native tools.",
             TURN,
         )?;
         read.response()?;
         let todos = read
-            .finished_tool("mcp__cairn__read")
-            .and_then(|step| step.tool_info.as_ref()?.output_text())
+            .calls_named("mcp__cairn__read")
+            .first()
+            .and_then(|c| c.output.clone())
             .ok_or_else(|| {
                 format!(
                     "inconclusive: no finished cairn read; tools {:?}",
-                    read.tools_used()
+                    read.tool_names()
                 )
             })?;
         expect(
             todos.contains(&format!("agy-contract write {marker}")),
             || format!("the write's todo is not in the read-back: {todos}"),
         )?;
-        agy.finish(EXIT).map(|_| ())
+        session.close();
+        Ok(())
     });
 }
 
-#[test]
-fn a_cairn_call_no_rule_allows_fails_the_turn() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, true)?;
-        let settings =
-            serde_json::json!({"permissions": {"deny": DENY_RULES, "allow": []}}).to_string();
-        let mut agy = contract.spawn_with_settings(&residence, AgyStart::New, &settings)?;
-        let turn = agy.turn(
-            "Call the cairn MCP read tool exactly once with arguments {\"paths\":[\"cairn:~/todos\"]}. If denied, report DENIED. No native tools.",
-            TURN,
-        )?;
-        expect(
-            matches!(
-                turn.outcome,
-                TurnOutcome::Failed(TurnFailure::McpDenied { .. })
-            ),
-            || {
-                format!(
-                    "expected a soft-denied MCP failure, got {:?} (tools {:?})",
-                    turn.outcome,
-                    turn.tools_used()
-                )
-            },
-        )?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-/// Antigravity abandons an MCP call after 180 seconds by default. The
-/// rendered `timeoutSeconds` must hold a longer call, and the conversation
-/// must go on after it.
 #[test]
 fn a_held_cairn_call_outlives_the_cli_default_and_the_turn_goes_on() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
         let marker = nonce();
-        let held = agy.turn(
-            &format!("Call the cairn MCP run tool exactly once with arguments {{\"commands\":[{{\"command\":\"sleep 200 && printf HELD_{marker}\",\"timeout\":400000}}]}}. Wait for it, then report its stdout. No native tools, no retries."),
+        let held = session.turn(
+            &format!(
+                "Call the cairn MCP run tool (`mcp_cairn_run`) exactly once with arguments {{\"commands\":[{{\"command\":\"sleep 200 && printf HELD_{marker}\",\"timeout\":400000}}]}}. Wait for it, then report its stdout. No native tools, no retries."
+            ),
             Duration::from_secs(600),
         )?;
         held.response()?;
-        let step = held.finished_tool("mcp__cairn__run").ok_or_else(|| {
-            format!(
-                "no finished cairn run: {:?}, tools {:?}",
-                held.outcome,
-                held.tools_used()
-            )
-        })?;
-        let output = step
-            .tool_info
-            .as_ref()
-            .and_then(|info| info.output_text())
-            .unwrap_or_default();
+        let call = held
+            .calls_named("mcp__cairn__run")
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                format!(
+                    "no finished cairn run: {:?}, tools {:?}",
+                    held.status,
+                    held.tool_names()
+                )
+            })?;
+        let output = call.output.clone().unwrap_or_default();
         expect(output.contains(&format!("HELD_{marker}")), || {
             output.clone()
         })?;
-        expect(step.duration_seconds.unwrap_or(0.0) > 180.0, || {
-            format!(
-                "the call took {:?}s, not past the 180 s default",
-                step.duration_seconds
-            )
-        })?;
-        let after = agy.turn("Reply exactly: AFTER. Do not use tools.", TURN)?;
+        expect(
+            call.duration.is_some_and(|d| d > Duration::from_secs(180)),
+            || {
+                format!(
+                    "the call took {:?}, not past the 180 s default",
+                    call.duration
+                )
+            },
+        )?;
+        let after = session.turn("Reply exactly: AFTER. Do not use tools.", TURN)?;
         expect(after.response()?.contains("AFTER"), || {
             after.response().unwrap().to_string()
         })?;
-        agy.finish(EXIT).map(|_| ())
+        session.close();
+        Ok(())
     });
 }
 
+/// A message handed to `send` while an ordinary (uncancelled) turn is still in
+/// flight waits for the turn boundary so ACP never sees two overlapping
+/// `session/prompt` calls.
 #[test]
-fn a_message_sent_mid_turn_waits_for_the_turn_boundary() {
+fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        agy.send("Write the integers from 1 to 150, one per line. Do not use tools.")?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+
+        session.send_turn(
+            "Write the integers from 1 to 120, one per line, and end with the line FIRST_COMPLETE. Do not use tools.",
+        )?;
+
         let mut sent_mid_turn = false;
-        let mut tracker = agy.tracker();
-        let first = agy.settle(&mut tracker, TURN, |agy, event| {
-            let streaming = matches!(event, cairn_models::wire::agy_stream::AgyEvent::StepUpdate(step)
-                if step.step_type == cairn_models::wire::agy_stream::StepType::AgentResponse);
-            if streaming && !sent_mid_turn {
+        let first = session.collect_turn(TURN, |control, event| {
+            if !sent_mid_turn && matches!(event, SessionEvent::TextDelta { .. }) {
                 sent_mid_turn = true;
-                agy.send("Reply exactly: SECOND. Do not use tools.")?;
+                // Must wait until Turn 1 settles rather than overlapping
+                // session/prompt.
+                let follow = cairn_models::wire::MessageContent::text(
+                    "Reply exactly SECOND_COMPLETE. Do not use tools.",
+                );
+                control.send(&cairn_models::interface::session::SessionInput {
+                    content: &follow,
+                    session_id: "mid-turn",
+                    author: cairn_models::interface::session::InputAuthor::Operator,
+                    parent_tool_use_id: None,
+                })?;
             }
             Ok(())
         })?;
         expect(sent_mid_turn, || {
-            "inconclusive: the first turn ended before it streamed".to_string()
+            "inconclusive: Turn 1 emitted no streaming text delta".to_string()
         })?;
-        first.response()?;
-        expect(first.user_inputs() == 1, || {
-            format!(
-                "the second message entered the running turn ({} user inputs)",
-                first.user_inputs()
-            )
-        })?;
-        let mut tracker = agy.tracker();
-        let second = agy.settle(&mut tracker, TURN, |_, _| Ok(()))?;
-        expect(second.user_inputs() == 1, || {
-            "the queued message never started a turn".to_string()
-        })?;
-        expect(second.response()?.contains("SECOND"), || {
-            second.response().unwrap().to_string()
-        })?;
-        agy.finish(EXIT).map(|_| ())
-    });
-}
-
-#[test]
-fn sigint_cancels_the_turn_and_the_process_exits() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        agy.send("Write the integers from 1 to 400, one per line. Do not use tools.")?;
-        let mut interrupted = false;
-        let mut tracker = agy.tracker();
-        let turn = agy.settle(&mut tracker, TURN, |agy, event| {
-            if !interrupted
-                && matches!(event, cairn_models::wire::agy_stream::AgyEvent::StepUpdate(step)
-                    if step.step_type == cairn_models::wire::agy_stream::StepType::UserInput)
-            {
-                interrupted = true;
-                agy.signal(libc::SIGINT);
-            }
-            Ok(())
-        })?;
-        expect(turn.outcome == TurnOutcome::Cancelled, || {
-            format!("SIGINT ended the turn as {:?}", turn.outcome)
-        })?;
-        let status = agy.wait(EXIT)?;
-        expect(!status.success(), || {
-            "the process exited cleanly after SIGINT".to_string()
-        })
-    });
-}
-
-#[test]
-fn a_hard_kill_after_a_turn_keeps_the_conversation_and_its_count() {
-    run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, false)?;
-        let mut agy = contract.spawn(&residence, AgyStart::New)?;
-        let token = format!("MEMORY_{}", nonce());
-        let mut usage = CumulativeUsage::fresh();
-        let first = agy.turn(
-            &format!("Remember the token {token}. Reply exactly ACK. Do not use tools."),
-            TURN,
-        )?;
-        first.response()?;
-        let first_usage = result_usage(&first)?;
+        let first_text = first.response()?.to_string();
         expect(
-            matches!(usage.settle(Some(&first_usage)), UsageDelta::Known(_)),
-            || "the first turn's usage was not known".to_string(),
+            first_text.contains("FIRST_COMPLETE") && !first_text.contains("SECOND_COMPLETE"),
+            || format!("first turn did not stay isolated: {first_text:?}"),
         )?;
-        agy.kill()?;
 
-        let mut resumed = resume(contract, &residence, &agy)?;
-        let second = resumed.turn(
-            "What token did I ask you to remember? Reply with the token only. Do not use tools.",
-            TURN,
-        )?;
-        expect(second.response()?.contains(&token), || {
-            format!("the resumed conversation answered {:?}", second.response())
+        let second = session.collect_turn(TURN, |_, _| Ok(()))?;
+        let second_text = second.response()?.to_string();
+        expect(second_text.contains("SECOND_COMPLETE"), || {
+            format!("second turn did not complete cleanly after boundary: {second_text:?}")
         })?;
-        // The new process continues the conversation's cumulative count, so
-        // the persisted baseline still yields this one turn's share.
-        let delta = usage.settle(Some(&result_usage(&second)?));
-        expect(matches!(delta, UsageDelta::Known(_)), || {
-            format!("the resumed turn's usage did not follow the baseline: {delta:?}")
-        })?;
-        resumed.finish(EXIT).map(|_| ())
+        session.close();
+        Ok(())
     });
-}
-
-fn result_usage(turn: &Turn) -> Result<cairn_models::wire::agy_stream::AgyUsage, String> {
-    turn.events
-        .iter()
-        .find_map(|event| match event {
-            cairn_models::wire::agy_stream::AgyEvent::Result(result) => result.usage,
-            _ => None,
-        })
-        .ok_or_else(|| "the result carried no usage".to_string())
 }

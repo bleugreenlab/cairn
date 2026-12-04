@@ -236,6 +236,7 @@ fn fold(
                 usage,
                 cost_usd,
                 error,
+                ..
             } => {
                 let result = match (status, text) {
                     (_, text) if !images.is_empty() => Ok(OneShotReply {

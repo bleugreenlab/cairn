@@ -17,6 +17,11 @@ pub trait CallbackSink: Send + Sync + 'static {
 
     /// A non-secret label for the endpoint, named in transport-failure text.
     fn describe(&self) -> &str;
+
+    /// Best-effort notice emitted when this server finishes building a
+    /// `tools/list` response, so an attested host can detect that the client's
+    /// MCP server completed tool discovery.
+    async fn notify_tools_listed(&self) {}
 }
 
 /// Who an HTTP request was authenticated as.

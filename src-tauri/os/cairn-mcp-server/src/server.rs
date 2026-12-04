@@ -640,7 +640,12 @@ impl ServerHandler for CairnMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+        let result = ListToolsResult::with_all_items(self.tool_router.list_all());
+        let sink = Arc::clone(&self.sink);
+        tokio::spawn(async move {
+            sink.notify_tools_listed().await;
+        });
+        Ok(result)
     }
 
     async fn call_tool(
@@ -832,6 +837,134 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// Antigravity (`agy acp`) injects `toolSummary` into every eager MCP
+    /// tool's `required` list; if a tool schema already declares `toolSummary`,
+    /// `agy` silently ends the turn. Guard every Cairn MCP tool schema
+    /// recursively against declaring `toolSummary` in any `properties` or
+    /// `required` field.
+    #[test]
+    fn no_tool_schema_declares_tool_summary() {
+        fn assert_no_tool_summary(tool_name: &str, path: &str, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                        assert!(
+                            !props.contains_key("toolSummary"),
+                            "tool `{tool_name}` declares `toolSummary` in properties at `{path}`"
+                        );
+                    }
+                    if let Some(serde_json::Value::Array(req)) = map.get("required") {
+                        assert!(
+                            !req.iter().any(|item| item.as_str() == Some("toolSummary")),
+                            "tool `{tool_name}` declares `toolSummary` in required at `{path}`"
+                        );
+                    }
+                    for (k, v) in map {
+                        let next_path = if path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        assert_no_tool_summary(tool_name, &next_path, v);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        assert_no_tool_summary(tool_name, &format!("{path}[{idx}]"), item);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let tools = test_server().tool_router.list_all();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let schema = serde_json::to_value(&tool.input_schema)
+                .expect("tool input_schema should serialize to JSON");
+            assert_no_tool_summary(&tool.name, "", &schema);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_tools_notifies_callback_sink_without_blocking_response() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSink {
+            listed: AtomicUsize,
+            notified: tokio::sync::Notify,
+            delay: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl CallbackSink for CountingSink {
+            async fn call(&self, _request: &CallbackRequest) -> CallbackOutcome {
+                CallbackOutcome::default()
+            }
+
+            fn describe(&self) -> &str {
+                "counting-sink"
+            }
+
+            async fn notify_tools_listed(&self) {
+                tokio::time::sleep(self.delay).await;
+                self.listed.fetch_add(1, Ordering::SeqCst);
+                self.notified.notify_waiters();
+            }
+        }
+
+        let sink = Arc::new(CountingSink {
+            listed: AtomicUsize::new(0),
+            notified: tokio::sync::Notify::new(),
+            delay: Duration::from_millis(120),
+        });
+        let mcp = CairnMcpServer::new(
+            sink.clone(),
+            Caller::Fixed {
+                run_id: Some("run-1".to_string()),
+                cwd: "/test/path".to_string(),
+            },
+        );
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let service = mcp.serve(server_transport).await.expect("serve mcp");
+            let _ = service.waiting().await;
+        });
+        let client = LifecycleClient
+            .serve_with_lifecycle(
+                client_transport,
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![rmcp::model::ProtocolVersion::V_2025_11_25],
+                    legacy_version: None,
+                },
+            )
+            .await
+            .expect("client connect");
+        assert_eq!(sink.listed.load(Ordering::SeqCst), 0);
+
+        let started = std::time::Instant::now();
+        let listed = client.list_tools(None).await.expect("tools/list");
+        let list_elapsed = started.elapsed();
+        assert!(!listed.tools.is_empty());
+        assert!(
+            list_elapsed < Duration::from_millis(80),
+            "list_tools blocked for {:?} waiting on notify_tools_listed",
+            list_elapsed
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.listed.load(Ordering::SeqCst) == 0 {
+                sink.notified.notified().await;
+            }
+        })
+        .await
+        .expect("spawned notify_tools_listed should complete");
+        assert_eq!(sink.listed.load(Ordering::SeqCst), 1);
+
+        client.cancel().await.expect("client cancel");
+        server.await.expect("server join");
     }
 
     /// The `run` tool's advertised timeout contract is prose in two places — the

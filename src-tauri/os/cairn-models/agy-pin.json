@@ -1,7 +1,7 @@
 {
-  "integration": 2,
+  "integration": 3,
   "version": "1.5.23",
-  "reason": "Upstream stable bump from 1.5.22 with integration 2 unchanged, using Google's published digests and sizes for all six packages. Merge by review only after agy:pin:check passes and agy:contract passes on the operator's signed-in Mac; 1.5.23 has not yet been contract-measured.",
+  "reason": "Integration 3: migrate Antigravity sessions from headless stream-json to agy acp (soft cancel, live streaming, resume, fork, cancelled warm-up, single-layer containment) on pinned 1.5.23. Merge by review only after agy:pin:check passes and agy:contract passes on the operator's signed-in Mac.",
   "skip": [],
   "packages": {
     "mac_arm64": { "sha256": "98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407", "size": 87513136 },

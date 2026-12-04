@@ -96,6 +96,11 @@ pub enum SessionEvent {
         usage: Option<TurnUsage>,
         cost_usd: Option<f64>,
         error: Option<String>,
+        /// Whether Cairn itself requested this turn's interruption (e.g.
+        /// operator stop, self-suspend, artifact handoff), as opposed to an
+        /// unsolicited provider cancellation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_interrupted: bool,
     },
     /// A provider error. With `will_retry` the provider is retrying and the
     /// turn goes on.
@@ -113,28 +118,18 @@ pub enum SessionEvent {
     CredentialAcknowledged {
         generation: u64,
     },
-    /// The tokens the model handled on its last finished call (Antigravity:
-    /// input plus cache reads plus output of the latest `agent_response`). An
-    /// estimate of what the model last saw, not the context's occupancy, and
-    /// with no window to be a fraction of: the provider reports none.
-    ContextEstimate {
-        last_model_call_tokens: u64,
+    /// Exact context occupancy reported by the provider (Antigravity ACP's
+    /// `usage_update { used, size }`).
+    ContextUsage {
+        used_tokens: u64,
+        context_window: Option<u64>,
     },
     /// Antigravity named an account condition as the cause of the turn's end
     /// (a quota, or a lapsed sign-in), in its own error text. It precedes that
     /// turn's [`Self::TurnComplete`]. `evidence` is the text it was read from.
     ProviderRefused {
-        refusal: crate::wire::agy_stream::ProviderRefusal,
+        refusal: crate::wire::agy_acp::ProviderRefusal,
         evidence: String,
-    },
-    /// Antigravity's cumulative counters as of the turn that is about to
-    /// settle: the baseline a process resumed in this conversation subtracts
-    /// from its first result. It precedes that turn's [`Self::TurnComplete`],
-    /// so a caller that persists it before recording the turn's usage can
-    /// lose one turn's figure in a crash but never charge it twice. `None`:
-    /// the counters are unknown, and the next turn's usage will be too.
-    UsageBaseline {
-        cumulative: Option<crate::wire::agy_stream::AgyUsage>,
     },
 }
 
@@ -307,6 +302,7 @@ pub mod claude {
                         .cloned(),
                     usage: usage.as_ref().map(neutral_usage),
                     cost_usd: *total_cost_usd,
+                    host_interrupted: false,
                 }]
             }
             ClaudeEvent::RateLimitEvent { rate_limit_info } => vec![SessionEvent::RateLimit {
@@ -505,6 +501,7 @@ pub mod codex {
                 usage: self.usage.take_turn_usage().as_ref().map(neutral_usage),
                 cost_usd: None,
                 error,
+                host_interrupted: false,
             }
         }
     }
@@ -578,24 +575,10 @@ enum Source {
         notifications: Receiver<Value>,
         mapper: codex::EventMapper,
     },
-    Agy {
-        lines: Receiver<String>,
-        stderr: StderrTail,
-        mapper: Box<crate::session::agy::AgyEventMapper>,
+    AgyAcp {
+        events: Receiver<SessionEvent>,
+        stderr_tail: Arc<Mutex<Vec<String>>>,
     },
-}
-
-/// Every line of `stdout`, on its own thread.
-fn line_channel(stdout: Box<dyn BufRead + Send>) -> Receiver<String> {
-    let (tx, rx) = unbounded();
-    std::thread::spawn(move || {
-        for line in stdout.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    rx
 }
 
 /// Reads a live session's events as [`SessionEvent`]s.
@@ -646,14 +629,12 @@ impl EventReader {
                 })?,
                 mapper: codex::EventMapper::new(),
             },
-            SessionEvents::AgyStream {
-                stdout,
-                stderr,
-                mapper,
-            } => Source::Agy {
-                lines: line_channel(stdout),
-                stderr: StderrTail::spawn(stderr),
-                mapper,
+            SessionEvents::AgyAcp {
+                events,
+                stderr_tail,
+            } => Source::AgyAcp {
+                events,
+                stderr_tail,
             },
         };
         Ok(Self {
@@ -667,16 +648,7 @@ impl EventReader {
     pub fn codex_client(&self) -> Option<&Arc<AppServerClient>> {
         match &self.source {
             Source::Codex { client, .. } => Some(client),
-            Source::Claude { .. } | Source::Agy { .. } => None,
-        }
-    }
-
-    /// An Antigravity session's mapper, for the usage baseline to record
-    /// after a turn settles.
-    pub fn agy_mapper(&self) -> Option<&crate::session::agy::AgyEventMapper> {
-        match &self.source {
-            Source::Agy { mapper, .. } => Some(mapper.as_ref()),
-            _ => None,
+            Source::Claude { .. } | Source::AgyAcp { .. } => None,
         }
     }
 
@@ -684,7 +656,18 @@ impl EventReader {
     /// CLI).
     pub fn stderr_suffix(&self) -> String {
         match &self.source {
-            Source::Claude { stderr, .. } | Source::Agy { stderr, .. } => stderr.suffix(),
+            Source::Claude { stderr, .. } => stderr.suffix(),
+            Source::AgyAcp { stderr_tail, .. } => {
+                let tail = stderr_tail
+                    .lock()
+                    .map(|lines| lines.join(" | "))
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {tail}")
+                }
+            }
             Source::Codex { .. } => String::new(),
         }
     }
@@ -736,49 +719,11 @@ impl EventReader {
                     Err(RecvTimeoutError::Timeout) => return ReadEnd::Timeout,
                     Err(RecvTimeoutError::Disconnected) => return ReadEnd::Closed,
                 },
-                // End of stream is a turn's end too: each message still owed a
-                // result is reported failed (or interrupted) once, and the
-                // next read finds the stream closed.
-                Source::Agy {
-                    lines,
-                    stderr,
-                    mapper,
-                } => {
-                    let mut mapped = match lines.recv_timeout(remaining) {
-                        Ok(line) => mapper.map_line(&line),
-                        Err(RecvTimeoutError::Timeout) => return ReadEnd::Timeout,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let owed = mapper.end_of_stream();
-                            if owed.is_empty() {
-                                return ReadEnd::Closed;
-                            }
-                            std::thread::sleep(STDERR_SETTLE);
-                            // A process that died owing a turn said why, if
-                            // anywhere, on stderr: a signed-out agy exits
-                            // before it reports any result.
-                            let tail = stderr.lines();
-                            crate::wire::agy_stream::classify_refusal(&tail)
-                                .map(|refusal| SessionEvent::ProviderRefused {
-                                    refusal,
-                                    evidence: tail.clone(),
-                                })
-                                .into_iter()
-                                .chain(owed)
-                                .collect()
-                        }
-                    };
-                    for event in &mut mapped {
-                        if let SessionEvent::TurnComplete {
-                            status: TurnStatus::Failed,
-                            error: Some(error),
-                            ..
-                        } = event
-                        {
-                            error.push_str(&stderr.suffix());
-                        }
-                    }
-                    mapped
-                }
+                Source::AgyAcp { events, .. } => match events.recv_timeout(remaining) {
+                    Ok(event) => vec![event],
+                    Err(RecvTimeoutError::Timeout) => return ReadEnd::Timeout,
+                    Err(RecvTimeoutError::Disconnected) => return ReadEnd::Closed,
+                },
             };
             self.pending.extend(mapped);
         }

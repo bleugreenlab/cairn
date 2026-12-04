@@ -16,9 +16,10 @@
 use super::pin::ToolPin;
 use super::spec::{Artifact, ToolSpec};
 
-/// The headless stream-json launch contract this build speaks: the argument
-/// vector and environment Cairn starts `agy` with, the input lines it writes,
-/// and the events it parses (`session::agy`, `wire::agy_stream`).
+/// The ACP JSON-RPC launch contract this build speaks: the argument vector and
+/// environment Cairn starts `agy acp` with, the JSON-RPC requests and
+/// notifications it writes, and the updates and results it parses
+/// (`session::agy`, `wire::agy_acp`).
 ///
 /// Increment it only when Cairn's own Antigravity client code changes to
 /// follow a CLI change. The PR that makes those changes increments
@@ -26,7 +27,7 @@ use super::spec::{Artifact, ToolSpec};
 /// `agy-integration-v{N}` tag and builds that predate the changes keep the
 /// last pin published for their own `N`. A version bump that needs no Cairn
 /// change leaves it alone.
-pub const AGY_INTEGRATION: u32 = 2;
+pub const AGY_INTEGRATION: u32 = 3;
 
 /// The GitHub repository Google publishes Antigravity CLI releases from,
 /// each tagged with its bare version. A pin chooses only a version and its
@@ -158,7 +159,7 @@ mod tests {
         std::env::remove_var("CAIRN_RELEASE_BASE_URL");
         assert_eq!(
             AGY.published_pin_url(),
-            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v2/agy-pin.json"
+            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v3/agy-pin.json"
         );
     }
 

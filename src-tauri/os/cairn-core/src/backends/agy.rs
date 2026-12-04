@@ -53,7 +53,7 @@ use cairn_models::types::catalog::{
     is_agy_model, DiscoveredModel, DiscoveredReasoningEffort, ServedVerb, Verb, Wire,
     AGY_MODEL_SPECS,
 };
-use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
+use cairn_models::wire::agy_acp::ProviderRefusal;
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
 use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd};
 use std::collections::BTreeMap;
@@ -120,7 +120,7 @@ impl AgentBackend for AgyBackend {
                 modalities: None,
                 serves: Some(vec![ServedVerb {
                     verb: Verb::Session,
-                    wire: Wire::AgyStreamJson,
+                    wire: Wire::AgyAcp,
                 }]),
                 tokenizer: None,
                 maker: Some("google".to_string()),
@@ -128,11 +128,11 @@ impl AgentBackend for AgyBackend {
             .collect()
     }
 
-    /// An agent session over agy's stream, and nothing else.
+    /// An agent session over agy's ACP wire, and nothing else.
     fn serves(&self, _orch: &Orchestrator, _project_id: Option<&str>) -> Vec<ServedVerb> {
         vec![ServedVerb {
             verb: Verb::Session,
-            wire: Wire::AgyStreamJson,
+            wire: Wire::AgyAcp,
         }]
     }
 
@@ -158,8 +158,9 @@ impl AgentBackend for AgyBackend {
         let run_db = resolve_run_db(AGY_BACKEND_NAME, orch, &run_id)?;
 
         // The conversation lives in agy's state on one machine. Check it is
-        // this one before anything is placed, and claim it for a new one.
-        let usage_baseline = settle_residence(
+        // this one before anything is placed, and claim it for a new or forked
+        // session.
+        settle_residence(
             &run_db,
             &config.session_start,
             &orch.anon_device_manager.device_id(),
@@ -199,11 +200,14 @@ impl AgentBackend for AgyBackend {
             &segments,
         );
 
+        let scope = crate::mcp::run_bearer::BearerScope::Run(run_id.clone());
+        let mcp_ready = orch.run_bearers.prepare_tools_listed_signal(scope.clone());
+
         let spec = SessionSpec {
             start: config.session_start.clone(),
             model: config.model.as_ref().map(|model| model.to_string()),
-            // Passed through so the facet refuses what agy cannot honour,
-            // rather than this backend silently dropping it.
+            // Passed through so the facet validates or refuses what agy cannot
+            // honour, rather than this backend silently dropping it.
             effort: config.reasoning_effort.clone(),
             approval: super::approval_mode(config.permissions.fence),
             output_schema: config.output_schema.clone(),
@@ -224,26 +228,81 @@ impl AgentBackend for AgyBackend {
                 home: agy_home().inspect_err(|message| {
                     insert_error_event(orch, &run_id, session_id.as_deref(), message)
                 })?,
-                usage_baseline,
+                mcp_ready,
             }),
         };
 
         let runtime = orch.models_runtime();
-        let root = orch.run_bearers.pending_root(
-            &config.mcp,
-            crate::mcp::run_bearer::BearerScope::Run(run_id.clone()),
-        );
-        let launched = runtime
-            .agy
-            .open(runtime.host.as_ref(), spec)
-            .map_err(|error| {
+        let root = orch.run_bearers.pending_root(&config.mcp, scope);
+        let launched = match runtime.agy.open(runtime.host.as_ref(), spec) {
+            Ok(launched) => launched,
+            Err(SessionError::ProviderRefused { refusal, evidence }) => {
+                // Under ordinary_admission, start_session runs while the caller
+                // holds job_launch_lock and BEFORE start_prepared_turn_and_publish
+                // transitions the pending turn to `running` and captures the
+                // registered ProcessIdentity. Register a placeholder ActiveProcess
+                // so admission attaches the turn cleanly, then synchronize on
+                // job_launch_lock in a background thread before yielding the now-
+                // running turn and arming the provider-limit hold (which also
+                // releases the admission claim and removes the placeholder).
+                if let Err(error) = transition_run_to_live(AGY_BACKEND_NAME, orch, &run_db, &run_id)
+                {
+                    log::warn!("Failed to transition Antigravity run {run_id} to live: {error}");
+                }
+                let job_id = run_job_id(AGY_BACKEND_NAME, &run_db, &run_id);
+                let process = crate::agent_process::process::ActiveProcess::new(
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(Mutex::new(None)),
+                    session_id.clone(),
+                    job_id.clone(),
+                );
+                orch.process_state
+                    .register_process(run_id.clone(), process)?;
+                let orch = orch.clone();
+                thread::spawn(move || {
+                    if let Some(job_id) = job_id.as_deref() {
+                        let lock = orch.job_launch_lock(job_id);
+                        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    match hold_run_for_refusal(&orch, &run_db, &run_id, &refusal, &evidence, false)
+                    {
+                        Ok(()) => {
+                            crate::orchestrator::lifecycle::finalize_run(
+                                &orch,
+                                &run_id,
+                                RunStatus::Exited,
+                            );
+                        }
+                        Err(hold_err) => {
+                            log::warn!(
+                                "Could not hold Antigravity run {run_id} after open-time refusal: {hold_err}"
+                            );
+                            let message = format!(
+                                "Cairn could not hold this work after Antigravity's refusal ({hold_err}): {evidence}"
+                            );
+                            insert_error_event(&orch, &run_id, session_id.as_deref(), &message);
+                            crate::orchestrator::lifecycle::release_and_stop_process(
+                                &orch, &run_id,
+                            );
+                            crate::orchestrator::lifecycle::finalize_run(
+                                &orch,
+                                &run_id,
+                                RunStatus::Crashed,
+                            );
+                        }
+                    }
+                });
+                return Ok(());
+            }
+            Err(error) => {
                 let message = match &error {
                     SessionError::Spawn(reason) => format!("Failed to start Antigravity: {reason}"),
                     other => other.to_string(),
                 };
                 insert_error_event(orch, &run_id, session_id.as_deref(), &message);
-                message
-            })?;
+                return Err(message);
+            }
+        };
         orch.run_bearers.record_root(
             root,
             launched
@@ -276,7 +335,10 @@ impl AgentBackend for AgyBackend {
             }
         }
 
-        let confirm_conversation = matches!(config.session_start, SessionStart::New { .. });
+        let confirm_conversation = matches!(
+            config.session_start,
+            SessionStart::New { .. } | SessionStart::Fork { .. }
+        );
         orch.capture_agy_usage_after_launch();
         let orch = orch.clone();
         let emitter = orch.services.emitter.clone();
@@ -341,9 +403,9 @@ pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<
     }
 }
 
-/// Check that the conversation `start` opens lives on this machine (`here`,
-/// its stable device id), claim this machine for a session that has none
-/// recorded, and answer the usage baseline a resume continues from.
+/// Check that the conversation `start` opens (whether resumed or forked) lives
+/// on this machine (`here`, its stable device id), and claim this machine for
+/// a session that has none recorded.
 ///
 /// A session with no recorded host is claimed rather than refused: before
 /// the host was recorded, agy ran only on the machine of the Cairn that owns
@@ -352,55 +414,34 @@ fn settle_residence(
     run_db: &Arc<crate::storage::LocalDb>,
     start: &SessionStart,
     here: &str,
-) -> Result<Option<AgyUsage>, String> {
+) -> Result<(), String> {
     let session = start.session_id().to_string();
-    let backend_id = match start {
-        SessionStart::Resume { backend_id, .. } => Some(backend_id.clone()),
-        _ => None,
-    };
+    let backend_id = start.replayed_backend_id().map(str::to_string);
     let db = run_db.clone();
     let residence = run_backend_db(AGY_BACKEND_NAME, async move {
         crate::sessions::queries::conversation_residence(&db, &session, backend_id.as_deref()).await
     })?;
-    let baseline = residence_baseline(&residence, start, here)?;
-    if residence.host_id.is_none() {
-        let db = run_db.clone();
-        let session = start.session_id().to_string();
-        let here = here.to_string();
-        run_backend_db(AGY_BACKEND_NAME, async move {
-            crate::sessions::queries::claim_host_if_unset(&db, &session, &here).await
-        })?;
-    }
-    Ok(baseline)
+    check_residence(&residence, here)?;
+    let db = run_db.clone();
+    let session = start.session_id().to_string();
+    let here = here.to_string();
+    run_backend_db(AGY_BACKEND_NAME, async move {
+        crate::sessions::queries::claim_host_if_unset(&db, &session, &here).await
+    })?;
+    Ok(())
 }
 
-/// What a recorded residence allows: a refusal when the conversation lives on
-/// another machine, otherwise the baseline a resume continues from. A new
-/// conversation counts from zero whatever was recorded, and a baseline that
-/// no longer parses is unknown, so the first resumed turn says so.
-fn residence_baseline(
+/// Refuse when a conversation's recorded residence belongs to another machine.
+fn check_residence(
     residence: &crate::sessions::queries::ConversationResidence,
-    start: &SessionStart,
     here: &str,
-) -> Result<Option<AgyUsage>, String> {
+) -> Result<(), String> {
     if let Some(host) = residence.host_id.as_deref().filter(|host| *host != here) {
         return Err(format!(
             "This Antigravity conversation lives in agy's state on another machine (device {host}), not this one (device {here}). Continue it from Cairn on that machine: a conversation never moves between machines."
         ));
     }
-    if !matches!(start, SessionStart::Resume { .. }) {
-        return Ok(None);
-    }
-    Ok(residence
-        .usage_baseline
-        .as_deref()
-        .and_then(|json| match serde_json::from_str(json) {
-            Ok(baseline) => Some(baseline),
-            Err(error) => {
-                log::warn!("agy: an unreadable usage baseline is treated as unknown: {error}");
-                None
-            }
-        }))
+    Ok(())
 }
 
 /// The homes a launch spans: agy's private one, and the runner's own `HOME`
@@ -465,6 +506,90 @@ impl std::ops::Deref for AgyReaderHost {
     }
 }
 
+fn hold_run_for_refusal(
+    orch: &Orchestrator,
+    run_db: &Arc<crate::storage::LocalDb>,
+    run_id: &str,
+    refusal: &ProviderRefusal,
+    evidence: &str,
+    tool_in_flight: bool,
+) -> Result<(), String> {
+    use crate::orchestrator::wakes::{
+        yield_and_arm_provider_limit_hold, ProviderLimitObservation,
+        RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
+        RESUME_GATE_UNDECLARED_RESET,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let hold = refusal_hold(refusal, now);
+    // A tool call with no answer could run twice on resume, whatever the
+    // refusal: only the operator decides.
+    let gate = if tool_in_flight {
+        Some(RESUME_GATE_TOOL_IN_FLIGHT)
+    } else {
+        match hold.gate {
+            Some(HoldGate::UndeclaredReset) => Some(RESUME_GATE_UNDECLARED_RESET),
+            Some(HoldGate::AuthenticationRequired) => Some(RESUME_GATE_AUTHENTICATION_REQUIRED),
+            None => None,
+        }
+    };
+    let db = run_db.clone();
+    let run = run_id.to_string();
+    let (job_id, turn_id) = run_backend_db(AGY_BACKEND_NAME, async move {
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT r.job_id, t.id FROM runs r JOIN turns t ON t.run_id = r.id
+                         WHERE r.id = ?1 ORDER BY t.sequence DESC LIMIT 1",
+                        (run.as_str(),),
+                    )
+                    .await?;
+                let row = rows
+                    .next()
+                    .await?
+                    .ok_or_else(|| DbError::internal("provider hold has no owning turn"))?;
+                Ok((row.text(0)?, row.text(1)?))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })?;
+    let observation = ProviderLimitObservation {
+        job_id: job_id.clone(),
+        run_id: run_id.to_string(),
+        turn_id: turn_id.clone(),
+        backend: AGY_BACKEND_KEY.to_string(),
+        account_id: None,
+        retry_not_before: hold.retry_not_before,
+        boundary_source: hold.boundary_source.to_string(),
+        observed_text: Some(evidence.to_string()),
+        resume_gate: gate,
+        boundary_account_id: None,
+        now,
+    };
+    // The hold is state, not history: the job's chat shows it while it is
+    // active (`job_provider_hold`), and nothing is written to the
+    // transcript that would outlive it. The turn's change is what tells
+    // that view to look again.
+    let db = run_db.clone();
+    let emitter = orch.services.emitter.clone();
+    run_backend_db(AGY_BACKEND_NAME, async move {
+        yield_and_arm_provider_limit_hold(&db, observation).await?;
+        let change = cairn_db::changes::turn_db_change_for_id(&db, &turn_id, "update").await;
+        let _ = emitter.emit("db-change", change);
+        Ok::<_, String>(())
+    })?;
+    let warmed = crate::orchestrator::lifecycle::warm_provider_held_run(orch, run_id);
+    if !warmed {
+        if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
+            log::error!("Failed to recompute held Antigravity job {job_id}: {error}");
+        }
+    }
+    // The process is retired (if one was registered): the held work resumes in a new one.
+    crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
+    Ok(())
+}
+
 impl AgyReaderHost {
     /// Whoever asked for this process's end (a stop, a park, a teardown, a
     /// handoff) settles the run; the reader only reports.
@@ -505,81 +630,24 @@ impl AgyReaderHost {
         evidence: &str,
         tool_in_flight: bool,
     ) -> Result<(), String> {
-        use crate::orchestrator::wakes::{
-            yield_and_arm_provider_limit_hold, ProviderLimitObservation,
-            RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_TOOL_IN_FLIGHT,
-            RESUME_GATE_UNDECLARED_RESET,
-        };
-        let now = chrono::Utc::now().timestamp();
-        let hold = refusal_hold(refusal, now);
-        // A tool call with no answer could run twice on resume, whatever the
-        // refusal: only the operator decides.
-        let gate = if tool_in_flight {
-            Some(RESUME_GATE_TOOL_IN_FLIGHT)
-        } else {
-            match hold.gate {
-                Some(HoldGate::UndeclaredReset) => Some(RESUME_GATE_UNDECLARED_RESET),
-                Some(HoldGate::AuthenticationRequired) => Some(RESUME_GATE_AUTHENTICATION_REQUIRED),
-                None => None,
-            }
-        };
-        let db = self.run_db.clone();
-        let run = self.run_id.clone();
-        let (job_id, turn_id) = run_backend_db(AGY_BACKEND_NAME, async move {
-            db.read(|conn| {
-                Box::pin(async move {
-                    let mut rows = conn
-                        .query(
-                            "SELECT r.job_id, t.id FROM runs r JOIN turns t ON t.run_id = r.id
-                             WHERE r.id = ?1 ORDER BY t.sequence DESC LIMIT 1",
-                            (run.as_str(),),
-                        )
-                        .await?;
-                    let row = rows
-                        .next()
-                        .await?
-                        .ok_or_else(|| DbError::internal("provider hold has no owning turn"))?;
-                    Ok((row.text(0)?, row.text(1)?))
-                })
-            })
-            .await
-            .map_err(|error| error.to_string())
-        })?;
-        let observation = ProviderLimitObservation {
-            job_id,
-            run_id: self.run_id.clone(),
-            turn_id: turn_id.clone(),
-            backend: AGY_BACKEND_KEY.to_string(),
-            account_id: None,
-            retry_not_before: hold.retry_not_before,
-            boundary_source: hold.boundary_source.to_string(),
-            observed_text: Some(evidence.to_string()),
-            resume_gate: gate,
-            boundary_account_id: None,
-            now,
-        };
-        // The hold is state, not history: the job's chat shows it while it is
-        // active (`job_provider_hold`), and nothing is written to the
-        // transcript that would outlive it. The turn's change is what tells
-        // that view to look again.
-        let db = self.run_db.clone();
-        let emitter = self.orch.services.emitter.clone();
-        run_backend_db(AGY_BACKEND_NAME, async move {
-            yield_and_arm_provider_limit_hold(&db, observation).await?;
-            let change = cairn_db::changes::turn_db_change_for_id(&db, &turn_id, "update").await;
-            let _ = emitter.emit("db-change", change);
-            Ok::<_, String>(())
-        })?;
-        crate::orchestrator::lifecycle::warm_provider_held_run(&self.orch, &self.run_id);
-        // The process is retired: the held work resumes in a new one.
-        crate::orchestrator::lifecycle::release_and_stop_process(&self.orch, &self.run_id);
-        Ok(())
+        hold_run_for_refusal(
+            &self.orch,
+            &self.run_db,
+            &self.run_id,
+            refusal,
+            evidence,
+            tool_in_flight,
+        )
     }
 }
 
 impl AgyHost for AgyReaderHost {
     fn transcripts(&self) -> &dyn cairn_session::transcripts::TranscriptHost {
         &self.transcripts
+    }
+
+    fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter> {
+        &self.transcripts.emitter
     }
 
     fn error(&self, message: &str) {
@@ -611,14 +679,78 @@ impl AgyHost for AgyReaderHost {
                     },
                 )
             }
-            // The work was handed off before the process was stopped.
+            // The work was handed off before the turn was cancelled; under ACP
+            // the process stays warm.
             AgyTurnEnd::Interrupted { .. } if terminal_tool_called => {
                 apply_claude_artifact_handoff(&self.orch, &self.emitter, &self.run_id);
-                crate::orchestrator::lifecycle::release_and_stop_process(&self.orch, &self.run_id);
             }
-            AgyTurnEnd::Interrupted { message } | AgyTurnEnd::Failed { message } => {
-                self.retire(&message)
+            // Host-requested cancel keeps the ACP process warm; an unexpected
+            // provider-initiated cancel retires it.
+            AgyTurnEnd::Interrupted {
+                message,
+                host_requested,
+            } => {
+                if host_requested {
+                    // stop_session_internal / park_owned_turn_launch_locked hold
+                    // job_launch_lock across send_interrupt and
+                    // transition_to_warm_if_owned. A 2 ms ACP session/cancel
+                    // response can arrive before transition_to_warm_if_owned
+                    // executes; synchronize on job_launch_lock so we never race
+                    // ahead of warming and falsely retire the warm process.
+                    let job_id = self
+                        .orch
+                        .process_state
+                        .processes
+                        .lock()
+                        .ok()
+                        .and_then(|procs| procs.get(&self.run_id).and_then(|p| p.job_id.clone()))
+                        .or_else(|| run_job_id(AGY_BACKEND_NAME, &self.run_db, &self.run_id));
+                    if let Some(job_id) = job_id {
+                        let lock = self.orch.job_launch_lock(&job_id);
+                        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    if was_host_interrupted(&self.orch, &self.run_id) {
+                        apply_claude_turn_completion(
+                            &self.orch,
+                            &self.emitter,
+                            &self.run_id,
+                            self.session_id.as_deref(),
+                            ClaudeTurnOutcome::Failed { message },
+                            ClaudeTurnContext {
+                                terminal_tool_completed: false,
+                                terminal_interrupt_ack_pending: false,
+                            },
+                        );
+                    } else if self.orch.process_state.has_process(&self.run_id) == Some(true) {
+                        // Host requested cancel and the process is still live:
+                        // keep it warm instead of crashing or retiring it.
+                        crate::orchestrator::lifecycle::transition_to_warm_state(
+                            &self.orch,
+                            &self.run_id,
+                            None,
+                        );
+                        let _ = self.emitter.emit(
+                            "run-turn-completed",
+                            serde_json::json!({"run_id": self.run_id, "is_warm": true}),
+                        );
+                    }
+                } else if was_host_interrupted(&self.orch, &self.run_id) {
+                    apply_claude_turn_completion(
+                        &self.orch,
+                        &self.emitter,
+                        &self.run_id,
+                        self.session_id.as_deref(),
+                        ClaudeTurnOutcome::Failed { message },
+                        ClaudeTurnContext {
+                            terminal_tool_completed: false,
+                            terminal_interrupt_ack_pending: false,
+                        },
+                    );
+                } else {
+                    self.retire(&message);
+                }
             }
+            AgyTurnEnd::Failed { message } => self.retire(&message),
             AgyTurnEnd::Refused {
                 refusal,
                 evidence,
@@ -645,44 +777,28 @@ impl AgyHost for AgyReaderHost {
             .map(|_| ())
     }
 
-    fn context_estimate(&self, last_model_call_tokens: u64) {
+    fn context_usage(&self, used_tokens: u64, context_window: Option<u64>) {
         let model = self.orch.process_state.effective_model(&self.run_id);
-        let context_window = self
-            .orch
-            .context_window_for_context_tokens(AGY_BACKEND_KEY, model.as_deref());
+        let context_window = context_window
+            .and_then(|size| i64::try_from(size).ok())
+            .or_else(|| {
+                self.orch
+                    .context_window_for_context_tokens(AGY_BACKEND_KEY, model.as_deref())
+            });
         self.orch
             .store_context_token_snapshot(crate::models::ContextTokenState {
                 run_id: self.run_id.clone(),
                 session_id: self.session_id.clone(),
                 backend: AGY_BACKEND_KEY.to_string(),
                 model,
-                used_tokens: i64::try_from(last_model_call_tokens).unwrap_or(i64::MAX),
+                used_tokens: i64::try_from(used_tokens).unwrap_or(i64::MAX),
                 context_window,
                 auto_compact_limit: None,
                 reasoning_tokens: None,
                 last_output_tokens: None,
                 captured_at: chrono::Utc::now().timestamp(),
-                estimate: true,
+                estimate: false,
             });
-    }
-
-    fn record_usage_baseline(&self, cumulative: Option<AgyUsage>) {
-        let Some(session) = self.session_id.clone() else {
-            return;
-        };
-        let json = cumulative.and_then(|usage| serde_json::to_string(&usage).ok());
-        let db = self.run_db.clone();
-        let recorded = run_backend_db(AGY_BACKEND_NAME, async move {
-            crate::sessions::queries::set_usage_baseline(&db, &session, json.as_deref()).await
-        });
-        if let Err(error) = recorded {
-            // The next resumed turn then reports its usage as unknown rather
-            // than charging this one again.
-            log::warn!(
-                "Could not record Antigravity's usage baseline for run {}: {error}",
-                self.run_id
-            );
-        }
     }
 
     /// Every turn the stream owed was reported before this. A process that a
@@ -1019,39 +1135,83 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_resumes_only_on_its_machine_with_its_baseline() {
+    fn a_conversation_resumes_and_forks_only_on_its_machine() {
         use crate::sessions::queries::ConversationResidence;
-        let resume = SessionStart::Resume {
-            session_id: "s".to_string(),
-            backend_id: "conv".to_string(),
-        };
         let recorded = ConversationResidence {
             host_id: Some("mac".to_string()),
-            usage_baseline: Some(r#"{"input_tokens":5410,"output_tokens":336}"#.to_string()),
+            usage_baseline: None,
         };
-        let refused = residence_baseline(&recorded, &resume, "linux").unwrap_err();
+        let refused = check_residence(&recorded, "linux").unwrap_err();
         assert!(refused.contains("another machine"), "{refused}");
-        let baseline = residence_baseline(&recorded, &resume, "mac")
-            .unwrap()
-            .expect("the recorded baseline");
-        assert_eq!(baseline.input_tokens, Some(5410));
-        assert_eq!(baseline.output_tokens, Some(336));
-        assert_eq!(baseline.cache_read_tokens, None);
+        assert!(check_residence(&recorded, "mac").is_ok());
 
-        // A new conversation counts from zero; nothing recorded, or nothing
-        // readable, is unknown; an unclaimed conversation is not refused.
-        let new = SessionStart::New {
-            session_id: "s".to_string(),
-        };
-        assert_eq!(residence_baseline(&recorded, &new, "mac").unwrap(), None);
-        let garbled = ConversationResidence {
+        let unclaimed = ConversationResidence {
             host_id: None,
-            usage_baseline: Some("not json".to_string()),
+            usage_baseline: None,
         };
-        assert_eq!(
-            residence_baseline(&garbled, &resume, "linux").unwrap(),
-            None
-        );
+        assert!(check_residence(&unclaimed, "linux").is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settle_residence_refuses_cross_machine_resume_and_fork() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-residence-fork.db").await);
+        db.execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w1', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'w1', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-1', 'p1', 'running', 1, 1);",
+        )
+        .await
+        .unwrap();
+        crate::sessions::queries::create_with_id(&db, "src-sess", Some("job-1"), None, "agy")
+            .await
+            .unwrap();
+        crate::sessions::queries::create_with_id(&db, "fork-sess", Some("job-1"), None, "agy")
+            .await
+            .unwrap();
+        db.execute_batch(
+            "UPDATE sessions SET backend_id = 'conv-1', host_id = 'mac-a' WHERE id = 'src-sess'",
+        )
+        .await
+        .unwrap();
+
+        let resume = SessionStart::Resume {
+            session_id: "src-sess".to_string(),
+            backend_id: "conv-1".to_string(),
+        };
+        let fork = SessionStart::Fork {
+            session_id: "fork-sess".to_string(),
+            source_backend_id: "conv-1".to_string(),
+        };
+
+        let db_r = db.clone();
+        let err = tokio::task::spawn_blocking(move || settle_residence(&db_r, &resume, "mac-b"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("another machine"), "{err}");
+
+        let db_f = db.clone();
+        let fork_clone = fork.clone();
+        let err =
+            tokio::task::spawn_blocking(move || settle_residence(&db_f, &fork_clone, "mac-b"))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert!(err.contains("another machine"), "{err}");
+
+        // Same machine succeeds and claims host_id on the forked session.
+        let db_ok = db.clone();
+        tokio::task::spawn_blocking(move || settle_residence(&db_ok, &fork, "mac-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        let forked_host = db
+            .query_opt_text("SELECT host_id FROM sessions WHERE id = 'fork-sess'", ())
+            .await
+            .unwrap();
+        assert_eq!(forked_host.as_deref(), Some("mac-a"));
     }
 
     /// The hold table checks its `boundary_source`; a value outside that
@@ -1109,7 +1269,7 @@ mod tests {
             backend.serves(&orch, None),
             vec![ServedVerb {
                 verb: Verb::Session,
-                wire: Wire::AgyStreamJson,
+                wire: Wire::AgyAcp,
             }]
         );
         assert!(backend
@@ -1130,7 +1290,7 @@ mod tests {
             && model.serves
                 == Some(vec![ServedVerb {
                     verb: Verb::Session,
-                    wire: Wire::AgyStreamJson,
+                    wire: Wire::AgyAcp,
                 }])));
     }
 
@@ -1208,5 +1368,320 @@ mod tests {
             assert!(refused.contains("only on Antigravity"), "{refused}");
         }
         assert!(refuse_off_provider("claude", Some("sonnet")).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_reader_host_keeps_process_warm_when_host_cancel_beats_transition_to_warm() {
+        let orch = crate::orchestrator::models::tests::bare_orchestrator().await;
+        let run_id = "run-agy-warm-cancel".to_string();
+        let job_id = "job-agy-warm-cancel".to_string();
+        let control: Arc<Mutex<Option<Box<dyn cairn_models::interface::session::SessionControl>>>> =
+            Arc::new(Mutex::new(None));
+        let process = crate::agent_process::process::ActiveProcess::new(
+            Arc::new(Mutex::new(None)),
+            control,
+            Some("sess-agy".to_string()),
+            Some(job_id.clone()),
+        );
+        orch.process_state
+            .register_process(run_id.clone(), process)
+            .unwrap();
+
+        let host = Arc::new(AgyReaderHost {
+            transcripts: super::super::transcript_host::SessionTranscriptHost {
+                orch: orch.clone(),
+                emitter: orch.services.emitter.clone(),
+                run_id: run_id.clone(),
+                session_id: Some("sess-agy".to_string()),
+                run_db: orch.db.local.clone(),
+            },
+        });
+
+        // 1. Reproduce the 2 ms ACP cancel race: stop.rs holds job_launch_lock
+        //    and has NOT yet called transition_to_warm when reader_thread calls
+        //    host.complete(..., host_requested: true).
+        let lock = orch.job_launch_lock(&job_id);
+        let guard = lock.lock().unwrap();
+        assert!(!orch.process_state.is_warm(&run_id));
+        let host_bg = Arc::clone(&host);
+        let handle = thread::spawn(move || {
+            host_bg.complete(
+                AgyTurnEnd::Interrupted {
+                    message: "Antigravity turn interrupted by operator".to_string(),
+                    host_requested: true,
+                },
+                false,
+            );
+        });
+        thread::sleep(std::time::Duration::from_millis(30));
+        orch.process_state.transition_to_warm(&run_id);
+        drop(guard);
+        handle.join().unwrap();
+
+        assert_eq!(
+            orch.process_state.has_process(&run_id),
+            Some(true),
+            "host-requested ACP cancel arriving before transition_to_warm must keep the process warm"
+        );
+        assert!(orch.process_state.is_warm(&run_id));
+
+        // 2. Artifact handoff Interrupted keeps the process registered and warm.
+        host.complete(
+            AgyTurnEnd::Interrupted {
+                message: "Antigravity turn stopped after artifact handoff".to_string(),
+                host_requested: true,
+            },
+            true,
+        );
+        assert_eq!(
+            orch.process_state.has_process(&run_id),
+            Some(true),
+            "artifact handoff ACP cancel must keep the process warm"
+        );
+        assert!(orch.process_state.is_warm(&run_id));
+
+        // 3. Unsolicited provider cancel when NOT host-warmed retires the process.
+        let unsolicited_run = "run-agy-unsolicited-cancel".to_string();
+        let proc2 = crate::agent_process::process::ActiveProcess::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Some("sess-agy-2".to_string()),
+            None,
+        );
+        orch.process_state
+            .register_process(unsolicited_run.clone(), proc2)
+            .unwrap();
+        let host2 = AgyReaderHost {
+            transcripts: super::super::transcript_host::SessionTranscriptHost {
+                orch: orch.clone(),
+                emitter: orch.services.emitter.clone(),
+                run_id: unsolicited_run.clone(),
+                session_id: Some("sess-agy-2".to_string()),
+                run_db: orch.db.local.clone(),
+            },
+        };
+        host2.complete(
+            AgyTurnEnd::Interrupted {
+                message: "Antigravity cancelled the turn".to_string(),
+                host_requested: false,
+            },
+            false,
+        );
+        assert_eq!(
+            orch.process_state.has_process(&unsolicited_run),
+            Some(false),
+            "unsolicited provider cancel must retire the process"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_time_provider_refused_arms_hold_after_prepared_turn_attachment() {
+        use cairn_models::interface::session::{
+            LaunchedSession, SessionHost, SessionProvider, SessionSpec,
+        };
+
+        struct SignedOutAgy;
+        impl SessionProvider for SignedOutAgy {
+            fn open(
+                &self,
+                _host: &dyn SessionHost,
+                _spec: SessionSpec,
+            ) -> Result<LaunchedSession, SessionError> {
+                Err(SessionError::ProviderRefused {
+                    refusal: ProviderRefusal::AuthenticationRequired,
+                    evidence: "Authentication required".to_string(),
+                })
+            }
+        }
+
+        cairn_common::scratch::testing::pin_private_root();
+        let root = tempfile::tempdir().unwrap().keep();
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let local_db = crate::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
+            .await
+            .unwrap();
+        let search =
+            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+        let db_state = Arc::new(crate::db::DbState::new(Arc::new(local_db), search));
+        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let base_runtime = crate::orchestrator::models::ModelRuntime::local(
+            services.process.clone(),
+            cairn_models::managed::ManagedTools::for_host(),
+        );
+        let runtime = crate::orchestrator::models::ModelRuntime {
+            agy: Arc::new(SignedOutAgy),
+            ..base_runtime
+        };
+        let orch = crate::orchestrator::OrchestratorBuilder::new(db_state, services, config_dir)
+            .models_runtime(runtime)
+            .build();
+
+        let db = orch.db.local.clone();
+        db.execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w-ref', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p-ref', 'w-ref', 'P', 'PREF', '/tmp/pref', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-ref', 'p-ref', 'running', 1, 1);",
+        )
+        .await
+        .unwrap();
+        crate::sessions::queries::create_with_id(&db, "sess-ref", Some("job-ref"), None, "agy")
+            .await
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO runs(id, project_id, job_id, session_id, status, start_mode, created_at, updated_at)
+             VALUES ('run-ref', 'p-ref', 'job-ref', 'sess-ref', 'starting', 'new', 1, 1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+             VALUES ('turn-ref', 'sess-ref', 'run-ref', 'job-ref', 1, 'pending', 'initial', 1, 1);
+             UPDATE jobs SET current_turn_id = 'turn-ref' WHERE id = 'job-ref';",
+        )
+        .await
+        .unwrap();
+
+        let home_uri = "cairn://p/PREF/1/1/builder".to_string();
+        let audience = crate::mcp::run_bearer::audience_for_host("127.0.0.1");
+        let mcp_bearer = orch
+            .run_bearers
+            .mint("run-ref", &home_uri, audience.clone())
+            .unwrap();
+        let bearer_token =
+            crate::mcp::run_bearer::service_credential(&mcp_bearer, &audience).unwrap();
+        assert!(orch.run_bearers.verify(&bearer_token, &audience).is_ok());
+        let cfg = SessionConfig {
+            run_id: "run-ref".to_string(),
+            working_dir: "/tmp".to_string(),
+            project_id: "p-ref".to_string(),
+            project_key: "PREF".to_string(),
+            prompt: "hi".to_string(),
+            goal_objective: None,
+            clear_native_goal: false,
+            message_content: crate::agent_process::stdin::MessageContent::text("hi"),
+            opening_author: cairn_models::interface::session::InputAuthor::Operator,
+            system_prompt_content: None,
+            system_prompt_dynamic_tail: None,
+            model: Some(crate::models::Model::new("gemini-4-neon")),
+            session_start: super::super::SessionStart::New {
+                session_id: "sess-ref".to_string(),
+            },
+            mcp: crate::config::mcp_setup::stdio_attachment(
+                "cairn-cmd",
+                3849,
+                None,
+                "dev",
+                None,
+                "standard",
+            ),
+            mcp_bearer: Some(mcp_bearer),
+            home_uri,
+            max_thinking_tokens: None,
+            reasoning_effort: None,
+            service_tier: None,
+            permissions: super::super::AgentPermissions::new(crate::models::Fence::Allow),
+            bidirectional: true,
+            identity: None,
+            account_id: None,
+            output_schema: None,
+            prompt_profile: crate::system_prompt::PromptProfile::Authoring,
+            is_ephemeral_call: false,
+        };
+
+        // Mirror ordinary_admission::start_leased_inner: hold job_launch_lock
+        // across start_session -> capture_process_identity -> pending->running
+        // turn attachment, then drop the lock.
+        let orch_clone = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock = orch_clone.job_launch_lock("job-ref");
+            let guard = lock.lock().unwrap();
+            let admitted = crate::backends::Admitted::for_test(None);
+            AgyBackend
+                .start_session(cfg, &orch_clone, admitted)
+                .expect("open-time ProviderRefused should return Ok for admission handoff");
+            let identity = orch_clone
+                .process_state
+                .capture_process_identity("run-ref")
+                .expect("placeholder process registered for admission handoff");
+            // Transition prepared turn pending -> running and publish on process.
+            let db_run = orch_clone.db.local.clone();
+            run_backend_db(AGY_BACKEND_NAME, async move {
+                db_run
+                    .execute(
+                        "UPDATE turns SET state = 'running', updated_at = 2 WHERE id = 'turn-ref' AND state = 'pending'",
+                        (),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            orch_clone
+                .process_state
+                .begin_turn_if_identity(&identity, "turn-ref")
+                .expect("placeholder process adopts prepared turn");
+            drop(guard);
+        })
+        .await
+        .unwrap();
+
+        // Wait for the spawned hold thread to yield the turn, arm the hold,
+        // remove the placeholder process, and finalize the run.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let hold_gate = db
+                .query_opt_text(
+                    "SELECT resume_gate FROM provider_limit_holds WHERE job_id = 'job-ref' AND state = 'active'",
+                    (),
+                )
+                .await
+                .unwrap();
+            let run_status = db
+                .query_opt_text("SELECT status FROM runs WHERE id = 'run-ref'", ())
+                .await
+                .unwrap();
+            if hold_gate.is_some()
+                && run_status.as_deref() == Some("exited")
+                && orch.process_state.has_process("run-ref") == Some(false)
+            {
+                assert_eq!(hold_gate.as_deref(), Some("authentication_required"));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for open-time provider hold (gate={hold_gate:?}, run_status={run_status:?}, has_process={:?})",
+                orch.process_state.has_process("run-ref")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let run_status = db
+            .query_opt_text("SELECT status FROM runs WHERE id = 'run-ref'", ())
+            .await
+            .unwrap();
+        assert_eq!(run_status.as_deref(), Some("exited"));
+        assert!(
+            orch.run_bearers.verify(&bearer_token, &audience).is_err(),
+            "open-time refusal finalization must revoke the run's MCP bearer"
+        );
+
+        let turn_state = db
+            .query_opt_text("SELECT state || ':' || COALESCE(yield_reason, '') FROM turns WHERE id = 'turn-ref'", ())
+            .await
+            .unwrap();
+        assert_eq!(turn_state.as_deref(), Some("yielded:provider_limit"));
+
+        let error_count = db
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE run_id = 'run-ref' AND event_type = 'error'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            error_count,
+            Some(0),
+            "open-time provider refusal must not write an error transcript row"
+        );
     }
 }

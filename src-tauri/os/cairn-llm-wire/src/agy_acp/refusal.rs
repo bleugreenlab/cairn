@@ -1,15 +1,20 @@
 //! What agy's own error text says about the operator's Google account: that
 //! it ran out of quota, or that agy is not signed in.
 //!
-//! One shape is measured: signed out, agy 1.5.21's `result` carries the error
-//! "authentication failed or timed out", while the "authentication required"
-//! advice goes only to stderr, which may still be unread when the result
-//! settles the turn. Exhausting the quota was deliberately not induced, so
-//! the quota phrases, and the remaining sign-in ones, are those Google's CLIs
-//! and APIs use, not phrases recorded from agy. A text this does not
-//! recognise is an ordinary failure, never a guess. The only inputs are agy's own words: a `result`'s
-//! `error`, or the stderr a process printed before exiting with no result;
-//! never a tool's output, which can quote anything.
+//! Measured shapes:
+//! - Under `agy acp`, signed out returns JSON-RPC error
+//!   `{ "code": -32000, "message": "Authentication required" }` on
+//!   `session/{new,load,resume,fork}`.
+//! - Under `agy usage --output-format stream-json`, signed out prints
+//!   `"authentication failed or timed out"` on the `result` and
+//!   `"Authentication required. Run \`agy\` to sign in."` on stderr.
+//!
+//! Exhausting the quota was deliberately not induced, so the quota phrases and
+//! the remaining sign-in phrases are those Google's CLIs and APIs use. A text
+//! this module does not recognise is an ordinary failure, never a guess. The
+//! only inputs are agy's own words (a JSON-RPC error, an unrecognized
+//! `stopReason`, a `usage` command error, or stderr when the process exits
+//! without a result); never a tool's output, which can quote anything.
 
 use serde::{Deserialize, Serialize};
 
@@ -114,8 +119,8 @@ mod tests {
     #[test]
     fn a_signed_out_cli_reads_as_authentication_required() {
         for text in [
-            // A signed-out result's whole error, as agy 1.5.21 printed it.
             "authentication failed or timed out",
+            "Authentication required",
             "Authentication required. Run `agy` to sign in.",
             "rpc error: code = Unauthenticated desc = request had invalid credentials",
             "You are not signed in",

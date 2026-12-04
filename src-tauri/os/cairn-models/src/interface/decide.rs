@@ -86,7 +86,7 @@ pub fn measured_by(wire: Wire) -> Option<MeasuredBy> {
         Wire::AnthropicMessages
         | Wire::OpenAiResponses
         | Wire::ClaudeStreamJson
-        | Wire::AgyStreamJson
+        | Wire::AgyAcp
         | Wire::CodexAppServer
         | Wire::OpenRouterImages
         | Wire::OpenAiImages

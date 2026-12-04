@@ -229,6 +229,65 @@ pub struct SessionSpec {
     pub provider: ProviderSpec,
 }
 
+/// One-shot readiness signal fired when Cairn's own `cairn-cmd mcp` finishes
+/// answering `tools/list` for a launched session.
+///
+/// Used by `agy acp`'s cold-start cancelled warm-up so `open_turn` can wait on
+/// `tools/list` completion alongside the warm-up `session/prompt` response and a
+/// hard ceiling without polling.
+#[derive(Debug, Default)]
+pub struct McpReadySignal {
+    state: std::sync::Mutex<McpReadyState>,
+}
+
+#[derive(Debug, Default)]
+struct McpReadyState {
+    ready: bool,
+    waiters: Vec<crossbeam_channel::Sender<()>>,
+}
+
+impl McpReadySignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark `tools/list` as answered and wake every subscribed waiter.
+    /// Idempotent.
+    pub fn signal(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.ready = true;
+        for tx in state.waiters.drain(..) {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ready
+    }
+
+    /// Subscribe to readiness. If [`Self::signal`] has already fired, the
+    /// returned receiver is immediately ready.
+    pub fn subscribe(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.ready {
+            let _ = tx.send(());
+        } else {
+            state.waiters.push(tx);
+        }
+        rx
+    }
+}
+
 /// What only one provider needs.
 #[derive(Debug)]
 pub enum ProviderSpec {
@@ -248,10 +307,9 @@ pub struct AgySpec {
     /// Where the process keeps its configuration and conversations, apart
     /// from the operator's own agy.
     pub home: AgyHome,
-    /// The conversation's cumulative usage counters when its last turn
-    /// settled, recorded by the caller. Read only on resume; `None` there
-    /// means no record, and the first resumed turn's usage is then unknown.
-    pub usage_baseline: Option<crate::wire::agy_stream::AgyUsage>,
+    /// Signalled when Cairn's `cairn-cmd mcp` finishes answering `tools/list`
+    /// for this launch, waking the cold-start cancelled warm-up.
+    pub mcp_ready: Arc<McpReadySignal>,
 }
 
 /// The homes an Antigravity launch spans. agy runs with `HOME` set to
@@ -427,6 +485,12 @@ pub enum SessionError {
     /// The conversation opened, but the session's `cairn` MCP server did not
     /// attach to it.
     McpUnavailable(String),
+    /// The provider refused to open the session due to an account condition
+    /// (signed out or quota exhausted) that Cairn holds rather than retrying.
+    ProviderRefused {
+        refusal: crate::wire::agy_acp::ProviderRefusal,
+        evidence: String,
+    },
 }
 
 impl fmt::Display for SessionError {
@@ -438,6 +502,7 @@ impl fmt::Display for SessionError {
             | Self::Spawn(text)
             | Self::Protocol(text)
             | Self::McpUnavailable(text) => f.write_str(text),
+            Self::ProviderRefused { evidence, .. } => f.write_str(evidence),
         }
     }
 }
@@ -540,13 +605,11 @@ pub enum SessionEvents {
         /// The provider turn in flight, shared with the thread's control.
         current_turn: Arc<Mutex<Option<String>>>,
     },
-    /// Antigravity's headless stream-json on stdout, its stderr, and the
-    /// mapper that reads it, which shares the session's turn ledger with its
-    /// control.
-    AgyStream {
-        stdout: Box<dyn BufRead + Send>,
-        stderr: Option<Box<dyn BufRead + Send>>,
-        mapper: Box<crate::session::agy::AgyEventMapper>,
+    /// Antigravity's ACP event stream produced by the session's JSON-RPC
+    /// reader thread, plus its rolling stderr tail for diagnostics.
+    AgyAcp {
+        events: crossbeam_channel::Receiver<crate::session::events::SessionEvent>,
+        stderr_tail: Arc<Mutex<Vec<String>>>,
     },
 }
 
@@ -555,7 +618,7 @@ impl fmt::Debug for SessionEvents {
         match self {
             Self::ClaudeStream { .. } => f.write_str("ClaudeStream"),
             Self::CodexAppServer { .. } => f.write_str("CodexAppServer"),
-            Self::AgyStream { .. } => f.write_str("AgyStream"),
+            Self::AgyAcp { .. } => f.write_str("AgyAcp"),
         }
     }
 }

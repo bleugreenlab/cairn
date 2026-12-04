@@ -208,9 +208,8 @@ impl TranscriptBuilder {
             | SessionEvent::RateLimit { .. }
             | SessionEvent::CredentialRejected
             | SessionEvent::CredentialAcknowledged { .. }
-            | SessionEvent::ContextEstimate { .. }
+            | SessionEvent::ContextUsage { .. }
             | SessionEvent::ProviderRefused { .. }
-            | SessionEvent::UsageBaseline { .. }
             | SessionEvent::ThinkingDelta { .. } => {}
         }
     }
@@ -305,6 +304,7 @@ mod tests {
             usage: None,
             cost_usd: None,
             error: error.map(str::to_string),
+            host_interrupted: false,
         }
     }
 

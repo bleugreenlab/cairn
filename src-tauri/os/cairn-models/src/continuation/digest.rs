@@ -1214,6 +1214,7 @@ mod tests {
                 usage: None,
                 cost_usd: Some(0.12),
                 error: None,
+                host_interrupted: false,
             },
         ];
         let second = vec![

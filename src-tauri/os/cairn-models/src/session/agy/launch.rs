@@ -1,63 +1,34 @@
-//! What one `agy` process is started with, and the files it reads.
+//! What one `agy acp` process is started with, and the files it reads.
 //!
 //! ```text
-//! HOME=<private agy home> agy --input-format stream-json --output-format stream-json \
-//!     --agent cairn-session --model <selected slug> --settings <permissions> \
-//!     [--conversation <id>]
+//! HOME=<private agy home> agy acp --agent cairn-session --include-default-customizations=false
 //! ```
 //!
 //! agy still runs its own agent loop: it plans, calls the model, executes
 //! tools and iterates (tenet 1472). Cairn chooses which agent definition that
-//! loop runs and what is in it.
+//! loop runs and what is in it. Session lifecycle (`session/new`,
+//! `session/resume`, `session/fork`), model and `thought_level` selection
+//! (`session/set_config_option`), and turns (`session/prompt`,
+//! `session/cancel`) all travel over ACP JSON-RPC 2.0 on stdio.
 //!
-//! What a launch never carries, each for a measured reason:
+//! # Single-layer containment under ACP
 //!
-//! - `--print-timeout`: when it fires the CLI reports `SUCCESS` with a
-//!   partial response while a tool still runs. Cairn's own watchdog bounds a
-//!   turn instead.
-//! - `--dangerously-skip-permissions`: it switches the process to
-//!   `always-proceed`, approving every native tool. Permission is the deny
-//!   and allow rules below, under the default `request-review` mode, which
-//!   `init` reports and the session checks.
-//! - `--continue` or a most-recent resume: a conversation resumes only by the
-//!   exact id Cairn recorded.
-//! - A default model: the selected slug passes through unchanged, and no
-//!   selection is an error rather than a quiet choice.
+//! Measured on agy 1.5.23, `agy acp` has no `--settings` flag and ignores
+//! `permissions.deny` from settings files. Isolation therefore rests on:
 //!
-//! # The custom agent
-//!
-//! Every launch runs [`AGENT_NAME`], an agent definition Cairn writes into the
-//! residence ([`agent_definition`]): `tools: []` and Cairn's whole assembled
-//! instructions as its Markdown body. Measured on agy 1.5.21, that body
-//! replaces agy's own identity and instruction prompt, arrives untruncated
-//! (55,837 bytes checked, with no ceiling found), survives a cross-process
-//! resume, and removes every native tool declaration. agy still injects four
-//! helpers of its own beside the eager MCP tools (`call_mcp_tool`,
-//! `list_resources`, `read_resource`, `manage_task`); whether they can be
-//! removed is unknown. `tools` takes only native registry names, so it stays
-//! empty rather than naming a guess (`call_mcp_tool` there fails to start).
-//! The always-on rules file (`AGENTS.md`) is not used: agy cuts each rules
-//! file at 24,000 bytes, which Cairn's instructions exceed. `init.tools`
-//! keeps listing the default inventory under a custom agent and is no
-//! evidence of what the model is shown.
-//!
-//! Billing for a custom-agent launch is unmeasured; the operator accepted
-//! that in adopting this route.
-//!
-//! # Permissions
-//!
-//! Every launch, new or resumed, carries the same per-invocation settings:
-//! seven deny rules covering native shell, file, and URL access, and one
-//! allow rule per attached MCP server (Cairn attaches only `cairn`, so
-//! `mcp(cairn/*)`). With `tools: []` the native tools they cover are not
-//! declared at all; the denies stay as defence in depth. Deny beats allow,
-//! however specific the allow (measured), so no narrow native read is
-//! carved out for agy's own spill files.
+//! 1. The custom agent [`AGENT_NAME`] written into the residence
+//!    ([`agent_definition`]) with `tools: []` and Cairn's whole assembled
+//!    instructions as its Markdown body, removing native file/shell/URL tools
+//!    at the declaration layer.
+//! 2. `mode: default` with Cairn's ACP permission handler approving only
+//!    `mcp_cairn_*` (or attached servers in tests) and denying everything else.
+//! 3. The ACP isolation check in `bun run agy:contract`, run before every pin
+//!    bump.
 //!
 //! # Files and directories
 //!
-//! [`residence_files`] are written whole on every launch, new or resumed, so
-//! nothing is ever appended twice: the agent definition under
+//! [`residence_files`] are written whole on every launch, new, resumed, or
+//! forked, so nothing is ever appended twice: the agent definition under
 //! `.agents/agents/`, and the MCP config `.agents/mcp_config.json`. They
 //! belong in the session's own residence directory, never in a checkout.
 //! [`prepare_dirs`] runs first on the host: it secures the private agy home,
@@ -70,17 +41,6 @@ use std::path::Path;
 
 use crate::interface::session::{AgyHome, PlacedFile, SessionError, SessionStart};
 use crate::session::mcp::McpServers;
-
-/// Native actions every launch denies.
-pub const DENY_RULES: [&str; 7] = [
-    "command(*)",
-    "unsandboxed(*)",
-    "write_file(*)",
-    "read_file(*)",
-    "read_url(*)",
-    "execute_url(*)",
-    "download_url(*)",
-];
 
 /// The custom agent every launch runs (`--agent`).
 pub const AGENT_NAME: &str = "cairn-session";
@@ -95,19 +55,21 @@ pub const AGENTS_DIR: &str = "agents";
 /// left in place, it would hand the model a truncated second copy.
 pub const RETIRED_RULES_FILE: &str = "AGENTS.md";
 
-/// How the process opens its conversation.
+/// How the ACP session opens its conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStart {
-    /// A new conversation. agy mints its id and reports it in `init`; there
-    /// is no flag to choose it.
+    /// `session/new`: agy mints a new session id.
     New,
-    /// The conversation with exactly this id.
+    /// `session/resume`: reconnect to an existing conversation id (including
+    /// conversations created under legacy headless stream-json) without
+    /// replaying history.
     Resume { conversation_id: String },
+    /// `session/fork`: cold-fork a new conversation from an existing source id.
+    Fork { source_conversation_id: String },
 }
 
 impl AgyStart {
-    /// The start a [`SessionStart`] asks for. agy cannot fork a conversation,
-    /// so a fork is refused rather than run as something else.
+    /// Map a [`SessionStart`] to its ACP start mode, refusing blank ids.
     pub fn from_session(start: &SessionStart) -> Result<Self, SessionError> {
         match start {
             SessionStart::New { .. } => Ok(Self::New),
@@ -120,24 +82,29 @@ impl AgyStart {
                 "An Antigravity session can resume only by its recorded conversation id, and none was recorded"
                     .to_string(),
             )),
+            SessionStart::Fork {
+                source_backend_id, ..
+            } if !source_backend_id.trim().is_empty() => Ok(Self::Fork {
+                source_conversation_id: source_backend_id.clone(),
+            }),
             SessionStart::Fork { .. } => Err(SessionError::Setup(
-                "Antigravity cannot fork a conversation".to_string(),
+                "An Antigravity session can fork only from a recorded conversation id, and none was recorded"
+                    .to_string(),
             )),
         }
     }
 }
 
-/// Resolve a session's `(model, effort)` into the exact `--model` slug (and
-/// optional `--effort` flag for non-family custom slugs) that headless `agy`
-/// accepts.
+/// Resolve a session's `(model, effort)` into ACP's separate `(base_model,
+/// thought_level)` config values for `session/set_config_option`.
 ///
 /// For declared Gemini 4 families (`gemini-4-neon`, `gemini-4-carbon`,
-/// `gemini-4-hydrogen`), effort is validated against that family's scale and
-/// composed into `<family>-<effort>` (defaulting to the family's default effort
-/// when omitted). Legacy suffixed slugs such as `gemini-4-neon-high` continue
-/// to work: an explicit `effort` overrides the suffix, and `None` keeps it.
-/// A missing or malformed selection is an error, never a reason to pick one.
-pub fn resolve_launch_model(
+/// `gemini-4-hydrogen`), `effort` is validated against that family's scale and
+/// defaults to `spec.default_effort` when omitted. Legacy suffixed slugs such
+/// as `gemini-4-neon-high` are split via `split_agy_slug`: an explicit `effort`
+/// overrides the embedded suffix, and `None` keeps it. Non-catalog custom model
+/// slugs pass through after whitespace and leading-dash validation.
+pub fn resolve_acp_model(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(String, Option<String>), SessionError> {
@@ -169,7 +136,7 @@ pub fn resolve_launch_model(
             }
             None => embedded.unwrap_or(spec.default_effort),
         };
-        return Ok((format!("{}-{level}", spec.id), None));
+        return Ok((spec.id.to_string(), Some(level.to_string())));
     }
     if let Some(requested) = effort {
         let normalized = requested.to_ascii_lowercase();
@@ -183,56 +150,14 @@ pub fn resolve_launch_model(
     Ok((model.to_string(), None))
 }
 
-/// The model a launch runs when no separate effort is given. A missing or
-/// malformed selection is an error, never a reason to pick one.
-pub fn selected_model(model: Option<&str>) -> Result<String, SessionError> {
-    resolve_launch_model(model, None).map(|(slug, _)| slug)
-}
-
-/// The `--settings` value: the deny rules and an allow rule for each attached
-/// server.
-pub fn permission_settings(servers: &McpServers) -> String {
-    let allow: Vec<String> = servers
-        .iter()
-        .map(|server| format!("mcp({}/*)", server.name))
-        .collect();
-    serde_json::json!({"permissions": {"deny": DENY_RULES, "allow": allow}}).to_string()
-}
-
-/// The arguments for one process.
-pub fn build_agy_args(model: &str, start: &AgyStart, settings: &str) -> Vec<String> {
-    build_agy_args_with_effort(model, None, start, settings)
-}
-
-/// The arguments for one process, including `--effort` when the effort was not
-/// already encoded into `model`.
-pub fn build_agy_args_with_effort(
-    model: &str,
-    effort: Option<&str>,
-    start: &AgyStart,
-    settings: &str,
-) -> Vec<String> {
-    let mut args = vec![
-        "--input-format".to_string(),
-        "stream-json".to_string(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
+/// The CLI arguments for one `agy acp` process.
+pub fn build_acp_args() -> Vec<String> {
+    vec![
+        "acp".to_string(),
         "--agent".to_string(),
         AGENT_NAME.to_string(),
-        "--model".to_string(),
-        model.to_string(),
-        "--settings".to_string(),
-        settings.to_string(),
-    ];
-    if let Some(level) = effort {
-        args.push("--effort".to_string());
-        args.push(level.to_string());
-    }
-    if let AgyStart::Resume { conversation_id } = start {
-        args.push("--conversation".to_string());
-        args.push(conversation_id.clone());
-    }
-    args
+        "--include-default-customizations=false".to_string(),
+    ]
 }
 
 /// The agent definition file [`AGENT_NAME`] is read from.
@@ -407,122 +332,94 @@ mod tests {
         }
     }
 
-    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-        let index = args.iter().position(|arg| arg == flag)?;
-        args.get(index + 1).map(String::as_str)
+    #[test]
+    fn acp_args_launch_cairns_agent_without_default_customizations() {
+        let args = build_acp_args();
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "--agent",
+                AGENT_NAME,
+                "--include-default-customizations=false",
+            ]
+        );
     }
 
-    const NEON: [&str; 4] = [
-        "gemini-4-neon-low",
-        "gemini-4-neon-medium",
-        "gemini-4-neon-high",
-        "gemini-4-neon-xhigh",
-    ];
-
     #[test]
-    fn every_neon_level_reaches_agy_unchanged_on_new_and_resume() {
-        let settings = permission_settings(&cairn());
-        let starts = [
-            AgyStart::New,
+    fn session_starts_map_new_resume_and_fork_and_refuse_blank_ids() {
+        assert_eq!(
+            AgyStart::from_session(&SessionStart::New {
+                session_id: "s".to_string(),
+            })
+            .unwrap(),
+            AgyStart::New
+        );
+        assert_eq!(
+            AgyStart::from_session(&SessionStart::Resume {
+                session_id: "s".to_string(),
+                backend_id: "43b217be-91bb-4a48-93f0-2f0ba1ae04f5".to_string(),
+            })
+            .unwrap(),
             AgyStart::Resume {
                 conversation_id: "43b217be-91bb-4a48-93f0-2f0ba1ae04f5".to_string(),
-            },
-        ];
-        for slug in NEON {
-            for start in &starts {
-                let model = selected_model(Some(slug)).unwrap();
-                let args = build_agy_args(&model, start, &settings);
-                assert_eq!(flag_value(&args, "--model"), Some(slug));
-                assert_eq!(args.iter().filter(|arg| *arg == "--model").count(), 1);
             }
-        }
-    }
-
-    #[test]
-    fn every_launch_runs_cairns_agent_and_no_timeout_blanket_approval_or_recency_resume() {
-        let settings = permission_settings(&cairn());
-        for start in [
-            AgyStart::New,
-            AgyStart::Resume {
-                conversation_id: "c".to_string(),
-            },
-        ] {
-            let args = build_agy_args("gemini-4-neon-high", &start, &settings);
-            for forbidden in [
-                "--print-timeout",
-                "--dangerously-skip-permissions",
-                "--continue",
-                "-p",
-                "--print",
-            ] {
-                assert!(
-                    !args.iter().any(|arg| arg == forbidden),
-                    "{forbidden} in {args:?}"
-                );
-            }
-            assert_eq!(flag_value(&args, "--input-format"), Some("stream-json"));
-            assert_eq!(flag_value(&args, "--output-format"), Some("stream-json"));
-            assert_eq!(flag_value(&args, "--agent"), Some(AGENT_NAME));
-            assert_eq!(args.iter().filter(|arg| *arg == "--agent").count(), 1);
-        }
-    }
-
-    #[test]
-    fn resume_names_exactly_the_recorded_conversation() {
-        let start = AgyStart::from_session(&SessionStart::Resume {
-            session_id: "cairn-session".to_string(),
-            backend_id: "43b217be-91bb-4a48-93f0-2f0ba1ae04f5".to_string(),
-        })
-        .unwrap();
-        let args = build_agy_args("gemini-4-neon-low", &start, "{}");
-        assert_eq!(
-            flag_value(&args, "--conversation"),
-            Some("43b217be-91bb-4a48-93f0-2f0ba1ae04f5")
         );
-        let new = AgyStart::from_session(&SessionStart::New {
-            session_id: "cairn-session".to_string(),
-        })
-        .unwrap();
-        assert!(!build_agy_args("m", &new, "{}").contains(&"--conversation".to_string()));
-    }
-
-    #[test]
-    fn fork_and_an_unrecorded_resume_are_refused() {
-        assert!(AgyStart::from_session(&SessionStart::Fork {
-            session_id: "s".to_string(),
-            source_backend_id: "c".to_string(),
-        })
-        .is_err());
+        assert_eq!(
+            AgyStart::from_session(&SessionStart::Fork {
+                session_id: "s".to_string(),
+                source_backend_id: "src-conv".to_string(),
+            })
+            .unwrap(),
+            AgyStart::Fork {
+                source_conversation_id: "src-conv".to_string(),
+            }
+        );
         assert!(AgyStart::from_session(&SessionStart::Resume {
             session_id: "s".to_string(),
             backend_id: " ".to_string(),
         })
         .is_err());
+        assert!(AgyStart::from_session(&SessionStart::Fork {
+            session_id: "s".to_string(),
+            source_backend_id: "".to_string(),
+        })
+        .is_err());
     }
 
     #[test]
-    fn no_selection_is_an_error_not_a_default() {
-        assert!(selected_model(None).is_err());
-        assert!(selected_model(Some("  ")).is_err());
-        assert!(selected_model(Some("--agent")).is_err());
-        assert!(selected_model(Some("gemini 4")).is_err());
+    fn resolve_acp_model_splits_families_and_legacy_slugs() {
+        assert!(resolve_acp_model(None, None).is_err());
+        assert!(resolve_acp_model(Some("  "), None).is_err());
+        assert!(resolve_acp_model(Some("--agent"), None).is_err());
+        assert!(resolve_acp_model(Some("gemini 4"), None).is_err());
+
+        // Base family with explicit effort.
         assert_eq!(
-            selected_model(Some(" gemini-4-neon-xhigh ")).unwrap(),
-            "gemini-4-neon-xhigh"
+            resolve_acp_model(Some("gemini-4-neon"), Some("high")).unwrap(),
+            ("gemini-4-neon".to_string(), Some("high".to_string()))
         );
-    }
-
-    #[test]
-    fn settings_deny_the_seven_native_actions_and_allow_only_cairn() {
-        let settings: serde_json::Value =
-            serde_json::from_str(&permission_settings(&cairn())).unwrap();
+        // Base family with omitted effort defaults to spec.default_effort.
         assert_eq!(
-            settings,
-            serde_json::json!({"permissions": {
-                "deny": ["command(*)", "unsandboxed(*)", "write_file(*)", "read_file(*)",
-                         "read_url(*)", "execute_url(*)", "download_url(*)"],
-                "allow": ["mcp(cairn/*)"],
-            }})
+            resolve_acp_model(Some("gemini-4-neon"), None).unwrap(),
+            ("gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+        // Legacy suffixed slug keeps embedded effort when explicit effort is None.
+        assert_eq!(
+            resolve_acp_model(Some(" gemini-4-neon-xhigh "), None).unwrap(),
+            ("gemini-4-neon".to_string(), Some("xhigh".to_string()))
+        );
+        // Explicit effort overrides legacy suffix.
+        assert_eq!(
+            resolve_acp_model(Some("gemini-4-neon-xhigh"), Some("low")).unwrap(),
+            ("gemini-4-neon".to_string(), Some("low".to_string()))
+        );
+        // Invalid effort for carbon is refused.
+        assert!(resolve_acp_model(Some("gemini-4-carbon"), Some("xhigh")).is_err());
+        // Non-catalog custom model passes through.
+        assert_eq!(
+            resolve_acp_model(Some("custom-gemini"), Some("high")).unwrap(),
+            ("custom-gemini".to_string(), Some("high".to_string()))
         );
     }
 

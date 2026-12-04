@@ -864,11 +864,11 @@ pub enum Wire {
     /// The Codex CLI's app-server protocol.
     #[serde(rename = "codex-app-server")]
     CodexAppServer,
-    /// Antigravity's (`agy`) headless stream-json. It carries only an agent
-    /// session with Cairn's tools attached: agy refuses a tool-free launch, so
-    /// no one-shot verb is ever served over it.
-    #[serde(rename = "agy-stream-json")]
-    AgyStreamJson,
+    /// Antigravity's (`agy`) ACP JSON-RPC stdio protocol. It carries only an
+    /// agent session with Cairn's tools attached: agy refuses a tool-free
+    /// launch, so no one-shot verb is ever served over it.
+    #[serde(rename = "agy-acp")]
+    AgyAcp,
     /// OpenAI-compatible `embeddings`.
     #[serde(rename = "openai-embeddings")]
     OpenAiEmbeddings,
@@ -901,7 +901,7 @@ impl Wire {
             Self::SystemOne => "systemone",
             Self::ClaudeStreamJson => "claude-stream-json",
             Self::CodexAppServer => "codex-app-server",
-            Self::AgyStreamJson => "agy-stream-json",
+            Self::AgyAcp => "agy-acp",
             Self::OpenAiEmbeddings => "openai-embeddings",
             Self::CairnEmbed => "cairn-embed",
             Self::OpenRouterImages => "openrouter-images",

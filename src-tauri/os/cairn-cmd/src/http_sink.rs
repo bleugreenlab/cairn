@@ -60,6 +60,14 @@ pub(crate) fn fixed_server_on_socket(
 #[cfg(unix)]
 const SOCKET_CALLBACK_URL: &str = "http://localhost/api/mcp";
 
+/// The lineage-attested notification URL posted when `tools/list` finishes.
+#[cfg(unix)]
+const SOCKET_TOOLS_LISTED_URL: &str = "http://localhost/api/mcp/tools-listed";
+
+/// Short bound for the fire-and-forget `tools/list` readiness notice.
+#[cfg(unix)]
+const TOOLS_LISTED_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The lineage callback socket this process was named, if any. On Windows
 /// there is none.
 pub(crate) fn callback_socket() -> Option<std::path::PathBuf> {
@@ -180,6 +188,20 @@ fn send_failure(error: &reqwest::Error, elapsed: Duration) -> (CallbackFailureKi
 impl CallbackSink for HttpCallbackSink {
     fn describe(&self) -> &str {
         &self.label
+    }
+
+    async fn notify_tools_listed(&self) {
+        #[cfg(unix)]
+        if let Some(socket) = &self.socket {
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(TOOLS_LISTED_NOTIFY_TIMEOUT)
+                .unix_socket(socket.as_path())
+                .build()
+            else {
+                return;
+            };
+            let _ = client.post(SOCKET_TOOLS_LISTED_URL).send().await;
+        }
     }
 
     async fn call(&self, request: &CallbackRequest) -> CallbackOutcome {

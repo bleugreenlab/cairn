@@ -1,16 +1,19 @@
-//! Antigravity (`agy`) session driver: reads one agy process's events, writes
-//! its transcript, supervises its turns, and reports each turn's end to the
-//! host, which owns what the run and job become.
+//! Antigravity (`agy acp`) session driver: reads one agy process's events,
+//! streams live thinking and text deltas, writes its transcript, supervises
+//! its turns, and reports each turn's end to the host, which owns what the run
+//! and job become.
 //!
 //! The facet (`cairn_models::session::agy`) has already judged every turn:
-//! its [`SessionEvent::TurnComplete`] is the one end a written message gets,
-//! from a protocol `result` or, failing that, from the end of the stream,
-//! which is never success. This driver adds what a Cairn run needs on top:
+//! its [`SessionEvent::TurnComplete`] is the one end a prompt gets, from ACP's
+//! `session/prompt` response or, failing that, from the end of the stream.
+//! This driver adds what a Cairn run needs on top:
 //!
-//! - Transcript rows: each finished response step as an `assistant` row, each
-//!   tool call and result as its own row, and one `result:*` row per turn with
-//!   the turn's own token counts, plus the last model call's token estimate
-//!   (agy reports no context window, so there is no fraction to show).
+//! - Live streaming + finalized transcript rows: `ThinkingDelta` and
+//!   `TextDelta` stream through `StreamAccumulator` / `open_stream` /
+//!   `streaming-update` and finalize into an `assistant` transcript row before
+//!   any tool call or turn completion. Tool calls and results are persisted as
+//!   their own rows, and one `result:*` row per turn carries the turn's exact
+//!   per-turn token counts and context snapshot.
 //! - A no-progress watchdog on the durable `watchdog_ledger`, as Claude and
 //!   Codex have: a turn that streams nothing for
 //!   [`AGY_TURN_NO_PROGRESS_TIMEOUT`] while no tool is outstanding expires,
@@ -23,18 +26,21 @@
 use crate::agent_process::process::AgentProcessState;
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent, TranscriptJson};
 use crate::backends::claude::ClaudeTurnProgressWatchdog;
+use crate::backends::codex::events::emit_streaming_delta;
 use crate::backends::run_state::{run_backend_db, set_session_backend_id};
 use crate::runs::watchdog_ledger::{
     self, NewWatchdogLease, NewWatchdogLifecycle, WatchdogIdentity, WatchdogLifecycleKind,
     WatchdogPhase,
 };
-use crate::transcripts::stream_store::EventInsert;
+use crate::transcripts::stream_store::{
+    append_chunks, open_stream, ActiveMessageStream, EventInsert, StreamAccumulator,
+};
 use crate::transcripts::TranscriptHost;
 use cairn_common::ids;
 use cairn_db::storage::LocalDb;
 use cairn_models::interface::session::SessionEvents;
 use cairn_models::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus};
-use cairn_models::wire::agy_stream::{AgyUsage, ProviderRefusal};
+use cairn_models::wire::agy_acp::ProviderRefusal;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,9 +53,8 @@ pub const AGY_BACKEND_NAME: &str = "Antigravity";
 /// The provider key transcript rows and watchdog records name.
 const AGY_PROVIDER: &str = cairn_models::session::agy::AGY_PROVIDER;
 
-/// How long a turn may go without a streamed step while no tool is
-/// outstanding. The CLI's own print timeout is never set (it reports a
-/// cut-off turn as `SUCCESS`); this bound is Cairn's.
+/// How long a turn may go without a streamed event while no tool is
+/// outstanding.
 pub const AGY_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const AGY_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 const AGY_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(30);
@@ -60,13 +65,18 @@ const AGY_READ_SLICE: Duration = Duration::from_secs(1);
 /// How a turn ended, as the host needs to act on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyTurnEnd {
-    /// A protocol result proved the turn complete. The process takes the next
-    /// message.
+    /// ACP `session/prompt` settled with `end_turn`. The process stays warm
+    /// for the next message.
     Completed,
-    /// SIGINT (Cairn's, or the operator's) ended it, and the process exits.
-    Interrupted { message: String },
+    /// ACP `session/cancel` settled the turn with `cancelled`. Under ACP, a
+    /// host-requested cancel or artifact handoff keeps the process warm for
+    /// follow-up turns.
+    Interrupted {
+        message: String,
+        host_requested: bool,
+    },
     /// Anything else: the process is retired, and the conversation continues
-    /// only in a new process resumed by its id.
+    /// in a new process resumed by its id.
     Failed { message: String },
     /// agy named an account condition as the cause. `tool_in_flight` says a
     /// tool call was still unanswered, so resuming could repeat it.
@@ -82,6 +92,7 @@ pub enum AgyTurnEnd {
 /// run.
 pub trait AgyHost: Send + Sync {
     fn transcripts(&self) -> &dyn TranscriptHost;
+    fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter>;
     fn error(&self, message: &str);
     fn first_output(&self);
     /// The turn's `result:*` row is written; settle the Cairn turn.
@@ -90,13 +101,30 @@ pub trait AgyHost: Send + Sync {
     fn recover_watchdog(&self, identity: &WatchdogIdentity, now: i64) -> Result<(), String>;
     /// The stream closed; every turn it owed has already been completed.
     fn eof(&self);
-    /// Persist agy's cumulative counters as of the turn about to settle, the
-    /// baseline a resumed process subtracts. Called before that turn's
-    /// `result:*` row is written; `None` records that they are unknown.
-    fn record_usage_baseline(&self, cumulative: Option<AgyUsage>);
-    /// The last finished model call handled this many tokens: an estimate of
-    /// what the model last saw, with no window agy reports.
-    fn context_estimate(&self, last_model_call_tokens: u64);
+    /// Exact context occupancy reported by ACP `usage_update { used, size }`.
+    fn context_usage(&self, used_tokens: u64, context_window: Option<u64>);
+}
+
+struct AgyStreamingState {
+    stream_id: String,
+    run_id: String,
+    version: i32,
+    acc: StreamAccumulator,
+    content_text: String,
+    thinking_text: String,
+}
+
+impl AgyStreamingState {
+    fn new(stream: &ActiveMessageStream, run_id: &str) -> Self {
+        Self {
+            stream_id: stream.stream.id.clone(),
+            run_id: run_id.to_string(),
+            version: stream.stream.version,
+            acc: StreamAccumulator::new(),
+            content_text: String::new(),
+            thinking_text: String::new(),
+        }
+    }
 }
 
 pub struct AgyRuntime {
@@ -107,8 +135,8 @@ pub struct AgyRuntime {
 
 impl AgyRuntime {
     /// Read the process until its stream closes. `confirm_conversation` is
-    /// set for a new conversation, whose id agy mints and reports in `init`:
-    /// it is recorded as the session's backend id, which every resume needs.
+    /// set for a new or forked conversation, whose id agy mints: it is
+    /// recorded as the session's backend id, which every resume needs.
     pub fn reader_thread(
         &self,
         run_id: &str,
@@ -138,6 +166,7 @@ impl AgyRuntime {
             })
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let mut turn = TurnState::default();
+        let mut streaming: Option<AgyStreamingState> = None;
         let mut first_output = false;
         let mut conversation_confirmed = !confirm_conversation;
         loop {
@@ -190,18 +219,45 @@ impl AgyRuntime {
                         }
                     }
                 }
-                SessionEvent::Text { text, .. } => self.store(
-                    run_id,
-                    session_id.as_deref(),
-                    &row("assistant", session_id.as_deref(), |event| {
-                        event.content = Some(text)
-                    }),
-                    TokenCounts::default(),
-                    None,
-                ),
+                SessionEvent::ThinkingDelta { text } => {
+                    self.push_stream_delta(
+                        &run_db,
+                        run_id,
+                        session_id.as_deref(),
+                        &mut streaming,
+                        &text,
+                        true,
+                    );
+                    turn.streamed_text = true;
+                }
+                SessionEvent::TextDelta { text, .. } => {
+                    self.push_stream_delta(
+                        &run_db,
+                        run_id,
+                        session_id.as_deref(),
+                        &mut streaming,
+                        &text,
+                        false,
+                    );
+                    turn.streamed_text = true;
+                }
+                SessionEvent::Text { text, .. } => {
+                    if !turn.streamed_text && streaming.is_none() {
+                        self.store(
+                            run_id,
+                            session_id.as_deref(),
+                            &row("assistant", session_id.as_deref(), |event| {
+                                event.content = Some(text)
+                            }),
+                            TokenCounts::default(),
+                            None,
+                        );
+                    }
+                }
                 SessionEvent::ToolCall {
                     id, name, input, ..
                 } => {
+                    self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
                     turn.outstanding.insert(id.clone());
                     watchdog.pending_tools(turn.outstanding.len());
                     self.store(
@@ -237,17 +293,16 @@ impl AgyRuntime {
                         None,
                     );
                 }
-                SessionEvent::ContextEstimate {
-                    last_model_call_tokens,
+                SessionEvent::ContextUsage {
+                    used_tokens,
+                    context_window,
                 } => {
-                    turn.last_model_call_tokens = Some(last_model_call_tokens);
-                    self.host.context_estimate(last_model_call_tokens);
+                    turn.last_used_tokens = Some(used_tokens);
+                    turn.context_window = context_window;
+                    self.host.context_usage(used_tokens, context_window);
                 }
                 SessionEvent::ProviderRefused { refusal, evidence } => {
                     turn.refusal = Some((refusal, evidence));
-                }
-                SessionEvent::UsageBaseline { cumulative } => {
-                    self.host.record_usage_baseline(cumulative)
                 }
                 SessionEvent::Error {
                     message,
@@ -263,8 +318,10 @@ impl AgyRuntime {
                     status,
                     usage,
                     error,
+                    host_interrupted,
                     ..
                 } => {
+                    self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
                     let counts = usage
                         .as_ref()
                         .map(|usage| TokenCounts::from(&cairn_models::usage::metered(usage)))
@@ -283,12 +340,9 @@ impl AgyRuntime {
                             event.is_error = is_error;
                             event.raw = Some(serde_json::json!({
                                 "provider": AGY_PROVIDER,
-                                // agy reports cumulative counters; a turn whose
-                                // share of them is unknown says so rather than
-                                // reading as zero.
                                 "usageKnown": usage.is_some(),
-                                "lastModelCallTokens": settled.last_model_call_tokens,
-                                "contextWindow": null,
+                                "lastModelCallTokens": settled.last_used_tokens,
+                                "contextWindow": settled.context_window,
                                 "error": error,
                             }));
                         }),
@@ -306,7 +360,10 @@ impl AgyRuntime {
                     });
                     let end = match (status, settled.refusal) {
                         (TurnStatus::Completed, _) => AgyTurnEnd::Completed,
-                        (TurnStatus::Interrupted, _) => AgyTurnEnd::Interrupted { message },
+                        (TurnStatus::Interrupted, _) => AgyTurnEnd::Interrupted {
+                            message,
+                            host_requested: host_interrupted,
+                        },
                         (TurnStatus::Failed, Some((refusal, evidence))) => AgyTurnEnd::Refused {
                             refusal,
                             evidence,
@@ -318,12 +375,124 @@ impl AgyRuntime {
                     self.host
                         .complete(end, terminal_tool.load(Ordering::Acquire));
                 }
-                SessionEvent::TextDelta { .. } | SessionEvent::ThinkingDelta { .. } => {}
                 other => log::debug!("agy: an event no Antigravity session carries: {other:?}"),
             }
         }
+        self.finalize_open_stream(&run_db, session_id.as_deref(), &mut streaming);
         watchdog.stop();
         self.host.eof();
+    }
+
+    fn ensure_stream_open(
+        &self,
+        run_db: &Arc<LocalDb>,
+        run_id: &str,
+        session_id: Option<&str>,
+        streaming: &mut Option<AgyStreamingState>,
+    ) -> Result<(), String> {
+        if streaming.is_some() {
+            return Ok(());
+        }
+        let current_turn = self.process_state.get_current_turn_id(run_id);
+        let stream = open_stream(
+            run_db.clone(),
+            run_id,
+            session_id,
+            current_turn.as_deref(),
+            AGY_PROVIDER,
+        )?;
+        *streaming = Some(AgyStreamingState::new(&stream, run_id));
+        self.host.transcripts().streams_changed("insert");
+        Ok(())
+    }
+
+    fn flush_pending(state: &mut AgyStreamingState, run_db: &Arc<LocalDb>) -> Result<(), String> {
+        let pending = state.acc.take_pending();
+        let result = append_chunks(run_db.clone(), &state.stream_id, state.version, &pending)?;
+        state.version = result.version;
+        Ok(())
+    }
+
+    fn push_stream_delta(
+        &self,
+        run_db: &Arc<LocalDb>,
+        run_id: &str,
+        session_id: Option<&str>,
+        streaming: &mut Option<AgyStreamingState>,
+        delta: &str,
+        is_thinking: bool,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Err(error) = self.ensure_stream_open(run_db, run_id, session_id, streaming) {
+            log::warn!("agy: failed to open stream for {run_id}: {error}");
+            return;
+        }
+        if let Some(ref mut state) = streaming {
+            if is_thinking {
+                state.acc.push_thinking(delta);
+                state.thinking_text.push_str(delta);
+            } else {
+                state.acc.push_content(delta);
+                state.content_text.push_str(delta);
+            }
+            let now = Instant::now();
+            if state.acc.should_flush(now) {
+                if let Err(error) = Self::flush_pending(state, run_db) {
+                    log::warn!("agy: failed to flush stream chunks for {run_id}: {error}");
+                }
+            }
+            if state.acc.should_emit(now) {
+                let emit_delta = state.acc.take_emit_delta();
+                emit_streaming_delta(self.host.emitter(), run_id, &state.stream_id, &emit_delta);
+            }
+        }
+    }
+
+    fn finalize_open_stream(
+        &self,
+        run_db: &Arc<LocalDb>,
+        session_id: Option<&str>,
+        streaming: &mut Option<AgyStreamingState>,
+    ) {
+        let Some(mut state) = streaming.take() else {
+            return;
+        };
+        if !state.acc.pending_is_empty() {
+            if let Err(error) = Self::flush_pending(&mut state, run_db) {
+                log::warn!(
+                    "agy: failed to flush stream {} before finalize: {error}",
+                    state.stream_id
+                );
+            }
+        }
+        if state.acc.has_unemitted() {
+            let emit_delta = state.acc.take_emit_delta();
+            emit_streaming_delta(
+                self.host.emitter(),
+                &state.run_id,
+                &state.stream_id,
+                &emit_delta,
+            );
+        }
+        let content = (!state.content_text.is_empty()).then_some(state.content_text);
+        let thinking = (!state.thinking_text.is_empty()).then_some(state.thinking_text);
+        let final_event = row("assistant", session_id, |event| {
+            event.content = content;
+            event.thinking = thinking;
+        });
+        if let Err(error) = self.host.transcripts().finalize_stream(
+            &state.stream_id,
+            state.version,
+            Some(final_event),
+            TokenCounts::default(),
+        ) {
+            log::warn!(
+                "agy: failed to finalize stream {}: {error}",
+                state.stream_id
+            );
+        }
     }
 
     fn store(
@@ -368,8 +537,10 @@ impl AgyRuntime {
 #[derive(Default)]
 struct TurnState {
     outstanding: HashSet<String>,
-    last_model_call_tokens: Option<u64>,
+    last_used_tokens: Option<u64>,
+    context_window: Option<u64>,
     refusal: Option<(ProviderRefusal, String)>,
+    streamed_text: bool,
 }
 
 fn row(
@@ -399,21 +570,24 @@ fn row(
 
 fn system_init(
     session_id: Option<&str>,
-    conversation_id: &Option<String>,
+    conversation: &Option<String>,
     model: &Option<String>,
 ) -> TranscriptEvent {
     row("system:init", session_id, |event| {
         event.raw = Some(serde_json::json!({
+            "type": "system",
+            "subtype": "init",
             "provider": AGY_PROVIDER,
-            "conversation_id": conversation_id,
+            "conversation_id": conversation,
             "model": model,
         }));
     })
 }
 
-/// The turn's no-progress supervision: an in-memory clock that a poll thread
-/// checks, mirrored by a durable lease so a restarted runner can recover a
-/// turn whose watcher died with it.
+/// Supervises turns on one agy process. Each turn gets a durable watchdog
+/// lease in `watchdog_ledger`; a tool call in flight pauses the clock, a
+/// settled turn disarms the lease, and an expired lease hands recovery to
+/// [`AgyHost::recover_watchdog`].
 struct TurnWatchdog {
     state: Arc<Mutex<ClaudeTurnProgressWatchdog>>,
     lease: Arc<Mutex<Option<WatchdogIdentity>>>,
@@ -532,7 +706,6 @@ impl TurnWatchdog {
         }
     }
 
-    /// The turn has its end: nothing is left to supervise until the next.
     fn turn_settled(&self) {
         if let Ok(mut clock) = self.state.lock() {
             clock.set_pending_tool_count(0);
@@ -652,21 +825,38 @@ fn record_lifecycle(
 mod tests {
     use super::*;
     use crate::transcripts::stream_store::FinalizedStream;
-    use cairn_models::session::agy::AgyStart;
+    use cairn_models::wire::agy_acp::{neutral_usage, AcpTurnUsage};
+    use cairn_platform::services::emitter::CapturingEmitter;
 
-    const CAIRN_RUN: &str =
-        include_str!("../../../cairn-llm-wire/tests/fixtures/agy_stream/cairn_run.jsonl");
     const CONVERSATION: &str = "7c635533-4371-46f3-afaf-a120749e05c0";
 
-    #[derive(Default)]
     struct RecordingHost {
+        emitter: Arc<dyn cairn_platform::services::emitter::EventEmitter>,
+        capturing: Arc<CapturingEmitter>,
         rows: Mutex<Vec<EventInsert>>,
+        finalized: Mutex<Vec<TranscriptEvent>>,
         ends: Mutex<Vec<AgyTurnEnd>>,
         errors: Mutex<Vec<String>>,
         eofs: Mutex<usize>,
-        /// Each baseline recorded, with how many rows were written before it.
-        baselines: Mutex<Vec<(Option<AgyUsage>, usize)>>,
-        estimates: Mutex<Vec<u64>>,
+        context_usages: Mutex<Vec<(u64, Option<u64>)>>,
+    }
+
+    impl Default for RecordingHost {
+        fn default() -> Self {
+            let capturing = Arc::new(CapturingEmitter::new());
+            let emitter: Arc<dyn cairn_platform::services::emitter::EventEmitter> =
+                capturing.clone();
+            Self {
+                emitter,
+                capturing,
+                rows: Mutex::new(Vec::new()),
+                finalized: Mutex::new(Vec::new()),
+                ends: Mutex::new(Vec::new()),
+                errors: Mutex::new(Vec::new()),
+                eofs: Mutex::new(0),
+                context_usages: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl TranscriptHost for RecordingHost {
@@ -676,12 +866,26 @@ mod tests {
         }
         fn finalize_stream(
             &self,
-            _stream_id: &str,
+            stream_id: &str,
             _version: i32,
-            _event: Option<TranscriptEvent>,
+            event: Option<TranscriptEvent>,
             _counts: TokenCounts,
         ) -> Result<FinalizedStream, String> {
-            Err("Antigravity rows are written whole".to_string())
+            let ev = event.expect("finalized assistant event");
+            let data_json = ev.clone().observed().to_event_json();
+            self.finalized.lock().unwrap().push(ev);
+            Ok(FinalizedStream {
+                stream_id: stream_id.to_string(),
+                event_id: stream_id.to_string(),
+                run_id: "run-1".to_string(),
+                session_id: Some("sess-1".to_string()),
+                sequence: 1,
+                created_at: 0,
+                turn_id: None,
+                event_type: "assistant".to_string(),
+                data_json,
+                outbox_entries: Vec::new(),
+            })
         }
         fn streams_changed(&self, _action: &str) {}
         fn event_committed(&self, _id: &str, _kind: &str, _data: &str, _counts: TokenCounts) {}
@@ -690,6 +894,9 @@ mod tests {
     impl AgyHost for RecordingHost {
         fn transcripts(&self) -> &dyn TranscriptHost {
             self
+        }
+        fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter> {
+            &self.emitter
         }
         fn error(&self, message: &str) {
             self.errors.lock().unwrap().push(message.to_string());
@@ -704,164 +911,206 @@ mod tests {
         fn eof(&self) {
             *self.eofs.lock().unwrap() += 1;
         }
-        fn record_usage_baseline(&self, cumulative: Option<AgyUsage>) {
-            let written = self.rows.lock().unwrap().len();
-            self.baselines.lock().unwrap().push((cumulative, written));
-        }
-        fn context_estimate(&self, last_model_call_tokens: u64) {
-            self.estimates.lock().unwrap().push(last_model_call_tokens);
+        fn context_usage(&self, used_tokens: u64, context_window: Option<u64>) {
+            self.context_usages
+                .lock()
+                .unwrap()
+                .push((used_tokens, context_window));
         }
     }
 
-    async fn replay(stdout: &str, stderr: &str, written: u64) -> Arc<RecordingHost> {
-        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-driver.db").await);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streams_thinking_and_text_finalizes_before_tool_and_records_exact_context() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-acp-stream.db").await);
+        db.execute_batch(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w1', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('p1', 'w1', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+             VALUES ('job-1', 'p1', 'running', 1, 1);",
+        )
+        .await
+        .unwrap();
+        crate::sessions::create_with_id(&db, "sess-1", Some("job-1"), None, "agy")
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+             VALUES ('run-1', 'job-1', 'sess-1', 'live', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+
         let host = Arc::new(RecordingHost::default());
         let runtime = AgyRuntime {
             process_state: Arc::new(AgentProcessState::default()),
-            boot_id: "boot".to_string(),
+            boot_id: "boot-1".to_string(),
             host: host.clone(),
         };
-        let events = SessionEvents::agy_replay(
-            Box::new(std::io::Cursor::new(stdout.as_bytes().to_vec())),
-            Some(Box::new(std::io::Cursor::new(stderr.as_bytes().to_vec()))),
-            &AgyStart::New,
-            written,
-        );
-        std::thread::spawn(move || runtime.reader_thread("run-agy", None, false, events, db))
-            .join()
-            .expect("reader thread");
-        host
-    }
 
-    fn kinds(host: &RecordingHost) -> Vec<String> {
-        host.rows
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|row| row.event_type.clone())
-            .collect()
-    }
+        let turn_usage = neutral_usage(&AcpTurnUsage {
+            input_tokens: Some(5003),
+            output_tokens: Some(227),
+            cached_read_tokens: Some(721),
+            cached_write_tokens: Some(0),
+            thought_tokens: Some(86),
+            total_tokens: Some(5951),
+        });
 
-    /// A real turn (agy 1.5.21 calling Cairn's `run`) reads as its init, the
-    /// tool call and its result, the answer, and one result row carrying the
-    /// turn's own tokens.
-    #[tokio::test]
-    async fn a_recorded_turn_writes_its_rows_and_its_usage() {
-        let host = replay(CAIRN_RUN, "", 1).await;
+        let events = SessionEvents::agy_replay(vec![
+            SessionEvent::Started {
+                backend_session_id: Some(CONVERSATION.to_string()),
+                model: Some("gemini-4-neon".to_string()),
+            },
+            SessionEvent::ThinkingDelta {
+                text: "Let me inspect ".to_string(),
+            },
+            SessionEvent::ThinkingDelta {
+                text: "the README.".to_string(),
+            },
+            SessionEvent::TextDelta {
+                text: "Reading ".to_string(),
+                parent_tool_use_id: None,
+            },
+            SessionEvent::TextDelta {
+                text: "README.".to_string(),
+                parent_tool_use_id: None,
+            },
+            SessionEvent::ToolCall {
+                id: "call_1".to_string(),
+                name: "mcp__cairn__read".to_string(),
+                input: serde_json::json!({"paths": ["file:README.md"]}),
+                parent_tool_use_id: None,
+            },
+            SessionEvent::ToolResult {
+                tool_use_id: "call_1".to_string(),
+                content: "# Cairn".to_string(),
+                is_error: false,
+            },
+            SessionEvent::TextDelta {
+                text: "All done.".to_string(),
+                parent_tool_use_id: None,
+            },
+            SessionEvent::ContextUsage {
+                used_tokens: 3085,
+                context_window: Some(1_048_576),
+            },
+            SessionEvent::TurnComplete {
+                status: TurnStatus::Completed,
+                text: None,
+                structured: None,
+                usage: Some(turn_usage),
+                cost_usd: None,
+                error: None,
+                host_interrupted: false,
+            },
+        ]);
+
+        let db_clone = db.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.reader_thread("run-1", Some("sess-1".to_string()), true, events, db_clone);
+        })
+        .await
+        .unwrap();
+
+        // Conversation id was persisted on confirm_conversation.
+        let recorded_backend = db
+            .query_opt_text("SELECT backend_id FROM sessions WHERE id = 'sess-1'", ())
+            .await
+            .unwrap();
+        assert_eq!(recorded_backend.as_deref(), Some(CONVERSATION));
+
+        // Two finalized streams: pre-tool (thinking + text) and post-tool (text).
+        let finalized = host.finalized.lock().unwrap().clone();
+        assert_eq!(finalized.len(), 2);
         assert_eq!(
-            kinds(&host),
-            [
-                "system:init",
-                "assistant",
-                "tool_result",
-                "assistant",
-                "result:success"
-            ]
+            finalized[0].thinking.as_deref(),
+            Some("Let me inspect the README.")
         );
+        assert_eq!(finalized[0].content.as_deref(), Some("Reading README."));
+        assert_eq!(finalized[1].content.as_deref(), Some("All done."));
+        assert!(host.capturing.has_event("streaming-update"));
+
+        // Exact context usage recorded.
+        assert_eq!(
+            *host.context_usages.lock().unwrap(),
+            vec![(3085, Some(1_048_576))]
+        );
+
+        // Result row carries exact context window and turn tokens.
         let rows = host.rows.lock().unwrap();
-        let call: serde_json::Value = serde_json::from_str(&rows[1].data).unwrap();
-        assert_eq!(call["toolUses"][0]["id"], format!("{CONVERSATION}:2"));
-        assert_eq!(call["toolUses"][0]["name"], "mcp__cairn__run");
-        assert_eq!(call["toolName"], "mcp__cairn__run");
-        assert!(rows[2].data.contains("AGY_REAL_TERMINAL_RUN_7967"));
-        let result = &rows[4];
-        // The result's cumulative counters, all of them this new
-        // conversation's first turn; cache reads are reported apart.
-        assert_eq!(result.input_tokens, Some(5410));
-        assert_eq!(result.cache_read_tokens, Some(17218));
-        assert_eq!(result.output_tokens, Some(336));
-        let raw: serde_json::Value = serde_json::from_str(&result.data).unwrap();
-        assert_eq!(raw["raw"]["usageKnown"], true);
-        assert_eq!(raw["raw"]["lastModelCallTokens"], 2519 + 9026 + 61);
-        assert!(raw["raw"]["contextWindow"].is_null());
-        drop(rows);
-        // The conversation's counters are persisted before the result row,
-        // so a crash between the two never charges this turn again.
-        let baselines = host.baselines.lock().unwrap();
-        assert_eq!(baselines.len(), 1, "{baselines:?}");
-        let (baseline, written_before) = &baselines[0];
-        assert_eq!(*written_before, 4, "before the result row");
-        let baseline = baseline.expect("a known baseline");
-        assert_eq!(baseline.input_tokens, Some(5410));
-        assert_eq!(baseline.cache_read_tokens, Some(17218));
-        assert_eq!(baseline.output_tokens, Some(336));
-        drop(baselines);
-        // Each finished model call's estimate is published as it lands.
-        assert_eq!(
-            *host.estimates.lock().unwrap(),
-            [2891 + 8192 + 275, 2519 + 9026 + 61]
-        );
-        assert_eq!(*host.ends.lock().unwrap(), [AgyTurnEnd::Completed]);
+        let result_row = rows
+            .iter()
+            .find(|r| r.event_type == "result:success")
+            .expect("result:success row");
+        let parsed: serde_json::Value = serde_json::from_str(&result_row.data).unwrap();
+        assert_eq!(parsed["raw"]["contextWindow"], 1_048_576);
+        assert_eq!(parsed["raw"]["lastModelCallTokens"], 3085);
+        assert_eq!(result_row.output_tokens, Some(227));
+        assert_eq!(result_row.thinking_tokens, Some(86));
+
+        assert_eq!(*host.ends.lock().unwrap(), vec![AgyTurnEnd::Completed]);
         assert_eq!(*host.eofs.lock().unwrap(), 1);
     }
 
-    /// Synthetic: agy's exhausted-quota output was never induced, so this is
-    /// the shape Google's APIs use, not a recording.
-    #[tokio::test]
-    async fn a_quota_error_is_a_refusal_with_the_reset_agy_printed() {
-        let quota = format!(
-            "{}\n{}\n",
-            CAIRN_RUN.lines().next().unwrap(),
-            serde_json::json!({"event": "result", "result": {
-                "conversation_id": CONVERSATION,
-                "status": "ERROR",
-                "error": "RESOURCE_EXHAUSTED: quota exceeded; resets at 2026-12-08T19:53:36Z",
-            }})
-        );
-        let host = replay(&quota, "", 1).await;
-        let ends = host.ends.lock().unwrap();
-        assert_eq!(ends.len(), 1, "{ends:?}");
-        let AgyTurnEnd::Refused {
-            refusal,
-            tool_in_flight,
-            ..
-        } = &ends[0]
-        else {
-            panic!("{ends:?}");
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_and_refused_turns_report_matching_turn_ends() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("agy-acp-ends.db").await);
+        let host = Arc::new(RecordingHost::default());
+        let runtime = AgyRuntime {
+            process_state: Arc::new(AgentProcessState::default()),
+            boot_id: "boot-1".to_string(),
+            host: host.clone(),
         };
+
+        let events = SessionEvents::agy_replay(vec![
+            SessionEvent::TurnComplete {
+                status: TurnStatus::Interrupted,
+                text: None,
+                structured: None,
+                usage: None,
+                cost_usd: None,
+                error: Some("Antigravity turn interrupted by operator".to_string()),
+                host_interrupted: true,
+            },
+            SessionEvent::ProviderRefused {
+                refusal: ProviderRefusal::AuthenticationRequired,
+                evidence: "Authentication required".to_string(),
+            },
+            SessionEvent::TurnComplete {
+                status: TurnStatus::Failed,
+                text: None,
+                structured: None,
+                usage: None,
+                cost_usd: None,
+                error: Some("Authentication required".to_string()),
+                host_interrupted: false,
+            },
+        ]);
+
+        let db_clone = db.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.reader_thread("run-1", None, false, events, db_clone);
+        })
+        .await
+        .unwrap();
+
+        let ends = host.ends.lock().unwrap().clone();
         assert_eq!(
-            refusal,
-            &ProviderRefusal::Quota {
-                resets_at: Some("2026-12-08T19:53:36Z".to_string())
-            }
-        );
-        assert!(!tool_in_flight);
-    }
-
-    /// A signed-out process says so on stderr and exits before any result.
-    /// That is not a crash to resume blindly: the operator signs in first.
-    #[tokio::test]
-    async fn a_process_that_exits_signed_out_is_authentication_required() {
-        let host = replay(
-            "",
-            "Error: authentication required. Run agy to sign in.\n",
-            1,
-        )
-        .await;
-        let ends = host.ends.lock().unwrap();
-        assert!(
-            matches!(
-                ends.as_slice(),
-                [AgyTurnEnd::Refused {
+            ends,
+            vec![
+                AgyTurnEnd::Interrupted {
+                    message: "Antigravity turn interrupted by operator".to_string(),
+                    host_requested: true,
+                },
+                AgyTurnEnd::Refused {
                     refusal: ProviderRefusal::AuthenticationRequired,
-                    ..
-                }]
-            ),
-            "{ends:?}"
-        );
-        assert_eq!(kinds(&host), ["result:error"]);
-        assert_eq!(*host.eofs.lock().unwrap(), 1);
-    }
-
-    /// End of stream is never success, and an ordinary exit is no refusal.
-    #[tokio::test]
-    async fn a_stream_that_ends_mid_turn_fails_the_turn() {
-        let cut = CAIRN_RUN.lines().take(5).collect::<Vec<_>>().join("\n");
-        let host = replay(&cut, "", 1).await;
-        let ends = host.ends.lock().unwrap();
-        assert!(
-            matches!(ends.as_slice(), [AgyTurnEnd::Failed { .. }]),
-            "{ends:?}"
+                    evidence: "Authentication required".to_string(),
+                    message: "Authentication required".to_string(),
+                    tool_in_flight: false,
+                },
+            ]
         );
     }
 }

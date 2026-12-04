@@ -40,7 +40,7 @@ fn carries(wire: Wire) -> Carries {
         | Wire::OpenAiDecisions
         | Wire::SystemOne
         | Wire::ClaudeStreamJson
-        | Wire::AgyStreamJson
+        | Wire::AgyAcp
         | Wire::ElevenLabsStreamInput
         | Wire::OpenAiSpeech
         | Wire::OpenAiEmbeddings

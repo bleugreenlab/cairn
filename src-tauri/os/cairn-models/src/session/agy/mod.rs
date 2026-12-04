@@ -1,49 +1,58 @@
-//! Antigravity's CLI (`agy`) as an agent session: Google's unmodified binary,
-//! pinned and checksum-verified by the managed-tool mechanism
-//! ([`crate::managed::agy::AGY`]), in headless stream-json mode. It runs under
-//! Cairn's private agy home ([`crate::interface::session::AgyHome`]), signed
-//! in by the operator in an interactive `agy` Cairn opens on that same home.
-//! Cairn supplies the instructions (as a custom agent's body, see [`launch`]),
-//! the messages, and its MCP server; agy runs its own agent loop and makes its
-//! own model calls. Cairn never reads, copies, or refreshes agy's credentials
-//! and never calls Google's endpoints.
+//! Antigravity's CLI (`agy`) as an agent session over ACP (`agy acp`):
+//! Google's unmodified binary, pinned and checksum-verified by the
+//! managed-tool mechanism ([`crate::managed::agy::AGY`]), running one JSON-RPC
+//! 2.0 stdio process per Cairn session inside the session's residence directory.
 //!
-//! [`AgyCli`] opens a session: [`launch`] is what its process is started
-//! with, [`AgyControl`] is the one writer to its stdin, and
-//! [`AgyEventMapper`] reads its stdout. The wire both speak is
-//! `cairn-llm-wire`'s `agy_stream`.
+//! Cairn supplies the instructions (as the custom agent `cairn-session` with
+//! `tools: []`, see [`launch`]), the messages, and its MCP server in
+//! `.agents/mcp_config.json`; agy runs its own agent loop and makes its own
+//! model calls. Cairn never reads, copies, or refreshes agy's credentials and
+//! never calls Google's endpoints.
 //!
-//! How this session differs from a Claude or Codex one, each measured on agy
-//! 1.5.21 (`docs/backends.md`, "Antigravity"):
+//! Measured properties of `agy acp` (1.5.23):
 //!
-//! - A message written while a turn runs is delivered at the next turn
-//!   boundary, not into the running turn.
-//! - The only interrupt is SIGINT, and the process exits after reporting the
-//!   turn cancelled ([`InterruptDisposition::ProcessExits`]).
-//! - Only a completed turn leaves the process fit for another. Any other end
-//!   retires it: its control refuses input, and the conversation continues in
-//!   a new process resumed by its id.
-//! - The wire has no author field. A message that is not the operator's is
-//!   labelled in its text ([`RELAYED_LABEL`]); that is a label the model reads,
-//!   not a separate role.
+//! - **Cold-start cancelled warm-up**: `agy` spawns `.agents/mcp_config.json`
+//!   servers lazily when the first `session/prompt` arrives. On every cold
+//!   process (`New`, `Resume`, `Fork`), [`AgyControl::open_turn`] suppresses
+//!   `session/update` notifications, sends a `.` warm-up prompt, waits for
+//!   Cairn's lineage-attested `tools/list` readiness signal plus `200 ms`,
+//!   sends `session/cancel`, waits for settle under a `3 s` ceiling, and only
+//!   then sends Turn 1.
+//! - **Warm soft-cancel**: [`AgyControl::interrupt`] sends `session/cancel` and
+//!   returns [`InterruptDisposition::SessionStays`]. The process stays warm for
+//!   subsequent turns.
+//! - **Live streaming & exact context**: `agent_thought_chunk`,
+//!   `agent_message_chunk`, `tool_call`/`tool_call_update`, and `usage_update`
+//!   stream live; `session/prompt` `result.usage` is per-turn.
 
+pub mod client;
 pub mod events;
 pub mod launch;
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use cairn_platform::services::process::SpawnConfig;
+use crossbeam_channel::{select, unbounded, RecvTimeoutError};
+use serde_json::json;
 
+pub use client::RecordedPermission;
 pub use events::AgyEventMapper;
 pub use launch::AgyStart;
 
+use client::{AcpClient, AcpRpcError, TurnState};
+use events::MISSING_CONVERSATION_NOTE;
+
 use crate::interface::session::{
-    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, PlacedFile, ProcessHandle,
-    ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost,
-    SessionInput, SessionProvider, SessionSpec,
+    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, McpReadySignal, PlacedFile,
+    ProcessHandle, ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts,
+    SessionHost, SessionInput, SessionProvider, SessionSpec,
 };
-use crate::wire::agy_stream::user_message;
+use crate::session::events::SessionEvent;
+use crate::wire::agy_acp::{
+    classify_refusal, initialize_params, parse_session_open_result, session_fork_params,
+    session_new_params, session_prompt_params, session_resume_params, set_config_option_params,
+};
 use crate::wire::MessageContent;
 
 /// The provider key an Antigravity session's facts carry.
@@ -62,8 +71,6 @@ pub const AGY_LAUNCH_ENV: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "t
 
 /// Variables that could hand agy an identity other than the operator's own
 /// sign-in, removed from every launch whatever Cairn's environment holds.
-/// Whether agy 1.5.21 reads any of them is unmeasured; removing them makes
-/// the one account a session can use the one the operator signed in to.
 pub const FOREIGN_IDENTITY_ENV: [&str; 5] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -72,20 +79,11 @@ pub const FOREIGN_IDENTITY_ENV: [&str; 5] = [
     "GOOGLE_CLOUD_PROJECT",
 ];
 
-/// What a session's control and its event mapper both know about the
-/// process's turns.
-#[derive(Debug, Default)]
-pub(crate) struct TurnLedger {
-    /// Messages written whole to stdin. Each is a turn the process owes a
-    /// result for: a message written mid-turn is queued, not merged.
-    written: u64,
-    /// Turns given their end, from a result or from the end of the stream.
-    settled: u64,
-    /// The interrupt Cairn asked for and has not yet seen answered.
-    interrupt: Option<InterruptCause>,
-    /// Why the process takes no more input, once it does not.
-    retired: Option<String>,
-}
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
+const WARMUP_CEILING: Duration = Duration::from_secs(3);
+const WARMUP_CANCEL_GRACE: Duration = Duration::from_millis(250);
+const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(5);
 
 /// Everything one launch is, before anything is placed or started.
 #[derive(Debug)]
@@ -96,20 +94,23 @@ pub struct AgyLaunch {
     /// The private agy home the process runs with as `HOME`.
     pub home: String,
     pub start: AgyStart,
+    /// Base ACP model id (e.g. `gemini-4-neon`).
     pub model: String,
+    /// Optional ACP `thought_level` (e.g. `high`).
+    pub effort: Option<String>,
     /// The attached MCP servers' names.
     pub servers: Vec<String>,
 }
 
-/// Opens Antigravity sessions.
+/// Opens Antigravity ACP sessions.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AgyCli;
 
 impl AgyCli {
-    /// The launch `spec` asks for, with the CLI at `cli_path`, or why it is
-    /// refused. Refused rather than approximated: a fork, a tool-free or
-    /// schema-constrained session, an effort setting, a credential from Cairn,
-    /// an unselected model.
+    /// Plan the launch `spec` asks for, with the CLI at `cli_path`, or why it
+    /// is refused. Refused rather than approximated: a tool-free or
+    /// schema-constrained session, a credential from Cairn, an unselected or
+    /// malformed model, or an unsupported effort level.
     pub fn plan(cli_path: &str, spec: &SessionSpec) -> Result<AgyLaunch, SessionError> {
         let ProviderSpec::Agy(agy) = &spec.provider else {
             return Err(SessionError::Setup(
@@ -134,8 +135,8 @@ impl AgyCli {
             ));
         }
         let start = AgyStart::from_session(&spec.start)?;
-        let (model, cli_effort) =
-            launch::resolve_launch_model(spec.model.as_deref(), spec.effort.as_deref())?;
+        let (model, effort) =
+            launch::resolve_acp_model(spec.model.as_deref(), spec.effort.as_deref())?;
         if agy.home.private.trim().is_empty() {
             return Err(SessionError::Setup(
                 "An Antigravity session needs Cairn's private agy home, and none was given"
@@ -144,14 +145,8 @@ impl AgyCli {
         }
         let files =
             launch::residence_files(&spec.cwd, &agy.instructions, servers, &spec.env, &agy.home)?;
-        let settings = launch::permission_settings(servers);
         let mut config = SpawnConfig::new(cli_path)
-            .args(launch::build_agy_args_with_effort(
-                &model,
-                cli_effort.as_deref(),
-                &start,
-                &settings,
-            ))
+            .args(launch::build_acp_args())
             .cwd(&spec.cwd)
             .stdin(true);
         for (name, value) in &spec.env {
@@ -172,8 +167,61 @@ impl AgyCli {
             home: agy.home.private.clone(),
             start,
             model,
+            effort,
             servers: servers.iter().map(|server| server.name.clone()).collect(),
         })
+    }
+}
+
+fn kill_child(process: &ProcessHandle) {
+    if let Ok(mut guard) = process.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+    }
+}
+
+fn classify_open_error(
+    open_method: &str,
+    start: &AgyStart,
+    error: AcpRpcError,
+    stderr_tail: &str,
+) -> SessionError {
+    match error {
+        AcpRpcError::Rpc(rpc_err) => {
+            log::warn!("agy acp: {open_method} JSON-RPC error; raw={}", rpc_err.raw);
+            if let Some((refusal, evidence)) = rpc_err.refusal_evidence() {
+                return SessionError::ProviderRefused { refusal, evidence };
+            }
+            if let Some(refusal) = classify_refusal(stderr_tail) {
+                return SessionError::ProviderRefused {
+                    refusal,
+                    evidence: stderr_tail.to_string(),
+                };
+            }
+            let lower = rpc_err.message.to_ascii_lowercase();
+            if matches!(start, AgyStart::Resume { .. })
+                && (lower.contains("failed to read session")
+                    || lower.contains("session not found")
+                    || lower.contains("not found"))
+            {
+                return SessionError::Protocol(format!(
+                    "{}\n\n{MISSING_CONVERSATION_NOTE}",
+                    rpc_err.message
+                ));
+            }
+            SessionError::Protocol(format!("Antigravity {open_method} failed: {rpc_err}"))
+        }
+        other => {
+            if let Some(refusal) = classify_refusal(stderr_tail) {
+                return SessionError::ProviderRefused {
+                    refusal,
+                    evidence: stderr_tail.to_string(),
+                };
+            }
+            SessionError::Protocol(other.to_string())
+        }
     }
 }
 
@@ -188,6 +236,7 @@ impl SessionProvider for AgyCli {
                 "the Antigravity CLI opens only Antigravity sessions".to_string(),
             ));
         };
+        let mcp_ready = Arc::clone(&agy.mcp_ready);
         let cli_path = host.resolve_agy()?;
         let launch = Self::plan(&cli_path, &spec)?;
         host.prepare_agy(&launch.home, &spec.cwd)?;
@@ -196,7 +245,7 @@ impl SessionProvider for AgyCli {
                 .map_err(SessionError::Setup)?;
         }
         log::debug!(
-            "AgyCli: spawning {cli_path} ({:?}) in {}",
+            "AgyCli: spawning {cli_path} acp ({:?}) in {}",
             launch.start,
             spec.cwd
         );
@@ -208,31 +257,125 @@ impl SessionProvider for AgyCli {
         let stdin = child
             .take_stdin()
             .ok_or_else(|| SessionError::Protocol("Failed to capture stdin".to_string()))?;
+
         let process: ProcessHandle = Arc::new(Mutex::new(Some(child)));
-        let ledger = Arc::new(Mutex::new(TurnLedger::default()));
-        let mapper = AgyEventMapper::new(
-            &launch.start,
-            launch.servers,
-            agy.usage_baseline,
-            ledger.clone(),
+        let turn_state = Arc::new(Mutex::new(TurnState::default()));
+        let turn_settle_cv = Arc::new(Condvar::new());
+        let (event_tx, event_rx) = unbounded();
+
+        let client = AcpClient::start(
+            stdin,
+            stdout,
+            stderr,
+            launch.servers.clone(),
+            event_tx.clone(),
+            Arc::clone(&turn_state),
+            Arc::clone(&turn_settle_cv),
         );
-        let backend_session_id = match &launch.start {
-            AgyStart::Resume { conversation_id } => Some(conversation_id.clone()),
-            // agy mints a new conversation's id and reports it in `init`.
-            AgyStart::New => None,
+
+        // 1. initialize
+        if let Err(err) = client.request(
+            "initialize",
+            initialize_params(env!("CARGO_PKG_VERSION")),
+            HANDSHAKE_TIMEOUT,
+        ) {
+            let stderr_tail = client.stderr_text();
+            client.close_stdin();
+            kill_child(&process);
+            return Err(classify_open_error(
+                "initialize",
+                &launch.start,
+                err,
+                &stderr_tail,
+            ));
+        }
+
+        // 2. session/new, session/resume, or session/fork
+        let (open_method, open_params) = match &launch.start {
+            AgyStart::New => ("session/new", session_new_params(&spec.cwd)),
+            AgyStart::Resume { conversation_id } => (
+                "session/resume",
+                session_resume_params(conversation_id, &spec.cwd),
+            ),
+            AgyStart::Fork {
+                source_conversation_id,
+            } => (
+                "session/fork",
+                session_fork_params(source_conversation_id, &spec.cwd),
+            ),
         };
+        let open_value = match client.request(open_method, open_params, HANDSHAKE_TIMEOUT) {
+            Ok(value) => value,
+            Err(err) => {
+                let stderr_tail = client.stderr_text();
+                client.close_stdin();
+                kill_child(&process);
+                return Err(classify_open_error(
+                    open_method,
+                    &launch.start,
+                    err,
+                    &stderr_tail,
+                ));
+            }
+        };
+        let opened = match parse_session_open_result(open_value) {
+            Ok(opened) => opened,
+            Err(err) => {
+                client.close_stdin();
+                kill_child(&process);
+                return Err(SessionError::Protocol(err));
+            }
+        };
+        let session_id = opened.session_id;
+
+        // 3. Configure mode, model, and thought_level via session/set_config_option.
+        let mut config_steps: Vec<(&str, &str)> =
+            vec![("mode", "default"), ("model", launch.model.as_str())];
+        if let Some(level) = launch.effort.as_deref() {
+            config_steps.push(("thought_level", level));
+        }
+        for (config_id, value) in config_steps {
+            if let Err(err) = client.request(
+                "session/set_config_option",
+                set_config_option_params(&session_id, config_id, value),
+                HANDSHAKE_TIMEOUT,
+            ) {
+                let stderr_tail = client.stderr_text();
+                client.close_stdin();
+                kill_child(&process);
+                return Err(classify_open_error(
+                    "session/set_config_option",
+                    &launch.start,
+                    err,
+                    &stderr_tail,
+                ));
+            }
+        }
+
+        // 4. Emit Started event into the session's event channel.
+        let _ = event_tx.send(SessionEvent::Started {
+            backend_session_id: Some(session_id.clone()),
+            model: Some(launch.model.clone()),
+        });
+
+        let stderr_tail = client.stderr_tail();
         Ok(LaunchedSession {
-            control: Box::new(AgyControl::new(stdin, process.clone(), ledger)),
-            events: SessionEvents::AgyStream {
-                stdout,
-                stderr,
-                mapper: Box::new(mapper),
+            control: Box::new(AgyControl::new(
+                client,
+                session_id.clone(),
+                mcp_ready,
+                turn_state,
+                turn_settle_cv,
+            )),
+            events: SessionEvents::AgyAcp {
+                events: event_rx,
+                stderr_tail,
             },
             process,
             facts: SessionFacts {
                 provider: AGY_PROVIDER.to_string(),
-                backend_session_id,
-                account_id: spec.account_id.clone(),
+                backend_session_id: Some(session_id),
+                account_id: None,
                 host: host.name().to_string(),
                 model: Some(launch.model),
             },
@@ -242,85 +385,245 @@ impl SessionProvider for AgyCli {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl SessionEvents {
-    /// A recorded agy process's streams, read as a session opened as `start`
-    /// to which `written` messages were sent. For a session runtime's tests,
-    /// which replay what a real process printed.
-    pub fn agy_replay(
-        stdout: Box<dyn std::io::BufRead + Send>,
-        stderr: Option<Box<dyn std::io::BufRead + Send>>,
-        start: &AgyStart,
-        written: u64,
-    ) -> Self {
-        let ledger = Arc::new(Mutex::new(TurnLedger {
-            written,
-            ..TurnLedger::default()
-        }));
-        Self::AgyStream {
-            stdout,
-            stderr,
-            mapper: Box::new(AgyEventMapper::new(
-                start,
-                vec!["cairn".to_string()],
-                None,
-                ledger,
-            )),
+    /// Replay a sequence of [`SessionEvent`]s as an Antigravity ACP stream,
+    /// closing cleanly once drained.
+    pub fn agy_replay(events: Vec<SessionEvent>) -> Self {
+        let (tx, rx) = unbounded();
+        for event in events {
+            let _ = tx.send(event);
+        }
+        drop(tx);
+        Self::AgyAcp {
+            events: rx,
+            stderr_tail: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
-/// Writes user messages to an agy process's stdin and signals it.
+/// Drives one live `agy acp` process via JSON-RPC over stdio.
 pub struct AgyControl {
-    stdin: Box<dyn Write + Send>,
-    process: ProcessHandle,
-    ledger: Arc<Mutex<TurnLedger>>,
+    client: Arc<AcpClient>,
+    session_id: String,
+    mcp_ready: Arc<McpReadySignal>,
+    warmed_up: bool,
+    warmup_settle_delay: Duration,
+    warmup_ceiling: Duration,
+    turn_state: Arc<Mutex<TurnState>>,
+    turn_settle_cv: Arc<Condvar>,
 }
 
 impl AgyControl {
     pub(crate) fn new(
-        stdin: Box<dyn Write + Send>,
-        process: ProcessHandle,
-        ledger: Arc<Mutex<TurnLedger>>,
+        client: Arc<AcpClient>,
+        session_id: String,
+        mcp_ready: Arc<McpReadySignal>,
+        turn_state: Arc<Mutex<TurnState>>,
+        turn_settle_cv: Arc<Condvar>,
     ) -> Self {
         Self {
-            stdin,
-            process,
-            ledger,
+            client,
+            session_id,
+            mcp_ready,
+            warmed_up: false,
+            warmup_settle_delay: WARMUP_SETTLE_DELAY,
+            warmup_ceiling: WARMUP_CEILING,
+            turn_state,
+            turn_settle_cv,
         }
     }
 
-    /// Write one message. It counts as written, owed a turn, only once the
-    /// whole line reached the pipe; a failed write leaves it unsent for the
-    /// caller to keep. A written message is not proof the model read it.
-    fn write(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        if let Some(why) = &self.ledger().retired {
-            return Err(format!(
-                "This Antigravity process takes no more messages ({why}); the conversation continues in a new process resumed by its id"
-            ));
-        }
+    /// Permission requests observed by this session's ACP client (used by
+    /// contract and unit tests).
+    pub fn recorded_permissions(&self) -> Vec<RecordedPermission> {
+        self.client.recorded_permissions()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_warmup_timings(&mut self, settle_delay: Duration, ceiling: Duration) {
+        self.warmup_settle_delay = settle_delay;
+        self.warmup_ceiling = ceiling;
+    }
+
+    fn format_prompt_text(content: &MessageContent, author: InputAuthor) -> Result<String, String> {
         if !content.images.is_empty() {
-            return Err(crate::wire::agy_stream::UnsupportedInput("an image").to_string());
+            return Err("Antigravity ACP sessions cannot carry an image".to_string());
         }
-        let text = match author {
+        if content.text.trim().is_empty() {
+            return Err("Antigravity ACP sessions cannot send an empty message".to_string());
+        }
+        Ok(match author {
             InputAuthor::Operator => content.text.clone(),
             InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{}", content.text),
-        };
-        let line = user_message(&text).map_err(|error| error.to_string())?;
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|error| format!("Failed to write to Antigravity's stdin: {error}"))?;
-        self.ledger().written += 1;
+        })
+    }
+
+    /// Run the cold-start cancelled `.` warm-up once so `agy` spawns
+    /// `.agents/mcp_config.json` servers and completes `tools/list` before
+    /// Turn 1's prompt builds its tool list.
+    fn run_warmup(&mut self) -> Result<(), String> {
+        if self.warmed_up {
+            return Ok(());
+        }
+        self.client.set_in_warmup(true);
+        let result = self.run_warmup_inner();
+        self.client.set_in_warmup(false);
+        if result.is_ok() {
+            self.warmed_up = true;
+        }
+        result
+    }
+
+    fn run_warmup_inner(&self) -> Result<(), String> {
+        let mcp_ready_rx = self.mcp_ready.subscribe();
+        let (warmup_id, warmup_resp_rx) = self.client.start_request(
+            "session/prompt",
+            session_prompt_params(&self.session_id, "."),
+        )?;
+        let deadline = Instant::now() + self.warmup_ceiling;
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        select! {
+            recv(mcp_ready_rx) -> _ => {
+                // Give agy time to ingest the tools/list response into its
+                // registry before cancelling.
+                let settle = self
+                    .warmup_settle_delay
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let early_settle = match warmup_resp_rx.recv_timeout(settle) {
+                    Ok(resp) => Some(resp),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err("Antigravity exited during cold-start warm-up".to_string());
+                    }
+                };
+                if let Some(resp) = early_settle {
+                    return check_warmup_response(resp);
+                }
+                let _ = self.client.notify(
+                    "session/cancel",
+                    json!({ "sessionId": self.session_id }),
+                );
+                let cancel_wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(WARMUP_CANCEL_GRACE);
+                match warmup_resp_rx.recv_timeout(cancel_wait) {
+                    Ok(resp) => check_warmup_response(resp),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.client.cancel_pending(warmup_id);
+                        Err("Antigravity cold-start warm-up timed out waiting for session/cancel to settle".to_string())
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err("Antigravity exited while cancelling cold-start warm-up".to_string())
+                    }
+                }
+            }
+            recv(warmup_resp_rx) -> resp => {
+                let resp = resp.map_err(|_| {
+                    "Antigravity exited during cold-start warm-up".to_string()
+                })?;
+                check_warmup_response(resp)?;
+                // Warm-up prompt settled before tools/list completed: wait the
+                // rest of the ceiling for mcp_ready so Turn 1 still sees MCP.
+                let left = deadline.saturating_duration_since(Instant::now());
+                match mcp_ready_rx.recv_timeout(left) {
+                    Ok(()) => {
+                        let settle = self
+                            .warmup_settle_delay
+                            .min(deadline.saturating_duration_since(Instant::now()));
+                        if !settle.is_zero() {
+                            std::thread::sleep(settle);
+                        }
+                        Ok(())
+                    }
+                    Err(_) => Err(
+                        "Antigravity cold-start warm-up finished without Cairn's MCP tools/list completing"
+                            .to_string(),
+                    ),
+                }
+            }
+            default(remaining) => {
+                let _ = self.client.notify(
+                    "session/cancel",
+                    json!({ "sessionId": self.session_id }),
+                );
+                self.client.cancel_pending(warmup_id);
+                Err(format!(
+                    "Antigravity cold-start warm-up timed out after {:.1}s waiting for Cairn's MCP tools/list",
+                    self.warmup_ceiling.as_secs_f64()
+                ))
+            }
+        }
+    }
+
+    /// Wait for any in-flight turn (whether cancelled or running normally) to
+    /// settle so ACP never sees two overlapping `session/prompt` calls.
+    fn wait_for_in_flight_turn(&self) -> Result<(), String> {
+        let mut state = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancel_deadline: Option<Instant> = None;
+        while state.in_flight && state.retired.is_none() {
+            if state.interrupt_cause.is_some() {
+                let deadline =
+                    *cancel_deadline.get_or_insert_with(|| Instant::now() + CANCEL_SETTLE_WAIT);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "Timed out waiting for the previous cancelled Antigravity turn to settle"
+                            .to_string(),
+                    );
+                }
+                let (next, timeout) = self
+                    .turn_settle_cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if timeout.timed_out() && state.in_flight && state.interrupt_cause.is_some() {
+                    return Err(
+                        "Timed out waiting for the previous cancelled Antigravity turn to settle"
+                            .to_string(),
+                    );
+                }
+            } else {
+                // An uncancelled turn is still running: hold until its turn
+                // boundary rather than overlapping two `session/prompt` calls.
+                state = self
+                    .turn_settle_cv
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
         Ok(())
     }
 
-    fn ledger(&self) -> std::sync::MutexGuard<'_, TurnLedger> {
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    fn dispatch_prompt(&self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
+        let text = Self::format_prompt_text(content, author)?;
+        let _id = self
+            .client
+            .start_prompt(session_prompt_params(&self.session_id, &text))?;
+        Ok(())
+    }
+}
+
+fn check_warmup_response(
+    resp: Result<serde_json::Value, crate::wire::agy_acp::JsonRpcError>,
+) -> Result<(), String> {
+    match resp {
+        Ok(_) => Ok(()),
+        Err(rpc_err) => {
+            log::warn!(
+                "agy acp: warm-up session/prompt JSON-RPC error; raw={}",
+                rpc_err.raw
+            );
+            Err(format!("Antigravity warm-up failed: {rpc_err}"))
+        }
     }
 }
 
 impl SessionControl for AgyControl {
     fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
-        self.write(content, author)
+        // Validate input before spending a warm-up cycle.
+        let _ = Self::format_prompt_text(content, author)?;
+        self.run_warmup()?;
+        self.dispatch_prompt(content, author)
     }
 
     fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
@@ -330,41 +633,48 @@ impl SessionControl for AgyControl {
                     .to_string(),
             );
         }
-        self.write(input.content, input.author)
+        self.wait_for_in_flight_turn()?;
+        self.dispatch_prompt(input.content, input.author)
     }
 
-    /// SIGINT, the CLI's only interrupt (`control_request` is refused). The
-    /// cause is kept for the turn's end to name; the cancelled result, or the
-    /// process's exit, is the acknowledgement. With no turn owed, there is
-    /// nothing to stop and the process is left as it is.
     fn interrupt(&mut self, cause: InterruptCause) -> Result<InterruptDisposition, String> {
         {
-            let ledger = self.ledger();
-            if ledger.written == ledger.settled {
+            let mut state = self.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.in_flight {
                 return Ok(InterruptDisposition::SessionStays);
             }
+            state.interrupt_cause = Some(cause);
         }
-        let mut process = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let child = process
-            .as_mut()
-            .ok_or_else(|| "The Antigravity process is already gone".to_string())?;
-        child
-            .interrupt()
-            .map_err(|error| format!("Failed to interrupt Antigravity: {error}"))?;
-        self.ledger().interrupt = Some(cause);
-        Ok(InterruptDisposition::ProcessExits)
+        self.client
+            .notify("session/cancel", json!({ "sessionId": self.session_id }))?;
+        Ok(InterruptDisposition::SessionStays)
     }
 
-    fn set_model(&mut self, _model: &str) -> Result<(), String> {
-        Err(
-            "Antigravity takes its model at launch; a change applies to the next process"
-                .to_string(),
-        )
+    fn set_model(&mut self, model: &str) -> Result<(), String> {
+        let (base_model, effort) =
+            launch::resolve_acp_model(Some(model), None).map_err(|e| e.to_string())?;
+        self.client
+            .request(
+                "session/set_config_option",
+                set_config_option_params(&self.session_id, "model", &base_model),
+                HANDSHAKE_TIMEOUT,
+            )
+            .map_err(|e| format!("Failed to set Antigravity model to {base_model}: {e}"))?;
+        if let Some(level) = effort {
+            self.client
+                .request(
+                    "session/set_config_option",
+                    set_config_option_params(&self.session_id, "thought_level", &level),
+                    HANDSHAKE_TIMEOUT,
+                )
+                .map_err(|e| format!("Failed to set Antigravity thought_level to {level}: {e}"))?;
+        }
+        Ok(())
     }
 
     fn set_permission_mode(&mut self, _mode: &str) -> Result<(), String> {
         Err(
-            "Antigravity's permissions are fixed at launch: the deny rules and Cairn's allow rule"
+            "Antigravity's permission mode stays at default with Cairn's strict MCP allow-list"
                 .to_string(),
         )
     }

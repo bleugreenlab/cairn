@@ -456,17 +456,20 @@ impl SessionProvider for RecordingAgy {
         );
         let (tx, rx) = unbounded();
         self.0.open_outputs.lock().unwrap().push(tx);
+        let (ev_tx, ev_rx) = unbounded();
+        std::thread::spawn(move || {
+            let _ = rx.recv();
+            drop(ev_tx);
+        });
         Ok(LaunchedSession {
             control: Box::new(RecordingControl {
                 recorder: self.0.clone(),
                 provider: "agy",
             }),
-            events: SessionEvents::agy_replay(
-                Box::new(std::io::BufReader::new(HeldOutput { rx })),
-                None,
-                &cairn_models::session::agy::AgyStart::New,
-                0,
-            ),
+            events: SessionEvents::AgyAcp {
+                events: ev_rx,
+                stderr_tail: Arc::new(Mutex::new(Vec::new())),
+            },
             process: Arc::new(Mutex::new(None)),
             facts: facts(&spec, "agy", "agy-conversation", host),
         })
