@@ -10367,6 +10367,11 @@ pub struct LearnedResourceEstimate {
 /// verdict that quietly skips is a wrong read rather than a refusal, so the
 /// number moves. An older runner sends no override, and a newer executor runs
 /// every item in the batch's mode as before.
+///
+/// cairn/8157 does not move the number. Housekeeping disk priority is scoped
+/// to executor-local threads. No frame, field, or interpretation changes; an
+/// older peer exchanges the same requests and outcomes, only at a different
+/// local scheduling priority.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above
