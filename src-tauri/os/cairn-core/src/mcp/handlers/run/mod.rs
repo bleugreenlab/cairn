@@ -10440,6 +10440,10 @@ struct BatchControl {
     /// true`, so the call answers with the handle at once rather than at its
     /// window ([`Background::Now`]).
     backgrounded: tokio::sync::Notify,
+    /// The escalated message that asked the open call to answer now.
+    steered_by: std::sync::Mutex<Option<crate::messages::delivery::DirectMessageRef>>,
+    /// Fired with `steered_by`, so the call's wait answers with the handle.
+    steered: tokio::sync::Notify,
 }
 
 /// What a batch's items are doing, as its own task and its machine report.
@@ -10510,7 +10514,31 @@ impl BatchControl {
             arrived_ms: chrono::Utc::now().timestamp_millis(),
             ledger: ledger::Ledger::default(),
             backgrounded: tokio::sync::Notify::new(),
+            steered_by: std::sync::Mutex::new(None),
+            steered: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Ask this batch's open call to answer now with the batch's handle, for
+    /// `message`, when its batch can run on detached: a routed batch. A host
+    /// batch has no detached form, as a parked one has none
+    /// ([`crate::mcp::handlers::durable_suspend::Condition::is_steerable`]),
+    /// so its call keeps answering at its return.
+    fn steer(&self, message: &crate::messages::delivery::DirectMessageRef) -> bool {
+        let facts = self.facts();
+        if facts.host || !facts.may_park {
+            return false;
+        }
+        *self.steered_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.clone());
+        self.steered.notify_one();
+        true
+    }
+
+    fn steered_by(&self) -> Option<crate::messages::delivery::DirectMessageRef> {
+        self.steered_by
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// How the call ended, as the request ledger records it. A parked call
@@ -11661,6 +11689,77 @@ fn spawn_detached_resolver(
     });
 }
 
+/// The `run` calls of an orchestrator's turns that are still waiting on their
+/// batches and that an escalated message may answer early, by request id with
+/// the run whose turn issued each. A call is entered when it starts waiting
+/// and leaves when it answers or is dropped.
+#[derive(Default)]
+pub(crate) struct OpenRunCalls(
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::sync::Arc<BatchControl>)>>,
+);
+
+impl OpenRunCalls {
+    fn open(&self, run_id: &str, control: &std::sync::Arc<BatchControl>) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            control.request_id.clone(),
+            (run_id.to_string(), control.clone()),
+        );
+    }
+
+    fn close(&self, request_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(request_id);
+    }
+
+    fn of_run(&self, run_id: &str) -> Vec<std::sync::Arc<BatchControl>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|(run, _)| run == run_id)
+            .map(|(_, control)| control.clone())
+            .collect()
+    }
+}
+
+/// Answer every open `run` call of `run_id`'s turn now with its batch's
+/// handle, for an escalated direct message (tenet 1439), so the turn reaches
+/// the tool boundary that carries the message instead of waiting out a
+/// declared timeout. Each batch keeps running detached exactly as a call that
+/// cannot take its answer leaves it ([`CallAnswer::detach_for_message`]).
+/// Returns each steered batch's address beneath its owner's home, which the
+/// sender can read.
+pub(crate) fn steer_open_calls(
+    orch: &Orchestrator,
+    run_id: &str,
+    message: &crate::messages::delivery::DirectMessageRef,
+) -> Vec<String> {
+    orch.open_run_calls
+        .of_run(run_id)
+        .into_iter()
+        .filter(|control| control.steer(message))
+        .map(
+            |control| match control.owner().and_then(|owner| owner.home) {
+                Some(home) => {
+                    detached::batch_uri_under(&home, control.ledger.number(), &control.request_id)
+                }
+                None => control.handle(),
+            },
+        )
+        .collect()
+}
+
+/// The backend of `run_id`'s live process, if it has one here.
+fn live_backend(orch: &Orchestrator, run_id: &str) -> Option<String> {
+    orch.process_state
+        .processes
+        .lock()
+        .ok()
+        .and_then(|processes| processes.get(run_id).and_then(|run| run.backend.clone()))
+}
+
 /// Whether this call has no tool call of its own that a park could suspend
 /// and later resume in place.
 ///
@@ -11677,13 +11776,7 @@ async fn cannot_resume_in_place(orch: &Orchestrator, request: &McpCallbackReques
     let Some(run_id) = request.run_id.as_deref() else {
         return false;
     };
-    let live = orch
-        .process_state
-        .processes
-        .lock()
-        .ok()
-        .and_then(|processes| processes.get(run_id).and_then(|run| run.backend.clone()));
-    let backend = match live {
+    let backend = match live_backend(orch, run_id) {
         Some(backend) => Some(backend),
         None => match super::run_context::lookup_run_routed(&orch.db, request).await {
             Ok((_, db)) => db
@@ -11802,6 +11895,31 @@ fn retry_held_delivery(orch: &Orchestrator, held: HeldCall) {
     });
 }
 
+/// Settle the held row of a call an escalated message answered early, and
+/// try once more shortly when that write fails, so the row never stays
+/// pending behind a call that answered: a restart would otherwise resume the
+/// turn with a result its batch's notice also carries.
+async fn release_steered_hold(orch: &Orchestrator, held: HeldCall) {
+    use crate::mcp::handlers::durable_suspend::release_hold_answered_early;
+    let Err(error) = release_hold_answered_early(orch, &held.db, &held.record).await else {
+        return;
+    };
+    log::warn!(
+        "held run batch {} answered early but could not settle its row: {error}",
+        held.record.id
+    );
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        tokio::time::sleep(HELD_DELIVERY_RETRY).await;
+        if let Err(error) = release_hold_answered_early(&orch, &held.db, &held.record).await {
+            log::warn!(
+                "held run batch {} still could not settle its row after answering early: {error}",
+                held.record.id
+            );
+        }
+    });
+}
+
 /// A held call whose transport went away becomes the park it would have
 /// been, and its batch's result reaches the turn when it settles, exactly
 /// once.
@@ -11862,19 +11980,51 @@ impl CallAnswer {
         }
     }
 
+    /// [`Self::wait_until`], answering the call early with its batch's handle
+    /// when an escalated message steers it ([`Self::detach_for_message`]).
+    /// `Err` is that answer. The batch's own answer wins when both are ready.
+    async fn wait_steerable(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<BatchAnswer>, String> {
+        let control = self.control.clone();
+        loop {
+            let waited = tokio::select! {
+                biased;
+                answer = self.wait_until(deadline) => Some(answer),
+                () = control.steered.notified() => None,
+            };
+            match waited {
+                Some(answer) => return Ok(answer),
+                None => {
+                    if let Some(reply) = self.detach_for_message().await {
+                        return Err(reply);
+                    }
+                }
+            }
+        }
+    }
+
     /// Wait for the batch's answer until `deadline` while a hold is armed.
     /// The answer wins whenever it comes first: an arming still waiting on
     /// the store is let go, and one already writing is awaited so its row is
     /// settled with the answer. By the time this returns the arming has
-    /// ended either way.
-    async fn race_arming(&mut self, deadline: tokio::time::Instant) -> Option<BatchAnswer> {
+    /// ended either way. An escalated message ends the arming the same way
+    /// and then answers the call with the batch's handle; `Err` is that
+    /// answer.
+    async fn race_arming(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<BatchAnswer>, String> {
         // Built and matched once on this stack frame and never stored, so the
         // size difference costs nothing a box would save.
         #[allow(clippy::large_enum_variant)]
         enum Race {
             Armed(Result<Result<DurableRecord, &'static str>, tokio::task::JoinError>),
             Answered(Option<BatchAnswer>),
+            Steered,
         }
+        let control = self.control.clone();
         let race = {
             let task = &mut self
                 .arming
@@ -11886,15 +12036,17 @@ impl CallAnswer {
                 .as_mut()
                 .expect("an unanswered call holds its receiver");
             tokio::select! {
-                armed = task => Race::Armed(armed),
+                biased;
                 outcome = tokio::time::timeout_at(deadline, rx) => Race::Answered(received(outcome)),
+                armed = task => Race::Armed(armed),
+                () = control.steered.notified() => Race::Steered,
             }
         };
         match race {
             Race::Armed(armed) => {
                 self.arming = None;
                 self.take_hold(armed);
-                self.wait_until(deadline).await
+                self.wait_steerable(deadline).await
             }
             Race::Answered(answer) => {
                 if let Some(arming) = self.arming.take() {
@@ -11902,7 +12054,18 @@ impl CallAnswer {
                         self.take_hold(armed);
                     }
                 }
-                answer
+                Ok(answer)
+            }
+            Race::Steered => {
+                if let Some(arming) = self.arming.take() {
+                    if let Some(armed) = arming.settle().await {
+                        self.take_hold(armed);
+                    }
+                }
+                if let Some(reply) = self.detach_for_message().await {
+                    return Err(reply);
+                }
+                self.wait_steerable(deadline).await
             }
         }
     }
@@ -11933,6 +12096,7 @@ impl CallAnswer {
             }
         }
         self.answered = true;
+        self.orch.open_run_calls.close(&self.control.request_id);
         self.control.record_phases();
         self.control.record_end(outcome, envelope.len());
         answer_timeline::set_outcome(outcome);
@@ -12269,10 +12433,91 @@ impl CallAnswer {
             return self.answer_capped(reason).await;
         }
         let give_up = self.give_up();
-        if let Some(answer) = self.wait_until(give_up).await {
-            return self.answer(answer).await;
+        match self.wait_steerable(give_up).await {
+            Ok(Some(answer)) => return self.answer(answer).await,
+            Ok(None) => {}
+            Err(reply) => return reply,
         }
         self.detach(reason).await
+    }
+
+    /// Answer now with the batch's handle, for the escalated message that
+    /// steered this call (tenet 1439), so the turn reaches its next tool
+    /// boundary and reads it. The batch becomes a detached one exactly as
+    /// [`Self::detach`] makes it: it keeps running, a committing batch holds
+    /// its branch through its row until it settles, and its result reaches the
+    /// job as one notice. A held call's row is settled as answered on its
+    /// socket, which it now is, after that row exists.
+    ///
+    /// `None` leaves the call waiting as it was. When the row cannot be
+    /// written, the message waits for the call's return instead: a message is
+    /// never a reason to cancel a batch, so this has no cancelling fallback.
+    async fn detach_for_message(&mut self) -> Option<String> {
+        use crate::mcp::handlers::durable_suspend::STEERED_WHILE_RUNNING;
+        let message = self.control.steered_by()?;
+        if self.rx.is_none() {
+            return None;
+        }
+        let record = match self.detached.take() {
+            Some(record) => record,
+            None => {
+                let by = self
+                    .deadlines
+                    .answer
+                    .checked_sub(DETACH_RECORD_RESERVE)
+                    .unwrap_or(self.deadlines.answer);
+                match tokio::time::timeout_at(
+                    by,
+                    record_detached(
+                        &self.orch,
+                        &self.request,
+                        &self.control,
+                        STEERED_WHILE_RUNNING,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(record)) => record,
+                    Ok(Err(error)) => {
+                        log::warn!(
+                            "run batch {} keeps its call for escalated message {}: it could not be recorded as detached ({error})",
+                            self.control.request_id,
+                            message.message_id
+                        );
+                        return None;
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "run batch {} keeps its call for escalated message {}: its detached record could not be written in time",
+                            self.control.request_id,
+                            message.message_id
+                        );
+                        return None;
+                    }
+                }
+            }
+        };
+        if let Err(error) =
+            detached::detach_inline(&record.db, &self.control.request_id, STEERED_WHILE_RUNNING)
+                .await
+        {
+            log::warn!("could not record run batch steering: {error}");
+        }
+        if let Some(held) = self.held.take() {
+            release_steered_hold(&self.orch, held).await;
+        }
+        log::info!(
+            "run batch {} answered its call early for escalated message {}; it keeps running detached",
+            self.control.request_id,
+            message.message_id
+        );
+        let text = detached::steered_answer_text(&self.control.handle(), &message.from);
+        let rx = self
+            .rx
+            .take()
+            .expect("an unanswered call holds its receiver");
+        spawn_detached_resolver(&self.orch, self.control.clone(), record, rx);
+        Some(self.finish(AnswerOutcome::Detached, run_envelope(text, Vec::new())))
     }
 
     /// Answer now with the batch's handle and let it run to its own end.
@@ -12397,6 +12642,7 @@ const DETACH_RECORD_RESERVE: std::time::Duration = std::time::Duration::from_mil
 
 impl Drop for CallAnswer {
     fn drop(&mut self) {
+        self.orch.open_run_calls.close(&self.control.request_id);
         if self.answered || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -12475,22 +12721,46 @@ async fn answer_call(
             .and_then(|run_id| orch.process_state.get_current_turn_id(run_id)),
         answered: false,
     };
+    // A call its turn issued itself may be answered early for an escalated
+    // message. A `cairn.run` from @cairn/sdk nested in a shell item carries no
+    // tool use id outside Codex, and answering it early would hand its script
+    // a handle without bringing the turn any nearer its tool boundary.
+    if let Some(run_id) = request.run_id.as_deref() {
+        if request.tool_use_id.is_some() || live_backend(orch, run_id).as_deref() == Some("codex") {
+            orch.open_run_calls.open(run_id, &call.control);
+        }
+    }
     let first = if deadlines.holds_past_grace() {
         deadlines.grace
     } else {
         deadlines.work
     };
-    // `None` once an item asked for the background: the call answers with the
-    // batch's handle now instead of waiting for its window.
+    // An item that asked for the background answers with the batch's handle
+    // now instead of waiting for its window, and so does an escalated message
+    // when the call can be answered early for it.
+    enum FirstWait {
+        Waited(Option<BatchAnswer>),
+        Background,
+        Steered,
+    }
     let control = call.control.clone();
-    let waited = tokio::select! {
-        answer = call.wait_until(first) => Some(answer),
-        () = control.backgrounded.notified() => None,
-    };
-    match waited {
-        Some(Some(answer)) => return call.answer(answer).await,
-        Some(None) => {}
-        None => return call.detach(BACKGROUND_REQUESTED).await,
+    loop {
+        let waited = tokio::select! {
+            biased;
+            answer = call.wait_until(first) => FirstWait::Waited(answer),
+            () = control.backgrounded.notified() => FirstWait::Background,
+            () = control.steered.notified() => FirstWait::Steered,
+        };
+        match waited {
+            FirstWait::Waited(Some(answer)) => return call.answer(answer).await,
+            FirstWait::Waited(None) => break,
+            FirstWait::Background => return call.detach(BACKGROUND_REQUESTED).await,
+            FirstWait::Steered => {
+                if let Some(reply) = call.detach_for_message().await {
+                    return reply;
+                }
+            }
+        }
     }
     call.never_parks = cannot_resume_in_place(orch, request).await;
     if deadlines.holds_past_grace() && call.control.facts().may_park && call.never_parks {
@@ -12514,8 +12784,10 @@ async fn answer_call(
                 call.control.request_id
             ),
         }
-        if let Some(answer) = call.wait_until(deadlines.work).await {
-            return call.answer(answer).await;
+        match call.wait_steerable(deadlines.work).await {
+            Ok(Some(answer)) => return call.answer(answer).await,
+            Ok(None) => {}
+            Err(reply) => return reply,
         }
     } else if deadlines.holds_past_grace() && call.control.facts().may_park {
         // Past grace with work time left: stay on the socket, but under the
@@ -12550,8 +12822,10 @@ async fn answer_call(
         call.arming = Some(Arming { gate, task });
         let answer = call.race_arming(deadlines.work).await;
         answer_timeline::record_phase("hold", started.elapsed());
-        if let Some(answer) = answer {
-            return call.answer(answer).await;
+        match answer {
+            Ok(Some(answer)) => return call.answer(answer).await,
+            Ok(None) => {}
+            Err(reply) => return reply,
         }
     }
     call.park(request).await
@@ -18383,6 +18657,184 @@ pub(crate) mod host_batch_tests {
         tokio::time::sleep(ms(500)).await;
         assert_eq!(tool_results_for_the_call(&orch).await, 1);
         assert_eq!(successor_turns(&orch).await, 1);
+    }
+
+    fn escalation() -> crate::messages::delivery::DirectMessageRef {
+        crate::messages::delivery::DirectMessageRef {
+            from: "cairn://p/proj/1/1/builder".into(),
+            message_id: "msg-1".into(),
+        }
+    }
+
+    /// The turn's transcript records its open `run` call `tool-1`, as a nudge
+    /// reads a turn in a tool call.
+    async fn seed_open_run_call(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-open','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+                (json!({"eventType": "assistant", "isError": false, "toolUses": [
+                    {"id": "tool-1", "name": "mcp__cairn__run", "input": declared_payload()}
+                ]})
+                .to_string(),),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A declared-timeout call held past grace on its socket, with an
+    /// escalated direct message sent to its job: the nudge's outcome, the
+    /// call's answer, how long it took to come, and the held row's id.
+    async fn escalate_to_a_held_call(
+        orch: &Orchestrator,
+        control: &std::sync::Arc<BatchControl>,
+        rx: tokio::sync::oneshot::Receiver<BatchAnswer>,
+    ) -> (
+        crate::messages::delivery::NudgeOutcome,
+        String,
+        Duration,
+        String,
+    ) {
+        use crate::messages::delivery::nudge_for_direct_message;
+        use crate::messages::queued::DeliveryUrgency;
+        seed_open_run_call(orch).await;
+        let request = call_request(declared_payload());
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            ms(100),
+            ms(200),
+            ms(60_000),
+            Some(ms(600_000)),
+        );
+        let call = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move { answer_call(&orch, &request, deadlines, control, rx).await }
+        });
+        let held = eventually(Duration::from_secs(3), || held_row(orch))
+            .await
+            .expect("past grace the call is held on its socket");
+
+        let escalated = Instant::now();
+        let outcome =
+            nudge_for_direct_message(orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
+                .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the call answers promptly, not at its declared timeout")
+            .unwrap();
+        (outcome, envelope_text(&text), escalated.elapsed(), held)
+    }
+
+    /// Bug sink #865: an escalated message to a turn whose `run` call declared
+    /// a timeout. The call is held open on its socket rather than parked, so
+    /// only answering it early lets the turn reach the tool boundary that
+    /// carries the message. It answers with the batch's handle, its held row
+    /// settles as answered so nothing resumes the turn for it, the batch is
+    /// not cancelled, and its result reaches the job as exactly one notice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_escalation_answers_a_held_run_call_early_and_its_batch_reports_once() {
+        let orch = env().await;
+        let control = BatchControl::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let (outcome, text, took, held) = escalate_to_a_held_call(&orch, &control, rx).await;
+
+        assert_eq!(
+            outcome,
+            crate::messages::delivery::NudgeOutcome::Steered {
+                calls: vec!["run".into()],
+                detached: vec![control.handle()],
+            }
+        );
+        assert_eq!(
+            text,
+            detached::steered_answer_text(&control.handle(), &escalation().from)
+        );
+        assert!(took < Duration::from_secs(5), "answered after {took:?}");
+        let (state, resolution): (String, String) = orch
+            .db
+            .local
+            .query_one(
+                "SELECT state, resolution_json FROM agent_waits WHERE id=?1",
+                (held,),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state, "resolved");
+        assert_eq!(
+            resolution,
+            crate::mcp::handlers::durable_suspend::DELIVERED_INLINE_OUTCOME
+        );
+        assert_eq!(successor_turns(&orch).await, 0, "nothing resumes the turn");
+        assert!(control.begin_settling(), "the batch was not cancelled");
+        assert!(
+            steer_open_calls(&orch, "run-1", &escalation()).is_empty(),
+            "an answered call is no longer open to steer"
+        );
+
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "the suite passed").await;
+        crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+        assert_eq!(successor_turns(&orch).await, 0);
+        assert_eq!(tool_results_for_the_call(&orch).await, 0);
+    }
+
+    /// The same with a `commit_msg`: answering the call early hands the
+    /// branch hold from the held row to the batch's detached row, which keeps
+    /// it until the batch settles, and the commit the batch reports is the
+    /// one its row and notice record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_escalation_keeps_a_committing_batchs_branch_hold_until_it_settles() {
+        let orch = env().await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE jobs SET branch='agent/steered' WHERE id='job-1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let holder = || async {
+            crate::orchestrator::base_advance::inflight_run_batch_on_branch(
+                &orch.db.local,
+                "job-1",
+                "agent/steered",
+            )
+            .await
+            .unwrap()
+            .map(|batch| batch.request_id)
+        };
+        let control = BatchControl::new(true);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let (outcome, text, _, _) = escalate_to_a_held_call(&orch, &control, rx).await;
+
+        assert!(
+            matches!(&outcome, crate::messages::delivery::NudgeOutcome::Steered { detached, .. } if detached.len() == 1),
+            "{outcome:?}"
+        );
+        assert!(text.contains(&control.handle()), "{text}");
+        assert_eq!(
+            holder().await.as_deref(),
+            Some(control.request_id.as_str()),
+            "the running batch still holds its branch after its call answered"
+        );
+        assert!(control.begin_settling(), "the batch was not cancelled");
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let output = format!("ok\n\u{2713} Committed changes ({commit}): steered work");
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, &output).await;
+        let recorded = orch
+            .db
+            .local
+            .query_text(
+                "SELECT commit_id FROM run_batch_detached WHERE request_id=?1",
+                (control.request_id.clone(),),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.as_deref(), Some(commit));
+        assert_eq!(holder().await, None, "settling released the hold");
     }
 }
 

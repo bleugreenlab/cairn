@@ -1696,11 +1696,18 @@ pub enum NudgeOutcome {
     QueuedForActiveTurn,
     /// The job's active turn was stopped, and it resumes with the content.
     Interrupted,
-    /// An escalated direct message reached a turn in the middle of its own
-    /// calls (`calls`, by tool name or wait label). It is delivered when they
-    /// return, at the turn's next tool boundary; a call that parks instead
-    /// returns early with its batch's handle. Nothing was cancelled.
-    Steered { calls: Vec<String> },
+    /// Content at `interrupt` reached a turn in the middle of its own calls
+    /// (`calls`, by tool name or wait label). It is delivered at the turn's
+    /// next tool boundary, once they have returned. For an escalated direct
+    /// message, each open `run` call whose batch runs on a machine was
+    /// answered early with its batch's handle; `detached` holds those batches'
+    /// addresses, and each keeps running and reports to the job as a notice.
+    /// Every other call returns in its own time, and a call that parks instead
+    /// is steered when its park lands. Nothing was cancelled.
+    Steered {
+        calls: Vec<String>,
+        detached: Vec<String>,
+    },
     /// A continuation was dispatched; it takes the content as it starts.
     Resumed,
     /// An escalated direct message ended the job's `waitFor` park, and it is
@@ -1734,7 +1741,12 @@ pub fn nudge_job_for_urgency(
 /// recipient at its next tool boundary and never cancels the recipient's work:
 ///
 /// - A turn in the middle of a tool call is left running, and the message is
-///   delivered when that call returns.
+///   delivered when that call returns. An open `run` call whose batch runs on
+///   a machine returns now: it is answered with its batch's
+///   `cairn:~/batches/<id>` handle while the batch runs on detached and
+///   reports to the job as a notice ([`crate::mcp::handlers::run::steer_open_calls`]).
+///   A declared `timeout` keeps such a call open for up to the batch ceiling
+///   rather than parking it, so without this the message would wait that long.
 /// - A turn that is only generating is interrupted
 ///   ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), which
 ///   cancels no batch, terminal, inline command, wait, or child run.
@@ -1843,7 +1855,14 @@ fn nudge_unobserved(
         // interrupt cancels one; ending a node's work is Stop's job alone.
         let calls = open_calls_of_head_turn_sync(&db, job_id);
         if !calls.is_empty() {
-            return Ok(NudgeOutcome::Steered { calls });
+            // An escalated direct message answers the turn's open `run`
+            // calls early so it reaches the tool boundary that carries the
+            // message; their batches keep running detached. Every other
+            // call, and any other sender's interrupt, returns in its own time.
+            let detached = message
+                .map(|message| crate::mcp::handlers::run::steer_open_calls(orch, &run_id, message))
+                .unwrap_or_default();
+            return Ok(NudgeOutcome::Steered { calls, detached });
         }
         crate::orchestrator::lifecycle::interrupt_turn_for_message(orch, &run_id)?;
 
@@ -1884,7 +1903,10 @@ fn nudge_unobserved(
                 })
                 .map(|waits| waits.labels)
                 .unwrap_or_default();
-                return Ok(NudgeOutcome::Steered { calls });
+                return Ok(NudgeOutcome::Steered {
+                    calls,
+                    detached: Vec::new(),
+                });
             }
             if let Some(labels) = crate::mcp::handlers::durable_suspend::steer_parked_waits(
                 orch, &db, job_id, &turn_id, message,
@@ -2717,8 +2739,47 @@ mod tests {
         assert_eq!(
             nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
             NudgeOutcome::Steered {
-                calls: vec!["run".into()]
+                calls: vec!["run".into()],
+                detached: Vec::new(),
             }
+        );
+    }
+
+    /// Only a `run` call is answered early for an escalation: a turn in any
+    /// other call reads the message when that call returns, and nothing
+    /// answers the call meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_escalate_to_a_turn_in_a_write_call_steers_at_its_return() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        set_head_turn(&db, "job-1", "running", None).await;
+        db.execute(
+            "INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+             VALUES ('ev-call', 'run-1', 'sess', 't-head', 1, 1, 'assistant',
+                     '{\"eventType\":\"assistant\",\"isError\":false,\"toolUses\":[{\"id\":\"toolu-write\",\"name\":\"mcp__cairn__write\",\"input\":{\"changes\":[]}}]}', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
+                .unwrap(),
+            NudgeOutcome::Steered {
+                calls: vec!["write".into()],
+                detached: Vec::new(),
+            }
+        );
+        assert_eq!(head_state(&db).await, "running", "the turn keeps its call");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM events WHERE event_type = 'tool_result'"
+            )
+            .await,
+            0,
+            "the open call is not answered"
         );
     }
 

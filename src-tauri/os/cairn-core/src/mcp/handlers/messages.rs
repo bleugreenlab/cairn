@@ -1494,13 +1494,36 @@ fn recipient_outcome(wake: RecipientWake) -> String {
         Ok(NudgeOutcome::Interrupted) => {
             "Its turn was interrupted and it is resuming with your message.".to_string()
         }
-        Ok(NudgeOutcome::Steered { calls }) if calls.is_empty() => {
+        Ok(NudgeOutcome::Steered { calls, detached }) if !detached.is_empty() => {
+            let batches = detached
+                .iter()
+                .map(|batch| format!("`{batch}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut outcome = format!(
+                "It was in the middle of a `run` call, which was answered early with its batch's \
+                 handle ({batches}) so your message reaches it now. The batch keeps running and \
+                 nothing was cancelled; its result reaches the recipient as a notice when it \
+                 settles."
+            );
+            if calls.len() > detached.len() {
+                outcome.push_str(&format!(
+                    " It also has other calls open ({}), and it reads your message once those \
+                     return. If they never return, stop the node with action:\"stop\".",
+                    calls.join(", ")
+                ));
+            } else {
+                outcome.push_str(" It is resuming with your message.");
+            }
+            outcome
+        }
+        Ok(NudgeOutcome::Steered { calls, .. }) if calls.is_empty() => {
             "It is in the middle of its own work; it reads your message at its next tool \
              boundary, and nothing it has running was cancelled. If it never gets there, \
              stop the node with action:\"stop\"."
                 .to_string()
         }
-        Ok(NudgeOutcome::Steered { calls }) => format!(
+        Ok(NudgeOutcome::Steered { calls, .. }) => format!(
             "It is in the middle of a tool call ({}); it reads your message when that call \
              returns, and nothing it has running was cancelled. If the call never returns, \
              stop the node with action:\"stop\".",

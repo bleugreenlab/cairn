@@ -772,6 +772,7 @@ impl OrchestratorBuilder {
                 crate::mcp::handlers::read::overlay::ProjectOverlayRegistry::default(),
             ),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
+            open_run_calls: Arc::default(),
             resolution_responses: Arc::default(),
             approval_keys: Arc::default(),
             page_renders: Arc::default(),
@@ -1479,6 +1480,9 @@ pub struct Orchestrator {
     /// several of its calls at once is interrupted once, after the last of them
     /// has had its handoff grace. Shared across clones behind the `Arc`.
     pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
+    /// The `run` calls still waiting on their batches that an escalated
+    /// message may answer early. Shared across clones behind the `Arc`.
+    pub(crate) open_run_calls: Arc<crate::mcp::handlers::run::OpenRunCalls>,
     /// Physical response transports retained until the provider acknowledges their result.
     pub(crate) resolution_responses:
         Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,

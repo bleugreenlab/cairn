@@ -1079,6 +1079,14 @@ pub(crate) fn detach_answer_text(handle: &str, reason: &str) -> String {
     )
 }
 
+/// What a call answers with when an escalated message from `from` steered it
+/// while its batch ran (tenet 1439): the turn reads the message next.
+pub(crate) fn steered_answer_text(handle: &str, from: &str) -> String {
+    format!(
+        "This batch is still running. This call answered early so an escalated message from {from} could reach you; it follows this result. Nothing was cancelled. When the batch settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it; cancel it there if the message means you no longer need it."
+    )
+}
+
 /// What a call answers with when its batch finished after a sibling call
 /// suspended its turn and its carrier ended the call with it. Nobody reads this
 /// reply; the result itself went to the job as a notice.

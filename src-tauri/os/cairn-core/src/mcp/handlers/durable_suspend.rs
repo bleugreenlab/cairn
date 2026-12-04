@@ -1402,6 +1402,48 @@ async fn settle_held_inline(db: &LocalDb, record: &Record) -> Result<HeldDeliver
     .map_err(|error| error.to_string())
 }
 
+/// Settle a held call that answered early with its batch's handle because an
+/// escalated message steered it (tenet 1439), BEFORE that reply leaves the
+/// host. The row resolves as delivered on the call's own socket whatever its
+/// turn's state, since the call has answered there; the batch's result now
+/// belongs to its detached row, written before this, which holds the branch
+/// until the batch settles. Releasing this row's own hold therefore serves a
+/// deferred replay only once no other hold remains. Reports whether the row
+/// was still held: a stop or an item's permission may have settled it first.
+pub(crate) async fn release_hold_answered_early(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+) -> Result<bool, String> {
+    let id = record.id.clone();
+    let released = db
+        .write(|c| {
+            let id = id.clone();
+            Box::pin(async move {
+                let before = wait_now(c, &id).await?;
+                let changed = c
+                    .execute(
+                        "UPDATE agent_waits SET state='resolved',resolution_json=?2,resolved_at=?3 \
+                         WHERE id=?1 AND state='pending' AND hold='inline'",
+                        params![
+                            id.as_str(),
+                            DELIVERED_INLINE_OUTCOME,
+                            chrono::Utc::now().timestamp_millis()
+                        ],
+                    )
+                    .await?;
+                moved_if_changed(c, &before, changed, "resolved").await?;
+                Ok(changed > 0)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if released && record.condition.holds_branch() {
+        crate::orchestrator::base_advance::on_branch_hold_released(orch, &record.job_id);
+    }
+    Ok(released)
+}
+
 /// Turn a held call into an ordinary park, in place: the same row stops
 /// being held, the turn yields, and the park is scheduled exactly as
 /// [`suspend`] schedules it. Fails when the row is no longer held (a stop or
