@@ -3319,13 +3319,9 @@ mod tests {
         let (sender, _link) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet
             .attach_advertised_executor(
-                advertisement,
-                Default::default(),
+                crate::fleet::ExecutorHello::current(advertisement),
                 sender,
                 false,
-                None,
-                None,
-                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .unwrap();
 

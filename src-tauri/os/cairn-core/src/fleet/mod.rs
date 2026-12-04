@@ -153,7 +153,7 @@ use health::{executor_link_status, held_request_key, EXECUTOR_LINK_STALE_AFTER_M
 use health::{join_runner_work, snapshot_work, EXECUTOR_TELEMETRY_STALE_AFTER_MS};
 use listener::{EnrolledRemoteRecord, ExecutorListenerPublication};
 pub use listener::{
-    ExecutorDisconnectOrigin, LinkRemediation, LinkStallBounds, LinkStallCause,
+    ExecutorDisconnectOrigin, ExecutorHello, LinkRemediation, LinkStallBounds, LinkStallCause,
     ListenerRotationControl, ListenerRotationPendingMachine, ListenerRotationStatus,
     StalledLinkAbandonment,
 };

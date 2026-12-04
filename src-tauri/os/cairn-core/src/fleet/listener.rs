@@ -242,6 +242,30 @@ impl Default for ExecutorListenerPublication {
     }
 }
 
+/// What a machine's Hello told the runner about itself, attached as one.
+pub struct ExecutorHello {
+    pub advertisement: ExecutorAdvertisement,
+    pub warm_roots: cairn_common::executor_protocol::WarmRootInventory,
+    pub executor_build_id: Option<String>,
+    pub last_update: Option<UpdateReport>,
+    pub peer_protocol: cairn_common::executor_protocol::PeerProtocol,
+}
+
+impl ExecutorHello {
+    /// A Hello carrying only `advertisement`, from a machine that speaks the
+    /// runner's own protocol version and reports no warm roots, build id or
+    /// last update.
+    pub fn current(advertisement: ExecutorAdvertisement) -> Self {
+        Self {
+            advertisement,
+            warm_roots: Default::default(),
+            executor_build_id: None,
+            last_update: None,
+            peer_protocol: cairn_common::executor_protocol::PeerProtocol::CURRENT,
+        }
+    }
+}
+
 impl Fleet {
     pub fn attach_executor(&self, sender: mpsc::UnboundedSender<ExecutorMessage>) -> u64 {
         self.attach_colocated_advertising(sender, Vec::new())
@@ -323,16 +347,8 @@ impl Fleet {
         // The colocated machine pins no listener certificate and places no
         // rotation hold, so the one failure a remote attach can report cannot
         // arise here.
-        self.attach_advertised_executor(
-            advertisement,
-            Default::default(),
-            sender,
-            true,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
-        )
-        .expect("a colocated attach places no listener rotation hold and cannot fail")
+        self.attach_advertised_executor(ExecutorHello::current(advertisement), sender, true)
+            .expect("a colocated attach places no listener rotation hold and cannot fail")
     }
 
     /// Attach a machine with what its Hello said: its advertisement and every
@@ -340,14 +356,17 @@ impl Fleet {
     /// machine that has just attached as colder than it is.
     pub fn attach_advertised_executor(
         &self,
-        advertisement: ExecutorAdvertisement,
-        warm_roots: cairn_common::executor_protocol::WarmRootInventory,
+        hello: ExecutorHello,
         sender: mpsc::UnboundedSender<ExecutorMessage>,
         colocated: bool,
-        executor_build_id: Option<String>,
-        last_update: Option<UpdateReport>,
-        peer_protocol: cairn_common::executor_protocol::PeerProtocol,
     ) -> Result<u64, String> {
+        let ExecutorHello {
+            advertisement,
+            warm_roots,
+            executor_build_id,
+            last_update,
+            peer_protocol,
+        } = hello;
         let executor_id = advertisement.identity.executor_id.clone();
         // The connection is addressed by the name this runner enrolled the
         // machine under, not by the label its own executor.json carries. The

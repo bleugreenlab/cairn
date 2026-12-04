@@ -10447,6 +10447,11 @@ pub struct LearnedResourceEstimate {
 /// it; the runner records the refusal under that room's sequence and offers
 /// elsewhere or waits for the next room, as it does for any decline. Both
 /// mixes fail closed.
+///
+/// cairn/8181 does not move the number. The runner attaches a machine from
+/// one value holding what its Hello said, instead of passing each part as its
+/// own argument. No frame, field or interpretation changes; a runner talking
+/// to an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above

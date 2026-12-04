@@ -1157,7 +1157,7 @@ mod resident_callback_tests {
         std::mem::forget(receiver);
         orch.fleet
             .attach_advertised_executor(
-                ExecutorAdvertisement {
+                crate::fleet::ExecutorHello::current(ExecutorAdvertisement {
                     identity: ExecutorIdentity {
                         device_id: format!("{executor_id}-device"),
                         executor_id: executor_id.into(),
@@ -1190,13 +1190,9 @@ mod resident_callback_tests {
                     facts_stale_refresh_blocked: None,
                     last_refresh: None,
                     node_scratches: Vec::new(),
-                },
-                Default::default(),
+                }),
                 sender,
                 colocated,
-                None,
-                None,
-                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .unwrap();
     }

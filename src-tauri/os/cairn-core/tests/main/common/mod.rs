@@ -1035,13 +1035,12 @@ pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
         let next = orch
             .fleet
             .attach_advertised_executor(
-                hello,
-                link.warm_roots.whole(&Arc::new(link.pool.warm_roots())),
+                cairn_core::internal::fleet::ExecutorHello {
+                    warm_roots: link.warm_roots.whole(&Arc::new(link.pool.warm_roots())),
+                    ..cairn_core::internal::fleet::ExecutorHello::current(hello)
+                },
                 link.tx.clone(),
                 link.colocated,
-                None,
-                None,
-                cairn_common::executor_protocol::PeerProtocol::CURRENT,
             )
             .expect("re-attach the test executor");
         link.generation.store(next, Ordering::Release);
@@ -1215,13 +1214,12 @@ fn attach_executor(
     let warm_roots = Arc::new(cairn_exec::warm_roots::WarmRootTracker::default());
     let attached_generation = core_pool
         .attach_advertised_executor(
-            hello,
-            warm_roots.whole(&Arc::new(executor_pool.warm_roots())),
+            cairn_core::internal::fleet::ExecutorHello {
+                warm_roots: warm_roots.whole(&Arc::new(executor_pool.warm_roots())),
+                ..cairn_core::internal::fleet::ExecutorHello::current(hello)
+            },
             tx,
             colocated,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach the test executor");
     generation.store(attached_generation, Ordering::Release);

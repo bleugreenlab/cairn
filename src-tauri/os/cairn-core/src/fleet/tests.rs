@@ -47,13 +47,9 @@ fn a_connection_is_refused_when_its_cutover_hold_cannot_be_recorded() {
 
     assert!(fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(entry.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
-            false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT
+            false
         )
         .is_err());
 
@@ -1622,13 +1618,9 @@ async fn the_supervisors_verdict_that_a_machine_is_gone_resolves_its_held_work()
 fn dial_remote(pool: &Fleet, executor_id: &str) -> u64 {
     let (_, connection) = fleet_entry(executor_id, "linux", 0, &[]);
     pool.attach_advertised_executor(
-        Arc::unwrap_or_clone(connection.advertisement),
-        Default::default(),
+        ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement)),
         connection.sender,
         false,
-        None,
-        None,
-        cairn_common::executor_protocol::PeerProtocol::CURRENT,
     )
     .expect("attach")
 }
@@ -1806,13 +1798,12 @@ async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() 
     let (_, connection) = fleet_entry("fedora", "linux", 0, &[]);
     let first = pool
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(connection.advertisement),
-            Default::default(),
+            ExecutorHello {
+                peer_protocol: older,
+                ..ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement))
+            },
             connection.sender,
             false,
-            None,
-            None,
-            older,
         )
         .expect("attach");
     let key = ("request".to_string(), "attempt".to_string());
@@ -2359,9 +2350,9 @@ async fn an_older_executor_is_gated_on_the_reservation_resolved_for_it() {
     if placing.is_finished() {
         panic!(
             "offered to, or refused for, an executor that waits on its update: {:?}",
-            placing
-                .await
-                .map(|placed| placed.map(|placement| placement.selected.executor_id))
+            placing.await.map(|placed| placed
+                .map(|placement| placement.selected.executor_id)
+                .map_err(|error| format!("{error:?}")))
         );
     }
 
@@ -6689,13 +6680,9 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
     fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(entry.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     let selects = |name: &str| {
@@ -6742,13 +6729,9 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     let (_, stray) = fleet_entry("dialed-in", "linux", 0, &[]);
     fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(stray.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(stray.advertisement)),
             stray.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     assert_eq!(
@@ -8663,13 +8646,9 @@ async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its
     let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
     let generation = fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(entry.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(entry.advertisement)),
             entry.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("fedora attaches");
     assert!(fleet.disconnect_advertised_executor("fedora", generation));
@@ -8711,13 +8690,9 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     let (_, first) = fleet_entry("sp1", "linux", 0, &[]);
     let generation = fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(first.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(first.advertisement)),
             first.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("generation 1 attaches");
     assert!(fleet.disconnect_advertised_executor("sp1", generation));
@@ -8742,13 +8717,9 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     let (_, second) = fleet_entry("sp1", "linux", 0, &[]);
     let later = fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(second.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(second.advertisement)),
             second.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("generation 2 attaches");
 
@@ -9944,13 +9915,9 @@ fn executor_health_separates_the_runner_own_executor_from_enrolled_ones() {
     pool.attach_executor(colocated_sender);
     let (_, managed) = fleet_entry("managed", "linux", 0, &[]);
     pool.attach_advertised_executor(
-        Arc::unwrap_or_clone(managed.advertisement),
-        Default::default(),
+        ExecutorHello::current(Arc::unwrap_or_clone(managed.advertisement)),
         managed.sender,
         false,
-        None,
-        None,
-        cairn_common::executor_protocol::PeerProtocol::CURRENT,
     )
     .expect("attach");
 
@@ -10698,13 +10665,9 @@ fn empty_first_snapshot_reconciles_stale_persisted_route_without_public_change()
     let (_, connection) = fleet_entry(&executor_id, "macos", 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(connection.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(connection.advertisement)),
             connection.sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach");
     assert!(!pool.set_executor_snapshot(
@@ -11882,13 +11845,9 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(advertised.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     orch.fleet.announce_room_for_test("remote", generation);
@@ -13705,16 +13664,15 @@ fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
     let (_, entry) = fleet_entry("gap", "linux", 0, &[]);
     let generation = fleet
         .attach_advertised_executor(
-            (*entry.advertisement).clone(),
-            WarmRootInventory {
-                revision: 2,
-                repositories: vec![test_warm_roots("repo", &["a1"])],
+            ExecutorHello {
+                warm_roots: WarmRootInventory {
+                    revision: 2,
+                    repositories: vec![test_warm_roots("repo", &["a1"])],
+                },
+                ..ExecutorHello::current((*entry.advertisement).clone())
             },
             sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     while frames.try_recv().is_ok() {}
@@ -15613,13 +15571,9 @@ fn residency_queue_attach_on(
     let (_, advertised) = fleet_entry(id, os, 0, &[]);
     let generation = pool
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(advertised.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             id == COLOCATED_EXECUTOR_ID,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .unwrap();
     measured_at(
@@ -19379,13 +19333,9 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     let generation = orch
         .fleet
         .attach_advertised_executor(
-            Arc::unwrap_or_clone(advertised.advertisement),
-            Default::default(),
+            ExecutorHello::current(Arc::unwrap_or_clone(advertised.advertisement)),
             sender,
             false,
-            None,
-            None,
-            cairn_common::executor_protocol::PeerProtocol::CURRENT,
         )
         .expect("attach an enrolled machine");
     orch.fleet.announce_room_for_test("remote", generation);
