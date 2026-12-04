@@ -10469,6 +10469,12 @@ pub struct LearnedResourceEstimate {
 /// only slower. Other commands have no build cache and now report unmeasured
 /// distance rather than claiming prepared warmth. A disk-only seal provenance
 /// marker rejects historical raw-HEAD observations; it adds no wire field.
+///
+/// cairn/8188 does not move the number. The runner now adds
+/// `CARGO_INCREMENTAL=0` to a configured check item's existing `env` list when
+/// the item does not name it. That is a value in a field every executor already
+/// passes to the process unchanged, so an older executor runs the check exactly
+/// as a newer one does; no frame, field or interpretation changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
 
 /// The version `build.rs` derived from the paragraphs above

@@ -413,6 +413,24 @@ pub(crate) fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Default `CARGO_INCREMENTAL=0` into a configured check process's environment,
+/// leaving an explicit value the check set itself untouched.
+///
+/// A check lane's cell last built some other revision more often than not, and
+/// on a crate the size of cairn-core rustc's incremental bookkeeping against
+/// state that does not match costs several times a plain compile, writes
+/// gigabytes of `incremental/`, and raises peak memory (see
+/// docs/measurements/check-compile-incremental-2026-12.md). Setting it here
+/// rather than in a project's wrapper script reaches raw `cargo` commands and
+/// any onboarded project's Rust checks too. Agent and developer builds never
+/// pass through here, so they keep cargo's incremental default.
+pub(crate) fn default_check_compile_env(env: &mut Vec<(String, String)>) {
+    const CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
+    if !env.iter().any(|(key, _)| key == CARGO_INCREMENTAL) {
+        env.push((CARGO_INCREMENTAL.to_string(), "0".to_string()));
+    }
+}
+
 /// Every `*_CONTENT` transport a check batch may carry, paired with the
 /// script-facing variable naming the file the fleet writes its content to.
 /// The fleet and the impact slice both read this one list, so a transport added

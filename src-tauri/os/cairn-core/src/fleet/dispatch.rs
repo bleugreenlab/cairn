@@ -2352,6 +2352,7 @@ impl Fleet {
             // What can: evidence that the check's tree has stopped making
             // progress. See `WRITE_CHECK_SILENCE_BOUND_MS`.
             item.silence_bound_ms = silence_bound_ms;
+            crate::execution::checks::default_check_compile_env(&mut item.env);
             for (content_env, file_env) in crate::execution::checks::CHECK_CONTENT_TRANSPORTS {
                 if let Some(index) = item.env.iter().position(|(key, _)| key == content_env) {
                     let (_, contents) = item.env.remove(index);

@@ -5964,7 +5964,64 @@ fn check_batches_materialize_content_environment() {
     assert_eq!(batch.files[0].contents, "src/lib.rs");
     assert_eq!(batch.files[1].env, "CAIRN_CHECK_BASE_CONTENT");
     assert_eq!(batch.files[1].contents, "{\"src/lib.rs\":\"base\"}");
-    assert_eq!(batch.items[0].env, vec![("PRESERVED".into(), "yes".into())]);
+    assert_eq!(
+        batch.items[0].env,
+        vec![
+            ("PRESERVED".into(), "yes".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+        ]
+    );
+}
+
+fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
+    ProcessBatchItem {
+        header: "compile".into(),
+        stream_id: "compile".into(),
+        execution: ProcessBatchExecution::Direct,
+        program: "cargo".into(),
+        args: vec!["check".into()],
+        env,
+        stdin: None,
+        timeout_ms: 0,
+        silence_bound_ms: 0,
+        command_resource_identity: None,
+        verdict_environment_names: Vec::new(),
+        sandbox_mode: None,
+    }
+}
+
+/// A raw `cargo` check compiles non-incrementally without a wrapper script of
+/// its own to say so.
+#[test]
+fn check_process_batch_defaults_cargo_incremental_off() {
+    let batch = Fleet::check_process_batch(
+        vec![env_only_check_item(Vec::new())],
+        None,
+        None,
+        Fleet::WRITE_CHECK_SILENCE_BOUND_MS,
+    );
+    assert_eq!(
+        batch.items[0].env,
+        vec![("CARGO_INCREMENTAL".into(), "0".into())]
+    );
+}
+
+/// A check that chose its own incremental mode keeps it, once.
+#[test]
+fn check_process_batch_preserves_an_explicit_cargo_incremental() {
+    let batch = Fleet::check_process_batch(
+        vec![env_only_check_item(vec![(
+            "CARGO_INCREMENTAL".into(),
+            "1".into(),
+        )])],
+        None,
+        None,
+        Fleet::REVIEW_CHECK_SILENCE_BOUND_MS,
+    );
+    assert_eq!(
+        batch.items[0].env,
+        vec![("CARGO_INCREMENTAL".into(), "1".into())]
+    );
 }
 
 #[test]
