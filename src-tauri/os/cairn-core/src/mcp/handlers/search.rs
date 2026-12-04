@@ -53,8 +53,8 @@ pub fn render_tree_grep(
         }
         None => None,
     };
-    let show_line_numbers = payload.line_numbers.unwrap_or(true);
-    let mut collected: Vec<GrepLine> = Vec::new();
+    let shape = LineShape::for_payload(payload)?;
+    let mut tree = CollectedTree::default();
     for (path, bytes) in files {
         let path_ref = Path::new(path);
         if glob.as_ref().is_some_and(|matcher| {
@@ -65,6 +65,7 @@ pub fn render_tree_grep(
         }) {
             continue;
         }
+        tree.files_selected += 1;
         if file_types
             .as_ref()
             .is_some_and(|types| !types.matched(path_ref, false).is_whitelist())
@@ -79,19 +80,69 @@ pub fn render_tree_grep(
             GrepSource::Bytes(bytes),
             output_mode,
             None,
-            &mut collected,
+            &mut tree.lines,
         )?;
     }
-    Ok(window_grep_lines(
-        collected,
+    Ok(finish_tree_grep(tree, payload, output_mode, &shape))
+}
+
+/// A tree grep's collected lines, plus how many files its glob selected — the
+/// one fact that tells "the pattern hit nothing" from "nothing was searched".
+#[derive(Debug, Default)]
+struct CollectedTree {
+    lines: Vec<GrepLine>,
+    /// Files that passed the glob. The in-memory set counts before its file-type
+    /// filter; the filesystem walk counts what the walker yields, which is the
+    /// same set when a glob is present, because a whitelist override match in
+    /// `ignore` short-circuits its type and ignore-file filters.
+    files_selected: usize,
+}
+
+/// The finalization both tree producers share: window the lines, then, when a
+/// glob selected no file at all, say that instead of reporting a pattern that
+/// found nothing in files it never searched.
+fn finish_tree_grep(
+    tree: CollectedTree,
+    payload: &GrepPayload,
+    output_mode: &str,
+    shape: &LineShape,
+) -> GrepWindow {
+    let mut window = window_grep_lines(
+        tree.lines,
         &payload.pattern,
         output_mode,
-        show_line_numbers,
+        payload.line_numbers.unwrap_or(true),
         payload.offset.unwrap_or(0) as usize,
         payload.head_limit,
         grep_context_window(payload),
-        &LineShape::for_payload(payload)?,
-    ))
+        shape,
+    );
+    if let Some(glob) = payload.glob.as_deref() {
+        if tree.files_selected == 0 {
+            window.body = grep_glob_no_files_body(glob, &payload.pattern);
+        }
+    }
+    window
+}
+
+/// The body a tree grep renders when its glob selected no files, so the pattern
+/// was never searched. Distinct from [`grep_no_matches_body`]: an empty grep
+/// over zero files says nothing about the pattern, and reporting it as "no
+/// matches" sends a reader to fix a pattern that was never the problem.
+///
+/// A glob carrying whitespace is most often a query modifier joined with a space
+/// instead of `&` (`glob=**/*.rs output_mode=content`), which silently becomes
+/// part of the glob; the body names that likely cause.
+pub(crate) fn grep_glob_no_files_body(glob: &str, pattern: &str) -> String {
+    let mut body =
+        format!("glob '{glob}' matched no files, so pattern '{pattern}' searched nothing");
+    if glob.chars().any(char::is_whitespace) {
+        body.push_str(
+            "\nThe glob contains whitespace: if a space was meant to separate query keys, \
+             separate them with '&' instead.",
+        );
+    }
+    body
 }
 
 fn should_walk_entry(entry_path: &Path, walk_root: &Path, deny_read: &[PathBuf]) -> bool {
@@ -386,38 +437,25 @@ pub(crate) async fn handle_grep(
     }
 
     let output_mode = output_mode.to_string();
-    let show_line_numbers = payload.line_numbers.unwrap_or(true);
-    let offset = payload.offset.unwrap_or(0) as usize;
-    let head_limit = payload.head_limit;
-    let pattern = payload.pattern.clone();
-    let context = grep_context_window(&payload);
     let shape = LineShape::for_payload(&payload)?;
     let deny_read = orch.sandbox_deny_read();
 
     let walk_mode = output_mode.clone();
+    let walk_payload = payload.clone();
     // Collect structurally and window before rendering: the cap counts matches,
     // and only `GrepLine::is_match` can tell a match from its context once line
     // numbers are off.
     let result = tokio::time::timeout(
         GREP_TIMEOUT,
         tokio::task::spawn_blocking(move || {
-            let limits = GrepWalkLimits::for_payload(&payload);
-            grep_collect_tree(payload, &search_path, &walk_mode, deny_read, limits)
+            let limits = GrepWalkLimits::for_payload(&walk_payload);
+            grep_collect_tree(walk_payload, &search_path, &walk_mode, deny_read, limits)
         }),
     )
     .await;
 
     match result {
-        Ok(Ok(Ok(collected))) => Ok(window_grep_lines(
-            collected,
-            &pattern,
-            &output_mode,
-            show_line_numbers,
-            offset,
-            head_limit,
-            context,
-            &shape,
-        )),
+        Ok(Ok(Ok(tree))) => Ok(finish_tree_grep(tree, &payload, &output_mode, &shape)),
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(format!("grep task failed: {}", e)),
         Err(_) => Err(format!("grep timed out after {:?}", GREP_TIMEOUT)),
@@ -1545,9 +1583,9 @@ fn grep_search_with_limits(
     limits: GrepWalkLimits,
 ) -> Result<String, String> {
     let (before, after) = grep_context_window(&payload);
-    let collected = grep_collect_tree(payload, search_path, output_mode, deny_read, limits)?;
+    let tree = grep_collect_tree(payload, search_path, output_mode, deny_read, limits)?;
     Ok(render_grep_lines(
-        collected,
+        tree.lines,
         output_mode,
         show_line_numbers,
         false,
@@ -1566,7 +1604,7 @@ fn grep_collect_tree(
     output_mode: &str,
     deny_read: Vec<PathBuf>,
     limits: GrepWalkLimits,
-) -> Result<Vec<GrepLine>, String> {
+) -> Result<CollectedTree, String> {
     use ignore::WalkBuilder;
 
     let matcher = build_grep_matcher(&payload)?;
@@ -1605,7 +1643,7 @@ fn grep_collect_tree(
         search_path
     };
 
-    let mut collected: Vec<GrepLine> = Vec::new();
+    let mut tree = CollectedTree::default();
     let timeout = limits.timeout;
     let deadline = Instant::now() + timeout;
 
@@ -1628,6 +1666,7 @@ fn grep_collect_tree(
             continue;
         }
 
+        tree.files_selected += 1;
         let path = entry.path().to_path_buf();
         let relative = path
             .strip_prefix(base_path)
@@ -1646,7 +1685,7 @@ fn grep_collect_tree(
             GrepSource::Path(&path, control),
             output_mode,
             cap,
-            &mut collected,
+            &mut tree.lines,
         ) {
             if limits.cancelled.load(Ordering::Relaxed)
                 || Instant::now() >= deadline
@@ -1658,7 +1697,7 @@ fn grep_collect_tree(
         }
     }
 
-    Ok(collected)
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -2106,7 +2145,7 @@ mod tests {
         let show = payload.line_numbers.unwrap_or(true);
         let offset = payload.offset.unwrap_or(0) as usize;
         let limits = GrepWalkLimits::for_payload(payload);
-        let collected = grep_collect_tree(payload.clone(), &file, &mode, Vec::new(), limits)?;
+        let collected = grep_collect_tree(payload.clone(), &file, &mode, Vec::new(), limits)?.lines;
         Ok(window_grep_lines(
             collected,
             &payload.pattern,
@@ -2288,5 +2327,69 @@ mod tests {
             rendered,
             fs_single_file_grep("alpha\nbeta\n", "f.txt", &payload).unwrap()
         );
+    }
+
+    /// A glob that selects no file never runs the pattern, and both tree
+    /// producers — the in-memory set and the filesystem walk — say so instead of
+    /// reporting "no matches". A glob that selects files the pattern misses still
+    /// reports no matches, so the two absences stay distinguishable.
+    #[test]
+    fn a_glob_selecting_no_files_is_not_reported_as_no_matches() {
+        let files = vec![("src/a.rs".to_string(), b"alpha\n".to_vec())];
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "alpha\n").unwrap();
+        let both = |payload: &GrepPayload| -> [GrepWindow; 2] {
+            let mode = payload
+                .output_mode
+                .as_deref()
+                .unwrap_or("files_with_matches");
+            let tree = grep_collect_tree(
+                payload.clone(),
+                dir.path(),
+                mode,
+                Vec::new(),
+                GrepWalkLimits::for_payload(payload),
+            )
+            .unwrap();
+            let shape = LineShape::for_payload(payload).unwrap();
+            [
+                render_tree_grep(&files, payload).unwrap(),
+                finish_tree_grep(tree, payload, mode, &shape),
+            ]
+        };
+
+        let mut payload = grep_payload("alpha");
+        payload.glob = Some("*.py".to_string());
+        for window in both(&payload) {
+            assert!(
+                window.body.starts_with("glob '*.py' matched no files"),
+                "{}",
+                window.body
+            );
+            assert!(!window.body.contains(&grep_no_matches_body("alpha")));
+            assert_eq!((window.file_count, window.total_units), (0, 0));
+        }
+
+        // A modifier joined with a space instead of `&` lands inside the glob.
+        payload.glob = Some("**/*.rs output_mode=content".to_string());
+        payload.output_mode = Some("content".to_string());
+        for window in both(&payload) {
+            assert!(
+                window
+                    .body
+                    .starts_with("glob '**/*.rs output_mode=content' matched no files"),
+                "{}",
+                window.body
+            );
+            assert!(window.body.contains("whitespace"), "{}", window.body);
+            assert_eq!(window.match_count, Some(0));
+        }
+
+        let mut payload = grep_payload("absent");
+        payload.glob = Some("*.rs".to_string());
+        for window in both(&payload) {
+            assert_eq!(window.body, grep_no_matches_body("absent"));
+        }
     }
 }

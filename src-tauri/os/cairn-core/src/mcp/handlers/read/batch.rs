@@ -389,10 +389,35 @@ async fn produce_segment(
     }
     // A read mutates nothing and shows what it returned, so a request with
     // one meaning is read in that form and the header names each change.
-    let (normalized, mut adjustments) = cairn_common::query::normalize_read_target(target);
+    let requested_target = target;
+    // Modifier applicability belongs to the resolved resource's contract.
+    let resolved = if crate::resources::mutations::is_home_relative_target(target) {
+        match crate::resources::resolve_home_relative_resource_uri(&orch.db, request, target).await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return Produced::Segment(error_segment(target, error)),
+        }
+    } else {
+        target.to_string()
+    };
+    let (normalized, mut adjustments) = match cairn_common::query::normalize_read_target(&resolved)
+    {
+        Ok(normalized) => normalized,
+        Err(error) => return Produced::Segment(error_segment(target, error)),
+    };
     let target = normalized.as_str();
     if is_cairn_resource_target(target) {
-        let segment = produce_resource_segment(orch, request, read_cursors, target).await;
+        let mut segment = produce_resource_segment(orch, request, read_cursors, target).await;
+        if crate::resources::mutations::is_home_relative_target(requested_target) {
+            let identity = requested_target
+                .split('?')
+                .next()
+                .unwrap_or(requested_target);
+            segment.meta.uri = match target.split_once('?') {
+                Some((_, query)) => format!("{identity}?{query}"),
+                None => identity.to_string(),
+            };
+        }
         return with_adjustments(Produced::Segment(segment), &adjustments);
     }
     if target.starts_with("file:") {
@@ -1698,6 +1723,39 @@ mod tests {
         }
         // The collection is the run's project's: its seeded issue is listed.
         assert!(envelope.text.contains("First"), "{}", envelope.text);
+        exec(
+            &orch,
+            "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
+             VALUES ('fc-relative', 'job-rb', 'src/keep.rs', 'modified', 1, 0, 1)",
+        ).await;
+        let envelope = read_batch_envelope_for_run(
+            &orch,
+            serde_json::json!([
+                "cairn:@/1/changed?grep=keep glob=*.rs",
+                "cairn:@/1/changed?grep=keep&glob=*.rs",
+                "cairn:@/issues?grep=First&output_mode=files_with_matches head_limit=1"
+            ]),
+            Some("run-rb"),
+        )
+        .await;
+        assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
+        assert_eq!(
+            envelope.segments[0].match_count,
+            Some(1),
+            "{}",
+            envelope.text
+        );
+        assert_eq!(
+            envelope.segments[0].match_count,
+            envelope.segments[1].match_count
+        );
+        assert!(!envelope.segments[0].adjustments.is_empty());
+        assert_eq!(
+            envelope.segments[2].match_count,
+            Some(1),
+            "{}",
+            envelope.text
+        );
     }
 
     async fn seed_eras(orch: &Orchestrator, count: i64) {
@@ -2068,7 +2126,7 @@ mod tests {
 
         let text = read_batch_text(
             &orch,
-            serde_json::json!(["cairn://p/RB/1?grep=First&offset=0&limit=5"]),
+            serde_json::json!(["cairn://p/RB/1?grep=First offset=0 limit=5"]),
         )
         .await;
         assert!(
@@ -2159,6 +2217,62 @@ mod tests {
             "{}",
             envelope.text
         );
+
+        std::fs::write(
+            worktree.path().join("src/deep/specimens.rs"),
+            "before\nchartered\nfn normalize_keys() {}\ntoolSummary\na\nb\nafter\n",
+        )
+        .unwrap();
+        for (spaced, explicit) in [
+            (
+                "grep=chartered&glob=**/*.rs output_mode=content head_limit=10",
+                "grep=chartered&glob=**/*.rs&output_mode=content&head_limit=10",
+            ),
+            (
+                "grep=fn normalize_keys -A=45",
+                "grep=fn normalize_keys&-A=45",
+            ),
+            (
+                "grep=toolSummary&glob=**/*.rs output_mode=content head_limit=15",
+                "grep=toolSummary&glob=**/*.rs&output_mode=content&head_limit=15",
+            ),
+            ("grep=a|b -C=12 head_limit=4", "grep=a|b&-C=12&head_limit=4"),
+        ] {
+            let request = McpCallbackRequest {
+                payload: serde_json::json!({
+                    "paths": [format!("file:src?{spaced}"), format!("file:src?{explicit}")],
+                    "include_bodies": true
+                }),
+                ..request.clone()
+            };
+            let result = handle_read_batch(&orch, &request, &cursors).await;
+            let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+            assert!(!envelope.text.contains("[error]"), "{}", envelope.text);
+            let bodies = envelope.bodies.unwrap();
+            let content = |index: usize| {
+                let prefix = envelope.segments[index].adjustments.join("\n");
+                if prefix.is_empty() {
+                    bodies[index].as_str()
+                } else {
+                    bodies[index].strip_prefix(&format!("{prefix}\n")).unwrap()
+                }
+            };
+            assert_eq!(content(0), content(1), "{spaced}");
+            assert!(envelope.segments[0].match_count.unwrap() > 0, "{spaced}");
+            assert!(!envelope.segments[0].adjustments.is_empty(), "{spaced}");
+            assert!(envelope.text.contains("Adjusted:"), "{}", envelope.text);
+        }
+        let request = McpCallbackRequest {
+            payload: serde_json::json!({ "paths": [
+                "file:src?grep=chartered head_limit=4&head_limit=5",
+                "file:src?grep=chartered"
+            ]}),
+            ..request
+        };
+        let result = handle_read_batch(&orch, &request, &cursors).await;
+        let envelope: ReadBatchEnvelope = serde_json::from_str(&result).unwrap();
+        assert_eq!(envelope.segments[0].kind, SegmentKind::Error);
+        assert_ne!(envelope.segments[1].kind, SegmentKind::Error);
     }
 
     async fn seed_project_terminal(orch: &Orchestrator) {

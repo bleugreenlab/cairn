@@ -126,6 +126,130 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
     cairn_uri::query::encode_query_params(params)
 }
 
+/// Read modifiers shared by normalization and the affordance renderer.
+/// The value grammar is deliberately narrow: an invalid suffix remains text.
+pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
+    ("grep", "text", false),
+    ("-i", "bool", false),
+    ("-n", "bool", false),
+    ("multiline", "bool", false),
+    ("-A", "N", false),
+    ("-B", "N", false),
+    ("-C", "N", false),
+    ("context", "N", false),
+    ("head_limit", "N", false),
+    ("head_offset", "N", false),
+    ("only_matching", "flag", false),
+    ("offset", "signed", false),
+    ("limit", "N", false),
+    ("output_mode", "content|files_with_matches|count", false),
+    ("glob", "glob", true),
+    ("branch", "text", true),
+    ("type", "text", true),
+    ("outline", "flag", true),
+    ("ast", "text", true),
+    ("char_offset", "N", true),
+    ("issue_history", "true|verbose", true),
+];
+
+pub fn read_modifier_label(key: &str, grammar: &str) -> String {
+    match grammar {
+        "flag" => key.to_string(),
+        "bool" => format!("{key}[=true|false|1|0]"),
+        "signed" | "N" => format!("{key}=N"),
+        "text" | "glob" => format!("{key}=VALUE"),
+        values => format!("{key}={values}"),
+    }
+}
+
+/// Split only a contiguous valid suffix, never words inside a literal.
+/// Conflicting explicit values refuse this target rather than choosing one.
+fn normalize_read_modifiers(
+    identity: &str,
+    params: &mut [QueryParam],
+) -> Result<(Vec<QueryParam>, Vec<crate::adjustment::Adjustment>), String> {
+    let file = identity.starts_with("file:");
+    let contract = cairn_uri::parse_uri(identity)
+        .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok())
+        .and_then(|resource| crate::contract::contract_for(resource.kind()));
+    let mut mapped = Vec::new();
+    let mut adjustments = Vec::new();
+    for param in params.iter_mut() {
+        // These are language payloads with an explicitly literal contract,
+        // not percent-decoded read-view values.
+        if cairn_uri::query::RAW_VALUE_KEYS.contains(&param.key.as_str()) {
+            continue;
+        }
+        loop {
+            let value = param.value.trim_end();
+            let Some(at) = value.rfind(char::is_whitespace) else {
+                break;
+            };
+            let token = &value[at + 1..];
+            let (key, suffix) = token.split_once('=').unwrap_or((token, ""));
+            let Some((_, grammar, file_only)) = READ_MODIFIERS.iter().find(|(k, _, _)| *k == key)
+            else {
+                break;
+            };
+            if *file_only
+                && !file
+                && !contract.is_some_and(|contract| {
+                    contract
+                        .read_projections
+                        .iter()
+                        .any(|projection| projection.key == key)
+                })
+            {
+                break;
+            }
+            let valid = match *grammar {
+                "flag" => !token.contains('='),
+                "bool" => matches!(suffix, "" | "true" | "false" | "1" | "0"),
+                "N" => suffix.parse::<u32>().is_ok(),
+                "signed" => suffix.parse::<i64>().is_ok(),
+                "text" => !suffix.is_empty(),
+                "glob" => {
+                    !suffix.is_empty()
+                        && globset::GlobBuilder::new(suffix)
+                            .literal_separator(false)
+                            .build()
+                            .is_ok()
+                }
+                values => values.split('|').any(|v| v == suffix),
+            };
+            if !valid {
+                break;
+            }
+            let candidate = QueryParam {
+                key: key.into(),
+                value: suffix.into(),
+            };
+            mapped.push(candidate);
+            adjustments.push(crate::adjustment::Adjustment::new(
+                format!("?{}", param.key),
+                format!("trailing `{token}`"),
+                format!("`&{token}`"),
+                "whitespace-separated read modifier",
+            ));
+            param.value = value[..at].trim_end().to_string();
+        }
+    }
+    for candidate in &mapped {
+        if let Some(explicit) = params
+            .iter()
+            .chain(mapped.iter())
+            .find(|p| p.key == candidate.key && p.value != candidate.value)
+        {
+            return Err(format!(
+                "Conflicting read modifier '{}': mapped value '{}' conflicts with value '{}'",
+                candidate.key, candidate.value, explicit.value
+            ));
+        }
+    }
+    mapped.reverse();
+    Ok((mapped, adjustments))
+}
+
 /// Query keys whose value is an integer: a line or record window, a match
 /// window, and grep context. `offset` may be negative (a tail).
 const INTEGER_READ_KEYS: &[&str] = &[
@@ -212,7 +336,9 @@ pub fn windowed_grep_adjustment_for(
 ///   unknown output mode is dropped.
 /// - grep beside `offset` is left to the reader, which alone knows whether
 ///   `offset` is a line window ([`windowed_grep_adjustment`]).
-pub fn normalize_read_target(target: &str) -> (String, Vec<crate::adjustment::Adjustment>) {
+pub fn normalize_read_target(
+    target: &str,
+) -> Result<(String, Vec<crate::adjustment::Adjustment>), String> {
     use crate::adjustment::Adjustment;
     let mut adjustments = Vec::new();
     let (identity, raw_query) = match target.split_once('?') {
@@ -302,9 +428,20 @@ pub fn normalize_read_target(target: &str) -> (String, Vec<crate::adjustment::Ad
 
     let mut params = match raw_query.as_deref().map(parse_query_params) {
         Some(Ok(params)) => params,
-        Some(Err(_)) => return (target.to_string(), Vec::new()),
+        Some(Err(_)) => return Ok((target.to_string(), Vec::new())),
         None => Vec::new(),
     };
+    let (mapped, suffix_adjustments) = normalize_read_modifiers(&identity, &mut params)?;
+    changed |= !mapped.is_empty();
+    adjustments.extend(suffix_adjustments);
+    for candidate in mapped {
+        if !params
+            .iter()
+            .any(|p| p.key == candidate.key && p.value == candidate.value)
+        {
+            params.push(candidate);
+        }
+    }
     let has = |params: &[QueryParam], key: &str| params.iter().any(|p| p.key == key);
     // An alias applies only where it cannot be the target's own key: a file
     // read, or a canonical resource whose contract does not declare it. A
@@ -418,14 +555,14 @@ pub fn normalize_read_target(target: &str) -> (String, Vec<crate::adjustment::Ad
     }
 
     if !changed {
-        return (target.to_string(), adjustments);
+        return Ok((target.to_string(), adjustments));
     }
     let rebuilt = if params.is_empty() {
         identity
     } else {
         format!("{identity}?{}", encode_query_params(&params))
     };
-    (rebuilt, adjustments)
+    Ok((rebuilt, adjustments))
 }
 
 #[cfg(test)]
@@ -433,7 +570,7 @@ mod normalize_read_target_tests {
     use super::*;
 
     fn normalized(target: &str) -> (String, Vec<String>) {
-        let (target, adjustments) = normalize_read_target(target);
+        let (target, adjustments) = normalize_read_target(target).unwrap();
         (
             target,
             adjustments.iter().map(ToString::to_string).collect(),
@@ -454,6 +591,80 @@ mod normalize_read_target_tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn trailing_modifiers_match_explicit_queries() {
+        for (input, explicit) in [
+            (
+                "grep=chartered&glob=**/*.rs output_mode=content head_limit=10",
+                "grep=chartered&glob=**/*.rs&output_mode=content&head_limit=10",
+            ),
+            (
+                "grep=fn normalize_keys -A=45",
+                "grep=fn normalize_keys&-A=45",
+            ),
+            (
+                "grep=toolSummary&glob=**/*.rs output_mode=content head_limit=15",
+                "grep=toolSummary&glob=**/*.rs&output_mode=content&head_limit=15",
+            ),
+            ("grep=a|b -C=12 head_limit=4", "grep=a|b&-C=12&head_limit=4"),
+        ] {
+            let (mapped, adjustments) =
+                normalize_read_target(&format!("file:src?{input}")).unwrap();
+            let mut actual = split_target_query(&mapped).unwrap().params;
+            let mut expected = parse_query_params(explicit).unwrap();
+            actual.sort_by(|a, b| a.key.cmp(&b.key));
+            expected.sort_by(|a, b| a.key.cmp(&b.key));
+            assert_eq!(actual, expected);
+            assert!(!adjustments.is_empty());
+        }
+        for input in [
+            "grep=foo bar",
+            "grep=foo -A=no",
+            "grep=foo head_limit=-1",
+            "grep=foo output_mode=wrong",
+            "grep=foo -i literal",
+            "grep=foo glob=[",
+        ] {
+            let target = format!("file:src?{input}");
+            assert_eq!(normalize_read_target(&target).unwrap().0, target);
+        }
+        let (mapped, _) = normalized("file:src?grep=foo&head_limit=4 -C=2");
+        assert_eq!(
+            split_target_query(&mapped).unwrap().params,
+            parse_query_params("grep=foo&head_limit=4&-C=2").unwrap()
+        );
+        let (mapped, _) = normalized("cairn://p/cairn/7?grep=foo&output_mode=count head_limit=4");
+        assert_eq!(
+            split_target_query(&mapped).unwrap().params,
+            parse_query_params("grep=foo&output_mode=count&head_limit=4").unwrap()
+        );
+        let literal = "cairn://p/cairn/7?grep=foo branch=main";
+        assert_eq!(normalized(literal).0, literal);
+        let (mapped, _) = normalized("cairn://p/cairn/vcs/diff?grep=foo glob=*.rs");
+        assert!(split_target_query(&mapped)
+            .unwrap()
+            .params
+            .iter()
+            .any(|p| p.key == "glob" && p.value == "*.rs"));
+        for literal in [
+            "cairn://websearch?q=rust error -n",
+            "cairn://db?sql=SELECT * FROM issues WHERE offset=4",
+        ] {
+            assert_eq!(normalized(literal).0, literal);
+        }
+        for (key, _, _) in READ_MODIFIERS {
+            assert!(is_query_key(key), "modifier {key} must also split after &");
+        }
+        let conflict =
+            normalize_read_target("file:src?grep=foo head_limit=4&head_limit=5").unwrap_err();
+        assert!(conflict.contains("4") && conflict.contains("5"));
+        let (mapped, _) = normalize_read_target("cairn:~/todos?grep=foo -C=2").unwrap();
+        assert_eq!(
+            split_target_query(&mapped).unwrap().params,
+            parse_query_params("grep=foo&-C=2").unwrap()
+        );
     }
 
     #[test]

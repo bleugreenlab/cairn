@@ -385,7 +385,7 @@ pub(super) async fn visible_job_node_segment(
 /// per-resource feature. Documents the modifiers, the line-number-prefixed match
 /// contract, and the tree-only limits in one place (resolving the prior
 /// `-A`/`-B`/`-C` documentation gap).
-const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` (universal) · `-i` · `-A`/`-B`/`-C`/`context=N` · `head_limit=N` (caps MATCHES, not lines; a capped read reports the full total and marks itself partial) · `head_offset=N` (skips N matches; a capped read's `continue:` advances it to the next ones) · `only_matching` (bare; print just each matched text) — line-number-prefixed matches over the rendered body, a line over 400 chars windowed around its matches; `offset`/`limit` beside grep choose the lines it searches (or, where a filter above makes them this resource's own record paging, the page); `output_mode=count` counts the body's matches\n";
+const UNIVERSAL_GREP_FILTER: &str = "- `grep=REGEX` searches rendered text with line-number-prefixed matches; long lines are windowed around matches. `head_limit` caps matches, not context lines, and reports the full total; `head_offset` skips matches. Beside grep, `offset`/`limit` choose the searched lines (or this resource's own record page). A body's `output_mode=count` counts matches.\n";
 
 /// The transcript kinds, whose `grep` reads the events behind the digest rather
 /// than its rendered rows.
@@ -465,6 +465,20 @@ pub(super) fn render_affordance(spec: &AffordanceSpec) -> String {
         sections.push_str(&format!("- `{}={}`\n", filter.key, filter.values));
     }
     sections.push_str(UNIVERSAL_GREP_FILTER);
+    let modifiers = cairn_common::query::READ_MODIFIERS
+        .iter()
+        .filter(|(key, _, file_only)| {
+            !file_only && !spec.filters.iter().any(|filter| filter.key == *key)
+        })
+        .map(|(key, grammar, _)| {
+            format!(
+                "`{}`",
+                cairn_common::query::read_modifier_label(key, grammar)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    sections.push_str(&format!("- {modifiers}\n"));
     if TRANSCRIPT_GREP_KINDS
         .iter()
         .any(|kind| kind.slug() == spec.kind)
