@@ -7276,6 +7276,14 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8186 does not move the number. An executor now reports a command that
+/// failed after it was spawned as `CellOutcome::FailedAfterExecution` rather
+/// than `CellOutcome::Unavailable` with reason `Spawn`; only a failure before
+/// the spawn, or a launch helper refusing before it ran the workload, stays a
+/// spawn failure. Both outcomes already cross the wire and every runner reads
+/// them; an older executor keeps sending the old label for the same failure,
+/// which a runner reads exactly as before.
+///
 /// cairn/8182 does not move the number. An executor whose link drops no longer
 /// publishes a snapshot while it is down, its substrate report and warm roots
 /// are read from a per-repository summary instead of waiting on an eviction
