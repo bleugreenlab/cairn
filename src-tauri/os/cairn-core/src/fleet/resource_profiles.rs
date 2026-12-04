@@ -1563,8 +1563,12 @@ pub(super) async fn observe_suite_kill(
         None,
         None,
         // A resident's kill dates no source and built nothing: its victim
-        // can raise the suite's figure and never lower it.
-        PeakSource::default(),
+        // can raise the suite's figure and never lower it, and as a kill it
+        // starts the platform's streak over.
+        PeakSource {
+            killed: true,
+            ..PeakSource::default()
+        },
     )
     .await;
 }
@@ -1780,6 +1784,12 @@ async fn record_suite_evidence(
 /// heaviest suite completes from nothing about twice a day on its busiest
 /// platform (19 such rust-tests runs on linux x86_64 in ten days), so a
 /// genuine shrink is believed within about three days.
+///
+/// The same streak retires a recorded out-of-memory victim: a victim stands
+/// in the platform's figure beside the measured peaks, every kill starts the
+/// streak over, and a completed streak clears the platform's victims with
+/// the figure it lowers. A kill is evidence about the code that ran then;
+/// five clean runs built from nothing since are the evidence now.
 pub(super) const PEAK_SUPERSEDED_AFTER: u32 = 5;
 
 /// What the runner knows about the source a completion ran, for the
@@ -1801,6 +1811,8 @@ pub(super) struct CompletedSource {
 struct PeakSource {
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
+    /// The kernel killed the work for memory.
+    killed: bool,
 }
 
 impl PeakSource {
@@ -1808,6 +1820,7 @@ impl PeakSource {
         Self {
             tree_committed_at_unix_ms: source.committed_at_unix_ms,
             built_from_nothing: source.began_on_the_cell && built_from_nothing(metadata, kind),
+            killed: matches!(metadata.stop, Some(CommandStop::OomKilled { .. })),
         }
     }
 
@@ -1817,6 +1830,7 @@ impl PeakSource {
             name,
             tree_committed_at_unix_ms: self.tree_committed_at_unix_ms,
             built_from_nothing: self.built_from_nothing,
+            killed: self.killed,
         }
     }
 }
@@ -1857,12 +1871,14 @@ struct PeakReading {
     name: Option<String>,
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
+    killed: bool,
 }
 
 /// A platform's largest process and its streak toward being superseded, read
 /// across the platform's rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PlatformPeak {
+    /// The largest measured peak or recorded victim of the platform's rows.
     standing: Option<u64>,
     /// The newest source the standing figure was measured on; `None` where
     /// nothing that raised it was dated.
@@ -1878,7 +1894,8 @@ struct PlatformPeak {
 /// What one reading does to its platform's figure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeakStep {
-    /// It is the platform's largest: the streak starts over from its source.
+    /// It is the platform's largest, or a kill: the streak starts over from
+    /// its source.
     Raised,
     /// Smaller, on newer source: folded into the streak, counted toward
     /// supersession only when built from nothing.
@@ -1921,10 +1938,13 @@ impl PlatformPeak {
     /// newer source counts; a warm one there can still raise the figure the
     /// streak would settle on, since it may have rebuilt the largest unit,
     /// but its silence about the units it did not rebuild proves nothing.
+    /// A kill starts the streak over whatever its size: it is new evidence,
+    /// and the clean runs before it cannot retire it.
     fn step(&self, reading: &PeakReading) -> PeakStep {
-        if self
-            .standing
-            .is_none_or(|standing| reading.bytes >= standing)
+        if reading.killed
+            || self
+                .standing
+                .is_none_or(|standing| reading.bytes >= standing)
         {
             return PeakStep::Raised;
         }
@@ -1968,6 +1988,19 @@ impl PeakRows<'_> {
         match self {
             Self::Suite(_) => "suite_memory_evidence",
             Self::Identity(_) => "command_resource_profiles",
+        }
+    }
+
+    /// A row's part of the platform's standing figure. A suite folds its
+    /// victims into its measured peak; an identity keeps them in their own
+    /// column, which its reader charges beside the peak.
+    fn standing(self) -> &'static str {
+        match self {
+            Self::Suite(_) => "upper_process_peak_bytes",
+            Self::Identity(_) => {
+                "CASE WHEN oom_victim_rss_bytes > COALESCE(upper_process_peak_bytes, 0)
+                      THEN oom_victim_rss_bytes ELSE upper_process_peak_bytes END"
+            }
         }
     }
 
@@ -2028,7 +2061,8 @@ impl PeakRows<'_> {
 /// write that already recorded it on this machine context's row (so a raise
 /// is already there), and supersede the platform's figure when the streak
 /// is complete: every row of the platform above the new figure is lowered to
-/// it, and every row's streak starts over.
+/// it, an identity's recorded victims are retired, and every row's streak
+/// starts over.
 async fn fold_process_peak(
     conn: &crate::storage::TrackedConnection,
     rows: PeakRows<'_>,
@@ -2037,13 +2071,14 @@ async fn fold_process_peak(
 ) -> crate::storage::DbResult<PeakStep> {
     use cairn_db::turso::Value;
     let table = rows.table();
+    let standing = rows.standing();
     let (platform, platform_values) = rows.platform(context);
     let mut held = PlatformPeak::default();
     {
         let mut found = conn
             .query(
                 format!(
-                    "SELECT upper_process_peak_bytes, peak_tree_committed_at_unix_ms,
+                    "SELECT {standing}, peak_tree_committed_at_unix_ms,
                             lower_from_nothing, lower_process_peak_bytes,
                             lower_process_peak_name, lower_tree_committed_at_unix_ms
                      FROM {table} WHERE {platform}"
@@ -2138,6 +2173,20 @@ async fn fold_process_peak(
                 name.clone().map_or(Value::Null, Value::Text),
             ]);
             conn.execute(sql.as_str(), values).await?;
+            // Every kill on the platform predates the streak, since a kill
+            // starts it over, so the streak's runs speak for all of them.
+            if let PeakRows::Identity(_) = rows {
+                conn.execute(
+                    format!(
+                        "UPDATE {table} SET oom_victim_rss_bytes = NULL,
+                             oom_killed_at_unix_ms = NULL, oom_event_json = NULL
+                         WHERE {platform} AND oom_victim_rss_bytes IS NOT NULL"
+                    )
+                    .as_str(),
+                    platform_values.clone(),
+                )
+                .await?;
+            }
             conn.execute(restart.as_str(), platform_values.clone())
                 .await?;
             let (sql, values) = stand_on(*tree_at);
@@ -3021,8 +3070,10 @@ pub(super) async fn observe_memory_kill(
     .await;
 }
 
-/// Retain exact events independently of the monotone historical victim floor.
-/// Only a newer event replaces the latest-event projection.
+/// Retain exact events independently of the historical victim floor. Only a
+/// newer event replaces the latest-event projection. The floor rises with
+/// each kill and is retired only by the streak that supersedes a largest
+/// process ([`PEAK_SUPERSEDED_AFTER`]), which the kill starts over.
 async fn record_memory_kill(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -3052,15 +3103,26 @@ async fn record_memory_kill(
                      oom_event_json=CASE WHEN excluded.oom_killed_at_unix_ms > COALESCE(command_resource_profiles.oom_killed_at_unix_ms, 0) THEN excluded.oom_event_json ELSE command_resource_profiles.oom_event_json END"#,
                 params![
                     identity.version as i64,
-                    identity.key,
-                    context.executor_class,
-                    context.os,
-                    context.arch,
-                    context.toolchain_fingerprint,
+                    identity.key.clone(),
+                    context.executor_class.clone(),
+                    context.os.clone(),
+                    context.arch.clone(),
+                    context.toolchain_fingerprint.clone(),
                     kill.killed_at_unix_ms as i64,
                     kill.victim_resident_bytes as i64,
                     kill.event.and_then(|event| serde_json::to_string(&event).ok())
                 ],
+            )
+            .await?;
+            fold_process_peak(
+                conn,
+                PeakRows::Identity(&identity),
+                &context,
+                &PeakSource {
+                    killed: true,
+                    ..PeakSource::default()
+                }
+                .reading(kill.victim_resident_bytes, None),
             )
             .await?;
             Ok(())
@@ -5079,6 +5141,7 @@ mod process_peak_tests {
             name: Some("rustc".into()),
             tree_committed_at_unix_ms: tree_at,
             built_from_nothing,
+            killed: false,
         }
     }
 
@@ -5346,6 +5409,159 @@ mod process_peak_tests {
         )
         .await;
         assert_eq!(judged_on(&db, &fedora, &id).await, 4 * GIB);
+    }
+
+    /// A completion the kernel killed at `victim`, taught in dispatch's
+    /// order: the kill, the suite, then the identity, whose own peak names no
+    /// process, so the victim reaches it only through the kill.
+    async fn killed_on(
+        db: &Arc<LocalDb>,
+        machine: &ProfileContext,
+        id: &CommandResourceIdentity,
+        victim: u64,
+        at: u64,
+        source: CompletedSource,
+    ) {
+        let mut meta = oom_killed_for_test(victim, Some(15 * GIB), 0, at);
+        if let Some(CommandStop::OomKilled { process_name, .. }) = meta.stop.as_mut() {
+            *process_name = Some("rustc".into());
+        }
+        let suite = suite_key("cairn", Some(id), CellCommandClass::CargoTest);
+        observe_memory_kill(db.clone(), Some(id), machine, &meta).await;
+        observe_suite(
+            db.clone(),
+            suite.as_deref(),
+            CellCommandClass::CargoTest,
+            machine,
+            &meta,
+            CompletionKind::Failed,
+            MachineAdmission::default(),
+            source,
+        )
+        .await;
+        observe_completed(
+            db.clone(),
+            Some(id),
+            machine,
+            &meta,
+            CompletionKind::Failed,
+            source,
+        )
+        .await;
+    }
+
+    async fn kill_floor_on(
+        db: &Arc<LocalDb>,
+        machine: &ProfileContext,
+        id: &CommandResourceIdentity,
+    ) -> Option<u64> {
+        load_profile(db.clone(), id, machine)
+            .await
+            .unwrap()
+            .and_then(|profile| profile.memory_kill)
+            .map(|kill| kill_floor(&kill))
+    }
+
+    /// cairn/8150: a kill's victim is retired by the streak that supersedes
+    /// a largest process. agy-pin's rustc was killed on bgsrv-ub3 and kept
+    /// it off bgsrv-ub2 after the code that was killed was gone; clean runs
+    /// built from nothing on fedora and bbs, the same platform, retire it
+    /// for every machine of the platform, and a kill after them is in force
+    /// at once.
+    #[tokio::test]
+    async fn a_kill_is_retired_by_clean_runs_built_from_nothing_on_other_machines() {
+        let db = Arc::new(crate::storage::migrated_test_db("kill-retired.db").await);
+        let (ub3, ub2, fedora, bbs) = (
+            context("bgsrv-ub3-device:bgsrv-ub3"),
+            context("bgsrv-ub2-device:bgsrv-ub2"),
+            context("fedora-device:fedora"),
+            context("bbs-device:bbs"),
+        );
+        let id = identity("agy-pin");
+        let victim = 955 * GIB / 100;
+        killed_on(&db, &ub3, &id, victim, 1, dated(DAY_MS)).await;
+        assert_eq!(judged_on(&db, &ub2, &id).await, victim);
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(victim));
+
+        let clean = [2 * GIB, 21 * GIB / 10, 2 * GIB, 19 * GIB / 10, 2 * GIB];
+        for (n, peak) in clean.into_iter().enumerate() {
+            assert_eq!(
+                judged_on(&db, &ub2, &id).await,
+                victim,
+                "{n} clean runs leave the kill in force"
+            );
+            let machine = if n % 2 == 0 { &fedora } else { &bbs };
+            let at = 10 + n as u64;
+            learn(
+                &db,
+                machine,
+                &id,
+                &from_nothing(peak, at),
+                dated(2 * DAY_MS + at),
+            )
+            .await;
+        }
+        assert_eq!(
+            judged_on(&db, &ub2, &id).await,
+            21 * GIB / 10,
+            "the clean runs' figure is the demand"
+        );
+        assert_eq!(
+            kill_floor_on(&db, &ub3, &id).await,
+            None,
+            "the victim's floor on the machine that was killed is retired too"
+        );
+
+        killed_on(&db, &ub3, &id, 7 * GIB, 30, dated(3 * DAY_MS)).await;
+        assert_eq!(
+            judged_on(&db, &ub2, &id).await,
+            7 * GIB,
+            "a kill after the clean runs is in force at once"
+        );
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(7 * GIB));
+    }
+
+    /// A kill starts the streak over: clean runs before it cannot retire it,
+    /// however many there are once the runs after it are added.
+    #[tokio::test]
+    async fn clean_runs_before_a_kill_never_retire_it() {
+        let db = Arc::new(crate::storage::migrated_test_db("kill-restarts-streak.db").await);
+        let (ub3, fedora) = (
+            context("bgsrv-ub3-device:bgsrv-ub3"),
+            context("fedora-device:fedora"),
+        );
+        let id = identity("claude-contract");
+        let clean = |at: u64, tree_at: u64| {
+            let (db, fedora, id) = (db.clone(), fedora.clone(), id.clone());
+            async move {
+                learn(
+                    &db,
+                    &fedora,
+                    &id,
+                    &from_nothing(2 * GIB, at),
+                    dated(tree_at),
+                )
+                .await
+            }
+        };
+        killed_on(&db, &ub3, &id, 8 * GIB, 1, dated(DAY_MS)).await;
+        for at in 10..13 {
+            clean(at, 2 * DAY_MS + at).await;
+        }
+        killed_on(&db, &ub3, &id, 9 * GIB, 20, dated(3 * DAY_MS)).await;
+        assert_eq!(judged_on(&db, &fedora, &id).await, 9 * GIB);
+        for at in 21..21 + u64::from(PEAK_SUPERSEDED_AFTER - 1) {
+            clean(at, 3 * DAY_MS + at).await;
+        }
+        assert_eq!(
+            judged_on(&db, &fedora, &id).await,
+            9 * GIB,
+            "one run short of a streak since the kill, it stands"
+        );
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(9 * GIB));
+        clean(30, 3 * DAY_MS + 30).await;
+        assert_eq!(judged_on(&db, &fedora, &id).await, 2 * GIB);
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, None);
     }
 
     /// A class suite's runs are whichever commands of the class ran, so a
