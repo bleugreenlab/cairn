@@ -2344,9 +2344,10 @@ pub fn synthetic_input_attribution() -> CaseResult {
     Ok(())
 }
 
-/// Back-to-back lines are not merged: each runs a model turn of its own, and
+/// Idle back-to-back lines are not merged: each runs a model turn of its own, and
 /// each keeps its own author. A message mixing authors therefore cannot be
 /// split into lines without splitting its turn.
+/// Mid-turn grouping is controlled by Claude Code and is not asserted here.
 pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
     use cairn_models::interface::session::InputAuthor;
     let c = Check("mixed_author_lines_run_as_separate_turns");
@@ -2355,37 +2356,38 @@ pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
         ("SPLIT-second-4b", InputAuthor::Operator),
         ("SPLIT-third-4c", InputAuthor::Cairn),
     ];
-    for mid_turn in [false, true] {
-        let env = c.setup(ContractEnv::new(), "creating an isolated case")?;
-        let (mut session, gate) = synthetic_session(c, &env, mid_turn)?;
-        for (text, author) in parts {
-            c.ok(session.send_as(text, author), "sending one line")?;
-        }
-        drop(gate);
-        let lines: Vec<&str> = parts.iter().map(|(text, _)| *text).collect();
-        results_until(c, &env, &mut session, 1 + parts.len(), &lines)?;
-        let delivered: Vec<Option<String>> = env
-            .fake
-            .inference()
-            .iter()
-            .map(|served| last_user_text(&served.body))
-            .filter(|text| {
-                text.as_deref()
-                    .is_some_and(|text| parts.iter().any(|(part, _)| text.ends_with(part)))
-            })
-            .collect();
-        let expected: Vec<Option<String>> = parts
-            .iter()
-            .map(|(text, author)| {
-                Some(match author {
-                    InputAuthor::Operator => text.to_string(),
-                    InputAuthor::Cairn => format!("{NON_USER_PREFIX}{text}"),
-                })
-            })
-            .collect();
-        c.that(delivered == expected, || {
-            format!("mid_turn={mid_turn}: each line in its own request, in order, expected {expected:?}, got {delivered:?}\n{}", session.report())
-        })?;
+    let env = c.setup(ContractEnv::new(), "creating an isolated case")?;
+    let (mut session, gate) = synthetic_session(c, &env, false)?;
+    for (text, author) in parts {
+        c.ok(session.send_as(text, author), "sending one line")?;
     }
+    drop(gate);
+    let lines: Vec<&str> = parts.iter().map(|(text, _)| *text).collect();
+    results_until(c, &env, &mut session, 1 + parts.len(), &lines)?;
+    let delivered: Vec<Option<String>> = env
+        .fake
+        .inference()
+        .iter()
+        .map(|served| last_user_text(&served.body))
+        .filter(|text| {
+            text.as_deref()
+                .is_some_and(|text| parts.iter().any(|(part, _)| text.ends_with(part)))
+        })
+        .collect();
+    let expected: Vec<Option<String>> = parts
+        .iter()
+        .map(|(text, author)| {
+            Some(match author {
+                InputAuthor::Operator => text.to_string(),
+                InputAuthor::Cairn => format!("{NON_USER_PREFIX}{text}"),
+            })
+        })
+        .collect();
+    c.that(delivered == expected, || {
+        format!(
+            "each line in its own request, in order, expected {expected:?}, got {delivered:?}\n{}",
+            session.report()
+        )
+    })?;
     Ok(())
 }
