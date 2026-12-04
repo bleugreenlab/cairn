@@ -1403,11 +1403,22 @@ pub(super) fn classify_check_failure(
         // Vitest exited nonzero having reported neither a failing test nor a
         // failing suite. The dominant cause is an error that escaped a test file
         // asynchronously: Vitest fails the run over it but attributes it to no
-        // test, and its JSON `success` stays true. Point at that line so the tail
-        // excerpt carries the stack rather than trailing render noise.
+        // test, and its JSON `success` stays true.
         let unhandled = lines
             .iter()
             .position(|line| line.to_ascii_lowercase().contains("unhandled error"));
+        // The excerpt is a few lines either side of the evidence. Vitest's
+        // banner is followed by a summary and a blank line before each error's
+        // own heading, so an excerpt around the banner shows only whatever
+        // stderr line the run printed before it, which then reads as the error.
+        // Anchor on the first error's message line instead.
+        let first_error = unhandled.and_then(|banner| {
+            lines[banner + 1..]
+                .iter()
+                .position(|line| is_vitest_error_heading(line))
+                .map(|offset| banner + 1 + offset + 1)
+                .filter(|&message| message < lines.len())
+        });
         let mut reason = if result.passed == 0 {
             "Cairn: Vitest failed before reporting any test assertions".to_string()
         } else {
@@ -1428,7 +1439,7 @@ pub(super) fn classify_check_failure(
         return Some(FailureClassification {
             kind: CheckFailureKind::RunnerError,
             reason,
-            evidence_line: unhandled,
+            evidence_line: first_error.or(unhandled),
             cache_corruption: false,
             implied_requirement: None,
         });
@@ -1449,6 +1460,20 @@ pub(super) fn classify_check_failure(
         });
     }
     None
+}
+
+/// Whether `line` is the heading Vitest prints above one escaped error, as in
+/// `⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯`. The run-level `Unhandled Errors` banner
+/// shares the rule but not the wording, and callers search below it.
+fn is_vitest_error_heading(line: &str) -> bool {
+    line.contains('\u{23af}')
+        && [
+            "Unhandled Rejection",
+            "Uncaught Exception",
+            "Unhandled Error ",
+        ]
+        .iter()
+        .any(|kind| line.contains(kind))
 }
 
 /// The rows a structured result carried that its parse refused, in words, or

@@ -10361,12 +10361,27 @@ fn an_error_escaping_a_test_file_is_named_as_such() {
     // Vitest's own JSON calls this run a success (every count clean,
     // `success` true) while the process exits 1. The only evidence is in the
     // output, so the classification has to point the excerpt at it.
+    //
+    // Captured from vitest 4 with the verbose reporter (cairn/8136): a test
+    // logs to stderr, then a timer it left behind rejects after it finished.
+    // The logged line lands directly above the banner, and an excerpt around
+    // the banner showed that line as if it were the error.
     let output = concat!(
         "881 passed\n",
-        " Unhandled Errors \n",
-        "Vitest caught 2 unhandled errors during the test run.\n",
-        "ReferenceError: window is not defined\n",
-        "  at resolveUpdatePriority react-dom-client.development.js:1308:7\n"
+        "\x1b[90mstderr\x1b[2m | src/zz_leak.test.ts\x1b[2m > \x1b[22m\x1b[2mleaks a rejection past its end\n",
+        "\x1b[22m\x1b[39mflushSync was called from inside a lifecycle method.\n",
+        "\n",
+        "\x1b[31m\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\x1b[39m\x1b[1m\x1b[41m Unhandled Errors \x1b[49m\x1b[22m\x1b[31m\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\x1b[39m\n",
+        "\x1b[31m\x1b[1m\n",
+        "Vitest caught 1 unhandled error during the test run.\n",
+        "This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.\x1b[22m\x1b[39m\n",
+        "\n",
+        "\x1b[31m\u{23af}\u{23af}\u{23af}\u{23af}\x1b[39m\x1b[1m\x1b[41m Unhandled Rejection \x1b[49m\x1b[22m\x1b[31m\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\x1b[39m\n",
+        "\x1b[31m\x1b[1mError\x1b[22m: close resolved after teardown\x1b[39m\n",
+        "\x1b[90m \x1b[2m\u{276f}\x1b[22m Timeout._onTimeout src/zz_leak.test.ts:\x1b[2m4:42\x1b[22m\x1b[39m\n",
+        "\x1b[90m \x1b[2m\u{276f}\x1b[22m listOnTimeout node:internal/timers:\x1b[2m685:17\x1b[22m\x1b[39m\n",
+        "\n",
+        "\x1b[31mThis error originated in \"\x1b[1msrc/zz_leak.test.ts\x1b[22m\" test file.\x1b[39m\n",
     );
     let classification = classify_check_failure(
         VITEST_COMMAND,
@@ -10379,9 +10394,19 @@ fn an_error_escaping_a_test_file_is_named_as_such() {
     .expect("unhandled errors fail the run");
     assert_eq!(classification.kind, CheckFailureKind::RunnerError);
     let excerpt = classified_output_excerpt(output, Some(&classification), None);
+    let evidence = excerpt
+        .split("\nEvidence:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\nFinal output:\n").next())
+        .expect("the excerpt names its evidence");
     assert!(
-        excerpt.contains("window is not defined"),
-        "the excerpt must carry the escaping error: {excerpt}"
+        evidence.contains("close resolved after teardown")
+            && evidence.contains("src/zz_leak.test.ts:"),
+        "the evidence must carry the escaping error and its top frame: {excerpt}"
+    );
+    assert!(
+        !evidence.contains("flushSync"),
+        "stderr the run printed before the banner is not the error: {excerpt}"
     );
 }
 

@@ -28,7 +28,7 @@ use crate::env::{
     bun, fixture_mcp, method_of, thread_of, CaseFailure, CaseResult, Check, ContractEnv,
     FixtureLog, Open, Stream, FAKE_MODEL,
 };
-use crate::fake_responses::Mode;
+use crate::fake_responses::{Gate, Mode};
 use crate::proc_tree::ProcessTree;
 
 /// A marker no other marker contains, routing a thread's provider requests
@@ -625,6 +625,24 @@ fn still_running(env: &ContractEnv, period: Duration) -> (usize, usize) {
     (before, env.fake.served().len())
 }
 
+/// The turn the server's own history of `thread` records in progress. A
+/// client unsubscribed from a thread learns nothing of the turns its goal
+/// starts, so this is how it names one to interrupt.
+fn turn_in_progress(client: &AppServerClient, thread: &str) -> Result<Option<String>, String> {
+    let read = client.send_request(
+        "thread/read",
+        json!({ "threadId": thread, "includeTurns": true }),
+    )?;
+    Ok(read["thread"]["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|turn| turn["status"] == "inProgress")
+        .and_then(|turn| turn["id"].as_str())
+        .map(str::to_string))
+}
+
 /// P3: a native goal on a shared server. (a) Does an active goal keep
 /// starting turns once its thread is unsubscribed? (b) Can its goal be
 /// paused while unsubscribed, and does resuming the now-paused thread run no
@@ -635,6 +653,15 @@ fn still_running(env: &ContractEnv, period: Duration) -> (usize, usize) {
 /// interrupt and unsubscribe, in that order, leave nothing running? Turns
 /// are counted by provider requests, since an unsubscribed thread sends its
 /// client nothing.
+///
+/// A pause stops the goal launching turns; it does not stop the turn already
+/// running, which may not have sent its request yet (on a loaded host it has
+/// been seen to send it seconds later, while `thread/read` still answered
+/// `idle`). So (c) pins that turn: its request is held in flight across the
+/// pause, and answers with a tool call once released, as a turn the
+/// interrupt missed would carry on. The interrupt names the turn the server
+/// reports in progress and is answered only once the turn has aborted; the
+/// count is taken then, and the held request released into the window.
 pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_goal_on_a_shared_server");
     let mcp = fixture_mcp();
@@ -670,16 +697,46 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     )?;
     let (a_before, a_after) = still_running(env, Duration::from_secs(3));
 
+    let gate = Gate::default();
+    env.fake.queue([Mode::Held(
+        gate.clone(),
+        Box::new(Mode::Tool {
+            needle: "echo",
+            arguments: r#"{"text":"p3"}"#,
+        }),
+    )]);
+    let held = Instant::now() + TURN;
+    while !env
+        .fake
+        .served()
+        .iter()
+        .any(|served| served.mode.starts_with("Held"))
+    {
+        if Instant::now() > held {
+            gate.open();
+            return Err(c.fail("no goal turn reached the held provider response"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     let paused = session
         .control()
         .set_goal(None, Some(GoalStatus::Paused), None)
         .map(|goal| format!("{:?}", goal.status));
-    let interrupted = session
-        .control()
-        .interrupt(cairn_models::interface::session::InterruptCause::OperatorStop);
+    let in_progress = turn_in_progress(&client, &thread);
+    let interrupted = match &in_progress {
+        Ok(Some(turn)) => session.control().interrupt_untracked_turn(
+            turn,
+            cairn_models::interface::session::InterruptCause::OperatorStop,
+        ),
+        Ok(None) => Err("the server reported no turn in progress".to_string()),
+        Err(error) => Err(format!("thread/read: {error}")),
+    };
     let unsubscribed_again = unsubscribe_thread(&client, &thread).map(|s| format!("{s:?}"));
-    std::thread::sleep(Duration::from_secs(1));
-    let (c_before, c_after) = still_running(env, Duration::from_secs(5));
+    let c_before = env.fake.served().len();
+    gate.open();
+    std::thread::sleep(Duration::from_secs(5));
+    let c_after = env.fake.served().len();
 
     let cwd = env.dir().join("work").to_string_lossy().into_owned();
     let mut resume = build_thread_resume_params(
@@ -710,9 +767,10 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
             "a_requestsAcrossThreeSecondsAfterUnsubscribe": [a_before, a_after],
             "a_continuesAfterUnsubscribe": a_after > a_before,
             "c_pauseWhileUnsubscribed": format!("{paused:?}"),
+            "c_turnInProgressAtPause": format!("{in_progress:?}"),
             "c_interrupt": format!("{interrupted:?}"),
             "c_unsubscribeAgain": format!("{unsubscribed_again:?}"),
-            "c_requestsAcrossFiveSecondsAfterPauseInterruptUnsubscribe": [c_before, c_after],
+            "c_requestsAcrossFiveSecondsAfterInterruptAcknowledged": [c_before, c_after],
             "b_resumeOfPausedGoal": format!("{resumed:?}"),
             "b_requestsAcrossThreeSecondsAfterResumingPaused": [b_before, b_after],
             "b_goalAfterResume": format!("{goal_after_resume:?}"),
@@ -720,6 +778,9 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     );
     c.that(paused.is_ok(), || {
         format!("the goal could not be paused on an unsubscribed, loaded thread: {paused:?}")
+    })?;
+    c.that(interrupted.is_ok(), || {
+        format!("the goal turn in flight at the pause could not be interrupted: {interrupted:?}")
     })?;
     c.that(c_after == c_before, || {
         format!("turns kept starting after pause, interrupt and unsubscribe ({c_before} then {c_after} requests)")

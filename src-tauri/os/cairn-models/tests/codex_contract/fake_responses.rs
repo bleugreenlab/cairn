@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -49,6 +49,34 @@ pub enum Mode {
     /// One `custom_tool_call` (a freeform tool, such as code mode's `exec`)
     /// named `name`, with this raw input.
     Custom { name: &'static str, input: String },
+    /// Send nothing until the gate opens (or a minute passes), then answer
+    /// as the inner mode: a request held in flight for as long as a case
+    /// needs.
+    Held(Gate, Box<Mode>),
+}
+
+/// Opened once, by a case, to release the requests it holds.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    pub fn open(&self) {
+        let (opened, changed) = &*self.0;
+        *opened.lock().unwrap() = true;
+        changed.notify_all();
+    }
+
+    fn wait(&self, at_most: Duration) {
+        let (opened, changed) = &*self.0;
+        let guard = opened.lock().unwrap();
+        let _ = changed.wait_timeout_while(guard, at_most, |opened| !*opened);
+    }
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gate")
+    }
 }
 
 /// One request the provider answered.
@@ -268,6 +296,13 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         });
         (mode, state.counter)
     };
+    let mode = match mode {
+        Mode::Held(gate, then) => {
+            gate.wait(Duration::from_secs(60));
+            *then
+        }
+        mode => mode,
+    };
 
     if let Mode::Http(status) = mode {
         let body = json!({"error": {"type": "server_error", "code": null,
@@ -365,7 +400,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             stream.write_all(&message_added())?;
             stream.write_all(&delta(FAKE_CHUNKS[0]))?;
         }
-        Mode::Normal | Mode::Http(_) | Mode::Reply(_) => {
+        Mode::Normal | Mode::Http(_) | Mode::Reply(_) | Mode::Held(..) => {
             let (chunks, full): (Vec<&str>, &str) = match &mode {
                 Mode::Reply(reply) => (vec![reply.as_str()], reply.as_str()),
                 _ => (FAKE_CHUNKS.to_vec(), FAKE_TEXT),
