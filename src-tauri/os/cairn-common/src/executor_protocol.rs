@@ -10509,6 +10509,16 @@ pub struct LearnedResourceEstimate {
 /// the enclosing outcome, after enforcement and cleanup, alone authorizes
 /// verdict delivery and reuse. The obsolete callback result payload is removed.
 /// Older executors: gated by [`PeerFeature::LiveStorageGuard`].
+///
+/// cairn/8190 does not move the number. [`DiskAccounting`] gains an optional
+/// `nodes` list attributing each node scratch replica's scratch and cache
+/// bytes to its node, with its holds and any pending close. The executor now
+/// gives every batch, terminal and REPL a managed `XDG_CACHE_HOME` and no
+/// longer grants the host's general cache bases; both are executor-local. A
+/// runner talking to an older executor receives no `nodes` and renders the
+/// attribution as not reported, never as zero; an older runner ignores the
+/// field. The runner's retried `DeleteNodeScratch` is an existing frame every
+/// executor already answers idempotently.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 187;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -19820,6 +19830,51 @@ pub struct DiskAccounting {
     /// Holdings beyond the retained bound.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub unreclaimable_truncated: usize,
+    /// Each node scratch replica on this volume, attributed to the node that
+    /// owns it, with its scratch and its general-purpose cache apart. `None`
+    /// from an executor that predates it, and on a volume that holds no
+    /// replicas; `Some` and empty is a positive claim that there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<NodeStorageUsage>>,
+}
+
+/// What one node holds on one machine: its scratch replica and the cache
+/// beside it (`cairn_common::executor_paths::NODE_CACHE_DIR`), with what keeps
+/// either from being reclaimed.
+///
+/// The byte figures are logical bytes from the last categorized walk, the
+/// same reading as the rest of [`DiskAccounting`], and are `None` when that
+/// walk did not measure the tree whole (a replica made since, or an entry it
+/// could not price): unknown, never zero. The rest is read from the replica's
+/// own record when the accounting is published.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStorageUsage {
+    pub scratch_id: String,
+    /// The node the replica records as its owner. Empty for a replica no work
+    /// has opened since an executor that did not record it.
+    #[serde(default)]
+    pub owner_uri: String,
+    /// The replica apart from its cache: the `$TMPDIR` tree, its object
+    /// cache and index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_bytes: Option<u64>,
+    /// The node's general-purpose cache, its `$XDG_CACHE_HOME` here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
+    /// Writes the runner's head lacks. Only the replica's own deletion at the
+    /// node's close discards them; disk pressure takes its cache alone.
+    #[serde(default)]
+    pub dirty: bool,
+    /// Live work holding the replica: batches between their scratch sync
+    /// and write-back, and live terminals and REPLs. Deletion waits for them.
+    #[serde(default)]
+    pub holds: u32,
+    /// When this machine was told the node closed and could not yet delete
+    /// the replica, because work held it or the delete failed. Such a replica
+    /// takes no new work and is retried until it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_requested_at_unix_ms: Option<u64>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -33095,6 +33150,7 @@ mod tests {
                     }],
                     unreclaimable: Vec::new(),
                     unreclaimable_truncated: 0,
+                    nodes: None,
                 },
             ),
             process: ProcessTelemetry {
@@ -34391,6 +34447,7 @@ mod tests {
             other_top: Vec::new(),
             unreclaimable: Vec::new(),
             unreclaimable_truncated: 0,
+            nodes: None,
         };
         assert!(partial.is_partial());
         assert_eq!(partial.skipped_count(), 5);

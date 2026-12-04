@@ -94,12 +94,14 @@ fn note(policy: &SandboxPolicy, refused: &Path) -> String {
     {
         Some(cache) => format!(
             "A tool that keeps a machine-wide cache belongs under `$CAIRN_TOOL_CACHE` \
-             (`{}`), which this executor grants every cell; state that need not outlive the \
+             (`{}`), which this executor grants every cell; a general-purpose cache belongs \
+             under `$XDG_CACHE_HOME`, this node's own; state that need not outlive the \
              batch belongs under `$TMPDIR`.",
             cache.display()
         ),
         None => "This process grants no tool cache (`$CAIRN_TOOL_CACHE` names none here), so a \
-                 machine-wide cache has no writable home in this cell; state that need not \
+                 machine-wide cache has no writable home in this cell; a general-purpose cache \
+                 belongs under `$XDG_CACHE_HOME`, this node's own; state that need not \
                  outlive the batch belongs under `$TMPDIR`."
             .to_string(),
     };

@@ -218,6 +218,18 @@ pub async fn open_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
         .await
 }
 
+/// Every closed scratch whose tombstone remains: some machine has not yet
+/// acknowledged deleting its replica.
+pub async fn closed_all(local: &LocalDb) -> DbResult<Vec<NodeScratch>> {
+    local
+        .query_all(
+            format!("SELECT {COLUMNS} FROM node_scratches WHERE closed_at IS NOT NULL"),
+            (),
+            from_row,
+        )
+        .await
+}
+
 /// Whether the node an issue or a thread stands for has ended, which is when
 /// everything it owns on disk ends with it.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1089,9 +1089,9 @@ pub fn default_writable_extra() -> Vec<PathBuf> {
     // directory under the root is granted exactly that one through
     // `SandboxPolicy::grant_tmpdir`; see `scratch_refusal`.
     // The executor's tool cache, where a project's setup caches the tools it
-    // builds for itself (the pinned `tursodb`), and the `.cache` of the cache
-    // home it moved to a build volume. The executor creates both directories
-    // it exports before every spawn.
+    // builds for itself (the pinned `tursodb`), and the shared build caches
+    // under cache home, leaf by leaf. The executor creates each before every
+    // spawn.
     dirs.extend(executor_cache_grants());
     // Cairn's own log directory is deliberately absent; see
     // `the_cairn_log_dir_is_never_writable`.
@@ -1113,40 +1113,70 @@ pub(crate) fn tool_cache_grant() -> Option<PathBuf> {
 }
 
 /// The writable caches the executor that started this process exported to it:
-/// [`tool_cache_grant`] and [`cache_home_grant`]. Facts about this host, so an
-/// executor adds them to a policy another machine composed for it.
+/// [`tool_cache_grant`] and [`shared_cache_grants`]. Facts about this host, so
+/// an executor adds them to a policy another machine composed for it.
 pub fn executor_cache_grants() -> Vec<PathBuf> {
     tool_cache_grant()
         .into_iter()
-        .chain(cache_home_grant())
+        .chain(shared_cache_grants())
         .collect()
 }
 
-/// The `.cache` beneath the cache home the executor exported, when its build
-/// root moved cache home off the user's home directory.
+/// The shared build caches a fenced spawn may write, each exactly and only
+/// when it exists (Linux landlock ignores a grant it cannot open; the executor
+/// creates them before every spawn).
 ///
-/// The parity grant: in the home layout cache home is `$HOME`, whose `.cache`
-/// (the asset cache, sccache's local cache) [`toolchain_writable_dirs_in`]
-/// already grants while the dev and CI target roots beside it stay read-only.
-/// A moved cache home keeps that same split. Only a directory carrying the
-/// layout's leaf name is accepted, for the reason [`tool_cache_grant`] gives.
-/// The executor creates the `.cache` with cache home before every spawn
-/// (`ExportedDir::create`), since Linux landlock ignores a grant it cannot
-/// open.
-pub(crate) fn cache_home_grant() -> Option<PathBuf> {
-    cache_home_grant_from(std::env::var_os(
-        cairn_common::executor_paths::CACHE_HOME_ENV,
-    ))
+/// Never their parent: in the home layout that is the user's `~/.cache`, and
+/// a general-purpose cache write belongs in the node's own `$XDG_CACHE_HOME`,
+/// which the executor grants per spawn and reclaims when the node closes.
+pub(crate) fn shared_cache_grants() -> Vec<PathBuf> {
+    shared_cache_dirs()
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
-fn cache_home_grant_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let home = PathBuf::from(value?);
-    let named = home.file_name()
-        == Some(std::ffi::OsStr::new(
-            cairn_common::executor_paths::CACHE_HOME_DIR,
-        ));
-    (named && home.is_absolute() && home.is_dir())
-        .then(|| home.join(cairn_common::executor_paths::CACHE_HOME_WRITABLE_DIR))
+/// Where this host's shared build caches are
+/// ([`cairn_common::executor_paths::SHARED_CACHE_LEAVES`]): under the cache
+/// home the executor exported when its build root moved it off the user's
+/// home, otherwise under the user's home, which is where build tooling looks
+/// when `CAIRN_CACHE_HOME` is unset.
+pub fn shared_cache_dirs() -> Vec<PathBuf> {
+    shared_cache_dirs_from(
+        std::env::var_os(cairn_common::executor_paths::CACHE_HOME_ENV),
+        home_dir(),
+    )
+}
+
+/// [`shared_cache_dirs`] from an exported cache home and the user's home.
+///
+/// An exported cache home is accepted only as an existing absolute directory
+/// carrying the layout's leaf name, for the reason [`tool_cache_grant`] gives.
+/// One that fails that grants nothing rather than falling back to the user's
+/// home: build tooling refuses a cache home that is not there, so a fallback
+/// would grant a place no tool writes.
+fn shared_cache_dirs_from(
+    cache_home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let base = match cache_home.filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let moved = PathBuf::from(value);
+            let named = moved.file_name()
+                == Some(std::ffi::OsStr::new(
+                    cairn_common::executor_paths::CACHE_HOME_DIR,
+                ));
+            if !(named && moved.is_absolute() && moved.is_dir()) {
+                return Vec::new();
+            }
+            moved
+        }
+        None => match home {
+            Some(home) => home,
+            None => return Vec::new(),
+        },
+    };
+    cairn_common::executor_paths::shared_cache_dirs(&base)
 }
 
 fn tool_cache_grant_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -1158,13 +1188,19 @@ fn tool_cache_grant_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     (named && cache.is_absolute() && cache.is_dir()).then_some(cache)
 }
 
-/// Standard temp directories that must stay writable so the toolchain (cargo,
-/// rustc, npm, git) can use scratch space.
 /// Toolchain cache/state dirs that must stay writable so build tools work with
 /// their shared caches in `$HOME`. Confining writes to the worktree alone breaks
 /// cargo (`~/.cargo` registry cache + `.package-cache` lock), npm (`~/.npm`),
 /// and friends — they write to these on a cold cache or when a dependency is
 /// added. Only existing dirs are emitted (a missing one is inert in the rules).
+///
+/// Each is one toolchain's own root. The general-purpose cache bases
+/// (`~/.cache`, macOS `~/Library/Caches`) are deliberately absent: whatever any
+/// tool wrote there was owned by no node, accounted by nothing, and on hosts
+/// whose home is the system disk could fill it (cairn/8039). A spawn's
+/// general-purpose cache is its node's `$XDG_CACHE_HOME` instead, and the
+/// shared build caches under `.cache` are granted leaf by leaf
+/// ([`shared_cache_grants`]).
 fn toolchain_writable_dirs() -> Vec<PathBuf> {
     match home_dir() {
         Some(h) => toolchain_writable_dirs_in(&h),
@@ -1181,15 +1217,12 @@ pub fn toolchain_writable_dirs_in(home: &Path) -> Vec<PathBuf> {
         ".npm",
         ".bun",
         ".yarn",
-        ".cache",
         ".pnpm-store",
         ".local/share/pnpm",
         ".gradle",
         ".m2",
         ".deno",
         "go",
-        // macOS XDG-cache equivalent (go-build, many tools).
-        "Library/Caches",
     ]
     .iter()
     .map(|rel| home.join(rel))
@@ -1762,29 +1795,57 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_cache_home_grants_its_dot_cache_and_nothing_beside_it() {
+    fn shared_caches_are_granted_leaf_by_leaf_never_their_dot_cache() {
         let temp = tempfile::tempdir().unwrap();
+        let user_home = temp.path().join("user");
         let cache_home = temp
             .path()
             .join(cairn_common::executor_paths::CACHE_HOME_DIR);
+        let leaves = |base: &Path| {
+            vec![
+                base.join(".cache/sccache"),
+                base.join(".cache/cairn-assets"),
+            ]
+        };
+        // The home layout: the user's home, leaf by leaf.
         assert_eq!(
-            cache_home_grant_from(Some(cache_home.clone().into())),
-            None,
-            "a cache home that is not there is an unmounted volume"
+            shared_cache_dirs_from(None, Some(user_home.clone())),
+            leaves(&user_home)
+        );
+        assert_eq!(
+            shared_cache_dirs_from(Some(cache_home.clone().into()), Some(user_home.clone())),
+            Vec::<PathBuf>::new(),
+            "a cache home that is not there is an unmounted volume, never the user's home"
         );
         std::fs::create_dir(&cache_home).unwrap();
-        // The dev and CI target roots beside `.cache` stay read-only, as
-        // they are under `$HOME`.
+        // The dev and CI target roots beside `.cache`, and anything else in
+        // it, stay read-only.
         assert_eq!(
-            cache_home_grant_from(Some(cache_home.clone().into())),
-            Some(cache_home.join(".cache"))
+            shared_cache_dirs_from(Some(cache_home.clone().into()), Some(user_home.clone())),
+            leaves(&cache_home)
         );
-        assert_eq!(cache_home_grant_from(Some("cache-home".into())), None);
+        assert!(shared_cache_dirs_from(Some("cache-home".into()), None).is_empty());
         // A home directory named by an inherited variable grants nothing.
-        assert_eq!(
-            cache_home_grant_from(Some(temp.path().as_os_str().to_owned())),
-            None
-        );
+        assert!(shared_cache_dirs_from(Some(temp.path().as_os_str().to_owned()), None).is_empty());
+    }
+
+    #[test]
+    fn the_general_cache_bases_are_never_a_toolchain_grant() {
+        let home = tempfile::tempdir().unwrap();
+        for relative in [".cache", "Library/Caches", ".cargo", ".npm"] {
+            std::fs::create_dir_all(home.path().join(relative)).unwrap();
+        }
+        let grants = toolchain_writable_dirs_in(home.path());
+        assert!(grants.contains(&home.path().join(".cargo")));
+        assert!(grants.contains(&home.path().join(".npm")));
+        for base in [".cache", "Library/Caches"] {
+            assert!(
+                grants
+                    .iter()
+                    .all(|grant| !home.path().join(base).starts_with(grant)),
+                "{base} must not be writable: {grants:?}"
+            );
+        }
     }
 
     #[test]

@@ -311,6 +311,48 @@ pub async fn close_ended(orch: &Orchestrator) -> usize {
     closed
 }
 
+/// Ask every connected machine still holding a closed scratch's replica to
+/// delete it again. Returns how many asks went out.
+///
+/// The tombstone is the durable record of what is owed, and an advertisement
+/// only prompts a retry when what a machine holds changes. A delete that
+/// failed on a machine whose replicas did not change (a disk error, a tree a
+/// process still held open) would otherwise wait for that machine's next
+/// attach. Runs on every scratch maintenance tick, with no deadline: a
+/// replica the machine cannot remove stays recorded, and asked for, until it
+/// is gone.
+pub async fn retry_closed(orch: &Orchestrator) -> usize {
+    let local = &orch.db.local;
+    let closed = match owner::closed_all(local).await {
+        Ok(closed) => closed,
+        Err(error) => {
+            log::warn!("list closed node scratches: {error}");
+            return 0;
+        }
+    };
+    let mut asked = 0;
+    for scratch in closed {
+        let holders = owner::replicas(local, &scratch.id)
+            .await
+            .unwrap_or_default();
+        if holders.is_empty() {
+            retire_tombstone(&Lifecycle::of(orch), &scratch.id).await;
+            continue;
+        }
+        for replica in holders {
+            if orch.fleet.send_to_connected(
+                &replica.executor_id,
+                ExecutorMessage::DeleteNodeScratch {
+                    scratch_id: scratch.id.clone(),
+                },
+            ) {
+                asked += 1;
+            }
+        }
+    }
+    asked
+}
+
 /// Close every scratch of a project, as the project is deleted.
 pub async fn close_for_project(orch: &Orchestrator, project_id: &str) {
     match owner::open_in_project(&orch.db.local, project_id).await {

@@ -692,3 +692,56 @@ async fn advertised_unknown_scratch_is_retained_but_known_closed_scratch_is_dele
         assert!(!matches!(frame, ExecutorMessage::DeleteNodeScratch { .. }));
     }
 }
+
+/// A delete the machine has not acknowledged is owed for as long as the
+/// tombstone stands: each maintenance pass asks again, with no advertisement
+/// change or reconnect to prompt it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unacknowledged_close_is_asked_again_on_every_maintenance_pass() {
+    let world = world(None).await;
+    super::lifecycle::ensure_subscribed(&world.orch);
+    let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    world
+        .orch
+        .fleet
+        .attach_advertised_executor(
+            crate::fleet::ExecutorHello::current(advertisement(&world.scratch_id)),
+            sender,
+            true,
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let holders = super::owner::replicas(&world.orch.db.local, &world.scratch_id)
+                .await
+                .unwrap();
+            if holders
+                .iter()
+                .any(|replica| replica.executor_id == "machine-d")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the advertisement records machine-d as a holder");
+    world
+        .orch
+        .db
+        .local
+        .execute(
+            "UPDATE node_scratches SET closed_at = 1 WHERE id = ?1",
+            (world.scratch_id.clone(),),
+        )
+        .await
+        .unwrap();
+    while frames.try_recv().is_ok() {}
+    for _ in 0..2 {
+        assert_eq!(super::lifecycle::retry_closed(&world.orch).await, 1);
+        let asked = std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+            matches!(frame, ExecutorMessage::DeleteNodeScratch { scratch_id } if scratch_id == world.scratch_id)
+        });
+        assert!(asked, "each pass sends the owed delete again");
+    }
+}

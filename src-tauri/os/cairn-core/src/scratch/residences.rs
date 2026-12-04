@@ -750,6 +750,7 @@ pub(crate) async fn tick<F>(
     let state = orch.host_scratch.clone();
     let _pass = state.pass.lock().await;
     crate::node_scratch::lifecycle::close_ended(orch).await;
+    crate::node_scratch::lifecycle::retry_closed(orch).await;
 
     let scan_root = root.clone();
     let scan = match tokio::task::spawn_blocking(move || scan(&scan_root)).await {

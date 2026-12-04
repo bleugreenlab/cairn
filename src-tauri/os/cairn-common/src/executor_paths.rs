@@ -57,6 +57,34 @@ pub const TOOL_CACHE_ENV: &str = "CAIRN_TOOL_CACHE";
 pub const SCRATCH_TREES_DIR: &str = "tmp";
 /// The directory inside a node scratch replica that is the `$TMPDIR` itself.
 pub const NODE_SCRATCH_TREE_DIR: &str = "tree";
+/// The directory inside a node scratch replica that is the node's own
+/// general-purpose cache, its `$XDG_CACHE_HOME` on this machine. A sibling of
+/// [`NODE_SCRATCH_TREE_DIR`], never inside it: the cache does not travel with
+/// the scratch, and it goes with the replica when the node closes.
+pub const NODE_CACHE_DIR: &str = "xdg-cache";
+/// The variable that names a spawn's general-purpose cache.
+pub const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
+
+/// The node cache beside `tree` when `tree` is a node scratch replica's
+/// [`NODE_SCRATCH_TREE_DIR`] (`tmp/n<hex>/tree`), else `None`.
+pub fn node_cache_dir(tree: &Path) -> Option<PathBuf> {
+    let replica = tree.parent()?;
+    let is_replica = tree.file_name()? == NODE_SCRATCH_TREE_DIR
+        && replica
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_scratch_tree_name(ScratchTreeKind::Node, name));
+    is_replica.then(|| replica.join(NODE_CACHE_DIR))
+}
+
+/// The general-purpose cache (`$XDG_CACHE_HOME`) of a long-lived spawn whose
+/// `$TMPDIR` is `temp_dir`: its node's cache when `temp_dir` is a node
+/// replica's tree, otherwise a directory inside `temp_dir` itself, which goes
+/// with that scratch when it is reset. A batch without a node scratch is
+/// given an attempt-owned cache instead, removed when the attempt ends.
+pub fn spawn_cache_dir(temp_dir: &Path) -> PathBuf {
+    node_cache_dir(temp_dir).unwrap_or_else(|| temp_dir.join(NODE_CACHE_DIR))
+}
 /// Hex digits of the identity digest in a scratch tree's name.
 pub const SCRATCH_TREE_DIGEST_HEX: usize = 11;
 /// A scratch tree's name: its kind letter and the digest.
@@ -168,11 +196,25 @@ pub fn is_per_call_dir_name(name: &str) -> bool {
 }
 /// Cache home's directory under a configured build root.
 pub const CACHE_HOME_DIR: &str = "cache-home";
-/// The directory beneath cache home that a fenced spawn may write: the asset
-/// cache and sccache's local cache, but not the dev and CI target roots beside
-/// it. The same split `$HOME/.cache` gives the home layout
-/// (`cairn_sandbox::cache_home_grant`).
+/// The directory beneath cache home that holds the shared build caches a
+/// fenced spawn may write ([`SHARED_CACHE_LEAVES`]). Only those leaves are
+/// granted, never this directory whole: in the home layout it is the user's
+/// `~/.cache`, and anything else written there would be owned by nobody.
 pub const CACHE_HOME_WRITABLE_DIR: &str = ".cache";
+/// The shared caches under cache home's [`CACHE_HOME_WRITABLE_DIR`] that every
+/// fenced spawn may write, each granted exactly: sccache's local store (the
+/// `SCCACHE_DIR` `scripts/cache-wrapper.sh` derives) and the immutable asset
+/// cache. They outlive every node, so their bytes are accounted as shared
+/// caches and never reclaimed at a node's end.
+pub const SHARED_CACHE_LEAVES: [&str; 2] = ["sccache", "cairn-assets"];
+
+/// Each of [`SHARED_CACHE_LEAVES`] under `cache_home`.
+pub fn shared_cache_dirs(cache_home: &Path) -> Vec<PathBuf> {
+    SHARED_CACHE_LEAVES
+        .iter()
+        .map(|leaf| cache_home.join(CACHE_HOME_WRITABLE_DIR).join(leaf))
+        .collect()
+}
 /// The environment variable naming cache home to processes Cairn launches.
 /// Unset means the user's home directory.
 pub const CACHE_HOME_ENV: &str = "CAIRN_CACHE_HOME";
@@ -585,6 +627,20 @@ mod tests {
             ScratchTreeKind::Cell,
             &name.to_uppercase()
         ));
+    }
+
+    #[test]
+    fn a_node_cache_sits_beside_a_replica_tree_and_nowhere_else() {
+        let replica = Path::new("/b/tmp").join(scratch_tree_name(ScratchTreeKind::Node, b"s"));
+        let cell = Path::new("/b/tmp").join(scratch_tree_name(ScratchTreeKind::Cell, b"s"));
+        let tree = replica.join(NODE_SCRATCH_TREE_DIR);
+        assert_eq!(node_cache_dir(&tree), Some(replica.join(NODE_CACHE_DIR)));
+        assert_eq!(spawn_cache_dir(&tree), replica.join(NODE_CACHE_DIR));
+        // A cell's scratch, or a directory merely called `tree`, keeps its
+        // cache inside itself.
+        assert_eq!(node_cache_dir(&cell), None);
+        assert_eq!(node_cache_dir(&cell.join(NODE_SCRATCH_TREE_DIR)), None);
+        assert_eq!(spawn_cache_dir(&cell), cell.join(NODE_CACHE_DIR));
     }
 
     #[test]

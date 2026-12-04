@@ -2900,7 +2900,10 @@ fn agent_writable_place(
             ));
         }
         if let Some(home) = cairn_common::paths::os_home_dir() {
-            for cache in cairn_sandbox::toolchain_writable_dirs_in(&home) {
+            for cache in cairn_sandbox::toolchain_writable_dirs_in(&home)
+                .into_iter()
+                .chain(cairn_common::executor_paths::shared_cache_dirs(&home))
+            {
                 roots.push((
                     cache.to_string_lossy().into_owned(),
                     "a fence-writable cache".to_string(),

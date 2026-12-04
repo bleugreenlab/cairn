@@ -3597,6 +3597,107 @@ fn external_cache_breakdown(caches: &ExternalCacheBreakdown) -> String {
     }
 }
 
+/// How many nodes a volume's node storage names one by one, largest first.
+const NODE_STORAGE_LISTED: usize = 12;
+
+/// How long a closed node's replica (its scratch and cache) is expected to
+/// take to be deleted. Past it, the replica is still retried and still charged
+/// to its node; the page says it is overdue.
+const NODE_CLEANUP_TARGET_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Each node's scratch replica and general-purpose cache on one volume, named
+/// by the node that owns them, with what holds each back from deletion. Bytes
+/// the walk has not measured read as not yet measured, never zero. Nothing is
+/// said for an executor that does not report it.
+fn render_node_storage(
+    out: &mut String,
+    on: &str,
+    nodes: Option<&[cairn_common::executor_protocol::NodeStorageUsage]>,
+    captured: u64,
+) {
+    let Some(nodes) = nodes.filter(|nodes| !nodes.is_empty()) else {
+        return;
+    };
+    let sum = |pick: fn(&cairn_common::executor_protocol::NodeStorageUsage) -> Option<u64>| {
+        nodes
+            .iter()
+            .filter_map(pick)
+            .fold(0_u64, u64::saturating_add)
+    };
+    let unmeasured = nodes
+        .iter()
+        .filter(|node| node.scratch_bytes.is_none() || node.cache_bytes.is_none())
+        .count();
+    out.push_str(&format!(
+        "- Node storage{on} (logical bytes): {} node{} · scratch {} · node caches {}{}\n",
+        nodes.len(),
+        if nodes.len() == 1 { "" } else { "s" },
+        bytes(sum(|node| node.scratch_bytes)),
+        bytes(sum(|node| node.cache_bytes)),
+        if unmeasured > 0 {
+            format!(" · {unmeasured} not yet measured")
+        } else {
+            String::new()
+        },
+    ));
+    let mut listed: Vec<_> = nodes.iter().collect();
+    listed.sort_by_key(|node| {
+        std::cmp::Reverse(
+            node.scratch_bytes
+                .unwrap_or(0)
+                .saturating_add(node.cache_bytes.unwrap_or(0)),
+        )
+    });
+    for node in listed.iter().take(NODE_STORAGE_LISTED) {
+        out.push_str(&format!("  - {}\n", node_storage_line(node, captured)));
+    }
+    if nodes.len() > NODE_STORAGE_LISTED {
+        out.push_str(&format!(
+            "  - and {} more\n",
+            nodes.len() - NODE_STORAGE_LISTED
+        ));
+    }
+}
+
+fn node_storage_line(
+    node: &cairn_common::executor_protocol::NodeStorageUsage,
+    captured: u64,
+) -> String {
+    let measured = |value: Option<u64>| value.map_or_else(|| "not yet measured".into(), bytes);
+    let owner = if node.owner_uri.is_empty() {
+        format!("scratch {} (owner not recorded)", node.scratch_id)
+    } else {
+        node.owner_uri.clone()
+    };
+    let mut parts = vec![
+        format!("scratch {}", measured(node.scratch_bytes)),
+        format!("cache {}", measured(node.cache_bytes)),
+    ];
+    if node.dirty {
+        parts.push("scratch holds writes not yet sent to the runner".into());
+    }
+    if node.holds > 0 {
+        parts.push(format!(
+            "held by {} live process{}",
+            node.holds,
+            if node.holds == 1 { "" } else { "es" }
+        ));
+    }
+    if let Some(closed) = node.close_requested_at_unix_ms {
+        let waited = captured.saturating_sub(closed);
+        parts.push(format!(
+            "node closed {}; deletion pending{}",
+            age(waited),
+            if waited > NODE_CLEANUP_TARGET_MS {
+                ", past its 24 h cleanup target and still retried"
+            } else {
+                ""
+            }
+        ));
+    }
+    format!("{owner}: {}", parts.join(" · "))
+}
+
 /// What Cairn holds on one volume, and what that volume holds outside it.
 fn render_holdings(
     out: &mut String,
@@ -3669,6 +3770,7 @@ fn render_holdings(
                 bytes(categories.temporary_other_bytes),
             ));
             out.push_str(&aggregate_former_root(categories.former_build_root_bytes));
+            render_node_storage(out, &on, accounting.nodes.as_deref(), captured);
             render_unreclaimable(
                 out,
                 &accounting.unreclaimable,
@@ -8604,7 +8706,7 @@ fn render_toolchain_probes(
 
 #[cfg(test)]
 mod storage_section_tests {
-    use super::render_executor;
+    use super::{render_executor, render_node_storage};
 
     use super::tests::inspection;
     use cairn_common::executor_protocol::{
@@ -8658,6 +8760,55 @@ mod storage_section_tests {
             },
         );
         executor
+    }
+
+    /// Each node's scratch and cache are Cairn's and the node's, by name; what
+    /// the walk has not measured is said so rather than read as zero, and a
+    /// closed node's pending delete names how long it has waited.
+    #[test]
+    fn node_storage_names_each_node_and_never_reads_unmeasured_as_zero() {
+        use cairn_common::executor_protocol::NodeStorageUsage;
+        const GIB: u64 = 1 << 30;
+        const HOUR: u64 = 60 * 60 * 1000;
+        let captured = 100 * HOUR;
+        let nodes = vec![
+            NodeStorageUsage {
+                scratch_id: "a".into(),
+                owner_uri: "cairn://p/cairn/7909/1/builder".into(),
+                scratch_bytes: Some(2 * GIB),
+                cache_bytes: Some(40 * GIB),
+                dirty: true,
+                holds: 1,
+                close_requested_at_unix_ms: Some(captured - 30 * HOUR),
+            },
+            NodeStorageUsage {
+                scratch_id: "b".into(),
+                ..NodeStorageUsage::default()
+            },
+        ];
+        let mut out = String::new();
+        render_node_storage(&mut out, " on the build volume", Some(&nodes), captured);
+        assert!(
+            out.contains("- Node storage on the build volume (logical bytes): 2 nodes · scratch 2.0 GiB · node caches 40.0 GiB · 1 not yet measured"),
+            "{out}"
+        );
+        assert!(
+            out.contains("cairn://p/cairn/7909/1/builder: scratch 2.0 GiB · cache 40.0 GiB · scratch holds writes not yet sent to the runner · held by 1 live process · node closed"),
+            "{out}"
+        );
+        assert!(
+            out.contains("past its 24 h cleanup target and still retried"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "scratch b (owner not recorded): scratch not yet measured · cache not yet measured"
+            ),
+            "{out}"
+        );
+        let mut silent = String::new();
+        render_node_storage(&mut silent, "", None, captured);
+        assert!(silent.is_empty(), "an older executor reports no nodes");
     }
 
     /// fedora's failure, as the page now reads it: the volume's inodes and the

@@ -80,7 +80,7 @@ fn handled_rights() -> BitFlags<AccessFs> {
 /// `ResolveUnix`.
 ///
 /// This exclusion is load-bearing. The writable set contains `/tmp`, `/dev`,
-/// `~/.cache` and Cairn's scratch root, and granting the full write set beneath
+/// toolchain caches and job scratch directories, and granting the full write set beneath
 /// them would re-open `/tmp/tmux-<uid>`, `/tmp/ssh-*`, `/dev/log` and every
 /// other job's sockets -- exactly the crossings the socket boundary closes.
 fn writable_grant() -> BitFlags<AccessFs> {
