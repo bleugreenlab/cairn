@@ -909,3 +909,184 @@ fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
         Ok(())
     });
 }
+
+// Live facts for cairn/8147. Raw JSONL is retained under CAIRN_AGY_CONTRACT_ROOT,
+// including on assertion failure; do not replace it with mapped SessionEvents.
+
+#[test]
+fn acp_records_mcp_transport_timeout_payload() {
+    run(|contract| {
+        // Assumption: agy's MCP deadline is shorter than 180 seconds. A real
+        // delayed server, not a fabricated error string, must establish that.
+        // Limitation: this uses the isolated slow server, not the real Cairn
+        // server; it measures ACP transport encoding, not Cairn classification.
+        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            Ok(vec![driver::slow_server(dir)?])
+        })?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let turn = session.turn(
+            "Call mcp_slow_sleep exactly once with {\"seconds\":180}. Do not retry. Report its result.",
+            Duration::from_secs(210),
+        )?;
+        let frames = session.frames()?;
+        eprintln!("MCP timeout raw frames: {}", serde_json::json!(frames));
+        expect(
+            turn.calls_named("mcp__slow__sleep").iter().any(|c| {
+                let output = c.output.as_deref().unwrap_or("").to_ascii_lowercase();
+                c.is_error && (output.contains("timed out") || output.contains("timeout"))
+            }),
+            || {
+                format!("inconclusive: no transport failure before the fixture returned; status={:?}, calls={:?}. The pinned MCP deadline may exceed 180s; inspect raw payloads rather than assuming a timeout shape.", turn.status, turn.tool_calls)
+            },
+        )?;
+        expect(
+            frames.iter().any(|f| {
+                f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                    && f["params"]["update"]["status"] == "failed"
+            }),
+            || {
+                "timeout did not produce assumed failed tool_call_update; inspect recorded payloads"
+                    .to_string()
+            },
+        )?;
+        session.close();
+        Ok(())
+    });
+}
+
+#[test]
+fn acp_records_cancel_usage_zero_or_omitted() {
+    run(|contract| {
+        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            Ok(vec![driver::slow_server(dir)?])
+        })?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        session.send_turn("Call mcp_slow_sleep exactly once with {\"seconds\":30}.")?;
+        let mut cancelled = false;
+        let turn = session.collect_turn(TURN, |control, event| {
+            if !cancelled && matches!(event, SessionEvent::ToolCall { name, .. } if name == "mcp__slow__sleep") {
+                control.interrupt(InterruptCause::OperatorStop)?;
+                cancelled = true;
+            }
+            Ok(())
+        })?;
+        expect(cancelled && turn.status == TurnStatus::Interrupted, || {
+            format!("cancel was not exercised: {turn:?}")
+        })?;
+        // Assumption under test: Cancelled may omit usage or return all zeros.
+        // Keep the entire raw result: mapped usage intentionally normalizes zero.
+        let frames = session.frames()?;
+        let results: Vec<_> = frames
+            .iter()
+            .filter(|f| f["result"]["stopReason"] == "cancelled")
+            .collect();
+        eprintln!(
+            "cancel raw results (usage absent is distinct from zero): {}",
+            serde_json::json!(results)
+        );
+        expect(!results.is_empty(), || {
+            "no raw Cancelled prompt result recorded".to_string()
+        })?;
+        session.close();
+        Ok(())
+    });
+}
+
+#[test]
+fn acp_records_multiple_sessions_on_one_process() {
+    run(|contract| {
+        // Assumption: production uses one session per process; that does not
+        // establish that the provider itself cannot multiplex. Probe directly.
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let pid = session.pid();
+        let opened = session.probe_request(
+            9_000_001,
+            "session/new",
+            serde_json::json!({
+                "cwd": residence.path(), "mcpServers": []
+            }),
+        )?;
+        eprintln!("second session/new on pid {pid:?}: {opened}");
+        if let Some(second) = opened["result"]["sessionId"].as_str() {
+            expect(second != session.conversation_id, || {
+                "second session/new reused the first session id".to_string()
+            })?;
+            let result = session.probe_request(9_000_002, "session/prompt", serde_json::json!({
+                "sessionId": second,
+                "prompt": [{"type":"text", "text":"Reply SECOND_SESSION only. Do not use tools."}]
+            }))?;
+            eprintln!("second session prompt on pid {pid:?}: {result}");
+            expect(result.get("result").is_some(), || {
+                format!("second session could not prompt: {result}")
+            })?;
+            session
+                .turn("Reply FIRST_SESSION only. Do not use tools.", TURN)?
+                .response()?;
+        } else {
+            expect(opened.get("error").is_some(), || {
+                format!("malformed second session/new: {opened}")
+            })?;
+            eprintln!("provider rejected multiple sessions; rejection is recorded, not assumed");
+        }
+        expect(session.pid() == pid && session.is_alive(), || {
+            "multiplex probe lost the original process".to_string()
+        })?;
+        eprintln!(
+            "multiplex raw frames: {}",
+            serde_json::json!(session.frames()?)
+        );
+        session.close();
+        Ok(())
+    });
+}
+
+#[test]
+fn acp_records_per_turn_prompt_usage() {
+    run(|contract| {
+        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let pid = session.pid();
+        // Assumption from the 1.5.23 measurement: result.usage is per prompt,
+        // not cumulative. Unequal output budgets make raw comparison useful;
+        // counters alone cannot conclusively prove provider accounting.
+        session
+            .turn("Write exactly 200 numbered words. Do not use tools.", TURN)?
+            .response()?;
+        let before = session.frames()?.len();
+        session
+            .turn("Reply OK only. Do not use tools.", TURN)?
+            .response()?;
+        let frames = session.frames()?;
+        let first: Vec<_> = frames[..before]
+            .iter()
+            .filter(|f| f["result"].get("stopReason").is_some())
+            .collect();
+        let second: Vec<_> = frames[before..]
+            .iter()
+            .filter(|f| f["result"].get("stopReason").is_some())
+            .collect();
+        eprintln!(
+            "per-turn usage first prompt results: {}",
+            serde_json::json!(first)
+        );
+        eprintln!(
+            "per-turn usage second prompt results: {}",
+            serde_json::json!(second)
+        );
+        expect(
+            first
+                .last()
+                .is_some_and(|f| f["result"]["usage"].is_object())
+                && second
+                    .last()
+                    .is_some_and(|f| f["result"]["usage"].is_object()),
+            || "missing raw result.usage on a completed prompt; inspect transcript".to_string(),
+        )?;
+        expect(session.pid() == pid, || {
+            "usage prompts did not use one process".to_string()
+        })?;
+        session.close();
+        Ok(())
+    });
+}

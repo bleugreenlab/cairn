@@ -432,27 +432,6 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                             assert_eq!(perm_reply["id"], json!("perm-1"));
                             assert_eq!(perm_reply["result"]["outcome"]["optionId"], json!("allow"));
 
-                            // Also send a disallowed native write permission request -> must be denied!
-                            send_json(
-                                &mut w,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": "perm-2",
-                                    "method": "session/request_permission",
-                                    "params": {
-                                        "sessionId": open_id,
-                                        "toolCall": {"toolCallId": "call_bad", "name": "write_file"},
-                                        "options": [
-                                            {"optionId": "allow", "kind": "allow_once"},
-                                            {"optionId": "deny", "kind": "reject_once"}
-                                        ]
-                                    }
-                                }),
-                            );
-                            let deny_reply = read_json(&mut r).expect("deny reply");
-                            assert_eq!(deny_reply["id"], json!("perm-2"));
-                            assert_eq!(deny_reply["result"]["outcome"]["optionId"], json!("deny"));
-
                             // Duplicate tool_call_update(in_progress) then completed.
                             send_json(
                                 &mut w,
@@ -1207,4 +1186,235 @@ fn warmup_denies_even_cairn_mcp_permission_requests() {
         Some("deny"),
         "permission requests during warm-up must be denied even for mcp_cairn_*"
     );
+}
+
+fn scoped_acp_host() -> MockAcpHost {
+    MockAcpHost::new(|mut r, mut w, _err| {
+        let mut warmup = None;
+        while let Some(msg) = read_json(&mut r) {
+            let id = msg["id"].clone();
+            match msg["method"].as_str().unwrap_or("") {
+                "initialize" | "session/set_config_option" => {
+                    send_json(&mut w, &json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                }
+                "session/new" | "session/resume" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"scoped"}}),
+                ),
+                "session/cancel" => {
+                    if let Some(id) = warmup.take() {
+                        send_json(
+                            &mut w,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}),
+                        );
+                    }
+                }
+                "session/prompt" => {
+                    let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                    if text == "." || text == "deny" {
+                        send_json(
+                            &mut w,
+                            &json!({
+                                "jsonrpc":"2.0","id":"permission","method":"session/request_permission",
+                                "params":{"sessionId":"scoped","toolCall":{"toolCallId":"native","name":"run_command"},
+                                "options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}
+                            }),
+                        );
+                        let reply = read_json(&mut r).unwrap();
+                        assert_eq!(reply["result"]["outcome"]["optionId"], "deny");
+                    }
+                    if text == "." {
+                        warmup = Some(id);
+                        continue;
+                    }
+                    // Assumption: agy ACP 1.5.23 does not normally multiplex sessions.
+                    // Foreign and missing identities must nevertheless be rejected.
+                    for (session, text) in [
+                        (json!("foreign"), "FOREIGN"),
+                        (Value::Null, "MISSING"),
+                        (json!("scoped"), "LOCAL"),
+                    ] {
+                        send_json(
+                            &mut w,
+                            &json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":text}}}}),
+                        );
+                    }
+                    // Assumption from the 1.5.23 measurement: usage is per prompt
+                    // result, not cumulative across one process's prompts.
+                    let tokens = if text == "second" { 7 } else { 19 };
+                    send_json(
+                        &mut w,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{
+                        "stopReason":"end_turn","usage":{"inputTokens":tokens,"outputTokens":3,
+                        "cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":tokens+3}}}),
+                    );
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+fn open_scoped_acp(host: &MockAcpHost) -> LaunchedSession {
+    let ready = Arc::new(McpReadySignal::new());
+    ready.signal();
+    let mut launched = AgyCli
+        .open(
+            host,
+            base_spec(
+                SessionStart::New {
+                    session_id: "s".into(),
+                },
+                ready,
+            ),
+        )
+        .unwrap();
+    launched
+        .control
+        .as_any_mut()
+        .downcast_mut::<AgyControl>()
+        .unwrap()
+        .set_warmup_timings(Duration::from_millis(5), Duration::from_secs(2));
+    launched
+}
+
+#[test]
+fn scoped_acp_denial_fails_only_its_real_turn() {
+    let host = scoped_acp_host();
+    let mut launched = open_scoped_acp(&host);
+    let mut reader = EventReader::new(launched.events).unwrap();
+    for (text, expected) in [
+        ("deny", TurnStatus::Failed),
+        ("second", TurnStatus::Completed),
+    ] {
+        launched
+            .control
+            .open_turn(&MessageContent::text(text), InputAuthor::Operator)
+            .unwrap();
+        let events = collect_until_turn_complete(&mut reader);
+        assert!(
+            events.iter().any(|event| matches!(event,
+            SessionEvent::TurnComplete {status, error, ..} if *status == expected
+                && (expected != TurnStatus::Failed || error.as_deref().is_some_and(|error|
+                    error.contains("permission denied") && error.contains("run_command"))))),
+            "{events:?}"
+        );
+    }
+    assert_eq!(host.spawned.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scoped_acp_warmup_denial_does_not_leak_and_usage_is_per_turn() {
+    let host = scoped_acp_host();
+    let mut launched = open_scoped_acp(&host);
+    let mut reader = EventReader::new(launched.events).unwrap();
+    for (text, tokens) in [("first", 19), ("second", 7)] {
+        launched
+            .control
+            .open_turn(&MessageContent::text(text), InputAuthor::Operator)
+            .unwrap();
+        let events = collect_until_turn_complete(&mut reader);
+        assert!(
+            events.iter().any(|event| matches!(event,
+            SessionEvent::TurnComplete {status: TurnStatus::Completed, usage: Some(u), ..}
+            if u.prompt_tokens == Some(tokens) && u.completion_tokens == Some(3))),
+            "{events:?}"
+        );
+    }
+    assert_eq!(host.spawned.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scoped_acp_foreign_session_update_is_dropped() {
+    let host = scoped_acp_host();
+    let mut launched = open_scoped_acp(&host);
+    let mut reader = EventReader::new(launched.events).unwrap();
+    launched
+        .control
+        .open_turn(&MessageContent::text("first"), InputAuthor::Operator)
+        .unwrap();
+    let events = collect_until_turn_complete(&mut reader);
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, SessionEvent::TextDelta {text, ..} if text == "LOCAL")));
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::TextDelta {text, ..} if text == "FOREIGN" || text == "MISSING")), "{events:?}");
+}
+
+#[test]
+fn scoped_acp_resume_mismatch_fails_open() {
+    let host = scoped_acp_host();
+    let result = AgyCli.open(
+        &host,
+        base_spec(
+            SessionStart::Resume {
+                session_id: "s".into(),
+                backend_id: "requested".into(),
+            },
+            Arc::new(McpReadySignal::new()),
+        ),
+    );
+    assert!(matches!(result, Err(SessionError::Protocol(ref message))
+        if message.contains("requested") && message.contains("scoped")));
+    assert!(host.killed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn scoped_acp_eof_with_prompt_in_flight_never_completes() {
+    let host = MockAcpHost::new(|mut r, mut w, _err| {
+        let mut warmup = None;
+        while let Some(msg) = read_json(&mut r) {
+            let id = msg["id"].clone();
+            match msg["method"].as_str().unwrap_or("") {
+                "initialize" | "session/set_config_option" => {
+                    send_json(&mut w, &json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                }
+                "session/new" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"scoped"}}),
+                ),
+                "session/prompt" => {
+                    if msg["params"]["prompt"][0]["text"] == "." {
+                        warmup = Some(id);
+                    } else {
+                        return;
+                    }
+                }
+                "session/cancel" => {
+                    if let Some(id) = warmup.take() {
+                        send_json(
+                            &mut w,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut launched = open_scoped_acp(&host);
+    let mut reader = EventReader::new(launched.events).unwrap();
+    launched
+        .control
+        .open_turn(&MessageContent::text("first"), InputAuthor::Operator)
+        .unwrap();
+    let events = collect_until_turn_complete(&mut reader);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SessionEvent::TurnComplete {
+                status: TurnStatus::Failed,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        SessionEvent::TurnComplete {
+            status: TurnStatus::Completed,
+            ..
+        }
+    )));
 }

@@ -2,12 +2,12 @@
 //! [`AgyCli`], [`AgyControl`], and [`EventReader`].
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cairn_models::interface::session::{
@@ -137,6 +137,8 @@ fn python3_path() -> Result<String, String> {
 struct LocalChild {
     child: Child,
     id: u32,
+    transcript: PathBuf,
+    input: Arc<Mutex<Option<std::process::ChildStdin>>>,
 }
 
 impl ChildProcess for LocalChild {
@@ -145,17 +147,17 @@ impl ChildProcess for LocalChild {
     }
 
     fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
-        self.child
-            .stdin
-            .take()
-            .map(|stdin| Box::new(stdin) as Box<dyn Write + Send>)
+        *self.input.lock().unwrap() = self.child.stdin.take();
+        Some(Box::new(SharedInput(Arc::clone(&self.input))))
     }
 
     fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>> {
-        self.child
-            .stdout
-            .take()
-            .map(|stdout| Box::new(BufReader::new(stdout)) as Box<dyn BufRead + Send>)
+        self.child.stdout.take().map(|stdout| {
+            Box::new(BufReader::new(RecordingOutput {
+                inner: stdout,
+                file: std::fs::File::create(&self.transcript).expect("create ACP transcript"),
+            })) as Box<dyn BufRead + Send>
+        })
     }
 
     fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>> {
@@ -179,9 +181,38 @@ impl ChildProcess for LocalChild {
     }
 }
 
+// Record before parsing: omitted usage and foreign session frames must survive
+// the production mapper. These local files may contain prompts and tool output.
+struct RecordingOutput {
+    inner: std::process::ChildStdout,
+    file: std::fs::File,
+}
+
+impl Read for RecordingOutput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.file.write_all(&buf[..n])?;
+        self.file.flush()?;
+        Ok(n)
+    }
+}
+
+struct SharedInput(Arc<Mutex<Option<std::process::ChildStdin>>>);
+
+impl Write for SharedInput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().as_mut().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap().as_mut().unwrap().flush()
+    }
+}
+
 struct ContractHost {
     binary: PathBuf,
     signed_out: bool,
+    transcript: PathBuf,
+    input: Arc<Mutex<Option<std::process::ChildStdin>>>,
 }
 
 impl SessionHost for ContractHost {
@@ -242,7 +273,12 @@ impl SessionHost for ContractHost {
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", config.program))?;
         let id = child.id();
-        Ok(Box::new(LocalChild { child, id }))
+        Ok(Box::new(LocalChild {
+            child,
+            id,
+            transcript: self.transcript.clone(),
+            input: Arc::clone(&self.input),
+        }))
     }
 
     fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
@@ -482,13 +518,23 @@ impl Contract {
             }),
         };
 
+        let transcript = PathBuf::from(required(ROOT_ENV).map_err(SessionError::Setup)?)
+            .join(format!("acp-{launch_nonce}.jsonl"));
+        let input = Arc::new(Mutex::new(None));
+        eprintln!("agy contract raw ACP payloads: {}", transcript.display());
         let host = ContractHost {
+            transcript: transcript.clone(),
+            input: Arc::clone(&input),
             binary: self.binary.clone(),
             signed_out: signed_out_home.is_some(),
         };
 
         let launched = AgyCli.open(&host, spec)?;
-        AcpSession::from_launched(launched, watch_stop).map_err(SessionError::Protocol)
+        let mut session =
+            AcpSession::from_launched(launched, watch_stop).map_err(SessionError::Protocol)?;
+        session.transcript = transcript;
+        session.input = input;
+        Ok(session)
     }
 }
 
@@ -559,6 +605,8 @@ impl Turn {
 }
 
 pub struct AcpSession {
+    transcript: PathBuf,
+    input: Arc<Mutex<Option<std::process::ChildStdin>>>,
     control: Box<dyn cairn_models::interface::session::SessionControl>,
     process: cairn_models::interface::session::ProcessHandle,
     reader: EventReader,
@@ -579,6 +627,8 @@ impl AcpSession {
             .ok_or_else(|| "ACP session opened without a backend_session_id".to_string())?;
         let reader = EventReader::new(launched.events)?;
         Ok(Self {
+            transcript: PathBuf::new(),
+            input: Arc::new(Mutex::new(None)),
             control: launched.control,
             process: launched.process,
             reader,
@@ -586,6 +636,35 @@ impl AcpSession {
             watch_stop,
             conversation_id,
         })
+    }
+
+    pub fn frames(&self) -> Result<Vec<Value>, String> {
+        let text = std::fs::read_to_string(&self.transcript).map_err(|e| e.to_string())?;
+        Ok(text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect())
+    }
+
+    /// Probe-only request on the existing process; production owns its normal ids.
+    pub fn probe_request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
+        let frame = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        let mut input = SharedInput(Arc::clone(&self.input));
+        writeln!(input, "{frame}").map_err(|e| e.to_string())?;
+        input.flush().map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(frame) = self.frames()?.into_iter().find(|f| f["id"] == id) {
+                return Ok(frame);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "probe {method} timed out; raw payloads: {}",
+                    self.transcript.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {

@@ -327,6 +327,19 @@ impl SessionProvider for AgyCli {
             }
         };
         let session_id = opened.session_id;
+        if let AgyStart::Resume { conversation_id } = &launch.start {
+            if session_id != *conversation_id {
+                client.close_stdin();
+                kill_child(&process);
+                return Err(SessionError::Protocol(format!(
+                    "Antigravity session/resume returned session {session_id:?}, expected {conversation_id:?}"
+                )));
+            }
+        }
+        turn_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id = Some(session_id.clone());
 
         // 3. Configure mode, model, and thought_level via session/set_config_option.
         let mut config_steps: Vec<(&str, &str)> =

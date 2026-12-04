@@ -35,6 +35,9 @@ pub(crate) struct TurnState {
     pub active_prompt_id: Option<u64>,
     pub interrupt_cause: Option<InterruptCause>,
     pub retired: Option<String>,
+    pub session_id: Option<String>,
+    // Audit history includes warm-up requests; only an active real turn owns a failure.
+    pub denied_permission: Option<String>,
 }
 
 /// One `session/request_permission` observed by [`AcpClient`].
@@ -278,6 +281,7 @@ impl AcpClient {
             state.in_flight = true;
             state.active_prompt_id = Some(id);
             state.interrupt_cause = None;
+            state.denied_permission = None;
         }
         let frame = jsonrpc_request(id, "session/prompt", params);
         if let Err(error) = self.write_frame(&frame) {
@@ -382,6 +386,16 @@ fn run_stdout_loop(
                                     req.tool_name,
                                     req.raw
                                 );
+                                {
+                                    let mut state =
+                                        turn_state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if state.in_flight && state.denied_permission.is_none() {
+                                        state.denied_permission = Some(format!(
+                                            "Antigravity permission denied for {}: {reason}",
+                                            req.tool_name.as_deref().unwrap_or("unknown tool")
+                                        ));
+                                    }
+                                }
                                 permissions.lock().unwrap_or_else(|e| e.into_inner()).push(
                                     RecordedPermission {
                                         tool_name: req.tool_name,
@@ -408,6 +422,21 @@ fn run_stdout_loop(
                 if in_warmup.load(Ordering::Acquire) {
                     continue;
                 }
+                let expected_session = turn_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .session_id
+                    .clone();
+                if expected_session.as_deref().is_none()
+                    || params.get("sessionId").and_then(Value::as_str)
+                        != expected_session.as_deref()
+                {
+                    log::warn!(
+                        "agy acp: dropping foreign or missing session/update sessionId {:?}; expected {:?}",
+                        params.get("sessionId"), expected_session
+                    );
+                    continue;
+                }
                 match parse_session_update(&params) {
                     Ok(update) => {
                         for event in mapper.map_update(update) {
@@ -430,11 +459,11 @@ fn run_stdout_loop(
                     numeric_id.is_some() && state.active_prompt_id == numeric_id
                 };
                 if is_active_prompt {
-                    let interrupt_cause = {
+                    let (interrupt_cause, denied_permission) = {
                         let mut state = turn_state.lock().unwrap_or_else(|e| e.into_inner());
                         state.active_prompt_id = None;
                         state.in_flight = false;
-                        state.interrupt_cause.take()
+                        (state.interrupt_cause.take(), state.denied_permission.take())
                     };
                     let events = match result {
                         Ok(value) => match parse_prompt_result(value.clone()) {
@@ -448,7 +477,16 @@ fn run_stdout_loop(
                         },
                         Err(rpc_err) => mapper.settle_prompt_error(rpc_err),
                     };
-                    for event in events {
+                    for mut event in events {
+                        if let (Some(denial), SessionEvent::TurnComplete { status, error, .. }) =
+                            (&denied_permission, &mut event)
+                        {
+                            *status = crate::session::events::TurnStatus::Failed;
+                            *error = Some(match error.take() {
+                                Some(prior) => format!("{prior}; {denial}"),
+                                None => denial.clone(),
+                            });
+                        }
                         let _ = event_tx.send(event);
                     }
                     turn_settle_cv.notify_all();

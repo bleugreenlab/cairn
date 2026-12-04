@@ -25,6 +25,7 @@ pub struct AgyEventMapper {
     called_tools: BTreeSet<String>,
     completed_tools: BTreeSet<String>,
     tool_names: BTreeMap<String, String>,
+    tool_failure: Option<String>,
 }
 
 impl AgyEventMapper {
@@ -34,6 +35,7 @@ impl AgyEventMapper {
             called_tools: BTreeSet::new(),
             completed_tools: BTreeSet::new(),
             tool_names: BTreeMap::new(),
+            tool_failure: None,
         }
     }
 
@@ -41,6 +43,7 @@ impl AgyEventMapper {
         self.called_tools.clear();
         self.completed_tools.clear();
         self.tool_names.clear();
+        self.tool_failure = None;
     }
 
     pub fn map_update(&mut self, update: SessionUpdate) -> Vec<SessionEvent> {
@@ -124,6 +127,30 @@ impl AgyEventMapper {
                     {
                         let is_error = status_str == "failed";
                         let output = extract_tool_output(content.as_deref(), raw_output.as_ref());
+                        if is_error && self.tool_failure.is_none() {
+                            if let Some(raw_name) = self.tool_names.get(&tool_call_id) {
+                                let tool = qualify_mcp_tool_name(raw_name, &self.servers);
+                                if tool.starts_with("mcp__cairn__") {
+                                    // Only provider transport/policy failures invalidate a turn.
+                                    // Other errors are answers the model can act on.
+                                    let kind =
+                                        if output.starts_with("permission check failed for mcp") {
+                                            Some("was refused by Antigravity's permissions")
+                                        } else if output.starts_with("MCP tool call to server")
+                                            && output.contains("timed out")
+                                        {
+                                            Some("timed out inside Antigravity")
+                                        } else {
+                                            None
+                                        };
+                                    if let Some(kind) = kind {
+                                        self.tool_failure = Some(format!(
+                                            "the Cairn tool call {tool} {kind}: {output}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         events.push(SessionEvent::ToolResult {
                             tool_use_id: tool_call_id,
                             content: output,
@@ -148,18 +175,39 @@ impl AgyEventMapper {
         result: PromptResult,
         interrupt_cause: Option<InterruptCause>,
     ) -> Vec<SessionEvent> {
+        let tool_failure = self.tool_failure.take();
         self.reset_turn();
-        let usage = result.usage.as_ref().map(neutral_usage);
+        let usage = result
+            .usage
+            .as_ref()
+            .filter(|usage| {
+                result.stop_reason != StopReason::Cancelled
+                    || [
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_read_tokens,
+                        usage.cached_write_tokens,
+                        usage.thought_tokens,
+                        usage.total_tokens,
+                    ]
+                    .into_iter()
+                    .any(|counter| counter.unwrap_or(0) > 0)
+            })
+            .map(neutral_usage);
         let mut events = Vec::new();
         match result.stop_reason {
             StopReason::EndTurn => {
                 events.push(SessionEvent::TurnComplete {
-                    status: TurnStatus::Completed,
+                    status: if tool_failure.is_some() {
+                        TurnStatus::Failed
+                    } else {
+                        TurnStatus::Completed
+                    },
                     text: None,
                     structured: None,
                     usage,
                     cost_usd: None,
-                    error: None,
+                    error: tool_failure,
                     host_interrupted: false,
                 });
             }
@@ -306,5 +354,176 @@ pub(crate) fn interrupt_note(cause: Option<InterruptCause>) -> String {
         }
         Some(InterruptCause::OneShotStop) => "Antigravity one-shot turn stopped".to_string(),
         None => "Antigravity cancelled the turn".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+    use crate::wire::agy_acp::{parse_prompt_result, parse_session_update};
+    use crate::wire::TurnUsage;
+    use serde_json::Value;
+
+    fn settle(
+        mapper: &mut AgyEventMapper,
+        reason: &str,
+        usage: Value,
+    ) -> (TurnStatus, Option<TurnUsage>, Option<String>) {
+        let events = mapper.settle_prompt_result(
+            parse_prompt_result(json!({"stopReason": reason, "usage": usage})).unwrap(),
+            None,
+        );
+        match events.into_iter().last().unwrap() {
+            SessionEvent::TurnComplete {
+                status,
+                usage,
+                error,
+                ..
+            } => (status, usage, error),
+            other => panic!("expected settlement, got {other:?}"),
+        }
+    }
+
+    fn failed_tool(mapper: &mut AgyEventMapper, name: &str, output: &str) {
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"call-1","name":name}),
+            // Assumption: ACP reports transport/policy failures as failed updates
+            // with the old measured stream-json error text in a text block.
+            // Completed updates with error-like text remain tool answers, not
+            // transport failures. The live contract probe records raw status
+            // and can refute this failed-status-only assumption.
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed",
+                "content":[{"type":"content","content":{"type":"text","text":output}}]}),
+        ] {
+            mapper.map_update(
+                parse_session_update(&json!({"sessionId":"s","update":update})).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn cairn_transport_timeout_fails_turn_and_resets() {
+        for name in ["mcp_cairn_run", "mcp__cairn__run"] {
+            let mut mapper = AgyEventMapper::new(vec!["cairn".into()]);
+            failed_tool(
+                &mut mapper,
+                name,
+                "MCP tool call to server cairn timed out after 60s",
+            );
+            let (status, _, error) = settle(&mut mapper, "end_turn", Value::Null);
+            assert_eq!(status, TurnStatus::Failed);
+            let error = error.unwrap();
+            assert!(
+                error.contains("mcp__cairn__run") && error.contains("timed out"),
+                "{error}"
+            );
+            assert_eq!(
+                settle(&mut mapper, "end_turn", Value::Null).0,
+                TurnStatus::Completed
+            );
+        }
+    }
+
+    #[test]
+    fn cairn_permission_refusal_fails_turn_with_tool_and_kind() {
+        for name in ["mcp_cairn_run", "mcp__cairn__run"] {
+            let mut mapper = AgyEventMapper::new(vec!["cairn".into()]);
+            failed_tool(
+                &mut mapper,
+                name,
+                "permission check failed for mcp cairn run",
+            );
+            let (status, _, error) = settle(&mut mapper, "end_turn", Value::Null);
+            assert_eq!(status, TurnStatus::Failed);
+            let error = error.unwrap();
+            assert!(
+                error.contains("mcp__cairn__run") && error.contains("permissions"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_tool_errors_are_answers() {
+        for (name, output) in [
+            ("mcp_cairn_run", "command timed out"),
+            ("mcp_cairn_run", "invalid input"),
+            (
+                "mcp_other_run",
+                "MCP tool call to server other timed out after 60s",
+            ),
+            (
+                "mcp_cairn_run",
+                "tool says: permission check failed for mcp cairn run",
+            ),
+        ] {
+            let mut mapper = AgyEventMapper::new(vec!["cairn".into(), "other".into()]);
+            failed_tool(&mut mapper, name, output);
+            assert_eq!(
+                settle(&mut mapper, "end_turn", Value::Null).0,
+                TurnStatus::Completed,
+                "{name}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_all_zero_usage_is_unknown() {
+        // Assumption: cancellation can include explicit zero counters rather than omit usage.
+        let mut mapper = AgyEventMapper::new(vec![]);
+        let (status, usage, _) = settle(
+            &mut mapper,
+            "cancelled",
+            json!({
+            "inputTokens":0,"outputTokens":0,"cachedReadTokens":0,
+            "cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":0}),
+        );
+        assert_eq!(status, TurnStatus::Interrupted);
+        assert!(
+            usage.is_none(),
+            "zero cancel usage must be unknown: {usage:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_nonzero_usage_is_retained() {
+        let mut mapper = AgyEventMapper::new(vec![]);
+        for counter in [
+            "inputTokens",
+            "outputTokens",
+            "cachedReadTokens",
+            "cachedWriteTokens",
+            "thoughtTokens",
+            "totalTokens",
+        ] {
+            let mut usage = json!({});
+            usage[counter] = json!(1);
+            let expected = neutral_usage(&serde_json::from_value(usage.clone()).unwrap());
+            assert_eq!(
+                settle(&mut mapper, "cancelled", usage).1,
+                Some(expected),
+                "{counter}"
+            );
+        }
+    }
+
+    #[test]
+    fn eof_with_prompt_in_flight_never_completes() {
+        let mut mapper = AgyEventMapper::new(vec![]);
+        mapper.map_update(
+            parse_session_update(&json!({"update":{
+                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}
+            }}))
+            .unwrap(),
+        );
+        let events = mapper.settle_eof("", None);
+        assert!(matches!(
+            events.last(),
+            Some(SessionEvent::TurnComplete {
+                status: TurnStatus::Failed,
+                usage: None,
+                ..
+            })
+        ));
     }
 }
