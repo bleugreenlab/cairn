@@ -643,6 +643,9 @@ impl LeaseCore {
                         output.exit_code = exit_code;
                         return Ok(output);
                     }
+                    ResidentProcessEventKind::StorageStopped { evidence } => {
+                        return Err(ServicePlacementError::Operation(evidence.describe()));
+                    }
                     ResidentProcessEventKind::State { .. }
                     | ResidentProcessEventKind::OutputEnded { .. } => {}
                 }

@@ -130,8 +130,6 @@ use colocated::require_colocated_population;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use colocated::PendingTreeAdoptionResult;
 pub(crate) use colocated::{kernel_wait_diagnostic, NO_COLOCATED_EXECUTOR};
-#[cfg(test)]
-use dispatch::verdict_disagreement;
 pub use dispatch::CancelOutcome;
 #[cfg(test)]
 use dispatch::{
@@ -245,14 +243,6 @@ fn run_item_index_from_stream_id(stream_id: &str) -> Option<usize> {
     stream_id
         .rsplit_once(':')
         .and_then(|(_, index)| index.parse().ok())
-}
-
-fn format_duration_annotation(duration_ms: u64) -> String {
-    if duration_ms >= 1_000 {
-        format!("{:.1}s", duration_ms as f64 / 1_000.0)
-    } else {
-        format!("{duration_ms}ms")
-    }
 }
 
 type RequestIdentity = (String, String);

@@ -752,6 +752,7 @@ fn attach_answering_executor(
                                     exit_code: Some(143),
                                     restartable: true,
                                     executor_lost: false,
+                                    evidence: None,
                                 },
                             },
                         },

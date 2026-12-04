@@ -168,6 +168,193 @@ fn platform_filesystem_kind(_path: &Path) -> Option<String> {
     None
 }
 
+/// Canonical nearest existing ancestor. Blocking, like [space].
+pub fn existing_root(path: &Path) -> io::Result<std::path::PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for candidate in absolute.ancestors() {
+        match std::fs::canonicalize(candidate) {
+            Ok(root) => return Ok(root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no existing volume ancestor",
+    ))
+}
+
+/// Filesystem identity, not allocation-pool identity. APFS volumes sharing a
+/// container remain separate, conservative observations. Blocking.
+pub fn identity(path: &Path) -> io::Result<String> {
+    platform_identity(&existing_root(path)?)
+}
+#[cfg(unix)]
+fn platform_identity(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(format!("dev:{}", std::fs::metadata(path)?.dev()))
+}
+#[cfg(windows)]
+fn platform_identity(path: &Path) -> io::Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut mount = vec![0u16; 32768];
+    let mut name = vec![0u16; 32768];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
+        || unsafe {
+            GetVolumeNameForVolumeMountPointW(mount.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+        } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(
+        &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())],
+    ))
+}
+#[cfg(not(any(unix, windows)))]
+fn platform_identity(_path: &Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "volume identity unavailable",
+    ))
+}
+
+/// Local mounted Windows volumes, including directory-only mounts. The
+/// read-only filesystem flag is checked, not per-account create permission.
+/// This is not exhaustive coverage of reachable UNC/network paths; register
+/// discovered network roots explicitly. No write/create probe is performed.
+#[cfg(windows)]
+pub fn local_writable_roots() -> io::Result<Vec<std::path::PathBuf>> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let mut name = vec![0u16; 32768];
+    let handle = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut roots = Vec::new();
+    let result = loop {
+        let mut paths = vec![0u16; 32768];
+        let mut needed = 0;
+        if unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                name.as_ptr(),
+                paths.as_mut_ptr(),
+                paths.len() as u32,
+                &mut needed,
+            )
+        } == 0
+        {
+            break Err(io::Error::last_os_error());
+        }
+        // An unknown mounted volume remains guarded. Its bounded per-root
+        // probe reports the error without hiding observations of other volumes.
+        if let Some(end) = paths.iter().position(|c| *c == 0).filter(|end| *end > 0) {
+            let root = std::path::PathBuf::from(String::from_utf16_lossy(&paths[..end]));
+            retain_writable_root(&mut roots, root, local_writable_status);
+        }
+        if unsafe { FindNextVolumeW(handle, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            let error = io::Error::last_os_error();
+            break if error.raw_os_error() == Some(18) {
+                Ok(roots)
+            } else {
+                Err(error)
+            };
+        }
+    };
+    unsafe {
+        FindVolumeClose(handle);
+    }
+    result
+}
+#[cfg(not(windows))]
+pub fn local_writable_roots() -> io::Result<Vec<std::path::PathBuf>> {
+    Ok(Vec::new())
+}
+
+// A failed classification cannot establish that a mounted root is safe to omit.
+#[cfg(any(windows, test))]
+fn retain_writable_root(
+    roots: &mut Vec<std::path::PathBuf>,
+    root: std::path::PathBuf,
+    classify: impl FnOnce(&Path) -> io::Result<bool>,
+) {
+    if classify(&root).unwrap_or(true) {
+        roots.push(root);
+    }
+}
+
+/// Observe a mounted root's local writable-volume classification. Errors are
+/// root-specific unknown observations, never proof that the root is read-only.
+/// Blocking: run within the same bounded worker as capacity/identity probes.
+#[cfg(windows)]
+pub fn local_writable_status(path: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut mount = vec![0u16; 32768];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let kind = unsafe { GetDriveTypeW(mount.as_ptr()) };
+    if kind == DRIVE_UNKNOWN || kind == DRIVE_NO_ROOT_DIR {
+        return Err(io::Error::other("mounted volume type unavailable"));
+    }
+    if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE && kind != DRIVE_RAMDISK {
+        return Ok(false);
+    }
+    let mut flags = 0;
+    if unsafe {
+        GetVolumeInformationW(
+            mount.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & FILE_READ_ONLY_VOLUME == 0)
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_mounted_root_does_not_hide_other_roots_or_become_healthy() {
+        let mut roots = Vec::new();
+        retain_writable_root(&mut roots, "healthy".into(), |_| Ok(true));
+        retain_writable_root(&mut roots, "unknown".into(), |_| {
+            Err(io::Error::other("flags unavailable"))
+        });
+        retain_writable_root(&mut roots, "readonly".into(), |_| Ok(false));
+        retain_writable_root(&mut roots, "healthy-later".into(), |_| Ok(true));
+        assert_eq!(
+            roots,
+            ["healthy", "unknown", "healthy-later"].map(std::path::PathBuf::from)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

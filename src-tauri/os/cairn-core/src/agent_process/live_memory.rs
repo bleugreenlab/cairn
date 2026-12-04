@@ -291,6 +291,7 @@ mod tests {
             cpu_ms: Some(1),
             uninterruptible: false,
             storage_io_bytes: Some(1),
+            write_evidence: None,
             scheduling: None,
         }
     }

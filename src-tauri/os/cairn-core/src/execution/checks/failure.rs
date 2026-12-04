@@ -2154,10 +2154,14 @@ pub(super) fn outcome_result(
             stage,
             kind,
             diagnostic,
+            evidence,
             ..
         } => Err(CheckExecutionFailure::substrate(
             SubstrateFailureShape::Storage,
-            format!("storage failure ({stage:?}/{kind:?}): {diagnostic}"),
+            match evidence {
+                Some(evidence) => format!("{}: {diagnostic}", evidence.describe()),
+                None => format!("storage failure ({stage:?}/{kind:?}): {diagnostic}"),
+            },
         )),
         CellOutcome::Cancelled { .. } => Err(cancelled_check(cancel_cause(account))),
     }

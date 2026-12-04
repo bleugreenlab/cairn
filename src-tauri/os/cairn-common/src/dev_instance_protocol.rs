@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::executor_protocol::{
     CellOutcome, CellUnavailableReason, ResidencyFailureKind, ResidentProcessStream,
-    StorageFailureKind, StorageFailureStage,
+    StorageFailureKind, StorageFailureStage, StorageStopEvidence,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,6 +179,8 @@ pub enum DevInstanceLaunchFailure {
         stage: StorageFailureStage,
         storage_kind: StorageFailureKind,
         slot_retired: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Box<StorageStopEvidence>>,
     },
     MaterializationCleanup {
         diagnostic: String,
@@ -231,12 +233,14 @@ impl DevInstanceLaunchFailure {
                 kind: storage_kind,
                 diagnostic,
                 slot_retired,
+                evidence,
                 ..
             }) => Self::MaterializationStorage {
                 diagnostic,
                 stage,
                 storage_kind,
                 slot_retired,
+                evidence: evidence.map(Box::new),
             },
             Some(CellOutcome::Unavailable { reason, diagnostic }) => Self::AdmissionRefused {
                 diagnostic,
@@ -340,6 +344,7 @@ mod tests {
             kind: StorageFailureKind::QuotaExceeded,
             diagnostic: "quota".into(),
             slot_retired: true,
+            evidence: None,
         };
         assert_eq!(
             DevInstanceLaunchFailure::from_residency_failure(
@@ -352,6 +357,7 @@ mod tests {
                 stage: StorageFailureStage::DeltaUpload,
                 storage_kind: StorageFailureKind::QuotaExceeded,
                 slot_retired: true,
+                evidence: None,
             }
         );
 

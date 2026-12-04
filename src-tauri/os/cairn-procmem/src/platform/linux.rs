@@ -109,6 +109,30 @@ pub fn parse_linux_storage_io(io: &str) -> Option<u64> {
     (fields == 3).then_some(total)
 }
 
+/// Write-only counters from the same optional /proc/PID/io read as activity.
+pub fn parse_linux_write_evidence(io: &str) -> Option<crate::WriteEvidence> {
+    let mut writes = None;
+    let mut cancelled = None;
+    for line in io.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match key {
+            "write_bytes" => &mut writes,
+            "cancelled_write_bytes" => &mut cancelled,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(value.trim().parse::<u64>().ok()?);
+    }
+    Some(crate::WriteEvidence::Linux {
+        write_bytes: writes?,
+        cancelled_write_bytes: cancelled?,
+    })
+}
+
 /// Proportional set size from `/proc/<pid>/smaps_rollup`, in bytes: private
 /// pages whole and each shared page divided among its sharers, which is the
 /// closest Linux reading to macOS's physical footprint. Only the bare `Pss:`
@@ -223,12 +247,18 @@ pub fn census(out: &mut Census) -> bool {
             .ok()
             .and_then(|()| buffer.split_whitespace().nth(1)?.parse::<u64>().ok())
             .map(|pages| pages.saturating_mul(page_size));
-        let storage_io_bytes = if out.wants_storage(pid) {
+        let (storage_io_bytes, write_evidence) = if out.wants_storage(pid) {
             read_into(format!("/proc/{pid}/io"), &mut buffer)
                 .ok()
-                .and_then(|()| parse_linux_storage_io(&buffer))
+                .map(|()| {
+                    (
+                        parse_linux_storage_io(&buffer),
+                        parse_linux_write_evidence(&buffer),
+                    )
+                })
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
         // smaps_rollup walks the process's page tables, so only watched
         // members pay for it, plus the children they spawned since last tick.
@@ -240,6 +270,11 @@ pub fn census(out: &mut Census) -> bool {
             } else {
                 None
             };
+        if !matches!(read_kernel_state(pid), KernelRead::Live(current) if current.start == process.start)
+        {
+            out.unreadable.push(pid);
+            continue;
+        }
         out.rows.push(CensusRow {
             process,
             resident_bytes,
@@ -249,6 +284,7 @@ pub fn census(out: &mut Census) -> bool {
                 .map(|ticks| ticks_to_ms(ticks, ticks_per_second)),
             uninterruptible,
             storage_io_bytes,
+            write_evidence,
             scheduling: None,
         });
     }
@@ -394,6 +430,44 @@ cancelled_write_bytes: 3"
         );
         assert_eq!(parse_linux_storage_io("read_bytes: 1"), None);
     }
+    #[test]
+    fn write_evidence_keeps_cancellation_separate_and_unknown_missing() {
+        use crate::WriteEvidence::Linux;
+        assert_eq!(
+            parse_linux_write_evidence(
+                "read_bytes: 999999\nwchar: 888888\nwrite_bytes: 20\ncancelled_write_bytes: 30"
+            ),
+            Some(Linux {
+                write_bytes: 20,
+                cancelled_write_bytes: 30
+            })
+        );
+        assert_eq!(
+            parse_linux_write_evidence("write_bytes: 0\ncancelled_write_bytes: 0"),
+            Some(Linux {
+                write_bytes: 0,
+                cancelled_write_bytes: 0
+            })
+        );
+        for bad in [
+            "",
+            "write_bytes: 1",
+            "write_bytes: x\ncancelled_write_bytes: 0",
+            "write_bytes: 1\nwrite_bytes: 2\ncancelled_write_bytes: 0",
+        ] {
+            assert_eq!(parse_linux_write_evidence(bad), None);
+        }
+        // Counters are raw cumulative observations, never cached or clamped
+        // against a previous observation when the kernel reports a reset.
+        assert_eq!(
+            parse_linux_write_evidence("write_bytes: 1\ncancelled_write_bytes: 0"),
+            Some(Linux {
+                write_bytes: 1,
+                cancelled_write_bytes: 0
+            })
+        );
+    }
+
     #[test]
     fn smaps_rollup_reads_only_the_total_pss() {
         let rollup =

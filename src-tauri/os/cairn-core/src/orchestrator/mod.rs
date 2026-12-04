@@ -4827,6 +4827,7 @@ mod tests {
                     },
                 ),
                 host_temp: None,
+                storage_guard: None,
                 build_volume: None,
                 build_disk_accounting: None,
                 restored_holdings: None,

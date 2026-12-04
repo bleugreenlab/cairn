@@ -2556,6 +2556,7 @@ mod tests {
                     exit_code: Some(0),
                     restartable: true,
                     executor_lost: false,
+                    evidence: None,
                 },
             },
         };

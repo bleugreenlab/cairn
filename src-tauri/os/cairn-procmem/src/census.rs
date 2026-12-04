@@ -14,6 +14,10 @@ pub struct CensusRow {
     pub uninterruptible: bool,
     /// Physical storage bytes, not pipe or page-cache traffic.
     pub storage_io_bytes: Option<u64>,
+    /// Cumulative write-only evidence, requested through `storage_wanted`.
+    /// Unknown is not zero. Compare only rows with the same PID and start key;
+    /// a decreasing counter starts a new baseline, never a wrapped delta.
+    pub write_evidence: Option<WriteEvidence>,
     /// What the scheduler accounted to the process: macOS only, from the same
     /// `proc_pid_rusage` read as footprint. `None` off macOS or when the read
     /// failed.
@@ -88,3 +92,22 @@ impl Census {
 }
 
 pub type CensusFn = Arc<dyn Fn(&mut Census) -> bool + Send + Sync>;
+
+/// Process activity, not allocated space, a pathname, or a destination volume.
+/// Buffered/mmap writeback may lag the observation; short-lived writers between
+/// censuses are not observed. These counters cannot enforce a storage quota.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteEvidence {
+    /// Linux /proc/PID/io. Keep cancellation separate: it can exceed writes
+    /// (for example when truncating pages dirtied by another process). Neither
+    /// subtraction nor addition gives exact physical allocation or freed bytes.
+    Linux {
+        write_bytes: u64,
+        cancelled_write_bytes: u64,
+    },
+    /// macOS ri_diskio_byteswritten from the existing proc_pid_rusage read.
+    Darwin { disk_bytes_written: u64 },
+    /// Windows GetProcessIoCounters.WriteTransferCount includes logical,
+    /// cached and non-disk I/O. Approximate activity only, not physical writes.
+    WindowsApproximate { logical_write_transfer_bytes: u64 },
+}

@@ -650,6 +650,7 @@ mod tests {
             cpu_ms: None,
             uninterruptible: false,
             storage_io_bytes: None,
+            write_evidence: None,
             scheduling: None,
         });
         assert!(group_may_be_live_in_census(42, true, &census));

@@ -48,6 +48,7 @@ fn row(
         physical_footprint_bytes: None,
         cpu_ms: Some(cpu),
         storage_io_bytes: Some(storage),
+        write_evidence: None,
         uninterruptible: false,
         scheduling: None,
     }

@@ -972,7 +972,6 @@ fn insert_bound_relay_context(pool: &Fleet) {
                 check_status_board: None,
                 run_batch_request_id: None,
                 live_checkout: false,
-                item_settlements: None,
                 executor_binding: Some(RunnerContextExecutorBinding {
                     executor_id: "executor-1".into(),
                     link: BatchLink::Bound(7),
@@ -1007,7 +1006,6 @@ async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
                 run_batch_request_id: Some(request_id.clone()),
                 live_checkout: false,
                 executor_binding: None,
-                item_settlements: None,
                 output: output_guard::RelayedOutput::shared(),
             },
         ),
@@ -1056,7 +1054,6 @@ async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
                 exit_code: Some(0),
                 timed_out: false,
                 duration_ms: 1_000,
-                result: None,
             },
         )
         .await;
@@ -1074,7 +1071,6 @@ async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
                 exit_code: Some(0),
                 timed_out: false,
                 duration_ms: 1_000,
-                result: None,
             },
         )
         .await;
@@ -14857,6 +14853,7 @@ fn adopted_executor_lost_process_is_reconciled_to_lifetime_subscribers() {
         exit_code: None,
         restartable: true,
         executor_lost: true,
+        evidence: None,
     };
     let cell = resident_process_cell(
         CellResidency {
@@ -15163,6 +15160,7 @@ fn exited(residency: &CellResidency) -> ResidentProcessEvent {
                 exit_code: Some(0),
                 restartable: false,
                 executor_lost: false,
+                evidence: None,
             },
         },
     }
@@ -15225,6 +15223,7 @@ fn a_resident_exit_releases_the_withheld_tail_before_the_exit_itself() {
                     exit_code: Some(0),
                     restartable: false,
                     executor_lost: false,
+                    evidence: None,
                 },
             }),
         },
@@ -15347,7 +15346,6 @@ fn revoking_a_runner_context_unregisters_its_capability() {
                 check_status_board: None,
                 run_batch_request_id: None,
                 live_checkout: false,
-                item_settlements: None,
                 executor_binding: Some(RunnerContextExecutorBinding {
                     executor_id: "executor-3824".into(),
                     link: BatchLink::Bound(1),
@@ -16087,33 +16085,144 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     );
 }
 
-/// An early settlement and its batch's result are compared on what was
-/// decided, never on what was measured: an early report reads the batch's
-/// test phase as far as it had got.
-#[test]
-fn an_early_settlement_is_checked_against_its_batch_on_the_verdict_alone() {
-    let request = provenance_request();
-    let early = completed_for(&request, COLOCATED_EXECUTOR_ID, 1);
-    let mut measured_apart = early.clone();
-    if let CellOutcome::Completed { metadata, .. } = &mut measured_apart {
-        metadata.duration_ms = Some(999);
-        metadata.peak_rss_bytes = Some(1 << 30);
-    }
-    assert!(verdict_disagreement(&early, &measured_apart).is_empty());
-    let mut red = early.clone();
-    if let CellOutcome::Completed {
-        exit_code, output, ..
-    } = &mut red
-    {
-        *exit_code = Some(1);
-        *output = "something else".into();
-    }
-    assert_eq!(verdict_disagreement(&early, &red), ["exit code", "output"]);
-    let cancelled = CellOutcome::Cancelled {
-        request_id: request.request_id.clone(),
-        attempt_id: request.attempt_id.clone(),
+/// A command's exit is progress, not authority to publish a reusable verdict.
+/// Cleanup can still fail after the command's raw success callback.
+#[tokio::test]
+async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
+    use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let mut request = provenance_request();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
     };
-    assert_eq!(verdict_disagreement(&early, &cancelled), ["outcome"]);
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let mut process = cache_batch_item(Vec::new());
+    process.stream_id = "turn-checks:storage:check-0".into();
+    let board = crate::execution::checks::CheckStatusBoard::observed("storage", Arc::new(|_| {}));
+    let check = cairn_common::task::spawn({
+        let orch = orch.clone();
+        let board = board.clone();
+        async move {
+            orch.fleet
+                .submit_pure_verdict_check(
+                    &orch,
+                    request,
+                    PureVerdictBatchItem {
+                        result_identity: result_identity(),
+                        process,
+                    },
+                    None,
+                    Some(board),
+                    None,
+                )
+                .await
+        }
+    });
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("the check is offered");
+    };
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Claim { entry_id },
+    );
+    let Some(ExecutorMessage::Granted {
+        request,
+        batch: Some(batch),
+        ..
+    }) = next_work_frame(&mut executor).await
+    else {
+        panic!("the check is granted");
+    };
+    let context = batch.runner_context_id.unwrap();
+    orch.fleet
+        .handle_runner_callback(
+            &orch,
+            RunnerCallback::ProcessItemStarted {
+                runner_context_id: context.clone(),
+                stream_id: batch.items[0].stream_id.clone(),
+            },
+        )
+        .await;
+    orch.fleet
+        .handle_runner_callback(
+            &orch,
+            RunnerCallback::ProcessItemCompleted {
+                runner_context_id: context,
+                stream_id: batch.items[0].stream_id.clone(),
+                succeeded: true,
+                exit_code: Some(0),
+                timed_out: false,
+                duration_ms: 1,
+            },
+        )
+        .await;
+    assert_eq!(board.snapshot()[0].state, "finished");
+    assert!(board.snapshot()[0]
+        .annotation
+        .as_ref()
+        .unwrap()
+        .contains("awaiting recording"));
+    assert!(
+        !check.is_finished(),
+        "raw success cannot be delivered for verdict recording"
+    );
+    assert_eq!(
+        orch.fleet.in_flight.lock().unwrap().by_key.len(),
+        1,
+        "the subscriber remains attached until authoritative settlement"
+    );
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Result {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            outcome: CellOutcome::StorageFailure {
+                request_id: request.request_id.clone(),
+                attempt_id: request.attempt_id.clone(),
+                stage: StorageFailureStage::RuntimeGuard,
+                kind: StorageFailureKind::RuntimeFloor,
+                diagnostic: "protective stop during cleanup".into(),
+                slot_retired: false,
+                evidence: None,
+            },
+        },
+    );
+    let delivered = tokio::time::timeout(Duration::from_secs(10), check)
+        .await
+        .expect("the authoritative failure settles the check")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            delivered.outcome,
+            CellOutcome::StorageFailure {
+                stage: StorageFailureStage::RuntimeGuard,
+                kind: StorageFailureKind::RuntimeFloor,
+                ..
+            }
+        ),
+        "the only recordable delivery is an infrastructure storage failure"
+    );
+    let result = crate::execution::checks::check_result_from_cell_outcome(
+        delivered.outcome,
+        &delivered.account,
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(crate::execution::checks::CheckExecutionFailure::Substrate(ref failure))
+                if failure.shape() == crate::execution::checks::SubstrateFailureShape::Storage
+        ),
+        "no reusable check result may be produced from the only delivery"
+    );
+    assert_ne!(board.snapshot()[0].state, "passed");
+    assert!(orch.fleet.in_flight.lock().unwrap().by_key.is_empty());
 }
 
 /// An agent's batch carries no command identities, and its items' kills
@@ -19985,6 +20094,7 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
         assert!(pending[0].diagnostic.as_deref().unwrap().contains("resident processes"));
         cell.occupancy.processes.get_mut("terminal:watch").unwrap().status = ResidentProcessStatus::Exited {
             finished_at_unix_ms: 20, exit_code: Some(0), restartable: false, executor_lost: false,
+ evidence: None,
         };
         assert!(!cell.occupancy.is_empty());
         assert!(cell.occupancy.is_quiet());

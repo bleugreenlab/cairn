@@ -14,8 +14,8 @@ use super::selection::{
 use super::ResultAckProbe;
 use super::{
     assignments, check_index_from_stream_id, compact_duration, drain_projection,
-    executor_public_name, format_duration_annotation, occupancy, output_guard, placement, purpose,
-    queue, register_manual_check_publications, reliability, resource_profiles,
+    executor_public_name, occupancy, output_guard, placement, purpose, queue,
+    register_manual_check_publications, reliability, resource_profiles,
     run_item_index_from_stream_id, unix_time_ms, CancelCause, CellAccount, CellPlacement,
     CheckDispatch, CheckDispatchDecline, CheckDispatchPhase, CoalescedCellOutcome,
     CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError, DeferredResultAck,
@@ -167,89 +167,13 @@ impl Drop for CoalescedLeaderCompletionGuard {
     }
 }
 
-/// Scrub the free-form text an executor reports with a terminal outcome.
-///
-/// This is the model-visible copy of a batch's output, and unlike the live
-/// stream it arrives whole, so one exact pass covers it completely with no
-/// chunk boundaries to reason about. The diagnostics are included because a
-/// spawn failure, a preparation timeout, or a storage error quotes the command
-/// and whatever it managed to print.
-/// Where a pure-verdict check batch's finished items settle before the batch
-/// returns.
-///
-/// Each item's stream names the coalesced execution it answers. What was
-/// settled early is kept until the batch's own result arrives, which then
-/// answers only the items no report reached and checks the rest against what
-/// their subscribers were already given.
-pub(super) struct ItemSettlements {
-    pub(super) leader: RequestIdentity,
-    pub(super) keys: HashMap<String, CoalescingKey>,
-    pub(super) settled: Mutex<HashMap<CoalescingKey, CellOutcome>>,
-}
-
-impl ItemSettlements {
-    /// The outcome `key` was settled with early, taken so the batch's end
-    /// handles each key once.
-    fn take(&self, key: &CoalescingKey) -> Option<CellOutcome> {
-        lock_through_poison(&self.settled).remove(key)
-    }
-}
-
-/// The verdict-bearing fields on which an item's early settlement and the
-/// batch's own result for it disagree; empty when they agree.
-///
-/// Measurements are left out on purpose: an early report reads the command's
-/// test phase as far as the batch had got, so its metadata can differ from
-/// the batch's in what was measured, never in what was decided.
-pub(crate) fn verdict_disagreement(early: &CellOutcome, last: &CellOutcome) -> Vec<&'static str> {
-    let (
-        CellOutcome::Completed {
-            exit_code,
-            output,
-            timed_out,
-            metadata,
-            sandbox_denials,
-            tracked_modifications,
-            ..
-        },
-        CellOutcome::Completed {
-            exit_code: last_exit_code,
-            output: last_output,
-            timed_out: last_timed_out,
-            metadata: last_metadata,
-            sandbox_denials: last_sandbox_denials,
-            tracked_modifications: last_tracked_modifications,
-            ..
-        },
-    ) = (early, last)
-    else {
-        return vec!["outcome"];
-    };
-    let mut differing = Vec::new();
-    if exit_code != last_exit_code {
-        differing.push("exit code");
-    }
-    if output != last_output {
-        differing.push("output");
-    }
-    if timed_out != last_timed_out {
-        differing.push("timed out");
-    }
-    if metadata.stop != last_metadata.stop {
-        differing.push("stop");
-    }
-    if sandbox_denials != last_sandbox_denials {
-        differing.push("sandbox denials");
-    }
-    if tracked_modifications != last_tracked_modifications {
-        differing.push("tracked modifications");
-    }
-    differing
-}
-
 /// What a check request's subscriber identity adds to its request identity.
 const CHECK_SUBSCRIBER_SUFFIX: &str = ":check";
 
+/// Scrub the free-form text an executor reports with a terminal outcome.
+///
+/// Unlike live output it arrives whole, so one exact pass covers chunk
+/// boundaries. Diagnostics can quote commands, paths, and their output too.
 pub(super) fn scrub_cell_outcome(outcome: &mut CellOutcome) {
     use crate::security::{Crossing, DetectionReport, Sanitizer};
 
@@ -1785,17 +1709,6 @@ impl Fleet {
         true
     }
 
-    /// Deliver `settlement` to every subscriber of `key`, and nothing else: the
-    /// leader's own ending is [`Self::end_coalesced_leader_if_drained`]'s. False
-    /// when the key was already delivered, so no subscriber is answered twice.
-    fn deliver_coalesced(&self, key: &CoalescingKey, settlement: &LeaderSettlement) -> bool {
-        let Some(execution) = self.take_coalesced(key) else {
-            return false;
-        };
-        self.send_coalesced(execution, settlement);
-        true
-    }
-
     /// Take `key`'s execution out of the registry, so exactly one settlement
     /// ever answers its subscribers.
     fn take_coalesced(&self, key: &CoalescingKey) -> Option<InFlightExecution> {
@@ -1845,93 +1758,6 @@ impl Fleet {
         if matches!(settlement, LeaderSettlement::Settled { account, .. } if account.left_running.is_none())
         {
             self.check_leader_completed(leader);
-        }
-    }
-
-    /// End `leader` once none of its keys is left to deliver, for a leader
-    /// whose last keys were settled early ([`ItemSettlements`]) and so never
-    /// reached [`Self::complete_coalesced_for_leader`]. Its durable check claim
-    /// settles here, so this follows the leader's own terminal outcome.
-    fn end_coalesced_leader_if_drained(
-        &self,
-        leader: &RequestIdentity,
-        settlement: &LeaderSettlement,
-    ) {
-        if self.release_drained_leader(leader) {
-            self.leader_settled(leader, settlement);
-        }
-    }
-
-    /// Settle one finished item of a pure-verdict check batch from the
-    /// executor's report of it, before the batch returns.
-    ///
-    /// The item is described exactly as the batch's result will describe it:
-    /// the executor sends the metadata already narrowed to the item, and the
-    /// machine's identity is stamped from the claim's link as the result path
-    /// stamps it. A report the runner cannot place against a live claim is left
-    /// for the batch's result, which settles every item no report reached.
-    fn settle_item_early(
-        &self,
-        settlements: &ItemSettlements,
-        stream_id: &str,
-        result: cairn_common::executor_protocol::ProcessItemResult,
-    ) {
-        let Some(key) = settlements.keys.get(stream_id) else {
-            return;
-        };
-        let leader = &settlements.leader;
-        let Some((executor_id, generation)) = self.queue.binding_of(leader) else {
-            return;
-        };
-        let Some((canonical_id, device_id)) = self
-            .lock_connections()
-            .get(&executor_id)
-            .filter(|connection| connection.generation == generation)
-            .map(|connection| {
-                (
-                    connection.identity.executor_id.clone(),
-                    connection.identity.device_id.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        let cairn_common::executor_protocol::ProcessItemResult {
-            outcome: item,
-            mut metadata,
-        } = result;
-        metadata.executor_id = canonical_id;
-        metadata.executor_device_id = device_id;
-        metadata.executor_connection_generation = generation;
-        metadata.executor_protocol_version = self.queue.placed_protocol_of(leader);
-        let mut outcome = CellOutcome::Completed {
-            request_id: leader.0.clone(),
-            attempt_id: leader.1.clone(),
-            exit_code: item.exit_code,
-            output: item.body,
-            timed_out: item.timed_out,
-            metadata,
-            mutation_delta: None,
-            sandbox_denials: item.sandbox_denials,
-            tracked_modifications: item.tracked_modifications,
-            node_scratch: None,
-        };
-        scrub_cell_outcome(&mut outcome);
-        let account = CellAccount {
-            cancel_cause: None,
-            placement: Some(CellPlacement {
-                name: self.executor_name_for_text(&executor_id),
-                platform: self.executor_platform(&executor_id),
-                executor_id,
-                generation,
-            }),
-            left_running: None,
-        };
-        // Recorded before delivery, so the batch's result, however it races
-        // this report, finds the key either still open or already answered.
-        lock_through_poison(&settlements.settled).insert(key.clone(), outcome.clone());
-        if !self.deliver_coalesced(key, &LeaderSettlement::Settled { outcome, account }) {
-            lock_through_poison(&settlements.settled).remove(key);
         }
     }
 
@@ -2685,17 +2511,8 @@ impl Fleet {
             );
             let coalesced_output = output_guard::RelayedOutput::shared();
             let flushed_context = run_context.clone();
-            // The claimed check settles from the executor's report of it as
-            // it finishes, so every check names a context to report to. The
-            // executor sends its item reports only to a batch that does.
-            let item_settlements = Arc::new(ItemSettlements {
-                leader: leader.clone(),
-                keys: keys
-                    .iter()
-                    .map(|key| (item.process.stream_id.clone(), key.clone()))
-                    .collect(),
-                settled: Mutex::new(HashMap::new()),
-            });
+            // Item callbacks report progress; only the enclosing result may
+            // settle checks after storage enforcement and cleanup have ended.
             let runner_context_id = {
                 let id = uuid::Uuid::new_v4().to_string();
                 self.runner_contexts.lock().unwrap().insert(
@@ -2710,7 +2527,6 @@ impl Fleet {
                             run_batch_request_id: None,
                             live_checkout: false,
                             executor_binding: None,
-                            item_settlements: Some(item_settlements.clone()),
                             output: coalesced_output.clone(),
                         },
                     ),
@@ -2741,21 +2557,23 @@ impl Fleet {
             self.spawn_leader(async move {
                 let mut completion_guard = completion_guard;
                 let mut request = request;
-                let (outcome, account, abandoned_grant) =
-                    match pool.prepare_execution(&orch, &mut request).await {
-                        Ok(prepared) => {
-                            if let Some(preparing) =
-                                pool.preparing_leaders.lock().unwrap().get_mut(&leader)
-                            {
-                                preparing.last_progress_unix_ms = unix_time_ms();
-                            }
-                            let executed = pool
-                                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None)
-                                .await;
-                            (executed.outcome, executed.account, executed.abandoned_grant)
+                let (outcome, account, abandoned_grant) = match pool
+                    .prepare_execution(&orch, &mut request)
+                    .await
+                {
+                    Ok(prepared) => {
+                        if let Some(preparing) =
+                            pool.preparing_leaders.lock().unwrap().get_mut(&leader)
+                        {
+                            preparing.last_progress_unix_ms = unix_time_ms();
                         }
-                        Err(outcome) => (outcome, CellAccount::default(), None),
-                    };
+                        let executed = pool
+                            .execute_prepared_accounted(&orch, request, Some(batch), prepared, None)
+                            .await;
+                        (executed.outcome, executed.account, executed.abandoned_grant)
+                    }
+                    Err(outcome) => (outcome, CellAccount::default(), None),
+                };
                 let settled = |outcome: CellOutcome| LeaderSettlement::Settled {
                     outcome,
                     account: account.clone(),
@@ -2771,31 +2589,10 @@ impl Fleet {
                 }
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.settle_leader_purpose(&leader, abandoned_grant);
-                // An item the executor's report already settled is not answered
-                // again: its subscribers have their outcome. The batch's own
-                // result for it is only checked against what they were given.
-                let mut settled_early = 0_usize;
+                // The enclosing outcome is authoritative for every item,
+                // including a storage failure after its command exited.
                 let settle_at_end = |key: &CoalescingKey, settlement: LeaderSettlement| {
-                    let Some(early) = item_settlements.take(key) else {
-                        pool.complete_coalesced_for_leader(key, settlement);
-                        return 0;
-                    };
-                    match &settlement {
-                        LeaderSettlement::Settled { outcome: last, .. } => {
-                            let differing = verdict_disagreement(&early, last);
-                            if !differing.is_empty() {
-                                log::warn!(
-                                    "check {} of request {} attempt {} was settled from its completion report, and the batch's result disagrees on {}; its subscribers keep the reported outcome",
-                                    key.result.check_name,
-                                    leader.0,
-                                    leader.1,
-                                    differing.join(", "),
-                                );
-                            }
-                        }
-                        LeaderSettlement::Vanished => {}
-                    }
-                    1
+                    pool.complete_coalesced_for_leader(key, settlement);
                 };
                 match &outcome {
                     CellOutcome::Completed {
@@ -2811,7 +2608,7 @@ impl Fleet {
                         Ok(results) if results.len() == keys.len() => {
                             for (key, result) in keys.iter().zip(results) {
                                 let item_meta = metadata.for_batch_item(&result);
-                                settled_early += settle_at_end(
+                                settle_at_end(
                                     key,
                                     settled(CellOutcome::Completed {
                                         request_id: leader.0.clone(),
@@ -2839,7 +2636,7 @@ impl Fleet {
                                 ),
                             };
                             for key in &keys {
-                                settled_early += settle_at_end(key, settled(failure.clone()));
+                                settle_at_end(key, settled(failure.clone()));
                             }
                         }
                         Err(error) => {
@@ -2849,7 +2646,7 @@ impl Fleet {
                                 diagnostic: format!("decode typed check batch outcomes: {error}"),
                             };
                             for key in &keys {
-                                settled_early += settle_at_end(key, settled(failure.clone()));
+                                settle_at_end(key, settled(failure.clone()));
                             }
                         }
                     },
@@ -2865,20 +2662,14 @@ impl Fleet {
                                     .into(),
                         };
                         for key in &keys {
-                            settled_early += settle_at_end(key, settled(failure.clone()));
+                            settle_at_end(key, settled(failure.clone()));
                         }
                     }
                     _ => {
                         for key in &keys {
-                            settled_early += settle_at_end(key, settled(outcome.clone()));
+                            settle_at_end(key, settled(outcome.clone()));
                         }
                     }
-                }
-                // Keys settled early never reach `complete_coalesced_for_leader`,
-                // so when they were the last ones the leader ends here, on its
-                // own terminal outcome.
-                if settled_early > 0 {
-                    pool.end_coalesced_leader_if_drained(&leader, &settled(outcome.clone()));
                 }
                 completion_guard.disarm();
             });
@@ -2946,7 +2737,6 @@ impl Fleet {
                     run_batch_request_id: Some(request.request_id.clone()),
                     live_checkout: runs_in_live_checkout(&request.repository),
                     executor_binding: None,
-                    item_settlements: None,
                     output: output.clone(),
                 },
             ),
@@ -3078,7 +2868,6 @@ impl Fleet {
                     run_batch_request_id: None,
                     live_checkout: false,
                     executor_binding: None,
-                    item_settlements: None,
                     output: output.clone(),
                 },
             ),
@@ -3240,19 +3029,11 @@ impl Fleet {
                 exit_code,
                 timed_out,
                 duration_ms,
-                result,
                 ..
             } => {
-                if let (Some(result), Some(settlements)) =
-                    (result, context.item_settlements.as_deref())
-                {
-                    self.settle_item_early(settlements, &stream_id, *result);
-                }
-                if let Some(board) = context
-                    .check_status_board
-                    .as_ref()
-                    .filter(|board| board.engine_owns_verdicts())
-                {
+                // Exit reports are provisional: storage enforcement and cleanup
+                // can still replace the enclosing batch's outcome.
+                if let Some(board) = context.check_status_board {
                     if let Some(index) = check_index_from_stream_id(&stream_id) {
                         let exit = match exit_code {
                             Some(code) => format!("exit {code}"),
@@ -3266,23 +3047,6 @@ impl Fleet {
                                 "finished in {} ({exit}); awaiting recording",
                                 crate::execution::checks_status::human_duration(duration_ms)
                             )),
-                        );
-                    }
-                } else if let Some(board) = context.check_status_board {
-                    if let Some(index) = check_index_from_stream_id(&stream_id) {
-                        let annotation = if succeeded {
-                            Some(format_duration_annotation(duration_ms))
-                        } else {
-                            Some(match exit_code {
-                                Some(code) => format!("exit {code}"),
-                                None if timed_out => "timed out".into(),
-                                None => "failed".into(),
-                            })
-                        };
-                        board.transition(
-                            index,
-                            if succeeded { "passed" } else { "failed" },
-                            annotation,
                         );
                     }
                 } else if let Some(request_id) = context.run_batch_request_id.as_deref() {
@@ -5011,6 +4775,7 @@ pub(super) fn restamp_outcome(outcome: &CellOutcome, identity: &RequestIdentity)
             kind,
             diagnostic,
             slot_retired,
+            evidence,
             ..
         } => CellOutcome::StorageFailure {
             request_id: identity.0.clone(),
@@ -5019,6 +4784,7 @@ pub(super) fn restamp_outcome(outcome: &CellOutcome, identity: &RequestIdentity)
             kind: *kind,
             diagnostic: diagnostic.clone(),
             slot_retired: *slot_retired,
+            evidence: evidence.clone(),
         },
         CellOutcome::Cancelled { .. } => CellOutcome::Cancelled {
             request_id: identity.0.clone(),

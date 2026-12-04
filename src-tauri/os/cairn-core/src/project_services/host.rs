@@ -361,6 +361,9 @@ impl ServiceHost for LeaseHost {
                         });
                         return;
                     }
+                    ResidentProcessEventKind::StorageStopped { evidence } => {
+                        let _ = sender.send(HostEvent::Stderr(evidence.describe().into_bytes()));
+                    }
                     ResidentProcessEventKind::State { .. }
                     | ResidentProcessEventKind::OutputEnded { .. } => {}
                 }

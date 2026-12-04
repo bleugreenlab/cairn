@@ -4186,6 +4186,22 @@ async fn install_terminal_event_handler(
             return;
         }
         match event.event {
+            ResidentProcessEventKind::StorageStopped { evidence } => {
+                // Failed settlement must not release ownership or claim exit.
+                let text = format!("\r\nCairn: {}.\r\n", evidence.describe());
+                emit_terminal_data(
+                    &*event_orch.services.emitter,
+                    &event_sid,
+                    &text,
+                    &event_buffer,
+                    &event_log,
+                );
+                crate::orchestrator::wakes::scan_and_route_terminal_output(
+                    &event_orch,
+                    &event_watchers,
+                    &text,
+                );
+            }
             ResidentProcessEventKind::Output { sequence, data, .. } => {
                 // A tail the runner's scrubber released at exit is numbered
                 // apart from the executor's chunks and is never a repeat.
@@ -4218,9 +4234,13 @@ async fn install_terminal_event_handler(
                     ResidentProcessStatus::Exited {
                         exit_code,
                         executor_lost,
+                        evidence,
                         ..
                     },
             } => {
+                // A protective storage stop is infrastructure failure, not an
+                // executor loss that should restart into the same pressure.
+                let executor_lost = executor_lost && evidence.is_none();
                 // A terminal someone asked to keep running has not finished
                 // just because the executor under it went away, so an
                 // involuntary death is handed back to recovery rather than
@@ -4285,8 +4305,13 @@ async fn install_terminal_event_handler(
                     }
                     ExitDisposition::Finalize => {}
                 }
-                let policy_reason = declined_by_policy
-                    .then(|| not_restarted_by_policy_reason("its executor went away"));
+                let policy_reason = evidence
+                    .as_ref()
+                    .map(|evidence| evidence.describe())
+                    .or_else(|| {
+                        declined_by_policy
+                            .then(|| not_restarted_by_policy_reason("its executor went away"))
+                    });
                 if let Some(reason) = policy_reason.as_deref() {
                     emit_terminal_data(
                         &*event_orch.services.emitter,
@@ -6609,6 +6634,7 @@ mod terminal_finalize_tests {
                                         exit_code: Some(0),
                                         restartable: true,
                                         executor_lost: false,
+                                        evidence: None,
                                     },
                                 },
                             };
@@ -6815,6 +6841,7 @@ mod terminal_finalize_tests {
                                                 exit_code: Some(1),
                                                 restartable: true,
                                                 executor_lost: false,
+                                                evidence: None,
                                             },
                                         },
                                     },
@@ -8352,6 +8379,7 @@ mod terminal_finalize_tests {
                     exit_code: Some(0),
                     restartable: true,
                     executor_lost: false,
+                    evidence: None,
                 },
             },
         });
@@ -8975,6 +9003,7 @@ mod terminal_finalize_tests {
                 exit_code: None,
                 restartable: true,
                 executor_lost: true,
+                evidence: None,
             };
         });
         executor.post();
@@ -9571,6 +9600,7 @@ mod terminal_finalize_tests {
                 exit_code: Some(exit_code),
                 restartable: true,
                 executor_lost: false,
+                evidence: None,
             },
         }
     }
@@ -10167,6 +10197,7 @@ mod terminal_finalize_tests {
                             exit_code: None,
                             restartable: true,
                             executor_lost: true,
+                            evidence: None,
                         },
                     },
                 },
@@ -10574,6 +10605,7 @@ mod terminal_finalize_tests {
             exit_code: Some(101),
             restartable: true,
             executor_lost,
+            evidence: None,
         };
 
         assert_eq!(

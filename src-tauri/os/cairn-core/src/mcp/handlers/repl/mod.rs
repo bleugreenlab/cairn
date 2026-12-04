@@ -314,6 +314,7 @@ struct ReplDeath {
     /// `Some` once the process exited; the inner value is its exit code, which
     /// a signal-killed process does not have.
     exit: Option<Option<i32>>,
+    evidence: Option<cairn_common::executor_protocol::StorageStopEvidence>,
     /// The newest [`DEATH_STDERR_TAIL`] bytes of stderr, oldest dropped first.
     stderr_tail: Vec<u8>,
 }
@@ -328,6 +329,9 @@ impl ReplDeath {
     /// One sentence naming the exit and its last stderr, or `None` when the
     /// interpreter neither exited nor said anything.
     fn describe(&self) -> Option<String> {
+        if let Some(evidence) = &self.evidence {
+            return Some(evidence.describe());
+        }
         let stderr = String::from_utf8_lossy(&self.stderr_tail);
         let stderr = stderr.trim();
         let exit = match self.exit {
@@ -1126,6 +1130,14 @@ fn protocol_listener(
             return;
         }
         match event.event {
+            ResidentProcessEventKind::StorageStopped { evidence } => {
+                if let Ok(mut death) = death.lock() {
+                    death.evidence = Some(evidence);
+                }
+                // No new eval may run under a latched protective stop.
+                // This marks the session unavailable, not the process exited.
+                alive.store(false, Ordering::Release);
+            }
             ResidentProcessEventKind::Output {
                 stream: ResidentProcessStream::Stdout,
                 data,
@@ -1161,10 +1173,18 @@ fn protocol_listener(
                 }
             }
             ResidentProcessEventKind::State {
-                status: ResidentProcessStatus::Exited { exit_code, .. },
+                status:
+                    ResidentProcessStatus::Exited {
+                        exit_code,
+                        evidence,
+                        ..
+                    },
             } => {
                 if let Ok(mut death) = death.lock() {
                     death.exit = Some(exit_code);
+                    if evidence.is_some() {
+                        death.evidence = evidence;
+                    }
                 }
                 alive.store(false, Ordering::Release);
             }
@@ -1669,6 +1689,7 @@ mod protocol_listener_tests {
                 exit_code: Some(exit_code),
                 restartable: false,
                 executor_lost: false,
+                evidence: None,
             },
         }
     }

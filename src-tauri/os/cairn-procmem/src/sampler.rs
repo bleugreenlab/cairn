@@ -829,6 +829,7 @@ mod tests {
             physical_footprint_bytes: None,
             cpu_ms: Some(10),
             storage_io_bytes: Some(20),
+            write_evidence: None,
             uninterruptible: false,
             scheduling: None,
         }
@@ -1278,6 +1279,7 @@ mod delivery_tests {
             physical_footprint_bytes: None,
             cpu_ms: Some(1),
             storage_io_bytes: None,
+            write_evidence: None,
             uninterruptible: false,
             scheduling: None,
         });
@@ -1633,6 +1635,7 @@ mod watch_settle_tests {
                         physical_footprint_bytes: None,
                         cpu_ms: Some(1),
                         storage_io_bytes: None,
+                        write_evidence: None,
                         uninterruptible: false,
                         scheduling: None,
                     });

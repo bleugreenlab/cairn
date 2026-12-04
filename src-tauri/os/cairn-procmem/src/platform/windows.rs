@@ -32,7 +32,8 @@ use windows_sys::Win32::{
         SystemInformation::GetSystemTimeAsFileTime,
         SystemServices::JOB_OBJECT_QUERY,
         Threading::{
-            GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, OpenProcess, IO_COUNTERS,
+            PROCESS_QUERY_LIMITED_INFORMATION,
         },
     },
 };
@@ -157,7 +158,13 @@ impl Snapshot {
     }
 }
 
-fn row(handle: &OwnedHandle, pid: u32, parent: u32, observed: &Times) -> CensusRow {
+fn row(
+    handle: &OwnedHandle,
+    pid: u32,
+    parent: u32,
+    observed: &Times,
+    wants_storage: bool,
+) -> CensusRow {
     CensusRow {
         process: process(pid, parent, observed.start),
         resident_bytes: rss(handle),
@@ -166,6 +173,16 @@ fn row(handle: &OwnedHandle, pid: u32, parent: u32, observed: &Times) -> CensusR
         uninterruptible: false,
         // GetProcessIoCounters includes logical/cache/pipe I/O, not physical storage.
         storage_io_bytes: None,
+        write_evidence: wants_storage
+            .then(|| {
+                let mut counters: IO_COUNTERS = unsafe { zeroed() };
+                // SAFETY: a live held process handle and a writable IO_COUNTERS.
+                (unsafe { GetProcessIoCounters(handle.as_raw_handle(), &mut counters) } != 0)
+                    .then_some(crate::WriteEvidence::WindowsApproximate {
+                        logical_write_transfer_bytes: counters.WriteTransferCount,
+                    })
+            })
+            .flatten(),
         scheduling: None,
     }
 }
@@ -197,8 +214,13 @@ pub fn census(out: &mut Census) -> bool {
                         user_ms: observed.user_ms,
                         system_ms: observed.system_ms,
                     });
-                    out.rows
-                        .push(row(&handle, pid, entry.th32ParentProcessID, &observed));
+                    out.rows.push(row(
+                        &handle,
+                        pid,
+                        entry.th32ParentProcessID,
+                        &observed,
+                        out.wants_storage(pid),
+                    ));
                 }
                 // A replacement PID must not inherit the old snapshot's ancestry.
                 _ => {
@@ -417,7 +439,8 @@ impl TreeJob {
                     // Job membership is proved on this held process handle.
                     // Parent metadata comes from the one shared machine census,
                     // not another machine snapshot for every scoped watch.
-                    out.rows.push(row(&handle, pid, 0, &observed));
+                    out.rows
+                        .push(row(&handle, pid, 0, &observed, out.wants_storage(pid)));
                 }
                 None => out.unreadable.push(pid),
             }

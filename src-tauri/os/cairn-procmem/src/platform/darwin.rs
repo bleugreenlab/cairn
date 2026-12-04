@@ -216,6 +216,10 @@ pub fn census(out: &mut Census) -> bool {
                 .as_ref()
                 .filter(|_| out.wants_storage(pid as u32))
                 .map(rusage_storage_bytes);
+            if !matches!(read_kernel_state(pid as u32), KernelRead::Live(current) if current.start == process.start) {
+                out.unreadable.push(pid as u32);
+                continue;
+            }
             out.rows.push(CensusRow {
                 process,
                 resident_bytes: task.map(|task| task.pti_resident_size),
@@ -225,6 +229,11 @@ pub fn census(out: &mut Census) -> bool {
                 // on macOS only storage bytes speak for a disk-bound tree.
                 uninterruptible: false,
                 storage_io_bytes,
+                write_evidence: usage.as_ref()
+                    .filter(|_| out.wants_storage(pid as u32))
+                    .map(|usage| crate::WriteEvidence::Darwin {
+                        disk_bytes_written: usage.info.ri_diskio_byteswritten,
+                    }),
                 scheduling: usage
                     .as_ref()
                     .map(|usage| rusage_scheduling(usage, timebase)),
@@ -275,6 +284,7 @@ pub fn census_process_group(process_group_id: u32, out: &mut Census) -> bool {
                 cpu_ms: None,
                 uninterruptible: false,
                 storage_io_bytes: None,
+                write_evidence: None,
                 scheduling: None,
             }),
             KernelRead::Gone => {}

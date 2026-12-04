@@ -1,4 +1,4 @@
-use super::dispatch::{lock_through_poison, ItemSettlements};
+use super::dispatch::lock_through_poison;
 use super::{
     executor_public_name, link_clock, output_guard, resident_relay, unix_time_ms, Fleet,
     ResidentProcessSubscriber, ResidentProcessSubscription,
@@ -31,9 +31,6 @@ pub(super) struct RunnerCallbackContext {
     /// The only executor session allowed to exercise this short-lived capability.
     /// Populated after placement and before the process batch is submitted.
     pub(super) executor_binding: Option<RunnerContextExecutorBinding>,
-    /// For a pure-verdict check batch, where each finished item settles as the
-    /// executor reports it, before the batch returns.
-    pub(super) item_settlements: Option<Arc<ItemSettlements>>,
     /// Streaming scrubbers for this batch's relayed output, one per item stream.
     ///
     /// Shared with the submitting future, which drains them at the batch's
@@ -433,7 +430,6 @@ impl Fleet {
                     check_status_board: None,
                     run_batch_request_id: None,
                     live_checkout: false,
-                    item_settlements: None,
                     executor_binding: Some(RunnerContextExecutorBinding {
                         executor_id: executor_id.to_string(),
                         link: BatchLink::Bound(generation),
@@ -720,7 +716,8 @@ impl Fleet {
                 settled
             }
             ResidentProcessEventKind::State { .. }
-            | ResidentProcessEventKind::OutputEnded { .. } => vec![event],
+            | ResidentProcessEventKind::OutputEnded { .. }
+            | ResidentProcessEventKind::StorageStopped { .. } => vec![event],
         }
     }
 

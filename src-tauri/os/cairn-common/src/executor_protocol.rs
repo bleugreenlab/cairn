@@ -9977,7 +9977,7 @@ pub struct LearnedResourceEstimate {
 /// Version 174 (cairn/5893) lets a review wave record each member's verdict
 /// as that member finishes, rather than when its slowest sibling does.
 /// [`RunnerCallback::ProcessItemCompleted`] gains an optional `result`
-/// ([`ProcessItemResult`]): for an item of a pure-verdict check lane, the
+/// (the historical item-result payload): for an item of a pure-verdict check lane, the
 /// executor sends the item's whole [`ProcessBatchItemOutcome`] and the
 /// command's metadata narrowed to it by [`CellExecutionMeta::for_batch_item`],
 /// and the runner settles that item's subscribers at once. The batch's own
@@ -10497,7 +10497,19 @@ pub struct LearnedResourceEstimate {
 /// the item does not name it. That is a value in a field every executor already
 /// passes to the process unchanged, so an older executor runs the check exactly
 /// as a newer one does; no frame, field or interpretation changes.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 186;
+///
+/// Version 187 (cairn/8039) adds an executor-owned live storage guard on
+/// writable volumes and carries typed runtime storage stops through batch and
+/// resident outcomes. Older executors neither guard these volumes nor report
+/// protective stops. Requests explicitly requiring LiveStorageGuard are gated;
+/// ordinary placement remains available during the controller-first rollout.
+/// Raise the supported minimum only after the fleet updates and drills finish.
+/// Roll out the controller before executors: older controllers cannot decode
+/// the new runtime stage and kind. Item completion callbacks are progress only;
+/// the enclosing outcome, after enforcement and cleanup, alone authorizes
+/// verdict delivery and reuse. The obsolete callback result payload is removed.
+/// Older executors: gated by [`PeerFeature::LiveStorageGuard`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 187;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -10612,16 +10624,23 @@ pub enum PeerFeature {
     /// An older peer drops it and runs a declared check under the batch's
     /// fence, so a batch that carries one is not placed there.
     ItemSandboxMode,
+    /// Version 187: live writable-volume protection and typed storage stops.
+    LiveStorageGuard,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 2] = [Self::WholeMemoryCharge, Self::ItemSandboxMode];
+    pub const ALL: [Self; 3] = [
+        Self::WholeMemoryCharge,
+        Self::ItemSandboxMode,
+        Self::LiveStorageGuard,
+    ];
 
     /// The version that introduced it.
     pub const fn since(self) -> u32 {
         match self {
             Self::WholeMemoryCharge => 185,
             Self::ItemSandboxMode => 186,
+            Self::LiveStorageGuard => 187,
         }
     }
 
@@ -10630,6 +10649,7 @@ impl PeerFeature {
         match self {
             Self::WholeMemoryCharge => "WholeMemoryCharge",
             Self::ItemSandboxMode => "ItemSandboxMode",
+            Self::LiveStorageGuard => "LiveStorageGuard",
         }
     }
 
@@ -10638,6 +10658,7 @@ impl PeerFeature {
         match self {
             Self::WholeMemoryCharge => "memory charged at its measured peak",
             Self::ItemSandboxMode => "a per-item sandbox mode for a declared check",
+            Self::LiveStorageGuard => "live writable-volume storage protection",
         }
     }
 }
@@ -16455,6 +16476,7 @@ pub enum AdmissionRejectionReason {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StorageFailureStage {
+    RuntimeGuard,
     PreAdmissionPressure,
     #[serde(rename = "provisioningMaterialization")]
     ProvisioningCheckout,
@@ -16467,10 +16489,76 @@ pub enum StorageFailureStage {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StorageFailureKind {
+    RuntimeFloor,
+    RuntimeInodes,
     NoSpace,
     QuotaExceeded,
     CleanupFailed,
     AccountingUnavailable,
+}
+
+/// A protective stop is not proof of which process consumed the space.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageStopAttribution {
+    OwnedRootGrowth,
+    /// Write counters indicate activity, not a destination path or volume.
+    WriteActivity,
+    ProtectiveUnknown,
+}
+
+/// An owned identity observed to outlive a storage-stop settlement.
+/// A missing process group is unknown, not a fabricated group identifier.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStopSurvivor {
+    pub pid: u32,
+    pub process_group_id: Option<u32>,
+    pub start_token: String,
+}
+
+impl From<ResidentProcessOwnership> for StorageStopSurvivor {
+    fn from(owned: ResidentProcessOwnership) -> Self {
+        Self {
+            pid: owned.pid,
+            process_group_id: Some(owned.process_group_id),
+            start_token: owned.start_token,
+        }
+    }
+}
+
+/// Measured facts retained independently of exit code and cleanup success.
+/// Optional measurements are unknown, never an inferred zero. The attempted
+/// path is absent unless actually observed; the sampled root is not that path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStopEvidence {
+    pub stage: StorageFailureStage,
+    pub kind: StorageFailureKind,
+    pub volume_id: String,
+    pub sampled_root: String,
+    pub sampled_at_unix_ms: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub threshold_bytes: u64,
+    pub attempted_path: Option<String>,
+    pub owned_bytes: Option<u64>,
+    pub attribution: StorageStopAttribution,
+    pub survivors: Vec<StorageStopSurvivor>,
+    pub unobservable_descendants: bool,
+    pub sample_gap_ms: Option<u64>,
+    pub scheduling_delay_ms: Option<u64>,
+    pub stop_latency_ms: Option<u64>,
+}
+
+impl StorageStopEvidence {
+    pub fn describe(&self) -> String {
+        format!(
+            "infrastructure storage stop ({:?}/{:?}) on volume {} at {}: free {:?} bytes, threshold {} bytes; attribution {:?}; {} surviving groups, unobservable descendants: {}",
+            self.stage, self.kind, self.volume_id, self.sampled_root,
+            self.free_bytes, self.threshold_bytes, self.attribution,
+            self.survivors.len(), self.unobservable_descendants,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -17305,6 +17393,8 @@ pub enum CellOutcome {
         diagnostic: String,
         #[serde(default)]
         slot_retired: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<StorageStopEvidence>,
     },
     Cancelled {
         request_id: String,
@@ -17647,6 +17737,11 @@ pub struct ResidentPtySize {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum ResidentProcessEventKind {
+    /// Enforcement was attempted; this does not assert that the process exited.
+    /// Streams and ownership remain live until a separate verified exit.
+    StorageStopped {
+        evidence: StorageStopEvidence,
+    },
     Output {
         sequence: u64,
         stream: ResidentProcessStream,
@@ -17714,6 +17809,8 @@ pub enum ResidentProcessStatus {
         restartable: bool,
         #[serde(alias = "executor_lost")]
         executor_lost: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<StorageStopEvidence>,
     },
 }
 
@@ -19511,12 +19608,12 @@ impl MachineVolume {
 /// measured when it is a filesystem apart from every volume the executor keeps
 /// state on.
 ///
-/// Diagnosis only, never an admission input. The executor keeps nothing there
-/// that placing work needs, and the directory is shared with every other
-/// tenant of the host: gating on it would let another tenant's files refuse
-/// Cairn's work, which is the failure measuring it exists to explain. The path
-/// is the host's own, not the executor home's, so it crosses the boundary as
-/// read.
+/// Not a placement input. It is, however, writable by fenced work, so the
+/// executor's live storage guard samples it with every registration and its
+/// floor can close admission there: see [`StorageGuardReport`]. The bytes on
+/// it are unattributed: Cairn work and the host's other users share it, and
+/// nothing measures which of them holds what. The path is the host's own, not
+/// the executor home's, so it crosses the boundary as read.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTempVolume {
@@ -19543,6 +19640,88 @@ impl HostTempVolume {
             free_inodes: self.free_inodes,
         }
     }
+}
+
+/// What the executor's live storage guard knows about every volume fenced
+/// work can write, for display. The guard samples once a second only while
+/// work is registered (`registrations > 0`); idle, these are its last readings
+/// and age accordingly. Every field the guard has not observed is `None`,
+/// never zero. Additive and optional: an executor that predates it omits it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageGuardReport {
+    pub observed_at_unix_ms: u64,
+    /// Live registrations: batches, check lanes, terminals, REPLs, residents.
+    pub registrations: u32,
+    pub sample_period_ms: u64,
+    /// A sample older than this holds admission on its volume.
+    pub freshness_ms: u64,
+    /// Age of the last successful mounted-volume inventory, `None` before one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_error: Option<String>,
+    pub volumes: Vec<GuardedVolume>,
+}
+
+/// One filesystem as the guard sees it: every sampled root resolved onto it,
+/// or one root whose filesystem has never been resolved (`volume: None`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardedVolume {
+    /// The executor's filesystem identity, opaque to readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// Roots the guard has resolved onto this volume, sorted and capped.
+    pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub roots_omitted: u32,
+    pub admission: GuardAdmission,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_inodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_inodes: Option<u64>,
+    /// The one floor both the live stop and admission use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_bytes: Option<u64>,
+    /// Free bytes a closed volume needs before it reopens (floor + hysteresis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_bytes: Option<u64>,
+    /// Growth reserved by registrations on this volume; admission-only.
+    pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at_unix_ms: Option<u64>,
+    /// Actual start-to-start interval before the last sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_gap_ms: Option<u64>,
+    /// How far that interval overran the sampling period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling_delay_ms: Option<u64>,
+    /// The latest probe failure on a root of this volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+/// `Closed` is the guard's latch: it holds until a fresh sample clears the
+/// resume line. `Unknown` means some root on the volume, or the mounted-volume
+/// inventory, has no fresh error-free sample, which also holds admission.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GuardAdmission {
+    Open,
+    Closed,
+    #[default]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -20227,9 +20406,13 @@ pub struct MachineTelemetry {
     /// the build root's volumes. `None` when it is one of them (macOS keeps it
     /// on the system volume), when the directory is not there, on a platform
     /// that does not measure it, and from an executor that predates it.
-    /// Diagnosis only: see [`HostTempVolume`].
+    /// See [`HostTempVolume`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_temp: Option<Measurement<HostTempVolume>>,
+    /// The live storage guard's per-volume floor, admission latch and sample
+    /// freshness. `None` from an executor that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_guard: Option<StorageGuardReport>,
 }
 
 /// The stable name of a machine reading, used wherever a gap has to be reported
@@ -22076,6 +22259,8 @@ impl Default for DiskHealth {
 pub struct ExecutorRuntimePolicy {
     pub memory_budget_bytes: Option<u64>,
     pub disk_growth_budget_bytes: Option<u64>,
+    /// Admission and live writable-volume stop threshold, capped at 10% of
+    /// each volume's total capacity. Default 2 GiB; raise after host validation.
     pub free_disk_watermark_bytes: u64,
     pub concurrency_units: u32,
     pub maximum_queue_depth: usize,
@@ -29549,6 +29734,8 @@ pub enum RunnerCallback {
         runner_context_id: String,
         stream_id: String,
     },
+    /// Provisional command progress, never authority to record a check verdict.
+    /// Enforcement and cleanup may still replace the enclosing batch outcome.
     ProcessItemCompleted {
         runner_context_id: String,
         stream_id: String,
@@ -29556,30 +29743,7 @@ pub enum RunnerCallback {
         exit_code: Option<i32>,
         timed_out: bool,
         duration_ms: u64,
-        /// The item's whole result, sent for an item of a pure-verdict check
-        /// lane so the runner can settle that item's verdict while the batch's
-        /// later items still run. Absent for every other batch, whose items
-        /// the runner reads only from the batch's own result.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        result: Option<Box<ProcessItemResult>>,
     },
-}
-
-/// One finished item of a pure-verdict check batch: what the batch's own
-/// result will carry for it, sent as the item ends.
-///
-/// `metadata` is the command's metadata narrowed to the item by
-/// [`CellExecutionMeta::for_batch_item`], the derivation the runner applies to
-/// the batch's result, so an item settled early and one settled at the batch's
-/// end are described the same way. Its measurements are the item's own; the
-/// verdict-bearing fields (`exit_code`, `body`, `timed_out`, `stop`,
-/// `tracked_modifications`, `sandbox_denials`) are what the batch's result
-/// will repeat.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ProcessItemResult {
-    pub outcome: ProcessBatchItemOutcome,
-    pub metadata: CellExecutionMeta,
 }
 
 impl RunnerCallback {
@@ -30241,43 +30405,22 @@ mod tests {
     }
 
     #[test]
-    fn an_item_report_carries_its_result_only_when_it_has_one() {
-        let outcome: ProcessBatchItemOutcome = serde_json::from_value(serde_json::json!({
-            "header": "typecheck",
-            "body": "no errors",
-            "succeeded": true,
-            "suspended": false,
-            "exitCode": 0,
-            "startedAtUnixMs": 1,
-            "finishedAtUnixMs": 2,
-            "durationMs": 1
-        }))
-        .unwrap();
-        let metadata: CellExecutionMeta = serde_json::from_value(serde_json::json!({
-            "slotId": "cell",
-            "cellEpoch": 1,
-            "startedAtUnixMs": 1,
-            "finishedAtUnixMs": 2
-        }))
-        .unwrap();
-        let report = |result| RunnerCallback::ProcessItemCompleted {
+    fn an_item_completion_report_carries_only_provisional_progress() {
+        let report = RunnerCallback::ProcessItemCompleted {
             runner_context_id: "context".into(),
             stream_id: "turn-checks:job:check-0".into(),
             succeeded: true,
             exit_code: Some(0),
             timed_out: false,
             duration_ms: 1,
-            result,
         };
-        let bare = serde_json::to_value(report(None)).unwrap();
-        assert!(bare.get("result").is_none(), "{bare}");
-        let full = report(Some(Box::new(ProcessItemResult { outcome, metadata })));
-        let wire = serde_json::to_value(&full).unwrap();
-        assert_eq!(wire["result"]["outcome"]["body"], "no errors");
-        assert_eq!(wire["result"]["metadata"]["slotId"], "cell");
+        let mut wire = serde_json::to_value(&report).unwrap();
+        assert!(wire.get("result").is_none());
+        // Historical senders may still attach a result; it has no authority.
+        wire["result"] = serde_json::json!({"outcome": {"succeeded": true}});
         assert_eq!(
             serde_json::from_value::<RunnerCallback>(wire).unwrap(),
-            full
+            report
         );
     }
 
@@ -31375,6 +31518,7 @@ mod tests {
                 exit_code: Some(0),
                 restartable: true,
                 executor_lost: false,
+                evidence: None,
             }),
         );
         assert_eq!(
@@ -32880,6 +33024,7 @@ mod tests {
         let machine = MachineTelemetry {
             outside_cpu: Measurement::default(),
             host_temp: None,
+            storage_guard: None,
             build_volume: None,
             build_disk_accounting: None,
             restored_holdings: None,
@@ -33162,6 +33307,7 @@ mod tests {
                     exit_code: Some(1),
                     restartable: true,
                     executor_lost: true,
+                    evidence: None,
                 },
                 ..sample_resident_process(ResidentProcessKind::Repl {
                     slug: "analysis".into(),
@@ -34478,6 +34624,7 @@ mod tests {
         let windows_shaped = MachineTelemetry {
             outside_cpu: Measurement::default(),
             host_temp: None,
+            storage_guard: None,
             build_volume: None,
             build_disk_accounting: None,
             restored_holdings: None,
@@ -36724,5 +36871,91 @@ mod tests {
                 .deficiency,
             ContainmentDeficiency::NotObserved
         );
+    }
+}
+
+#[cfg(test)]
+mod storage_stop_wire_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_stop_evidence_preserves_unknowns_and_resident_reason() {
+        let evidence = StorageStopEvidence {
+            stage: StorageFailureStage::RuntimeGuard,
+            kind: StorageFailureKind::AccountingUnavailable,
+            volume_id: "volume".into(),
+            sampled_root: "/tmp".into(),
+            sampled_at_unix_ms: None,
+            free_bytes: None,
+            threshold_bytes: 4096,
+            attempted_path: None,
+            owned_bytes: None,
+            attribution: StorageStopAttribution::ProtectiveUnknown,
+            survivors: vec![StorageStopSurvivor {
+                pid: 42,
+                process_group_id: None,
+                start_token: "observed-start-token".into(),
+            }],
+            unobservable_descendants: true,
+            sample_gap_ms: Some(2500),
+            scheduling_delay_ms: Some(1500),
+            stop_latency_ms: None,
+        };
+        let wire = serde_json::to_value(&evidence).unwrap();
+        assert!(wire["freeBytes"].is_null());
+        assert!(wire["attemptedPath"].is_null());
+        assert_eq!(wire["attribution"], "protectiveUnknown");
+        assert_eq!(wire["sampleGapMs"], 2500);
+        assert_eq!(wire["schedulingDelayMs"], 1500);
+        assert!(wire["survivors"][0]["processGroupId"].is_null());
+        assert_eq!(wire["survivors"][0]["startToken"], "observed-start-token");
+        assert_eq!(
+            serde_json::from_value::<StorageStopEvidence>(wire.clone()).unwrap(),
+            evidence
+        );
+        let event = ResidentProcessEventKind::StorageStopped {
+            evidence: evidence.clone(),
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["event"], "storageStopped");
+        assert_eq!(
+            serde_json::from_value::<ResidentProcessEventKind>(wire).unwrap(),
+            event
+        );
+        let status = ResidentProcessStatus::Exited {
+            finished_at_unix_ms: 9,
+            exit_code: Some(137),
+            restartable: false,
+            executor_lost: false,
+            evidence: Some(evidence),
+        };
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ResidentProcessStatus>(wire).unwrap(),
+            status
+        );
+        let legacy = serde_json::json!({
+            "status": "exited", "finishedAtUnixMs": 9,
+            "restartable": false, "executorLost": false
+        });
+        assert!(matches!(
+            serde_json::from_value::<ResidentProcessStatus>(legacy).unwrap(),
+            ResidentProcessStatus::Exited { evidence: None, .. }
+        ));
+        let mut value = serde_json::to_value(CellOutcome::StorageFailure {
+            request_id: "r".into(),
+            attempt_id: "a".into(),
+            stage: StorageFailureStage::Recovery,
+            kind: StorageFailureKind::CleanupFailed,
+            diagnostic: "cleanup".into(),
+            slot_retired: false,
+            evidence: None,
+        })
+        .unwrap();
+        value.as_object_mut().unwrap().remove("evidence");
+        assert!(matches!(
+            serde_json::from_value::<CellOutcome>(value).unwrap(),
+            CellOutcome::StorageFailure { evidence: None, .. }
+        ));
     }
 }

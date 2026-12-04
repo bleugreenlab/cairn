@@ -3124,6 +3124,10 @@ fn render_storage(executor: &ExecutorInspection) -> String {
     if let Some(host_temp) = &machine.host_temp {
         out.push_str(&host_temp_line(host_temp, captured));
     }
+    out.push_str(&storage_guard_lines(
+        machine.storage_guard.as_ref(),
+        captured,
+    ));
     out.push_str(&device_line(
         disk.device.as_ref(),
         &health.host.io_pressure,
@@ -3193,9 +3197,9 @@ fn inode_verdict_reason(
 }
 
 /// The host's shared temp filesystem, named and measured. Said plainly when it
-/// is out of inodes or nearly out of room, with whose files those are, because
-/// a full `/tmp` on a machine whose build volume is roomy is exactly what a
-/// reader would otherwise blame Cairn's storage for.
+/// is out of inodes or nearly out of room. Fenced Cairn work can write there
+/// beside the host's other users and nothing measures who holds what, so the
+/// line names its holders as unattributed rather than blaming either side.
 fn host_temp_line(
     measurement: &Measurement<cairn_common::executor_protocol::HostTempVolume>,
     captured: u64,
@@ -3211,8 +3215,8 @@ fn host_temp_line(
         Some(filesystem) => format!("{} ({filesystem} {})", temp.path, bytes(temp.total_bytes)),
         None => format!("{} ({})", temp.path, bytes(temp.total_bytes)),
     };
-    const NOT_CAIRNS: &str =
-        "Cairn keeps no scratch here; the holders are other tenants. It does not hold admission.";
+    const UNATTRIBUTED: &str =
+        "Its holders are unattributed: fenced Cairn work can write here beside the host's other users.";
     let volume = temp.volume();
     match (
         volume.free_inodes,
@@ -3221,13 +3225,13 @@ fn host_temp_line(
     ) {
         (Some(0), Some(total), _) => {
             return format!(
-                "- Host temp: {identity} is out of inodes: 0 free of {}. {NOT_CAIRNS}\n",
+                "- Host temp: {identity} is out of inodes: 0 free of {}. {UNATTRIBUTED}\n",
                 describe_count(total)
             )
         }
         (Some(free), Some(total), Some(_)) => {
             return format!(
-                "- Host temp: {identity} is nearly out of inodes: {} free of {}. {NOT_CAIRNS}\n",
+                "- Host temp: {identity} is nearly out of inodes: {} free of {}. {UNATTRIBUTED}\n",
                 describe_count(free),
                 describe_count(total)
             )
@@ -3236,18 +3240,115 @@ fn host_temp_line(
     }
     if temp.free_bytes < FREE_DISK_WATERMARK_BYTES {
         return format!(
-            "- Host temp: {identity} is nearly out of space: {} free. {NOT_CAIRNS}\n",
+            "- Host temp: {identity} is nearly out of space: {} free. {UNATTRIBUTED}\n",
             bytes(temp.free_bytes)
         );
     }
     format!(
-        "- Host temp: {identity}: {} — the host's shared temp; Cairn keeps no scratch here and it does not hold admission\n",
+        "- Host temp: {identity}: {} — the host's shared temp; fenced Cairn work can write here and its holders are unattributed\n",
         reading(measurement, captured, |temp| format!(
             "{} free, {}",
             bytes(temp.free_bytes),
             inode_text(&temp.volume())
         ))
     )
+}
+
+/// The executor's live storage guard: every volume fenced work can write, its
+/// one floor for stopping and admitting, its admission latch, and how fresh
+/// the reading is. What the guard has not observed is said, never zero.
+fn storage_guard_lines(
+    report: Option<&cairn_common::executor_protocol::StorageGuardReport>,
+    captured: u64,
+) -> String {
+    use cairn_common::executor_protocol::GuardAdmission;
+    let Some(report) = report else {
+        return "- Storage guard: not reported by this executor\n".into();
+    };
+    let idle = report.registrations == 0;
+    let mut out = if idle {
+        format!(
+            "- Storage guard: idle — samples every {} only while work is registered, so these are its last readings\n",
+            refresh_duration(report.sample_period_ms)
+        )
+    } else {
+        format!(
+            "- Storage guard: {} registration{}, sampling every {}; a reading older than {} holds admission\n",
+            report.registrations,
+            if report.registrations == 1 { "" } else { "s" },
+            refresh_duration(report.sample_period_ms),
+            refresh_duration(report.freshness_ms)
+        )
+    };
+    // Ages are as of the executor's report; the snapshot may be later still.
+    let lag = captured.saturating_sub(report.observed_at_unix_ms);
+    match (&report.inventory_error, report.inventory_age_ms) {
+        (Some(error), _) => out.push_str(&format!("  - Volume inventory failed: {error}\n")),
+        (None, None) => out.push_str("  - Volume inventory: not yet taken\n"),
+        _ => {}
+    }
+    if report.volumes.is_empty() {
+        out.push_str("  - No volume sampled yet\n");
+    }
+    for volume in &report.volumes {
+        let mut roots = volume.roots.join(", ");
+        if volume.roots_omitted > 0 {
+            roots.push_str(&format!(" and {} more", volume.roots_omitted));
+        }
+        let admission = match volume.admission {
+            GuardAdmission::Open => "admission open",
+            GuardAdmission::Closed => "admission CLOSED",
+            GuardAdmission::Unknown if idle => "no fresh sample; admission takes one first",
+            GuardAdmission::Unknown => "admission held: no fresh sample",
+        };
+        let space = match (volume.free_bytes, volume.total_bytes) {
+            (Some(free), Some(total)) => format!("{} free of {}", bytes(free), bytes(total)),
+            _ => "free space not sampled".into(),
+        };
+        let floor = volume
+            .threshold_bytes
+            .map(|floor| {
+                format!(
+                    ", floor {}{}",
+                    bytes(floor),
+                    volume
+                        .resume_bytes
+                        .map(|resume| format!(" (reopens at {})", bytes(resume)))
+                        .unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        let reserved = if volume.reserved_bytes > 0 {
+            format!(", {} reserved", bytes(volume.reserved_bytes))
+        } else {
+            String::new()
+        };
+        let sample = match volume.sample_age_ms {
+            Some(sample_age) => format!(
+                "sampled {}{}{}",
+                age(sample_age.saturating_add(lag)),
+                volume
+                    .sample_gap_ms
+                    .map(|gap| format!(", gap {}", refresh_duration(gap)))
+                    .unwrap_or_default(),
+                volume
+                    .scheduling_delay_ms
+                    .filter(|delay| *delay > 0)
+                    .map(|delay| format!(", {} late", refresh_duration(delay)))
+                    .unwrap_or_default()
+            ),
+            None => "never sampled".into(),
+        };
+        let error = volume
+            .error
+            .as_ref()
+            .map(|error| format!("; last probe failed: {error}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  - {roots}: {admission}; {space}{floor}{reserved}; {sample}{error}\n"
+        ));
+    }
+    out
 }
 
 /// How full a volume is, in whole percent, or `None` for a volume of no size.
@@ -8560,8 +8661,8 @@ mod storage_section_tests {
     }
 
     /// fedora's failure, as the page now reads it: the volume's inodes and the
-    /// verdict's reason for them, and a full host temp named as other
-    /// tenants' rather than left for a reader to blame on Cairn's storage.
+    /// verdict's reason for them, and a full host temp whose holders are named
+    /// unattributed: fenced work writes there, so it is not other tenants'.
     #[test]
     #[allow(clippy::redundant_closure_call)]
     fn storage_names_inodes_and_a_full_host_temp_filesystem() {
@@ -8595,7 +8696,56 @@ mod storage_section_tests {
         ));
         let rendered = render_executor(&executor);
         assert!(
-            rendered.contains("- Host temp: /tmp (tmpfs 63.0 GiB) is out of inodes: 0 free of 1,048,576. Cairn keeps no scratch here; the holders are other tenants."),
+            rendered.contains("- Host temp: /tmp (tmpfs 63.0 GiB) is out of inodes: 0 free of 1,048,576. Its holders are unattributed: fenced Cairn work can write here beside the host's other users."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("other tenants"), "{rendered}");
+    }
+
+    /// The guard's floor, latch and sample age per volume; a volume it never
+    /// sampled reads as not sampled, and an older executor as not reported.
+    #[test]
+    fn storage_guard_lines_name_floor_latch_and_freshness_without_inventing_zero() {
+        use cairn_common::executor_protocol::{GuardAdmission, GuardedVolume, StorageGuardReport};
+        let mut executor = tight_local();
+        let captured = executor.captured_at_unix_ms;
+        assert!(
+            render_executor(&executor).contains("- Storage guard: not reported by this executor\n")
+        );
+        executor.health.machine.storage_guard = Some(StorageGuardReport {
+            observed_at_unix_ms: captured - 1_000,
+            registrations: 2,
+            sample_period_ms: 1_000,
+            freshness_ms: 5_000,
+            inventory_age_ms: Some(400),
+            inventory_error: None,
+            volumes: vec![
+                GuardedVolume {
+                    volume: Some("dev:64769".into()),
+                    roots: vec!["/tmp".into()],
+                    admission: GuardAdmission::Closed,
+                    total_bytes: Some(63 * GIB),
+                    free_bytes: Some(5 * GIB),
+                    threshold_bytes: Some(6 * GIB),
+                    resume_bytes: Some(7 * GIB),
+                    reserved_bytes: 2 * GIB,
+                    sample_age_ms: Some(1_000),
+                    sample_gap_ms: Some(1_300),
+                    scheduling_delay_ms: Some(300),
+                    ..GuardedVolume::default()
+                },
+                GuardedVolume {
+                    roots: vec!["/mnt/stuck".into()],
+                    error: Some("capacity worker disconnected".into()),
+                    ..GuardedVolume::default()
+                },
+            ],
+        });
+        let rendered = render_executor(&executor);
+        assert!(
+            rendered.contains("- Storage guard: 2 registrations, sampling every 1.0 s; a reading older than 5.0 s holds admission\n")
+                && rendered.contains("  - /tmp: admission CLOSED; 5.0 GiB free of 63.0 GiB, floor 6.0 GiB (reopens at 7.0 GiB), 2.0 GiB reserved; sampled 2s ago, gap 1.3 s, 300 ms late\n")
+                && rendered.contains("  - /mnt/stuck: admission held: no fresh sample; free space not sampled; never sampled; last probe failed: capacity worker disconnected\n"),
             "{rendered}"
         );
     }

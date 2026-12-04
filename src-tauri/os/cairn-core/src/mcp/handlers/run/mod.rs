@@ -366,10 +366,14 @@ fn failure_without_result(
             stage,
             kind,
             diagnostic,
+            evidence,
             ..
         } => {
             log::warn!("run batch failed on executor storage ({stage:?}/{kind:?}): {diagnostic}");
-            let detail = format!("{diagnostic}.");
+            let detail = match evidence {
+                Some(evidence) => format!("{}: {diagnostic}.", evidence.describe()),
+                None => format!("{diagnostic}."),
+            };
             Some(match grant_without_result {
                 Some(grant) => unexecuted_failure(handle, detail, Some(grant), commits),
                 None => RunFailure::Unaccounted(detail),
@@ -527,6 +531,7 @@ mod failure_contract_tests {
             kind: cairn_common::executor_protocol::StorageFailureKind::NoSpace,
             diagnostic: "sealing the command's changes ran out of space".into(),
             slot_retired: false,
+            evidence: None,
         }
     }
 

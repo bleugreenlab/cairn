@@ -542,6 +542,9 @@ impl IMessageExecutor for PlacedProcessExecutor {
                         format!("imsg watch exited with status {exit_code:?}")
                     });
                 }
+                ResidentProcessEventKind::StorageStopped { evidence } => {
+                    return Err(evidence.describe());
+                }
                 ResidentProcessEventKind::State { .. }
                 | ResidentProcessEventKind::OutputEnded { .. } => {}
             }

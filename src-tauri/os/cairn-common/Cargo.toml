@@ -61,6 +61,8 @@ windows-sys = { version = "0.59", features = [
     # HKCU Run-key autostart, the per-user service registration Windows offers.
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_WindowsProgramming",
     # OpenProcess and GetExitCodeProcess, for `process_identity::process_is_alive`.
     "Win32_System_Threading",
 ] }

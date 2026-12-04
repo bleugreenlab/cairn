@@ -4819,7 +4819,23 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
         kind: cairn_common::executor_protocol::StorageFailureKind::CleanupFailed,
         diagnostic: "cleanup failed".to_string(),
         slot_retired: false,
+        evidence: None,
     });
+    for kind in [
+        cairn_common::executor_protocol::StorageFailureKind::RuntimeFloor,
+        cairn_common::executor_protocol::StorageFailureKind::RuntimeInodes,
+        cairn_common::executor_protocol::StorageFailureKind::AccountingUnavailable,
+    ] {
+        failures.push(CellOutcome::StorageFailure {
+            request_id: "request".into(),
+            attempt_id: "attempt".into(),
+            stage: cairn_common::executor_protocol::StorageFailureStage::RuntimeGuard,
+            kind,
+            diagnostic: "protective stop, culprit unknown".into(),
+            slot_retired: false,
+            evidence: None,
+        });
+    }
     failures.push(CellOutcome::Completed {
         request_id: "request".to_string(),
         attempt_id: "attempt".to_string(),
@@ -5846,6 +5862,7 @@ async fn the_agent_facing_verdict_and_cache_row_carry_the_failing_step() {
             kind: cairn_common::executor_protocol::StorageFailureKind::CleanupFailed,
             diagnostic: scratch_path.to_string(),
             slot_retired: true,
+            evidence: None,
         },
         &crate::fleet::CellAccount::default(),
         None,
