@@ -650,6 +650,18 @@ async fn durable_lane_recording_for(
     consumer: CheckConsumer,
     recorded_for: Option<&str>,
 ) -> (Orchestrator, String) {
+    seeded_lane(home, consumer, recorded_for, "running", |_| {}).await
+}
+
+/// [`durable_lane_recording_for`], with the request row already in
+/// `request_state` and the physical claim shaped by `edit` before boot.
+async fn seeded_lane(
+    home: &Path,
+    consumer: CheckConsumer,
+    recorded_for: Option<&str>,
+    request_state: &str,
+    edit: impl FnOnce(&mut claims::Claim),
+) -> (Orchestrator, String) {
     let local = Arc::new(
         LocalDb::open_migrated_for_test(home.join("runner.db"))
             .await
@@ -678,7 +690,10 @@ async fn durable_lane_recording_for(
             request_id: Some(recorded_for.clone()),
         },
     )];
-    claims::insert_grant(&local, &physical, &[waiter(&physical)])
+    edit(&mut physical);
+    let mut consumer_waiter = waiter(&physical);
+    consumer_waiter.state = "running".into();
+    claims::insert_grant(&local, &physical, &[consumer_waiter])
         .await
         .unwrap();
     local
@@ -686,8 +701,8 @@ async fn durable_lane_recording_for(
             "INSERT INTO check_requests(id,project_id,suite,subject_job_id,consumer,requester_ref,requester_job_id,
                 priority,state,request_id,executor,accepted_at_ms,state_since_ms,updated_ms)
              VALUES(?1,'project-a','smoke','job-a',?4,'cairn://p/PA/1/1/builder','job-a',
-                'review_check','running',?2,?3,1,1,1)",
-            (id.clone(), REQUEST.to_string(), REMOTE.to_string(),consumer.as_str().to_string()),
+                'review_check',?5,?2,?3,1,1,1)",
+            (id.clone(), REQUEST.to_string(), REMOTE.to_string(),consumer.as_str().to_string(), request_state.to_string()),
         )
         .await
         .unwrap();
@@ -1046,6 +1061,151 @@ async fn a_refused_recording_settles_the_request_lost_without_retrying_for(
     // Once the claim is lost, the executor's next resend of the result is
     // acknowledged and dropped.
     assert_eq!(adopt(&orch, result(&orch)).await, Adoption::Unclaimed);
+}
+
+/// The machine's retained result for `REQUEST`, as its link resends it.
+fn resend(orch: &Orchestrator) {
+    orch.fleet.handle_executor_message(
+        REMOTE,
+        1,
+        ExecutorMessage::Result {
+            request_id: REQUEST.into(),
+            attempt_id: ATTEMPT.into(),
+            outcome: result(orch).outcome,
+        },
+    );
+}
+
+/// Waits for the physical claim to leave every state that still holds the
+/// machine's result, and returns it.
+async fn until_claim_released(orch: &Orchestrator) -> claims::Claim {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let claim = claims::lookup(&orch.db.local, REQUEST, ATTEMPT)
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(
+                claim.state.as_str(),
+                "running" | "joined" | "awaiting_adoption"
+            ) {
+                return claim;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the claim is released")
+}
+
+/// The fleet incident: an adopted lane whose request settled `failed` days
+/// ago, with its waiter left `running`. Rearming reads only open requests, so
+/// nothing would ever bind the lane, and the machine's resent result would sit
+/// held without a `ResultAck`, keeping its granted attempt (and its self-update)
+/// pinned forever. Boot withdraws the orphaned waiter whichever way the resend
+/// races it, and the result is recorded unowned and acknowledged.
+#[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
+async fn a_lane_whose_request_already_settled_is_released_at_boot() {
+    for consumer in [CheckConsumer::Requested, CheckConsumer::Write] {
+        for result_first in [true, false] {
+            a_lane_whose_request_already_settled_is_released_at_boot_for(consumer, result_first)
+                .await;
+        }
+    }
+}
+
+async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
+    consumer: CheckConsumer,
+    result_first: bool,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, id) = seeded_lane(home.path(), consumer, None, "failed", |physical| {
+        physical.state = "joined".into();
+    })
+    .await;
+    crate::mcp::handlers::run::adopted::start(&orch);
+    let key = (REQUEST.to_string(), ATTEMPT.to_string());
+    assert_eq!(
+        orch.fleet.adoption_owner(&key),
+        Some(crate::fleet::AdoptionOwner::CheckRequest),
+        "the reloaded waiter still claims the lane"
+    );
+    let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+    if result_first {
+        resend(&orch);
+        orch.fleet
+            .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
+    }
+    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    assert_eq!(orch.fleet.adoption_owner(&key), None, "{consumer:?}");
+    if !result_first {
+        resend(&orch);
+    }
+    let released = until_claim_released(&orch).await;
+    assert_eq!(
+        released.state, "recorded",
+        "{consumer:?} result_first={result_first}: {:?}",
+        released.evidence
+    );
+    let waiters = claims::waiters(&orch.db.local, REQUEST, ATTEMPT)
+        .await
+        .unwrap();
+    assert_eq!(waiters[0].state, "cancelled");
+    assert!(waiters[0]
+        .evidence
+        .as_deref()
+        .is_some_and(|evidence| evidence.contains("already settled failed")));
+    let row = request_row(&orch, &id).await;
+    assert_eq!(
+        row.state, "failed",
+        "a settled request is never re-answered"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        take_frames_contain_ack(&mut frames),
+        "{consumer:?} result_first={result_first}: the retained result is acknowledged"
+    );
+}
+
+/// An adopted request whose recording fails without the fleet settling its
+/// lane (here, a recording contract that disagrees with its grant, standing in
+/// for an observation write that exhausts its retries) settles `failed`. It
+/// withdraws its waiter as it does, so the held result is not stranded: the
+/// lane settles and the machine is acknowledged. A `write` request re-arms
+/// through its planned continuation, which withdraws on its own.
+#[tokio::test]
+#[serial_test::serial(smoke_recording_retries)]
+async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
+    let home = tempfile::tempdir().unwrap();
+    let (orch, id) = seeded_lane(
+        home.path(),
+        CheckConsumer::Requested,
+        None,
+        "running",
+        |physical| physical.input_hashes = vec!["drifted-input".into()],
+    )
+    .await;
+    crate::mcp::handlers::run::adopted::start(&orch);
+    let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
+    resend(&orch);
+    orch.fleet
+        .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
+    crate::execution::checks::requests::rearm_at_boot(&orch).await;
+    until_settled(&orch, &id).await;
+    let row = request_row(&orch, &id).await;
+    assert_eq!(row.state, "failed", "{:?}", row.evidence);
+    let released = until_claim_released(&orch).await;
+    assert_eq!(released.state, "lost", "{:?}", released.evidence);
+    let waiters = claims::waiters(&orch.db.local, REQUEST, ATTEMPT)
+        .await
+        .unwrap();
+    assert_ne!(waiters[0].state, "running");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        take_frames_contain_ack(&mut frames),
+        "the retained result is acknowledged"
+    );
 }
 
 /// The incident's boot: a `write` claim still open on its machine, whose

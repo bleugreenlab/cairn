@@ -1055,6 +1055,7 @@ async fn drive_adopted(
         .await
         .unwrap_or_else(|_| db.clone());
     let result = super::execute_adopted_check_item(orch, lane_db, &claim, 0).await;
+    let mut delivered = false;
     let answer = match result {
         Ok(result) => {
             // A reloaded lane's recorder leaves delivery to its adopter: this
@@ -1062,6 +1063,7 @@ async fn drive_adopted(
             // machine release the result it retained.
             if let Some(observation) = &result.observation_id {
                 deliver_adopted(orch, &claim, &row, observation).await;
+                delivered = true;
             }
             CheckRequestAnswer::Complete {
                 result: Box::new(result),
@@ -1085,7 +1087,62 @@ async fn drive_adopted(
             }
         }
     };
+    let (suite, consumer) = (row.suite.clone(), row.consumer.clone());
     conclude(orch, &db, id, row, answer).await;
+    if delivered {
+        return;
+    }
+    // A request that settled without delivering is no longer its lane's
+    // adopter; until its waiter says so, the lane stays owned and its machine
+    // keeps the result unacknowledged. A row still open (left running for the
+    // next runner) keeps its waiter.
+    match load_request_by_id(&db, id).await {
+        Ok(Some(settled)) if settled.is_open() => {}
+        Ok(settled) => {
+            let state = settled.map_or_else(|| "deleted".to_string(), |row| row.state);
+            withdraw_adopted(
+                orch,
+                &(claim.request_id.clone(), claim.attempt_id.clone()),
+                &suite,
+                &consumer,
+                id,
+                &format!("check request {id} settled {state} without delivering an observation"),
+            )
+            .await;
+        }
+        Err(error) => log::warn!(
+            "{error}; check request {id}'s adopted waiter is left for boot reconciliation"
+        ),
+    }
+}
+
+/// Withdraw one request's waiter on an adopted lane, retrying a transient
+/// store failure as delivery does.
+async fn withdraw_adopted(
+    orch: &Orchestrator,
+    identity: &(String, String),
+    check_name: &str,
+    consumer: &str,
+    consumer_ref: &str,
+    evidence: &str,
+) {
+    for attempt in 0..5u32 {
+        match orch
+            .fleet
+            .withdraw_check_consumer(identity, check_name, consumer, consumer_ref, evidence)
+            .await
+        {
+            Ok(()) => return,
+            Err(error) => {
+                log::warn!(
+                    "check request {consumer_ref} could not withdraw from its adopted lane {} (attempt {}): {error}",
+                    identity.0,
+                    attempt + 1
+                );
+                tokio::time::sleep(crate::fleet::RETAINED_RESULT_RETRY).await;
+            }
+        }
+    }
 }
 
 async fn deliver_adopted(
@@ -1626,8 +1683,69 @@ pub(crate) async fn rearm_at_boot(orch: &Orchestrator) {
         }
         planned::rearm_deliveries(orch, &db).await;
     }
+    withdraw_settled_request_adopters(orch).await;
     super::write_wave::rearm_at_boot(orch).await;
     cairn_common::task::spawn(planned::compact_settled_backlog(orch.clone()));
+}
+
+/// A reloaded lane's request waiter whose request already settled, or was
+/// deleted by retention, has no driver left to adopt it: re-arming reads only
+/// open rows. Left `running`, it keeps the lane owned forever, and the machine
+/// holding its result is never acknowledged. Each such waiter is withdrawn,
+/// which hands any held result to unowned recording. A row this pass cannot
+/// read is left alone; an unread request is not a settled one.
+async fn withdraw_settled_request_adopters(orch: &Orchestrator) {
+    let adopters = orch.fleet.reloaded_request_adopters();
+    if adopters.is_empty() {
+        return;
+    }
+    let dbs = orch.db.all_dbs().await;
+    for waiter in adopters {
+        let mut settled = None;
+        let mut keep = false;
+        for db in &dbs {
+            match load_request_by_id(db, &waiter.consumer_ref).await {
+                Ok(Some(row)) if row.is_open() => keep = true,
+                Ok(Some(row)) => settled = Some(row.state),
+                Ok(None) => {}
+                Err(error) => {
+                    log::warn!(
+                        "{error}; its adopted waiter on {} is kept",
+                        waiter.request_id
+                    );
+                    keep = true;
+                }
+            }
+        }
+        if keep {
+            continue;
+        }
+        let evidence = match settled {
+            Some(state) => format!(
+                "check request {} had already settled {state} when this runner booted",
+                waiter.consumer_ref
+            ),
+            None => format!(
+                "check request {} no longer exists when this runner booted",
+                waiter.consumer_ref
+            ),
+        };
+        log::info!(
+            "withdrawing {} waiter of request {} attempt {}: {evidence}",
+            waiter.consumer,
+            waiter.request_id,
+            waiter.attempt_id
+        );
+        withdraw_adopted(
+            orch,
+            &(waiter.request_id.clone(), waiter.attempt_id.clone()),
+            &waiter.check_name,
+            &waiter.consumer,
+            &waiter.consumer_ref,
+            &evidence,
+        )
+        .await;
+    }
 }
 
 async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {

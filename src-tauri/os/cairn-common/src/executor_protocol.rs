@@ -7276,6 +7276,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8194 does not move the number. A runner now withdraws a check
+/// request's waiter on an adopted lane when that request settles without
+/// delivering, or is found settled or deleted at boot, so the result the
+/// executor retained is recorded unowned or the lane settled, and then
+/// acknowledged with the `ResultAck` it already understands. Only the runner's
+/// bookkeeping changes; no frame, field or variant does.
+///
 /// cairn/8193 does not move the number. An executor's storage sweep now merges
 /// the small packs of a managed repository holding more than 64 into one, and
 /// packs a managed repository's loose refs once more than 64 are loose. Both

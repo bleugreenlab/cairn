@@ -372,7 +372,52 @@ impl Fleet {
         {
             self.maybe_finish_check_locked(&db, &claim).await?;
         }
+        self.reoffer_unowned_held_result(identity);
         Ok(())
+    }
+
+    /// A result held for an adopter waits for that adopter to bind it. Once
+    /// the last adopter has withdrawn, nothing ever will, and the machine keeps
+    /// the result (and blocks its own update) until it is acknowledged. The
+    /// result goes back to the adoption queue, which records it from the
+    /// claim's own contract or settles the claim, and acknowledges it either way.
+    fn reoffer_unowned_held_result(&self, identity: &RequestIdentity) {
+        if self.adoption_owner(identity).is_some() {
+            return;
+        }
+        let held = {
+            let mut state = self.check_adoptions.lock().unwrap();
+            let bound = state
+                .waiters
+                .get(identity)
+                .is_some_and(|binders| binders.iter().any(|binder| !binder.is_closed()));
+            if bound || !state.claims.contains_key(identity) {
+                return;
+            }
+            state.held.remove(identity)
+        };
+        if let Some(result) = held {
+            log::info!(
+                "request {} attempt {} has no adopter left; its held result is offered for unowned recording",
+                identity.0,
+                identity.1
+            );
+            self.offer_unbound_result(result);
+        }
+    }
+
+    /// Every check-request consumer that still owns a claim reloaded at boot:
+    /// the ones whose request must still be open for anything to adopt them.
+    pub(crate) fn reloaded_request_adopters(&self) -> Vec<store::Waiter> {
+        let state = self.check_adoptions.lock().unwrap();
+        state
+            .reloaded
+            .iter()
+            .filter_map(|key| state.consumers.get(key))
+            .flatten()
+            .filter(|waiter| waiter.is_request_adopter())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn register_check_claim(&self, identity: RequestIdentity, claim: store::Claim) {
