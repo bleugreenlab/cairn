@@ -16,7 +16,9 @@ use cairn_models::interface::session::CodexNativeTools;
 use cairn_models::session::codex::params::{
     build_thread_fork_params, build_thread_resume_params, build_thread_start_params,
 };
-use cairn_models::session::codex::thread::{loaded_threads, reconcile_goal, unsubscribe_thread};
+use cairn_models::session::codex::thread::{
+    loaded_threads, reconcile_goal, release_thread, unsubscribe_thread,
+};
 use cairn_models::wire::codex_app_server::goal::GoalStatus;
 use cairn_models::wire::codex_app_server::thread::ThreadUnsubscribeStatus;
 use cairn_models::wire::codex_app_server::{build_codex_input, ProviderTurnStatus};
@@ -625,23 +627,10 @@ fn still_running(env: &ContractEnv, period: Duration) -> (usize, usize) {
     (before, env.fake.served().len())
 }
 
-/// The turn the server's own history of `thread` records in progress. A
-/// client unsubscribed from a thread learns nothing of the turns its goal
-/// starts, so this is how it names one to interrupt.
-fn turn_in_progress(client: &AppServerClient, thread: &str) -> Result<Option<String>, String> {
-    let read = client.send_request(
-        "thread/read",
-        json!({ "threadId": thread, "includeTurns": true }),
-    )?;
-    Ok(read["thread"]["turns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|turn| turn["status"] == "inProgress")
-        .and_then(|turn| turn["id"].as_str())
-        .map(str::to_string))
-}
+/// How long P3(c) lets each request of the release take. Generous: an
+/// interrupt is answered only once its turn has aborted, which a loaded host
+/// can take seconds over, and a timeout here would read as a contract break.
+const PROBE_RELEASE_STEP: Duration = Duration::from_secs(20);
 
 /// P3: a native goal on a shared server. (a) Does an active goal keep
 /// starting turns once its thread is unsubscribed? (b) Can its goal be
@@ -649,19 +638,21 @@ fn turn_in_progress(client: &AppServerClient, thread: &str) -> Result<Option<Str
 /// turn by itself? The resume also carries `deferGoalContinuation`, which
 /// upstream declares on fork only, so this establishes nothing about an
 /// active goal: that case, across a server's loss, is
-/// `pool_active_goal_paused_before_resume_after_server_loss`. (c) Do pause,
-/// interrupt and unsubscribe, in that order, leave nothing running? Turns
-/// are counted by provider requests, since an unsubscribed thread sends its
-/// client nothing.
+/// `pool_active_goal_paused_before_resume_after_server_loss`. (c) Does
+/// Cairn's own release (`release_thread`: pause, interrupt, unsubscribe)
+/// leave nothing running? Turns are counted by provider requests, since an
+/// unsubscribed thread sends its client nothing.
 ///
 /// A pause stops the goal launching turns; it does not stop the turn already
 /// running, which may not have sent its request yet (on a loaded host it has
 /// been seen to send it seconds later, while `thread/read` still answered
 /// `idle`). So (c) pins that turn: its request is held in flight across the
-/// pause, and answers with a tool call once released, as a turn the
-/// interrupt missed would carry on. The interrupt names the turn the server
-/// reports in progress and is answered only once the turn has aborted; the
-/// count is taken then, and the held request released into the window.
+/// release, and answers with a tool call once released, as a turn the
+/// release missed would carry on. The release knows no live turn, as a
+/// client unsubscribed from a goal's turns knows none: it must find the turn
+/// from the server's record and interrupt it, and that interrupt is answered
+/// only once the turn has aborted. The count is taken when the release
+/// returns, and the held request released into the window.
 pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_goal_on_a_shared_server");
     let mcp = fixture_mcp();
@@ -719,20 +710,7 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let paused = session
-        .control()
-        .set_goal(None, Some(GoalStatus::Paused), None)
-        .map(|goal| format!("{:?}", goal.status));
-    let in_progress = turn_in_progress(&client, &thread);
-    let interrupted = match &in_progress {
-        Ok(Some(turn)) => session.control().interrupt_untracked_turn(
-            turn,
-            cairn_models::interface::session::InterruptCause::OperatorStop,
-        ),
-        Ok(None) => Err("the server reported no turn in progress".to_string()),
-        Err(error) => Err(format!("thread/read: {error}")),
-    };
-    let unsubscribed_again = unsubscribe_thread(&client, &thread).map(|s| format!("{s:?}"));
+    let released = release_thread(&client, &thread, None, PROBE_RELEASE_STEP, &|| false);
     let c_before = env.fake.served().len();
     gate.open();
     std::thread::sleep(Duration::from_secs(5));
@@ -766,24 +744,29 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
         json!({
             "a_requestsAcrossThreeSecondsAfterUnsubscribe": [a_before, a_after],
             "a_continuesAfterUnsubscribe": a_after > a_before,
-            "c_pauseWhileUnsubscribed": format!("{paused:?}"),
-            "c_turnInProgressAtPause": format!("{in_progress:?}"),
-            "c_interrupt": format!("{interrupted:?}"),
-            "c_unsubscribeAgain": format!("{unsubscribed_again:?}"),
-            "c_requestsAcrossFiveSecondsAfterInterruptAcknowledged": [c_before, c_after],
+            "c_pauseWhileUnsubscribed": format!("{:?}", released.goal_paused),
+            "c_interruptedByRelease": released.interrupted,
+            "c_unsubscribeAgain": format!("{:?}", released.unsubscribed),
+            "c_requestsAcrossFiveSecondsAfterRelease": [c_before, c_after],
             "b_resumeOfPausedGoal": format!("{resumed:?}"),
             "b_requestsAcrossThreeSecondsAfterResumingPaused": [b_before, b_after],
             "b_goalAfterResume": format!("{goal_after_resume:?}"),
         }),
     );
-    c.that(paused.is_ok(), || {
-        format!("the goal could not be paused on an unsubscribed, loaded thread: {paused:?}")
+    c.that(released.goal_paused == Ok(true), || {
+        format!(
+            "the release did not pause the active goal on an unsubscribed, loaded thread: {:?}",
+            released.goal_paused
+        )
     })?;
-    c.that(interrupted.is_ok(), || {
-        format!("the goal turn in flight at the pause could not be interrupted: {interrupted:?}")
+    c.that(!released.interrupted.is_empty(), || {
+        format!("the release did not interrupt the goal turn in flight at the pause: {released:?}")
+    })?;
+    c.that(released.unsubscribed.is_ok(), || {
+        format!("the release's unsubscribe failed: {released:?}")
     })?;
     c.that(c_after == c_before, || {
-        format!("turns kept starting after pause, interrupt and unsubscribe ({c_before} then {c_after} requests)")
+        format!("turns kept starting after the release ({c_before} then {c_after} requests)")
     })?;
     c.that(b_after == b_before, || {
         format!("resuming a paused-goal thread started a turn by itself ({b_before} then {b_after} requests)")

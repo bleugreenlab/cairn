@@ -29,10 +29,11 @@
 //! - That credential outlives every run it serves, so a run's bindings end when
 //!   the run does ([`CodexAppServerPool::release_run`]), whatever its reader is
 //!   still doing.
-//! - A thread is let go by [`PooledCall::release`]: an active goal is paused,
-//!   its live turn is interrupted, its binding ends, and it is unsubscribed,
-//!   in that order, because unsubscribing leaves a running turn running and
-//!   an active goal starting new ones. Codex unloads
+//! - A thread is let go by [`PooledCall::release`]: its binding ends, an
+//!   active goal is paused, its live turn and any goal turn spawned before
+//!   the pause are interrupted, and it is unsubscribed, in that order,
+//!   because unsubscribing leaves a running turn running and an active goal
+//!   starting new ones ([`release_thread`]). Codex unloads
 //!   it only after its unload delay (30 minutes upstream), so the server
 //!   remembers when each thread was released ([`PoolSnapshot`]).
 
@@ -47,8 +48,7 @@ use serde_json::Value;
 
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::thread_router::{Scoped, ThreadRouter};
-use cairn_models::session::codex::thread::{pause_active_goal, unsubscribe_thread_within};
-use cairn_models::wire::codex_app_server::errors::is_no_active_turn_error;
+use cairn_models::session::codex::thread::release_thread;
 use cairn_models::wire::codex_app_server::Notification;
 
 /// How long a released thread is reported as awaiting unload. Codex unloads
@@ -152,7 +152,9 @@ pub struct PooledAppServer {
 /// One unit of work for a server's release worker.
 enum ReleaseJob {
     Release {
-        client: Arc<AppServerClient>,
+        /// The server's router, which says whether a newer owner has
+        /// routed the thread since; its client sends the release.
+        router: Arc<ThreadRouter>,
         thread_id: String,
         live_turn: Option<String>,
         step: Duration,
@@ -163,11 +165,11 @@ enum ReleaseJob {
     Settle(crossbeam_channel::Sender<()>),
 }
 
-/// Pause an active goal, interrupt the live turn and unsubscribe, waiting at
-/// most `step` for each answer, then record whether Codex confirmed it.
+/// Release the thread ([`release_thread`]), waiting at most `step` for each
+/// answer, then record whether Codex confirmed the unsubscribe.
 fn run_release_job(job: ReleaseJob) {
     let ReleaseJob::Release {
-        client,
+        router,
         thread_id,
         live_turn,
         step,
@@ -180,25 +182,21 @@ fn run_release_job(job: ReleaseJob) {
         }
         return;
     };
-    if let Err(error) = pause_active_goal(&client, &thread_id, step) {
+    // The release dropped its own route before queueing this job, so a route
+    // for the thread now is a newer owner's.
+    let outcome = release_thread(
+        &router.client(),
+        &thread_id,
+        live_turn.as_deref(),
+        step,
+        &|| router.is_routed(&thread_id),
+    );
+    if let Err(error) = &outcome.goal_paused {
         log::warn!(
             "codex pool: pausing thread {thread_id}'s goal before its release failed: {error}"
         );
     }
-    if let Some(turn_id) = live_turn {
-        let interrupted = client.interrupt_turn(
-            &thread_id,
-            &turn_id,
-            cairn_models::interface::session::InterruptCause::ThreadRelease,
-            Some(Instant::now() + step),
-        );
-        if let Err(error) = interrupted.as_ref() {
-            if !is_no_active_turn_error(error) {
-                log::warn!("codex pool: interrupting thread {thread_id} before its release failed: {error}");
-            }
-        }
-    }
-    let unsubscribed = unsubscribe_thread_within(&client, &thread_id, Instant::now() + step);
+    let unsubscribed = outcome.unsubscribed;
     let now = Instant::now();
     let outcome = {
         let mut stats = stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,8 +517,9 @@ impl PooledCall {
     /// Let the thread go on its server. Here, at once: end its run binding,
     /// so a stray tool call from it is refused, and drop its route. Then, on
     /// the server's release worker: pause an active goal, interrupt its live
-    /// turn, and unsubscribe it, in that order, because unsubscribing stops
-    /// neither a running turn nor an active goal's next one.
+    /// turn and any goal turn spawned before the pause, and unsubscribe it,
+    /// in that order, because unsubscribing stops neither a running turn nor
+    /// an active goal's next one ([`release_thread`]).
     ///
     /// Nothing here writes to the server, so a stop that calls this returns
     /// promptly even when the server has stopped reading its stdin; only the
@@ -554,15 +553,18 @@ impl PooledCall {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.thread_id);
+        // Unrouted before the worker can run, so a route it finds for this
+        // thread is a newer owner's, whose turns the release leaves alone.
+        server.router.deregister(&self.thread_id);
         server.queue_release(ReleaseJob::Release {
-            client: server.router.client(),
+            router: server.router.clone(),
             thread_id: self.thread_id.clone(),
             live_turn: self.current_turn.lock().ok().and_then(|turn| turn.clone()),
             step,
             state: self.state.clone(),
             stats: server.stats.clone(),
         });
-        server.deregister_call(&self.thread_id);
+        server.close_if_drained();
     }
 
     /// The pool's standing token-request refusal ([`PoolHost::standing_token_refusal`]):
@@ -1242,6 +1244,163 @@ mod tests {
         assert_eq!(only.key_digest.len(), 12);
         let rendered = serde_json::to_string(&snapshot).unwrap();
         assert!(!rendered.contains("secret-account"), "{rendered}");
+    }
+
+    fn active_goal(thread: &str) -> Value {
+        serde_json::json!({
+            "threadId": thread, "objective": "keep going", "status": "active",
+            "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0,
+            "createdAt": 0, "updatedAt": 0
+        })
+    }
+
+    /// Each request's method, with the turn it names if it names one.
+    fn sent_turns(requests: &Mutex<Vec<Value>>) -> Vec<(String, Option<String>)> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                (
+                    request["method"].as_str().unwrap_or_default().to_string(),
+                    request["params"]["turnId"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    // A goal turn Codex spawned just before the pause is one the reader never
+    // named: the live turn it cached has already ended. Right after the
+    // pause the server may not list the spawned turn yet, so the release
+    // keeps reading until it appears, and interrupts it before unsubscribing.
+    #[test]
+    fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reads = Arc::new(AtomicU64::new(0));
+        let client = {
+            let reads = reads.clone();
+            Arc::new(AppServerClient::for_test_responding(
+                move |request| match request["method"].as_str() {
+                    Some("thread/goal/get") => {
+                        Ok(serde_json::json!({ "result": { "goal": active_goal("thread-goal") } }))
+                    }
+                    Some("thread/goal/set") => Ok(serde_json::json!({ "result": {} })),
+                    Some("thread/read") => {
+                        let ended = serde_json::json!({ "id": "turn-1", "status": "completed" });
+                        let turns = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            serde_json::json!([ended])
+                        } else {
+                            serde_json::json!([ended, { "id": "turn-goal", "status": "inProgress" }])
+                        };
+                        Ok(serde_json::json!({
+                            "result": { "thread": { "id": "thread-goal", "turns": turns } }
+                        }))
+                    }
+                    Some("turn/interrupt") => match request["params"]["turnId"].as_str() {
+                        Some("turn-goal") => Ok(serde_json::json!({ "result": {} })),
+                        _ => Err(serde_json::json!({
+                            "code": -32600, "message": "no active turn to interrupt"
+                        })
+                        .to_string()),
+                    },
+                    Some("thread/unsubscribe") => {
+                        Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
+                    }
+                    other => Err(format!("unexpected request {other:?}")),
+                },
+                requests.clone(),
+            ))
+        };
+        let server = PooledAppServer::for_test(client.clone());
+        let _rx = server.register_call("thread-goal", "run-goal");
+        let call = PooledCall::new(server.clone(), "thread-goal".to_string())
+            .tracking_turn(Arc::new(Mutex::new(Some("turn-1".to_string()))));
+
+        call.release();
+        assert!(server.settle_releases(Duration::from_secs(10)));
+
+        let turn = |turn: &str| Some(turn.to_string());
+        assert_eq!(
+            sent_turns(&requests),
+            vec![
+                ("thread/goal/get".to_string(), None),
+                ("thread/goal/set".to_string(), None),
+                ("turn/interrupt".to_string(), turn("turn-1")),
+                ("thread/read".to_string(), None),
+                ("thread/read".to_string(), None),
+                ("turn/interrupt".to_string(), turn("turn-goal")),
+                ("thread/unsubscribe".to_string(), None),
+            ],
+            "the spawned goal turn is found once listed and interrupted before the unsubscribe"
+        );
+        assert_eq!(
+            requests.lock().unwrap()[3]["params"],
+            serde_json::json!({ "threadId": "thread-goal", "includeTurns": true })
+        );
+        assert_eq!(
+            client.take_interrupt_cause("turn-goal"),
+            Some(cairn_models::interface::session::InterruptCause::ThreadRelease)
+        );
+        assert_eq!(
+            server.snapshot(false).awaiting_unload[0].thread_id,
+            "thread-goal"
+        );
+    }
+
+    // Once a newer owner has routed a released thread, a turn the release
+    // finds running may be that owner's, so it is not interrupted.
+    #[test]
+    fn release_leaves_a_newer_owner_s_turn_alone() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router: Arc<Mutex<Option<Arc<ThreadRouter>>>> = Arc::default();
+        let client = {
+            let router = router.clone();
+            Arc::new(AppServerClient::for_test_responding(
+                move |request| match request["method"].as_str() {
+                    Some("thread/goal/get") => Ok(
+                        serde_json::json!({ "result": { "goal": active_goal("thread-shared") } }),
+                    ),
+                    Some("thread/goal/set") => {
+                        // The newer owner opens the thread while the release runs.
+                        if let Some(router) = router.lock().unwrap().as_ref() {
+                            drop(router.route("thread-shared"));
+                        }
+                        Ok(serde_json::json!({ "result": {} }))
+                    }
+                    Some("thread/read") => Ok(serde_json::json!({
+                        "result": { "thread": { "id": "thread-shared", "turns": [
+                            { "id": "turn-newer", "status": "inProgress" }
+                        ] } }
+                    })),
+                    Some("thread/unsubscribe") => {
+                        Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
+                    }
+                    other => Err(format!("unexpected request {other:?}")),
+                },
+                requests.clone(),
+            ))
+        };
+        let server = PooledAppServer::for_test(client);
+        *router.lock().unwrap() = Some(server.router());
+        let _rx = server.register_call("thread-shared", "run-old");
+
+        PooledCall::new(server.clone(), "thread-shared".to_string()).release();
+        assert!(server.settle_releases(Duration::from_secs(10)));
+
+        let methods: Vec<String> = sent_turns(&requests)
+            .into_iter()
+            .map(|(method, _)| method)
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "thread/goal/get",
+                "thread/goal/set",
+                "thread/read",
+                "thread/unsubscribe"
+            ],
+            "the newer owner's running turn is not interrupted"
+        );
     }
 
     // A server that stops answering keeps its pipe open, so every request of

@@ -1,16 +1,19 @@
 //! Opening a Codex thread on an app-server: resume, the MCP attachment check,
 //! and native-goal reconciliation.
 
+use std::time::{Duration, Instant};
+
 use crate::codex::app_server::AppServerClient;
-use crate::interface::session::SessionStart;
+use crate::interface::session::{InterruptCause, SessionStart};
 use crate::session::mcp::McpServers;
 use crate::wire::codex_app_server::goal::{
     parse_response, GoalClearResponse, GoalResponse, GoalStatus,
 };
 
-use crate::wire::codex_app_server::errors::is_missing_thread_error;
+use crate::wire::codex_app_server::errors::{is_missing_thread_error, is_no_active_turn_error};
 use crate::wire::codex_app_server::thread::{
-    ThreadLoadedListResponse, ThreadUnsubscribeResponse, ThreadUnsubscribeStatus,
+    ThreadLoadedListResponse, ThreadReadResponse, ThreadTurnStatus, ThreadUnsubscribeResponse,
+    ThreadUnsubscribeStatus,
 };
 
 pub fn verify_resumed_thread_binding(
@@ -147,6 +150,160 @@ pub fn unsubscribe_thread_within(
         deadline,
     )?;
     Ok(parse_response::<ThreadUnsubscribeResponse>("thread/unsubscribe", response)?.status)
+}
+
+/// The turns the server's own history of `thread_id` records in progress,
+/// given up at `deadline`. A client unsubscribed from the thread learns
+/// nothing of the turns its goal starts, so this is how it names one.
+pub fn turns_in_progress_within(
+    client: &AppServerClient,
+    thread_id: &str,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
+    let response = client.send_request_within(
+        "thread/read",
+        serde_json::json!({ "threadId": thread_id, "includeTurns": true }),
+        deadline,
+    )?;
+    Ok(
+        parse_response::<ThreadReadResponse>("thread/read", response)?
+            .thread
+            .turns
+            .into_iter()
+            .filter(|turn| turn.status == ThreadTurnStatus::InProgress)
+            .map(|turn| turn.id)
+            .collect(),
+    )
+}
+
+/// How long [`release_thread`] keeps looking for a goal turn Codex spawned
+/// just before the pause took hold. A pause stops the goal starting turns,
+/// not a turn already spawned, and `thread/read` shows that turn only once
+/// its start is recorded. On a loaded host its provider request has gone out
+/// 3.4 s after the pause returned, with the thread reading idle for part of
+/// that time (cairn/8141); the start is recorded before the request, so this
+/// covers it with room to spare.
+pub const SPAWNED_GOAL_TURN_SETTLE: Duration = Duration::from_secs(5);
+
+/// How often [`release_thread`] reads the thread while it settles.
+const SPAWNED_GOAL_TURN_POLL: Duration = Duration::from_millis(200);
+
+/// What [`release_thread`] did.
+#[derive(Debug)]
+pub struct ReleaseOutcome {
+    /// Whether an active goal was paused; an error when Codex did not say.
+    pub goal_paused: Result<bool, String>,
+    /// The turns interrupted while still running, the live turn included.
+    pub interrupted: Vec<String>,
+    pub unsubscribed: Result<ThreadUnsubscribeStatus, String>,
+}
+
+/// Let `thread_id` go on a shared server: pause an active goal, interrupt
+/// `live_turn` and any goal turn the pause did not stop, and unsubscribe, in
+/// that order, because unsubscribing stops neither a running turn nor an
+/// active goal's next one. Each request is given up `step` after it is sent.
+///
+/// A goal turn spawned just before the pause is one `live_turn` cannot
+/// name, so after pausing an active goal the release asks the server which
+/// turn is running, re-reading for up to [`SPAWNED_GOAL_TURN_SETTLE`] while
+/// none is. A goal continues only on an idle thread and the pause stops it
+/// continuing again, so there is at most one such turn and the search ends
+/// at the first it sees. A live turn that was still running when interrupted
+/// proves the thread was never idle after the pause, so none was spawned and
+/// nothing is read; a thread with no active goal pays nothing either.
+///
+/// `superseded` says whether another owner holds the thread now. A turn the
+/// search finds then may be that owner's, so it is left alone.
+pub fn release_thread(
+    client: &AppServerClient,
+    thread_id: &str,
+    live_turn: Option<&str>,
+    step: Duration,
+    superseded: &dyn Fn() -> bool,
+) -> ReleaseOutcome {
+    let goal_paused = pause_active_goal(client, thread_id, step);
+    let mut interrupted: Vec<String> = live_turn
+        .filter(|turn| interrupt_for_release(client, thread_id, turn, step))
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    if goal_paused == Ok(true) && interrupted.is_empty() {
+        interrupted = stop_spawned_goal_turn(client, thread_id, step, superseded);
+    }
+    let unsubscribed = unsubscribe_thread_within(client, thread_id, Instant::now() + step);
+    ReleaseOutcome {
+        goal_paused,
+        interrupted,
+        unsubscribed,
+    }
+}
+
+/// Interrupt `turn_id` for a release, and say whether it was still running.
+fn interrupt_for_release(
+    client: &AppServerClient,
+    thread_id: &str,
+    turn_id: &str,
+    step: Duration,
+) -> bool {
+    match client.interrupt_turn(
+        thread_id,
+        turn_id,
+        InterruptCause::ThreadRelease,
+        Some(Instant::now() + step),
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            if !is_no_active_turn_error(&error) {
+                log::warn!("codex release: interrupting turn {turn_id} on thread {thread_id} failed: {error}");
+            }
+            false
+        }
+    }
+}
+
+/// Find the goal turn Codex spawned on `thread_id` before its goal paused,
+/// and interrupt it; see [`release_thread`].
+fn stop_spawned_goal_turn(
+    client: &AppServerClient,
+    thread_id: &str,
+    step: Duration,
+    superseded: &dyn Fn() -> bool,
+) -> Vec<String> {
+    let settled = Instant::now() + SPAWNED_GOAL_TURN_SETTLE;
+    loop {
+        let running = match turns_in_progress_within(client, thread_id, Instant::now() + step) {
+            Ok(running) => running,
+            Err(error) => {
+                log::warn!("codex release: reading thread {thread_id}'s turns after pausing its goal failed: {error}");
+                return Vec::new();
+            }
+        };
+        // Checked after the read: a turn it found began before any newer
+        // owner, which routes the thread before starting a turn, held it.
+        if superseded() {
+            log::info!(
+                "codex release: thread {thread_id} has a newer owner; leaving its turns to it"
+            );
+            return Vec::new();
+        }
+        if !running.is_empty() {
+            return running
+                .into_iter()
+                .filter(|turn| {
+                    let stopped = interrupt_for_release(client, thread_id, turn, step);
+                    if stopped {
+                        log::info!("codex release: interrupted goal turn {turn} that thread {thread_id} spawned before its goal paused");
+                    }
+                    stopped
+                })
+                .collect();
+        }
+        let now = Instant::now();
+        if now >= settled {
+            return Vec::new();
+        }
+        std::thread::sleep(SPAWNED_GOAL_TURN_POLL.min(settled - now));
+    }
 }
 
 /// Every thread the server holds loaded, across all pages. Takes no

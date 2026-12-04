@@ -237,6 +237,12 @@ impl CodexControl {
         Ok(())
     }
 
+    /// Interrupt the turn this control has cached. With none cached it sends
+    /// nothing and answers `Ok`. The cache holds the turns this session
+    /// started and those whose `turn/started` its reader admitted, so a goal
+    /// turn the reader has not seen begin (just spawned, or on a thread this
+    /// client no longer subscribes to) is not stopped here: letting a thread
+    /// go goes through `thread::release_thread`, which asks the server.
     pub fn interrupt(&self, cause: InterruptCause) -> Result<(), String> {
         let Some(turn_id) = self.cached_turn_id()? else {
             return Ok(());

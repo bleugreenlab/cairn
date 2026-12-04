@@ -183,10 +183,15 @@
     turns it off); reasoning arrives as reasoning_content, and usage adds
     timings such as time_to_first_token. It takes 8 concurrent requests
     unless the profile passes --max-concurrent-requests. For DeepSeek V4.1
-    Flash, 0.8.4 carries the operator's decode and MTP-depth changes
+    Flash, 0.8.5 carries the operator's decode and MTP-depth changes
     (#5395, #5525, #5527), the indexer batching (#5549), the 2-bit expert
-    decoding (#5555) and the batched DSpark drafter (#5651); upstream
-    measured 10-24% more total decode than 0.8.3 with 2 to 8 streams. The
+    decoding (#5555), the batched DSpark drafter (#5651) and faster MTP
+    on answers that copy the prompt (#5766, #5779); upstream measured, on
+    an M5 Ultra with the oQ2e build, 46% more decode than 0.8.4 rewriting
+    a file and 24% more with 16 requests at 4K. It also streams an oQh
+    build's experts (#5671) and spends 1.29 GiB less on prefill (#5695).
+    0.8.5's experimental Transformers engine runs only when oMLX's own
+    settings turn it on, which a deployment's base path never does. The
     tuned figures in cairn://p/cairn/models/attachments/25 came from the
     tuned branch, not a release, so a profile's own verification is what
     states its speed. The tuned branch's V41_* variables have no upstream equivalent and upstream reads

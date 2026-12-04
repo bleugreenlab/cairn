@@ -43,15 +43,15 @@
       "program": "mlx_lm.server"
     },
     "omlx-metal": {
-      "reason": "Upstream oMLX 0.8.4's CPython 3.12 release wheel, pinned by the sha256 GitHub states for it, its PyPI dependencies resolved as PyPI stood on 2026-12-01. For DeepSeek V4.1 it carries the operator's decode and MTP-depth changes (#5395, #5525, #5527), the indexer batching (#5549), the 2-bit expert decoding (#5555) and the batched DSpark drafter (#5651); it does not carry the tuned branch's V41_* settings (output-head quantization, draft-head bits, confidence cut), which have no upstream equivalent. Its shutdown waits at most 5 s on requests in flight (#5595).",
+      "reason": "Upstream oMLX 0.8.5's CPython 3.12 release wheel, pinned by the sha256 GitHub states for it, its PyPI dependencies resolved as PyPI stood on 2026-12-04 (transformers 5.25). For DeepSeek V4.1 it carries everything 0.8.4 did (#5395, #5525, #5527, #5549, #5555, #5651) plus the operator's faster MTP on answers that copy the prompt (#5766, #5779), expert streaming for oQh builds (#5671), lower prefill memory (#5695) and the long-prompt rms_norm fix (#5913); it still does not carry the tuned branch's V41_* settings (output-head quantization, draft-head bits, confidence cut), which have no upstream equivalent. Its experimental Transformers engine stays off unless oMLX's own settings turn it on. Start flags, OMLX_* variables, /health and the 5 s shutdown cap (#5595) are as in 0.8.4.",
       "artifact": {
-        "url": "https://github.com/jundot/omlx/releases/download/v0.8.4/omlx-0.8.4-cp312-cp312-macosx_15_0_universal2.whl",
-        "version": "0.8.4",
-        "sha256": "0f1e350de597ce0d9948003d95cd3cec1f3bc38e85c6ec7b9991ca4b51b96ae6",
+        "url": "https://github.com/jundot/omlx/releases/download/v0.8.5/omlx-0.8.5-cp312-cp312-macosx_15_0_universal2.whl",
+        "version": "0.8.5",
+        "sha256": "97b89298d279ee1cad8b501cea2da539cce828d95f7faace339030a921a907cf",
         "packaging": {
           "kind": "wheel",
           "python": "3.12",
-          "resolvedBefore": "2026-12-01T03:45:23Z"
+          "resolvedBefore": "2026-12-04T02:47:56Z"
         }
       },
       "program": "omlx"
