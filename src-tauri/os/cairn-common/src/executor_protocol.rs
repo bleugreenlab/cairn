@@ -7276,6 +7276,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8193 does not move the number. An executor's storage sweep now merges
+/// the small packs of a managed repository holding more than 64 into one, and
+/// packs a managed repository's loose refs once more than 64 are loose. Both
+/// are maintenance of the executor's own object store: every object and every
+/// ref stays where a runner's requests find it, and no frame, field or variant
+/// changes, so a runner talking to an older executor reads the same frames.
+///
 /// cairn/8189 does not move the number. An executor seeding a new cell by clone
 /// now measures each source over its command class's build graph: no distance
 /// for `Other`, the JavaScript workspace distance for a JavaScript class, and
