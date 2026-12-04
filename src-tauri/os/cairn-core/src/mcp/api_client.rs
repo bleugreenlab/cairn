@@ -285,11 +285,12 @@ pub async fn held_text(orch: &Orchestrator, origin: &ApiClientOrigin) -> String 
     if grants.is_empty() {
         "none".to_string()
     } else {
-        grants
-            .iter()
-            .map(|grant| grant.scope.shorthand())
-            .collect::<Vec<_>>()
-            .join(", ")
+        // Grants issued in the same second tie on the store's created_at
+        // ordering and come back in arbitrary order; sort so an agent reading
+        // the same refusal twice reads the same text.
+        let mut held: Vec<String> = grants.iter().map(|grant| grant.scope.shorthand()).collect();
+        held.sort();
+        held.join(", ")
     }
 }
 

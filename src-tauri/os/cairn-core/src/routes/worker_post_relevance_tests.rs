@@ -1273,7 +1273,7 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
     assert!(
         output.content.starts_with(&format!(
             "Refused: client runner ({uri}) is an enrolled outside agent. Its grants \
-             (workspace/default:read, workspace/default/messages:write)"
+             (workspace/default/messages:write, workspace/default:read)"
         )) && output.content.contains("this `run` call is none of those")
             && output.content.contains("Nothing ran."),
         "{}",
