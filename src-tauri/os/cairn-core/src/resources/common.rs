@@ -11,6 +11,16 @@ use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 use futures_util::future::BoxFuture;
 
+/// The coordinate a node-scoped address names
+/// (`cairn://p/PROJECT/NUMBER/EXEC/NODE/...`), as a read of it receives it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NodeCoordinate<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) number: i32,
+    pub(crate) exec_seq: i32,
+    pub(crate) node_id: &'a str,
+}
+
 #[derive(Debug)]
 pub(super) struct ProjectContext {
     pub(super) project_id: String,

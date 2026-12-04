@@ -4,6 +4,7 @@
 //! addresses, and what a read of it renders. How a position moves lives entirely
 //! in the storage layer, so nothing in this module can advance one.
 
+use super::common::NodeCoordinate;
 use super::paging::ReadLimits;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{FeedHome, FeedHomeKind, FeedPage, LocalDb, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
@@ -143,14 +144,17 @@ fn render_json(uri: &str, page: &FeedPage) -> String {
 
 pub(super) async fn read_home_feed(
     orch: &Orchestrator,
-    project: &str,
-    number: i32,
-    exec_seq: i32,
-    node_id: &str,
+    node: NodeCoordinate<'_>,
     task_name: Option<&str>,
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> String {
+    let NodeCoordinate {
+        project,
+        number,
+        exec_seq,
+        node_id,
+    } = node;
     let (limit, json) = match options(params, limits) {
         Ok(options) => options,
         Err(error) => return error,

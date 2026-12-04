@@ -347,22 +347,42 @@ fn render_overview(
         .iter()
         .map(|item| item.path.as_str())
         .collect::<HashSet<_>>();
-    render_children(out, map, &tree, activity, &occupied, now, 0, line_cap);
+    let overview = Overview {
+        map,
+        activity,
+        occupied: &occupied,
+        now,
+        line_cap,
+    };
+    render_children(out, &overview, &tree, 0);
     if map.files.is_empty() {
         out.push_str("(empty code map)\n");
     }
 }
 
+/// What every level of the overview tree renders against.
+struct Overview<'a> {
+    map: &'a CodeMap,
+    activity: &'a [Activity],
+    occupied: &'a HashSet<&'a str>,
+    now: i64,
+    /// The overview's line budget; `None` renders the whole tree.
+    line_cap: Option<usize>,
+}
+
 fn render_children(
     out: &mut String,
-    map: &CodeMap,
+    overview: &Overview<'_>,
     parent: &DirectoryNode,
-    activity: &[Activity],
-    occupied: &HashSet<&str>,
-    now: i64,
     depth: usize,
-    line_cap: Option<usize>,
 ) {
+    let Overview {
+        map,
+        activity,
+        occupied,
+        now,
+        line_cap,
+    } = *overview;
     let children = coupling_order(map, parent.children.values().collect());
     for child in children {
         if line_cap.is_some_and(|cap| out.lines().count() >= cap) {
@@ -394,16 +414,7 @@ fn render_children(
             }
             render_activity_file(out, file, activity, now, depth + 1);
         }
-        render_children(
-            out,
-            map,
-            child,
-            activity,
-            occupied,
-            now,
-            depth + 1,
-            line_cap,
-        );
+        render_children(out, overview, child, depth + 1);
     }
 }
 

@@ -206,7 +206,7 @@ pub(crate) async fn page(
     let limits = ReadLimits::for_request(request);
     match (query, sql) {
         (_, Some(sql)) => {
-            super::sql::run(orch, request, &scope, &grant, sql, params, limits, started).await
+            super::sql::run(orch, request, &scope, &grant, sql, params, started).await
         }
         (Some(query), None) => ranked(orch, &scope, &grant, query, params, limits, started).await,
         (None, None) => unreachable!("refused above"),

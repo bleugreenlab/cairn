@@ -6,7 +6,7 @@ use crate::threads::ThreadCompaction;
 use cairn_models::continuation::{
     decide_continue_action, prefix_cache_reading, price_cold_rebuild, reseed_step,
     window_pressure_reached, CacheDecision, ColdRebuild, ContinueAction, PrefixCacheState,
-    PrefixReading, ReseedStep, ResumeBackend, COLD_RESEED_MIN_SAVINGS_RATIO,
+    PrefixReading, ReseedStep, ResumeBackend,
 };
 
 /// Log target for the continuation's cache-reading diagnostics.

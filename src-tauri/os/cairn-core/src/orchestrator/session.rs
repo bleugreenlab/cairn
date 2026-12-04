@@ -1085,11 +1085,9 @@ struct SessionDbContext {
     recipe_node_id: Option<String>,
     goal_objective: Option<String>,
     clear_native_goal: bool,
-    /// The run's job was delegated by another job (`cairn:~/tasks`). Its
+    /// Active project threads, for the Project Threads section. Empty when
+    /// the run's job was delegated by another job (`cairn:~/tasks`): its
     /// parent owns cross-thread routing, so it is not handed the thread list.
-    delegated_task: bool,
-    /// Active project threads, for the Project Threads section. Empty for a
-    /// delegated task.
     available_threads: Vec<(String, Option<String>)>,
 }
 
@@ -1202,7 +1200,6 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                     recipe_node_id,
                     goal_objective,
                     clear_native_goal,
-                    delegated_task,
                     available_threads,
                 })
             })
@@ -2865,7 +2862,7 @@ pub fn start_agent_session(
                 }
             }
 
-            // Empty for a delegated task (see `SessionDbContext::delegated_task`).
+            // Empty for a delegated task (see `SessionDbContext::available_threads`).
             if !available_threads_for_prompt.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");

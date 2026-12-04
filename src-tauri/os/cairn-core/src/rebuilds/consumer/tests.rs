@@ -1348,13 +1348,11 @@ fn the_build_is_adopted_only_while_a_running_actor_has_a_cargo_phase_open() {
         None,
         "an attempt with an outcome is over"
     );
-    for state in [ActorState::Unknown] {
-        let job = ActorJob {
-            state,
-            ..running_actor(7)
-        };
-        assert_eq!(adopted(&job, row_in(&[("build", false)], None)), None);
-    }
+    let unknown = ActorJob {
+        state: ActorState::Unknown,
+        ..running_actor(7)
+    };
+    assert_eq!(adopted(&unknown, row_in(&[("build", false)], None)), None);
     let pidless = ActorJob {
         pid: None,
         ..running_actor(7)

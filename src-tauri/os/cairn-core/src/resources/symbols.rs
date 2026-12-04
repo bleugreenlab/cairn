@@ -16,7 +16,9 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
 use crate::symbols::nav::{query as symbol_query, NavProjection, SymbolOp};
 
-use super::common::{find_query_value, load_node_job, parse_optional_usize_param, read_resource};
+use super::common::{
+    find_query_value, load_node_job, parse_optional_usize_param, read_resource, NodeCoordinate,
+};
 
 /// Query parameters the symbol resources accept (the path segment carries the
 /// symbol name). `op` selects the navigation op; `in` scopes to a glob subtree.
@@ -35,14 +37,17 @@ const SYMBOL_KEYS: &[&str] = &[
 
 pub(crate) async fn read_node_symbols(
     orch: &Orchestrator,
-    project: &str,
-    number: i32,
-    exec_seq: i32,
-    node_id: &str,
+    node: NodeCoordinate<'_>,
     symbol: Option<&str>,
     params: &[QueryParam],
     reader: &crate::mcp::types::McpCallbackRequest,
 ) -> String {
+    let NodeCoordinate {
+        project,
+        number,
+        exec_seq,
+        node_id,
+    } = node;
     let db = orch.db.for_project(project).await;
     let job = match load_node_job(&db, project, number, exec_seq, node_id).await {
         Ok(job) => job,

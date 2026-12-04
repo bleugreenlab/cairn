@@ -1089,9 +1089,9 @@ pub(super) async fn run(
     grant: &SearchGrant,
     sql: &str,
     params: &[QueryParam],
-    limits: ReadLimits,
     started: Instant,
 ) -> Result<RecordPage, String> {
+    let limits = ReadLimits::for_request(request);
     let limit = parse_limit(params, limits, DEFAULT_ROWS, MAX_ROWS)?;
     let paged = limits == ReadLimits::Paged;
     let offset = parse_offset(

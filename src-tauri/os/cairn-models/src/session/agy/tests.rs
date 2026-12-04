@@ -955,15 +955,15 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
             let id = msg.get("id").cloned();
             match method {
                 "initialize" => send_json(
-                    &mut *writer.lock().unwrap(),
+                    &mut writer.lock().unwrap(),
                     &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
                 ),
                 "session/new" => send_json(
-                    &mut *writer.lock().unwrap(),
+                    &mut writer.lock().unwrap(),
                     &json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "s-mid"}}),
                 ),
                 "session/set_config_option" => send_json(
-                    &mut *writer.lock().unwrap(),
+                    &mut writer.lock().unwrap(),
                     &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
                 ),
                 "session/prompt" => {
@@ -987,7 +987,7 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
                                 thread::sleep(Duration::from_millis(80));
                                 let mut w = writer_bg.lock().unwrap();
                                 send_json(
-                                    &mut *w,
+                                    &mut w,
                                     &json!({
                                         "jsonrpc": "2.0",
                                         "method": "session/update",
@@ -999,14 +999,14 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
                                 );
                                 active_bg.store(false, Ordering::SeqCst);
                                 send_json(
-                                    &mut *w,
+                                    &mut w,
                                     &json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
                                 );
                             }));
                         } else {
                             let mut w = writer.lock().unwrap();
                             send_json(
-                                &mut *w,
+                                &mut w,
                                 &json!({
                                     "jsonrpc": "2.0",
                                     "method": "session/update",
@@ -1018,7 +1018,7 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
                             );
                             active_real_prompt.store(false, Ordering::SeqCst);
                             send_json(
-                                &mut *w,
+                                &mut w,
                                 &json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
                             );
                         }
@@ -1027,7 +1027,7 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
                 "session/cancel" => {
                     if let Some(wid) = warmup_id.take() {
                         send_json(
-                            &mut *writer.lock().unwrap(),
+                            &mut writer.lock().unwrap(),
                             &json!({"jsonrpc": "2.0", "id": wid, "result": {"stopReason": "cancelled"}}),
                         );
                     }

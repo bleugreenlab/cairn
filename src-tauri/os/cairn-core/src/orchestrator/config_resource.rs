@@ -1745,7 +1745,7 @@ mod tests {
                 warn_invalid_once("agent", &path, "another error"),
                 "a new error is news"
             );
-            forget_warned(&[path.clone()]);
+            forget_warned(std::slice::from_ref(&path));
             assert!(
                 warn_invalid_once("agent", &path, "another error"),
                 "breaking a file that loaded cleanly is news again"

@@ -3728,10 +3728,12 @@ async fn render_resource_body(
         } => {
             super::feed::read_home_feed(
                 orch,
-                &project,
-                number,
-                exec_seq,
-                &node_id,
+                super::common::NodeCoordinate {
+                    project: &project,
+                    number,
+                    exec_seq,
+                    node_id: &node_id,
+                },
                 task_name.as_deref(),
                 &params,
                 ReadLimits::for_request(request),
@@ -4287,10 +4289,12 @@ async fn render_resource_body(
         } => {
             read_node_symbols(
                 orch,
-                &project,
-                number,
-                exec_seq,
-                &node_id,
+                super::common::NodeCoordinate {
+                    project: &project,
+                    number,
+                    exec_seq,
+                    node_id: &node_id,
+                },
                 symbol.as_deref(),
                 &params,
                 request,

@@ -1517,7 +1517,7 @@ pub fn composes_whole(
     meter: &dyn TokenMeter,
 ) -> bool {
     let ceiling = match budget {
-        ReadBudget::Whole { .. } => return true,
+        ReadBudget::Whole => return true,
         ReadBudget::Context { byte_ceiling } => byte_ceiling,
         ReadBudget::FramedContext {
             byte_ceiling,

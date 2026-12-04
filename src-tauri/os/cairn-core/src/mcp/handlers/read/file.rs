@@ -24,6 +24,17 @@ fn glob_elision_for(request: &McpCallbackRequest) -> Option<u64> {
     request.is_model_facing().then_some(LARGE_FILE_THRESHOLD)
 }
 
+/// How a glob projection renders its matched files: the `offset`/`limit`
+/// window over them, the `output_mode`, and the size past which a `content`
+/// projection elides a file (see [`glob_elision_for`]).
+#[derive(Debug, Clone, Copy)]
+struct GlobShape<'a> {
+    offset: Option<i64>,
+    limit: Option<usize>,
+    output_mode: Option<&'a str>,
+    elide_over: Option<u64>,
+}
+
 fn large_file_note(bytes: u64) -> String {
     format!("(file is large: {bytes} bytes — read it directly with offset/limit to view)")
 }
@@ -362,12 +373,15 @@ fn run_overlay_glob_projection(
     files: Vec<super::object_read::ContentEntry>,
     prefix: &str,
     pattern: &str,
-    offset: Option<i64>,
-    limit: Option<usize>,
-    output_mode: Option<&str>,
-    elide_over: Option<u64>,
+    shape: GlobShape<'_>,
     load: impl FnOnce(&[super::object_read::ContentEntry]) -> Result<Vec<(String, Vec<u8>)>, String>,
 ) -> Result<GlobProjection, String> {
+    let GlobShape {
+        offset,
+        limit,
+        output_mode,
+        elide_over,
+    } = shape;
     let matcher = cairn_symbols::search_util::build_glob_matcher(pattern)?;
     let mut files: Vec<_> = files
         .into_iter()
@@ -536,11 +550,14 @@ fn format_virtual_directory_listing(
 fn run_object_glob_projection(
     service: &super::object_read::ObjectReadService,
     pattern: &str,
-    offset: Option<i64>,
-    limit: Option<usize>,
-    output_mode: Option<&str>,
-    elide_over: Option<u64>,
+    shape: GlobShape<'_>,
 ) -> Result<String, String> {
+    let GlobShape {
+        offset,
+        limit,
+        output_mode,
+        elide_over,
+    } = shape;
     let matcher = cairn_symbols::search_util::build_glob_matcher(pattern)?;
     let mut files: Vec<_> = service
         .files()
@@ -1223,11 +1240,14 @@ fn parse_file_projection(
 async fn run_glob_projection(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    offset: Option<i64>,
-    limit: Option<usize>,
-    output_mode: Option<&str>,
-    elide_over: Option<u64>,
+    shape: GlobShape<'_>,
 ) -> Result<GlobProjection, String> {
+    let GlobShape {
+        offset,
+        limit,
+        output_mode,
+        elide_over,
+    } = shape;
     use crate::mcp::handlers::search::{
         glob_matched_paths, glob_no_matches_body, glob_timeout_warning,
     };
@@ -1601,16 +1621,19 @@ pub(crate) async fn produce_file_segment_with(
             limit,
             output_mode,
         } => {
+            let shape = GlobShape {
+                offset,
+                limit,
+                output_mode: output_mode.as_deref(),
+                elide_over: glob_elision_for(request),
+            };
             let projection = if let Some(context) = branch_context.as_ref() {
                 overlay_entries(orch, context).and_then(|files| {
                     run_overlay_glob_projection(
                         files,
                         context.service.prefix(),
                         &pattern,
-                        offset,
-                        limit,
-                        output_mode.as_deref(),
-                        glob_elision_for(request),
+                        shape,
                         |entries| load_overlay_entries(orch, context, entries),
                     )
                 })
@@ -1628,15 +1651,7 @@ pub(crate) async fn produce_file_segment_with(
                     tool_use_id: request.tool_use_id.clone(),
                     origin: None,
                 };
-                run_glob_projection(
-                    orch,
-                    &glob_request,
-                    offset,
-                    limit,
-                    output_mode.as_deref(),
-                    glob_elision_for(request),
-                )
-                .await
+                run_glob_projection(orch, &glob_request, shape).await
             };
             let projection = match projection {
                 Ok(projection) => projection,
@@ -2188,11 +2203,14 @@ mod tests {
     fn legacy_glob_projection(
         root: &std::path::Path,
         pattern: &str,
-        offset: Option<i64>,
-        limit: Option<usize>,
-        output_mode: Option<&str>,
-        elide_over: Option<u64>,
+        shape: GlobShape<'_>,
     ) -> String {
+        let GlobShape {
+            offset,
+            limit,
+            output_mode,
+            elide_over,
+        } = shape;
         let matcher = cairn_symbols::search_util::build_glob_matcher(pattern).unwrap();
         let mut files: Vec<_> = ignore::WalkBuilder::new(root)
             .hidden(false)
@@ -2300,10 +2318,12 @@ mod tests {
                 entries.clone(),
                 service.prefix(),
                 "render*",
-                None,
-                None,
-                Some(mode),
-                None,
+                GlobShape {
+                    offset: None,
+                    limit: None,
+                    output_mode: Some(mode),
+                    elide_over: None,
+                },
                 |_| Ok(Vec::new()),
             )
             .unwrap();
@@ -2421,14 +2441,17 @@ mod tests {
             .into_iter()
             .flat_map(|mode| [(mode, Some(LARGE_FILE_THRESHOLD)), (mode, None)])
         {
+            let shape = GlobShape {
+                offset: Some(0),
+                limit: Some(8),
+                output_mode: Some(mode),
+                elide_over,
+            };
             let overlay = run_overlay_glob_projection(
                 overlay_entries.clone(),
                 service.prefix(),
                 "*.txt",
-                Some(0),
-                Some(8),
-                Some(mode),
-                elide_over,
+                shape,
                 |entries| {
                     registry
                         .load_entries("project", dir.path(), entries, service.limits())
@@ -2438,20 +2461,12 @@ mod tests {
             .unwrap();
             assert_eq!(
                 overlay.body,
-                run_object_glob_projection(
-                    &service,
-                    "*.txt",
-                    Some(0),
-                    Some(8),
-                    Some(mode),
-                    elide_over
-                )
-                .unwrap(),
+                run_object_glob_projection(&service, "*.txt", shape).unwrap(),
                 "overlay glob mode {mode}"
             );
             assert_eq!(
                 overlay.body,
-                legacy_glob_projection(&root, "*.txt", Some(0), Some(8), Some(mode), elide_over),
+                legacy_glob_projection(&root, "*.txt", shape),
                 "glob mode {mode}"
             );
             if mode == "content" {
