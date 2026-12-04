@@ -1893,12 +1893,17 @@ async fn released_check_refs_are_retired_together_and_stay_held_until_deleted() 
             "a released ref is held until it is deleted"
         );
     }
-    wait_until("all three refs are retired", || {
-        ["batch-a", "batch-b", "batch-c"]
-            .iter()
-            .all(|id| !check_ref_exists(&repo, &format!("refs/cairn/checks/{id}")))
+    // The refs leave the disk mid-round, before the sweep counts the
+    // transaction. The store's pending entry is removed only by the sweep's
+    // final, empty pass, which follows every round's count, so its absence
+    // means the count is final.
+    wait_until("the retirement sweep finishes", || {
+        !retiring_check_refs().contains_key(&store)
     })
     .await;
+    for id in ["batch-a", "batch-b", "batch-c"] {
+        assert!(!check_ref_exists(&repo, &format!("refs/cairn/checks/{id}")));
+    }
     assert_eq!(
         CHECK_REF_RETIRE_TRANSACTIONS
             .lock()
