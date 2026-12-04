@@ -280,18 +280,21 @@ fn another_process_environment_is_refused_but_a_descendant_is_readable() {
 /// batch started in `/tmp`, which is writable but never resolvable.
 #[test]
 fn a_later_batch_reconnects_to_its_job_scratch_server_only() {
+    // The stray server is another job's, in that job's own scratch: a fenced
+    // batch cannot bind in a host temp root at all, so no batch of this job
+    // can have left one there.
     let job = Job::new();
-    let elsewhere = short_tempdir().unwrap();
+    let other = Job::new();
     let in_scratch = job.scratch.path().join("t.sock");
-    let in_tmp = elsewhere.path().join("t.sock");
+    let in_other = other.scratch.path().join("t.sock");
     let mut first = fenced_server(&job.policy(), &in_scratch);
-    let mut stray = fenced_server(&job.policy(), &in_tmp);
-    let (scratch_server, tmp_server) = (pathname(&in_scratch), pathname(&in_tmp));
+    let mut stray = fenced_server(&other.policy(), &in_other);
+    let (scratch_server, other_server) = (pathname(&in_scratch), pathname(&in_other));
 
-    let [own, tmp] = fenced(Some(&job.policy()), false, move || unsafe {
+    let [own, foreign] = fenced(Some(&job.policy()), false, move || unsafe {
         [
             connect_errno(&scratch_server, libc::SOCK_STREAM),
-            connect_errno(&tmp_server, libc::SOCK_STREAM),
+            connect_errno(&other_server, libc::SOCK_STREAM),
         ]
     });
     let _ = first.kill();
@@ -299,7 +302,7 @@ fn a_later_batch_reconnects_to_its_job_scratch_server_only() {
     let _ = first.wait();
     let _ = stray.wait();
     assert_eq!(own, 0, "the job's own scratch server must stay reachable");
-    expect_refused_or_reachable(tmp, "a sibling batch's server in /tmp");
+    expect_refused_or_reachable(foreign, "another job's scratch server");
 }
 
 /// cairn/5497: the `$TMPDIR` shapes an executor exports, built by the layout's

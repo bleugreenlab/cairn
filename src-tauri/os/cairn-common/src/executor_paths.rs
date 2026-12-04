@@ -64,6 +64,25 @@ pub const NODE_SCRATCH_TREE_DIR: &str = "tree";
 pub const NODE_CACHE_DIR: &str = "xdg-cache";
 /// The variable that names a spawn's general-purpose cache.
 pub const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
+/// The variable clang reads for where it caches implicitly built modules.
+pub const CLANG_MODULE_CACHE_ENV: &str = "CLANG_MODULE_CACHE_PATH";
+
+/// The cache variables a spawn whose general-purpose cache is `cache` is
+/// given: `XDG_CACHE_HOME`, and clang's module cache beneath it.
+///
+/// Apple's clang caches modules (`@import`, `-fmodules`) in the account's
+/// `DARWIN_USER_CACHE_DIR` under `/var/folders`, which `XDG_CACHE_HOME` does
+/// not move and no fence grants; elsewhere clang already derives the same
+/// place from `XDG_CACHE_HOME`, so naming it is one rule on every platform.
+pub fn spawn_cache_env(cache: &Path) -> [(&'static str, PathBuf); 2] {
+    [
+        (XDG_CACHE_HOME_ENV, cache.to_path_buf()),
+        (
+            CLANG_MODULE_CACHE_ENV,
+            cache.join("clang").join("ModuleCache"),
+        ),
+    ]
+}
 
 /// The node cache beside `tree` when `tree` is a node scratch replica's
 /// [`NODE_SCRATCH_TREE_DIR`] (`tmp/n<hex>/tree`), else `None`.

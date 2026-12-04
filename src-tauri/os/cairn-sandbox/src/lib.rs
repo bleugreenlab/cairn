@@ -107,7 +107,8 @@ fn nested_probe_not_applicable() -> NestedSandboxWriteProbe {
 pub struct SandboxPolicy {
     /// The agent's worktree — writable (and always readable).
     pub worktree: PathBuf,
-    /// Additional writable subpaths: temp dirs, toolchain caches, and
+    /// Additional writable subpaths: the spawn's `$TMPDIR`
+    /// ([`SandboxPolicy::grant_tmpdir`]), toolchain caches, and
     /// session-granted crossings. Also re-allowed for reads.
     pub writable_extra: Vec<PathBuf>,
     /// Subpaths whose reads are denied — the narrow set of obviously-sensitive
@@ -411,8 +412,8 @@ impl SandboxPolicy {
     /// Like [`for_run`](Self::for_run) but the checkout itself is **read-only**:
     /// it stays in the readable set (the agent reads the project source) but is
     /// dropped from the writable set, so any write into the live checkout is
-    /// kernel-denied. Only temp dirs, toolchain caches, and session grants stay
-    /// writable. This makes "a non-worktree agent cannot leave a file behind in
+    /// kernel-denied. Only the spawn's `$TMPDIR`, toolchain caches, and session
+    /// grants stay writable. This makes "a non-worktree agent cannot leave a file behind in
     /// the live checkout" true at the kernel, complementing the read-only
     /// dirt-detection warning. See `docs/worktree-fence.md`.
     pub fn for_readonly_checkout(
@@ -433,7 +434,7 @@ impl SandboxPolicy {
 
         let mut writable_extra = default_writable_extra();
         // The read-only checkout outranks every writable carve-out, including a
-        // temp/toolchain root that happens to contain it. An ancestor allowance
+        // toolchain root that happens to contain it. An ancestor allowance
         // would otherwise re-open the checkout on allowlist sandboxes.
         writable_extra.retain(|path| !paths_overlap(path, checkout));
         writable_extra.extend(granted_paths);
@@ -458,7 +459,7 @@ impl SandboxPolicy {
     /// A service is shared across every worktree it serves, so it cannot be
     /// confined to a single worktree like `for_run`. Instead it is allowed to
     /// write only its own `state_dir` (its cache/state home), the standard
-    /// temp/toolchain dirs, and the configured `writable_globs` (the explicit
+    /// toolchain dirs, and the configured `writable_globs` (the explicit
     /// cross-worktree grant, e.g. `{worktrees}/**/target/**`). Reads stay broad
     /// minus `deny_read`, so the daemon still cannot read external secret
     /// stores, and it notably cannot write worktree source, `$HOME`, or secrets.
@@ -582,9 +583,10 @@ impl SandboxPolicy {
     }
 
     /// Writable subpaths that drive the OS **write-allow**: the worktree (only
-    /// when [`worktree_writable`](Self::worktree_writable)) + extras (temp +
-    /// toolchain + grants). A read-only-checkout policy drops the worktree here so
-    /// writes into the live checkout are kernel-denied.
+    /// when [`worktree_writable`](Self::worktree_writable)) and the extras: the
+    /// spawn's `$TMPDIR`, toolchain caches, and grants. A read-only-checkout
+    /// policy drops the worktree here so writes into the live checkout are
+    /// kernel-denied.
     pub fn writable_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         if self.worktree_writable {
@@ -1064,14 +1066,22 @@ fn is_selinux_creation_context_warning(line: &str) -> bool {
 }
 
 /// The static writable carve-outs shared by the OS sandbox **and** the `write`
-/// verb's fence: temp dirs + toolchain cache/state dirs (cargo registry +
-/// package-cache lock, npm cache, …). `$HOME` is otherwise read-only, so without
-/// these a cold-cache or dependency-adding `cargo build`/`npm ci` would be
-/// kernel-denied. Excludes session grants (those flow through the fence's grant
-/// check) and the worktree. The `write` verb treats a write here as in-sandbox
-/// (no prompt), matching a shell write under `run`.
+/// verb's fence: toolchain cache/state dirs (cargo registry + package-cache
+/// lock, npm cache, …) and the executor's shared caches. `$HOME` is otherwise
+/// read-only, so without these a cold-cache or dependency-adding `cargo
+/// build`/`npm ci` would be kernel-denied. Excludes session grants (those flow
+/// through the fence's grant check) and the worktree. The `write` verb treats a
+/// write here as in-sandbox (no prompt), matching a shell write under `run`.
+///
+/// The host's temp roots ([`host_temp_roots`]) are deliberately absent. A
+/// fenced spawn writes temp through the one `$TMPDIR` its seam grants
+/// ([`SandboxPolicy::grant_tmpdir`]), which a node or cell owns and the
+/// executor accounts and reclaims. What tools wrote to `/tmp` or `/var/folders`
+/// was owned by nothing, outlived every node, and filled hosts' system disks
+/// and per-user tmpfs quotas (cairn/7383, cairn/8039). The one exception is
+/// [`account_temp_grant`].
 pub fn default_writable_extra() -> Vec<PathBuf> {
-    let mut dirs = temp_dirs();
+    let mut dirs: Vec<PathBuf> = account_temp_grant().into_iter().collect();
     dirs.extend(toolchain_writable_dirs());
     // Cairn-managed shared uv package cache (`<cairn_home>/uv-cache`), pointed at
     // by `UV_CACHE_DIR` on every agent spawn. Existence-filtered like the
@@ -1339,10 +1349,10 @@ fn shell_basename(shell_path: &str) -> String {
 }
 
 /// Whether granting socket resolution beneath `dir` would reach sockets that
-/// are not the job's own: `dir` is, or contains, a temp root, the home
+/// are not the job's own: `dir` is, or contains, a host temp root, the home
 /// directory, Cairn's scratch root, or a runtime/device root.
 fn is_shared_socket_root(dir: &Path) -> bool {
-    let mut roots = temp_dirs();
+    let mut roots = host_temp_roots();
     roots.extend(home_dir());
     roots.push(cairn_common::scratch::scratch_root());
     roots.extend(["/run", "/var/run", "/dev"].map(PathBuf::from));
@@ -1364,8 +1374,17 @@ fn is_shared_socket_root_in(dir: &Path, roots: &[PathBuf]) -> bool {
         })
 }
 
-fn temp_dirs() -> Vec<PathBuf> {
+/// The host's shared temp roots: this process's own temp directory, the
+/// account's macOS temp directory, and the literal `/tmp`, `/private/tmp`,
+/// `/var/folders` and `/private/var/folders` where they exist.
+///
+/// No fence grants them (but see [`account_temp_grant`]). They are named so a
+/// socket grant can refuse them ([`is_shared_socket_root`]), and so the
+/// executor's storage guard watches the volume a spawn no fence confines
+/// writes its temp files to ([`Confinement::storage_roots`]).
+pub fn host_temp_roots() -> Vec<PathBuf> {
     let mut dirs = vec![std::env::temp_dir()];
+    dirs.extend(account_temp_grant());
     for p in [
         "/tmp",
         "/private/tmp",
@@ -1378,6 +1397,31 @@ fn temp_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// The one host temp directory a fence still grants: on macOS, the account's
+/// own `confstr(_CS_DARWIN_USER_TEMP_DIR)` (`/var/folders/<xx>/<hash>/T`),
+/// exactly, and nothing else under `/var/folders`. `None` elsewhere.
+///
+/// macOS system tools create temp files there whatever `$TMPDIR` says.
+/// `mktemp(1)`, bare or with `-d` or `-t`, prefers that directory and falls
+/// back to `$TMPDIR` only when it is unavailable (measured on macOS 26 with
+/// `$TMPDIR` pointing at a node's scratch), and `xcrun` keeps its lookup cache
+/// there. Denying it would make the most common line in a shell script fail on
+/// every fenced Mac. Bytes written there are not node-owned: they sit on the
+/// home volume the storage guard already watches, and macOS itself purges the
+/// directory's stale entries. The sibling caches directory (`…/C`) stays
+/// denied; clang's module cache, its main writer, is pointed at the spawn's
+/// own cache instead (`cairn_common::executor_paths::spawn_cache_env`).
+pub fn account_temp_grant() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::darwin_user_temp_dir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Escape a string for an SBPL double-quoted literal.
@@ -1631,11 +1675,11 @@ mod tests {
         let granted = vec!["/scratch/ok".to_string()];
         let policy = SandboxPolicy::for_readonly_checkout(&checkout, &granted, vec![]);
 
-        // Session grants and the temp/toolchain carve-outs remain writable.
+        // Session grants and the toolchain carve-outs remain writable.
         for p in default_writable_extra() {
             assert!(
                 policy.writable_paths().contains(&p),
-                "toolchain/temp carve-out must stay writable: {}",
+                "carve-out must stay writable: {}",
                 p.display()
             );
         }
@@ -1671,6 +1715,50 @@ mod tests {
             assert!(
                 !covers_root(&policy.writable_paths()),
                 "{name} must not carry the scratch root into its writable set"
+            );
+        }
+    }
+
+    /// No default policy grants a host temp root or anything above one: a
+    /// spawn's temp is the `$TMPDIR` its seam grants. The account's own macOS
+    /// temp directory is the one exception, granted exactly and never its
+    /// parents.
+    #[test]
+    fn no_default_policy_grants_a_host_temp_root() {
+        let wt = Path::new("/project/wt");
+        let exception = account_temp_grant();
+        for (name, writable) in [
+            ("default_writable_extra", default_writable_extra()),
+            (
+                "for_run",
+                SandboxPolicy::for_run(wt, &[], vec![]).writable_paths(),
+            ),
+            (
+                "for_readonly_checkout",
+                SandboxPolicy::for_readonly_checkout(wt, &[], vec![]).writable_paths(),
+            ),
+            (
+                "for_service",
+                SandboxPolicy::for_service(Path::new("/svc/state"), &[], vec![]).writable_paths(),
+            ),
+        ] {
+            for temp in host_temp_roots() {
+                let granted = writable
+                    .iter()
+                    .filter(|granted| exception.as_ref() != Some(*granted))
+                    .find(|granted| temp.starts_with(granted));
+                assert!(
+                    granted.is_none(),
+                    "{name} grants host temp {} through {granted:?}",
+                    temp.display()
+                );
+            }
+        }
+        if let Some(own) = exception {
+            assert!(
+                own.starts_with("/var/folders") || own.starts_with("/private/var/folders"),
+                "the account temp grant is one directory under /var/folders: {}",
+                own.display()
             );
         }
     }

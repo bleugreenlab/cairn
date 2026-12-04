@@ -1950,9 +1950,9 @@ mod tests {
     }
 
     /// The probe's scratch-root write sees exactly what the confined policy
-    /// grants: a root inside a granted temp dir is written, and the real root
-    /// is written only if the policy happens to grant it on this machine (a
-    /// Cairn home under a temp dir), refused otherwise.
+    /// grants: a root inside the process temp dir, and the real root, are each
+    /// written only if the policy grants it on this machine (the macOS account
+    /// temp dir is the one host temp grant), refused otherwise.
     #[cfg(unix)]
     #[test]
     fn the_batch_seam_probe_sees_the_scratch_root_as_the_policy_grants_it() {

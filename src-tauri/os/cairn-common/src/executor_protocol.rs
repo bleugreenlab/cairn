@@ -10547,6 +10547,16 @@ pub struct LearnedResourceEstimate {
 /// moves. An older runner ignores the new field, and its batches get the newer
 /// executor's grant-origin timeouts.
 /// Older executors: gated by [`PeerFeature::BoundedBatchPreparation`].
+///
+/// cairn/8191 does not move the number. The fence's default writable set no
+/// longer holds the host temp roots (`/tmp`, `/var/folders` and their
+/// aliases; on macOS only the account's own temp directory stays), spawns gain
+/// `CLANG_MODULE_CACHE_PATH` beside `XDG_CACHE_HOME`, and the storage guard
+/// watches host temp for unfenced spawns only. All of it is composed where it
+/// is applied. A resident policy the runner serializes carries the runner's
+/// own defaults, so a newer runner simply stops naming host temp in it, and an
+/// older executor still adds its own temp grants: that machine stays as
+/// contained as it was until it updates, and nothing is misread either way.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 188;
 
 /// The version `build.rs` derived from the paragraphs above

@@ -42,7 +42,8 @@ use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::internal::services::{RealProcessSpawner, RealPtyFactory};
 use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::models::{
-    AgentSnapshot, ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
+    AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
+    TriggerType,
 };
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
@@ -383,8 +384,11 @@ fn agent_snapshot() -> AgentSnapshot {
         provider_account: None,
         model: None,
         skills: None,
-        // Unconfined, so these tests observe the scratch rather than OS policy.
-        fence: None,
+        // Unconfined, so these tests observe the scratch rather than OS policy:
+        // their commands hand marker files to the test through its own temp
+        // directory, which no fence grants. An absent fence is the default `ask`,
+        // which confines.
+        fence: Some(Fence::Allow),
         sandbox: None,
         on_escape: None,
         resolved_backend: None,
@@ -623,6 +627,22 @@ impl Node {
     }
 }
 
+/// Whether a file called `name` lies anywhere beneath `root`, symlinks not
+/// followed: how the test sees a mark a fenced command could leave only in its
+/// own scratch.
+fn holds_file_named(root: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        (kind.is_file() && entry.file_name() == name)
+            || (kind.is_dir() && holds_file_named(&entry.path(), name))
+    })
+}
+
 /// Wait for `done`, which watches effects a background teardown produces.
 pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
@@ -817,18 +837,27 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
     }
     let marks_home = tempfile::tempdir().unwrap();
     let marks = marks_home.path();
-    let setup_started = marks.join("setup-started");
+    // Setup commands are always fenced, and their one temp grant is the cell's
+    // own scratch: the command announces itself there, and the test finds it
+    // under the machine's home. The release file only has to be read.
+    let setup_released = marks.join("setup-released");
+    let setup_started = format!("cairn-setup-started-{}", std::process::id());
     let config = format!(
-        "setupCommands:\n  - 'if test ! -f \"{0}\"; then touch \"{0}\"; sleep 600; fi'\n",
-        setup_started.display(),
+        "setupCommands:\n  - 'if test ! -f \"{0}\"; then touch \"$TMPDIR/{1}\"; sleep 600; fi'\n",
+        setup_released.display(),
+        setup_started,
     );
     let node = Arc::new(node_with(Some(&config)).await);
 
-    // The setup marker gates only this first occupancy, so the same fixture
+    // The setup gate holds only this first occupancy, so the same fixture
     // exercises cancellation before an item and during one, then publication.
     let item_started = marks.join("prepared-item-started");
+    let machines = node.machines.temp.path().to_path_buf();
     let preparing = detach_once(&node, format!("touch {}", item_started.display()), async {
-        eventually("the setup command to start", || setup_started.is_file()).await;
+        eventually("the setup command to start", || {
+            holds_file_named(&machines, &setup_started)
+        })
+        .await;
     })
     .await;
     let cancel_started = std::time::Instant::now();
@@ -863,6 +892,7 @@ async fn a_cancel_stops_a_running_batch_but_not_one_already_uploading_its_result
             .all(|row| row.state != "running" && row.state != "parked"),
         "preparation cancellation released the branch before answering",
     );
+    std::fs::write(&setup_released, "").unwrap();
 
     // Mid-command: the cancel kills the command, and nothing it wrote is sealed
     // or uploaded.

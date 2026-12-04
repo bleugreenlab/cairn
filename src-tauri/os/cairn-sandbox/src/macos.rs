@@ -3,7 +3,8 @@
 //! The profile uses last-matching-rule-wins semantics to express:
 //!   - allow everything by default (so the toolchain's broad reads/execs work),
 //!   - deny all filesystem writes,
-//!   - re-allow writes under the worktree, temp dirs, granted crossings, /dev,
+//!   - re-allow writes under the worktree, the spawn's `$TMPDIR`, toolchain
+//!     caches, the account's own temp directory, granted crossings, /dev,
 //!   - deny reads of the sensitive denylist,
 //!   - and, last, the operator credential and rebuild-state floor, which nothing re-allows.
 
@@ -21,6 +22,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+/// The account's own temp directory, `confstr(_CS_DARWIN_USER_TEMP_DIR)`, or
+/// `None` when the system cannot name one. See [`crate::account_temp_grant`].
+pub(crate) fn darwin_user_temp_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    // <unistd.h>; not exported by the libc crate.
+    const CS_DARWIN_USER_TEMP_DIR: libc::c_int = 65537;
+    extern "C" {
+        fn confstr(name: libc::c_int, buf: *mut libc::c_char, len: libc::size_t) -> libc::size_t;
+    }
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is writable for `buf.len()` bytes, and confstr writes at
+    // most that many, NUL included.
+    let needed = unsafe { confstr(CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    if needed == 0 || needed > buf.len() {
+        return None;
+    }
+    buf.truncate(needed - 1);
+    let dir = PathBuf::from(std::ffi::OsString::from_vec(buf));
+    dir.is_absolute().then_some(dir)
+}
 
 pub(crate) fn current_process_is_confined() -> bool {
     process_confinement().unwrap_or(true)
@@ -2321,6 +2343,72 @@ mod tests {
             !sibling.exists(),
             "a sibling under the scratch root is refused"
         );
+    }
+
+    /// Live, under the default policy a batch is built from: the spawn's own
+    /// `$TMPDIR` takes a write, `mktemp` still works (it prefers the account's
+    /// temp directory to `$TMPDIR`), and no other host temp root takes one,
+    /// through either spelling, including the account's caches directory beside
+    /// its temp directory.
+    #[test]
+    fn a_default_policy_writes_its_tmpdir_and_no_host_temp_live() {
+        if crate::skip_without_nested_sandbox(
+            "a_default_policy_writes_its_tmpdir_and_no_host_temp_live",
+        ) {
+            return;
+        }
+        let wt = tempdir().unwrap();
+        let base = tempdir().unwrap();
+        let own = base.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let mut policy = SandboxPolicy::for_run(wt.path(), &[], vec![]);
+        policy.grant_tmpdir(&own);
+        let run = |cmd: &str| -> std::process::Output {
+            let (program, args) = wrap_argv("/bin/sh", &["-c".into(), cmd.into()], &policy);
+            Command::new(program)
+                .args(args)
+                .env("TMPDIR", &own)
+                .output()
+                .unwrap()
+        };
+
+        let inside = own.join("x");
+        assert!(run(&format!("mkdir '{}'", inside.display()))
+            .status
+            .success());
+        assert!(inside.is_dir());
+        let mktemp = run(r#"f=$(mktemp) && d=$(mktemp -d) && rm -f "$f" && rmdir "$d""#);
+        assert!(
+            mktemp.status.success(),
+            "mktemp must work under the fence: {}",
+            String::from_utf8_lossy(&mktemp.stderr)
+        );
+
+        let account_temp = crate::account_temp_grant();
+        let mut refused: Vec<PathBuf> = crate::host_temp_roots()
+            .into_iter()
+            .filter(|root| account_temp.as_ref() != Some(root))
+            .collect();
+        if let Some(account_dir) = account_temp.as_deref().and_then(Path::parent) {
+            let private = Path::new("/private").join(account_dir.strip_prefix("/").unwrap());
+            refused.extend([
+                account_dir.to_path_buf(),
+                account_dir.join("C"),
+                private.join("C"),
+            ]);
+        }
+        let name = format!("cairn-host-temp-probe-{}", std::process::id());
+        for root in refused.into_iter().filter(|root| root.is_dir()) {
+            let probe = root.join(&name);
+            let out = run(&format!("mkdir '{}'", probe.display()));
+            let landed = probe.exists();
+            let _ = std::fs::remove_dir(&probe);
+            assert!(
+                !out.status.success() && !landed,
+                "host temp {} took a fenced write",
+                root.display()
+            );
+        }
     }
 
     #[test]

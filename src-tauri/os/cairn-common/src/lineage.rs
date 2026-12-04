@@ -733,10 +733,9 @@ mod tests {
     }
 
     fn socket() -> Socket {
-        // A short directory: a test temp dir can exceed macOS's 104 bytes.
         let dir = tempfile::Builder::new()
             .prefix("ln")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::test_seal::socket_fixture_base())
             .unwrap();
         let path = dir.path().join("s");
         let listener = bind(&path).unwrap();
@@ -1040,7 +1039,7 @@ mod tests {
     fn binding_replaces_a_stale_socket_and_leaves_anything_else() {
         let dir = tempfile::Builder::new()
             .prefix("lb")
-            .tempdir_in("/tmp")
+            .tempdir_in(crate::test_seal::socket_fixture_base())
             .unwrap();
         let path = dir.path().join("sock").join("r.sock");
         drop(bind(&path).unwrap());

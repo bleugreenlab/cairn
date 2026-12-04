@@ -2171,12 +2171,11 @@ async fn a_rendered_page_cannot_reach_the_network_or_read_outside_its_allow_list
         let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
         (format!("\0{name}"), listener)
     };
-    // Elsewhere a short path under /tmp: a socket path is capped near 104
-    // bytes, which a check lane's temp directory exceeds.
+    // Elsewhere a short path: a socket path is capped near 104 bytes.
     #[cfg(all(unix, not(target_os = "linux")))]
     let short = tempfile::Builder::new()
         .prefix("pg")
-        .tempdir_in("/tmp")
+        .tempdir_in(cairn_common::test_seal::socket_fixture_base())
         .unwrap();
     #[cfg(all(unix, not(target_os = "linux")))]
     let (socket, _unix) = {

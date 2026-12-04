@@ -440,6 +440,45 @@ mod tests {
         );
     }
 
+    /// Live, through the same `install_pre_exec` a batch gets and the default
+    /// policy a batch is built from: the spawn's own `$TMPDIR` takes a write
+    /// and no host temp root does, this process's own temp directory included.
+    #[test]
+    fn a_default_policy_writes_its_tmpdir_and_no_host_temp_live() {
+        let wt = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let own = base.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let mut policy = SandboxPolicy::for_run(wt.path(), &[], Vec::new());
+        policy.grant_tmpdir(&own);
+        let mkdir = |dir: &Path| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", &format!("mkdir '{}'", dir.display())]);
+            install_pre_exec(&mut command, &policy);
+            command.output().unwrap()
+        };
+
+        let inside = own.join("x");
+        assert!(mkdir(&inside).status.success());
+        assert!(inside.is_dir());
+
+        let name = format!("cairn-host-temp-probe-{}", std::process::id());
+        for root in crate::host_temp_roots()
+            .into_iter()
+            .filter(|root| root.is_dir())
+        {
+            let probe = root.join(&name);
+            let out = mkdir(&probe);
+            let landed = probe.exists();
+            let _ = std::fs::remove_dir(&probe);
+            assert!(
+                !out.status.success() && !landed,
+                "host temp {} took a fenced write",
+                root.display()
+            );
+        }
+    }
+
     /// Live, through the same `install_pre_exec` a batch gets: an approved
     /// crossing reruns under the denied attempt's policy plus the one path, so
     /// the refused write to A lands and a write to B beside it is still

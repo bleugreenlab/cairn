@@ -655,6 +655,18 @@ impl Confinement {
         }
     }
 
+    /// The roots this spawn can write that the executor's storage guard must
+    /// watch: the fence's writable set, or, for a spawn no fence confines, the
+    /// host temp roots ([`crate::host_temp_roots`]). An unfenced spawn can
+    /// write anywhere its account can; host temp is the shared volume its
+    /// tools reach without being told to.
+    pub fn storage_roots(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Fenced(policy) => policy.writable_paths(),
+            Self::Unconfined | Self::CredentialFloor => crate::host_temp_roots(),
+        }
+    }
+
     /// Whether the fence confines this spawn, which is what `CAIRN_SANDBOXED`
     /// records for tooling that must not start long-lived daemons inside it.
     pub fn is_fenced(&self) -> bool {

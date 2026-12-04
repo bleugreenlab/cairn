@@ -64,15 +64,30 @@ sanitize_sccache_tempdir() {
   # when the server transport is TCP. Keep that rendezvous path safely short and
   # live: long-lived runners can inherit a managed build slot's TMPDIR after the
   # slot and its scratch directory have been released.
-  if [ -n "${TMPDIR:-}" ] && { [ ${#TMPDIR} -gt 80 ] || [ ! -d "$TMPDIR" ]; } && [ -d /tmp ]; then
+  if [ -n "${TMPDIR:-}" ] && { [ ${#TMPDIR} -gt 80 ] || [ ! -d "$TMPDIR" ]; } && stable_tempdir_writable; then
     use_stable_tempdir
   fi
 }
 
+# The host's shared temp directory, which the fallbacks above and below move
+# TMPDIR to. Named by a variable only so the tests can stand a directory of
+# their own in for /tmp.
+STABLE_TMPDIR="${CACHE_WRAPPER_STABLE_TMPDIR:-/tmp}"
+
+# Whether this process can create a file in the stable temp directory. A fenced
+# spawn sees the host's /tmp but may not write it (docs/worktree-fence.md), so
+# there the fallback would trade a compile that works for one that is refused:
+# keep the TMPDIR Cairn granted instead.
+stable_tempdir_writable() {
+  [ -d "$STABLE_TMPDIR" ] || return 1
+  probe=$(mktemp "$STABLE_TMPDIR/.cache-wrapper-probe.XXXXXX" 2>/dev/null) || return 1
+  rm -f "$probe"
+}
+
 use_stable_tempdir() {
-  TMPDIR=/tmp
-  TMP=/tmp
-  TEMP=/tmp
+  TMPDIR=$STABLE_TMPDIR
+  TMP=$STABLE_TMPDIR
+  TEMP=$STABLE_TMPDIR
   export TMPDIR TMP TEMP
 }
 
@@ -100,7 +115,7 @@ stabilize_daemon_tempdir() {
   # crates and looks unrelated to whatever change is under test. Called only on
   # the paths where sccache may start a server; the temp directory a client
   # inherits is otherwise left alone.
-  if sccache_tempdir_is_ephemeral && [ -d /tmp ]; then
+  if sccache_tempdir_is_ephemeral && stable_tempdir_writable; then
     use_stable_tempdir
   fi
 }

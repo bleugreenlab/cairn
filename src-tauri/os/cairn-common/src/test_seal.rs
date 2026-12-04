@@ -118,6 +118,28 @@ pub fn git_ceilings(
     std::env::join_paths(ceilings).unwrap_or_else(|_| seal_root.as_os_str().to_owned())
 }
 
+/// Where a test makes the directory it binds a unix socket fixture in: this
+/// process's temp directory, which a fence grants and its owner reclaims,
+/// whenever a fixture path beneath it still fits `sockaddr_un` (104 bytes on
+/// macOS, NUL included); `/tmp` only when the temp directory nests too deep for
+/// that, as a seal under a node's scratch does. A fenced process cannot write
+/// `/tmp`, so a test that lands there needs a shallower temp directory, not a
+/// wider fence.
+///
+/// The reserve covers a fixture's own `/<prefix>XXXXXX/<name>` and the
+/// `/private` that macOS canonicalization adds; a fixture longer than that
+/// shortens its names rather than raising it.
+pub fn socket_fixture_base() -> PathBuf {
+    const FIXTURE_RESERVE: usize = 24;
+    const SOCKET_PATH_MAX: usize = 103;
+    let temp = std::env::temp_dir();
+    if temp.as_os_str().len() + FIXTURE_RESERVE <= SOCKET_PATH_MAX {
+        temp
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn temp_candidates() -> Vec<PathBuf> {
     let nearest = std::env::var_os(CELL_TMPDIR_ENV)
         .filter(|value| !value.is_empty())

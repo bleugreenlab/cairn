@@ -19,9 +19,9 @@
 //! is: the CLI inherits nothing from the test's own environment but a system
 //! `PATH`, a fake `HOME` populated as an operator's (`~/.claude` hooks,
 //! `CLAUDE.md`, skills and `~/.claude.json` MCP servers), and a `TMPDIR` of
-//! the case's own. The working directory is under `/tmp`, outside any real
-//! home, below an ancestor planted with a project `.claude/skills/planted`,
-//! `CLAUDE.md` and `.mcp.json`. Each case has a fresh `CLAUDE_CONFIG_DIR`.
+//! the case's own. The working directory is under the test's `TMPDIR`, below
+//! an ancestor planted with a project `.claude/skills/planted`, `CLAUDE.md`
+//! and `.mcp.json`. Each case has a fresh `CLAUDE_CONFIG_DIR`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -885,25 +885,19 @@ impl ContractEnv {
                 .map_err(|error| error.to_string())
         })?;
 
-        // Under /tmp, not the test's TMPDIR: an executor's TMPDIR can sit
-        // under the real home, whose `.claude` the CLI would walk up into.
+        // In the test's own TMPDIR, the one temp root a fence grants. An
+        // executor's TMPDIR can sit under the real home, whose `.claude` is
+        // then one more project ancestor above the working directory; the
+        // planted ancestor is nearer, so the hardening that keeps it unread
+        // keeps the real one unread too, and the cases fail if it does not.
         let dir = tempfile::Builder::new()
             .prefix("claude-contract-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .map_err(|error| error.to_string())?;
         let base = dir
             .path()
             .canonicalize()
             .map_err(|error| error.to_string())?;
-        if let Some(real_home) = std::env::var_os("HOME") {
-            if base.starts_with(&real_home) {
-                return Err(format!(
-                    "{} is under the real home {}; the CLI would read its .claude",
-                    base.display(),
-                    Path::new(&real_home).display()
-                ));
-            }
-        }
         let home = base.join("home");
         let config = base.join("claude-config");
         let ancestor = base.join("project");
