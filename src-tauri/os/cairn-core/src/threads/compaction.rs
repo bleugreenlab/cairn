@@ -138,7 +138,27 @@ pub struct AppliedCompaction {
     /// `arc_bytes`, named for the artifact the record replaced: the table syncs
     /// to team replicas, where a column rename is not safe.
     pub record_bytes: i64,
+    /// What each record section weighed, stored as `record_sections_json`, so a
+    /// calibration can see which section a heavy record spends its bytes on.
+    pub record_sections: RecordSections,
+    /// What native resume would have re-sent instead, when the trigger measured
+    /// it. Only an expiry compaction prices against the prefix, so the others
+    /// store NULL rather than a reading nobody took.
+    pub prefix_bytes: Option<i64>,
     pub eras_through_seq: Option<i64>,
+}
+
+/// The bytes each section of a seed's thread record weighed, headings
+/// included. They sum to the record's `record_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RecordSections {
+    pub intent: i64,
+    pub journal: i64,
+    pub headlines: i64,
+    pub tenets_awaiting: i64,
+    pub tenets_full: i64,
+    pub tenets_related: i64,
+    pub tenets_index: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,12 +371,15 @@ pub async fn persist_generation(
                 }
             }
 
+            let record_sections_json = serde_json::to_string(&applied.record_sections)
+                .expect("record sections serialize");
             conn.execute(
                 "INSERT INTO thread_compactions (
                      job_id, generation, source_session_id, compacted_through_block,
                      recency_start_block, seed_bytes, source_bytes, candidate_bytes,
-                     trigger, created_at, arc_bytes, eras_through_seq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     trigger, created_at, arc_bytes, eras_through_seq,
+                     prefix_bytes, record_sections_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     job_id.as_str(),
                     generation,
@@ -369,7 +392,9 @@ pub async fn persist_generation(
                     applied.trigger.as_db(),
                     now,
                     applied.record_bytes,
-                    applied.eras_through_seq.unwrap_or(eras_through_seq)
+                    applied.eras_through_seq.unwrap_or(eras_through_seq),
+                    applied.prefix_bytes,
+                    record_sections_json.as_str()
                 ],
             )
             .await?;
@@ -479,8 +504,41 @@ mod tests {
             consumed_child_issue_ids: consumed,
             minted_eras: Vec::new(),
             record_bytes: 1_000,
+            record_sections: RecordSections {
+                intent: 400,
+                journal: 300,
+                headlines: 100,
+                tenets_index: 200,
+                ..RecordSections::default()
+            },
+            prefix_bytes: Some(240_000),
             eras_through_seq: None,
         }
+    }
+
+    /// The two calibration readings land on the generation row: what native
+    /// resume would have re-sent, and where the record's bytes went.
+    #[tokio::test]
+    async fn a_generation_records_its_prefix_and_record_sections() {
+        let db = crate::storage::migrated_test_db("thread-generation-sections.db").await;
+        seed_job(&db).await;
+        persist_generation(&db, "j", &applied(Vec::new(), Vec::new()), 1_000)
+            .await
+            .unwrap();
+        let (prefix, sections) = db
+            .query_opt(
+                "SELECT prefix_bytes, record_sections_json FROM thread_compactions WHERE job_id = 'j'",
+                (),
+                |row| Ok((row.opt_i64(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix, Some(240_000));
+        let sections: serde_json::Value = serde_json::from_str(&sections).unwrap();
+        assert_eq!(sections["intent"], 400);
+        assert_eq!(sections["tenets_index"], 200);
+        assert_eq!(sections["tenets_awaiting"], 0);
     }
 
     #[tokio::test]

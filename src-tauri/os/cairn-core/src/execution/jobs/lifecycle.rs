@@ -5561,9 +5561,9 @@ fn attempt_session_reseed(
         ColdRebuild::Declined(decision) => {
             log::info!(
                 "Cold prefix for job {} kept its native conversation: a rebuild would send \
-             {seed_bytes} bytes against {prefix_bytes}, below the {COLD_RESEED_MIN_SAVINGS_RATIO} \
-             savings floor",
+             {seed_bytes} bytes against {prefix_bytes} ({})",
                 &job.id[..job.id.len().min(8)],
+                decision.reseed_skipped.unwrap_or("declined"),
             );
             return ReseedDecision::NativeResume(Some(decision));
         }
@@ -5876,6 +5876,7 @@ fn apply_composed_reseed(
                 framed,
                 trigger,
                 occupancy: None,
+                prefix_bytes: None,
             },
             rotation,
         ),
@@ -6253,10 +6254,11 @@ fn attempt_thread_compaction(
 
     // Capacity carries no cache decision: the clock had no part in choosing it,
     // so its boundary payload stays exactly what it has always been.
-    let (trigger, rotation_reason, cache_decision) = if capacity {
+    let (trigger, rotation_reason, cache_decision, prefix_bytes) = if capacity {
         (
             CompactionTrigger::Capacity,
             RotationReason::Compaction,
+            None,
             None,
         )
     } else {
@@ -6282,9 +6284,9 @@ fn attempt_thread_compaction(
             ColdRebuild::Declined(decision) => {
                 log::info!(
                     "Cold prefix for thread {} kept its native conversation: a compaction would \
-                 send {seed_bytes} bytes against {prefix_bytes}, below the \
-                 {COLD_RESEED_MIN_SAVINGS_RATIO} savings floor",
+                 send {seed_bytes} bytes against {prefix_bytes} ({})",
                     &job.id[..job.id.len().min(8)],
+                    decision.reseed_skipped.unwrap_or("declined"),
                 );
                 return ReseedDecision::NativeResume(Some(decision));
             }
@@ -6293,6 +6295,7 @@ fn attempt_thread_compaction(
             CompactionTrigger::Expiry,
             RotationReason::CacheExpiry,
             Some(decision),
+            Some(prefix_bytes),
         )
     };
 
@@ -6301,6 +6304,7 @@ fn attempt_thread_compaction(
         framed,
         trigger,
         occupancy,
+        prefix_bytes,
     };
     match apply_thread_compaction(
         orch,
@@ -6335,6 +6339,8 @@ struct DecidedCompaction {
     framed: String,
     trigger: CompactionTrigger,
     occupancy: Option<(i64, i64)>,
+    /// What native resume would have re-sent, when the trigger measured it.
+    prefix_bytes: Option<i64>,
 }
 
 /// Persist the generation, then rotate.
@@ -6359,6 +6365,7 @@ fn apply_thread_compaction(
         framed,
         trigger,
         occupancy,
+        prefix_bytes,
     } = decided;
     let seed_bytes = framed.len() as i64;
     let first_minted_seq = seed.eras_through_seq.unwrap_or(0) + 1;
@@ -6375,6 +6382,8 @@ fn apply_thread_compaction(
         consumed_child_issue_ids: seed.consumed_child_issue_ids,
         minted_eras: seed.minted_eras,
         record_bytes: seed.record_bytes,
+        record_sections: seed.record_sections,
+        prefix_bytes,
         eras_through_seq: seed.eras_through_seq,
     };
     let now = orch.services.clock.now();
@@ -8355,7 +8364,9 @@ mod tests {
         name: &str,
     ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let (orch, db) = node_with_a_provider_request(name).await;
-        let body = "tool output line that a resumed conversation would re-send\n".repeat(400);
+        // Eight results past `COLD_RESEED_MIN_PREFIX_BYTES` together, so a cold
+        // rebuild is priced on its ratio rather than refused on size.
+        let body = "tool output line that a resumed conversation would re-send\n".repeat(480);
         let data = serde_json::json!({ "toolResult": body, "toolName": "run" }).to_string();
         for index in 0..8i64 {
             db.execute(
@@ -8478,7 +8489,8 @@ mod tests {
         .unwrap();
 
         let child_uri = "cairn://p/p/41";
-        let body = "tool output a resumed conversation would re-send verbatim\n".repeat(120);
+        // Heavy enough that the whole prefix clears `COLD_RESEED_MIN_PREFIX_BYTES`.
+        let body = "tool output a resumed conversation would re-send verbatim\n".repeat(480);
         for turn in 0..8i64 {
             let turn_id = format!("turn-{turn}");
             db.execute(
@@ -9965,7 +9977,9 @@ mod tests {
             "toolUses": [{"id": "tu-held", "name": "run", "input": {"command": "bun run check:held-turn-marker"}}],
         });
         let body = if heavy {
-            "held-turn tool output a resumed conversation would re-send\n".repeat(400)
+            // On its own past `COLD_RESEED_MIN_PREFIX_BYTES`, so the rebuild is
+            // priced on its ratio rather than refused on size.
+            "held-turn tool output a resumed conversation would re-send\n".repeat(3_000)
         } else {
             "held-turn tool output\n".to_string()
         } + "Exit code: 0";

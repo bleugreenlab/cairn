@@ -259,8 +259,23 @@ pub fn prefix_cache_reading(
 /// ever being tuned.
 pub const COLD_RESEED_MIN_SAVINGS_RATIO: f64 = 0.5;
 
+/// The smallest prefix a cold rebuild may replace, in bytes: 160 KiB, roughly
+/// 40k tokens.
+///
+/// The savings ratio alone is scale-free, which is the gap tenet 117 names: a
+/// thread whose prefix is only twice its seed passes it at any size. Shrinking
+/// seeds lowers that bar, so without an absolute floor a smaller seed would make
+/// a small thread rebuild *more* often after every idle hour, spending its
+/// continuity each time to save a cache write too small to matter. Below the
+/// floor native resume keeps the conversation however lopsided the ratio.
+pub const COLD_RESEED_MIN_PREFIX_BYTES: i64 = 160 * 1024;
+
 /// The refusal recorded when a cold rebuild would not have paid for itself.
 pub const RESEED_SKIPPED_INSUFFICIENT_SAVINGS: &str = "insufficient_savings";
+
+/// The refusal recorded when a cold rebuild would have halved the request, but
+/// the prefix it replaces is under [`COLD_RESEED_MIN_PREFIX_BYTES`].
+pub const RESEED_SKIPPED_PREFIX_BELOW_FLOOR: &str = "prefix_below_floor";
 
 /// The refusal recorded when a cold thread had nothing settled to fold. Distinct
 /// from an unprofitable rebuild: this one is refused on continuity rather than
@@ -273,8 +288,14 @@ pub const RESEED_SKIPPED_NOTHING_TO_FOLD: &str = "nothing_to_fold";
 /// per-token rate, so the ratio of bytes *is* the ratio of cost. What a rebuild
 /// spends — the verbatim reasoning that produced a conclusion, which no seed can
 /// reconstruct — is spent in full every time and is never recovered, so the
-/// saving has to be large enough to be worth naming.
+/// saving has to be large enough to be worth naming, and the prefix large
+/// enough to clear [`COLD_RESEED_MIN_PREFIX_BYTES`].
 pub fn cold_reseed_pays(seed_bytes: i64, prefix_bytes: i64) -> bool {
+    cold_reseed_halves(seed_bytes, prefix_bytes) && prefix_bytes >= COLD_RESEED_MIN_PREFIX_BYTES
+}
+
+/// Whether the seed at least halves what the next request sends.
+fn cold_reseed_halves(seed_bytes: i64, prefix_bytes: i64) -> bool {
     let saved = prefix_bytes.saturating_sub(seed_bytes);
     saved > 0 && saved as f64 >= prefix_bytes as f64 * COLD_RESEED_MIN_SAVINGS_RATIO
 }
@@ -381,6 +402,25 @@ impl CacheDecision {
             prefix_bytes: Some(prefix_bytes),
             candidate_seed_bytes: Some(candidate_seed_bytes),
             threshold: Some(COLD_RESEED_MIN_SAVINGS_RATIO),
+            cold_cause: None,
+        }
+    }
+
+    /// A cold prefix whose rebuild would have halved the request but is too
+    /// small to be worth spending continuity on. Both measurements ride along;
+    /// there is no ratio to report, because the ratio was met.
+    pub fn refused_below_floor(
+        cache: PrefixCacheState,
+        prefix_bytes: i64,
+        candidate_seed_bytes: i64,
+    ) -> Self {
+        Self {
+            decision: "native_resume",
+            cache_state: cache.as_str(),
+            reseed_skipped: Some(RESEED_SKIPPED_PREFIX_BELOW_FLOOR),
+            prefix_bytes: Some(prefix_bytes),
+            candidate_seed_bytes: Some(candidate_seed_bytes),
+            threshold: None,
             cold_cause: None,
         }
     }
@@ -513,7 +553,7 @@ pub fn reseed_step(
 /// The verdict on a cold prefix, with the [`CacheDecision`] its boundary records.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColdRebuild {
-    /// The seed at least halves the request: rebuild.
+    /// The seed at least halves a prefix past the floor: rebuild.
     Pays(CacheDecision),
     /// It does not: keep the conversation, and record the numbers that said so.
     Declined(CacheDecision),
@@ -522,15 +562,25 @@ pub enum ColdRebuild {
 /// Price a cold rebuild: `seed_bytes` is what the rebuild would send (the
 /// framed seed exactly as delivered), `prefix_bytes` what native resume makes
 /// the provider recreate ([`verbatim_bytes`]).
+///
+/// The ratio is asked first, so a refusal names the savings shortfall whenever
+/// there is one and `prefix_below_floor` only for a rebuild that would
+/// otherwise have paid.
 pub fn price_cold_rebuild(seed_bytes: i64, prefix_bytes: i64) -> ColdRebuild {
-    if cold_reseed_pays(seed_bytes, prefix_bytes) {
-        ColdRebuild::Pays(CacheDecision::rebuilt())
-    } else {
+    if !cold_reseed_halves(seed_bytes, prefix_bytes) {
         ColdRebuild::Declined(CacheDecision::refused(
             PrefixCacheState::Cold,
             prefix_bytes,
             seed_bytes,
         ))
+    } else if prefix_bytes < COLD_RESEED_MIN_PREFIX_BYTES {
+        ColdRebuild::Declined(CacheDecision::refused_below_floor(
+            PrefixCacheState::Cold,
+            prefix_bytes,
+            seed_bytes,
+        ))
+    } else {
+        ColdRebuild::Pays(CacheDecision::rebuilt())
     }
 }
 
@@ -677,8 +727,42 @@ mod tests {
         assert!(!cold_reseed_pays(20_000, 19_000));
 
         // And the boundary itself: exactly halving pays, a hair under does not.
-        assert!(cold_reseed_pays(5_000, 10_000));
-        assert!(!cold_reseed_pays(5_001, 10_000));
+        let prefix = 2 * COLD_RESEED_MIN_PREFIX_BYTES;
+        assert!(cold_reseed_pays(prefix / 2, prefix));
+        assert!(!cold_reseed_pays(prefix / 2 + 1, prefix));
+    }
+
+    /// Tenet 117's floor: a prefix under it is never rebuilt, however lopsided
+    /// the ratio. Removing the floor makes the small prefixes below pay.
+    #[test]
+    fn a_cold_rebuild_needs_a_prefix_past_the_absolute_floor() {
+        let floor = COLD_RESEED_MIN_PREFIX_BYTES;
+        // Far more than halved, and still refused: the prefix is too small.
+        for prefix in [10_000, 92_000, floor - 1] {
+            assert!(!cold_reseed_pays(1_000, prefix), "{prefix}");
+            let ColdRebuild::Declined(kept) = price_cold_rebuild(1_000, prefix) else {
+                panic!("a {prefix}-byte prefix is under the floor");
+            };
+            assert_eq!(kept.reseed_skipped, Some(RESEED_SKIPPED_PREFIX_BELOW_FLOOR));
+            assert_eq!(kept.prefix_bytes, Some(prefix));
+            assert_eq!(kept.candidate_seed_bytes, Some(1_000));
+            assert_eq!(kept.threshold, None);
+        }
+        // Exactly at the floor, a halving seed pays.
+        assert!(cold_reseed_pays(floor / 2, floor));
+        assert!(matches!(
+            price_cold_rebuild(floor / 2, floor),
+            ColdRebuild::Pays(_)
+        ));
+        // Under the floor and under the ratio, the shortfall that matters for
+        // the census is the savings one.
+        let ColdRebuild::Declined(kept) = price_cold_rebuild(9_000, 10_000) else {
+            panic!("a seed over half the prefix is declined");
+        };
+        assert_eq!(
+            kept.reseed_skipped,
+            Some(RESEED_SKIPPED_INSUFFICIENT_SAVINGS)
+        );
     }
 
     #[test]
@@ -865,7 +949,8 @@ mod tests {
 
     #[test]
     fn pricing_a_cold_rebuild_records_both_outcomes() {
-        let ColdRebuild::Pays(rebuilt) = price_cold_rebuild(4_000, 10_000) else {
+        let prefix = 2 * COLD_RESEED_MIN_PREFIX_BYTES;
+        let ColdRebuild::Pays(rebuilt) = price_cold_rebuild(prefix * 2 / 5, prefix) else {
             panic!("a seed under half the prefix pays");
         };
         assert_eq!(rebuilt, CacheDecision::rebuilt());
@@ -874,7 +959,7 @@ mod tests {
         assert_eq!(rebuilt.reseed_skipped, None);
         assert_eq!(rebuilt.prefix_bytes, None);
 
-        let ColdRebuild::Declined(kept) = price_cold_rebuild(6_000, 10_000) else {
+        let ColdRebuild::Declined(kept) = price_cold_rebuild(prefix * 3 / 5, prefix) else {
             panic!("a seed over half the prefix is declined");
         };
         assert_eq!(kept.decision, "native_resume");
@@ -883,8 +968,8 @@ mod tests {
             kept.reseed_skipped,
             Some(RESEED_SKIPPED_INSUFFICIENT_SAVINGS)
         );
-        assert_eq!(kept.prefix_bytes, Some(10_000));
-        assert_eq!(kept.candidate_seed_bytes, Some(6_000));
+        assert_eq!(kept.prefix_bytes, Some(prefix));
+        assert_eq!(kept.candidate_seed_bytes, Some(prefix * 3 / 5));
         assert_eq!(kept.threshold, Some(COLD_RESEED_MIN_SAVINGS_RATIO));
     }
 }

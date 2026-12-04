@@ -11,7 +11,11 @@
 //!
 //! 1. the thread's record, read from its own store: the `intent` row verbatim,
 //!    the `journal` under [`JOURNAL_BUDGET_TOKENS`] (every open row first, then
-//!    the newest entries), and its tenets under [`TENET_FULL_BUDGET_TOKENS`];
+//!    the newest entries), and its tenets: the selected ones in full under
+//!    [`TENET_FULL_BUDGET_TOKENS`], the awaiting-verdict list under
+//!    [`TENET_AWAITING_BUDGET_TOKENS`] and the one-line index under
+//!    [`TENET_INDEX_BUDGET_TOKENS`], each counting what it leaves out on one
+//!    line with the address that lists it;
 //! 2. a live, bounded children census;
 //! 3. recent persisted era summaries with an address to older eras; and
 //! 4. a V5-token-budgeted verbatim selection with an unconditional recency floor,
@@ -37,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::tenets::{TenetOrigin, TenetStatus, TenetView};
-use crate::threads::compaction::{self, ChildMark, EntrySource, TocEntry};
+use crate::threads::compaction::{self, ChildMark, EntrySource, RecordSections, TocEntry};
 use crate::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord};
 
 use super::common::{job_status_icon, read_resource};
@@ -161,6 +165,8 @@ pub(crate) struct ThreadSeed {
     pub source_session_id: String,
     pub minted_eras: Vec<crate::threads::compaction::EraMint>,
     pub record_bytes: i64,
+    /// What each of the record's sections weighed, summing to `record_bytes`.
+    pub record_sections: RecordSections,
     pub eras_through_seq: Option<i64>,
 }
 
@@ -486,7 +492,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let dropped = render_blocks(&blocks, &dropped_indices, &chat_uri, &meta);
 
     let mut content = String::new();
-    content.push_str(record.trim());
+    content.push_str(record.text.trim());
     content.push_str("\n\n");
     content.push_str(&body);
 
@@ -511,7 +517,8 @@ pub(crate) async fn compose_thread_seed_with_policy(
         consumed_child_issue_ids,
         source_session_id,
         minted_eras,
-        record_bytes: record.len() as i64,
+        record_bytes: record.text.len() as i64,
+        record_sections: record.sections,
         eras_through_seq,
     })
 }
@@ -1290,7 +1297,7 @@ fn cut_newest_turn(
     }
 }
 
-async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> String {
+async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
     match crate::threads::record::load(db, job_id).await {
         Ok(record) => {
             let ranked = default_tenet_selector()
@@ -1312,31 +1319,73 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> String {
         // unread, and where it lives.
         Err(error) => {
             log::warn!("thread record could not be read for job {job_id}: {error}");
-            format!(
+            let text = format!(
                 "## Intent\n\n_This thread's record could not be read ({error}). Its intent is at `cairn:~/db/intent/1` and its journal at `cairn:~/db/journal`._\n"
-            )
+            );
+            RenderedRecord {
+                sections: RecordSections {
+                    intent: text.len() as i64,
+                    ..RecordSections::default()
+                },
+                text,
+            }
         }
     }
 }
 
+/// A rendered thread record and what each of its sections weighed.
+pub(crate) struct RenderedRecord {
+    pub text: String,
+    pub sections: RecordSections,
+}
+
 /// Render a thread's record: `## Intent` verbatim, `## Journal` under
 /// [`JOURNAL_BUDGET_TOKENS`], `## Headlines` (the live lines, which the
-/// insert cap holds to a screen), then `## Tenets` (awaiting a verdict, the
-/// selected ones in full under [`TENET_FULL_BUDGET_TOKENS`], related tenets
-/// from other threads, and a one-line index of the rest).
-pub(crate) fn render_thread_record(record: &ThreadRecord, ranked: &[RankedTenet]) -> String {
-    let mut out = String::from("## Intent\n\n");
-    out.push_str(&render_intent(&record.intent));
-    out.push_str("\n## Journal\n\n");
-    out.push_str(&render_journal(record));
-    out.push_str("\n## Headlines\n\n");
-    out.push_str(&render_headlines(record));
-    let tenets = render_tenets(record, ranked);
+/// insert cap holds to a screen), then `## Tenets` (awaiting a verdict under
+/// [`TENET_AWAITING_BUDGET_TOKENS`], the selected ones in full under
+/// [`TENET_FULL_BUDGET_TOKENS`], related tenets from other threads, and a
+/// one-line index of the rest under [`TENET_INDEX_BUDGET_TOKENS`]).
+///
+/// Each section is measured as it is rendered, headings included, so the
+/// section weights sum to the whole and a calibration can see which one grew.
+pub(crate) fn render_thread_record(
+    record: &ThreadRecord,
+    ranked: &[RankedTenet],
+) -> RenderedRecord {
+    let intent = format!("## Intent\n\n{}", render_intent(&record.intent));
+    let journal = format!("\n## Journal\n\n{}", render_journal(record));
+    let headlines = format!("\n## Headlines\n\n{}", render_headlines(record));
+    let mut tenets = render_tenets(record, ranked);
     if !tenets.is_empty() {
-        out.push_str("\n## Tenets\n");
-        out.push_str(&tenets);
+        // The section heading is charged to the first tenet section present.
+        let first = [
+            &mut tenets.awaiting,
+            &mut tenets.full,
+            &mut tenets.related,
+            &mut tenets.index,
+        ]
+        .into_iter()
+        .find(|section| !section.is_empty());
+        if let Some(first) = first {
+            first.insert_str(0, "\n## Tenets\n");
+        }
     }
-    out
+    let sections = RecordSections {
+        intent: intent.len() as i64,
+        journal: journal.len() as i64,
+        headlines: headlines.len() as i64,
+        tenets_awaiting: tenets.awaiting.len() as i64,
+        tenets_full: tenets.full.len() as i64,
+        tenets_related: tenets.related.len() as i64,
+        tenets_index: tenets.index.len() as i64,
+    };
+    RenderedRecord {
+        text: format!(
+            "{intent}{journal}{headlines}{}{}{}{}",
+            tenets.awaiting, tenets.full, tenets.related, tenets.index
+        ),
+        sections,
+    }
 }
 
 /// The intent row, copied exactly. It is the one authored section a rebuilt
@@ -1477,6 +1526,15 @@ fn headline_line(
 /// What the full-form tenets section may weigh. Tenets past it are still
 /// listed, one line each, in the index.
 pub(crate) const TENET_FULL_BUDGET_TOKENS: usize = 3_000;
+
+/// What the awaiting-verdict list may weigh. A thread can have proposed far
+/// more than a seed should carry; the oldest proposals are listed, the rest
+/// counted on one line with the query that lists them.
+pub(crate) const TENET_AWAITING_BUDGET_TOKENS: usize = 1_500;
+
+/// What the one-line tenet index may weigh. The newest are listed; the older
+/// ones are counted on one line with the query that lists them all.
+pub(crate) const TENET_INDEX_BUDGET_TOKENS: usize = 1_500;
 
 /// How long an index line's first sentence may run.
 const TENET_INDEX_SENTENCE_CHARS: usize = 160;
@@ -1683,15 +1741,64 @@ pub(crate) fn default_tenet_selector() -> &'static dyn TenetSelector {
     &RelevanceSelector
 }
 
-/// The tenet sections: the thread's tenets awaiting a verdict, its selected
-/// tenets in full under [`TENET_FULL_BUDGET_TOKENS`], related tenets from
-/// other threads in what that leaves, and a one-line index of the rest. Empty
-/// for a thread with no tenets to show.
+/// The four tenet sections, each with its own heading, empty when it has
+/// nothing to show. The index carries the closing address line.
+#[derive(Default)]
+struct RenderedTenets {
+    awaiting: String,
+    full: String,
+    related: String,
+    index: String,
+}
+
+impl RenderedTenets {
+    fn is_empty(&self) -> bool {
+        self.awaiting.is_empty()
+            && self.full.is_empty()
+            && self.related.is_empty()
+            && self.index.is_empty()
+    }
+}
+
+/// `heading` and as many of `lines`, in order, as fit `budget` with the
+/// overflow line, then the overflow line for the `total - shown` left out.
+/// Stops at the first line that does not fit, so what is shown is always a
+/// contiguous run from the front and the overflow is the rest of it.
+fn bounded_section(
+    heading: &str,
+    lines: impl Iterator<Item = String>,
+    total: usize,
+    budget: usize,
+    overflow: impl Fn(usize) -> String,
+) -> String {
+    // Measured against the widest overflow line this section could carry, so
+    // the one actually rendered never pushes it past the budget.
+    let reserve = overflow(total);
+    let mut body = String::new();
+    let mut shown = 0;
+    for line in lines {
+        let candidate = format!("{body}{line}");
+        if seed_tokens(&format!("{heading}{candidate}{reserve}")) > budget {
+            break;
+        }
+        body = candidate;
+        shown += 1;
+    }
+    format!("{heading}{body}{}", overflow(total - shown))
+}
+
+/// The tenet sections: the thread's tenets awaiting a verdict under
+/// [`TENET_AWAITING_BUDGET_TOKENS`], its selected tenets in full under
+/// [`TENET_FULL_BUDGET_TOKENS`], related tenets from other threads in what
+/// that leaves, and a one-line index of the rest under
+/// [`TENET_INDEX_BUDGET_TOKENS`]. Empty for a thread with no tenets to show.
 ///
 /// A withdrawn tenet never renders. A declined or superseded one is never in
 /// the full slice, so it always lands in the index.
-fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> String {
-    let mut out = String::new();
+fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedTenets {
+    let mut out = RenderedTenets::default();
+    let tenets = cairn_uri::build_project_tenets_uri(&projection.project_key);
+    let thread = &projection.thread_name;
 
     let visible: Vec<&TenetView> = projection
         .tenets
@@ -1705,10 +1812,21 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> String {
         .collect();
     awaiting.sort_by_key(|view| view.row.number);
     if !awaiting.is_empty() {
-        out.push_str("\n### Awaiting verdict\n\n");
-        for view in awaiting {
-            out.push_str(&render_awaiting_tenet(view));
-        }
+        out.awaiting = bounded_section(
+            "\n### Awaiting verdict\n\n",
+            awaiting.iter().map(|view| render_awaiting_tenet(view)),
+            awaiting.len(),
+            TENET_AWAITING_BUDGET_TOKENS,
+            |hidden| {
+                if hidden == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "_{hidden} more awaiting a verdict → `{tenets}?status=proposed&thread={thread}`_\n"
+                    )
+                }
+            },
+        );
     }
 
     let mut full = String::new();
@@ -1738,12 +1856,10 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> String {
         }
     }
     if !full.is_empty() {
-        out.push_str("\n### Approved\n\n");
-        out.push_str(&full);
+        out.full = format!("\n### Approved\n\n{full}");
     }
     if !related.is_empty() {
-        out.push_str("\n### Related tenets from other threads\n\n");
-        out.push_str(&related);
+        out.related = format!("\n### Related tenets from other threads\n\n{related}");
     }
 
     if !visible.is_empty() {
@@ -1754,18 +1870,27 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> String {
                 view.row.status != TenetStatus::Proposed && !shown.contains(&view.row.number)
             })
             .collect();
-        index.sort_by_key(|view| view.row.number);
+        // Newest first: a long-lived thread's recent tenets are the ones its
+        // current work is likeliest to touch.
+        index.sort_by_key(|view| std::cmp::Reverse(view.row.number));
         if !index.is_empty() {
-            out.push_str("\n### Tenet index\n\n");
-            for view in index {
-                out.push_str(&render_index_tenet(view));
-            }
+            out.index = bounded_section(
+                "\n### Tenet index\n\n",
+                index.iter().map(|view| render_index_tenet(view)),
+                index.len(),
+                TENET_INDEX_BUDGET_TOKENS,
+                |hidden| {
+                    if hidden == 0 {
+                        String::new()
+                    } else {
+                        format!("_{hidden} older not listed → `{tenets}?thread={thread}`_\n")
+                    }
+                },
+            );
         }
 
-        let tenets = cairn_uri::build_project_tenets_uri(&projection.project_key);
-        out.push_str(&format!(
-            "\nFull text: {tenets}/<n> · all of this thread's: {tenets}?thread={}\n",
-            projection.thread_name
+        out.index.push_str(&format!(
+            "\nFull text: {tenets}/<n> · all of this thread's: {tenets}?thread={thread}\n"
         ));
     }
     out
@@ -3507,7 +3632,91 @@ mod tests {
 
     fn render_tenets(tenets: Vec<TenetView>) -> String {
         let ranked = recency_rank(&tenets);
-        render_thread_record(&record(tenets), &ranked)
+        render_thread_record(&record(tenets), &ranked).text
+    }
+
+    /// A thread that has proposed hundreds of tenets — post-monitor's shape —
+    /// carries a bounded tenet section, and says how many it left out and
+    /// where they are. Without the caps this renders every one of them.
+    #[test]
+    fn hundreds_of_tenets_render_within_bounded_sections_with_overflow_pointers() {
+        let statement = |number: i64| {
+            format!(
+                "Rule {number} says the thread keeps doing this one thing a particular way. {}",
+                "More rationale-ish words. ".repeat(6)
+            )
+        };
+        let mut tenets: Vec<TenetView> = (1..=520)
+            .map(|number| tenet(number, TenetStatus::Approved, &statement(number)))
+            .collect();
+        tenets.extend(
+            (521..=570).map(|number| tenet(number, TenetStatus::Proposed, &statement(number))),
+        );
+        let ranked = recency_rank(&tenets);
+        let rendered = render_thread_record(&record(tenets), &ranked);
+        let text = &rendered.text;
+
+        let tenet_section = &text[text.find("## Tenets").unwrap()..];
+        let ceiling = TENET_AWAITING_BUDGET_TOKENS
+            + TENET_FULL_BUDGET_TOKENS
+            + TENET_INDEX_BUDGET_TOKENS
+            + 100;
+        assert!(
+            seed_tokens(tenet_section) <= ceiling,
+            "{} tokens against {ceiling}",
+            seed_tokens(tenet_section)
+        );
+
+        let awaiting =
+            &text[text.find("### Awaiting verdict").unwrap()..text.find("### Approved").unwrap()];
+        assert!(seed_tokens(awaiting) <= TENET_AWAITING_BUDGET_TOKENS + 10);
+        assert!(awaiting.contains("- **#521** (proposed"), "{awaiting}");
+        let shown_awaiting = awaiting.matches("(proposed ").count();
+        assert!(
+            shown_awaiting > 0 && shown_awaiting < 50,
+            "{shown_awaiting}"
+        );
+        assert!(
+            awaiting.contains(&format!(
+                "_{} more awaiting a verdict → `cairn://p/prj/tenets?status=proposed&thread=topic`_\n",
+                50 - shown_awaiting
+            )),
+            "{awaiting}"
+        );
+
+        let index =
+            &text[text.find("### Tenet index").unwrap()..text.find("\nFull text:").unwrap()];
+        assert!(seed_tokens(index) <= TENET_INDEX_BUDGET_TOKENS + 10);
+        let shown_index = index.matches(" · approved · ").count();
+        let shown_full = text.matches("(approved by ").count();
+        assert!(shown_index > 0, "{index}");
+        assert!(
+            index.contains(&format!(
+                "_{} older not listed → `cairn://p/prj/tenets?thread=topic`_\n",
+                520 - shown_full - shown_index
+            )),
+            "{index}"
+        );
+        // The newest unshown tenet leads the index.
+        assert!(
+            index.contains(&format!("- #{} · approved · ", 520 - shown_full)),
+            "{index}"
+        );
+
+        // The section weights account for the whole record, tenet by section.
+        let sections = rendered.sections;
+        assert_eq!(
+            sections.intent
+                + sections.journal
+                + sections.headlines
+                + sections.tenets_awaiting
+                + sections.tenets_full
+                + sections.tenets_related
+                + sections.tenets_index,
+            text.len() as i64
+        );
+        assert!(sections.tenets_awaiting > 0 && sections.tenets_index > 0);
+        assert_eq!(sections.tenets_related, 0);
     }
 
     #[test]
@@ -3645,7 +3854,7 @@ mod tests {
         let mut record = record(Vec::new());
         record.headlines = headlines;
         record.headlines_live = live;
-        let rendered = render_thread_record(&record, &[]);
+        let rendered = render_thread_record(&record, &[]).text;
         assert!(
             rendered.contains(
                 "- #2 · new — Merged the cap. (https://example.com/pr)\n- #1 · new — Assuming the lease holds. (cairn://p/cairn/1) · expires in 5h\n"
@@ -3669,7 +3878,7 @@ mod tests {
             .collect();
         record.open_total = 40;
         let ranked = recency_rank(&record.tenets);
-        let rendered = render_thread_record(&record, &ranked);
+        let rendered = render_thread_record(&record, &ranked).text;
         assert_eq!(rendered.matches("LONG_INTENT").count(), 800);
         let journal =
             &rendered[rendered.find("## Journal").unwrap()..rendered.find("## Headlines").unwrap()];
@@ -4839,6 +5048,8 @@ mod tests {
                 consumed_child_issue_ids: first.consumed_child_issue_ids.clone(),
                 minted_eras: first.minted_eras.clone(),
                 record_bytes: first.record_bytes,
+                record_sections: first.record_sections,
+                prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
             },
             1_000,
@@ -4885,6 +5096,8 @@ mod tests {
                 consumed_child_issue_ids: first.consumed_child_issue_ids.clone(),
                 minted_eras: first.minted_eras.clone(),
                 record_bytes: first.record_bytes,
+                record_sections: first.record_sections,
+                prefix_bytes: None,
                 eras_through_seq: first.eras_through_seq,
             },
             1_000,
@@ -5224,7 +5437,8 @@ mod tests {
         let rendered = render_thread_record(
             &record(vec![own, tenet(2, TenetStatus::Declined, "Drop leases")]),
             &ranked,
-        );
+        )
+        .text;
         let index = rendered.find("### Tenet index\n").unwrap();
         assert!(
             rendered.contains(
