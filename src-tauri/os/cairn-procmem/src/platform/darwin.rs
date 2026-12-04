@@ -48,6 +48,67 @@ pub fn read_kernel_state(pid: u32) -> KernelRead {
     }
 }
 
+/// `struct proc_bsdshortinfo` from `<sys/proc_info.h>`, which `libc` does not
+/// declare.
+///
+/// The kernel answers `PROC_PIDT_SHORTBSDINFO` for every process whatever its
+/// owner, where `PROC_PIDTBSDINFO` (and with it [`read_kernel_state`]) refuses
+/// a process whose effective uid is not the caller's. So this is the read that
+/// can say whose a refused process is. It carries no start time, so it cannot
+/// tell one generation of a pid from the next.
+#[repr(C)]
+pub struct ProcBsdShortInfo {
+    pub pbsi_pid: u32,
+    pub pbsi_ppid: u32,
+    pub pbsi_pgid: u32,
+    pub pbsi_status: u32,
+    pub pbsi_comm: [libc::c_char; 16],
+    pub pbsi_flags: u32,
+    pub pbsi_uid: libc::uid_t,
+    pub pbsi_gid: libc::gid_t,
+    pub pbsi_ruid: libc::uid_t,
+    pub pbsi_rgid: libc::gid_t,
+    pub pbsi_svuid: libc::uid_t,
+    pub pbsi_svgid: libc::gid_t,
+    pub pbsi_rfu: u32,
+}
+
+const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+
+impl ProcBsdShortInfo {
+    /// Whether none of this process's effective, real and saved uids is
+    /// `uid`: positive, kernel-held evidence that it is another user's process
+    /// and not one running as `uid`. Unprivileged code cannot shed all three,
+    /// so a process started as `uid` keeps at least one unless it executed a
+    /// set-uid program that then dropped every trace of the user who ran it.
+    /// Never true for root, whose processes may hold any credentials.
+    pub fn is_another_users(&self, uid: libc::uid_t) -> bool {
+        uid != 0 && ![self.pbsi_uid, self.pbsi_ruid, self.pbsi_svuid].contains(&uid)
+    }
+}
+
+/// `PROC_PIDT_SHORTBSDINFO` for one pid, answered for any user's process.
+pub fn read_short_info(pid: u32) -> Result<ProcBsdShortInfo, std::io::Error> {
+    let mut short: ProcBsdShortInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
+    // SAFETY: the kernel writes at most `size` bytes into a caller-owned
+    // struct of exactly that size.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut short as *mut ProcBsdShortInfo).cast(),
+            size,
+        )
+    };
+    if read == size {
+        Ok(short)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub fn read_unreaped_child(pid: u32) -> Result<KernelProcess, String> {
     bsd_info(pid, true)
         .map(|info| kernel_process(pid, &info))

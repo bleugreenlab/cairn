@@ -7290,6 +7290,15 @@ pub struct LearnedResourceEstimate {
 /// residency answer; a runner talking to an older executor receives the whole
 /// cell and reads the same residency, epoch, generation and status from it.
 ///
+/// cairn/8167 does not move the number. A command that ran to its end and whose
+/// tree settlement then failed was reported as `CellUnavailableReason::Spawn`;
+/// it is now reported with its own exit, in an existing `Completed` result whose
+/// item body carries the teardown failure as text, and a recorded descendant
+/// whose macOS pid another user's process now holds settles as gone. Both are
+/// choices among outcomes the runner already reads: no frame, field or variant
+/// changes, so a runner talking to an older executor reads that executor's
+/// spawn failure exactly as it did before.
+///
 /// cairn/8107 does not move the number. Storage maintenance's `staleSessions`
 /// and `linkOutputs` rungs no longer forget a cell's class completions, and a
 /// claim ranks the cells provisioning registers by the same rule as the rest.
