@@ -12455,9 +12455,7 @@ impl CallAnswer {
     async fn detach_for_message(&mut self) -> Option<String> {
         use crate::mcp::handlers::durable_suspend::STEERED_WHILE_RUNNING;
         let message = self.control.steered_by()?;
-        if self.rx.is_none() {
-            return None;
-        }
+        self.rx.as_ref()?;
         let record = match self.detached.take() {
             Some(record) => record,
             None => {
@@ -12739,7 +12737,7 @@ async fn answer_call(
     // now instead of waiting for its window, and so does an escalated message
     // when the call can be answered early for it.
     enum FirstWait {
-        Waited(Option<BatchAnswer>),
+        Waited(Option<Box<BatchAnswer>>),
         Background,
         Steered,
     }
@@ -12747,12 +12745,12 @@ async fn answer_call(
     loop {
         let waited = tokio::select! {
             biased;
-            answer = call.wait_until(first) => FirstWait::Waited(answer),
+            answer = call.wait_until(first) => FirstWait::Waited(answer.map(Box::new)),
             () = control.backgrounded.notified() => FirstWait::Background,
             () = control.steered.notified() => FirstWait::Steered,
         };
         match waited {
-            FirstWait::Waited(Some(answer)) => return call.answer(answer).await,
+            FirstWait::Waited(Some(answer)) => return call.answer(*answer).await,
             FirstWait::Waited(None) => break,
             FirstWait::Background => return call.detach(BACKGROUND_REQUESTED).await,
             FirstWait::Steered => {
