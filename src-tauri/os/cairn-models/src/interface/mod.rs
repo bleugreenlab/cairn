@@ -543,11 +543,48 @@ enum Tier {
     Canonical,
 }
 
+/// Whether `native` is `offer`'s own id. An Antigravity offer is one model
+/// family whose effort is a separate dimension, so it is also named by each
+/// legacy `<family>-<level>` slug (`gemini-4-neon-high`), however that name
+/// arrives: qualified, or bare under a provider narrowing.
 fn offer_matches_native(offer: &CatalogOffer, native: &str) -> bool {
     offer.model == native
         || (offer.provider == cairn_models_types::catalog::AGY_BACKEND_KEY
             && cairn_models_types::catalog::agy_model_spec(native)
                 .is_some_and(|spec| spec.id == offer.model))
+}
+
+/// The refusal of a pin that names an Antigravity model by a legacy
+/// `<family>-<level>` slug at a level other than the family's default. A pin
+/// stores the base model, and effort is set separately (the agent's effort),
+/// so the default level names the base model and any other level would be
+/// silently dropped. Launch still runs a stored suffixed slug as written.
+fn agy_effort_slug_refusal(
+    verb: VerbKind,
+    requested: &str,
+    provider: Option<&str>,
+    native: &str,
+) -> Option<NoOffer> {
+    use cairn_models_types::catalog::{split_agy_slug, AGY_BACKEND_KEY};
+    if provider.is_some_and(|provider| provider != AGY_BACKEND_KEY) {
+        return None;
+    }
+    let (spec, Some(effort)) = split_agy_slug(native)? else {
+        return None;
+    };
+    if effort == spec.default_effort {
+        return None;
+    }
+    Some(NoOffer {
+        verb,
+        requested: Some(requested.to_string()),
+        detail: Some(format!(
+            "{AGY_BACKEND_KEY} offers '{id}', whose effort is set separately: \
+             pin '{id}' and set the agent's effort to {effort}",
+            id = spec.id
+        )),
+        ambiguous: false,
+    })
 }
 
 /// Resolve the most specific spelling before applying any capability or grant
@@ -562,8 +599,9 @@ fn matching_offers(
     let names_offer = |offer: &CatalogOffer| {
         qualifier.is_some_and(|key| offer.provider == key && offer_matches_native(offer, native))
     };
-    let spells =
-        |offer: &CatalogOffer| offer.model == requested || offer.slug.as_deref() == Some(requested);
+    let spells = |offer: &CatalogOffer| {
+        offer_matches_native(offer, requested) || offer.slug.as_deref() == Some(requested)
+    };
     let offers = || models.iter().flat_map(|model| &model.offers);
     let tier = if offers().any(names_offer) {
         Tier::Qualified
@@ -868,6 +906,11 @@ impl Catalog {
         };
         let models = self.models();
         let (qualifier, native) = self.qualified_by(requested);
+        if let Some(refusal) =
+            agy_effort_slug_refusal(verb, requested, qualifier.or(query.provider), native)
+        {
+            return Err(refusal);
+        }
         let exact = OfferQuery {
             requested: Some(requested),
             provider: match qualifier {
@@ -2053,6 +2096,62 @@ mod tests {
             pin(&catalog, "Qwen/Qwen3.6-35B-A3B", Some("inference")),
             Ok(("inference".into(), "Qwen/Qwen3.6-35B-A3B".into()))
         );
+    }
+
+    /// Claude beside Antigravity's base model families.
+    fn antigravity() -> Catalog {
+        Catalog {
+            providers: vec![
+                conversing(provider("claude", Some(claude_models()))),
+                conversing(provider(
+                    "agy",
+                    Some(
+                        cairn_models_types::catalog::AGY_MODELS
+                            .iter()
+                            .map(|id| model(id, None))
+                            .collect(),
+                    ),
+                )),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_agy_slug_at_the_default_effort_pins_the_base_model() {
+        let catalog = antigravity();
+        let neon = Ok(("agy".to_string(), "gemini-4-neon".to_string()));
+        // The provider pair and the qualified name resolve identically.
+        assert_eq!(pin(&catalog, "gemini-4-neon-high", Some("agy")), neon);
+        assert_eq!(pin(&catalog, "agy/gemini-4-neon-high", None), neon);
+        assert_eq!(pin(&catalog, "gemini-4-neon", Some("agy")), neon);
+        // Another provider's narrowing does not reach agy's model.
+        let refusal = pin(&catalog, "gemini-4-neon-high", Some("claude")).unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("no installed provider offers 'gemini-4-neon-high'"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn an_agy_slug_at_another_effort_is_refused_naming_the_base_model() {
+        let catalog = antigravity();
+        for (requested, provider) in [
+            ("gemini-4-neon-low", Some("agy")),
+            ("agy/gemini-4-neon-low", None),
+            ("gemini-4-neon-low", None),
+        ] {
+            let refusal = pin(&catalog, requested, provider).unwrap_err();
+            assert!(!refusal.ambiguous);
+            assert!(
+                refusal.to_string().contains(
+                    "agy offers 'gemini-4-neon', whose effort is set separately: \
+                     pin 'gemini-4-neon' and set the agent's effort to low"
+                ),
+                "{requested}: {refusal}"
+            );
+        }
     }
 
     #[test]
