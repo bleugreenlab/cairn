@@ -65,6 +65,24 @@ pub const AGY_BACKEND_KEY: &str = cairn_models::session::agy::AGY_PROVIDER;
 
 pub struct AgyBackend;
 
+pub(crate) fn register_launched_process(
+    state: &crate::agent_process::process::AgentProcessState,
+    run_id: &str,
+    mut process: crate::agent_process::process::ActiveProcess,
+    selected_model: Option<&str>,
+    facts: cairn_models::interface::session::SessionFacts,
+) -> Result<(), String> {
+    // Warm reuse compares the selection, not the provider's resolved base ID.
+    process.model = selected_model.map(str::to_string);
+    let reported_model = facts.model.clone();
+    process.facts = Some(facts);
+    state.register_process(run_id.to_string(), process)?;
+    if let Some(model) = reported_model {
+        state.set_reported_model(run_id, &model);
+    }
+    Ok(())
+}
+
 impl AgentBackend for AgyBackend {
     fn name(&self) -> &str {
         AGY_BACKEND_NAME
@@ -317,16 +335,19 @@ impl AgentBackend for AgyBackend {
 
         let control = Arc::new(Mutex::new(Some(launched.control)));
         {
-            let mut process = crate::agent_process::process::ActiveProcess::new(
+            let process = crate::agent_process::process::ActiveProcess::new(
                 launched.process,
                 control.clone(),
                 session_id.clone(),
                 run_job_id(AGY_BACKEND_NAME, &run_db, &run_id),
             );
-            process.model = launched.facts.model.clone();
-            process.facts = Some(launched.facts);
-            orch.process_state
-                .register_process(run_id.clone(), process)?;
+            register_launched_process(
+                &orch.process_state,
+                &run_id,
+                process,
+                config.model.as_ref().map(|model| model.as_str()),
+                launched.facts,
+            )?;
         }
         {
             let mut guard = control.lock().map_err(|error| error.to_string())?;

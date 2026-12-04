@@ -10404,6 +10404,49 @@ mod tests {
         assert_eq!(decision, ReuseDecision::Reuse);
     }
 
+    fn assert_agy_model_reuses(selected: &str, effort: Option<&str>) {
+        let state = AgentProcessState::default();
+        let (resolved, _) =
+            cairn_models::session::agy::launch::resolve_acp_model(Some(selected), effort).unwrap();
+        let mut process = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Some("sess-agy".to_string()),
+            None,
+        );
+        process.transition_to_warm();
+        crate::backends::agy::register_launched_process(
+            &state,
+            "run-agy",
+            process,
+            Some(selected),
+            cairn_models::interface::session::SessionFacts {
+                provider: "agy".to_string(),
+                backend_session_id: Some("conversation-agy".to_string()),
+                account_id: None,
+                host: "test".to_string(),
+                model: Some(resolved.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ensure_reused_process_model(&state, "run-agy", Some(selected)).unwrap(),
+            ReuseDecision::Reuse
+        );
+        assert_eq!(state.get_model("run-agy").as_deref(), Some(selected));
+        assert_eq!(state.reported_model_and_window("run-agy").0, Some(resolved));
+    }
+
+    #[test]
+    fn agy_legacy_suffixed_model_reuses() {
+        assert_agy_model_reuses("gemini-4-neon-high", None);
+    }
+
+    #[test]
+    fn agy_base_model_with_effort_reuses() {
+        assert_agy_model_reuses("gemini-4-neon", Some("high"));
+    }
+
     #[test]
     fn no_desired_model_reuses() {
         let state = AgentProcessState::default();
